@@ -195,6 +195,30 @@ async fn worker_refuses_classed_snapshot_from_weak_or_missing_authority() {
     assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn worker_refuses_durable_snapshot_copy_from_denied_caller() {
+    use proto::create_snapshot_source::Source;
+    let copy = proto::CreateSnapshotRequest {
+        sandbox_id: SandboxId::new().to_string(),
+        source: Some(proto::CreateSnapshotSource {
+            source: Some(Source::DurableArtifact(Default::default())),
+        }),
+        ..Default::default()
+    };
+    check_snapshot_source_authority(&copy, Some(NetworkPolicyMutationAuthority::Granted))
+        .expect("the control plane may copy a durable artifact");
+
+    let (channel, backend_calls) = answering_sandbox_manager(tonic::Code::Unimplemented, "").await;
+    let worker = WorkerApiService::new(crate::clients::BackendClients::with_channel(channel));
+    let mut denied = Request::new(copy);
+    denied
+        .extensions_mut()
+        .insert(pplx_space_rpc_auth::NodeApiAuthenticatedCaller::unprivileged_workload_for_test());
+    let rejected = worker.create_sandbox_snapshot(denied).await.unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::PermissionDenied);
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 0);
+}
+
 /// A backend that answers every call with `Unimplemented`, so a call node-api
 /// forwarded is told apart from one it refused at admission.
 fn unimplemented_backend() -> axum::Router {
