@@ -477,6 +477,13 @@ def test_metrics_export_requires_a_full_http_url(endpoint: str) -> None:
     assert "must be a full OTLP/HTTP metrics URL" in result.stderr
 
 
+@pytest.mark.parametrize("url", ["http://prometheus:9090", "http://prometheus:9090/", "http://prometheus:9090//"])
+def test_metrics_export_rejects_the_removed_bundled_datasource(url: str) -> None:
+    result = render(*OTLP, *METRICS_EXPORT[:6], "--set", f"grafana.datasources.prometheus.url={url}")
+    assert result.returncode != 0
+    assert "removes the bundled Prometheus" in result.stderr
+
+
 def test_metrics_export_scrape_peers_can_read_the_gateway_metrics() -> None:
     peer = '{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}'
     docs = by_kind(documents(*OTLP, *METRICS_EXPORT, "--set-json", f"gateway.metricsExport.scrapePeers=[{peer}]"))

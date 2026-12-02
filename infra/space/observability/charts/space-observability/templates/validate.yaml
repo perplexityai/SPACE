@@ -46,7 +46,7 @@ existence check runs only against a live cluster (install, upgrade, or
 {{- if not $.Values.gateway.metricsExport.egress }}
 {{- fail "gateway.metricsExport.egress must list at least one NetworkPolicy egress rule that reaches gateway.metricsExport.endpoint" }}
 {{- end }}
-{{- if and $.Values.grafana.enabled $.Values.grafana.datasources.prometheus.enabled (eq (toString $.Values.grafana.datasources.prometheus.url) "http://prometheus:9090") }}
+{{- if and $.Values.grafana.enabled $.Values.grafana.datasources.prometheus.enabled (eq (regexReplaceAll "/+$" (toString $.Values.grafana.datasources.prometheus.url) "") "http://prometheus:9090") }}
 {{- fail "gateway.metricsExport.endpoint removes the bundled Prometheus: point grafana.datasources.prometheus.url at your store, or disable that datasource" }}
 {{- end }}
 {{- end }}
