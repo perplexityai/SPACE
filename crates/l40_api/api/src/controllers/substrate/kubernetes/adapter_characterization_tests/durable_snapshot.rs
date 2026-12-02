@@ -1,11 +1,9 @@
-use super::super::scripted_test_doubles::{
-    ScriptedReply, ScriptedWorkerConfig, start_scripted_worker,
-};
 use super::super::tests::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
 use super::*;
 use crate::controllers::substrate::{
     CopyDurableArtifact, DurableSnapshotError, NodeApiTarget, Substrate,
 };
+use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorkerConfig, start_scripted_worker};
 use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_public_api::OperationId;
 use pplx_space_sbx_mgr_client::proto as sbx;

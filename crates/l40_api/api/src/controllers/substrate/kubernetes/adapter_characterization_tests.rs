@@ -3,7 +3,8 @@
 //! refusal and failure arms of execution create and teardown.
 //!
 //! Node-api calls go to the recording double in
-//! [`super::scripted_test_doubles`], and so do Kubernetes calls except in
+//! [`pplx_space_node_api_sim::scripted_worker`], and Kubernetes calls go to
+//! the one in [`super::scripted_test_doubles`] except in
 //! `suspend_execution_resumes_retirement_of_a_committed_suspend`, which uses
 //! the non-recording `tests::deleted_pod_kubernetes_client`. Every database
 //! write lands in a per-test Postgres database. A pod no test intends to dial
@@ -23,6 +24,7 @@ use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_accounts::{Email, OrgId, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_node_api_sim::WORKER_NODE;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION};
 use pplx_space_sandbox_store::debug_reads;
@@ -30,7 +32,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
 use sqlx::PgPool;
 
-use super::scripted_test_doubles::{BoxError, WORKER_NODE};
+use super::scripted_test_doubles::BoxError;
 use super::*;
 use crate::controllers::substrate::{ActorRef, CreateBootMode, SandboxResources, TemplateRef};
 

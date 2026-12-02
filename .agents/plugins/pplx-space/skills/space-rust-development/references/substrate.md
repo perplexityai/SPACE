@@ -17,8 +17,10 @@ Kubernetes runs through a `Substrate::from_kubernetes` built with the
 through `crate::test_support::direct_substrate` with a `SimWorkerHarness`
 worker, as `controllers/sandbox/lifecycle/characterization_tests.rs` does.
 Tests of Direct itself, under `direct/`, use the fixtures in
-`direct/tests.rs`. Adapter tests inside `kubernetes/` use
-`scripted_test_doubles.rs`, as `adapter_characterization_tests/` does. The
+`direct/tests.rs`. Adapter tests inside `kubernetes/` use the apiserver
+double in `scripted_test_doubles.rs` and the node-api double in
+`pplx_space_node_api_sim::scripted_worker`, as
+`adapter_characterization_tests/` does. The
 Kubernetes helpers compile only with `--features kubernetes`: CI's
 `--workspace --all-features` run includes them, but
 `cargo test -p pplx-space-api` silently skips them.

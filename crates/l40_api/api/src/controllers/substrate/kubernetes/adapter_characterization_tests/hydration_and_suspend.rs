@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
 use futures_util::FutureExt as _;
+use pplx_space_node_api_sim::{
+    CallObserver, ScriptedReply, ScriptedWorkerConfig, start_scripted_worker,
+};
 use pplx_space_sbx_mgr_client::proto as sbx;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
 use super::super::pod_ops::ExecutionHydrationOutcome;
 use super::super::scripted_test_doubles::{
-    CallObserver, KubeReply, KubeRequest, ScriptedReply, ScriptedWorkerConfig, kube_status,
-    pod_path, pod_reply, requests_matching, scripted_kube_client, scripted_kube_client_async,
-    start_scripted_worker,
+    KubeReply, KubeRequest, kube_status, pod_path, pod_reply, requests_matching,
+    scripted_kube_client, scripted_kube_client_async,
 };
 use super::super::tests::{
     deleted_pod_kubernetes_client, insert_test_sandbox_row, node_api_pod_on_node,

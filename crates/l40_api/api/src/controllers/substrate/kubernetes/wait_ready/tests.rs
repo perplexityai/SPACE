@@ -5,14 +5,17 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::{Node, NodeAddress, NodeStatus, Pod, PodCondition};
 use kube::runtime::watcher::Event;
+use pplx_space_node_api_sim::{
+    ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
+};
 use pplx_space_sandbox_model::SandboxId;
 
 use super::super::adapter_characterization_tests::sandbox_pod;
 use super::super::pod_reflector::{PodEventSignal, PodEvents};
 use super::super::sandbox_pod_view::{SandboxPodView, SandboxPodWriter, sandbox_pod_cache};
 use super::super::scripted_test_doubles::{
-    BoxError, KubeLog, KubeReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, kube_status,
-    pod_path, pod_reply, requests_matching, scripted_kube_client, start_scripted_worker,
+    BoxError, KubeLog, KubeReply, kube_status, pod_path, pod_reply, requests_matching,
+    scripted_kube_client,
 };
 use super::super::tests::{
     insert_k8s_execution, insert_test_sandbox_row, node_api_pod_on_node,

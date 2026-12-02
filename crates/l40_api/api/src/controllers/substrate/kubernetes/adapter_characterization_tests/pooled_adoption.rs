@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_api_sim::{
+    CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker,
+};
 use pplx_space_sbx_mgr_client::proto as sbx;
 use prost::Message as _;
 
-use super::super::scripted_test_doubles::{
-    CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, kube_status,
-    scripted_kube_client, start_scripted_worker,
-};
+use super::super::scripted_test_doubles::{kube_status, scripted_kube_client};
 use super::super::tests::{
     insert_test_sandbox_row, substrate_with_store_client_proxy_port_and_pod,
     substrate_with_unreachable_store,

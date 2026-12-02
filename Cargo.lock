@@ -7269,7 +7269,12 @@ name = "pplx-space-node-api-sim"
 version = "0.8.2"
 dependencies = [
  "async-trait",
+ "futures-util",
+ "http 1.5.0",
+ "http-body-util",
+ "hyper",
  "jiff",
+ "pplx-space-accounts",
  "pplx-space-api-route",
  "pplx-space-auto-lifecycle",
  "pplx-space-bearer-token",
@@ -7281,6 +7286,7 @@ dependencies = [
  "pplx-space-node-mgr-client",
  "pplx-space-node-model",
  "pplx-space-policy-authority",
+ "pplx-space-rpc-contracts",
  "pplx-space-sbx-mgr-client",
  "pplx-space-snapshot-model",
  "pplx-space-template-mgr-client",
@@ -7296,6 +7302,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tower",
  "tracing",
  "uuid",
 ]
