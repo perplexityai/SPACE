@@ -940,7 +940,7 @@ pub async fn apply_custom_sandbox_action(
             .map(IntoResponse::into_response);
     }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
-        super::hidden_operations::visible(&state, org.id, operation)
+        crate::routes::hidden_operations::visible(&state, org.id, operation)
     })?;
     let rollback = rollback_request(action, &body)?;
     enqueue_lifecycle_operation(

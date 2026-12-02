@@ -44,7 +44,7 @@ use crate::routes::AppState;
 use crate::routes::admin::support::{
     self, ContentionScope, IDEMPOTENCY_KEY_HEADER, require_managing_org_admin,
 };
-use crate::routes::public::hidden_operations;
+use crate::routes::hidden_operations;
 use crate::routes::public::sandboxes::parse_rollback_body;
 use pplx_space_public_api::routes as native_routes;
 
