@@ -2128,6 +2128,25 @@ impl FromStr for SandboxLifecycle {
     }
 }
 
+/// Whether `lifecycle` is a delete tombstone, `deleted`: the stored lifecycle
+/// outside `SandboxLifecycle`. It matches the column's form exactly; a caller
+/// that accepts padded or mixed-case values normalizes first. The SQL list
+/// filters spell the same set as `lifecycle NOT IN ('deleted')`: in
+/// `pplx-space-api`, the native reads in `routes/public/sandboxes.rs` and the
+/// ECW list's candidate rows in `controllers/sandbox/org.rs`.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_sandbox_model::is_tombstone;
+/// assert!(is_tombstone("deleted"));
+/// assert!(!is_tombstone("Deleted"));
+/// assert!(!is_tombstone("deleting"));
+/// ```
+pub fn is_tombstone(lifecycle: &str) -> bool {
+    lifecycle == "deleted"
+}
+
 #[cfg(feature = "sqlx")]
 impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for SandboxLifecycle {
     fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {

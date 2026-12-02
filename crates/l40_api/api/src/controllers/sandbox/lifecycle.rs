@@ -341,7 +341,7 @@ fn wake_lifecycle_allows_started_update(lifecycle: &str) -> bool {
     let lifecycle = lifecycle.trim().to_ascii_lowercase();
     match lifecycle.parse::<SandboxLifecycle>() {
         Ok(lifecycle) => post_wake_lifecycle_allows_started_update(lifecycle),
-        Err(_) => !crate::models::is_tombstone(&lifecycle),
+        Err(_) => !pplx_space_sandbox_model::is_tombstone(&lifecycle),
     }
 }
 

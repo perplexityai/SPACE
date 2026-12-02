@@ -1199,7 +1199,7 @@ pub(super) fn teardown_lifecycle_connect_error(sandbox: &Sandbox) -> Option<E2bA
             Some(E2bApiError::sandbox_not_ready())
         }
         Ok(_) => None,
-        Err(_) if crate::models::is_tombstone(&lifecycle) => {
+        Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
             Some(E2bApiError::not_found("Sandbox"))
         }
         Err(_) => None,
