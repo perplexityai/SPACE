@@ -155,12 +155,11 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
         (u64::from(DEPTH), 0, 0)
     );
     // Each item was charged one attempt, so none failed and was retried.
-    let leases: i64 = sqlx::query_scalar(
-        "SELECT sum(attempts)::bigint FROM runtime_upgrade_items WHERE campaign_id = $1",
-    )
-    .bind(campaign)
-    .fetch_one(fixture.pool())
-    .await?;
+    let leases: i64 = store::test_support::items(fixture.pool(), campaign)
+        .await?
+        .iter()
+        .map(|item| item.attempts)
+        .sum();
     assert_eq!(leases, i64::from(DEPTH));
     // Each found the twin the first item made, and wrote no metadata of its
     // own.
@@ -214,14 +213,10 @@ async fn a_build_naming_itself_as_its_base_fails() -> TestResult {
     fixture.tick(&reconciler).await;
     fixture.tick(&reconciler).await;
 
-    let (phase, attempts): (String, i64) = sqlx::query_as(
-        "SELECT phase, attempts FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(release)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, release)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, attempts) = (item.phase, item.attempts);
     assert_eq!((phase.as_str(), attempts), ("failed", 1));
     assert_eq!(fixture.twin("selfie", &hash).await?, None);
     Ok(())
@@ -272,14 +267,10 @@ async fn a_base_that_cant_move_fails_its_derived_item() -> TestResult {
     fixture.tick(&reconciler).await;
     fixture.tick(&reconciler).await;
 
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(child)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, child)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "failed");
     let error = error.unwrap_or_default();
     assert!(
@@ -320,14 +311,10 @@ async fn a_base_skipped_at_its_commit_holds_back_its_derived_twin() -> TestResul
     // the campaign's to move.
     fixture.tick(&reconciler).await;
 
-    let (phase, attempts, error): (String, i64, Option<String>) = sqlx::query_as(
-        "SELECT phase, attempts, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(child)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, child)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, attempts, error) = (item.phase, item.attempts, item.last_error);
     assert_eq!(fixture.twin("base", &base_hash).await?, None);
     assert_eq!(fixture.twin("child", &child_hash).await?, None);
     assert_eq!((phase.as_str(), attempts), ("pending", 1), "retried");
@@ -385,34 +372,21 @@ async fn a_derived_build_the_target_cant_run_leaves_its_base_alone() -> TestResu
     let reconciler = fixture.reconciler();
     // Until the child's item has its outcome. One item at a time, so the
     // base's own item hasn't been leased yet.
-    let child_outcome = || async {
-        sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT phase, last_error FROM runtime_upgrade_items
-             WHERE campaign_id = $1 AND subject_id = $2",
-        )
-        .bind(campaign)
-        .bind(child)
-        .fetch_optional(fixture.pool())
-        .await
-    };
+    let child_outcome = || store::test_support::item(fixture.pool(), campaign, child);
     for _ in 0..5 {
         fixture.tick(&reconciler).await;
         if child_outcome()
             .await?
-            .is_some_and(|(phase, _)| phase != "pending" && phase != "in_flight")
+            .is_some_and(|item| item.phase != "pending" && item.phase != "in_flight")
         {
             break;
         }
     }
 
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(child)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, child)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "failed");
     assert!(
         error
@@ -454,14 +428,10 @@ async fn a_cycle_of_bases_fails_without_retrying() -> TestResult {
     fixture.tick(&reconciler).await;
 
     for release in [left, right] {
-        let (phase, attempts): (String, i64) = sqlx::query_as(
-            "SELECT phase, attempts FROM runtime_upgrade_items
-             WHERE campaign_id = $1 AND subject_id = $2",
-        )
-        .bind(campaign)
-        .bind(release)
-        .fetch_one(fixture.pool())
-        .await?;
+        let item = store::test_support::item(fixture.pool(), campaign, release)
+            .await?
+            .ok_or("the item is stored")?;
+        let (phase, attempts) = (item.phase, item.attempts);
         assert_eq!((phase.as_str(), attempts), ("failed", 1));
     }
     assert_eq!(fixture.twin("left", &left_hash).await?, None);

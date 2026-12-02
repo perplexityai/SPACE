@@ -17,14 +17,10 @@ async fn lease_token(
     campaign: CampaignId,
     subject: Uuid,
 ) -> TestResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-        "SELECT lease_token FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2"
-    ))
-    .bind(campaign)
-    .bind(subject)
-    .fetch_one(pool)
-    .await?)
+    Ok(store::test_support::item(pool, campaign, subject)
+        .await?
+        .ok_or("the item is stored")?
+        .lease_token)
 }
 
 /// Seed an in-flight item of `campaign` for `subject` whose lease expires
@@ -140,12 +136,9 @@ async fn a_redrive_that_uses_up_the_budget_pauses_before_anything_more_is_leased
     assert_eq!(item(&db.pool, campaign, exhausted).await?.0, "failed");
     assert_eq!(campaign_phase(&db.pool, campaign).await?, "paused");
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT count(*) FROM runtime_upgrade_items WHERE subject_id = $1"
-        ))
-        .bind(waiting)
-        .fetch_one(&db.pool)
-        .await?,
+        store::test_support::items_of_subject(&db.pool, waiting)
+            .await?
+            .len(),
         0
     );
     Ok(())
@@ -429,16 +422,20 @@ async fn an_abort_drops_the_upgrade_in_flight_and_drives_nothing_more() -> TestR
     );
     // Every lease write happened before now, so the lease the worker last
     // wrote ends within one lease length of now. Then lapse it rather than
-    // wait it out.
-    assert!(
-        sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT lease_expires_at <= clock_timestamp() + interval '3 seconds'
-             FROM runtime_upgrade_items
-             WHERE campaign_id = $1 AND phase = 'in_flight'"
-        ))
-        .bind(campaign)
+    // wait it out. The lease is written on the database clock, so it's
+    // bounded on that clock, read first.
+    let now = sqlx::query_scalar::<_, time::OffsetDateTime>(sql!("SELECT clock_timestamp()"))
         .fetch_one(&db.pool)
-        .await?,
+        .await?;
+    let in_flight = store::test_support::items(&db.pool, campaign)
+        .await?
+        .into_iter()
+        .find(|item| item.phase == "in_flight")
+        .ok_or("an item is in flight")?;
+    assert!(
+        in_flight
+            .lease_expires_at
+            .is_some_and(|expires| expires <= now + time::Duration::seconds(3)),
         "the lease outlives its length"
     );
     sqlx::query(sql!(

@@ -22,6 +22,7 @@ use super::*;
 mod kinds;
 mod operator;
 mod sandboxes;
+mod stored_items;
 mod twin_readers;
 
 fn environment(byte: u8) -> EnvironmentReference {

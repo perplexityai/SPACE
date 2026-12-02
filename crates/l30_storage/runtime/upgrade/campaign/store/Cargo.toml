@@ -14,7 +14,7 @@ postgres = ["runtime_upgrade_campaigns", "runtime_upgrade_items"]
 workspace = true
 
 [features]
-# Campaign seeding for other crates' tests; enable only from [dev-dependencies].
+# Campaign seeding and item reads for other crates' tests; enable only from [dev-dependencies].
 test-support = []
 
 [dependencies]
