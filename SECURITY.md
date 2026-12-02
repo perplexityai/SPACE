@@ -2,7 +2,7 @@
 
 This policy describes how to report security vulnerabilities in SPACE and
 which versions receive security fixes. Please use the private reporting
-channel below for security-sensitive findings.
+channel below for all security-sensitive findings.
 
 **Do not report security vulnerabilities through public GitHub issues,
 pull requests, or discussions.**
