@@ -769,7 +769,7 @@ pub(crate) mod artifact_fs;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;
-mod btrfs_send_stream;
+use pplx_space_btrfs::send_stream as btrfs_send_stream;
 mod btrfs_send_transport;
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup_oom;

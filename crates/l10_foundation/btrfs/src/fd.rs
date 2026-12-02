@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 
-use pplx_space_btrfs::SubvolumeInfo;
+use crate::SubvolumeInfo;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -15,7 +15,7 @@ mod send_signals;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-pub(crate) fn is_subvolume(directory: &File) -> io::Result<bool> {
+pub fn is_subvolume(directory: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -32,7 +32,7 @@ pub(crate) fn is_subvolume(directory: &File) -> io::Result<bool> {
 
 /// Whether `file` is on a btrfs filesystem, where [`create`] makes a subvolume
 /// rather than a plain directory.
-pub(crate) fn is_on_btrfs(file: &File) -> io::Result<bool> {
+pub fn is_on_btrfs(file: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         Ok(nix::sys::statfs::fstatfs(file)?.filesystem_type()
@@ -45,12 +45,16 @@ pub(crate) fn is_on_btrfs(file: &File) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn create(parent: &File, name: &OsStr) -> io::Result<()> {
+/// Creates `name` under `parent`: a subvolume when `parent` is on btrfs,
+/// otherwise a directory with mode 0700. Rejects a `name` that is not a single
+/// path component on either filesystem.
+pub fn create(parent: &File, name: &OsStr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if nix::sys::statfs::fstatfs(parent)?.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC {
         return create_subvolume(parent, name);
     }
 
+    single_component(name)?;
     nix::sys::stat::mkdirat(
         parent,
         name,
@@ -59,20 +63,19 @@ pub(crate) fn create(parent: &File, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates subvolume `name` under `parent`. Rejects a `name` that is not a
+/// single path component.
 #[cfg(target_os = "linux")]
-pub(crate) fn create_subvolume(parent: &File, name: &OsStr) -> io::Result<()> {
+pub fn create_subvolume(parent: &File, name: &OsStr) -> io::Result<()> {
     let mut args = VolumeArgs::new(name)?;
     // SAFETY: VolumeArgs has the SUBVOL_CREATE_V2 layout; parent and args
     // remain live for the synchronous call.
     ioctl_result(unsafe { libc::ioctl(parent.as_raw_fd(), 0x5000_9418, &mut args) })
 }
 
-pub(crate) fn snapshot(
-    source: &File,
-    parent: &File,
-    name: &OsStr,
-    readonly: bool,
-) -> io::Result<()> {
+/// Snapshots subvolume `source` as `name` under `parent`, read-only when
+/// `readonly` is set. Rejects a `name` that is not a single path component.
+pub fn snapshot(source: &File, parent: &File, name: &OsStr, readonly: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let mut args = VolumeArgs::new(name)?;
@@ -89,7 +92,9 @@ pub(crate) fn snapshot(
     }
 }
 
-pub(crate) fn info(directory: &File) -> io::Result<(u64, SubvolumeInfo)> {
+/// The tree ID and UUIDs of `directory`, which must be a subvolume root. A nil
+/// UUID reads as `None`.
+pub fn info(directory: &File) -> io::Result<(u64, SubvolumeInfo)> {
     #[cfg(target_os = "linux")]
     {
         if !is_subvolume(directory)? {
@@ -120,7 +125,7 @@ pub(crate) fn info(directory: &File) -> io::Result<(u64, SubvolumeInfo)> {
     }
 }
 
-pub(crate) fn is_readonly(directory: &File) -> io::Result<bool> {
+pub fn is_readonly(directory: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let mut flags: u64 = 0;
@@ -137,7 +142,9 @@ pub(crate) fn is_readonly(directory: &File) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn set_readonly(directory: &File, readonly: bool) -> io::Result<()> {
+/// Sets or clears the subvolume's read-only flag. Clearing it also clears the
+/// subvolume's received UUID.
+pub fn set_readonly(directory: &File, readonly: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let mut flags: u64 = 0;
@@ -165,10 +172,11 @@ pub(crate) fn set_readonly(directory: &File, readonly: bool) -> io::Result<()> {
     }
 }
 
-pub(crate) fn stamp(directory: &File, uuid: uuid::Uuid) -> io::Result<()> {
+/// Sets the subvolume's received UUID. The subvolume must be writable.
+pub fn stamp(directory: &File, uuid: uuid::Uuid) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        pplx_space_btrfs::set_received_uuid_on_fd(directory, uuid).map_err(Into::into)
+        crate::set_received_uuid_on_fd(directory, uuid).map_err(Into::into)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -177,9 +185,18 @@ pub(crate) fn stamp(directory: &File, uuid: uuid::Uuid) -> io::Result<()> {
     }
 }
 
-/// Called only by admitted, tracked blocking work. Kernel I/O owns the
-/// descriptors until completion, including when the RPC waiter disappears.
-pub(crate) fn send(parent: &File, source: &File, output: &File) -> io::Result<()> {
+/// Writes an incremental protocol v1 send stream of `source` against `parent`,
+/// its only clone source, to `output`. Blocks the calling thread until the
+/// kernel finishes the send; dropping whatever waits for the result does not
+/// stop it. Sending to a pipe whose read end is closed fails.
+///
+/// When `output` is not a regular file, every signal the calling thread can
+/// block except SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP and SIGSYS is blocked
+/// on that thread until the ioctl returns. SIGKILL and SIGSTOP cannot be
+/// blocked, and neither can a cgroup freeze: a stop or freeze while `output`
+/// is full can still make the kernel restart the send and append a second
+/// stream, which [`crate::send_stream`] detects.
+pub fn send(parent: &File, source: &File, output: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let parent_id = info(parent)?.0;
@@ -245,16 +262,7 @@ struct VolumeArgs {
 #[cfg(target_os = "linux")]
 impl VolumeArgs {
     fn new(name: &OsStr) -> io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = name.as_bytes();
-        if bytes.is_empty()
-            || bytes.len() > 255
-            || bytes.contains(&b'/')
-            || bytes.contains(&0)
-            || matches!(bytes, b"." | b"..")
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        let bytes = single_component(name)?;
         let mut args = Self {
             fd: 0,
             transid: 0,
@@ -268,6 +276,22 @@ impl VolumeArgs {
             .copy_from_slice(bytes);
         Ok(args)
     }
+}
+
+/// The bytes of `name` when it is a single path component a subvolume can
+/// take, and `InvalidInput` otherwise.
+fn single_component(name: &OsStr) -> io::Result<&[u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 255
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+        || matches!(bytes, b"." | b"..")
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(target_os = "linux")]

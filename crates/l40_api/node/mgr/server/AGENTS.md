@@ -10,7 +10,7 @@
   unvalidated path field.
 - Pin privileged inputs before mutating or mounting them
   (`src/service/trusted_paths.rs`). Mutate pinned subvolumes through the
-  pinned-descriptor helpers (`src/btrfs.rs`, `src/clone_cleanup.rs`); where
+  pinned-descriptor helpers (`crates/l10_foundation/btrfs/src/fd.rs`, `src/clone_cleanup.rs`); where
   the CLI is unavoidable, bind it to the pinned descriptor in its own mount
   namespace, as `src/service/artifact_fs/receive.rs` does. Make that
   namespace a slave, not private, so node-manager's unmounts still reach it.

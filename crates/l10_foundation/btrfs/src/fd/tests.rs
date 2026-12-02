@@ -12,14 +12,14 @@ extern "C" fn on_signal(_: libc::c_int) {
     SIGNAL_HANDLED.store(true, Ordering::SeqCst);
 }
 
-struct Subvolumes<'a>(&'a File);
+struct Subvolumes<'a>(&'a std::path::Path);
 
 impl Drop for Subvolumes<'_> {
     fn drop(&mut self) {
         // Attempt both removals even if one fails, and do this before TempDir
         // tries ordinary directory removal on read-only subvolumes.
-        let cleanup =
-            ["child", "parent"].map(|name| crate::clone_cleanup::remove_at(self.0, name.as_ref()));
+        let cleanup = ["child", "parent"]
+            .map(|name| crate::force_delete_subvolume_if_present(&self.0.join(name)));
         for result in cleanup {
             if std::thread::panicking() {
                 if let Err(error) = result {
@@ -67,7 +67,7 @@ fn signal_during_backpressured_send_does_not_replay_the_ioctl() {
     assert!(nix::unistd::geteuid().is_root());
     let temp = tempfile::tempdir_in(root).unwrap();
     let root = File::open(temp.path()).unwrap();
-    let _subvolumes = Subvolumes(&root);
+    let _subvolumes = Subvolumes(temp.path());
     create_subvolume(&root, "parent".as_ref()).unwrap();
     let parent_path = temp.path().join("parent");
     let parent = File::open(&parent_path).unwrap();
@@ -172,4 +172,32 @@ fn signal_during_backpressured_send_does_not_replay_the_ioctl() {
         "{}",
         String::from_utf8_lossy(&dump.stderr)
     );
+}
+
+#[test]
+fn create_refuses_a_name_that_is_not_one_path_component_on_a_plain_directory() {
+    // tmpfs is never btrfs, so the plain-directory branch runs even where the
+    // default temporary directory is on btrfs.
+    let shm = std::path::Path::new("/dev/shm");
+    let root = if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = tempfile::tempdir_in(root).unwrap();
+    let parent = File::open(temp.path()).unwrap();
+    if is_on_btrfs(&parent).unwrap() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI requires a temporary directory that is not on btrfs"
+        );
+        eprintln!("skipped: requires a temporary directory that is not on btrfs");
+        return;
+    }
+    let too_long = "a".repeat(256);
+    for name in ["", ".", "..", "a/b", "a\0b", too_long.as_str()] {
+        let error = create(&parent, name.as_ref()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+    }
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

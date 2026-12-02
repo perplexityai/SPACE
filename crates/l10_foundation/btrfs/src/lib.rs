@@ -31,12 +31,20 @@
 //! Every operation here can fail when:
 //!  - The path isn't on btrfs (e.g. an integration test on tmpfs).
 //!  - The kernel `btrfs` module is missing / disabled.
-//!  - `btrfs-progs` isn't installed (we shell out for `create`/`snapshot`
-//!    rather than carry a third set of ioctl wrappers — the CLI is the
-//!    documented stable interface).
+//!  - `btrfs-progs` isn't installed (the path-based `create`/`snapshot`
+//!    shell out because the CLI is the documented stable interface; the
+//!    ioctl wrappers in [`fd`] serve open descriptors, whose identity the
+//!    CLI cannot preserve).
+//!
+//! [`fd`] and [`send_stream`] have their own contracts: [`fd::create`] makes a
+//! plain directory on a parent that is not btrfs, and [`send_stream`] works on
+//! stream bytes and needs no btrfs filesystem.
 //!
 //! Callers fall back to plain directories on error so a non-btrfs host
 //! degrades to the legacy `create + reflink` lifecycle.
+
+pub mod fd;
+pub mod send_stream;
 
 use std::fs::File;
 use std::os::fd::AsRawFd;

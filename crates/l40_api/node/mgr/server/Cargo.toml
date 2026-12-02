@@ -24,7 +24,6 @@ test-hooks = [
 
 [dependencies]
 arc-swap = { workspace = true }
-crc = { workspace = true }
 dashmap = { workspace = true }
 h2 = { workspace = true }
 hyper = { workspace = true }
@@ -36,7 +35,7 @@ pplx-space-firewall-rules-protocol = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "process"] }
-nix = { workspace = true, features = ["dir", "fs", "mount", "sched", "process", "resource", "signal", "user"] }
+nix = { workspace = true, features = ["dir", "fs", "mount", "sched", "process", "resource", "user"] }
 socket2 = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -99,6 +98,7 @@ rtnetlink = { workspace = true }
 [dev-dependencies]
 insta = { workspace = true, features = ["json"] }
 rstest = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
 # test-capture lets the encrypted-volume tests assert which BYOK counters a
 # code path emitted, so the attempted/failed pairing is enforced rather than
 # reviewed.
