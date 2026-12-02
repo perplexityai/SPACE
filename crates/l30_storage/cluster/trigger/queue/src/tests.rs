@@ -977,6 +977,71 @@ async fn a_wakeup_is_held_while_its_trigger_backs_off_or_is_dead() -> TestResult
     Ok(())
 }
 
+/// Catches an enqueue that revives a dead trigger, or resets a claimed one's
+/// backoff or bumps its generation, which voids that claim's failure; and one
+/// that counts a held node as queued, or a queued one as held.
+#[tokio::test(flavor = "current_thread")]
+async fn an_enqueue_unless_held_leaves_held_triggers_as_they_are() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = Db::from(db.pool.clone());
+    let (unheld, dead, backing_off) = (NodeId::new(), NodeId::new(), NodeId::new());
+    for node_id in [unheld, dead, backing_off] {
+        insert_node(
+            &db.pool,
+            node_id,
+            SpaceNodeRole::Worker.as_str(),
+            "space",
+            None,
+        )
+        .await?;
+    }
+    enqueue_triggers(&db.pool, [dead], ReconcileReason::ManualNodeReconcile).await?;
+    let claim = claim_triggers(&db.pool, 10).await?;
+    dead_letter_claim(&pool, &claim.claim_token, &[(dead, "dead".into())]).await?;
+    enqueue_triggers(
+        &db.pool,
+        [backing_off],
+        ReconcileReason::ManualNodeReconcile,
+    )
+    .await?;
+    let claim = claim_triggers(&db.pool, 10).await?;
+    complete_claim(
+        &pool,
+        &claim.claim_token,
+        &[],
+        &[(backing_off, "failed".into())],
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE node_reconcile_triggers SET next_attempt_at = NOW() WHERE node_id = $1"
+    ))
+    .bind(backing_off)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(claim_triggers(&db.pool, 10).await?.triggers.len(), 1);
+    let rows = || {
+        sqlx::query_scalar::<_, String>(sql!(
+            "SELECT to_jsonb(t)::TEXT FROM node_reconcile_triggers t
+             WHERE node_id = ANY($1) ORDER BY node_id"
+        ))
+        .bind([dead, backing_off])
+        .fetch_all(&db.pool)
+    };
+    let held_rows = rows().await?;
+
+    let mut tx = db.pool.begin().await?;
+    let enqueued = enqueue_unless_held_tx(
+        &mut *tx,
+        [unheld, dead, backing_off],
+        ReconcileReason::FirewallRulesChanged,
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(enqueued, Enqueued { queued: 1, held: 2 });
+    assert_eq!(rows().await?, held_rows);
+    Ok(())
+}
+
 /// Catches a held check that doesn't lock its row until its transaction ends,
 /// or locks it shared: an enqueue could then reset the trigger between the
 /// check and the wakeup that follows it, or two checks deadlock upgrading for

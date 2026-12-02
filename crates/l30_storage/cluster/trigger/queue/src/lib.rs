@@ -76,7 +76,11 @@ pub async fn enqueue_triggers(
     if node_ids.is_empty() {
         return Ok(0);
     }
-    enqueue_triggers_on(executor, &node_ids, reason).await
+    Ok(
+        enqueue_triggers_on(executor, &node_ids, reason, Held::Revive)
+            .await?
+            .queued,
+    )
 }
 
 /// The caller must pass its open transaction.
@@ -92,7 +96,39 @@ where
     if node_ids.is_empty() {
         return Ok(0);
     }
-    enqueue_triggers_on(tx, &node_ids, reason).await
+    Ok(enqueue_triggers_on(tx, &node_ids, reason, Held::Revive)
+        .await?
+        .queued)
+}
+
+/// What [`enqueue_unless_held_tx`] did with each node.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Enqueued {
+    pub queued: u64,
+    /// Nodes whose trigger [`wakeup_held_tx`] would call held, left as they
+    /// were.
+    pub held: u64,
+}
+
+/// [`enqueue_triggers_tx`], leaving a held trigger row (see
+/// [`wakeup_held_tx`]) as it is: never revived, its backoff never reset and,
+/// claimed, its failure never voided. Its row is locked all the same. For a
+/// caller that judged a node unheld, since a row it found missing may be
+/// inserted held before this runs. The caller must pass its open
+/// transaction.
+pub async fn enqueue_unless_held_tx<C>(
+    tx: &mut C,
+    node_ids: impl IntoIterator<Item = NodeId>,
+    reason: ReconcileReason,
+) -> Result<Enqueued, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let node_ids = normalized_node_ids(node_ids);
+    if node_ids.is_empty() {
+        return Ok(Enqueued::default());
+    }
+    enqueue_triggers_on(tx, &node_ids, reason, Held::Keep).await
 }
 
 /// Whether `node_id`'s trigger is held back: dead-lettered, or backing off
@@ -118,6 +154,13 @@ where
     Ok(held.unwrap_or(false))
 }
 
+/// Whether an enqueue updates a held trigger row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Held {
+    Revive,
+    Keep,
+}
+
 fn normalized_node_ids(node_ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
     let node_ids = node_ids.into_iter().collect::<BTreeSet<_>>();
     node_ids.into_iter().collect::<Vec<_>>()
@@ -127,9 +170,10 @@ async fn enqueue_triggers_on(
     executor: impl Executor<'_>,
     node_ids: &[NodeId],
     reason: ReconcileReason,
-) -> Result<u64, DbError> {
+    held: Held,
+) -> Result<Enqueued, DbError> {
     let diagnostic_reason = reason.as_str();
-    let (queued, rejected) = sqlx::query_as::<_, (i64, i64)>(sql!(
+    let (queued, eligible, rejected) = sqlx::query_as::<_, (i64, i64, i64)>(sql!(
         "WITH input AS (
              SELECT DISTINCT node_id
              FROM UNNEST($1::UUID[]) AS input(node_id)
@@ -193,10 +237,15 @@ async fn enqueue_triggers_on(
                  dead_at = NULL,
                  dead_reason = '',
                  updated_at = NOW()
+             -- A row the update skips is still locked.
+             WHERE NOT $7
+                OR (node_reconcile_triggers.dead_at IS NULL
+                    AND node_reconcile_triggers.attempts = 0)
              RETURNING node_id
          )
          SELECT
              (SELECT COUNT(*)::BIGINT FROM upserted) AS queued,
+             (SELECT eligible FROM counts) AS eligible,
              (SELECT requested - eligible FROM counts) AS rejected"
     ))
     .bind(node_ids)
@@ -205,6 +254,7 @@ async fn enqueue_triggers_on(
     .bind(RECONCILE_REASON_MAX_CHARS as i32)
     .bind(SpaceNodeRole::Worker)
     .bind(SpaceNodeRole::Builder)
+    .bind(held == Held::Keep)
     .fetch_one(executor.into_sqlx())
     .await?;
     if rejected > 0 {
@@ -212,7 +262,10 @@ async fn enqueue_triggers_on(
             "state reconciliation triggers can only target worker or builder nodes; rejected {rejected} node(s)"
         ))));
     }
-    Ok(queued.cast_unsigned())
+    Ok(Enqueued {
+        queued: queued.cast_unsigned(),
+        held: (eligible - queued).cast_unsigned(),
+    })
 }
 
 pub async fn claim_triggers(
