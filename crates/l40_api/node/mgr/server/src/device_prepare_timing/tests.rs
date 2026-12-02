@@ -95,6 +95,7 @@ fn stage_phases_become_sub_steps_with_copy_mode_and_extents() {
             reflinked: false,
             fsync: Some(Duration::from_millis(7)),
             rename: Some(Duration::from_millis(1)),
+            trash: None,
             old_inode_release: Some(Duration::from_millis(2)),
             source_extents: Some(123_456),
             replaced_extents: Some(42),

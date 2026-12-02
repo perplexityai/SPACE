@@ -887,7 +887,7 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
         let staged_backing = backing_path.clone();
         timings.set_kind(Kind::Restore);
         crate::device_prepare_timing::time_stage(timings, move |stage| {
-            crate::contained_copy::stage_file_contained_timed(
+            crate::contained_copy::stage_file_contained_for_restore(
                 &root,
                 &source,
                 &staged_backing,

@@ -38,6 +38,34 @@
 //! a hole-preserving `SEEK_DATA`/`SEEK_HOLE` byte copy as the non-CoW-filesystem
 //! fallback — the backing files are sparse LUKS2 containers, so a hole-blind
 //! copy would materialize gigabytes of zeros.
+//!
+//! # Restore staging
+//!
+//! The `*_for_restore` variants lay a restore source over an instance's
+//! large CoW backing, where the per-extent filesystem work is the cost. On
+//! btrfs, `FICLONE`, the fsync after it and the eviction of the replaced
+//! inode each scale with the file's extent count. These variants differ in
+//! two ways, and keep every containment check above:
+//!
+//! - **The replaced inode is trashed, not evicted.** The copy is swapped
+//!   into place with `RENAME_EXCHANGE`, which leaves the replaced inode at
+//!   the temp name, and that is renamed into the directory's private
+//!   [`crate::stage_trash::TRASH_DIR`]. Both are O(1) directory updates in
+//!   one directory tree, and the exchange is a single atomic step: a crash
+//!   leaves the old file or the new one at the name, never neither. The
+//!   background reaper deletes trashed files later, one at a time. Where
+//!   `RENAME_EXCHANGE` or the trash is unavailable, staging falls back to
+//!   the plain rename, paying the eviction inline.
+//! - **A reflinked copy is not fsynced.** A reflink only adds metadata that
+//!   points at the source's extents, which the reflink itself flushes first.
+//!   The clone and the exchange that publishes it are then ordered in the
+//!   filesystem's transactions, so a crash before they commit leaves the
+//!   old file at the name and the source intact, and a retry stages again.
+//!   A byte copy writes new data, so it's still fsynced before the exchange.
+//!
+//! The source is copied, never consumed: a restore source is the sandbox's
+//! suspend checkpoint, which outlives the restore. Its retries and later
+//! starts stage it again, and its uploads and forks read it.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -66,12 +94,18 @@ pub(crate) struct StageTimings {
     pub(crate) reflinked: bool,
     /// `fsync` of the temp file.
     pub(crate) fsync: Option<Duration>,
-    /// `renameat` of the temp file over the destination name. The replaced
-    /// inode is pinned across it, so this is the directory update alone.
+    /// Putting the temp file at the destination name: a `RENAME_EXCHANGE`
+    /// with the replaced file on restore staging, otherwise a `renameat`
+    /// over it. Either way the replaced inode is still referenced, so this
+    /// is the directory update alone.
     pub(crate) rename: Option<Duration>,
-    /// Closing the pin on the replaced inode: its final reference, so the
-    /// kernel evicts it (and frees its extents) here rather than inside the
-    /// rename. `None` when there was no regular file to replace.
+    /// Renaming the exchanged-out inode into the staging trash, where the
+    /// background reaper deletes it. `None` when nothing was exchanged.
+    pub(crate) trash: Option<Duration>,
+    /// Dropping the last reference to the replaced inode inline, where the
+    /// kernel evicts it and frees its extents: when the rename replaced it
+    /// directly, or the trash refused it. `None` when there was nothing to
+    /// replace, or it went to the trash.
     pub(crate) old_inode_release: Option<Duration>,
     /// Extent count of the source, from `FIEMAP` (`None` if unavailable).
     pub(crate) source_extents: Option<u32>,
@@ -137,9 +171,10 @@ pub fn stage_file_contained(
     stage_contained(root, src, dst, false, None)
 }
 
-/// [`stage_file_contained`], reporting each phase's wall time into `timings`
-/// (filled in on failure too) under per-phase tracing spans.
-pub(crate) fn stage_file_contained_timed(
+/// [`stage_file_contained`] for restore staging (see "Restore staging" in the
+/// module docs), reporting each phase's wall time into `timings` (filled in
+/// on failure too) under per-phase tracing spans.
+pub(crate) fn stage_file_contained_for_restore(
     root: &Path,
     src: &Path,
     dst: &Path,
@@ -160,9 +195,10 @@ pub fn stage_disk_file_contained(
     stage_contained(root, src, dst, true, None)
 }
 
-/// [`stage_disk_file_contained`], reporting each phase's wall time into
-/// `timings` (filled in on failure too) under per-phase tracing spans.
-pub(crate) fn stage_disk_file_contained_timed(
+/// [`stage_disk_file_contained`] for restore staging (see "Restore staging"
+/// in the module docs), reporting each phase's wall time into `timings`
+/// (filled in on failure too) under per-phase tracing spans.
+pub(crate) fn stage_disk_file_contained_for_restore(
     root: &Path,
     src: &Path,
     dst: &Path,
@@ -247,16 +283,17 @@ pub(crate) fn stage_open_file(
     )
 }
 
-/// [`stage_open_file`], timing each phase into `timings`. With `spans`, each
-/// phase also runs under a `contained_copy.<phase>` span nested in the
-/// caller's current span; untimed callers run on blocking threads with no
+/// [`stage_open_file`], timing each phase into `timings`. With `restore`,
+/// it stages as described under "Restore staging" in the module docs, and
+/// each phase also runs under a `contained_copy.<phase>` span nested in the
+/// caller's current span; other callers run on blocking threads with no
 /// current span, where these would become stray root spans.
 fn stage_open_file_timed(
     src_file: &File,
     dst_dir: &File,
     dst_name: &OsStr,
     timings: &mut StageTimings,
-    spans: bool,
+    restore: bool,
 ) -> io::Result<File> {
     let mut components = Path::new(dst_name).components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
@@ -284,34 +321,56 @@ fn stage_open_file_timed(
     )
     .map_err(io::Error::from)?;
     let tmp_file = File::from(tmp_fd);
-    if spans {
+    if restore {
         timings.source_extents = extent_count(src_file);
     }
 
     // Copy → fsync → atomic rename; on any failure remove the temp so a
     // partial never survives. Each phase is timed separately: on a large
     // backing the fsync (extent and log-tree commit) can dwarf the reflink.
-    let staged = (|| -> io::Result<()> {
-        timings.reflinked = phase(spans, "contained_copy.copy", &mut timings.copy, || {
+    let staged = (|| -> io::Result<bool> {
+        timings.reflinked = phase(restore, "contained_copy.copy", &mut timings.copy, || {
             pplx_space_file_io::reflink::copy_on_descriptors(src_file, &tmp_file, src_meta.len())
         })?;
-        phase(spans, "contained_copy.fsync", &mut timings.fsync, || {
-            tmp_file.sync_all()
-        })?;
-        // Pin the inode the rename replaces, so its eviction is timed on its
-        // own below instead of inside `renameat`. Timed callers only.
-        let replaced = if spans {
-            pin_replaced(dst_dir, dst_name)
+        // A reflinked restore copy is not fsynced: see "Restore staging" in
+        // the module docs. A byte copy still is.
+        if !(restore && timings.reflinked) {
+            phase(restore, "contained_copy.fsync", &mut timings.fsync, || {
+                tmp_file.sync_all()
+            })?;
+        }
+        // Restore staging swaps the copy into place and keeps the replaced
+        // inode under the temp name, for the trash below.
+        let replaced = if restore {
+            open_replaced(dst_dir, dst_name)
         } else {
             None
         };
         timings.replaced_extents = replaced.as_ref().and_then(extent_count);
-        phase(spans, "contained_copy.rename", &mut timings.rename, || {
-            renameat(dst_dir, &tmp_name, dst_dir, dst_name)
-        })?;
+        if replaced.is_some() {
+            match phase(
+                restore,
+                "contained_copy.rename",
+                &mut timings.rename,
+                || exchange(dst_dir, &tmp_name, dst_name),
+            ) {
+                Ok(()) => return Ok(true),
+                // No RENAME_EXCHANGE here: rename over the name, as below.
+                Err(error) if exchange_unsupported(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        phase(
+            restore,
+            "contained_copy.rename",
+            &mut timings.rename,
+            || renameat(dst_dir, &tmp_name, dst_dir, dst_name),
+        )?;
+        // On the fallback, `replaced` pins the old inode across the rename,
+        // so its eviction is timed on its own here instead of inside it.
         if let Some(replaced) = replaced {
             phase(
-                spans,
+                restore,
                 "contained_copy.old_inode_release",
                 &mut timings.old_inode_release,
                 || {
@@ -320,16 +379,76 @@ fn stage_open_file_timed(
                 },
             )?;
         }
-        Ok(())
+        Ok(false)
     })();
     timings.succeeded = staged.is_ok();
-    if let Err(error) = staged {
-        if let Err(cleanup_error) = unlinkat(dst_dir, &tmp_name) {
-            tracing::warn!(%cleanup_error, temp = ?tmp_name, "failed to remove incomplete staging file");
+    match staged {
+        Ok(true) => {
+            // `tmp_name` now names the replaced inode. Move it to the trash
+            // for the background reaper; if that's refused, delete it here,
+            // paying its eviction inline as before.
+            let trashed = phase(restore, "contained_copy.trash", &mut timings.trash, || {
+                trash_replaced(dst_dir, &tmp_name, dst_name)
+            });
+            match trashed {
+                Ok(()) => crate::stage_trash::wake(),
+                Err(error) => {
+                    tracing::warn!(%error, "could not move the replaced backing to the staging trash; deleting it inline");
+                    let removed = phase(
+                        restore,
+                        "contained_copy.old_inode_release",
+                        &mut timings.old_inode_release,
+                        || unlinkat(dst_dir, &tmp_name),
+                    );
+                    if let Err(cleanup_error) = removed {
+                        tracing::warn!(%cleanup_error, temp = ?tmp_name, "failed to remove the replaced backing");
+                    }
+                }
+            }
         }
-        return Err(error);
+        Ok(false) => {}
+        Err(error) => {
+            if let Err(cleanup_error) = unlinkat(dst_dir, &tmp_name) {
+                tracing::warn!(%cleanup_error, temp = ?tmp_name, "failed to remove incomplete staging file");
+            }
+            return Err(error);
+        }
     }
     Ok(tmp_file)
+}
+
+/// Atomically swap the names `a` and `b` in `dir` (`RENAME_EXCHANGE`).
+fn exchange(dir: &File, a: &OsStr, b: &OsStr) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        nix::fcntl::renameat2(dir, a, dir, b, nix::fcntl::RenameFlags::RENAME_EXCHANGE)
+            .map_err(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, a, b);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Whether `exchange` failed because the filesystem or kernel can't do it,
+/// rather than because of the names.
+fn exchange_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+        )
+}
+
+/// Move the replaced inode, now at `tmp_name`, into `dir`'s staging trash
+/// under a unique name derived from the name it replaced.
+fn trash_replaced(dir: &File, tmp_name: &OsStr, dst_name: &OsStr) -> io::Result<()> {
+    let trash = crate::stage_trash::open_trash_dir(dir)?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = dst_name.to_os_string();
+    name.push(format!(".replaced.{}.{seq}", std::process::id()));
+    renameat(dir, tmp_name, &trash, &name)
 }
 
 /// Pin the regular file currently named `name` in `dir`, if any, so the
@@ -338,7 +457,7 @@ fn stage_open_file_timed(
 /// only a verified regular file is re-opened read-only through that same
 /// descriptor. Best-effort: any failure means "nothing pinned", which only
 /// folds the eviction back into the rename's time.
-fn pin_replaced(dir: &File, name: &OsStr) -> Option<File> {
+fn open_replaced(dir: &File, name: &OsStr) -> Option<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;

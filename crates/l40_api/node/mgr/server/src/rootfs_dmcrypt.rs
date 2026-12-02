@@ -653,7 +653,9 @@ async fn stage_restore_cow(
     crate::device_prepare_timing::time_stage(timings, move |stage| {
         // An encrypted COW is never empty: an empty one would replace the
         // instance's COW, whatever it holds, with one that has no LUKS header.
-        crate::contained_copy::stage_disk_file_contained_timed(&root, &source, &cow_path, stage)
+        crate::contained_copy::stage_disk_file_contained_for_restore(
+            &root, &source, &cow_path, stage,
+        )
     })
     .await
     // A JoinError is a staging-task panic — a server fault, so map it to an

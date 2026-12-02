@@ -923,6 +923,7 @@ pub async fn run(
             shutdown_token.child_token(),
             &task_tracker,
         );
+        crate::stage_trash::start_stage_trash_reaper(shutdown_token.child_token(), &task_tracker);
         #[cfg(target_os = "linux")]
         crate::service::cgroup_oom::start(shutdown_token.child_token(), &task_tracker);
         service

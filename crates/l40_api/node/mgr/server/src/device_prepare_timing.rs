@@ -364,7 +364,7 @@ pub(crate) fn record_stage(timings: &PrepareTimings, stage: &crate::contained_co
         }
     };
     if let Some(copy) = stage.copy {
-        let copied = stage.fsync.is_some() || stage.succeeded;
+        let copied = stage.fsync.is_some() || stage.rename.is_some() || stage.succeeded;
         let mode = copied.then_some(if stage.reflinked {
             Mode::Reflink
         } else {
@@ -379,6 +379,11 @@ pub(crate) fn record_stage(timings: &PrepareTimings, stage: &crate::contained_co
     if let Some(rename) = stage.rename {
         let renamed = stage.old_inode_release.is_some() || stage.succeeded;
         timings.record(Step::StageRename, None, outcome(renamed), rename);
+    }
+    if let Some(trash) = stage.trash {
+        // A trash refusal falls back to deleting the replaced inode inline.
+        let trashed = stage.old_inode_release.is_none();
+        timings.record(Step::StageTrash, None, outcome(trashed), trash);
     }
     if let Some(release) = stage.old_inode_release {
         timings.record(

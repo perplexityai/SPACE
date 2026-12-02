@@ -373,8 +373,22 @@ fn a_disk_file_copy_refuses_an_empty_source_and_keeps_the_destination() {
     assert_eq!(std::fs::read(&out).unwrap(), b"");
 }
 
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn trash_of(root: &Path) -> PathBuf {
+    root.join("instance").join(crate::stage_trash::TRASH_DIR)
+}
+
 #[test]
-fn timed_staging_reports_every_phase_and_matches_untimed_result() {
+fn restore_staging_trashes_the_replaced_file_and_keeps_the_source() {
+    use std::os::unix::fs::PermissionsExt as _;
     let (_tmp, root) = setup();
     let src = root.join("snapshot").join("snapshot.luks");
     let dst = root.join("instance").join("snapshot.luks");
@@ -382,44 +396,226 @@ fn timed_staging_reports_every_phase_and_matches_untimed_result() {
     std::fs::write(&dst, b"stale-and-longer-content").unwrap();
 
     let mut timings = StageTimings::default();
-    stage_disk_file_contained_timed(&root, &src, &dst, &mut timings).unwrap();
+    stage_disk_file_contained_for_restore(&root, &src, &dst, &mut timings).unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+    // Copied, never consumed: the checkpoint outlives the restore.
+    assert_eq!(std::fs::read(&src).unwrap(), b"sealed-bytes");
     assert!(timings.succeeded);
-    assert!(timings.copy.is_some(), "{timings:?}");
-    assert!(timings.fsync.is_some(), "{timings:?}");
-    assert!(timings.rename.is_some(), "{timings:?}");
     assert!(
-        timings.old_inode_release.is_some(),
-        "replacing an existing file must time the old inode's release: {timings:?}"
+        timings.copy.is_some() && timings.rename.is_some(),
+        "{timings:?}"
+    );
+    assert_eq!(
+        timings.fsync.is_some(),
+        !timings.reflinked,
+        "only a byte copy is fsynced: {timings:?}"
+    );
+    assert!(timings.trash.is_some(), "{timings:?}");
+    assert_eq!(
+        timings.old_inode_release, None,
+        "the replaced inode is left to the reaper: {timings:?}"
+    );
+
+    // The replaced file waits, intact, in a private trash directory, and no
+    // temp is left behind.
+    let trash = trash_of(&root);
+    let trashed = names_in(&trash);
+    assert_eq!(trashed.len(), 1, "{trashed:?}");
+    assert!(
+        trashed[0].starts_with("snapshot.luks.replaced."),
+        "{trashed:?}"
+    );
+    assert!(!trashed[0].ends_with(".luks"), "{trashed:?}");
+    assert_eq!(
+        std::fs::read(trash.join(&trashed[0])).unwrap(),
+        b"stale-and-longer-content"
+    );
+    assert_eq!(
+        std::fs::metadata(&trash).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        names_in(&root.join("instance")),
+        [crate::stage_trash::TRASH_DIR, "snapshot.luks"]
     );
 }
 
 #[test]
-fn timed_staging_without_a_previous_file_skips_old_inode_release() {
+fn restore_staging_without_a_previous_file_trashes_nothing() {
     let (_tmp, root) = setup();
     let src = root.join("snapshot").join("snapshot.luks");
     let dst = root.join("instance").join("snapshot.luks");
     std::fs::write(&src, b"sealed-bytes").unwrap();
 
     let mut timings = StageTimings::default();
-    stage_file_contained_timed(&root, &src, &dst, &mut timings).unwrap();
+    stage_file_contained_for_restore(&root, &src, &dst, &mut timings).unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
     assert!(timings.succeeded);
     assert!(timings.rename.is_some(), "{timings:?}");
+    assert_eq!(timings.trash, None, "{timings:?}");
     assert_eq!(timings.old_inode_release, None, "{timings:?}");
     assert_eq!(timings.replaced_extents, None, "{timings:?}");
+    assert_eq!(names_in(&root.join("instance")), ["snapshot.luks"]);
 }
 
 #[test]
-fn timed_staging_leaves_later_phases_unset_on_failure() {
+fn restore_staging_refuses_an_untrusted_trash_and_deletes_inline() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep"), b"host").unwrap();
+    for planted in ["symlink", "file", "open_directory"] {
+        let (_tmp, root) = setup();
+        let src = root.join("snapshot").join("cow.luks");
+        let dst = root.join("instance").join("cow.luks");
+        std::fs::write(&src, b"new-cow").unwrap();
+        std::fs::write(&dst, b"old-cow").unwrap();
+        let trash = trash_of(&root);
+        match planted {
+            "symlink" => symlink(outside.path(), &trash).unwrap(),
+            "file" => std::fs::write(&trash, b"not a directory").unwrap(),
+            _ => {
+                std::fs::create_dir(&trash).unwrap();
+                std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o777)).unwrap();
+            }
+        }
+
+        let mut timings = StageTimings::default();
+        stage_disk_file_contained_for_restore(&root, &src, &dst, &mut timings).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-cow", "{planted}");
+        assert!(timings.trash.is_some(), "{planted}: {timings:?}");
+        assert!(
+            timings.old_inode_release.is_some(),
+            "{planted}: a refused trash deletes the replaced file inline: {timings:?}"
+        );
+        // Nothing moved through the planted entry, and no temp is left.
+        assert_eq!(names_in(outside.path()), ["keep"], "{planted}");
+        if planted == "open_directory" {
+            assert!(names_in(&trash).is_empty(), "{planted}");
+        }
+        assert_eq!(
+            names_in(&root.join("instance")),
+            [crate::stage_trash::TRASH_DIR, "cow.luks"],
+            "{planted}"
+        );
+    }
+}
+
+#[test]
+fn restore_staging_keeps_the_containment_checks() {
+    let (_tmp, root) = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret");
+    std::fs::write(&secret, b"host-secret").unwrap();
+    let dst = root.join("instance").join("cow.luks");
+    std::fs::write(&dst, b"old-cow").unwrap();
+
+    let linked = root.join("snapshot").join("symlinked.luks");
+    symlink(&secret, &linked).unwrap();
+    let mut timings = StageTimings::default();
+    assert_escape(
+        stage_disk_file_contained_for_restore(&root, &linked, &dst, &mut timings),
+        "symlinked restore source",
+    );
+    let hard = root.join("snapshot").join("hard.luks");
+    let alias = root.join("snapshot").join("alias.luks");
+    std::fs::write(&hard, b"aliased").unwrap();
+    std::fs::hard_link(&hard, &alias).unwrap();
+    assert_escape(
+        stage_disk_file_contained_for_restore(&root, &hard, &dst, &mut timings),
+        "hard-linked restore source",
+    );
+    let escaping = outside.path().join("cow.luks");
+    std::fs::write(&escaping, b"outside").unwrap();
+    assert_escape(
+        stage_disk_file_contained_for_restore(&root, &escaping, &dst, &mut timings),
+        "restore source outside the root",
+    );
+
+    // Every refusal leaves the destination as it was, with nothing trashed.
+    assert_eq!(std::fs::read(&dst).unwrap(), b"old-cow");
+    assert_eq!(names_in(&root.join("instance")), ["cow.luks"]);
+}
+
+#[test]
+fn failed_restore_staging_leaves_the_destination_in_place() {
     let (_tmp, root) = setup();
     let src = root.join("snapshot").join("empty.luks");
     let dst = root.join("instance").join("empty.luks");
     std::fs::write(&src, b"").unwrap();
+    std::fs::write(&dst, b"old-cow").unwrap();
 
     let mut timings = StageTimings::default();
-    stage_disk_file_contained_timed(&root, &src, &dst, &mut timings).unwrap_err();
+    stage_disk_file_contained_for_restore(&root, &src, &dst, &mut timings).unwrap_err();
     assert!(!timings.succeeded);
     assert_eq!(timings.rename, None, "{timings:?}");
-    assert!(!dst.exists());
+    assert_eq!(timings.trash, None, "{timings:?}");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"old-cow");
+    assert_eq!(names_in(&root.join("instance")), ["empty.luks"]);
+}
+
+#[test]
+fn plain_staging_still_renames_over_and_trashes_nothing() {
+    let (_tmp, root) = setup();
+    let src = root.join("snapshot").join("snapshot.luks");
+    let dst = root.join("instance").join("snapshot.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+    std::fs::write(&dst, b"stale").unwrap();
+
+    stage_disk_file_contained(&root, &src, &dst).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+    assert_eq!(names_in(&root.join("instance")), ["snapshot.luks"]);
+}
+
+/// On btrfs, restore staging reflinks, skips the fsync and trashes the
+/// replaced backing. Opt in with `SPACE_NOCOW_TEST_BTRFS_DIR`, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn btrfs_restore_staging_reflinks_without_fsync_and_trashes() {
+    use rustix::fs::fstatfs;
+
+    let Some(btrfs) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var_os("SPACE_CI_REQUIRE_TEST_DEPS").is_none(),
+            "CI must provide the disposable NoCoW btrfs fixture"
+        );
+        eprintln!("not opted in: set SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs directory");
+        return;
+    };
+    let tmp = tempfile::tempdir_in(btrfs).unwrap();
+    assert_eq!(
+        fstatfs(File::open(tmp.path()).unwrap()).unwrap().f_type,
+        libc::BTRFS_SUPER_MAGIC
+    );
+    let root = tmp.path().join("sandbox");
+    std::fs::create_dir_all(root.join("instance")).unwrap();
+    std::fs::create_dir_all(root.join("snapshot")).unwrap();
+    let src = root.join("snapshot").join("cow.luks");
+    let dst = root.join("instance").join("cow.luks");
+    // Many small writes with gaps between, for a source with many extents.
+    let source = File::create(&src).unwrap();
+    for block in 0..256u64 {
+        source
+            .write_all_at(b"extent", block * 2 * 1024 * 1024)
+            .unwrap();
+    }
+    source.sync_all().unwrap();
+    std::fs::write(&dst, b"old-cow").unwrap();
+
+    let mut timings = StageTimings::default();
+    stage_disk_file_contained_for_restore(&root, &src, &dst, &mut timings).unwrap();
+    assert!(timings.reflinked, "{timings:?}");
+    assert_eq!(timings.fsync, None, "{timings:?}");
+    assert!(timings.trash.is_some(), "{timings:?}");
+    assert_eq!(timings.old_inode_release, None, "{timings:?}");
+    assert!(
+        timings.source_extents.is_some_and(|extents| extents >= 256),
+        "{timings:?}"
+    );
+    assert_eq!(
+        std::fs::read(&dst).unwrap(),
+        std::fs::read(&src).unwrap(),
+        "the clone matches its source"
+    );
+    assert_eq!(names_in(&trash_of(&root)).len(), 1);
 }

@@ -408,6 +408,9 @@ metric_vocabulary!(
         /// Staging: dropping the last reference to the replaced inode, where
         /// the kernel evicts it and frees its extents.
         StageOldInodeRelease => "stage_old_inode_release",
+        /// Staging: renaming the replaced inode into the instance's trash
+        /// directory, so its eviction runs later in the background reaper.
+        StageTrash => "stage_trash",
         /// Tearing down a partial stack left by an earlier attempt.
         StaleRelease => "stale_release",
         /// Attaching the origin loop device.
@@ -540,5 +543,28 @@ pub fn device_prepare_stage_extents(
         "node_mgr.device_prepare.stage_extents",
         f64::from(extents),
         &[tag("method", method), tag("file", file)],
+    );
+}
+
+metric_vocabulary!(
+    /// How the background reaper's delete of one trashed staging file ended.
+    StageTrashReapOutcome {
+        Succeeded => "succeeded",
+        /// Already gone: the sandbox's instance was deleted, or another
+        /// reaper pass got there first.
+        Absent => "absent",
+        Failed => "failed",
+    }
+);
+
+/// `node_mgr.stage_trash.reap_ms`: wall time of the background unlink of
+/// one file that restore staging moved into an instance's trash directory.
+/// This is where the replaced inode is evicted and its extents freed, off
+/// the prepare's critical path. Tagged by `outcome`.
+pub fn stage_trash_reap(outcome: StageTrashReapOutcome, duration_ms: f64) {
+    timing_ms(
+        "node_mgr.stage_trash.reap_ms",
+        duration_ms,
+        &[tag("outcome", outcome)],
     );
 }
