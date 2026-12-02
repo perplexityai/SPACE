@@ -191,6 +191,7 @@ _DURATION_SECONDS = {
         "native.v2_undrain_mid_suspend": 79,
         "native.v2_undrain_unseals_the_worker": 114,
         "native.v2_undrain_with_the_controller_down": 47,
+        "native.v2_wake_restores_from_a_deleted_source_node": 900,
         "native_concurrency.command_idempotency": 4,
         "native_concurrency.create_idempotency": 4,
         "native_concurrency.independent_commands": 4,

@@ -124,6 +124,7 @@ from space_smoke.capabilities import (
 from space_smoke.credmgr_socket import exchange_token, relay_argv
 from space_smoke.drain_v2_stale_state import (
     ABANDONED_RESTORE_RETIREMENT_ENV,
+    RESTORE_SOURCE_HARD_PIN_ENV,
     SANDBOX_MANAGER_ENV_KEYS,
     SANDBOX_MANAGER_ENV_VALUES,
 )
@@ -7660,6 +7661,26 @@ ON CONFLICT (key_hash) DO NOTHING;
             ABANDONED_RESTORE_RETIREMENT_ENV, ("api", "controller", "internal-api"), value,
             "an abandoned-restore retirement env write",
         )
+
+    def restore_source_hard_pin(self) -> dict[str, dict[str, Any]]:
+        """`RESTORE_SOURCE_HARD_PIN_ENV` as each process that renders sandbox
+        pods runs it: the API's substrate in the public, admin and internal
+        API, and the controller's warm pool."""
+
+        return self._reader_env_readings(RESTORE_SOURCE_HARD_PIN_ENV, self._pod_renderers())
+
+    def set_restore_source_hard_pin(self, value: str | None) -> None:
+        """`RESTORE_SOURCE_HARD_PIN_ENV` at `value` on every process that
+        renders sandbox pods, together, under the caller's live controller
+        and public-API mutation Leases; awaits every rollout."""
+
+        self._set_reader_env(
+            RESTORE_SOURCE_HARD_PIN_ENV, self._pod_renderers(), value, "a restore-source hard-pin env write"
+        )
+
+    def _pod_renderers(self) -> tuple[str, ...]:
+        admin = ("admin-api",) if self._admin_api_deployment() is not None else ()
+        return ("api", *admin, "controller", "internal-api")
 
     def _reader_env_readings(self, key: str, targets: Sequence[str]) -> dict[str, dict[str, Any]]:
         resolve = {

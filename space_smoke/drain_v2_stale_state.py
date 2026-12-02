@@ -17,7 +17,9 @@ decision, and judge that decision:
   and once the node is gone a wake restores the sandbox from the remote copy;
 - a pin with no artifact row and no bytes doesn't hold it, nor does an
   uploaded capture whose stamp on the node lags; bytes with no artifact row,
-  and an unpinned only copy, hold it until they are gone or durable.
+  and an unpinned only copy, hold it until they are gone or durable;
+- with the restore-source hard pin on, a sandbox whose exact source names a
+  drained and deleted node wakes on another node without stranding.
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at
@@ -75,6 +77,9 @@ NODE_CLEANUP_SWITCH_PRESENT = False
 # node it failed on: read by the API, the cluster-controller and the
 # internal API, each on its own; unset is off, and Kind's charts set none.
 ABANDONED_RESTORE_RETIREMENT_ENV = "SPACE_ABANDONED_RESTORE_RETIREMENT_ENABLED"
+# Whether a portable restore that knows its source node renders a required
+# node-affinity shortlist naming it; read wherever sandbox pods are rendered.
+RESTORE_SOURCE_HARD_PIN_ENV = "SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN"
 # What a wake after a drain terminated the node a failed restore left a
 # remnant on should find, once the node's row is gone: the target the fix
 # sets, not any branch's behaviour today. The sandbox is placed on no node
@@ -960,6 +965,14 @@ class StaleState:
             self._control.abandoned_restore_retirement, self._control.set_abandoned_restore_retirement,
         )
 
+    def hard_pin(self, enabled: bool) -> AbstractContextManager[None]:
+        """Run the body with the restore-source hard pin `enabled` on every
+        process that renders sandbox pods, or as Kind runs it (unset is off)."""
+
+        return self._reader_setting(
+            "hard_pin", enabled, self._control.restore_source_hard_pin, self._control.set_restore_source_hard_pin
+        )
+
     @contextmanager
     def _reader_setting(
         self,
@@ -992,6 +1005,12 @@ class StaleState:
         finally:
             restore.release()
             lease.release()
+
+    def expect_hard_pin(self, enabled: bool) -> dict[str, dict[str, Any]]:
+        """Every pod renderer's Deployment and running pods agree with
+        `enabled`; readers that disagree end the run inconclusive."""
+
+        return self._expect_reader_setting("hard_pin", enabled, self._control.restore_source_hard_pin())
 
     def expect_retirement(self, enabled: bool) -> dict[str, dict[str, Any]]:
         """Each reader's Deployment and running pods agree with `enabled`: on

@@ -3295,6 +3295,17 @@ class DrainV2Assertions:
         self._fixture.verify(status in (200, 202), ":terminate of a drained v2 node was refused", status=status)
         return labels, provider_id, replacement
 
+    def terminate_leaving_the_worker_gone(self, *, timeout: float = 600) -> Callable[[], None]:
+        """`terminate`, but the worker stays gone once the drain has deleted
+        its node row: its machine stopped and its Kubernetes Node deleted.
+        Returns what brings it back as a same-name replacement; cleanup does
+        if nothing calls it."""
+
+        labels, provider_id, replacement = self._terminate_and_dispatch()
+        restart = self._stop_then_arm_replacement(labels, provider_id)
+        self._expect_row_deleted_without_tombstone(timeout=timeout)
+        return lambda: self._come_back(restart, replacement, timeout=timeout)
+
     def finish_fenced_terminate(self, *, timeout: float = 600) -> None:
         """A drain that fenced the worker when a run said it must not: play
         the cloud's part to the end (`finish_terminate`), so the worker comes

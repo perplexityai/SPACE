@@ -2435,6 +2435,18 @@ class DrainV2StaleStateControl(DrainV2Control, Protocol):
         every rollout."""
         ...
 
+    def restore_source_hard_pin(self) -> dict[str, dict[str, Any]]:
+        """The restore-source hard-pin env as each process that renders
+        sandbox pods runs it: per Deployment, its template's literal and each
+        running pod's."""
+        ...
+
+    def set_restore_source_hard_pin(self, value: str | None) -> None:
+        """Set it (None unsets) on all of them together, under the caller's
+        live controller and public-API mutation Leases, and await every
+        rollout."""
+        ...
+
     def sandbox_manager_log(
         self,
         sandbox_id: str,
