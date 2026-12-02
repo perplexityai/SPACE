@@ -101,7 +101,6 @@ pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-durations = { workspace = true, features = ["serde"] }
 pplx-space-execution-catalog = { workspace = true }
-pplx-space-credmgr-client = { workspace = true }
 pplx-space-credential-injection = { workspace = true }
 pplx-space-credential-injection-store = { workspace = true }
 pplx-space-ecw-credential = { workspace = true }
@@ -127,7 +126,6 @@ pplx-space-node-registration-store = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true }
 pplx-space-data-plane-session-store = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
-pplx-space-direct-store = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
@@ -186,6 +184,7 @@ jsonschema = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls", "test-support"] }
 pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-direct-store = { workspace = true }
 pplx-space-federated-grant-store = { workspace = true }
 pplx-space-federated-identity = { workspace = true }
 pplx-space-sandbox-admission-store = { workspace = true, features = ["test-support"] }

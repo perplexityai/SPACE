@@ -501,7 +501,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
         // allocation. That activation boots with that allocation is asserted
         // beside the adapter, in
         // `activation_cpu_is_the_stored_allocation_after_a_live_cpu_update`
-        // (`controllers/substrate/direct/tests.rs`).
+        // (`crates/l40_api/substrate/direct/src/tests.rs`).
         assert_eq!(sandbox_record(pool, sandbox_id).await?.vcpu, Some(8));
         if quota == 2 {
             substrate

@@ -597,12 +597,13 @@ pub async fn snapshot_storage_placed_on(
 /// wrong certifies a census for the node whose disk holds the artifact. The
 /// two columns can only disagree in one direction: the receipt upsert moves
 /// `current_node_id` to a different node only when `sandboxes.active_node_id`
-/// already names it (`substrate/direct/src/lib.rs:700-706`), and
+/// already names it
+/// (`crates/l30_storage/direct/store/src/route_identities.rs:144-152`), and
 /// the restore path writes route and placement in one transaction that rolls
 /// back unless the placement update matches
-/// (`direct.rs:806-813`). So on a disagreement `active_node_id` is the later
-/// writer, and preferring the route would read a sandbox still resident here
-/// as departed.
+/// (`crates/l40_api/substrate/direct/src/lib.rs:1343-1363`). So on a
+/// disagreement `active_node_id` is the later writer, and preferring the route
+/// would read a sandbox still resident here as departed.
 ///
 /// **What is shared with the drain, and what is not.** The durability
 /// fragment — `artifact_has_durable_copy` — comes from

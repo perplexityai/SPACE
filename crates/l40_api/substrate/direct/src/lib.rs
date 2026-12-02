@@ -42,20 +42,21 @@
 //! - Warm-pool claims adopt node-side, so `label_adopted_execution` has no
 //!   pod to label and answers `Labeled`.
 //! - Create, pool-adoption and restore candidates evaluate the environment
-//!   placement gate (`environment_placement.rs`) for bound work, by mode:
-//!   off ignores it, shadow counts and logs the candidates it would refuse,
-//!   and on leaves them out and lets the environment match stand in for the
-//!   state-format major-version check, the legacy runtime and guest
-//!   projections, and for creates and pool adoption the legacy kernel check.
-//!   Those checks survive, for unbound work and while the gate isn't on: the
-//!   format check in the cached-ready and last-known create candidates and
-//!   the source and remote restore candidates, the projections in every
-//!   candidate statement, the kernel check in the two create statements and
-//!   the pool statement. Other recorded components are checked in every mode.
-//!   The two create statements are filtered in Rust, so when on refuses every
-//!   holder a create that may pull (it names a build and needs neither a base
-//!   snapshot nor a pool) goes on to pull-on-create; one no holder was refused
-//!   for fails as off.
+//!   placement gate
+//!   (`crates/l40_api/substrate/core/src/environment_placement.rs`) for bound
+//!   work, by mode: off ignores it, shadow counts and logs the candidates it
+//!   would refuse, and on leaves them out and lets the environment match
+//!   stand in for the state-format major-version check, the legacy runtime
+//!   and guest projections, and for creates and pool adoption the legacy
+//!   kernel check. Those checks survive, for unbound work and while the gate
+//!   isn't on: the format check in the cached-ready and last-known create
+//!   candidates and the source and remote restore candidates, the projections
+//!   in every candidate statement, the kernel check in the two create
+//!   statements and the pool statement. Other recorded components are checked
+//!   in every mode. The two create statements are filtered in Rust, so when
+//!   on refuses every holder a create that may pull (it names a build and
+//!   needs neither a base snapshot nor a pool) goes on to pull-on-create; one
+//!   no holder was refused for fails as off.
 //! - With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on
 //!   ([`pplx_space_substrate::ActivationClientAttribution`], read in
 //!   `Substrate::from_env_with_lifecycle`), a create records its activating
@@ -79,7 +80,8 @@
 //! - No-ops returning `None` or nothing: `list_inventory_nodes` (Postgres is
 //!   the inventory), `retire_fence_mismatch` and `observe_pod_identities`.
 //! - Direct-only: the node registry and the template pull and delete routes in
-//!   `routes/admin/node_maintenance.rs` (501 on Kubernetes).
+//!   `crates/l40_api/api/src/routes/admin/node_maintenance.rs` (501 on
+//!   Kubernetes).
 //!
 //! # Gaps
 //!
