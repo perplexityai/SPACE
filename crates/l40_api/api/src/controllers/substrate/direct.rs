@@ -625,6 +625,10 @@ fn direct_restore_start_request(
             .as_ref()
             .and_then(|_| candidate.source_node_id.map(|node_id| node_id.to_string())),
     );
+    request.suspend_restore_storage_class = candidate
+        .storage_uri
+        .as_deref()
+        .map(super::restore_storage_class);
     request.route_identity = route_identity;
     request.vcpu = vcpu;
     request
