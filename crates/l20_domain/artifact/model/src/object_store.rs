@@ -503,6 +503,40 @@ pub fn parse_snapshot_object_key(object_key: &str) -> Option<SnapshotObjectKeyPa
     })
 }
 
+/// The suspend-snapshot attempt a sandbox's restore source names: the
+/// `snapshot_id` of a storage URI `uri` whose key prefix ends in exactly the
+/// canonical attempt directory
+/// `<key_prefix>/suspend_snapshots/<shard>/<sandbox_id>/<snapshot_id>`
+/// ([`snapshot_attempt_key_prefix`]), for `sandbox_id`'s own row.
+///
+/// `None` unless every part is canonical: `uri` parses as a [`StorageUri`]
+/// (its `region` included); no segment is empty; `<shard>` is two lowercase
+/// hex digits and is `sandbox_id`'s own [`snapshot_shard`]; `<sandbox_id>` is
+/// `sandbox_id` in its canonical text; `<snapshot_id>` is a UUID in its
+/// canonical text; and nothing follows it. A legacy unsharded path, another
+/// sandbox's attempt, a file key, or a URI that is only similar names no
+/// attempt of this row, and a caller fails closed on `None`.
+pub fn canonical_suspend_snapshot_id(
+    uri: &str,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> Option<pplx_space_snapshot_model::SnapshotId> {
+    let parsed = StorageUri::parse(uri).ok()?;
+    let segments: Vec<&str> = parsed.key_prefix.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let [.., segment, shard, sandbox, snapshot] = segments.as_slice() else {
+        return None;
+    };
+    let sandbox_text = sandbox_id.to_string();
+    let snapshot_id: pplx_space_snapshot_model::SnapshotId = snapshot.parse().ok()?;
+    (*segment == SUSPEND_SNAPSHOT_KEY_SEGMENT
+        && *shard == format!("{:02x}", snapshot_shard(&sandbox_text))
+        && *sandbox == sandbox_text
+        && *snapshot == snapshot_id.to_string())
+    .then_some(snapshot_id)
+}
+
 /// Parsed shape of a self-describing object-store connection string —
 /// the value stored in `template_releases.storage_connection_string`
 /// and returned by `ClusterApi.FindTemplateRelease`.

@@ -407,3 +407,129 @@ fn twin_metadata_key_is_beside_the_shared_one_and_round_trips() {
         );
     }
 }
+
+/// A restore source names this row's suspend-snapshot attempt only in the
+/// canonical sharded layout, for the row's own sandbox, with a UUID attempt
+/// id and nothing after it; every other shape names none.
+#[test]
+fn a_canonical_suspend_snapshot_id_is_read_only_from_this_rows_attempt_directory() {
+    // A sandbox whose shard has a hex letter, so its uppercase form differs.
+    let sandbox: pplx_space_sandbox_model::SandboxId = (0..=0xffu8)
+        .map(|n| format!("019e3e2d-7038-7c40-b8fa-b226d6a702{n:02x}"))
+        .find(|id| {
+            format!("{:02x}", snapshot_shard(id)).contains(|c: char| c.is_ascii_alphabetic())
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let other: pplx_space_sandbox_model::SandboxId =
+        "019e3e2d-7038-7c40-b8fa-b226d6a70300".parse().unwrap();
+    let snapshot = "019e3e2d-9001-7c40-b8fa-b226d6a702c3";
+    let shard = format!("{:02x}", snapshot_shard(&sandbox.to_string()));
+    let wrong_shard = format!("{:02x}", (snapshot_shard(&sandbox.to_string()) + 1) % 64);
+    let attempt = |prefix: &str, query: &str| {
+        format!(
+            "s3://test-bucket/{}?{query}",
+            snapshot_attempt_key_prefix(prefix, &sandbox.to_string(), snapshot)
+        )
+    };
+    let named = Some(
+        snapshot
+            .parse::<pplx_space_snapshot_model::SnapshotId>()
+            .unwrap(),
+    );
+
+    for (shape, uri) in [
+        (
+            "with a key prefix",
+            attempt("clusters/test-cluster", "region=us-east-1"),
+        ),
+        (
+            "without a key prefix, with more query",
+            attempt(
+                "",
+                "region=us-east-1&endpoint=http://object-store:8333&path_style=true",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            canonical_suspend_snapshot_id(&uri, sandbox),
+            named,
+            "{shape}"
+        );
+    }
+
+    let none = [
+        (
+            "another sandbox's attempt",
+            attempt("", "region=us-east-1"),
+            other,
+        ),
+        (
+            "a snapshot id that isn't a UUID",
+            format!("s3://test-bucket/suspend_snapshots/{shard}/{sandbox}/snap-1?region=us-east-1"),
+            sandbox,
+        ),
+        (
+            "a snapshot id that isn't canonical text",
+            format!(
+                "s3://test-bucket/suspend_snapshots/{shard}/{sandbox}/{}?region=us-east-1",
+                snapshot.to_uppercase()
+            ),
+            sandbox,
+        ),
+        (
+            "a legacy unsharded path",
+            format!("s3://test-bucket/suspend_snapshots/{sandbox}/{snapshot}?region=us-east-1"),
+            sandbox,
+        ),
+        (
+            "another sandbox's shard",
+            format!(
+                "s3://test-bucket/suspend_snapshots/{wrong_shard}/{sandbox}/{snapshot}?region=us-east-1"
+            ),
+            sandbox,
+        ),
+        (
+            "an uppercase shard",
+            format!(
+                "s3://test-bucket/suspend_snapshots/{}/{sandbox}/{snapshot}?region=us-east-1",
+                shard.to_uppercase()
+            ),
+            sandbox,
+        ),
+        (
+            "a trailing segment",
+            format!(
+                "s3://test-bucket/suspend_snapshots/{shard}/{sandbox}/{snapshot}/memfile?region=us-east-1"
+            ),
+            sandbox,
+        ),
+        (
+            "an empty segment",
+            format!(
+                "s3://test-bucket/suspend_snapshots/{shard}//{sandbox}/{snapshot}?region=us-east-1"
+            ),
+            sandbox,
+        ),
+        (
+            "another layout",
+            format!("s3://test-bucket/templates/{shard}/{sandbox}/{snapshot}?region=us-east-1"),
+            sandbox,
+        ),
+        (
+            "no region",
+            attempt("", "").trim_end_matches('?').to_owned(),
+            sandbox,
+        ),
+        ("an empty URI", String::new(), sandbox),
+        ("not a storage URI", "not a uri".to_owned(), sandbox),
+    ];
+    for (shape, uri, row) in none {
+        assert_eq!(
+            canonical_suspend_snapshot_id(&uri, row),
+            None,
+            "{shape}: {uri}"
+        );
+    }
+}
