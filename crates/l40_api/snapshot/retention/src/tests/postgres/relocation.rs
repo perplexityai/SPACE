@@ -65,6 +65,56 @@ async fn replace(pool: &PgPool, request: &LocationReplace) -> TestResult<Locatio
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn replacement_preserves_attached_descendants_and_aliases() -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (request, artifact) = suspended_with_snapshot(&db.pool).await?;
+    let child_owner = insert_suspended_sandbox(&db.pool).await?;
+    let child = SnapshotId::new();
+    insert_snapshot_as(
+        &db.pool,
+        child_owner,
+        child,
+        "full",
+        "creating",
+        0,
+        Some(artifact),
+    )
+    .await?;
+    let (prefix, _) = request.old.1.split_once('?').ok_or("missing region")?;
+    for suffix in ["/fork/child", "/"] {
+        sqlx::query(sql!(
+            "UPDATE snapshot_storage_locations SET storage_connection_string = $2
+             WHERE snapshot_id = $1"
+        ))
+        .bind(child)
+        .bind(format!(
+            "{prefix}{suffix}?path_style=false&region=us-east-1"
+        ))
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            replace(&db.pool, &request).await?,
+            LocationReplaceOutcome::Busy("another attached location shares the old prefix")
+        );
+        assert_eq!(
+            live_location(&db.pool, request.snapshot_id).await?,
+            Some(request.old.clone())
+        );
+    }
+    sqlx::query(sql!(
+        "DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1"
+    ))
+    .bind(child)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        replace(&db.pool, &request).await?,
+        LocationReplaceOutcome::Replaced
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn replacement_orphans_the_old_location_and_the_next_wake_reads_the_new_one() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

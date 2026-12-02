@@ -21,6 +21,7 @@ use pplx_space_snapshot_store::location_replace::{is_newest_ready_suspend, repla
 use pplx_space_snapshot_store::retention::{
     lock_sandbox_snapshot_state, lock_usable_storage_location,
 };
+use pplx_space_snapshot_store::storage_location::has_attached_prefix_conflict;
 use uuid::Uuid;
 
 /// A replacement of one snapshot's live storage location (id, route).
@@ -36,7 +37,7 @@ pub struct LocationReplace {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocationReplaceOutcome {
     Replaced,
-    /// The sandbox is busy (not idle, or a fork reads it); retry later.
+    /// The sandbox is busy or another location still depends on the prefix.
     Busy(&'static str),
     /// The replacement can never apply as requested.
     Ineligible(&'static str),
@@ -80,7 +81,13 @@ where
             && (live.id, live.storage_connection_string.as_str()) == (req.old.0, &req.old.1)
     });
     let (old, new) = ((req.old.0, &*req.old.1), (req.new.0, &*req.new.1));
-    if !unchanged || !replace_location(tx, req.snapshot_id, old, new).await? {
+    if !unchanged {
+        return Ok(Ineligible("live location is not the unencrypted old one"));
+    }
+    if has_attached_prefix_conflict(&mut *tx, old.0, old.1).await? {
+        return Ok(Busy("another attached location shares the old prefix"));
+    }
+    if !replace_location(tx, req.snapshot_id, old, new).await? {
         return Ok(Ineligible("live location is not the unencrypted old one"));
     }
     Ok(Replaced)
