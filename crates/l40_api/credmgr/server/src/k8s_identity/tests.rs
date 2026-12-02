@@ -62,26 +62,20 @@ fn test_config() -> K8sAuthConfig {
 }
 
 fn test_reviewer(config: K8sAuthConfig, client: kube::Client) -> CredmgrTokenReviewer {
-    let review_limiter = Arc::new(tokio::sync::Semaphore::new(config.max_inflight_reviews));
-    let rate_limiter = Arc::new(ReviewRateLimiter::new(config.review_rate_per_sec));
     let (pods, mut writer) = reflector::store();
     writer.apply_watcher_event(&watcher::Event::Init);
     writer.apply_watcher_event(&watcher::Event::InitApply(pod()));
     writer.apply_watcher_event(&watcher::Event::InitDone);
-    CredmgrTokenReviewer {
-        reviews: kube::Api::all(client),
-        config: Arc::new(config),
-        cache: Arc::new(Mutex::new(HashMap::new())),
-        in_flight: Arc::new(Mutex::new(HashMap::new())),
-        review_limiter,
-        rate_limiter,
+    CredmgrTokenReviewer::from_parts(
+        config,
+        kube::Api::all(client),
         pods,
-        database_pool: Db::from(
+        Db::from(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://localhost/unused")
                 .unwrap(),
         ),
-    }
+    )
 }
 
 fn status(audience: &str, username: &str) -> TokenReviewStatus {
@@ -409,6 +403,53 @@ async fn apiserver_outage_is_retryable_and_not_cached() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+fn rejected_status() -> TokenReviewStatus {
+    let mut rejected = status(
+        "space-credential-manager",
+        "system:serviceaccount:space:space-volume-manager",
+    );
+    rejected.authenticated = Some(false);
+    rejected
+}
+
+#[tokio::test]
+async fn rejected_token_is_negatively_cached() {
+    let (reviewer, calls) = reviewer_returning_status(test_config(), rejected_status());
+    let token = projected_token();
+
+    for _ in 0..2 {
+        let error = reviewer
+            .resolve_token_identity(&token, Some("10.0.0.2".parse().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn verdict_cache_holds_at_most_cache_max_entries() {
+    let mut config = test_config();
+    config.cache_max_entries = 1;
+    let (reviewer, calls) = reviewer_returning_status(config, rejected_status());
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let (first, second) = (jwt_with_exp(exp), jwt_with_exp(exp + 1));
+
+    for token in [&first, &second, &first] {
+        let error = reviewer
+            .resolve_token_identity(token, Some("10.0.0.2".parse().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    }
+    // The second token's verdict evicted the first's.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 fn jwt_with_exp(exp: u64) -> String {
     let header = general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
     let payload =
@@ -560,94 +601,6 @@ fn accepted_cache_expiry_uses_ttl_when_jwt_exp_is_later() {
     let token = jwt_with_exp(1_600);
     let expires_at = accepted_token_cache_expiry(&token, now, now_system, Duration::from_secs(30));
     assert_eq!(expires_at, now + Duration::from_secs(30));
-}
-
-#[test]
-fn rate_limiter_caps_burst_then_refills() {
-    let limiter = ReviewRateLimiter::new(10);
-    let start = Instant::now();
-    for _ in 0..10 {
-        assert!(limiter.try_acquire_at(start));
-    }
-    assert!(!limiter.try_acquire_at(start));
-    assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
-}
-
-#[test]
-fn rate_limiter_ignores_out_of_order_timestamps() {
-    let limiter = ReviewRateLimiter::new(5);
-    let t_old = Instant::now();
-    let t_new = t_old + Duration::from_secs(10);
-    for _ in 0..5 {
-        assert!(limiter.try_acquire_at(t_old));
-    }
-    let mut granted = 0;
-    for _ in 0..100 {
-        if limiter.try_acquire_at(t_old) {
-            granted += 1;
-        }
-        if limiter.try_acquire_at(t_new) {
-            granted += 1;
-        }
-    }
-    assert!(
-        granted <= 6,
-        "out-of-order timestamps minted extra tokens: granted {granted} (burst 5)"
-    );
-}
-
-#[test]
-fn cache_review_result_evicts_earliest_expiring_at_capacity() {
-    let now = Instant::now();
-    let earliest = TokenCacheKey {
-        token_digest: token_digest("first"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let later = TokenCacheKey {
-        token_digest: token_digest("second"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let inserted = TokenCacheKey {
-        token_digest: token_digest("third"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let mut cache = HashMap::from([
-        (
-            earliest.clone(),
-            CachedReview {
-                result: CachedReviewResult::Accepted {
-                    identity: test_identity(ClientService::ApiSvc),
-                },
-                expires_at: now + Duration::from_secs(5),
-            },
-        ),
-        (
-            later.clone(),
-            CachedReview {
-                result: CachedReviewResult::Accepted {
-                    identity: test_identity(ClientService::ApiSvc),
-                },
-                expires_at: now + Duration::from_secs(30),
-            },
-        ),
-    ]);
-
-    let (tag, evicted_capacity) = cache_review_result(
-        &mut cache,
-        inserted.clone(),
-        CachedReviewResult::Accepted {
-            identity: test_identity(ClientService::VolumeManager),
-        },
-        now + Duration::from_secs(20),
-        now,
-        2,
-    );
-
-    assert_eq!(tag, "insert_authenticated");
-    assert!(evicted_capacity);
-    assert!(!cache.contains_key(&earliest));
-    assert!(cache.contains_key(&later));
-    assert!(cache.contains_key(&inserted));
 }
 
 #[test]
