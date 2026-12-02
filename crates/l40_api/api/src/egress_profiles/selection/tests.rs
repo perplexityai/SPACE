@@ -1,7 +1,9 @@
 use super::*;
 
 /// Stands in for the caller's resolver step: the ECW resolvers, as
-/// `/32` CIDRs, when no destination already covers them.
+/// `/32` CIDRs, when no destination already covers them. api's
+/// `composition_with_the_ecw_resolvers_is_idempotent` repeats the resolver and
+/// idempotence checks below with the real step.
 fn dns_resolver_allows(mut allow: Vec<EgressDestinationV1>) -> Vec<EgressDestinationV1> {
     for resolver in ["8.8.8.8", "1.1.1.1"] {
         if !allow
@@ -217,6 +219,26 @@ fn selection_preserves_defaults_and_rejects_invalid_requests() {
     ] {
         assert!(configured.select(Some(header), true).is_err(), "{header}");
     }
+    // A malformed token fails before any name is looked up, and every name is
+    // looked up, not only the first.
+    for header in ["sensor", "+Sensor +missing"] {
+        assert!(
+            matches!(
+                configured.select(Some(header), true),
+                Err(EgressProfileSelectionError::InvalidRequest)
+            ),
+            "{header}"
+        );
+    }
+    for header in ["+missing", "+sensor +missing"] {
+        assert!(
+            matches!(
+                configured.select(Some(header), true),
+                Err(EgressProfileSelectionError::Unconfigured(name)) if name == "missing"
+            ),
+            "{header}"
+        );
+    }
 }
 
 #[test]
@@ -250,11 +272,26 @@ fn fork_selection_only_adds_profiles_to_the_source() {
     // Only names the source lacked are composed onto its saved policy.
     assert_eq!(names(&added), ["audit"]);
 
-    assert!(matches!(
-        configured.parse_fork_additions(Some("-baseline")),
-        Err(EgressProfileSelectionError::ForkRemoval)
-    ));
-    for header in ["", "audit", "+Audit", "+audit +audit", "+audit\t+sensor"] {
+    // A removal is rejected wherever it appears in the header.
+    for header in ["-baseline", "+audit -baseline"] {
+        assert!(
+            matches!(
+                configured.parse_fork_additions(Some(header)),
+                Err(EgressProfileSelectionError::ForkRemoval)
+            ),
+            "{header}"
+        );
+    }
+    // Every token's syntax is checked before the removal rule, so a removal
+    // followed by a malformed token is invalid syntax.
+    for header in [
+        "",
+        "audit",
+        "+Audit",
+        "+audit +audit",
+        "+audit\t+sensor",
+        "-baseline audit",
+    ] {
         assert!(
             matches!(
                 configured.parse_fork_additions(Some(header)),
@@ -270,6 +307,16 @@ fn fork_selection_only_adds_profiles_to_the_source() {
         configured.ensure_configured(&missing),
         Err(EgressProfileSelectionError::Unconfigured(name)) if name == "missing"
     ));
+    // Every name is checked, not only the first: here a configured name sorts
+    // first, and the first unconfigured one is reported.
+    let partly = configured
+        .parse_fork_additions(Some("+audit +missing +other"))
+        .unwrap();
+    assert!(matches!(
+        configured.ensure_configured(&partly),
+        Err(EgressProfileSelectionError::Unconfigured(name)) if name == "missing"
+    ));
+    assert_eq!(configured.resolve(&partly).unwrap_err().0, "missing");
 }
 
 #[test]
