@@ -2132,8 +2132,8 @@ impl FromStr for SandboxLifecycle {
 /// outside `SandboxLifecycle`. It matches the column's form exactly; a caller
 /// that accepts padded or mixed-case values normalizes first. The SQL list
 /// filters spell the same set as `lifecycle NOT IN ('deleted')`: in
-/// `pplx-space-api`, the native reads in `routes/public/sandboxes.rs` and the
-/// ECW list's candidate rows in `controllers/sandbox/org.rs`.
+/// `pplx-space-sandbox-store`, `direct/sandbox_listing.rs` and
+/// `direct/sandbox_listing/public.rs`.
 ///
 /// # Examples
 ///

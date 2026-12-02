@@ -164,7 +164,7 @@ impl TemplateBuildJobsStore {
     /// ClusterApi scopes release lookups by caller node and lets a registered
     /// builder resolve the base while this grant is fresh. The grant has to
     /// exist before dispatch because the API learns which builder takes the
-    /// job only from the response; [`Self::pin_base_grant`] then binds it to
+    /// job only from the response; `pin_base_grant` then binds it to
     /// that builder. Every submission gets its own row, so accepting one build
     /// never alters another build's authorization. Rows older than the longest
     /// validity ClusterApi honours are swept here, since nothing else observes

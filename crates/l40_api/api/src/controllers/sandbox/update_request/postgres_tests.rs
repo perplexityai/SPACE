@@ -7,8 +7,8 @@
 //! persists, so it needs a live runtime or a substrate mock — its column
 //! behaviour is covered at the store verb instead, and its vCPU allocation
 //! across a cold restart in the `kubernetes` submodule, against a simulated
-//! worker. `auto_lifecycle` and `network_policy` are untouched by this
-//! migration and keep their own SQL.
+//! worker. The `auto_lifecycle` and `network_policy` branches are not
+//! exercised here.
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};

@@ -23,8 +23,11 @@
 //! The releases themselves and their storage locations are
 //! `pplx-space-template-release-store`'s.
 //!
-//! Every verb is a free function, so it runs in the caller's transaction.
-//! Most take any executor. Some reads join other stores' tables, such as
+//! Every verb outside [`build_jobs_store`] is a free function, so it runs in
+//! the caller's transaction. [`build_jobs_store`]'s `TemplateBuildJobsStore`
+//! holds its own `Db`: its methods run on that pool, and
+//! `record_accepted_build` opens and commits a transaction of its own, so none
+//! of them joins a caller's transaction. Most free verbs take any executor. Some reads join other stores' tables, such as
 //! the admin template list's node inventory, the create's builder-reported
 //! auto-lifecycle default, and the node-facing policy reads' sandboxes,
 //! pool configs and releases. Only [`release_tags`]' verbs write another
