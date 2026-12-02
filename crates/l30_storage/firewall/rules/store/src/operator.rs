@@ -15,12 +15,16 @@
 //! after promotion so returns to canary, and is promoted again on the same
 //! done canary.
 //!
+//! Resume restarts the check of each issued item not yet done or failed, as
+//! if issued then: a pause stops its checks but not the clock its attempt
+//! deadline and proof run on. Only rounds asked after the resume prove it.
+//!
 //! Locks, in order: the rollout row, for update, which checks, issuance,
 //! claims and renewals take before any other row, so they serialize with
-//! these changes; then promotion's: the issued items and the canary node's
-//! assignment row, each shared, in the order the check takes them. Report
-//! acceptance shares only the assignment lock, and requeues and redrives write
-//! only in-flight items.
+//! these changes; then resume's restarted items, in node order, or
+//! promotion's: the issued items and the canary node's assignment row, each
+//! shared, in the order the check takes them. Report acceptance shares only
+//! the assignment lock, and requeues and redrives write only in-flight items.
 
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
@@ -106,8 +110,9 @@ pub async fn pause_rollout(
 }
 
 /// Resume a paused rollout: to rolling once more than one item has been
-/// issued, to canary otherwise. Never a promotion; it judges no outcome and
-/// retries nothing.
+/// issued, to canary otherwise, restarting the checks of issued items not yet
+/// done or failed. Never a promotion; it judges no outcome and retries
+/// nothing.
 pub async fn resume_rollout(
     db: &Db,
     rollout_id: RolloutId,
@@ -151,6 +156,29 @@ async fn resume(
     } else {
         HeaderPhase::Canary
     };
+    // Restamped rather than credited the paused time, which nothing records.
+    sqlx::query(sql!(
+        "WITH clock AS (SELECT clock_timestamp() AS reading),
+              restarted AS (
+                  SELECT node_id
+                  FROM firewall_rules_rollout_items
+                  WHERE rollout_id = $1
+                    AND issued_at IS NOT NULL
+                    AND phase IN ($2, $3)
+                  ORDER BY node_id
+                  FOR UPDATE)
+         UPDATE firewall_rules_rollout_items i
+         SET issued_at = greatest(i.issued_at, clock.reading)
+         FROM clock, restarted
+         WHERE i.rollout_id = $1
+           AND i.node_id = restarted.node_id"
+    ))
+    .bind(rollout_id)
+    .bind(ItemPhase::Pending.as_str())
+    .bind(ItemPhase::InFlight.as_str())
+    .execute((&mut *operating.tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     let generation = operating.write(phase).await?;
     Ok(PhaseChanged { phase, generation })
 }

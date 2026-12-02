@@ -58,6 +58,7 @@ pub(crate) async fn wake_one(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stamp {
     pub assignment_generation: u64,
+    /// When it was issued; a resume restarts it on an unproven item.
     pub issued_at: Timestamp,
     /// `None` only if a later writer unscheduled it.
     pub next_check_at: Option<Timestamp>,

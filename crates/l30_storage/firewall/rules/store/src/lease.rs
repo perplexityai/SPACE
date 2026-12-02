@@ -82,6 +82,8 @@ pub enum Work {
     /// says what was issued, not that the node received or enforces it.
     Check {
         assignment_generation: u64,
+        /// When it was issued, or the rollout last resumed while it was
+        /// unproven: when its check started.
         issued_at: Timestamp,
     },
 }

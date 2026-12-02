@@ -32,7 +32,8 @@ use crate::{
 pub struct CheckPolicy {
     /// How long after asking, waiting or retrying the check is next due.
     pub revisit_in: Duration,
-    /// Past this long after issuance, each re-ask charges an attempt.
+    /// Past this long after issuance, or the rollout's last resume, each
+    /// re-ask charges an attempt.
     pub attempt_deadline: Duration,
     /// Charged leases after which an unproven item fails; must match
     /// [`redrive_expired`](crate::redrive_expired)'s.
@@ -123,7 +124,8 @@ impl fmt::Display for Unproven {
 
 /// Ask, wait or write the outcome of `target`'s check; commits all but
 /// [`Check::NotDue`] and [`Check::Refused`]. Only a verdict from a round asked
-/// since issuance, under `proof_max_age` ago, counts.
+/// since issuance, or the rollout's last resume, under `proof_max_age` ago,
+/// counts.
 pub async fn check_target(
     conn: &mut PgConnection,
     target: &LeasedTarget,

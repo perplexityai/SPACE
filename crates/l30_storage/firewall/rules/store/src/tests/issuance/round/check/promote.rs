@@ -108,7 +108,8 @@ fn changed(phase: HeaderPhase, generation: u64) -> PhaseChanged {
 /// resume of canary or rolling, or one that reports a stale generation before
 /// the phase; a promotion that judges the canary's proof again, which nothing
 /// refreshes once the item is done, or that can't be repeated after a pause;
-/// and a change that drops the slot or keeps an earlier actor.
+/// a resume that restarts a done item's check; and a change that drops the
+/// slot or keeps an earlier actor.
 #[tokio::test(flavor = "current_thread")]
 async fn resume_never_promotes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -157,6 +158,15 @@ async fn resume_never_promotes() -> TestResult {
         resume(pool, rollout, g + 4).await?,
         changed(HeaderPhase::Canary, g + 5)
     );
+    // A done item's check isn't restarted.
+    let restamped = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT issued_at > now() - interval '1 day'
+         FROM firewall_rules_rollout_items WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_one(pool)
+    .await?;
+    assert!(!restamped);
     assert_eq!(
         promote(pool, rollout, g + 5).await?,
         changed(HeaderPhase::Rolling, g + 6)
@@ -410,5 +420,48 @@ async fn pause_and_promotion_serialize_on_the_header() -> TestResult {
         }
         set_phase(pool, rollout, "aborted").await?;
     }
+    Ok(())
+}
+
+/// Catches a resume that leaves the pause's time on an unproven item's
+/// attempt deadline: its last attempt would fail on the round that expired
+/// while paused, without asking again.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_restarts_an_unproven_check() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (rollout, target, _) = issued_target(pool, "canary").await?;
+    let node = target.node_id;
+    assert!(requeue(pool, &target, &RELEASE).await?);
+    let target = due(pool, rollout).await?;
+    let Check::Asked(asked) = checked(pool, &target).await? else {
+        panic!("the canary wasn't asked");
+    };
+    let g = generation(pool, rollout).await?;
+    pause(pool, rollout, g).await?;
+    // Paused past the deadline, with one attempt left.
+    age(pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;
+    age(pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET attempts = $2 WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind((MAX_ATTEMPTS - 1).cast_signed())
+    .execute(pool)
+    .await?;
+    resume(pool, rollout, g + 1).await?;
+
+    let target = due(pool, rollout).await?;
+    let check = checked(pool, &target).await?;
+    let Check::Asked(again) = check else {
+        panic!("the pause spent the last attempt: {check:?}");
+    };
+    assert_eq!(again.round, asked.round + 1);
+    assert_eq!(
+        schedule(pool, rollout, node).await?,
+        ("pending".to_owned(), (MAX_ATTEMPTS - 1).cast_signed(), true)
+    );
     Ok(())
 }
