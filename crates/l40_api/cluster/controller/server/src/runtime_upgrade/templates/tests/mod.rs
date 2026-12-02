@@ -16,6 +16,7 @@ use pplx_space_runtime_upgrade_campaign_store::{
 use pplx_space_template_manifest::TemplateMetadata;
 use pplx_space_template_release_store::test_support::MemoryReleaseObjects;
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 
 use super::super::{Drivers, Reconciler, ReconcilerConfig};
 use super::*;

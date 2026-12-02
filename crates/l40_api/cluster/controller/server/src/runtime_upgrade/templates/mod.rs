@@ -43,7 +43,6 @@ use pplx_space_template_release_store::{
     self as releases, InsertTwin, PartitionSelector, ReleaseObjects, ReleaseSubject,
     TwinMetadataTarget,
 };
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{CampaignDriver, Plan, ScanPlan, SubjectPage, TemplateStorageOrigins};
@@ -55,9 +54,9 @@ mod tests;
 
 /// Drives `templates` campaigns.
 pub struct TemplateDriver {
-    pool: PgPool,
+    pool: Db,
     /// For the credential-fenced storage-location sidecar.
-    credentials_pool: PgPool,
+    credentials_pool: Db,
     objects: Arc<dyn ReleaseObjects>,
     catalog: Catalog,
     /// Whether this cluster's pods boot the environment a twin is bound to:
@@ -113,15 +112,15 @@ impl TemplateDriver {
     /// ([`TemplateStorageOrigins::client`]).
     /// `workers` reads the substrate's workers (`Substrate::twin_worker_reader`).
     pub fn new(
-        pool: PgPool,
-        credentials_pool: PgPool,
+        pool: impl Into<Db>,
+        credentials_pool: impl Into<Db>,
         boots_twins: bool,
         workers: TwinWorkerReader,
         origins: TemplateStorageOrigins,
     ) -> Self {
         Self {
-            pool,
-            credentials_pool,
+            pool: pool.into(),
+            credentials_pool: credentials_pool.into(),
             objects: Arc::new(origins.client()),
             catalog: Catalog::Compiled,
             boots_twins,
@@ -131,10 +130,11 @@ impl TemplateDriver {
 
     #[cfg(test)]
     fn for_test(
-        pool: PgPool,
+        pool: impl Into<Db>,
         objects: Arc<dyn ReleaseObjects>,
         catalog: Vec<CompiledEnvironment>,
     ) -> Self {
+        let pool = pool.into();
         Self {
             credentials_pool: pool.clone(),
             pool,
@@ -549,7 +549,8 @@ impl TemplateDriver {
         })?;
         // The twin wins resolution as soon as it commits, so its manual pools
         // commit with it.
-        let mut tx = Db::from(self.pool.clone())
+        let mut tx = self
+            .pool
             .begin()
             .await
             .map_err(|error| MoveError::database("inserting the twin", error))?;

@@ -265,7 +265,7 @@ impl Reconciler {
                 .timed_postgres(
                     "insert-warming-slot",
                     WarmPoolStore::insert_warming_slot_tx(
-                        &mut *tx,
+                        &mut tx,
                         NewPoolSlot {
                             config_id: config.id,
                             template_release_id: config.template_release_id,

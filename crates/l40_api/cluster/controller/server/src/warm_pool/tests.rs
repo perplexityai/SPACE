@@ -195,7 +195,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         },
         node_store,
         store: WarmPoolStore::new(Db::from(postgres.clone())),
-        pool: postgres.clone(),
+        pool: Db::from(postgres.clone()),
         // Direct is only a placeholder: the tests using this never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(postgres))),
         namespace: "space".to_string(),
@@ -251,7 +251,7 @@ pub(super) fn reconcile_test_reconciler(
         },
         node_store,
         store,
-        pool: postgres.clone(),
+        pool: Db::from(postgres.clone()),
         // Direct is only a placeholder: the tests using this never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(postgres))),
         namespace: "space".to_string(),
@@ -1017,7 +1017,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         },
         node_store,
         store: store.clone(),
-        pool: db.pool.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: this test never reaches the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
@@ -1160,7 +1160,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         },
         node_store,
         store: store.clone(),
-        pool: db.pool.clone(),
+        pool: Db::from(db.pool.clone()),
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
         ))),
@@ -1253,7 +1253,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         },
         node_store,
         store: store.clone(),
-        pool: db.pool.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: this test never reaches the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
@@ -1634,7 +1634,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         },
         node_store,
         store: store.clone(),
-        pool: db.pool.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: these passes never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
