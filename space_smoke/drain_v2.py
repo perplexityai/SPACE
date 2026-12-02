@@ -3134,14 +3134,7 @@ class DrainV2Assertions:
         worker's labels, and the replacement's providerID and instance, which
         `_stop_then_arm_replacement` starts it with once it is stopped."""
 
-        node_name, node_id = self.node_name, self.node_id
-        if self._instance is None:
-            raise RuntimeError("give_fake_instance() must run first")
-        labels = self._control.kind_node_labels(node_name)
-        provider_id, replacement = fake_provider_id()
-        self._fixture.record("replacement_instance", replacement)
-        status = self._control.terminate_node(node_id)
-        self._fixture.verify(status in (200, 202), ":terminate of a drained v2 node was refused", status=status)
+        labels, provider_id, replacement = self.request_terminate()
         self.wait_for_dispatch()
         return labels, provider_id, replacement
 
@@ -3282,6 +3275,43 @@ class DrainV2Assertions:
 
         started = time.monotonic()
         labels, provider_id, replacement = self._terminate_and_dispatch()
+        self.finish_terminate(
+            labels, provider_id, replacement, started=started, timeout=timeout,
+            after_dispatch=after_dispatch,
+        )
+
+    def request_terminate(self) -> tuple[dict[str, str], str, str]:
+        """`:terminate` the drained worker without waiting for its outcome;
+        the worker's labels, and the replacement's providerID and instance,
+        for `finish_terminate` once the dispatch is recorded. A drain that
+        refuses or holds the terminate is the caller's to judge."""
+
+        if self._instance is None:
+            raise RuntimeError("give_fake_instance() must run first")
+        labels = self._control.kind_node_labels(self.node_name)
+        provider_id, replacement = fake_provider_id()
+        self._fixture.record("replacement_instance", replacement)
+        status = self._control.terminate_node(self.node_id)
+        self._fixture.verify(status in (200, 202), ":terminate of a drained v2 node was refused", status=status)
+        return labels, provider_id, replacement
+
+    def finish_terminate(
+        self,
+        labels: Mapping[str, str],
+        provider_id: str,
+        replacement: str,
+        *,
+        started: float,
+        timeout: float = 600,
+        after_dispatch: Callable[[], None] | None = None,
+        on_step: Callable[[str], None] | None = None,
+    ) -> None:
+        """What follows a recorded dispatch (`terminate`): the harness stops
+        the worker and deletes its Node, the drain deletes the row with no
+        tombstone, and the worker comes back as a same-name replacement.
+        `on_step` is called with `worker_stopped` and `row_deleted` as each
+        lands."""
+
         steps = {"dispatched": round(time.monotonic() - started, 1)}
         try:
             if after_dispatch is not None:
@@ -3289,8 +3319,12 @@ class DrainV2Assertions:
         finally:
             restart = self._stop_then_arm_replacement(labels, provider_id)
         steps["worker_stopped"] = round(time.monotonic() - started, 1)
+        if on_step is not None:
+            on_step("worker_stopped")
         self._expect_row_deleted_without_tombstone(timeout=timeout)
         steps["row_deleted"] = round(time.monotonic() - started, 1)
+        if on_step is not None:
+            on_step("row_deleted")
         self._fixture.record("terminate_seconds", steps)
         self._come_back(restart, replacement, timeout=timeout)
         self._fixture.record(

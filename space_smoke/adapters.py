@@ -122,6 +122,7 @@ from space_smoke.capabilities import (
     WarmPoolSelection,
 )
 from space_smoke.credmgr_socket import exchange_token, relay_argv
+from space_smoke.stale_state_seed import StaleStateSeed
 from space_smoke.drain_v2 import (
     DRAIN_HOLD_FIELD,
     DRAIN_V2_API_ENV_KEYS,
@@ -1762,6 +1763,24 @@ class AdminReapIncomplete(SmokeConfigurationError):
     def __init__(self, message: str, pending: Sequence[str]) -> None:
         super().__init__(message)
         self.pending = list(pending)
+
+
+class _KindSeedExecutor:
+    """What `StaleStateSeed` writes through: the stack's Postgres and the
+    Kind node container's `python3`, which has stdlib `sqlite3` and shares
+    `/space/run` with sandbox-manager."""
+
+    def __init__(self, harness: KindHarness) -> None:
+        self._harness = harness
+
+    def psql(self, sql: str, *, action: str, timeout: float | None = None) -> str:
+        return self._harness._psql(sql, action=action, timeout=timeout)  # noqa: SLF001
+
+    def node_python(self, node_name: str, script: str, *args: str, timeout: float = 60) -> str:
+        result = self._harness._docker_exec(  # noqa: SLF001
+            node_name, "python3", "-c", script, *args, timeout=timeout
+        )
+        return _require_ok(result, f"run the stale seed's node step on {node_name}")
 
 
 class KindHarness:
@@ -7340,6 +7359,16 @@ ON CONFLICT (key_hash) DO NOTHING;
             idempotency_key=f"space-smoke-force-{action}-{secrets.token_hex(8)}",
         )
 
+    def admin_force_delete_answer(self, sandbox_id: str) -> CallAnswer:
+        """One admin `POST /sandboxes/{id}:force-delete` under a fresh
+        idempotency key, answered as it came."""
+
+        return self._admin_answer(
+            "POST",
+            f"sandboxes/sbx_{_sql_uuid(sandbox_id.removeprefix('sbx_'))}:force-delete",
+            idempotency_key=f"space-smoke-force-delete-{secrets.token_hex(8)}",
+        )
+
     def admin_operation(self, operation_id: str) -> dict[str, Any]:
         payload = self._admin("GET", f"operations/{quote(operation_id, safe='')}", expect=(200,))
         if not isinstance(payload, dict):
@@ -7436,6 +7465,34 @@ ON CONFLICT (key_hash) DO NOTHING;
             self._docker_exec(node_name, "sh", "-c", f"test ! -e {path} || rmdir {path}"),
             f"remove the planted cache directory on {node_name}",
         )
+
+    # --- drain v2 stale state ------------------------------------------------
+    #
+    # The stale-state scenarios' one seeding helper (`space_smoke.stale_state_seed`)
+    # runs its Postgres statements and node-database reads and writes through
+    # this executor, on the isolated local Kind bench only.
+
+    def stale_state_seed(self) -> StaleStateSeed:
+        self._require_isolated_kind("the drain v2 stale-state seed")
+        return StaleStateSeed(_KindSeedExecutor(self))
+
+    def force_delete_sandbox_pods(self, sandbox_id: str) -> list[str]:
+        names = [pod.pod_name for pod in self.sandbox_pods(sandbox_id)]
+        if names:
+            _require_ok(
+                self.kubectl(
+                    "delete", "pods", *names, "--grace-period=0", "--force", "--wait=false",
+                    timeout=30, namespace=KIND_SANDBOX_NAMESPACE,
+                ),
+                f"force-delete the pods of {sandbox_id}",
+            )
+        return names
+
+    def admin_node_holds(self, node_id: str) -> dict[str, Any]:
+        holds = self._admin("GET", f"nodes/{quote(_sql_uuid(node_id), safe='')}/holds", expect=(200,))
+        if not isinstance(holds, dict):
+            raise RuntimeError("the admin holds response was not an object")
+        return holds
 
     def node_tombstoned(self, node_id: str) -> bool:
         out = self._psql(

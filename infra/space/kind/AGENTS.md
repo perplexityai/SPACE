@@ -41,6 +41,16 @@ writes (only an older registration writer leaves one), and Kubernetes Node
 patches exercised by the node-ctl admission smoke. Keep these exceptions inside their existing helpers
 or suites.
 
+The drain v2 stale-state smokes' stale records are one more, and only
+`StaleStateSeed` (`space_smoke/stale_state_seed.py`), reached through
+`stale_state_seed()` behind `_require_isolated_kind`, writes them. In Postgres:
+a synthetic `organizations` and `users` row; run-tagged clones of a real
+`sandboxes` row with their `snapshots`, `snapshot_storage_locations` (a URI
+nothing serves) and `sandbox_k8s_executions` (a pod name no pod has) rows; and
+an active execution put back after pod tracking retired a real sandbox's last
+one. In a worker's sandbox-manager SQLite database: one `sandboxes` row
+deleted with its bytes kept.
+
 ## Harness invariants
 
 - Pass `--context` on every `kubectl` call, never the current context:

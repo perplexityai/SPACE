@@ -145,6 +145,10 @@ _DURATION_SECONDS = {
         # `smoke-kind-parallel.sh --repeat 3` on four benches of a 32-core
         # host, Kind's drain v2 values), setup and cleanup included. Replace
         # with CI medians once CI runs them.
+        # The stale-state scenarios' entries (`space_smoke/drain_v2_stale_state.py`)
+        # are one local Kind run each (2026-12-01, one bench), or an estimate
+        # from its phases where no run went end to end; replace them with
+        # medians once they have them.
         "native.v2_drain_evacuates_every_resident": 75,
         "native.v2_drain_holds_running_until_its_deadline": 122,
         "native.v2_drain_keeps_a_live_node_with_a_stale_instance": 289,
@@ -159,6 +163,8 @@ _DURATION_SECONDS = {
         "native.v2_drain_survives_controller_restarts": 266,
         "native.v2_drain_survives_sandbox_manager_restarts": 199,
         "native.v2_drain_terminates_its_worker": 282,
+        "native.v2_drain_terminates_past_placed_rows_it_lacks": 900,
+        "native.v2_drain_terminates_past_stale_pins": 1500,
         "native.v2_drain_waits_for_a_lingering_node": 267,
         "native.v2_drain_waits_for_an_unreachable_node": 205,
         "native.v2_drain_waits_out_blocked_uploads": 95,

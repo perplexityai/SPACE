@@ -6,7 +6,10 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, BinaryIO, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Generic, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from space_smoke.stale_state_seed import StaleStateSeed
 
 
 @dataclass(frozen=True)
@@ -2375,6 +2378,68 @@ class DrainV2Control(KindWorkerControl, Protocol):
         as it ended."""
         ...
 
+
+class DrainV2StaleStateControl(DrainV2Control, Protocol):
+    """Kind-only operations for the drain v2 stale-state scenarios: the one
+    seeding helper (`space_smoke.stale_state_seed`), the node-local delete
+    that leaves a real pin, the force delete of a sandbox's pods that leaves
+    a placed row with no pod, and the admin holds read the scenarios
+    measure."""
+
+    def stale_state_seed(self) -> StaleStateSeed:
+        """The seeding helper, on the isolated local Kind bench only."""
+        ...
+
+    def node_sandbox_delete(
+        self, node_name: str, sandbox_id: str, *, discard_reason: str | None
+    ) -> Any:
+        """`space-sbxmgr delete --blocking` on the node; the command result
+        (`returncode`, `detail()`)."""
+        ...
+
+    def force_delete_sandbox_pods(self, sandbox_id: str) -> list[str]:
+        """Delete every execution pod of the sandbox at once, with no grace
+        period, as a machine that lost them leaves it; their names."""
+        ...
+
+    def admin_node_holds(self, node_id: str) -> dict[str, Any]:
+        """`GET /admin/api/v1/nodes/{node_id}/holds`, as it answered."""
+        ...
+
+    def suspend_without_waiting(self, sandbox_id: str) -> str:
+        """Native `:suspend`; returns its operation id without waiting, so a
+        suspend whose upload can't land is left in flight."""
+        ...
+
+    def sandbox_manager_log(
+        self,
+        sandbox_id: str,
+        *,
+        node_names: Collection[str] | None = None,
+        since_time: str,
+    ) -> list[str]:
+        """The worker sandbox-managers' lines naming the sandbox, for evidence only."""
+        ...
+
+    def log_since_time(self) -> str:
+        """Now, as a `kubectl logs --since-time` argument."""
+        ...
+
+    def hold_node_manager(self, node_name: str) -> None:
+        """Stop node-manager on the node (SIGSTOP), so its RPCs wait."""
+        ...
+
+    def release_node_manager(self, node_name: str) -> None:
+        """Continue node-manager on the node (SIGCONT)."""
+        ...
+
+    def watch_sandbox_pods(self, sandbox_id: str) -> SandboxPodWatch:
+        """Start recording every version of the sandbox's pods the apiserver delivers."""
+        ...
+
+    def admin_force_delete_answer(self, sandbox_id: str) -> CallAnswer:
+        """One admin `:force-delete` of the sandbox, answered as it came."""
+        ...
 
 @dataclass(frozen=True)
 class StoppedResidency:
