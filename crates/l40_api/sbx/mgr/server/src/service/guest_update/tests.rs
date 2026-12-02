@@ -1,5 +1,6 @@
 use super::*;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sandbox_model::SandboxId;
 
 #[tokio::test]
 async fn completed_restart_receipt_survives_later_lifecycle_changes() {

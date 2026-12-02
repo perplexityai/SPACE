@@ -1,8 +1,13 @@
 //! Node-installed authority, preserving each platform target independently.
 //! RPC callers supply identities, never artifact paths or new authorization.
-use super::*;
+use super::internal;
+use crate::db::guest_updates::Action;
 use model::catalog::Catalog;
 pub(super) use model::catalog::InstalledPolicy as Policy;
+use pplx_space_spaced_guest_protocol::proto::update as wire;
+use pplx_space_spaced_update as model;
+use std::path::Path;
+use tonic::Status;
 
 const POLICY: &str = "/etc/space/guest-update/policy.json";
 const BUNDLES: &str = "/opt/space/guest-update";

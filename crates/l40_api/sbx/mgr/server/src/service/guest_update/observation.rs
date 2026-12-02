@@ -1,7 +1,18 @@
 //! One pinned metadata subscription per resident execution. Neither discovery
 //! nor reconnect touches activity, readiness or wake APIs. Ordinary guests that
 //! predate this contract retain their existing startup behavior.
-use super::*;
+use super::{RPC_BUDGET, internal, phase, request, uuid};
+use crate::service::SandboxManagerService;
+use crate::service::activation_support::notify_resume_clock_sync_best_effort;
+use crate::service::cleanup_support::CleanupLockTryResult;
+use crate::service::write_gate::DrainCompatible;
+use crate::state::SandboxState;
+use pplx_space_accounts::SandboxOwnerKind;
+use pplx_space_spaced_guest_protocol::proto::update as wire;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tonic::Status;
 
 impl SandboxManagerService {
     pub fn start_guest_configuration_observation(
