@@ -1019,6 +1019,14 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION.to_string(),
             storage_uri.to_string(),
         );
+        // The class only tags the restore's metrics: Cold for a Cold archive
+        // destination, otherwise Hot.
+        let cold = pplx_space_artifact_model::StorageUri::parse(storage_uri)
+            .is_ok_and(|uri| uri.is_cold_snapshot_destination());
+        annotations.insert(
+            SANDBOX_SUSPEND_RESTORE_STORAGE_CLASS_ANNOTATION.to_string(),
+            if cold { "cold" } else { "hot" }.to_string(),
+        );
     }
     if let Some(source_node) = suspend_restore_source_node {
         annotations.insert(

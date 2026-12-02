@@ -1,6 +1,5 @@
 ---
 source: crates/l40_api/sandbox/pod/src/tests.rs
-assertion_line: 1683
 expression: pod
 ---
 apiVersion: v1
@@ -23,6 +22,7 @@ metadata:
     space.pplx.net/sandbox-owner: "user:00000000-0000-0000-0000-000000000020"
     space.pplx.net/sandbox-user: "user:00000000-0000-0000-0000-000000000020"
     space.pplx.net/suspend-restore-source-node: space-worker-a
+    space.pplx.net/suspend-restore-storage-class: hot
     space.pplx.net/suspend-restore-storage-uri: "s3://space-test/suspend-snapshots/current?region=us-east-1"
     space.pplx.net/template: seed
   labels:

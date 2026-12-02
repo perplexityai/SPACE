@@ -1765,6 +1765,11 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
     let network_policy_json = test_network_policy_json();
     let sandbox_owner = test_sandbox_owner();
     let runtime = test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json);
+    let cold =
+        pplx_space_artifact_model::StorageUri::parse("s3://space-test/tenant?region=us-east-1")
+            .unwrap()
+            .cold_snapshot_destination("op", &TEST_SANDBOX_ID.to_string(), "snap")
+            .to_string();
     let pod = build_sandbox_pod(
         &config,
         SandboxPodRequest::Restore {
@@ -1777,9 +1782,7 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
                 &env,
             ),
             runtime,
-            suspend_restore_storage_uri: Some(
-                "s3://space-test/suspend-snapshots/current?region=us-east-1",
-            ),
+            suspend_restore_storage_uri: Some(&cold),
             suspend_restore_source_node: Some("space-worker-a"),
             fork_disk_restore: None,
             direct_node_name: None,
@@ -1805,8 +1808,13 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
     );
     assert_eq!(
         annotations.get(SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION),
-        Some(&"s3://space-test/suspend-snapshots/current?region=us-east-1".to_string()),
+        Some(&cold),
         "restore pods must bind the node to the API-selected remote snapshot"
+    );
+    assert_eq!(
+        annotations.get(SANDBOX_SUSPEND_RESTORE_STORAGE_CLASS_ANNOTATION),
+        Some(&"cold".to_string()),
+        "a restore from a Cold archive location tags its metrics cold"
     );
     assert_eq!(
         annotations.get(SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION),

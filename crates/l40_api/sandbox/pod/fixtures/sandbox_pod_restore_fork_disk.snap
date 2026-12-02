@@ -21,6 +21,7 @@ metadata:
     space.pplx.net/sandbox-id: 019de674-63d7-7ef0-a588-8e106a878093
     space.pplx.net/sandbox-owner: "user:00000000-0000-0000-0000-000000000020"
     space.pplx.net/sandbox-user: "user:00000000-0000-0000-0000-000000000020"
+    space.pplx.net/suspend-restore-storage-class: hot
     space.pplx.net/suspend-restore-storage-uri: "s3://space-test/suspend-snapshots/00/source/019f8000-0000-7000-8000-000000000003?region=us-east-1"
     space.pplx.net/template: seed
   labels:

@@ -8141,6 +8141,7 @@ dependencies = [
  "insta",
  "k8s-openapi",
  "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-auto-lifecycle",
  "pplx-space-byte-size",
  "pplx-space-content-digest",
