@@ -146,6 +146,23 @@ rejects the Kind value itself.
 {{- if ne (toString (($cc.drainV2 | default dict).enabled | default "false")) "false" -}}
 {{- $fail = append $fail "space-cluster-controller-local.drainV2.enabled must be \"false\": drain v2 is not enabled outside Kind yet" -}}
 {{- end -}}
+{{- /* The firewall rules rollout controller is Kind-only for now: no
+       production pacing is approved, and every queue reader must decode its
+       wakeup reason first. Any value the subchart would render, false
+       included, is refused, and so is the variable in a reconciler's env or
+       in testHookEnv, which renders unless rustBuild is release. */ -}}
+{{- $fwc := (($cc.firewallRulesController | default dict).enabled) -}}
+{{- if and (not (kindIs "invalid" $fwc)) (toString $fwc) -}}
+{{- $fail = append $fail "space-cluster-controller-local.firewallRulesController.enabled must be empty: the firewall rules rollout controller is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- range $name, $r := ($cc.reconcilers | default dict) -}}
+{{- if hasKey (($r | default dict).env | default dict) "SPACE_FIREWALL_RULES_CONTROLLER_ENABLED" -}}
+{{- $fail = append $fail (printf "space-cluster-controller-local.reconcilers.%s.env must not set SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout controller is not enabled outside Kind yet" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey ($cc.testHookEnv | default dict) "SPACE_FIREWALL_RULES_CONTROLLER_ENABLED" -}}
+{{- $fail = append $fail "space-cluster-controller-local.testHookEnv must not set SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout controller is not enabled outside Kind yet" -}}
+{{- end -}}
 {{- /* The rate limiters' Redis is optional; this installer provides none. */ -}}
 {{- $apiRedis := toString (($api.redis | default dict).url | default "") -}}
 {{- $ccRedis := toString (($cc.redis | default dict).url | default "") -}}

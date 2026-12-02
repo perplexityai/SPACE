@@ -55,7 +55,9 @@ mod round;
 mod start;
 mod status;
 
-pub use check::{Check, CheckPolicy, RecheckWakeup, Unproven, Wait, check_target};
+pub use check::{
+    Check, CheckPolicy, CheckPolicyError, RecheckWakeup, Unproven, Wait, check_target,
+};
 pub use fetch::{Assignment, NodeInstructions, PendingRound, fetch_instructions};
 pub use issue::{
     Issuance, Refusal, Stamp, Wakeup, issue_and_release, issue_canary_and_release,

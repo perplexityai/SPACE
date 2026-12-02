@@ -49,6 +49,8 @@ mod snapshot_storage_sweeper;
 mod stuck_container_creating_gc;
 mod stuck_snapshot_reaper;
 mod suspended_execution_reaper;
+#[cfg(test)]
+mod tests;
 mod tombstone_retention;
 mod transient_lifecycle_census;
 mod transient_lifecycle_sweeper;
@@ -109,6 +111,8 @@ pub enum RunClusterControllerError {
     /// idling as a leaderless, reconciler-less process.
     #[error("{SERVICE_NAME} lost its leadership lease; exiting to re-contend")]
     LeadershipLost,
+    #[error("invalid firewall rules controller configuration: {0}")]
+    FirewallRulesController(#[source] firewall_rules_rollout::settings::ConfigError),
 }
 
 /// Run the cluster controller until `shutdown_token` fires or a fatal
@@ -122,6 +126,9 @@ pub async fn run(
         pplx_space_net_common::tls_interception_exemptions::ENV_VAR,
     ))?;
     let egress_profiles = EgressProfiles::from_env()?;
+    let firewall_rules =
+        firewall_rules_rollout::Config::from_environment(&pplx_space_env_vars::ProcessEnvironment)
+            .map_err(RunClusterControllerError::FirewallRulesController)?;
     let pool =
         pplx_space_postgres_pool::connect_space_user_pool_lazy(&config.database_url, SERVICE_NAME)
             .map_err(RunClusterControllerError::SpaceUserPool)?;
@@ -241,20 +248,38 @@ pub async fn run(
             }
         };
 
+    run_under(authority, &shutdown_token, |reconciler_token| {
+        reconcilers::run_reconcilers(
+            pool,
+            credentials_pool,
+            substrate,
+            tls_interception_exemptions,
+            egress_profiles,
+            firewall_rules,
+            reconciler_token,
+        )
+    })
+    .await
+}
+
+/// Run `reconcilers` under `authority` until they stop, then give up the
+/// lease. Generic over the store so a test can contend on its own.
+async fn run_under<S, F, R>(
+    authority: leader_election::ReconcilerAuthority<S>,
+    shutdown_token: &CancellationToken,
+    reconcilers: F,
+) -> Result<(), RunClusterControllerError>
+where
+    S: leader_election::LeaseStore + Send + Sync + 'static,
+    F: FnOnce(CancellationToken) -> R,
+    R: Future<Output = Result<reconcilers::ShutdownOutcome, reconcilers::ReconcilerRuntimeError>>,
+{
     // Drive the reconcilers off the leadership token (cancelled on process
     // shutdown *and* on lease loss, so they stop before any standby takes over)
     // or, where election doesn't apply, off the process shutdown token directly.
-    let reconciler_token = authority.reconciler_token(&shutdown_token);
+    let reconciler_token = authority.reconciler_token(shutdown_token);
     let leadership = authority.into_leadership();
-    let result = reconcilers::run_reconcilers(
-        pool,
-        credentials_pool,
-        substrate,
-        tls_interception_exemptions,
-        egress_profiles,
-        reconciler_token,
-    )
-    .await;
+    let result = reconcilers(reconciler_token).await;
 
     // Only *release* the lease (fast standby takeover) when the reconcilers
     // drained cleanly — otherwise a wedged tick may still be detached and

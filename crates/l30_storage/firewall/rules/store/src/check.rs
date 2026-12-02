@@ -42,10 +42,39 @@ pub struct CheckPolicy {
     /// Charged leases after which an unproven item fails; must match
     /// [`redrive_expired`](crate::redrive_expired)'s.
     pub max_attempts: u64,
-    /// How recently an answer's round must have been asked to count.
-    /// [`check_target`] errors unless it exceeds [`REPORT_MAX_AGE`] plus
-    /// `revisit_in`, so a late answer isn't stale when first checked.
+    /// How recently an answer's round must have been asked to count; see
+    /// [`CheckPolicy::validate`].
     pub proof_max_age: Duration,
+}
+
+/// Why [`check_target`] refuses a [`CheckPolicy`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CheckPolicyError {
+    #[error(
+        "proof_max_age {proof_max_age:?} doesn't exceed REPORT_MAX_AGE plus revisit_in {revisit_in:?}"
+    )]
+    ProofMaxAgeTooShort {
+        proof_max_age: Duration,
+        revisit_in: Duration,
+    },
+}
+
+impl CheckPolicy {
+    /// The rule [`check_target`] holds every call to: `proof_max_age` must
+    /// exceed [`REPORT_MAX_AGE`] plus `revisit_in`, so a late answer isn't
+    /// stale when first checked.
+    pub fn validate(&self) -> Result<(), CheckPolicyError> {
+        if REPORT_MAX_AGE
+            .checked_add(self.revisit_in)
+            .is_none_or(|floor| self.proof_max_age <= floor)
+        {
+            return Err(CheckPolicyError::ProofMaxAgeTooShort {
+                proof_max_age: self.proof_max_age,
+                revisit_in: self.revisit_in,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// A [`Wakeup`] a check may hold back.
@@ -150,16 +179,9 @@ pub async fn check_target(
     let manager_epoch = i64::try_from(manager_epoch).map_err(|_| {
         sqlx::Error::Protocol(format!("manager epoch {manager_epoch} is too large"))
     })?;
-    if REPORT_MAX_AGE
-        .checked_add(policy.revisit_in)
-        .is_none_or(|floor| policy.proof_max_age <= floor)
-    {
-        return Err(sqlx::Error::Protocol(format!(
-            "proof_max_age {:?} doesn't exceed REPORT_MAX_AGE plus revisit_in {:?}",
-            policy.proof_max_age, policy.revisit_in
-        ))
-        .into());
-    }
+    policy
+        .validate()
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     let mut tx = conn
         .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
         .await?;
