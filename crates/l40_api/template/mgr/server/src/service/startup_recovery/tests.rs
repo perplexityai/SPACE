@@ -1861,7 +1861,7 @@ async fn a_recovered_twin_bound_only_in_its_metadata_refreshes_in_place() {
         .execution_requirements()
         .unwrap();
     let partition =
-        pplx_space_node_runtime_core::catalog::template_cache_partition(execution.environment());
+        pplx_space_execution_catalog::catalog::template_cache_partition(execution.environment());
     assert_ne!(partition, crate::db::TemplateCachePartition::Legacy);
 
     let fixture = write_digest_fixture(b"twin-refresh-rootfs", b"zst-bytes");
@@ -1924,7 +1924,7 @@ async fn refreshing_an_adopted_build_keeps_its_legacy_row() {
     let builds = place_legacy_e1_builds(root.path(), &conn, 1, &[0]);
     let (hash, dir) = &builds[0];
     let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
-    let e1 = pplx_space_node_runtime_core::catalog::template_cache_partition(
+    let e1 = pplx_space_execution_catalog::catalog::template_cache_partition(
         e1_execution().environment(),
     );
     assert_ne!(e1, crate::db::TemplateCachePartition::Legacy);
@@ -2718,7 +2718,7 @@ async fn startup_adopts_legacy_layout_builds_of_another_environment_in_place() {
 
     service.run_startup_recovery().await;
 
-    let e1 = pplx_space_node_runtime_core::catalog::template_cache_partition(
+    let e1 = pplx_space_execution_catalog::catalog::template_cache_partition(
         e1_execution().environment(),
     );
     assert_ne!(e1, crate::db::TemplateCachePartition::Legacy);

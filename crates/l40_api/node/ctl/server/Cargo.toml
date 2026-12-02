@@ -51,6 +51,7 @@ pplx-space-observability = { workspace = true }
 pplx-space-semver = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-service-mutex = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-net-common = { workspace = true }
 pplx-space-grpc-metrics = { workspace = true }
@@ -60,7 +61,6 @@ pplx-space-node-api-client = { workspace = true }
 pplx-space-node-ctl-kubernetes = { workspace = true, optional = true }
 pplx-space-node-ctl-store = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
-pplx-space-node-runtime-core = { workspace = true }
 pplx-space-node-runtime-manager-client = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }

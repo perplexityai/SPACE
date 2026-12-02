@@ -1821,7 +1821,7 @@ fn template_publication_prefers_each_name_s_legacy_build() {
     use pplx_space_content_digest::Digest;
     use pplx_space_execution_spec::EnvironmentReference;
     let initial =
-        || Some(pplx_space_node_runtime_core::catalog::initial_environment_reference().to_string());
+        || Some(pplx_space_execution_catalog::catalog::initial_environment_reference().to_string());
     let other = || Some(EnvironmentReference::new(Digest::sha256([2; 32])).to_string());
     // Each build carries the partition its row is in: another environment's
     // build is in that environment's partition, the rest in the legacy one.

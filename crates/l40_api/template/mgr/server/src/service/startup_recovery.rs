@@ -266,7 +266,7 @@ fn validate_partition_binding(
         return Ok(());
     }
     let environment = binding_environment(manifest, metadata)?;
-    let bound = pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
+    let bound = pplx_space_execution_catalog::catalog::template_cache_partition(environment);
     if bound != partition {
         return Err(DigestDirRejection::PartitionDisagreesWithDirName {
             found: bound.to_string(),

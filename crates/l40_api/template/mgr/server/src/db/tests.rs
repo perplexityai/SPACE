@@ -294,7 +294,7 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
         };
         manifest.set_execution_metadata(execution.clone());
         let manifest_json = serde_json::to_string(&manifest).unwrap();
-        let cache_partition = pplx_space_node_runtime_core::catalog::template_cache_partition(
+        let cache_partition = pplx_space_execution_catalog::catalog::template_cache_partition(
             execution.environment(),
         );
 
@@ -1224,7 +1224,7 @@ fn list_template_snapshot_policies_only_returns_explicit_policy() {
 /// The cache partition a manifest's binding files its build in.
 fn partition_of(manifest_json: &str) -> TemplateCachePartition {
     let manifest: TemplateManifest = serde_json::from_str(manifest_json).unwrap();
-    pplx_space_node_runtime_core::catalog::template_cache_partition(manifest.environment().unwrap())
+    pplx_space_execution_catalog::catalog::template_cache_partition(manifest.environment().unwrap())
 }
 
 /// A refill preserves Firecracker preference for mixed-runtime templates,

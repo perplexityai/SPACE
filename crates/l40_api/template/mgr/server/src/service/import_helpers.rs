@@ -50,7 +50,7 @@ impl<'a> ImportTarget<'a> {
                 })
         };
         let partition =
-            pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
+            pplx_space_execution_catalog::catalog::template_cache_partition(environment);
         let requested = super::lookup::requested_cache_partition(
             header
                 .template

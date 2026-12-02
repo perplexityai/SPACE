@@ -1330,7 +1330,7 @@ fn environment_partition(
     environment: Option<EnvironmentReference>,
 ) -> Option<TemplateCachePartition> {
     environment.map(|environment| {
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
     })
 }
 
@@ -2128,7 +2128,7 @@ fn manifest_partition(
 ) -> Result<TemplateCachePartition, PullFailure> {
     let environment = crate::service::effective_environment(manifest, metadata)
         .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
-    Ok(pplx_space_node_runtime_core::catalog::template_cache_partition(environment))
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
 }
 
 /// Learn the cache partition of a release by reading its manifest into a
@@ -2367,7 +2367,7 @@ fn is_twin_of_shared_files(
     served: EnvironmentReference,
 ) -> bool {
     release_partition(manifest_bytes, metadata_bytes).is_ok_and(|partition| {
-        partition != pplx_space_node_runtime_core::catalog::template_cache_partition(Some(served))
+        partition != pplx_space_execution_catalog::catalog::template_cache_partition(Some(served))
     })
 }
 
@@ -4163,7 +4163,7 @@ fn serves_requested_environment(
     requested.is_none_or(|requested| match served {
         Some(served) => served == requested,
         None => {
-            pplx_space_node_runtime_core::catalog::template_cache_partition(Some(requested))
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(requested))
                 == TemplateCachePartition::Legacy
         }
     })

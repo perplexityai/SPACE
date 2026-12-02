@@ -7,13 +7,13 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 use futures_util::{StreamExt, stream};
 use pplx_space_content_digest::DigestParseError;
 use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_catalog::catalog::{CatalogError, CompiledEnvironment};
 use pplx_space_execution_spec::{EnvironmentReference, HostPlatform, RuntimeBinding};
 use pplx_space_node_api_client::proto::{
     GetNodeRuntimeDesiredStateRequest, GetNodeRuntimeDesiredStateResponse, NodeRole,
     RuntimeEnvironmentDesiredPolicy, RuntimeProvisioningRecipe,
 };
 use pplx_space_node_mgr_client::proto as node_manager;
-use pplx_space_node_runtime_core::catalog::{CatalogError, CompiledEnvironment};
 use pplx_space_node_runtime_manager_client::{RuntimeManagerGrpcClient, proto as runtime};
 use tonic::{Code, Status};
 

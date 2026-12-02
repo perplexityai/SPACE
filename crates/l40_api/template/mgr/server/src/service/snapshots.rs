@@ -1305,7 +1305,7 @@ pub(super) fn pool_sandbox_partition(
     execution: Option<&pplx_space_execution_common::proto::ExecutionMetadata>,
 ) -> Option<crate::db::TemplateCachePartition> {
     let execution = pplx_space_execution_spec::ExecutionMetadata::try_from(execution?).ok()?;
-    Some(pplx_space_node_runtime_core::catalog::template_cache_partition(execution.environment()))
+    Some(pplx_space_execution_catalog::catalog::template_cache_partition(execution.environment()))
 }
 
 /// One partition's base-snapshot reconcile, folded into the template's.

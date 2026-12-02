@@ -1626,7 +1626,7 @@ async fn a_probed_partition_is_present_refused_or_pulled_into() {
 #[rstest::rstest]
 #[case::unbound(None, ProbedPartition::Present)]
 #[case::initial_environment(
-    Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()),
+    Some(pplx_space_execution_catalog::catalog::initial_environment_reference()),
     ProbedPartition::Present
 )]
 #[case::adopted(

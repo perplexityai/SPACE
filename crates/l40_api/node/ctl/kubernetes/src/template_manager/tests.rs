@@ -101,7 +101,7 @@ fn an_adopted_build_carries_its_binding_s_partition_label_not_the_legacy_one() {
     let hash = format!("sha256:{}", "ab".repeat(32));
     let environment = format!("sha256:{}", "cd".repeat(32));
     let initial =
-        pplx_space_node_runtime_core::catalog::initial_environment_reference().to_string();
+        pplx_space_execution_catalog::catalog::initial_environment_reference().to_string();
     let bound =
         |name: &str, environment: &str| pplx_space_template_mgr_client::proto::TemplateFullInfo {
             execution: Some(pplx_space_execution_common::proto::ExecutionMetadata {
@@ -191,7 +191,7 @@ fn an_environment_write_waits_for_a_build_bound_to_that_environment() {
     use pplx_space_execution_spec::EnvironmentReference;
     let hash = format!("sha256:{}", "ab".repeat(32));
     let twin: EnvironmentReference = format!("sha256:{}", "cd".repeat(32)).parse().unwrap();
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let answer = |bound: Option<EnvironmentReference>| {
         pplx_space_template_mgr_client::proto::GetTemplateResponse {
             template: Some(TemplateRef {

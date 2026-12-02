@@ -10,7 +10,7 @@ fn environment(byte: u8) -> EnvironmentReference {
 }
 
 fn partition(environment: EnvironmentReference) -> TemplateCachePartition {
-    pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
+    pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
 }
 
 /// A ready build of the digest bound to `environment`, in the partition its
@@ -46,7 +46,7 @@ fn cache(db: &crate::db::SharedConnection, environment: Option<EnvironmentRefere
         &crate::db::BuildUpsert {
             name: NAME,
             content_hash: HASH,
-            cache_partition: pplx_space_node_runtime_core::catalog::template_cache_partition(
+            cache_partition: pplx_space_execution_catalog::catalog::template_cache_partition(
                 environment,
             ),
             build_date: "2026-11-01T00:00:00Z",
@@ -136,7 +136,7 @@ async fn a_twin_is_pulled_once_per_tick_into_its_own_partition() {
 #[tokio::test]
 async fn an_unbound_release_in_the_legacy_partition_is_left_to_the_environment_less_passes() {
     let db = crate::db::SharedConnection::new(crate::db::test_conn());
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let mut queued = HashSet::new();
     assert_eq!(
         decide(
@@ -231,7 +231,7 @@ fn tag_pins_survive_in_the_legacy_partition_and_each_runnable_one() {
         assert!(kept.contains(&expected), "{expected:?}");
     }
     // The initial environment's builds are the legacy partition's.
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     assert_eq!(
         tag_pin_partitions(&BTreeSet::from([initial])),
         vec![TemplateCachePartition::Legacy]
@@ -397,7 +397,7 @@ fn only_a_generic_empty_answer_has_nothing_bound() {
 /// environment-less pass owns, alone, the initial environment's included.
 #[test]
 fn the_environment_pass_owns_only_environment_partitions_tag_pins() {
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let initial = pplx_space_execution_catalog::catalog::initial_environment_reference();
     assert!(!owns_tag_pin(partition(initial)));
     assert!(!owns_tag_pin(TemplateCachePartition::Legacy));
     assert!(owns_tag_pin(partition(environment(1))));
@@ -423,7 +423,7 @@ async fn latest_n_zero_still_reads_the_environment_s_visibility_verdict()
             crate::prefetch::parse_prefetch_tags(&format!(r#"["{TEMPLATE}:retired"]"#)).unwrap();
         let templates = vec![TEMPLATE.to_string()];
         let environments = BTreeSet::from([
-            pplx_space_node_runtime_core::catalog::initial_environment_reference(),
+            pplx_space_execution_catalog::catalog::initial_environment_reference(),
         ]);
         let (mut org_specific_tag_tuples, mut org_specific_templates) =
             (HashSet::new(), BTreeSet::new());
@@ -489,7 +489,7 @@ async fn an_environment_s_lookups_overlap_rather_than_wait_in_turn()
         ))
         .unwrap();
         let environments = BTreeSet::from([
-            pplx_space_node_runtime_core::catalog::initial_environment_reference(),
+            pplx_space_execution_catalog::catalog::initial_environment_reference(),
         ]);
         let (mut org_specific_tag_tuples, mut org_specific_templates) =
             (HashSet::new(), BTreeSet::new());

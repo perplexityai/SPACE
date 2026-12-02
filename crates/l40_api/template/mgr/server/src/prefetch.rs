@@ -1740,7 +1740,7 @@ fn dispatch_pull(
                     &name,
                     &content_hash,
                     Some(
-                        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(
+                        pplx_space_execution_catalog::catalog::template_cache_partition(Some(
                             environment,
                         )),
                     ),

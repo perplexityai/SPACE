@@ -151,7 +151,7 @@ pub(super) async fn run(pass: EnvironmentPass<'_>) -> EnvironmentPassResult {
     for &environment in environments {
         let label = environment.to_string();
         let partition =
-            pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment));
 
         // `skip` is read before the lookups start; the loop below checks
         // again, because a verdict it applies can reach a later template.
@@ -642,7 +642,7 @@ pub(super) fn tag_pin_partitions(
 ) -> Vec<TemplateCachePartition> {
     std::iter::once(TemplateCachePartition::Legacy)
         .chain(environments.iter().map(|environment| {
-            pplx_space_node_runtime_core::catalog::template_cache_partition(Some(*environment))
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(*environment))
         }))
         .collect::<BTreeSet<_>>()
         .into_iter()
