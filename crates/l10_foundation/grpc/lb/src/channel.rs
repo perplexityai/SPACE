@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt, stream::FusedStream};
 use tokio::sync::mpsc::Sender;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use tonic::transport::channel::Change;
 use tonic::transport::{Channel, Endpoint, Uri};
 
@@ -29,6 +29,13 @@ const CHANGE_BUFFER: usize = 64;
 /// Comfortably longer than a relist plus backoff, comfortably shorter than pod
 /// rescheduling.
 const STALENESS_BOUND: Duration = Duration::from_secs(60);
+
+/// Re-send period for the balancer gauges, the Agent's DogStatsD flush: a
+/// gauge sent only on change leaves a quiet steady state with no data. The
+/// timer is not polled while `send` waits on a full change buffer, so a gap
+/// means no balanced client, a feed stuck behind an unpolled balancer, or a
+/// dead process.
+const GAUGE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Distinguishes the always-available fallback from discovered pods, so the
 /// fallback is never confused with an endpoint the resolver reported.
@@ -133,6 +140,8 @@ impl<F: Fn(Uri) -> Endpoint> Feed<F> {
         // arrive far more often than the staleness bound, so re-anchoring on
         // each would keep a permanently broken watch's endpoints forever.
         let mut failing_since: Option<Instant> = None;
+        let mut gauges = tokio::time::interval_at(Instant::now() + GAUGE_INTERVAL, GAUGE_INTERVAL);
+        gauges.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             // Watched so a channel nobody holds anymore also stops its feed —
@@ -179,6 +188,11 @@ impl<F: Fn(Uri) -> Endpoint> Feed<F> {
                     if self.rotate_fallback().await.is_err() {
                         return;
                     }
+                    continue;
+                }
+                _ = gauges.tick() => {
+                    pplx_space_grpc_metrics::client_lb_endpoints(self.service, self.pods.len());
+                    pplx_space_grpc_metrics::client_lb_fallback(self.service, self.fallback_active);
                     continue;
                 }
                 () = balancer.closed() => return,

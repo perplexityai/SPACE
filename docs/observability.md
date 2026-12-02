@@ -361,6 +361,25 @@ net-gateway launched from a binary older than those RPCs, and counts that
 answer as the push's `unsupported` outcome. Platform codes such as UNAVAILABLE
 and INTERNAL stay errors even when marked.
 
+## gRPC client balancing
+
+A client that balances over a Service's discovered pods, and a client that
+rotates aged connections, report:
+
+| Metric | Type | Tags |
+| --- | --- | --- |
+| `grpc.client.lb.endpoints` | gauge, ready pods the client balances over; sent on each change and every 10 seconds | `service` (the peer), `pod_name` |
+| `grpc.client.lb.fallback` | gauge, 1 while the client serves through the Service address; sent on each change and every 10 seconds | `service`, `pod_name` |
+| `grpc.client.connection_rotation` | counter | `service`, `outcome` (`rotated`, `dial_failed`), `pod_name` |
+
+`pod_name` is the reporting pod, from `SPACE_K8S_POD_NAME`, else `HOSTNAME`
+inside Kubernetes, and is omitted otherwise. It matches the Datadog
+Agent's key, so these series join `kubernetes.*` metrics and pods that share
+a node stay separate. The 10-second re-send matches the Agent's flush, so a
+steady client has a sample in every window. It stops with the balancer, and
+pauses while the balancer is not taking endpoint changes, so a gap means no
+balanced client, a stuck balancer, or a dead process.
+
 ## S3 client spans
 
 Every S3 operation SPACE issues through the shared S3 HTTP client, the object
@@ -581,8 +600,10 @@ the `reason` on `template.gc.tick` and `template.gc.tick_duration_ms` errors,
 the `hash` on `template.fetch.error`, and the `error_kind` on
 `template.build.latency_ms`, `template.build.step.latency_ms` and
 `snapshot.restore.failed`, the `fault` on `gateway.tcp.connection`, the
-`io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, and the
-`certificate` on `gateway.tls.handshake`. Add them to the
+`io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, the
+`certificate` on `gateway.tls.handshake`, and the `pod_name` on
+`grpc.client.lb.endpoints`, `grpc.client.lb.fallback` and
+`grpc.client.connection_rotation`. Add them to the
 metric's tag configuration before relying on them; series without them are
 unaffected.
 
