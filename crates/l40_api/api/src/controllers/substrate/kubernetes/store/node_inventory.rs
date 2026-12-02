@@ -58,7 +58,7 @@ impl K8sStore {
     /// caller's transaction, with the errors and warning this path reports.
     pub(super) async fn upsert_k8s_node_role(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         upsert: K8sNodeRoleUpsert<'_>,
     ) -> Result<bool, SubstrateError> {
         let K8sNodeRoleUpsert {

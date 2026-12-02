@@ -118,7 +118,7 @@
 //! refuses it with `FailedPrecondition` on a node without cluster-api wiring
 //! and otherwise takes a btrfs snapshot of the stopped sandbox.
 
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Tx};
 use std::{fmt, time::Duration};
 
 use pplx_space_accounts::NodeId;
@@ -140,7 +140,6 @@ use pplx_space_sbx_mgr_client::proto::{
     BootMode, StartRequest, SuspendRequest, WakeResponse, WakeTransition,
 };
 use pplx_space_snapshot_model::ArtifactOrigin;
-use sqlx::PgPool;
 use tonic::{Code, transport::Endpoint};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -310,7 +309,7 @@ type RecordedRefusal = (EnvironmentPlacementPath, &'static str, NodeId);
 
 #[derive(Clone)]
 pub struct DirectSubstrate {
-    pool: PgPool,
+    pool: Db,
     worker_channels: std::sync::Arc<super::worker_channels::WorkerChannels>,
     builder_connect_retry_policy: pplx_space_common_grpc::GrpcRetryPolicy,
     /// Whether placement requires evidence for bound work.
@@ -870,7 +869,7 @@ impl<'a> ReceiptRecord<'a> {
     async fn write(
         self,
         attribution: super::ActivationClientAttribution,
-        connection: &mut sqlx::PgConnection,
+        connection: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
         if !attribution.is_enabled() {
@@ -1059,9 +1058,9 @@ impl DirectSubstrate {
         Ok(request)
     }
 
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(pool: impl Into<Db>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             worker_channels: std::sync::Arc::new(super::worker_channels::WorkerChannels::new(
                 DIRECT_NODE_CONNECT_TIMEOUT,
                 DIRECT_NODE_RPC_TIMEOUT,
@@ -1257,7 +1256,7 @@ impl DirectSubstrate {
                 sandbox_id,
             )
             .await?;
-        let persisted = route_identities::accept_receipt(&mut *transaction, &identity)
+        let persisted = route_identities::accept_receipt(&mut transaction, &identity)
             .await
             .db_context("failed to persist direct route identity")?;
         if !persisted {
@@ -1268,7 +1267,7 @@ impl DirectSubstrate {
             });
         }
         route_provenance::retain_generations(
-            &mut *transaction,
+            &mut transaction,
             identity.sandbox_id(),
             identity.route_generation(),
             identity.execution_generation(),
@@ -1323,7 +1322,7 @@ impl DirectSubstrate {
             .await
             .db_context("failed to begin owned direct restore transaction")?;
         let owns_restore =
-            sandbox_direct::lock_restore_lease_owner(&mut *transaction, sandbox_id, lease.token)
+            sandbox_direct::lock_restore_lease_owner(&mut transaction, sandbox_id, lease.token)
                 .await
                 .db_context("failed to validate direct restore ownership")?;
         if !owns_restore {
@@ -1331,7 +1330,7 @@ impl DirectSubstrate {
                 "direct restore ownership changed for sandbox {sandbox_id}"
             )));
         }
-        let persisted = persist_monotonic_direct_route_identity(&mut *transaction, &identity)
+        let persisted = persist_monotonic_direct_route_identity(&mut transaction, &identity)
             .await
             .db_context("failed to persist owned direct restore receipt")?;
         if !persisted {
@@ -1340,7 +1339,7 @@ impl DirectSubstrate {
             });
         }
         let placed = sandbox_direct::place_owned_restore_receipt(
-            &mut *transaction,
+            &mut transaction,
             sandbox_id,
             expected_node_id,
             lease.token,
@@ -1596,13 +1595,8 @@ impl DirectSubstrate {
                 .load_direct_route_provenance_from_node(sandbox_id, &source_node)
                 .await?
         {
-            let mut connection = self
-                .pool
-                .acquire()
-                .await
-                .db_context("failed to acquire direct route provenance connection")?;
-            route_provenance::retain_generations(
-                &mut *connection,
+            route_provenance::retain_generations_alone(
+                &self.pool,
                 sandbox_id,
                 route_generation,
                 execution_generation,
@@ -1792,10 +1786,10 @@ impl DirectSubstrate {
 
     async fn retain_active_direct_route_provenance(
         &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        transaction: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
-        route_provenance::retain_route_identity_generations(&mut **transaction, sandbox_id)
+        route_provenance::retain_route_identity_generations(&mut *transaction, sandbox_id)
             .await
             .db_context_with(|| {
                 format!("failed to retain active direct route provenance for sandbox {sandbox_id}")
@@ -1813,7 +1807,7 @@ impl DirectSubstrate {
             .db_context("failed to begin direct route identity clear")?;
         self.retain_active_direct_route_provenance(&mut transaction, sandbox_id)
             .await?;
-        route_identities::delete(&mut *transaction, sandbox_id)
+        route_identities::delete(&mut transaction, sandbox_id)
             .await
             .db_context("failed to clear direct route identity")?;
         transaction
@@ -2011,7 +2005,7 @@ impl DirectSubstrate {
     ) -> Result<Option<String>, SubstrateError> {
         super::environment_placement::work_environment(
             self.environment_placement,
-            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+            &self.pool,
             template,
             content_hash,
             scope,
@@ -3087,7 +3081,7 @@ impl DirectSubstrate {
         // The candidate's row lock is the transaction's first statement; see
         // the verb for what it locks and why.
         let route = sandbox_direct::adoption::lock_live_adoption_candidate(
-            &mut *transaction,
+            &mut transaction,
             sandbox_id,
             read_lifecycle,
             node.id,
@@ -3109,7 +3103,7 @@ impl DirectSubstrate {
         );
         let adopted = match adoptable {
             Some((one_generation, started_now)) => sandbox_direct::adopt_live_execution(
-                &mut *transaction,
+                &mut transaction,
                 sandbox_id,
                 node.id,
                 read_lifecycle,
@@ -4345,7 +4339,7 @@ impl SubstrateAdapter for DirectSubstrate {
             response, sandbox_id, "direct",
         );
         super::persist_optional_current_local_artifact(
-            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+            &self.pool,
             sandbox_id,
             published_artifact,
             ArtifactOrigin::Suspend,

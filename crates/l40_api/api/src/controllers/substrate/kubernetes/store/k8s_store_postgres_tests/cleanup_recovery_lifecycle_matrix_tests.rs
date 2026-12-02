@@ -97,7 +97,7 @@ impl Recovery {
     async fn recover(
         self,
         fixture: &PostgresStore,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> TestResult<Option<bool>> {
         Ok(match self {
@@ -167,7 +167,7 @@ async fn cleanup_recoveries_revert_only_their_stored_lifecycles() -> TestResult 
                 .ensure_active_execution_row(sandbox_id)
                 .await?;
 
-            let mut cleanup = pool.begin().await?;
+            let mut cleanup = Db::from(pool.clone()).begin().await?;
             assert!(
                 K8sStore::lock_sandbox_for_execution_mutation_in(&mut cleanup, sandbox_id).await?
             );
@@ -193,21 +193,21 @@ async fn cleanup_recoveries_revert_only_their_stored_lifecycles() -> TestResult 
                 "SELECT lifecycle_changed_at::text FROM sandboxes WHERE id = $1"
             ))
             .bind(sandbox_id)
-            .fetch_one(&mut *cleanup)
+            .fetch_one((&mut cleanup).into_sqlx())
             .await?;
             sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
                 .bind(sandbox_id)
                 .bind(stored)
-                .execute(&mut *cleanup)
+                .execute((&mut cleanup).into_sqlx())
                 .await?;
             sqlx::query(sql!(
                 "UPDATE sandboxes SET lifecycle_changed_at = $2::timestamptz WHERE id = $1"
             ))
             .bind(sandbox_id)
             .bind(changed_at)
-            .execute(&mut *cleanup)
+            .execute((&mut cleanup).into_sqlx())
             .await?;
-            let before = recovered_columns(&mut *cleanup, sandbox_id).await?;
+            let before = recovered_columns((&mut cleanup).into_sqlx(), sandbox_id).await?;
             // Both recoveries clear the clock the cleanup just bumped, so a
             // refusal of a row already `suspended` shows only here.
             assert!(

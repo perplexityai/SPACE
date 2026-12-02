@@ -454,18 +454,18 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
     assert!(!record("first-pod", "10.0.0.9").await?);
     assert_eq!(row().await?, ("running".into(), Some("10.0.0.1".into())));
 
-    let mut conn = fixture.pool.acquire().await?;
+    let mut tx = Db::from(fixture.pool.clone()).begin().await?;
     fixture
         .store
         .update_active_execution_pod_metadata(
-            &mut conn,
+            &mut tx,
             sandbox_id,
             generation,
             Some("first-pod"),
             None,
         )
         .await?;
-    drop(conn);
+    tx.commit().await?;
     assert_eq!(row().await?, ("created".into(), None));
     assert!(record("first-pod", "10.0.0.1").await?);
 

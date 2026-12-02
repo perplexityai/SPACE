@@ -142,7 +142,7 @@ impl K8sStore {
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(false);
         }
-        let refuse = pod_tracking::stopped_execution_retirement_refused(&mut *tx, sandbox_id)
+        let refuse = pod_tracking::stopped_execution_retirement_refused(&mut tx, sandbox_id)
             .await
             .db_context("failed to check for an execution newer than the stop")?;
         if refuse {
@@ -176,13 +176,10 @@ impl K8sStore {
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(false);
         }
-        let released = pod_tracking::release_published_stopped_evacuation(
-            &mut *tx,
-            sandbox_id,
-            source_node_id,
-        )
-        .await
-        .db_context("failed to release stopped evacuation placement")?;
+        let released =
+            pod_tracking::release_published_stopped_evacuation(&mut tx, sandbox_id, source_node_id)
+                .await
+                .db_context("failed to release stopped evacuation placement")?;
         tx.commit()
             .await
             .db_context("failed to commit stopped evacuation release")?;
@@ -212,7 +209,7 @@ impl K8sStore {
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(true);
         }
-        let active_exists = pplx_space_sandbox_store::k8s_executions::exists(&mut *tx, sandbox_id)
+        let active_exists = pplx_space_sandbox_store::k8s_executions::exists(&mut tx, sandbox_id)
             .await
             .map_err(sqlx::Error::from)
             .db_context("failed to re-check execution absence")?;
@@ -270,7 +267,7 @@ impl K8sStore {
             return Ok(false);
         }
         let filled = k8s_execution_pod_tracking::backfill_missing_pod_uid(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             generation,
             activation_attempt_id,
@@ -374,7 +371,7 @@ impl K8sStore {
         // Clearing the pod UID stamps `pod_materialized_at` first if the row
         // held one, so the record that a pod ran outlives the UID.
         let cleared = k8s_execution_pod_tracking::clear_absent_recovery_pod(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             generation,
             ActiveExecutionState::RecoveryFailed.as_str(),
@@ -549,7 +546,7 @@ impl K8sStore {
                 .await?;
             let what = "failed to query pod metadata for missing-pod cleanup";
             let current_row = pplx_space_sandbox_store::k8s_executions::active_execution_status(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
             )
@@ -638,7 +635,7 @@ impl K8sStore {
 
     pub(super) async fn clear_pod_tracking_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         placement_clock: PlacementClock,
     ) -> Result<(), SubstrateError> {
@@ -648,7 +645,7 @@ impl K8sStore {
         // churn. No-op for non-pooled sandboxes and for `cleanup_pending`
         // slots (the failed-boot path still owns those).
         let slot_deleted =
-            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut **tx, sandbox_id)
+            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut *tx, sandbox_id)
                 .await
                 .db_context("failed to delete claimed pool slot")?;
         if slot_deleted {
@@ -665,11 +662,11 @@ impl K8sStore {
         // [`PlacementClock`].
         let unplaced = match placement_clock {
             PlacementClock::Bump => {
-                pod_tracking::unplace_after_pod_teardown(&mut **tx, sandbox_id).await
+                pod_tracking::unplace_after_pod_teardown(&mut *tx, sandbox_id).await
             }
             PlacementClock::Preserve => {
                 pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
-                    &mut **tx, sandbox_id,
+                    &mut *tx, sandbox_id,
                 )
                 .await
             }
@@ -691,34 +688,34 @@ impl K8sStore {
 
     pub(super) async fn recover_markerless_restoring_after_execution_cleanup_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
         // Callers hold the sandbox row lock and retire the authoritative
         // execution earlier in this transaction. Execution creation takes the
         // same lock, so a successor cannot appear between this proof and commit.
-        pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut **tx, sandbox_id)
+        pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, sandbox_id)
             .await
             .db_context("failed to recover markerless restoring sandbox after execution cleanup")
     }
 
     pub(super) async fn recover_started_after_suspend_cleanup_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
-        pod_tracking::recover_started_after_execution_retired(&mut **tx, sandbox_id)
+        pod_tracking::recover_started_after_execution_retired(&mut *tx, sandbox_id)
             .await
             .db_context("failed to recover started sandbox with current suspend snapshot")
     }
 
     pub(super) async fn recover_started_after_failed_recovery_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
     ) -> Result<bool, SubstrateError> {
-        pod_tracking::recover_started_after_failed_recovery(&mut **tx, sandbox_id, generation)
+        pod_tracking::recover_started_after_failed_recovery(&mut *tx, sandbox_id, generation)
             .await
             .db_context("failed to recover started sandbox with current suspend snapshot")
     }

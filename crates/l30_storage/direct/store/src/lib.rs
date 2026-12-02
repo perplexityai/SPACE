@@ -17,7 +17,9 @@
 //! [`route_identities::store_unless_newer`],
 //! [`route_identities::accept_receipt`] and
 //! [`route_provenance::retain_generations`] take a transaction or connection
-//! and refuse a pool. The caller keeps everything around them: the
+//! and refuse a pool. [`route_provenance::retain_generations_alone`] is the
+//! one verb that takes only the pool: it runs that upsert for a caller that
+//! writes nothing else with it. The caller keeps everything around them: the
 //! transactions and their order, the `sandboxes` or `nodes` row locks it
 //! takes first, the decoding of what a verb returns and the mapping of its
 //! errors.

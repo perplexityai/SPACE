@@ -25,10 +25,10 @@ impl K8sStore {
     /// committed yet, which takes no config row.
     pub(in crate::controllers::substrate::kubernetes) async fn lock_template_against_twin_inserts(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Tx<'_>,
         template_name: &str,
     ) -> Result<(), SubstrateError> {
-        pplx_space_template_store::templates::share_lock_if_present(&mut **tx, template_name)
+        pplx_space_template_store::templates::share_lock_if_present(&mut *tx, template_name)
             .await
             .db_context("failed to lock the template against twin inserts")?;
         Ok(())
@@ -38,7 +38,7 @@ impl K8sStore {
     /// when there's no such config. Takes no lock.
     pub(in crate::controllers::substrate::kubernetes) async fn pool_config_template(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         config_id: Uuid,
     ) -> Result<Option<String>, SubstrateError> {
         pplx_space_cluster_pool::pool_config_template_name(&mut *conn, config_id)

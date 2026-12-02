@@ -16,7 +16,6 @@ use crate::controllers::substrate::{
     PooledPrepareFailureCleanup, PublishedLocalArtifact, create_wait_should_preserve_node_work,
     enqueue_artifact_backup_with_client,
 };
-use crate::driver_db::DriverDbContext;
 use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 use crate::node_group_placement::{
     NodeGroupPlacementResolveError, PlacementSubject, ResolvePath as NodeGroupResolvePath,

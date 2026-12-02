@@ -141,7 +141,7 @@ impl K8sStore {
     )]
     async fn write_tracked_pod_in(
         &self,
-        tx: &mut PgConnection,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
         tracked: &super::runtime_attribution::TrackedPod,
@@ -222,7 +222,7 @@ impl K8sStore {
         // held one, so the record that a pod ran outlives the UID.
         let claimed =
             pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization(
-                &mut *tx, sandbox_id, generation,
+                &mut tx, sandbox_id, generation,
             )
             .await
             .db_context("failed to claim pod materialization")?;
@@ -319,7 +319,7 @@ impl K8sStore {
 
             if active_execution {
                 pplx_space_sandbox_store::wake::record_pod_node_placement(
-                    &mut *tx, sandbox_id, node_id,
+                    &mut tx, sandbox_id, node_id,
                 )
                 .await
                 // Classified like every sibling in this transaction; the

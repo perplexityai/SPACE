@@ -115,7 +115,7 @@ impl K8sStore {
     /// With attribution off the sandbox isn't read at all.
     pub(super) async fn lock_tracked_pod_in(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
     ) -> Result<Option<TrackedPod>, SubstrateError> {
@@ -187,7 +187,7 @@ impl K8sStore {
     /// Set the record to `client_id` inside the caller's transaction, which
     /// already holds the `sandboxes` row lock.
     pub(super) async fn attribute_runtime_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         client_id: Option<&ClientId>,
     ) -> Result<(), SubstrateError> {
