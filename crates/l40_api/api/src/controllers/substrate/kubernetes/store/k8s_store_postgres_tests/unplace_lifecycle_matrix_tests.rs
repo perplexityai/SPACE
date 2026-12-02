@@ -6,6 +6,9 @@
 //! drain can leave on the row. The expected tables are written out rather
 //! than derived from the statements.
 
+use std::future::Future;
+
+use futures_util::StreamExt as _;
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::publish_ready_disk_artifact;
 use pplx_space_sandbox_model::SandboxId;
@@ -160,6 +163,53 @@ async fn seed(
     Ok((sandbox_id, placement_columns(pool, sandbox_id).await?))
 }
 
+/// The tests each matrix deals its cells into by position, one per `shard`
+/// value from 0 to `SHARDS - 1`, so every cell, a new one included, lands in
+/// exactly one of them. Each cell seeds its own sandbox and checks it in
+/// about twenty round trips to Postgres; one after another, the unplace
+/// matrix's 152 cells took two seconds and more on a loaded CI runner.
+const SHARDS: usize = 4;
+// Both tests below list their shards as `#[values(0, 1, 2, 3)]`, which can't
+// name `SHARDS`; a mismatch would silently skip cells, so changing one without
+// the other fails to compile.
+const _: () = assert!(
+    SHARDS == 4,
+    "update both `#[values]` shard lists to match SHARDS"
+);
+
+/// The cells a shard checks at once, each on its own connection, so both
+/// matrices' shards running together hold 64 connections.
+const CONCURRENT_CELLS: usize = 8;
+
+/// The fixture for a matrix: one connection per concurrent cell, since a cell
+/// holds at most one at a time.
+async fn matrix_store() -> TestResult<PostgresStore> {
+    postgres_store_with_max_connections(CONCURRENT_CELLS as u32).await
+}
+
+/// Runs `check` on `shard`'s cells, [`CONCURRENT_CELLS`] at a time, and
+/// returns the mismatches it reports, in table order.
+async fn shard_mismatches<C, F>(
+    shard: usize,
+    cells: impl IntoIterator<Item = C>,
+    check: impl FnMut(C) -> F,
+) -> TestResult<Vec<String>>
+where
+    F: Future<Output = TestResult<Option<String>>>,
+{
+    let cells = cells.into_iter().skip(shard).step_by(SHARDS);
+    let checked: Vec<_> = futures_util::stream::iter(cells)
+        .map(check)
+        .buffered(CONCURRENT_CELLS)
+        .collect()
+        .await;
+    let mut mismatches = Vec::new();
+    for mismatch in checked {
+        mismatches.extend(mismatch?);
+    }
+    Ok(mismatches)
+}
+
 /// Whether `after` is `before` unplaced, with the clock bumped or kept.
 fn unplaced(before: &PlacementColumns, after: &PlacementColumns, clock: PlacementClock) -> bool {
     let clock_matches = match clock {
@@ -172,9 +222,12 @@ fn unplaced(before: &PlacementColumns, after: &PlacementColumns, clock: Placemen
         && clock_matches
 }
 
+#[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
-async fn pod_teardown_never_unplaces_a_stopped_row() -> TestResult {
-    let fixture = postgres_store().await?;
+async fn pod_teardown_never_unplaces_a_stopped_row(
+    #[values(0, 1, 2, 3)] shard: usize,
+) -> TestResult {
+    let fixture = &matrix_store().await?;
     let pool = &fixture.pool;
     let columns = [
         (Shape::NEITHER, PlacementClock::Bump),
@@ -187,10 +240,15 @@ async fn pod_teardown_never_unplaces_a_stopped_row() -> TestResult {
         (Shape::PUBLISHED, PlacementClock::Preserve),
     ];
 
-    let mut mismatches = Vec::new();
-    for (stored, cells) in stored_lifecycle_matrix(columns, UNPLACE_EXPECTED) {
-        for ((shape, clock), expect) in cells {
-            let (sandbox_id, before) = seed(&fixture, stored, shape).await?;
+    let cells = stored_lifecycle_matrix(columns, UNPLACE_EXPECTED)
+        .into_iter()
+        .flat_map(|(stored, cells)| cells.map(|(column, expect)| (stored, column, expect)));
+
+    let mismatches = shard_mismatches(
+        shard,
+        cells,
+        |(stored, (shape, clock), expect)| async move {
+            let (sandbox_id, before) = seed(fixture, stored, shape).await?;
             let mut cleanup = pool.begin().await?;
             assert!(
                 K8sStore::lock_sandbox_for_execution_mutation_in(&mut cleanup, sandbox_id).await?
@@ -207,20 +265,21 @@ async fn pod_teardown_never_unplaces_a_stopped_row() -> TestResult {
             } else {
                 after == before
             };
-            if !row_matches {
-                mismatches.push(format!(
-                    "{shape:?} {clock:?} from {stored:?}: {before:?} -> {after:?}"
-                ));
-            }
-        }
-    }
+            Ok((!row_matches)
+                .then(|| format!("{shape:?} {clock:?} from {stored:?}: {before:?} -> {after:?}")))
+        },
+    )
+    .await?;
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     Ok(())
 }
 
+#[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
-async fn the_drain_releases_only_a_published_stopped_row_nothing_runs_in() -> TestResult {
-    let fixture = postgres_store().await?;
+async fn the_drain_releases_only_a_published_stopped_row_nothing_runs_in(
+    #[values(0, 1, 2, 3)] shard: usize,
+) -> TestResult {
+    let fixture = &matrix_store().await?;
     let pool = &fixture.pool;
     let columns = [
         Shape::NEITHER,
@@ -230,31 +289,31 @@ async fn the_drain_releases_only_a_published_stopped_row_nothing_runs_in() -> Te
         Shape::STARTING,
     ];
 
-    let mut mismatches = Vec::new();
-    for (stored, cells) in stored_lifecycle_matrix(columns, RELEASE_EXPECTED) {
-        for (shape, expect) in cells {
-            let (sandbox_id, before) = seed(&fixture, stored, shape).await?;
-            let source = before
-                .active_node_id
-                .expect("the seed places every row on a node");
-            let released = fixture
-                .store
-                .release_stopped_evacuation_placement(sandbox_id, source)
-                .await?;
+    let cells = stored_lifecycle_matrix(columns, RELEASE_EXPECTED)
+        .into_iter()
+        .flat_map(|(stored, cells)| cells.map(|(shape, expect)| (stored, shape, expect)));
 
-            let after = placement_columns(pool, sandbox_id).await?;
-            let row_matches = if expect.applies() {
-                unplaced(&before, &after, PlacementClock::Bump)
-            } else {
-                after == before
-            };
-            if released != expect.applies() || !row_matches {
-                mismatches.push(format!(
-                    "{shape:?} from {stored:?}: released {released}, {before:?} -> {after:?}"
-                ));
-            }
-        }
-    }
+    let mismatches = shard_mismatches(shard, cells, |(stored, shape, expect)| async move {
+        let (sandbox_id, before) = seed(fixture, stored, shape).await?;
+        let source = before
+            .active_node_id
+            .expect("the seed places every row on a node");
+        let released = fixture
+            .store
+            .release_stopped_evacuation_placement(sandbox_id, source)
+            .await?;
+
+        let after = placement_columns(pool, sandbox_id).await?;
+        let row_matches = if expect.applies() {
+            unplaced(&before, &after, PlacementClock::Bump)
+        } else {
+            after == before
+        };
+        Ok((released != expect.applies() || !row_matches).then(|| {
+            format!("{shape:?} from {stored:?}: released {released}, {before:?} -> {after:?}")
+        }))
+    })
+    .await?;
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     Ok(())
 }
