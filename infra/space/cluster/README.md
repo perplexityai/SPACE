@@ -131,9 +131,10 @@ holds bench-only settings that are not test hooks, such as a 45 s
 turns drain v2 on for the controller the same way. `templates/validate.yaml`
 refuses either switch here until drain v2 is ready to enable. The bring-up
 passes `space-sandbox-manager-local`'s `values-kind.yaml` too, which turns on
-cold-sandbox eviction at a two-minute idle and shortens the cluster-deleted
-eviction quiescence to 10 s. This chart reads none of these files, so those
-settings keep their binary defaults here: eviction off, and 600 s. Firewall
+cold-sandbox eviction at a two-minute idle, shortens the cluster-deleted
+eviction quiescence to 10 s, and turns on the on-node snapshot reaper, always
+engaged. This chart reads none of these files, so those settings keep their
+binary defaults here: eviction off, 600 s, and the reaper off. Firewall
 rules delivery is Kind-only for now: `templates/validate.yaml` refuses
 `space-internal-api-local.firewallRules.enrollmentEnabled` unless it is empty
 or `"false"`, and a non-empty
@@ -169,6 +170,24 @@ its default, and the comments in the chart's `values-kind.yaml` explain the
 bench's choices. `install.sh` passes your file to the `space-builder` release
 after `chart/values-builder.yaml`, so your `sandboxEviction` replaces that
 file's null and turns eviction on in the builder release's sandbox-manager too.
+
+With the reaper off, nothing deletes a backed-up local snapshot artifact (a
+named snapshot, a stopped disk, a retired suspend snapshot) for being idle and
+unpinned, so they stay in the node's cache until another path removes them. To
+reclaim them, set `space-sandbox-manager-local.snapshotReaper.enabled: true`,
+and `engageFraction` if the binary's 0.50 of `/space/cache` doesn't suit you;
+the chart renders them as `SPACE_SBX_GC_ENABLED` and
+`SPACE_SBX_GC_ENGAGE_FRACTION`. The loop's target fraction, interval, grace and
+idle are test hooks (`GcConfig::from_env` in
+`crates/l40_api/sbx/mgr/server/src/snapshot_gc.rs`): whatever the chart says, a
+release binary keeps its own target of 0.40 and its 300 s interval, 1800 s
+grace and 24 h idle. When that 0.40 is not below a positive `engageFraction`,
+sandbox-manager logs a warning and uses `engageFraction` minus 0.10, never
+below 0, as the target. With `engageFraction` 0, every tick runs and frees
+down to 0.40. The chart renders the four only when `rustBuild` is
+`test-hooks`, its default. As with eviction, your
+`snapshotReaper` replaces `chart/values-builder.yaml`'s null in the builder
+release.
 
 node-ctl's firewall rule delivery is Kind-only for now.
 `templates/validate.yaml` refuses `space-node-ctl-local.firewallRules.enabled`

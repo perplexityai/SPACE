@@ -5425,7 +5425,8 @@ class SnapshotReaperAssertions:
         if not config.enabled:
             raise SmokeConfigurationError(
                 f"the sandbox-manager on {node_name} does not enable SPACE_SBX_GC_ENABLED; the "
-                "snapshot reaper is off on this worker (see snapshotReaper in the kind chart)"
+                "snapshot reaper is off on this worker (see snapshotReaper in the kind chart's "
+                "values-kind.yaml)"
             )
         if (
             config.engage_fraction > 0.0

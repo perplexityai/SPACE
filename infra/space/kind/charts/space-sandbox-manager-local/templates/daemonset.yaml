@@ -144,17 +144,29 @@ spec:
             {{- if .enabled }}
             - name: SPACE_SBX_GC_ENABLED
               value: "1"
+            {{- /* A key left out or null keeps the binary default
+                   (`GcConfig::from_env`), as for eviction above. */}}
+            {{- if not (kindIs "invalid" .engageFraction) }}
             - name: SPACE_SBX_GC_ENGAGE_FRACTION
               value: {{ .engageFraction | quote }}
+            {{- end }}
             {{- if eq (include "space-node-service.rustBuild" $) "test-hooks" }}
+            {{- if not (kindIs "invalid" .targetFraction) }}
             - name: SPACE_SBX_GC_TARGET_FRACTION
               value: {{ .targetFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .intervalSecs) }}
             - name: SPACE_SBX_GC_INTERVAL_SECS
               value: {{ .intervalSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .graceSecs) }}
             - name: SPACE_SBX_GC_GRACE_SECS
               value: {{ .graceSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .idleSecs) }}
             - name: SPACE_SBX_GC_IDLE_SECS
               value: {{ .idleSecs | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}

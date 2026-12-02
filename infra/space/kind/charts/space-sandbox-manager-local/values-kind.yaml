@@ -2,7 +2,9 @@
 # roles. The caller-provided-cluster chart (infra/space/cluster/chart) does not,
 # so nothing here reaches a real cluster's install. Only values that are not
 # test hooks belong here: a test hook is inert in a release binary, these are
-# not.
+# not. The exception is the test-hook timers of a loop this file turns on,
+# which move with its switch, so a caller who turns that loop on gets the
+# binary's timers, not the bench's.
 
 # Keep cluster-deletion cleanup on the normal reconciler, with a short local
 # grace period in disposable Kind clusters. The worker default is 600 seconds.
@@ -57,3 +59,42 @@ sandboxEviction:
   # every tick. Nothing on a fresh bench qualifies (it needs an unpinned
   # suspended row with no upload job), so keep its per-tick RPC budget minimal.
   reuploadMaxPerTick: "1"
+
+# On-node snapshot artifact reaper — sandbox-manager's LRU loop that deletes
+# local snapshot artifacts (named user snapshots, stopped disk artifacts,
+# retired suspend snapshots) once they are backed up (`backup_completed_at`),
+# not pinned by any sandbox's `current_local_artifact_id`, idle, and past
+# grace, through node-mgr's `DeleteCacheArtifact` (which handles btrfs
+# subvolume roots as well as plain directories). Read once at sandbox-manager
+# start.
+#
+# Smoke-sized like the eviction loop above: `engageFraction: "0"` is the
+# documented always-on gate; `idleSecs: "60"` and `graceSecs: "60"` let
+# `local.garbage_collectors_reclaim_independent_resources` wait out its fork
+# snapshot.
+# "Idle" is `local_artifacts.last_touched_at`,
+# set at insert and moved only by a suspend re-stage or a restore lease
+# commit; a fork's source snapshot gets neither, so it is reapable one minute
+# after the fork. Grace counts from the newer of insert and last touch, so the
+# delay can never drop below 60 s, and idle is set to that floor. The
+# scenario's positive probe runs right after the fork returns, which takes
+# about 10 s on a bench, so a minute still leaves it several times that on a
+# slow runner. What else this reaches on a bench: nothing unbacked, nothing
+# younger than a minute, and nothing pinned — a suspended or restored
+# sandbox pins its current artifact (the pin is cleared only while a
+# re-suspend is in flight, and that re-suspend deletes the previous rows
+# when it publishes) — i.e. only cold named snapshots that already have a
+# durable copy. With target 0 the loop also logs "disk still over target
+# after tick" every tick; that is the always-on gate talking, not a fault.
+# Target, interval, grace and idle are test hooks (`GcConfig::from_env` in
+# snapshot_gc.rs): the release lane (`rustBuild: release`) renders only the
+# switch and the engage gate, and its binaries reap at the release timers.
+# WORKERS ONLY; values-builder.yaml, passed after this file for the builder
+# release, sets this to null.
+snapshotReaper:
+  enabled: true
+  engageFraction: "0"
+  targetFraction: "0"
+  intervalSecs: "15"
+  graceSecs: "60"
+  idleSecs: "60"
