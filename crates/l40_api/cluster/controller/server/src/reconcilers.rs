@@ -415,7 +415,7 @@ pub async fn run_reconcilers(
     let public_operation_dispatcher_config =
         public_operation_dispatcher::ReconcilerConfig::from_env();
     let retention_config = snapshot_retention_sweeper::ReconcilerConfig::from_env();
-    // One SDK cache/poller for both consumers; disabled loops need neither.
+    // Share the SDK cache/poller; disabled loops need neither.
     let feature_flags = if public_operation_dispatcher_config.enabled || retention_config.enabled {
         pplx_space_feature_flags::FeatureFlagClient::from_env()
     } else {
@@ -433,6 +433,21 @@ pub async fn run_reconcilers(
             )
             .map_err(ReconcilerRuntimeError::from)
         })?;
+    let archive_sweep = retention_config
+        .scoped_bucket
+        .clone()
+        .zip(public_operation_dispatcher_config.archive_admission_capacity())
+        .map(
+            |(bucket, capacity)| public_operation_retention::ArchiveSweep {
+                pool: credentials_pool.clone(),
+                flags: feature_flags.clone(),
+                bucket,
+                managed_by: pplx_space_api::controllers::substrate::SubstrateAdapter::managed_by(
+                    substrate.as_ref(),
+                ),
+                capacity,
+            },
+        );
     let mut handles = vec![
         tokio::spawn(trigger_fanout::run(
             Db::from(pool.clone()),
@@ -448,6 +463,7 @@ pub async fn run_reconcilers(
         tokio::spawn(public_operation_retention::run_with_pool(
             public_operation_retention::ReconcilerConfig::from_env(),
             pool.clone(),
+            archive_sweep,
             shutdown_token.child_token(),
         )),
         // Gauges of the public operations queued and running. Read-only and

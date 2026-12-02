@@ -2,6 +2,82 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
+#[tokio::test]
+async fn archive_sweep_requires_flag_and_dispatcher_headroom() -> pplx_space_test_env::TestResult {
+    use pplx_space_artifact_model::snapshot_attempt_key_prefix;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
+    use pplx_space_sandbox_fixtures::{DbTime, SandboxSeed, seed_sandbox};
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sql_locator::sql;
+    use serde_json::json;
+
+    let db = pg_test_db().await?;
+    let sandbox = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            lifecycle: SandboxLifecycle::Suspended.into(),
+            lifecycle_changed_at: DbTime::Ago(Duration::from_secs(40 * 86400)),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?;
+    let snapshot = uuid::Uuid::now_v7();
+    let key = snapshot_attempt_key_prefix("tenant", &sandbox.to_string(), &snapshot.to_string());
+    sqlx::query(sql!(
+        "WITH org AS (
+             UPDATE organizations SET snapshot_base_object_storage_uri = 's3://example-snapshots/tenant?region=us-east-1'
+              WHERE id = $3 RETURNING id
+         ), snapshot AS (
+             INSERT INTO snapshots (id, sandbox_id, type, state, org_id, local_artifact_id, artifact_kind, artifact_origin)
+             SELECT $1, $2, 'full', 'ready', id, $1, 'full', 'suspend' FROM org RETURNING id, org_id
+         )
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, $4, org_id FROM snapshot"
+    )).bind(snapshot).bind(sandbox).bind(SEED_ORG_ID)
+        .bind(format!("s3://example-snapshots/{key}?region=us-east-1")).execute(&db.pool).await?;
+
+    let dispatcher = crate::public_operation_dispatcher::ReconcilerConfig::default();
+    let capacity = dispatcher
+        .archive_admission_capacity()
+        .ok_or("default dispatcher capacity missing")?;
+    let mut sweep = ArchiveSweep {
+        pool: CredentialsPool::shared(db.pool.clone()),
+        flags: FeatureFlagClient::disabled(),
+        bucket: "example-snapshots".into(),
+        managed_by: "space",
+        capacity,
+    };
+    let tick = Some("test-cluster");
+    assert!(sweep.tick(tick).await?.is_none());
+    for assignment in [
+        json!({}),
+        json!({"enabled": true, "idle_days": "30"}),
+        json!({"enabled": true, "idle_days": 45}),
+        json!({"enabled": true, "global_active": capacity.0}),
+        json!({"enabled": true, "per_org_active": capacity.1.get()}),
+    ] {
+        sweep.flags = FeatureFlagClient::fixed_json([(ARCHIVE_SWEEP_CONFIG.key(), assignment)]);
+        assert!(sweep.tick(tick).await?.is_none());
+    }
+    let unbounded = crate::public_operation_dispatcher::ReconcilerConfig {
+        org_slot_limit: None,
+        ..dispatcher.clone()
+    };
+    assert!(unbounded.archive_admission_capacity().is_none());
+    let unkeyed = crate::public_operation_dispatcher::ReconcilerConfig {
+        keyed_claim_enabled: false,
+        ..dispatcher
+    };
+    assert!(unkeyed.archive_admission_capacity().is_none());
+    sweep.flags =
+        FeatureFlagClient::fixed_json([(ARCHIVE_SWEEP_CONFIG.key(), json!({"enabled": true}))]);
+    assert!(
+        sweep.tick(tick).await?.is_some(),
+        "the same fixture admits with safe defaults"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 struct FakeSink {
     requests: Arc<Mutex<Vec<PublicOperationGcRequest>>>,

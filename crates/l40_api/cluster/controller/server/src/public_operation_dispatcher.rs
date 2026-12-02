@@ -158,6 +158,14 @@ impl Default for ReconcilerConfig {
 }
 
 impl ReconcilerConfig {
+    pub(crate) fn archive_admission_capacity(&self) -> Option<(usize, NonZeroU32)> {
+        if !self.enabled || !self.keyed_claim_enabled {
+            return None;
+        }
+        let slots = SlotPolicy::new(self);
+        Some((slots.other_concurrency(), slots.org_slot_limit?.contended))
+    }
+
     pub fn from_env() -> Self {
         Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }

@@ -1,14 +1,84 @@
-use std::time::{Duration, Instant};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    time::{Duration, Instant},
+};
 
 use pplx_space_api::public_operations::{
     FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcReport, PublicOperationGcRequest,
-    PublicOperationStore, PublicOperationStoreError,
+    PublicOperationStore, PublicOperationStoreError, admit_archive,
 };
+use pplx_space_feature_flags::{FeatureFlagClient, JsonFlag};
+use pplx_space_postgres_pool::CredentialsPool;
+use pplx_space_public_api::OperationId;
 use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TICK: Duration = Duration::from_secs(300);
+const ARCHIVE_SWEEP_CONFIG: JsonFlag = JsonFlag::new("space-archive-sweep-config");
+const DEFAULT_ARCHIVE_IDLE_DAYS: NonZeroU16 = NonZeroU16::new(30).expect("30 is nonzero");
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ArchiveSweepConfig {
+    enabled: bool,
+    idle_days: NonZeroU16,
+    global_active: NonZeroU32,
+    per_org_active: NonZeroU32,
+}
+
+impl Default for ArchiveSweepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_days: DEFAULT_ARCHIVE_IDLE_DAYS,
+            global_active: NonZeroU32::MIN,
+            per_org_active: NonZeroU32::MIN,
+        }
+    }
+}
+
+pub(crate) struct ArchiveSweep {
+    pub pool: CredentialsPool,
+    pub flags: FeatureFlagClient,
+    pub bucket: String,
+    pub managed_by: &'static str,
+    pub capacity: (usize, NonZeroU32),
+}
+
+impl ArchiveSweep {
+    async fn tick(
+        &self,
+        subject: Option<&str>,
+    ) -> Result<Option<OperationId>, PublicOperationStoreError> {
+        let Some(config): Option<ArchiveSweepConfig> = subject
+            .and_then(|id| {
+                self.flags
+                    .json_value(ARCHIVE_SWEEP_CONFIG, id, Default::default())
+            })
+            .and_then(|value| serde_json::from_value(value).ok())
+        else {
+            return Ok(None);
+        };
+        let (other, org) = self.capacity;
+        if !config.enabled
+            || config.global_active.get() as usize >= other
+            || config.per_org_active >= org
+        {
+            return Ok(None);
+        }
+        admit_archive(
+            &self.pool,
+            self.managed_by,
+            &self.bucket,
+            i32::from(config.idle_days.get()),
+            config.global_active,
+            config.per_org_active,
+        )
+        .await
+    }
+}
+
 const DEFAULT_MAX_RECORDS_PER_BATCH: u32 = 5_000;
 /// Native file mutations take an idempotency record per request, so expired
 /// records can arrive faster than one batch per tick removes them. A tick
@@ -135,8 +205,12 @@ where
     }
 }
 
-pub async fn run<S>(config: ReconcilerConfig, sink: S, shutdown_token: CancellationToken)
-where
+pub(crate) async fn run<S>(
+    config: ReconcilerConfig,
+    sink: S,
+    archive: Option<ArchiveSweep>,
+    shutdown_token: CancellationToken,
+) where
     S: RetentionSink,
 {
     tracing::info!(
@@ -169,17 +243,28 @@ where
                         tracing::warn!(error = %error, "public-operation-retention tick failed");
                     }
                 }
+                if let Some(archive) = &archive
+                    && let Err(error) = archive.tick(pplx_space_cluster_id::process_cluster_id().map(|id| id.as_str())).await
+                {
+                    tracing::warn!(%error, "archive admission tick failed");
+                }
             }
         }
     }
 }
 
-pub fn run_with_pool(
+pub(crate) fn run_with_pool(
     config: ReconcilerConfig,
     pool: PgPool,
+    archive: Option<ArchiveSweep>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
-    run(config, PublicOperationStore::new(pool), shutdown_token)
+    run(
+        config,
+        PublicOperationStore::new(pool),
+        archive,
+        shutdown_token,
+    )
 }
 
 #[cfg(test)]
