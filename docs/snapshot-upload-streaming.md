@@ -112,8 +112,7 @@ limiter, scheduler resource requests, and existing disk admission checks.
 
 The `snapshot.fork_copy.transfer_duration_ms` metric distinguishes
 `operation:copy` from `operation:pull|push` and records `outcome:success|error|timeout`.
-The `storage_class` tag records the requested destination tier (`hot` or `cold`),
-or `default` for ordinary copies, pulls, and pushes. The copy duration includes
+The copy duration includes
 queueing and completion verification. Published artifact bytes remain logical
 disk plus metadata bytes, not compressed S3 bytes or worker traffic.
 

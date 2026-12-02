@@ -228,32 +228,19 @@ impl Substrate {
     /// Copy a durable artifact into a new sandbox's snapshot on the node
     /// behind `target`. Shared over any substrate: the adapter only says how
     /// to reach the node.
-    ///
-    /// For a classed copy, a worker success whose `verified_disk_storage_class`
-    /// does not match the requested class returns
-    /// [`DurableSnapshotError::StorageClassUnverified`], which the fork
-    /// executor treats as a terminal failed precondition.
     pub async fn create_snapshot_from_durable_artifact(
         &self,
         target: &NodeApiTarget<'_>,
         copy: CopyDurableArtifact,
     ) -> Result<PublishedDurableSnapshot, DurableSnapshotError> {
         use pplx_space_sbx_mgr_client::proto::{
-            ArtifactOrigin, ClassedDurableArtifactSnapshotSource, DurableArtifactSnapshotSource,
-            create_snapshot_source::Source,
+            ArtifactOrigin, DurableArtifactSnapshotSource, create_snapshot_source::Source,
         };
         let artifact = DurableArtifactSnapshotSource {
             source_storage_uri: copy.source_storage_uri,
             destination_storage_uri: copy.destination_storage_uri,
             destination_sandbox_id: copy.target_sandbox_id.to_string(),
             destination_origin: ArtifactOrigin::Fork as i32,
-        };
-        let source = match copy.disk_storage_class {
-            Some(class) => Source::ClassedDurableArtifact(ClassedDurableArtifactSnapshotSource {
-                artifact: Some(artifact),
-                storage_class: class as i32,
-            }),
-            None => Source::DurableArtifact(artifact),
         };
         let endpoint_addr = self.resolve_node_api_endpoint(target).await?;
         let mut node_api = retrying_worker_node_api(&endpoint_addr, Duration::from_secs(30))?;
@@ -270,7 +257,7 @@ impl Substrate {
                         },
                     ),
                     source: Some(pplx_space_sbx_mgr_client::proto::CreateSnapshotSource {
-                        source: Some(source),
+                        source: Some(Source::DurableArtifact(artifact)),
                     }),
                 },
                 Duration::from_secs(600),
@@ -284,12 +271,6 @@ impl Substrate {
                 .ok_or_else(|| SubstrateError::Failed {
                     message: "durable snapshot response omitted its storage identity".to_string(),
                 })?;
-        if copy
-            .disk_storage_class
-            .is_some_and(|class| published.verified_disk_storage_class != Some(class as i32))
-        {
-            return Err(DurableSnapshotError::StorageClassUnverified);
-        }
         Ok(PublishedDurableSnapshot {
             storage_uri: published.storage_uri,
             bytes_published: published.bytes_published,
