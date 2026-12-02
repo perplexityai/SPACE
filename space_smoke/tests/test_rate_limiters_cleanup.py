@@ -6,11 +6,12 @@ import io
 import json
 import signal
 import threading
+import time
 import unittest
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
@@ -84,6 +85,78 @@ class _PausingFixture(_Fixture):
 
     def wait(self, seconds: float, *, reason: str | None = None) -> None:
         pause(0.001)
+
+
+_SignalHandler = Callable[[int, FrameType | None], object]
+
+
+class _MainThreadAlarm:
+    """A barrier action that interrupts the main thread with `SIGALRM`, and
+    sends it again until the handler `_scenario_deadline` installed has run.
+
+    The action runs once the main thread has given the workers the GIL, which
+    it does on its way into `Thread.join`. A signal that lands after it
+    releases the GIL but before the join's wait begins interrupts nothing:
+    CPython runs the handler only once the join returns, after the stalled
+    worker's own wait has expired. A repeat lands in the wait and ends it.
+    While `installed`, each handler the deadline installs runs once per
+    `send`, so a repeat already sent can't raise again mid-unwind, and the
+    handler the deadline restores ignores one rather than ending the process.
+    """
+
+    def __init__(self) -> None:
+        main_thread_id = threading.main_thread().ident
+        assert main_thread_id is not None
+        self._main_thread_id = main_thread_id
+        # Reentrant: a repeat can run the handler again from inside it.
+        self._lock = threading.RLock()
+        self._pending = False
+        self._handled = threading.Event()
+
+    @contextmanager
+    def installed(self) -> Iterator[None]:
+        real_signal = signal.signal
+
+        def ignore(_signum: int, _frame: FrameType | None) -> None:
+            return None
+
+        def install(signum: int, handler: Any) -> Any:
+            if signum == signal.SIGALRM and callable(handler) and handler is not ignore:
+                handler = self._once(handler)
+            return real_signal(signum, handler)
+
+        previous = real_signal(signal.SIGALRM, ignore)
+        try:
+            with mock.patch("space_smoke.runtime.signal.signal", install):
+                yield
+        finally:
+            real_signal(signal.SIGALRM, previous)
+
+    def _once(self, handler: _SignalHandler) -> _SignalHandler:
+        def run(signum: int, frame: FrameType | None) -> None:
+            with self._lock:
+                pending, self._pending = self._pending, False
+            if pending:
+                self._handled.set()
+                handler(signum, frame)
+
+        return run
+
+    def send(self) -> None:
+        self._handled.clear()
+        with self._lock:
+            self._pending = True
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            # Under the lock, so nothing is sent once the handler has run.
+            with self._lock:
+                if not self._pending:
+                    return
+                signal.pthread_kill(self._main_thread_id, signal.SIGALRM)
+            self._handled.wait(0.01)
+        with self._lock:
+            self._pending = False
+        raise AssertionError("the main thread never ran its SIGALRM handler")
 
 
 class _Probe:
@@ -689,7 +762,7 @@ class ScopedLimiterCleanup(unittest.TestCase):
         # `sweep_admitted` waits for interrupted create workers before
         # reconciling, and any straggler that outlives the settle window fails
         # cleanup loudly and reaps its own sandbox on late arrival.
-        main_thread_id = threading.get_ident()
+        alarm = _MainThreadAlarm()
         reconciled: list[dict[str, str]] = []
         killed_ids: list[str] = []
         release_connects = threading.Event()
@@ -698,15 +771,9 @@ class ScopedLimiterCleanup(unittest.TestCase):
         create_returned = threading.Event()
         release_straggler = threading.Event()
         straggler_reaped = threading.Event()
-        connect_ready = threading.Barrier(
-            2, action=lambda: signal.pthread_kill(main_thread_id, signal.SIGALRM)
-        )
-        creates_ready = threading.Barrier(
-            3, action=lambda: signal.pthread_kill(main_thread_id, signal.SIGALRM)
-        )
-        straggler_ready = threading.Barrier(
-            1, action=lambda: signal.pthread_kill(main_thread_id, signal.SIGALRM)
-        )
+        connect_ready = threading.Barrier(2, action=alarm.send)
+        creates_ready = threading.Barrier(3, action=alarm.send)
+        straggler_ready = threading.Barrier(1, action=alarm.send)
         phase_mode = ["early"]
         slow_lock = threading.Lock()
         slow_seq = [0]
@@ -756,11 +823,12 @@ class ScopedLimiterCleanup(unittest.TestCase):
         fanout_assertions = RateLimiterAssertions(
             cast(Any, _PausingFixture()), cast(Any, admin), cast(Any, _SlowProbe()), ResourceScope()
         )
-        # Barrier actions deliver `SIGALRM` deterministically once all workers
-        # reach the stall point; patching `setitimer` avoids racing an OS timer
-        # against `SIG_DFL` restoration if thread startup pauses under CI load.
+        # Barrier actions interrupt the main thread once every worker reaches
+        # the stall point (`_MainThreadAlarm`); patching `setitimer` avoids
+        # racing an OS timer against `SIG_DFL` restoration if thread startup
+        # pauses under CI load.
         try:
-            with mock.patch("space_smoke.runtime.signal.setitimer"):
+            with mock.patch("space_smoke.runtime.signal.setitimer"), alarm.installed():
                 with self.assertRaises(ScenarioTimedOut):
                     with _scenario_deadline(30.0, label="execution"):
                         fanout_assertions._release_together(
@@ -811,9 +879,7 @@ class ScopedLimiterCleanup(unittest.TestCase):
                 # If an interrupted worker finishes while Pass 1's DELETE is in
                 # progress and that DELETE then hits `ScenarioTimedOut`, the
                 # sweep hands off the newly arrived ID so it isn't leaked.
-                during_delete_ready = threading.Barrier(
-                    1, action=lambda: signal.pthread_kill(main_thread_id, signal.SIGALRM)
-                )
+                during_delete_ready = threading.Barrier(1, action=alarm.send)
                 release_during_delete = threading.Event()
                 during_delete_recorded = threading.Event()
                 during_delete_reaped = threading.Event()
@@ -871,9 +937,7 @@ class ScopedLimiterCleanup(unittest.TestCase):
 
                 # Likewise if Pass 2's own DELETE is interrupted by `ScenarioTimedOut`,
                 # the late-arriving ID isn't marked killed early and is handed off.
-                pass2_ready = threading.Barrier(
-                    1, action=lambda: signal.pthread_kill(main_thread_id, signal.SIGALRM)
-                )
+                pass2_ready = threading.Barrier(1, action=alarm.send)
                 release_pass2 = threading.Event()
                 pass2_reaped = threading.Event()
                 pass2_attempts = [0]
