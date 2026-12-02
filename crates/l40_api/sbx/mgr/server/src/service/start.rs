@@ -716,8 +716,9 @@ async fn prepare_suspend_restore_dir(
     Ok(prepared)
 }
 
-/// The `storage_class` an in-place restore reports: the requested class only
-/// when this request staged the remote snapshot, else `default`, because a
+/// The `storage_class` an in-place restore reports: the requested class when
+/// the restored files were staged from the remote snapshot, by this request
+/// or by the interrupted stage it completes, else `default`, because a
 /// restore from local files read nothing from the selected location.
 fn in_place_restore_storage_class(
     restored_snapshot: &RestoredSnapshotProvenance,
