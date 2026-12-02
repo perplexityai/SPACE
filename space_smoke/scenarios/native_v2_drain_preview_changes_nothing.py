@@ -3,9 +3,10 @@
 import json
 import time
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 import space_smoke as smoke
+from space_smoke.capabilities import StoppableLifecycleSandbox
 from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 
 
@@ -17,8 +18,11 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 # sandbox waits on its move rather than a hold. What can't move yet is an
 # empty cache directory named for a sandbox nothing knows: sandbox-manager's
 # inventory makes a quarantined row of it. Readiness names it in both
-# the preview plan and the typed reasons. This run never drains; stopped
-# sandbox admission is covered by `native.v2_drain_refuses_stopped_sandboxes`.
+# the preview plan and the typed reasons. A v2 drain never moves a stopped
+# sandbox: the node lists it pending on work the drain doesn't drive, and
+# readiness names it a `stopped` reason. The stopped resident joins after the
+# clean check, which it would spoil. This run never drains; stopped sandbox
+# admission is covered by `native.v2_drain_refuses_stopped_sandboxes`.
 # Read typed readiness reasons, not pending display text. The run deletes
 # the planted row and directory.
 @smoke.scenario(
@@ -33,8 +37,12 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
     """Readiness is clean with a running resident and an unclaimed ready warm
     slot. Preview leaves the slot available to claim on the same worker.
-    A quarantined orphan makes readiness not clean.
-    Preview still leaves the running sandbox in place and does not start a drain."""
+    A stopped resident and a quarantined orphan make readiness not clean,
+    each named by a typed reason; the stopped one is listed pending, not
+    running and waiting on nothing the drain drives (`external`).
+    Preview still leaves the running sandbox in place and does not start a
+    drain: both residents stay in their lifecycles, on the control plane and
+    on the worker, and neither gains a snapshot."""
 
     drain = test.drain_v2
 
@@ -76,6 +84,20 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
                     report=report,
                 )
 
+    with test.phase("pin a stopped resident beside the started one"):
+        stopped = cast(StoppableLifecycleSandbox, drain.create_resident())
+        stopped.stop()
+        resident_lifecycles = {running.sandbox_id: "started", stopped.sandbox_id: "stopped"}
+        drain.expect_lifecycles(resident_lifecycles)
+        disk_before = {
+            sandbox_id: drain.disk_snapshot_ids(sandbox_id) for sandbox_id in resident_lifecycles
+        }
+
+        def disk_unchanged() -> bool:
+            return all(
+                drain.disk_snapshot_ids(sandbox_id) == ids for sandbox_id, ids in disk_before.items()
+            )
+
     with test.phase("the worker quarantines a cache directory no sandbox owns"):
         orphan, removal = drain.plant_quarantined_sandbox()
 
@@ -100,7 +122,17 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             "the quarantined sandbox did not block readiness",
             report=report,
         )
-        drain.expect_node_lifecycles({running.sandbox_id: "started"})
+        stopped_codes = {
+            reason.get("code")
+            for reason in report.get("reasons", [])
+            if reason.get("sandbox_id") == drain.bare_id(stopped.sandbox_id)
+        }
+        test.verify(
+            "stopped" in stopped_codes,
+            "readiness did not name the stopped sandbox a stopped reason",
+            reasons=report.get("reasons"),
+        )
+        drain.expect_node_lifecycles(resident_lifecycles)
         entries = drain.pending_entries(report)
         started_entry = entries.get(drain.bare_id(running.sandbox_id))
         # An evacuating drain holds nothing: the started sandbox waits on its
@@ -113,19 +145,27 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             pending=entries,
         )
         test.verify(
+            drain.stopped_pending(report, stopped.sandbox_id),
+            "the preview didn't report the stopped sandbox pending, external and not running",
+            stopped=entries.get(drain.bare_id(stopped.sandbox_id)),
+            pending=entries,
+        )
+        test.verify(
             not drain.finished(report),
             "the preview reported a drain able to finish with residents still to move",
             report=report,
         )
 
     with test.phase("nothing moved: no suspend, no backup, no drain phase"):
-        drain.expect_lifecycles({running.sandbox_id: "started"})
+        drain.expect_lifecycles(resident_lifecycles)
+        drain.expect_node_lifecycles(resident_lifecycles)
         observed = drain.run_on(running, "true")
         test.verify(observed.exit_code == 0, "the started sandbox stopped running after the preview")
         test.verify(
-            drain.ready_snapshots(running.sandbox_id) == full_before,
+            drain.ready_snapshots(running.sandbox_id) == full_before and disk_unchanged(),
             "a preview left a snapshot behind",
             full_before=full_before,
+            disk_before=disk_before,
         )
         test.verify(drain.drain_phase() is None, "a preview put the worker in a drain phase")
 
@@ -143,11 +183,12 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             "the preview still names the removed sandbox",
             report=report,
         )
-        lifecycles = {running.sandbox_id: "started", created.sandbox_id: "started"}
+        lifecycles = {**resident_lifecycles, created.sandbox_id: "started"}
         drain.expect_lifecycles(lifecycles)
         drain.expect_node_lifecycles(lifecycles)
         test.verify(
-            drain.ready_snapshots(running.sandbox_id) == full_before,
+            drain.ready_snapshots(running.sandbox_id) == full_before and disk_unchanged(),
             "a preview left a snapshot behind",
             full_before=full_before,
+            disk_before=disk_before,
         )
