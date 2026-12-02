@@ -41,7 +41,6 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
 
 # internal
 pplx-space-sandbox-model = { workspace = true }

@@ -7545,7 +7545,6 @@ dependencies = [
  "tower",
  "tracing",
  "zeroize",
- "zstd",
 ]
 
 [[package]]
