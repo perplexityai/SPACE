@@ -4086,6 +4086,7 @@ async fn a_preview_on_a_sealed_node_is_refused() {
             work_of(&service),
             Ok(None),
         )
+        .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(
@@ -5036,6 +5037,7 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
                 work_of(&service),
                 Ok(None),
             )
+            .await
             .unwrap_err()
             .code(),
         tonic::Code::Aborted
@@ -5086,6 +5088,164 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
     );
 }
 
+/// A confirm whose read under the artifact locks stalls, here on the
+/// database's mutex, doesn't hold the call past its timeout: the preview
+/// answers `DeadlineExceeded`, and once the stall ends the read, given up,
+/// drops the locks.
+#[tokio::test]
+async fn a_stalled_full_preview_confirm_answers_by_its_deadline_and_frees_the_locks() {
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+    };
+    use std::sync::{Arc, Mutex, mpsc};
+    let (walked, walk_seen) = mpsc::channel::<()>();
+    let (stalled, stall_seen) = tokio::sync::oneshot::channel::<()>();
+    let stall_seen = Arc::new(Mutex::new(Some(stall_seen)));
+    // The walk answers only once the database is held, so the first read is
+    // done and the confirm's read waits on the database.
+    let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary_async("ListOrphanCandidates", move |_: Q| {
+            let walked = walked.clone();
+            let stall_seen = stall_seen.lock().unwrap().take();
+            async move {
+                walked.send(()).unwrap();
+                stall_seen.unwrap().await.unwrap();
+                Ok(P {
+                    complete: true,
+                    orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                    ..P::default()
+                })
+            }
+        })
+        .serve();
+    let conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    let mut service = service_with_node_manager(conn, &inventory);
+    let mut actions = DrainActions::default();
+    actions.call_timeout = Duration::from_secs(1);
+    service.drain_actions = std::sync::Arc::new(actions);
+    let (release, released) = mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let db = service.db.clone();
+        move || {
+            walk_seen.recv().unwrap();
+            let _held = db.lock().unwrap();
+            stalled.send(()).unwrap();
+            // Bounded, so a confirm that blocks the call fails rather than hangs.
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }
+    });
+
+    assert_eq!(service.write_gate.artifact_lock_handles(&id), 0);
+    let call = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let answer = service
+                .preview_drain_node_with_work(
+                    full_preview_request(),
+                    std::future::ready(work_of(&service)),
+                    std::future::ready(Ok(None)),
+                )
+                .await;
+            (answer, started.elapsed())
+        }
+    });
+    // The confirm has entered and stalls: it holds the row's lock while its
+    // read waits on the database.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while service.write_gate.artifact_lock_handles(&id) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the confirm never took its lock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (answer, elapsed) = call.await.unwrap();
+    let error = answer.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(
+        error
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .unwrap(),
+        "orphan_inventory_incomplete"
+    );
+    let read_lock = || {
+        service
+            .write_gate
+            .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+    };
+    assert!(read_lock().is_none(), "the stalled confirm holds its lock");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while read_lock().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the lock stayed held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(service.read_plan_reads_while(|| false).is_err());
+}
+
+/// A read given up ([`SandboxManagerService::read_plan_reads_while`]) asks
+/// before it waits for the database, before each upload job's lookup and
+/// each row's reads, and at the end. A false at any check fails the read and
+/// stops it there: every later check answers false, though the predicate
+/// answers true again, so the next upload or row loop asks once and reads
+/// nothing.
+#[tokio::test]
+async fn a_read_plan_reads_given_up_stops_at_its_check() {
+    use std::cell::Cell;
+    const ROWS: usize = 3;
+    const UPLOADS: usize = 2;
+    let conn = crate::db::test_conn();
+    let ids: Vec<String> = (0..ROWS).map(|_| started_sandbox(&conn)).collect();
+    for n in 0..UPLOADS {
+        let artifact = pplx_space_snapshot_model::LocalArtifactId::new().to_string();
+        insert_named_artifact(
+            &conn,
+            &ids[0],
+            &artifact,
+            &format!("local-{n}"),
+            "/tmp/a",
+            false,
+        );
+    }
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test(),
+    );
+    let checks = 1 + UPLOADS + ROWS + 1;
+    let asked = Cell::new(0);
+    let reads = service
+        .read_plan_reads_while(|| {
+            asked.set(asked.get() + 1);
+            true
+        })
+        .unwrap();
+    assert_eq!(reads.rows.len(), ROWS);
+    assert_eq!(asked.get(), checks);
+    for k in 1..=checks {
+        let asked = Cell::new(0);
+        let read = service.read_plan_reads_while(|| {
+            asked.set(asked.get() + 1);
+            asked.get() != k
+        });
+        assert!(read.is_err(), "false at check {k}");
+        // Past check `k`: nothing before the database; the rows' first check
+        // and the end after an upload's; the end after a row's.
+        let after = match k {
+            1 => 0,
+            k if k <= 1 + UPLOADS => 2,
+            k if k <= 1 + UPLOADS + ROWS => 1,
+            _ => 0,
+        };
+        assert_eq!(asked.get(), k + after, "false at check {k}");
+    }
+}
+
 #[tokio::test]
 async fn full_preview_refuses_failed_enabled_disk_reads() {
     use super::rpc::read_disk_headroom;
@@ -5123,6 +5283,7 @@ async fn full_preview_refuses_failed_enabled_disk_reads() {
                 work_of(&service),
                 disk,
             )
+            .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Internal);
         assert_eq!(

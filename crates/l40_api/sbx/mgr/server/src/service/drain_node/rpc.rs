@@ -247,12 +247,13 @@ impl SandboxManagerService {
             let work = work.instrument(span.clone()).await;
             if include_orphan_inventory {
                 work.require_disk_read()?;
-                let first = self
-                    .read_plan_reads()
+                let first = span
+                    .in_scope(|| self.read_plan_reads())
                     .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
                 let seal = self.activation_seal.status();
                 let orphans = self
                     .read_orphan_inventory_mode(InventoryMode::Diagnostic)
+                    .instrument(span.clone())
                     .await
                     .map_err(|status| EvidenceError::OrphanInventoryIncomplete.mark(status))?;
                 // The walk can take long enough for cache allocations to
@@ -260,6 +261,8 @@ impl SandboxManagerService {
                 // after it.
                 let disk = confirm_disk.instrument(span.clone()).await;
                 self.finish_full_preview(first, seal, orphans, work, disk)
+                    .instrument(span.clone())
+                    .await
                     .map_err(EvidenceError::node_status)
             } else {
                 let report = span.in_scope(|| self.finish_preview(DrainScans::default(), work))?;
@@ -291,7 +294,18 @@ impl SandboxManagerService {
     /// so the confirmed reads keep the drain's order: work, then disk, then
     /// rows. The orphan inventory remains a bounded live walk, never an
     /// atomic host snapshot.
-    pub(super) fn finish_full_preview(
+    ///
+    /// The locks, the second read and its comparisons run together on a
+    /// blocking thread, in the caller's span, since no await interrupts the
+    /// read's SQLite scans and file reads: the call's timeout answers without
+    /// waiting for them. A confirm whose caller has gone before it starts
+    /// takes no lock and starts no read. One under way stops at its next
+    /// check, so its locks outlive the call by at most the one step in
+    /// progress, which nothing interrupts: the wait for the database
+    /// connection and the scans, one upload job's lookup, one row's files, or
+    /// the final reads of the seal, which wait while a concurrent seal is
+    /// persisted.
+    pub(super) async fn finish_full_preview(
         &self,
         first: PlanReads,
         seal: ActivationSealStatus,
@@ -306,34 +320,57 @@ impl SandboxManagerService {
             ..work
         };
         work.require_disk_read()?;
-        let guards = first
-            .rows
-            .iter()
-            .map(|row| {
-                self.write_gate
-                    .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
-                    .ok_or_else(|| {
-                        EvidenceError::RecheckRequired
-                            .mark(Status::aborted("drain preview artifacts are busy; retry"))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let again = self
-            .read_plan_reads()
-            .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
-        if first.rows != again.rows
-            || first.entered != again.entered
-            || first.inputs.local_only != again.inputs.local_only
-            || first.inputs.pending_backups != again.inputs.pending_backups
-            || first.inputs.active_uploads != again.inputs.active_uploads
-            || seal != self.activation_seal.status()
-            || work.running != self.drain_actions.running()
-        {
-            return Err(EvidenceError::RecheckRequired
-                .mark(Status::aborted("drain preview evidence changed; retry")));
-        }
-        self.refuse_preview_while_sealed()?;
-        drop(guards);
+        let abandoned = tokio_util::sync::CancellationToken::new();
+        let _abandon_on_drop = abandoned.clone().drop_guard();
+        let span = tracing::Span::current();
+        let service = self.clone();
+        let (first, seal, work) = tokio::task::spawn_blocking(move || {
+            let _span = span.entered();
+            let wanted = || !abandoned.is_cancelled();
+            let gone = || Status::cancelled("the drain preview's caller has gone");
+            if !wanted() {
+                return Err(gone());
+            }
+            let guards = first
+                .rows
+                .iter()
+                .map(|row| {
+                    service
+                        .write_gate
+                        .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
+                        .ok_or_else(|| {
+                            EvidenceError::RecheckRequired
+                                .mark(Status::aborted("drain preview artifacts are busy; retry"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let again = service
+                .read_plan_reads_while(wanted)
+                .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+            if !wanted() {
+                return Err(gone());
+            }
+            if first.rows != again.rows
+                || first.entered != again.entered
+                || first.inputs.local_only != again.inputs.local_only
+                || first.inputs.pending_backups != again.inputs.pending_backups
+                || first.inputs.active_uploads != again.inputs.active_uploads
+                || seal != service.activation_seal.status()
+                || work.running != service.drain_actions.running()
+            {
+                return Err(EvidenceError::RecheckRequired
+                    .mark(Status::aborted("drain preview evidence changed; retry")));
+            }
+            service.refuse_preview_while_sealed()?;
+            drop(guards);
+            Ok((first, seal, work))
+        })
+        .await
+        .map_err(|error| {
+            EvidenceError::NodeReadFailed.mark(Status::internal(format!(
+                "the drain preview's confirm failed: {error}"
+            )))
+        })??;
         let ids = row_ids(&first.rows);
         let mut findings: Vec<_> = orphans
             .evidence
@@ -736,6 +773,27 @@ impl SandboxManagerService {
     /// ([`PlanReads::with_work`]). Only reads. An error is the scan that
     /// failed.
     pub(super) fn read_plan_reads(&self) -> Result<PlanReads, String> {
+        self.read_plan_reads_while(|| true)
+    }
+
+    /// [`Self::read_plan_reads`], given up with an error once `wanted`
+    /// answers false. It asks before it waits for the database connection,
+    /// before each upload job's lookup and each row's reads, and at the end,
+    /// every time; the first false is kept, so no later answer resumes a read
+    /// given up or lets a cut one return.
+    pub(super) fn read_plan_reads_while(
+        &self,
+        wanted: impl Fn() -> bool,
+    ) -> Result<PlanReads, String> {
+        let given_up = std::cell::Cell::new(false);
+        let wanted = || {
+            given_up.set(!wanted() | given_up.get());
+            !given_up.get()
+        };
+        let abandoned = || "the read was given up before it finished".to_owned();
+        if !wanted() {
+            return Err(abandoned());
+        }
         let (sandboxes, entered, local_only_rows, pending_rows) = {
             let conn = self
                 .db_conn()
@@ -769,6 +827,7 @@ impl SandboxManagerService {
             .values()
             .flatten()
             .chain(local_only.values().flatten().map(|(artifact, _)| artifact))
+            .take_while(|_| wanted())
             .filter(|artifact| self.upload_job_active(artifact))
             .cloned()
             .collect();
@@ -779,6 +838,7 @@ impl SandboxManagerService {
                 .allocation_reservation_bytes;
         let rows: Vec<DrainRow> = sandboxes
             .iter()
+            .take_while(|_| wanted())
             .map(|row| DrainRow {
                 sandbox_id: row.id.clone(),
                 lifecycle: row.state,
@@ -804,6 +864,9 @@ impl SandboxManagerService {
                 },
             })
             .collect();
+        if !wanted() {
+            return Err(abandoned());
+        }
         let inputs = PlanInputs {
             pending_backups,
             local_only,
