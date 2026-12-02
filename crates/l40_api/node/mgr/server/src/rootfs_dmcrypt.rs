@@ -70,6 +70,7 @@ use crate::host_command::Command;
 use std::path::{Path, PathBuf};
 
 use crate::device_backing::{self, Backing, LoopDevice};
+pub(crate) use pplx_space_procfs::mountinfo::parse_device_numbers;
 use pplx_space_sandbox_model::SandboxId;
 
 pub(crate) mod fork;
@@ -1014,15 +1015,6 @@ async fn build_plaintext_stack(
     run_bounded("dmsetup", &["mknodes", &composite], FREEZE_COMMAND_BUDGET).await?;
 
     Ok(())
-}
-
-/// Parse a dm `major:minor` device reference — the form `dmsetup table` and
-/// `dmsetup info -c -o major,minor` print — into numbers. Numeric, not
-/// string, comparison: column padding and leading zeros must not make one
-/// device look like two.
-pub(crate) fn parse_device_numbers(raw: &str) -> Option<(u32, u32)> {
-    let (major, minor) = raw.trim().split_once(':')?;
-    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
 }
 
 const FREEZE_COMMAND_BUDGET: std::time::Duration = crate::host_command::MUTATION_BUDGET;

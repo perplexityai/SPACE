@@ -7536,6 +7536,7 @@ dependencies = [
  "pplx-space-nofollow-fs",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
+ "pplx-space-procfs",
  "pplx-space-reflink",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
@@ -8116,6 +8117,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "pplx-space-procfs"
+version = "0.8.2"
 
 [[package]]
 name = "pplx-space-pty"
