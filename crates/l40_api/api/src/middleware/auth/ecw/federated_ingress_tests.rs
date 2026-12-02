@@ -12,10 +12,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AuthFederatedOwner, require_e2b_api_key};
+use super::require_e2b_api_key;
 use crate::federated_identity::{
     FEDERATED_ORG_ID_HEADER, FEDERATED_USER_ID_HEADER, FederatedIdentityConfig,
 };
+use crate::middleware::auth::AuthFederatedOwner;
 use crate::routes::AppState;
 
 use pplx_space_test_env::TestResult;
