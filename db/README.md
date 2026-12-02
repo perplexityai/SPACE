@@ -646,8 +646,8 @@ autovacuum works the table, every attempt can lose, and the run fails cleanly
 once its five attempts are spent, about 16 s after the first. If a migrate Job
 fails on lock timeouts, look for what holds a lock on that table: an autovacuum
 in `pg_stat_progress_vacuum`, or any session in `pg_stat_activity` and
-`pg_locks`. Re-run once it has finished. Migrations that already applied stay applied, and the re-run resumes
-at the failed one.
+`pg_locks`. Re-run once it has finished. Migrations that already applied stay
+applied, and the re-run resumes at the failed one.
 
 The inherited five minutes assumes `space_migrator` exists. When it does not,
 `assume_migrator_role` warns and leaves the session on the connecting role,
