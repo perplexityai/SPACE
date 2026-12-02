@@ -32,48 +32,6 @@ fn only_small_artifact_classes_bypass_decode_admission() {
 }
 
 #[test]
-fn output_cap_admits_exactly_the_cap_and_refuses_more() {
-    let mut out = Vec::new();
-    let mut capped = DecodedOutputCap::new(&mut out, Some(8));
-    capped.write_all(b"12345678").expect("writes up to the cap");
-    let error = capped.write(b"9").expect_err("the byte past the cap");
-    assert!(is_output_cap_exceeded(&error), "{error}");
-    assert_eq!(out, b"12345678", "a refused write leaves no prefix");
-
-    let mut out = Vec::new();
-    DecodedOutputCap::new(&mut out, None)
-        .write_all(&[7; 64])
-        .expect("an uncapped writer passes everything");
-    assert_eq!(out.len(), 64);
-}
-
-#[test]
-fn output_cap_overflow_is_distinguishable_from_other_io_errors() {
-    assert!(!is_output_cap_exceeded(&std::io::Error::other("disk full")));
-    assert!(!is_output_cap_exceeded(&std::io::Error::from(
-        std::io::ErrorKind::UnexpectedEof
-    )));
-}
-
-#[test]
-fn output_cap_overflow_survives_the_decoding_writers_final_flush() {
-    // Small enough that every decoded byte stays in the writer's buffer
-    // until `finish` flushes it into the capped sink.
-    let plaintext = vec![b'f'; 1024];
-    let mut out = Vec::new();
-    let mut writer = MaybeZstdDecodingWriter::with_sink_selector(&mut out, true, |sink, _| {
-        Ok(DecodedOutputCap::new(sink, Some(1023)))
-    });
-    writer
-        .write_all(&zstd_compress(&plaintext))
-        .expect("decoded bytes stay buffered");
-    let error = writer
-        .finish()
-        .expect_err("the final flush crosses the cap");
-    assert!(is_output_cap_exceeded(&error), "{error}");
-}
-
-#[test]
 fn capped_copy_decode_reports_overflow_separately_from_corruption() {
     let plaintext = vec![b'm'; 4096];
     let frame = zstd_compress(&plaintext);

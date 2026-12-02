@@ -122,6 +122,7 @@ members = [
     "crates/l10_foundation/page/cache",
     "crates/l10_foundation/content/hasher",
     "crates/l10_foundation/zstd/file/codec",
+    "crates/l10_foundation/zstd/stream",
     "crates/l10_foundation/upload/writer",
     "crates/l10_foundation/postgres/contention",
     "crates/l10_foundation/redis/limiter",
@@ -555,6 +556,7 @@ pplx-space-storage-uri = { path = "crates/l10_foundation/storage/uri" }
 pplx-space-page-cache = { path = "crates/l10_foundation/page/cache" }
 pplx-space-content-hasher = { path = "crates/l10_foundation/content/hasher" }
 pplx-space-zstd-file-codec = { path = "crates/l10_foundation/zstd/file/codec" }
+pplx-space-zstd-stream = { path = "crates/l10_foundation/zstd/stream" }
 pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
 pplx-space-redis-limiter = { path = "crates/l10_foundation/redis/limiter" }
