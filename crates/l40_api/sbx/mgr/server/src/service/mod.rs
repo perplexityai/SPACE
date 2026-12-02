@@ -452,6 +452,8 @@ pub struct SandboxManagerService {
     fork_copy_slots: pplx_space_common_grpc::QueuedSlots,
     fork_copy_waiting: Arc<AtomicUsize>,
     fork_copy_active: Arc<AtomicUsize>,
+    /// One full-replica copy per worker, refused at once when busy.
+    full_replica_copy_slot: Arc<tokio::sync::Semaphore>,
     /// In-flight operation staging roots owned by this service instance. The
     /// snapshot reaper shares this map so it cannot collect an active copy.
     active_fork_copy_operations: Arc<fork_artifact::CopyOperationReservations>,
@@ -1942,6 +1944,7 @@ impl SandboxManagerService {
             .with_queue(FORK_COPY_MAX_QUEUED, FORK_COPY_MAX_WAIT),
             fork_copy_waiting: Arc::new(AtomicUsize::new(0)),
             fork_copy_active: Arc::new(AtomicUsize::new(0)),
+            full_replica_copy_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             active_fork_copy_operations: Arc::new(
                 fork_artifact::CopyOperationReservations::default(),
             ),

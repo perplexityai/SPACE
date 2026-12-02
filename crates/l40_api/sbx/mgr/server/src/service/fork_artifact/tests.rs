@@ -380,6 +380,47 @@ async fn copy_admission_rejects_overflow_and_reuses_cancelled_queue_places() {
     acquire_copy_permit(&slots, waiting, active).await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn full_replicas_and_fork_copies_hold_separate_slots() {
+    let fork_slots = copy_slots();
+    let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let replica_slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let replica = CopyMode::FullReplica {
+        not_after_unix_ms: i64::MAX,
+    };
+    let fork = CopyMode::DiskProjection {
+        target_sandbox_id: SandboxId::new(),
+        destination_origin: ArtifactOrigin::Fork,
+    };
+    let admit = |mode| {
+        let (waiting, active) = (Arc::clone(&waiting), Arc::clone(&active));
+        let (fork_slots, replica_slot) = (&fork_slots, &replica_slot);
+        async move {
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                admit_copy(mode, fork_slots, waiting, active, replica_slot),
+            )
+            .await
+            .expect("admission must not wait")
+        }
+    };
+
+    let held_replica = admit(&replica).await.unwrap();
+    let held_fork = admit(&fork).await.unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 1, "only the fork counts");
+    let busy = admit(&replica).await.err().unwrap();
+    assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+    assert!(pplx_space_common_grpc::is_refused_before_start(&busy));
+
+    // A failed copy drops its permit, so the next replica is admitted while
+    // the fork still runs.
+    drop(held_replica);
+    let _replica = admit(&replica).await.unwrap();
+    drop(held_fork);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn copy_admission_reserves_the_full_staged_artifact() {
     use pplx_space_host_linux::disk::DiskStatus;

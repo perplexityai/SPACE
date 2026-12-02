@@ -74,6 +74,17 @@ impl Drop for CopyAdmissionPermit {
     }
 }
 
+/// Admission held for a whole copy. A full replica has its own slot, so an
+/// archive never occupies or queues on the fork copy slot.
+enum CopyPermit {
+    Fork {
+        _permit: CopyAdmissionPermit,
+    },
+    Replica {
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
 struct CopyAdmissionWaiter {
     waiting: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -236,10 +247,12 @@ pub(super) async fn copy_objects(
     request: CopyObjectsRequest<'_>,
 ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
     let operation_id = request.operation_id;
-    let _copy_permit = acquire_copy_permit(
+    let _copy_permit = admit_copy(
+        &request.mode,
         &service.fork_copy_slots,
         Arc::clone(&service.fork_copy_waiting),
         Arc::clone(&service.fork_copy_active),
+        &service.full_replica_copy_slot,
     )
     .await?;
     let operation_dir = copy_staging_dir(operation_id);
@@ -633,6 +646,32 @@ async fn copy_remote_disk(
         disk_storage_class,
     )
     .await
+}
+
+async fn admit_copy(
+    mode: &CopyMode,
+    fork_slots: &pplx_space_common_grpc::QueuedSlots,
+    fork_waiting: Arc<std::sync::atomic::AtomicUsize>,
+    fork_active: Arc<std::sync::atomic::AtomicUsize>,
+    replica_slot: &Arc<tokio::sync::Semaphore>,
+) -> Result<CopyPermit, Status> {
+    match mode {
+        // Fail fast rather than queue: the archive caller owns its retry.
+        CopyMode::FullReplica { .. } => Arc::clone(replica_slot)
+            .try_acquire_owned()
+            .map(|permit| CopyPermit::Replica { _permit: permit })
+            .map_err(|_| {
+                pplx_space_common_grpc::refused_before_start(
+                    Status::resource_exhausted("a full replica copy is already running"),
+                    Duration::from_secs(1),
+                )
+            }),
+        CopyMode::DiskProjection { .. } => {
+            acquire_copy_permit(fork_slots, fork_waiting, fork_active)
+                .await
+                .map(|permit| CopyPermit::Fork { _permit: permit })
+        }
+    }
 }
 
 async fn acquire_copy_permit(
