@@ -66,6 +66,7 @@ pplx-space-root-command = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }
+pplx-space-tar-extract = { workspace = true }
 pplx-space-template-manifest = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 

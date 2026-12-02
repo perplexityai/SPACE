@@ -5305,6 +5305,7 @@ dependencies = [
  "pplx-space-sbx-mgr-client",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-sql-locator",
+ "pplx-space-tar-extract",
  "pplx-space-template-manifest",
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
@@ -10195,6 +10196,17 @@ version = "0.8.2"
 dependencies = [
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-tar-extract"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-page-cache",
+ "rstest",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
