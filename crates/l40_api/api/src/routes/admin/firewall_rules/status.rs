@@ -16,7 +16,6 @@ use pplx_space_firewall_rules_protocol::encode_revision;
 use pplx_space_firewall_rules_store::{
     self as store, ItemPhase, RevisionId, RolloutId, RolloutItem, RolloutStatus,
 };
-use pplx_space_postgres_pool::Db;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -108,12 +107,11 @@ pub(in crate::routes::admin) async fn list_rollouts(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let after = query.after.map(RolloutId);
-    match store::list_rollouts(&db, query.unfinished, after, PAGE_SIZE).await {
+    match store::list_rollouts(&state.pool, query.unfinished, after, PAGE_SIZE).await {
         Ok(page) => Json(RolloutPageResponse {
             rollouts: page.rollouts.iter().map(rollout_response).collect(),
             next_after: page.next_after.map(|id| id.0),
@@ -148,15 +146,14 @@ pub(in crate::routes::admin) async fn get_rollout(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let id = match parse_rollout_id(&spec) {
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match store::read_rollout(&db, id).await {
+    match store::read_rollout(&state.pool, id).await {
         Ok(Some(status)) => Json(rollout_response(&status)).into_response(),
         Ok(None) => rollout_not_found(id),
         Err(error) => stored_state_error(error, read_db_error),
@@ -248,8 +245,7 @@ pub(in crate::routes::admin) async fn list_items(
     Path(spec): Path<String>,
     Query(query): Query<ItemsQuery>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let id = match parse_rollout_id(&spec) {
@@ -272,7 +268,7 @@ pub(in crate::routes::admin) async fn list_items(
         },
     };
     let after = query.after.map(NodeId::from_uuid);
-    match store::list_rollout_items(&db, id, phase, after, PAGE_SIZE).await {
+    match store::list_rollout_items(&state.pool, id, phase, after, PAGE_SIZE).await {
         Ok(Some(page)) => Json(ItemPageResponse {
             items: page.items.iter().map(item_response).collect(),
             next_after: page.next_after,
@@ -298,8 +294,7 @@ pub(in crate::routes::admin) async fn get_revision(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let Ok(id) = spec.parse().map(RevisionId) else {
@@ -309,7 +304,7 @@ pub(in crate::routes::admin) async fn get_revision(
         )
         .into_response();
     };
-    let (revision, created_at) = match store::read_revision_by_id(&db, id).await {
+    let (revision, created_at) = match store::read_revision_by_id(&state.pool, id).await {
         Ok(Some(revision)) => revision,
         Ok(None) => {
             return api_error(

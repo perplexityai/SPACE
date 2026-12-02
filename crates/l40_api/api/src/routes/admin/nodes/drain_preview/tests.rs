@@ -612,10 +612,13 @@ impl V2DrainProbe for SlowPreview {
 }
 
 /// A transaction holding every other read of `nodes` until it ends.
-async fn lock_nodes(pool: &sqlx::PgPool) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let mut lock = pool.begin().await?;
+async fn lock_nodes(
+    db: impl Into<pplx_space_postgres_pool::Db>,
+) -> TestResult<pplx_space_postgres_pool::Tx<'static>> {
+    let db: pplx_space_postgres_pool::Db = db.into();
+    let mut lock = db.begin().await?;
     sqlx::query(sql!("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE"))
-        .execute(&mut *lock)
+        .execute(pplx_space_postgres_pool::Executor::into_sqlx(&mut lock))
         .await?;
     Ok(lock)
 }
@@ -643,7 +646,7 @@ async fn a_database_read_past_the_deadline_is_not_an_unreachable_node() -> TestR
     };
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "held").await?;
-    let lock = lock_nodes(pool).await?;
+    let lock = lock_nodes(pool.clone()).await?;
     let answered = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         preview_within(&harness.state, node, std::time::Duration::from_millis(300)),
@@ -816,7 +819,7 @@ async fn a_read_the_database_bounds_end_answers_a_database_timeout() -> TestResu
     ] {
         let pool = bounded_pool(&harness, options, 1, short).await?;
         let mut state = harness.state.clone();
-        state.pool = pool.clone();
+        state.pool = pool.clone().into();
         // The pool's one connection taken, or `nodes` locked for the read to
         // wait behind.
         let held = if case == "pool" {
@@ -827,7 +830,7 @@ async fn a_read_the_database_bounds_end_answers_a_database_timeout() -> TestResu
         let lock = if case == "pool" {
             None
         } else {
-            Some(lock_nodes(&harness.db.pool).await?)
+            Some(lock_nodes(harness.db.pool.clone()).await?)
         };
         let answered = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -873,7 +876,7 @@ async fn the_deadline_bounds_the_reads_and_the_node_call_together() -> TestResul
     };
     let pool = &harness.db.pool;
     let node = insert_node_with(pool, "worker", "k8s", "slow", false).await?;
-    let lock = lock_nodes(pool).await?;
+    let lock = lock_nodes(pool.clone()).await?;
     let release = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         lock.rollback().await
@@ -907,8 +910,8 @@ async fn the_deadline_bounds_the_reads_and_the_node_call_together() -> TestResul
 /// locking `nodes` so the preview's re-read of its drain columns waits: the
 /// lock is held until the probe is dropped.
 struct SealedWhileNodesLocked {
-    pool: sqlx::PgPool,
-    lock: tokio::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
+    pool: pplx_space_postgres_pool::Db,
+    lock: tokio::sync::Mutex<Option<pplx_space_postgres_pool::Tx<'static>>>,
 }
 
 impl V2DrainProbe for SealedWhileNodesLocked {
@@ -919,7 +922,7 @@ impl V2DrainProbe for SealedWhileNodesLocked {
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            let lock = lock_nodes(&self.pool).await.expect("lock nodes");
+            let lock = lock_nodes(self.pool.clone()).await.expect("lock nodes");
             *self.lock.lock().await = Some(lock);
             Err(DrainPreviewError::Sealed(
                 "node activations are sealed (generation 7)".to_owned(),
@@ -1248,7 +1251,7 @@ async fn a_sealed_or_busy_node_answers_its_own_refusal() -> TestResult {
 
 /// A node that answers the preview as sealed once its row is gone: it
 /// deletes the node it is asked about, by its Kubernetes name, first.
-struct SealedOnceDeleted(sqlx::PgPool);
+struct SealedOnceDeleted(pplx_space_postgres_pool::Db);
 
 impl V2DrainProbe for SealedOnceDeleted {
     fn preview<'a>(
@@ -1271,7 +1274,7 @@ impl V2DrainProbe for SealedOnceDeleted {
             let mut tx = self.0.begin().await.expect("begin");
             let deleted =
                 pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node(
-                    &mut *tx,
+                    &mut tx,
                     node_id,
                     SubstrateKind::Kubernetes,
                     Some(name),
@@ -1581,7 +1584,7 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
-struct IdentityChangesDuringPreview(NodeId, sqlx::PgPool);
+struct IdentityChangesDuringPreview(NodeId, pplx_space_postgres_pool::Db);
 
 impl V2DrainProbe for IdentityChangesDuringPreview {
     fn preview<'a>(
@@ -1591,9 +1594,9 @@ impl V2DrainProbe for IdentityChangesDuringPreview {
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
             // A replacement Node registers under a new UID.
-            let mut conn = self.1.acquire().await.expect("acquire");
+            let mut tx = self.1.begin().await.expect("begin");
             let registered = pplx_space_node_registration_store::register_k8s_node(
-                &mut *conn,
+                &mut tx,
                 pplx_space_node_registration_store::K8sNodeRegistration {
                     node_id: self.0,
                     name: "replaced",
@@ -1608,6 +1611,7 @@ impl V2DrainProbe for IdentityChangesDuringPreview {
             )
             .await
             .expect("replace the node identity after the first read");
+            tx.commit().await.expect("commit");
             assert!(registered, "the replacement Node wasn't registered");
             Ok(full_empty())
         })

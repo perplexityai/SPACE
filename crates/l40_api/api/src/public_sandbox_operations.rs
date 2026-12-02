@@ -21,7 +21,6 @@ use pplx_space_sandbox_store::{
     SandboxMetadata, SandboxMetadataValue as ControllerSandboxMetadataValue,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tracing::Instrument;
 
 use crate::client_concurrency::persisted_client_id_tag;
@@ -370,13 +369,16 @@ impl PublicOperationExecutionResult {
 
 #[derive(Clone)]
 pub struct UpdateSandboxOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl UpdateSandboxOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -426,7 +428,7 @@ impl UpdateSandboxOperationExecutor {
 
         self.controller
             .update(
-                &Db::from(self.pool.clone()),
+                &self.pool,
                 &sandbox,
                 sandbox_uuid.into(),
                 controller_update_request(payload.request),
@@ -463,13 +465,16 @@ fn operation_sandbox_id(operation: &ClaimedPublicOperation) -> Option<String> {
 
 #[derive(Clone)]
 pub struct CreateSandboxOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl CreateSandboxOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -537,12 +542,7 @@ impl CreateSandboxOperationExecutor {
                     .restore()
                     .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
                 self.controller
-                    .upsert_federated_service_grant(
-                        &Db::from(self.pool.clone()),
-                        existing.id,
-                        &owner,
-                        &grant,
-                    )
+                    .upsert_federated_service_grant(&self.pool, existing.id, &owner, &grant)
                     .await?;
             }
             // A failed adoption can leave its row behind for the pool's
@@ -570,12 +570,7 @@ impl CreateSandboxOperationExecutor {
         let actor_user_id = operation
             .actor_user_id
             .ok_or(CreateSandboxExecutionError::MissingActor)?;
-        let actor = fetch_actor(
-            &Db::from(self.pool.clone()),
-            actor_user_id,
-            operation.org_id,
-        )
-        .await?;
+        let actor = fetch_actor(&self.pool, actor_user_id, operation.org_id).await?;
         let federated = payload
             .federated_create
             .as_ref()
@@ -583,10 +578,9 @@ impl CreateSandboxOperationExecutor {
             .transpose()
             .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
         if let Some((owner, _)) = &federated {
-            let effective =
-                crate::federated_identity::materialize_owner(&Db::from(self.pool.clone()), owner)
-                    .await
-                    .map_err(crate::controllers::materialize_owner_error)?;
+            let effective = crate::federated_identity::materialize_owner(&self.pool, owner)
+                .await
+                .map_err(crate::controllers::materialize_owner_error)?;
             if effective.org_id != operation.org_id || effective.user_id != actor.id {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
             }
@@ -610,7 +604,7 @@ impl CreateSandboxOperationExecutor {
             None => {
                 self.controller
                     .create_with_sandbox_id(
-                        &Db::from(self.pool.clone()),
+                        &self.pool,
                         &actor,
                         &controller_request,
                         SandboxApiMetricIdentity::native("create"),
@@ -624,7 +618,7 @@ impl CreateSandboxOperationExecutor {
                 // the request still governs only the cold path.
                 self.controller
                     .create_with_admitted_pool_claim(
-                        &Db::from(self.pool.clone()),
+                        &self.pool,
                         &actor,
                         &controller_request,
                         SandboxApiMetricIdentity::native("create"),
@@ -652,13 +646,16 @@ impl CreateSandboxOperationExecutor {
 
 #[derive(Clone)]
 pub struct SandboxLifecycleOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl SandboxLifecycleOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -820,11 +817,7 @@ impl SandboxLifecycleOperationExecutor {
             }
             if let Err(error) = self
                 .controller
-                .delete_control_plane(
-                    &Db::from(self.pool.clone()),
-                    sandbox_uuid.into(),
-                    sandbox.as_ref(),
-                )
+                .delete_control_plane(&self.pool, sandbox_uuid.into(), sandbox.as_ref())
                 .await
             {
                 let Some(upload) = error.snapshot_upload_in_flight_details() else {
@@ -886,7 +879,7 @@ impl SandboxLifecycleOperationExecutor {
             let body = self
                 .controller
                 .rollback(
-                    &Db::from(self.pool.clone()),
+                    &self.pool,
                     sandbox,
                     sandbox_uuid.into(),
                     rollback.snapshot_name,
@@ -928,7 +921,7 @@ impl SandboxLifecycleOperationExecutor {
         let body = self
             .controller
             .action(
-                &Db::from(self.pool.clone()),
+                &self.pool,
                 sandbox_uuid.into(),
                 Some(sandbox),
                 SandboxApiMetricIdentity::native(payload.action.as_str()),

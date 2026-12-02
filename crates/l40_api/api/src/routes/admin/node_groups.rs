@@ -178,7 +178,7 @@ pub async fn list_node_groups(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let store = AdminNodeGroupStore::new(state.pool.clone());
@@ -206,8 +206,7 @@ pub async fn get_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let (node_group_id, action) = match parse_group_spec(&spec) {
@@ -218,7 +217,7 @@ pub async fn get_node_group(
         return api_error(StatusCode::METHOD_NOT_ALLOWED, "admin actions require POST")
             .into_response();
     }
-    match fetch_group_or_error(&db, node_group_id).await {
+    match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => Json(response).into_response(),
         Err(response) => *response,
     }
@@ -235,8 +234,7 @@ pub async fn create_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     body: Bytes,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let request: CreateNodeGroupRequest = match parse_json_body(&body, "create node group") {
@@ -277,7 +275,7 @@ pub async fn create_node_group(
     // candidate set to check an already-running pod against. Refusing the
     // create is cheaper than defending that state everywhere downstream.
     if request.org_id.is_some() {
-        match pplx_space_node_group_store::generic_node_group_exists(&db).await {
+        match pplx_space_node_group_store::generic_node_group_exists(&state.pool).await {
             Ok(true) => {}
             Ok(false) => {
                 return api_error(
@@ -300,7 +298,7 @@ pub async fn create_node_group(
     }
 
     let insert = node_group_store::insert_node_group(
-        &db,
+        &state.pool,
         &request.name,
         request.org_id,
         template_policy,
@@ -364,7 +362,7 @@ pub async fn create_node_group(
         error: None,
     });
 
-    match fetch_group_or_error(&db, node_group_id).await {
+    match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
         Err(response) => *response,
     }
@@ -412,8 +410,7 @@ async fn apply_assign_org(
     node_group_id: NodeGroupId,
     body: &[u8],
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let request: AssignOrgRequest = match parse_json_body(body, "assign-org") {
@@ -421,7 +418,7 @@ async fn apply_assign_org(
         Err(err) => return err.into_response(),
     };
 
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -450,7 +447,7 @@ async fn apply_assign_org(
         // No-op: already in the requested state. Don't audit a transition
         // that didn't happen; just return the current state.
         drop(tx);
-        return match fetch_group_or_error(&db, node_group_id).await {
+        return match fetch_group_or_error(&state.pool, node_group_id).await {
             Ok(response) => Json(response).into_response(),
             Err(response) => *response,
         };
@@ -536,7 +533,7 @@ async fn apply_assign_org(
         return db_error(err).into_response();
     }
 
-    let response = match fetch_group_or_error(&db, node_group_id).await {
+    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -566,11 +563,10 @@ async fn apply_set_default(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     node_group_id: NodeGroupId,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -607,7 +603,7 @@ async fn apply_set_default(
     if incumbent == Some(node_group_id) {
         // Already the default — idempotent no-op.
         drop(tx);
-        return match fetch_group_or_error(&db, node_group_id).await {
+        return match fetch_group_or_error(&state.pool, node_group_id).await {
             Ok(response) => Json(response).into_response(),
             Err(response) => *response,
         };
@@ -639,7 +635,7 @@ async fn apply_set_default(
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&db, node_group_id).await {
+    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -666,15 +662,14 @@ pub async fn delete_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -758,8 +753,7 @@ pub async fn set_template_policy(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
@@ -770,7 +764,7 @@ pub async fn set_template_policy(
         Ok(request) => request,
         Err(err) => return err.into_response(),
     };
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -811,7 +805,7 @@ pub async fn set_template_policy(
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&db, node_group_id).await {
+    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -842,8 +836,7 @@ pub async fn set_compat(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
@@ -863,7 +856,7 @@ pub async fn set_compat(
     names.sort();
     names.dedup();
 
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -966,7 +959,7 @@ pub async fn set_compat(
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&db, node_group_id).await {
+    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };

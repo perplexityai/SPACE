@@ -185,8 +185,7 @@ pub async fn pull_node_template(
     Path(target_id): Path<NodeId>,
     Json(req): Json<PullNodeTemplateRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -216,7 +215,7 @@ pub async fn pull_node_template(
         .into_response();
     }
 
-    let target = match fetch_node(&db, target_id).await {
+    let target = match fetch_node(&state.pool, target_id).await {
         Ok(Some(node)) => node,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "target node not found").into_response();
@@ -228,7 +227,7 @@ pub async fn pull_node_template(
         Err(err) => return err.into_response(),
     };
 
-    let source = match fetch_node(&db, req.source_node_id).await {
+    let source = match fetch_node(&state.pool, req.source_node_id).await {
         Ok(Some(node)) => node,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "source node not found").into_response();
@@ -290,7 +289,7 @@ pub async fn pull_node_template(
     match response {
         Ok(response) => {
             if let Err(err) = enqueue_node_reconcile_refs_and_trigger(
-                &db,
+                &state.pool,
                 target.id,
                 &[ReconcileRef::template_inventory(template_name)],
                 ReconcileReason::NodeTemplatePulled,
@@ -317,8 +316,7 @@ pub async fn delete_node_template(
     Path((node_id, name)): Path<(NodeId, String)>,
     Query(query): Query<DeleteNodeTemplateQuery>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -330,7 +328,7 @@ pub async fn delete_node_template(
         return api_error(StatusCode::BAD_REQUEST, "template name is required").into_response();
     }
 
-    let node = match fetch_node(&db, node_id).await {
+    let node = match fetch_node(&state.pool, node_id).await {
         Ok(Some(node)) => node,
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "node not found").into_response(),
         Err(err) => return db_error(err).into_response(),
@@ -374,7 +372,7 @@ pub async fn delete_node_template(
         return match response {
             Ok(_) => {
                 note_node_template_deleted(
-                    &db,
+                    &state.pool,
                     &node,
                     &template_name,
                     Some(&content_hash_for_cache),
@@ -407,7 +405,7 @@ pub async fn delete_node_template(
 
     match response {
         Ok(_) => {
-            note_node_template_deleted(&db, &node, &template_name, None).await;
+            note_node_template_deleted(&state.pool, &node, &template_name, None).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => err.into_response(),
@@ -474,8 +472,7 @@ pub async fn list_node_templates(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(filters): Query<NodeFilters>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let role_filter = filters.role;
@@ -488,7 +485,7 @@ pub async fn list_node_templates(
     };
     let mut inventories = stream::iter(nodes.into_iter().enumerate())
         .map(|(index, node)| {
-            let db = db.clone();
+            let db = state.pool.clone();
             async move { (index, list_templates_for_node(&db, node).await) }
         })
         .buffer_unordered(NODE_TEMPLATE_INVENTORY_CONCURRENCY)

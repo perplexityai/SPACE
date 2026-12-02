@@ -309,13 +309,12 @@ pub(super) async fn list_campaigns(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     // One more than a page, to tell whether another follows.
     let mut records = match store::list_records(
-        &db,
+        &state.pool,
         query.unfinished,
         query.after.map(CampaignId),
         PAGE_SIZE + 1,
@@ -332,7 +331,7 @@ pub(super) async fn list_campaigns(
         None
     };
     let ids: Vec<CampaignId> = records.iter().map(|record| record.campaign.id).collect();
-    let mut counts = match store::item_counts_of(&db, &ids).await {
+    let mut counts = match store::item_counts_of(&state.pool, &ids).await {
         Ok(counts) => counts,
         Err(error) => return item_counts_error(error),
     };
@@ -343,15 +342,20 @@ pub(super) async fn list_campaigns(
             (record, record_counts)
         })
         .collect();
-    let certified = match edges_certified(&db, &records).await {
+    let certified = match edges_certified(&state.pool, &records).await {
         Ok(certified) => certified,
         Err(response) => return *response,
     };
-    let workers_hold =
-        match workers_hold_templates(&state, &db, records.iter().map(|(record, _)| record)).await {
-            Ok(hold) => hold,
-            Err(response) => return *response,
-        };
+    let workers_hold = match workers_hold_templates(
+        &state,
+        &state.pool,
+        records.iter().map(|(record, _)| record),
+    )
+    .await
+    {
+        Ok(hold) => hold,
+        Err(response) => return *response,
+    };
     let campaigns = records
         .into_iter()
         .zip(certified)
@@ -387,31 +391,30 @@ pub(super) async fn get_campaign(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let campaign_id = match parse_campaign_id(&spec) {
         Ok(campaign_id) => campaign_id,
         Err(err) => return err.into_response(),
     };
-    let record = match store::get_record(&db, campaign_id).await {
+    let record = match store::get_record(&state.pool, campaign_id).await {
         Ok(Some(record)) => record,
         Ok(None) => return not_found(campaign_id).into_response(),
         Err(error) => return campaign_read_error(error),
     };
-    let counts = match store::item_counts(&db, campaign_id).await {
+    let counts = match store::item_counts(&state.pool, campaign_id).await {
         Ok(counts) => counts,
         Err(error) => return item_counts_error(error),
     };
     let campaign = [(record, counts)];
-    let certified = match edges_certified(&db, &campaign).await {
+    let certified = match edges_certified(&state.pool, &campaign).await {
         Ok(certified) => certified.into_iter().next().flatten(),
         Err(response) => return *response,
     };
     let workers_hold = match workers_hold_templates(
         &state,
-        &db,
+        &state.pool,
         campaign.iter().map(|(record, _)| record),
     )
     .await
@@ -567,8 +570,7 @@ pub(super) async fn start_campaign(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let request: StartRequest = match parse_json_body(&body, "runtime upgrade campaign") {
@@ -600,7 +602,7 @@ pub(super) async fn start_campaign(
             ),
         );
     }
-    match store::create_campaign(&db, &campaign).await {
+    match store::create_campaign(&state.pool, &campaign).await {
         Ok(campaign_id) => {
             let phase = campaign.initial_phase();
             audit.campaign_id = Some(campaign_id);
@@ -757,8 +759,7 @@ pub(super) async fn dispatch_campaign_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let (campaign_id, action) = match parse_action(&spec) {
@@ -795,9 +796,11 @@ pub(super) async fn dispatch_campaign_action(
         expected_generation,
     };
     let changed = match action {
-        Action::Pause => store::pause_campaign(&db, campaign_id, &change).await,
-        Action::Resume => store::resume_campaign(&db, campaign_id, &change, retry_failed).await,
-        Action::Abort => store::abort_campaign(&db, campaign_id, &change).await,
+        Action::Pause => store::pause_campaign(&state.pool, campaign_id, &change).await,
+        Action::Resume => {
+            store::resume_campaign(&state.pool, campaign_id, &change, retry_failed).await
+        }
+        Action::Abort => store::abort_campaign(&state.pool, campaign_id, &change).await,
     };
     match changed {
         Ok(changed) => {

@@ -671,7 +671,7 @@ pub(super) async fn fetch_scoped_sandbox_page(
     state
         .sandbox_controller
         .scoped_sandbox_page(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &state.pool,
             scope,
             cursor.map(Into::into),
             limit,
@@ -713,11 +713,7 @@ pub(super) async fn fetch_scoped_sandbox(
     record_ecw_sandbox_span_tag(sandbox_id);
     let sandbox = state
         .sandbox_controller
-        .scoped_sandbox(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            scope,
-            sandbox_id,
-        )
+        .scoped_sandbox(&state.pool, scope, sandbox_id)
         .await
         .map_err(controller_error)?;
 

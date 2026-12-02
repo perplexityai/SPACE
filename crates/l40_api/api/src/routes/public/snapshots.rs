@@ -35,7 +35,7 @@ pub async fn list_snapshots(
     Query(query): Query<ListSnapshotsQuery>,
 ) -> Result<Json<PublicPage<PublicSnapshot>>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    snapshot_page(&Db::from(state.pool.clone()), org.id, sandbox_id, &query)
+    snapshot_page(&state.pool, org.id, sandbox_id, &query)
         .await
         .map(Json)
 }
@@ -69,14 +69,9 @@ pub async fn get_snapshot(
 ) -> Result<Json<PublicSnapshot>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     let snapshot_id = parse_public_snapshot_id(&snapshot_id)?;
-    let Some(row) = fetch_snapshot_row(
-        &Db::from(state.pool.clone()),
-        org.id,
-        sandbox_id,
-        snapshot_id.into(),
-    )
-    .await
-    .map_err(database_error)?
+    let Some(row) = fetch_snapshot_row(&state.pool, org.id, sandbox_id, snapshot_id.into())
+        .await
+        .map_err(database_error)?
     else {
         return Err(PublicApiError::not_found("snapshot not found"));
     };

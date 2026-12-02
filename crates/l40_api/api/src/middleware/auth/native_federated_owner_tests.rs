@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::routes::{self as routes};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -197,7 +198,7 @@ async fn a_trusted_key_without_an_assertion_still_reads() -> TestResult {
     Ok(())
 }
 
-async fn federated_row_versions(pool: &PgPool) -> TestResult<(String, String)> {
+async fn federated_row_versions(pool: &Db) -> TestResult<(String, String)> {
     Ok(sqlx::query_as(sql!(
         "SELECT o.xmin::text, u.xmin::text
          FROM organizations o
@@ -207,7 +208,7 @@ async fn federated_row_versions(pool: &PgPool) -> TestResult<(String, String)> {
            AND u.upstream_subject_id = '123'"
     ))
     .bind(UPSTREAM_ORG_ID)
-    .fetch_one(pool)
+    .fetch_one(pool.into_sqlx())
     .await?)
 }
 

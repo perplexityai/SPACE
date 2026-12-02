@@ -172,9 +172,10 @@ async fn create_session(
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AuthRouteError> {
-    let db = Db::from(state.pool.clone());
     if state.external_console.is_none() {
-        return Ok(Json(create_session_for_password(&db, request).await?));
+        return Ok(Json(
+            create_session_for_password(&state.pool, request).await?,
+        ));
     }
     // A console request in external mode authenticates with its assertion
     // alone, so it never obtains a password session. Any other login must
@@ -185,7 +186,7 @@ async fn create_session(
         crate::metrics::auth::external_console_password_session("login_refused");
         return Err(AuthRouteError::PasswordLoginDisabled);
     }
-    let result = create_session_for_password(&db, request).await;
+    let result = create_session_for_password(&state.pool, request).await;
     match &result {
         Ok(_) => crate::metrics::auth::external_console_password_session("login_accepted"),
         Err(AuthRouteError::InvalidCredentials) => {
@@ -209,7 +210,7 @@ async fn me(
 }
 
 async fn cluster(State(state): State<AppState>) -> Result<Json<Cluster>, AuthRouteError> {
-    Ok(Json(fetch_cluster(&Db::from(state.pool.clone())).await?))
+    Ok(Json(fetch_cluster(&state.pool).await?))
 }
 
 async fn delete_current_session(
@@ -229,7 +230,7 @@ async fn delete_current_session(
         return Ok(StatusCode::NO_CONTENT);
     }
     let token = bearer_token(&headers).ok_or(AuthRouteError::MissingBearerToken)?;
-    delete_session(&Db::from(state.pool.clone()), token).await?;
+    delete_session(&state.pool, token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

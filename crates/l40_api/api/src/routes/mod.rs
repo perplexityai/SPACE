@@ -16,6 +16,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_http_server::{HttpServerMakeSpan, HttpSpanMetadata, http_trace_layer};
+use pplx_space_postgres_pool::Db;
 use sqlx::PgPool;
 use std::borrow::Cow;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -29,7 +30,7 @@ pub fn validate_public_cursor_secret() -> Result<(), String> {
 pub struct AppState {
     /// General-purpose pool connected as `space_user`, which holds no grants
     /// on the credential-fenced tables.
-    pub pool: PgPool,
+    pub pool: Db,
     /// Pool pinned to `space_creds`, the login holding grants on the
     /// credential-fenced tables (such as `org_master_keys` and the
     /// `*_encrypted_fields` sidecars). Fenced statements — and any
@@ -155,11 +156,8 @@ impl AppState {
         Option<(crate::models::User, crate::models::Organization)>,
         crate::auth::AuthLookupError,
     > {
-        let Some((user, organization)) = crate::auth::get_session_user(
-            &pplx_space_postgres_pool::Db::from(self.pool.clone()),
-            raw_token,
-        )
-        .await?
+        let Some((user, organization)) =
+            crate::auth::get_session_user(&self.pool, raw_token).await?
         else {
             return Ok(None);
         };
@@ -222,6 +220,10 @@ impl AppState {
             task_tracker.clone(),
         )
         .await?;
+        // `Substrate::from_env_with_lifecycle` takes the driver pool, so the
+        // wrap comes after it. Every holder of the app pool below gets this
+        // `Db`, which wraps that same pool.
+        let pool = Db::from(pool);
         let readiness = substrate.readiness();
         let cluster_admission = crate::cluster_admission::ClusterSandboxAdmission::new(
             substrate.clone(),

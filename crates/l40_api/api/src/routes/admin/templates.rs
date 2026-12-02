@@ -473,11 +473,10 @@ pub async fn list_templates(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
-    match pplx_space_template_store::templates::list_admin(&db, None).await {
+    match pplx_space_template_store::templates::list_admin(&state.pool, None).await {
         Ok(rows) => {
             Json(rows.into_iter().map(template_response).collect::<Vec<_>>()).into_response()
         }
@@ -498,8 +497,7 @@ pub async fn create_template(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(request): Json<CreateTemplateRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let template_name = match TemplateName::parse(&request.name) {
@@ -512,11 +510,15 @@ pub async fn create_template(
             .into_response();
         }
     };
-    let managing_org_id =
-        match managing_org_id(&db, "failed to load managing org for template create").await {
-            Ok(org_id) => org_id,
-            Err(response) => return response.into_response(),
-        };
+    let managing_org_id = match managing_org_id(
+        &state.pool,
+        "failed to load managing org for template create",
+    )
+    .await
+    {
+        Ok(org_id) => org_id,
+        Err(response) => return response.into_response(),
+    };
 
     // `None`, so this arm carries the same *fields* it did before the eight
     // begin arms were collapsed into `begin_tx` — the event message did change,
@@ -524,7 +526,7 @@ pub async fn create_template(
     // path-parameter template pass `Some`; this one's name comes from the
     // request body, and adding it here would be a logging change this PR has
     // no reason to make.
-    let mut tx = match begin_tx(&db, None, "failed to begin template create").await {
+    let mut tx = match begin_tx(&state.pool, None, "failed to begin template create").await {
         Ok(tx) => tx,
         Err(response) => return response.into_response(),
     };
@@ -585,11 +587,10 @@ pub async fn get_template(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
-    match fetch_template(&db, &template_name).await {
+    match fetch_template(&state.pool, &template_name).await {
         Ok(Some(row)) => Json(template_response(row)).into_response(),
         Ok(None) => api_error(StatusCode::NOT_FOUND, "Template not found").into_response(),
         Err(error) => contention_response(ContentionScope::ReadOnly, &error)
@@ -608,8 +609,7 @@ pub async fn update_template(
     headers: HeaderMap,
     Json(request): Json<UpdateTemplateRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let expected_generation = if request.network_policy.is_some() {
@@ -621,7 +621,12 @@ pub async fn update_template(
         None
     };
 
-    let mut tx = match begin_tx(&db, Some(&template_name), "failed to begin template update").await
+    let mut tx = match begin_tx(
+        &state.pool,
+        Some(&template_name),
+        "failed to begin template update",
+    )
+    .await
     {
         Ok(tx) => tx,
         Err(response) => return response.into_response(),
@@ -711,7 +716,7 @@ pub async fn update_template(
     .await;
 
     match update_result {
-        Ok(true) => match fetch_template(&db, &template_name).await {
+        Ok(true) => match fetch_template(&state.pool, &template_name).await {
             Ok(Some(row)) => Json(template_response(row)).into_response(),
             Ok(None) => api_error(StatusCode::NOT_FOUND, "Template not found").into_response(),
             // Deliberately unclassified, unlike every other arm in this
@@ -791,8 +796,7 @@ pub async fn delete_template(
     headers: HeaderMap,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
 
@@ -800,17 +804,21 @@ pub async fn delete_template(
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
-    let managing_org_id =
-        match managing_org_id(&db, "failed to load managing org for template delete").await {
-            Ok(org_id) => org_id,
-            Err(response) => return response.into_response(),
-        };
+    let managing_org_id = match managing_org_id(
+        &state.pool,
+        "failed to load managing org for template delete",
+    )
+    .await
+    {
+        Ok(org_id) => org_id,
+        Err(response) => return response.into_response(),
+    };
 
     // The third field is false when the recorded delete operation reached a
     // terminal state or was garbage-collected. Such a delete can never finish
     // on its own, so a new request replaces it instead of returning it.
     let existing_state = match pplx_space_template_store::templates::delete_state(
-        &db,
+        &state.pool,
         &template_name,
     )
     .await
@@ -942,7 +950,11 @@ pub async fn delete_template(
             // current delete: it would never run, and installing it could
             // displace an active replacement. The caller retries with a new
             // key.
-            match pplx_space_public_operation_store::operations::is_active(&db, operation_id).await
+            match pplx_space_public_operation_store::operations::is_active(
+                &state.pool,
+                operation_id,
+            )
+            .await
             {
                 Ok(true) => operation_id,
                 Ok(false) => {
@@ -1003,7 +1015,7 @@ pub async fn delete_template(
     };
 
     let mut tx = match begin_tx(
-        &db,
+        &state.pool,
         Some(&template_name),
         "failed to begin template delete mark",
     )
@@ -1314,8 +1326,7 @@ pub async fn start_template_build(
     Path(template_name): Path<TemplateName>,
     Json(request): Json<TemplateBuildRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     if template_name.as_str().parse::<SystemTemplate>().is_ok() {
@@ -1325,7 +1336,7 @@ pub async fn start_template_build(
         )
         .into_response();
     }
-    if let Err(error) = reject_deleted_template_build(&db, &template_name).await {
+    if let Err(error) = reject_deleted_template_build(&state.pool, &template_name).await {
         return error.into_response();
     }
     let recipe = match template_build_recipe_proto(request.recipe) {
@@ -1358,7 +1369,7 @@ pub async fn list_system_template_environments(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> impl IntoResponse {
-    if let Err(error) = require_template_admin(&Db::from(state.pool.clone()), &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     use pplx_space_cpu_arch::Arch;
@@ -1401,8 +1412,7 @@ pub async fn start_system_template_build(
     headers: HeaderMap,
     Json(request): Json<SystemTemplateBuildRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let idempotency_key = match optional_idempotency_key(&headers) {
@@ -1423,11 +1433,15 @@ pub async fn start_system_template_build(
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
     let base = request.base.map(|base| base.to_string());
-    let managing_org_id =
-        match managing_org_id(&db, "failed to load managing org for template build").await {
-            Ok(org_id) => org_id,
-            Err(response) => return response.into_response(),
-        };
+    let managing_org_id = match managing_org_id(
+        &state.pool,
+        "failed to load managing org for template build",
+    )
+    .await
+    {
+        Ok(org_id) => org_id,
+        Err(response) => return response.into_response(),
+    };
     let build = SystemTemplateBuild {
         managing_org_id,
         template,
@@ -1624,7 +1638,7 @@ impl SystemTemplateBuild {
             response: Box::new(response),
             outcome: BuildDispatchOutcome::NotAccepted,
         };
-        reject_deleted_template_build(&Db::from(state.pool.clone()), &template_name)
+        reject_deleted_template_build(&state.pool, &template_name)
             .await
             .map_err(|error| not_accepted(error.into_response()))?;
         let mut recipe = system_template_recipe(self.template, self.base.as_deref()).map_err(
@@ -1827,7 +1841,7 @@ async fn submit_admin_template_build(
     environment: Option<pplx_space_execution_spec::EnvironmentReference>,
 ) -> axum::response::Response {
     let managing_org_id = match managing_org_id(
-        &Db::from(state.pool.clone()),
+        &state.pool,
         "failed to load managing org for template build",
     )
     .await
@@ -1903,7 +1917,7 @@ pub async fn get_template_build_status(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path((template_name, job_id)): Path<(TemplateName, String)>,
 ) -> impl IntoResponse {
-    if let Err(error) = require_template_admin(&Db::from(state.pool.clone()), &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let response = state
@@ -1959,8 +1973,7 @@ pub async fn list_template_builds(
     Path(template_name): Path<TemplateName>,
     axum::extract::Query(query): axum::extract::Query<ListTemplateBuildsQuery>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let limit = query.limit.unwrap_or(DEFAULT_TEMPLATE_BUILDS_LIMIT);
@@ -1971,7 +1984,9 @@ pub async fn list_template_builds(
         )
         .into_response();
     }
-    match pplx_space_template_store::templates::exists_not_deleted(&db, &template_name).await {
+    match pplx_space_template_store::templates::exists_not_deleted(&state.pool, &template_name)
+        .await
+    {
         Ok(true) => {}
         Ok(false) => return api_error(StatusCode::NOT_FOUND, "Template not found").into_response(),
         Err(error) => {
@@ -2088,11 +2103,10 @@ pub async fn list_template_releases(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
-    match query_template_releases(&db, &actor).await {
+    match query_template_releases(&state.pool, &actor).await {
         Ok(releases) => Json(releases).into_response(),
         Err(error) => error
             .db()
@@ -2236,8 +2250,7 @@ pub async fn tag_template_release(
     Path(release_id): Path<Uuid>,
     Json(request): Json<TemplateReleaseTagRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let tag = match TemplateTag::parse(request.tag.trim()) {
@@ -2250,7 +2263,7 @@ pub async fn tag_template_release(
             .into_response();
         }
     };
-    let mut tx = match begin_tx(&db, None, "failed to begin template release tag").await {
+    let mut tx = match begin_tx(&state.pool, None, "failed to begin template release tag").await {
         Ok(tx) => tx,
         Err(response) => return response.into_response(),
     };
@@ -2356,7 +2369,7 @@ pub async fn tag_template_release(
                 success: true,
                 error: None,
             });
-            let releases = match hydrate_template_releases(&db, vec![row]).await {
+            let releases = match hydrate_template_releases(&state.pool, vec![row]).await {
                 Ok(releases) => releases,
                 // Unclassified, and non-retryable, for the reason spelled
                 // out on `update_template`'s reload: the tag has already
@@ -2485,8 +2498,7 @@ pub async fn delete_template_release_tag(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path((release_id, tag)): Path<(Uuid, String)>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let tag = match TemplateTag::parse(tag.trim()) {
@@ -2502,7 +2514,7 @@ pub async fn delete_template_release_tag(
     if tag == TemplateTag::latest() {
         return api_error(StatusCode::BAD_REQUEST, "latest tag cannot be deleted").into_response();
     }
-    match pplx_space_template_store::release_tags::delete(&db, release_id, &tag).await {
+    match pplx_space_template_store::release_tags::delete(&state.pool, release_id, &tag).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => contention_response(ContentionScope::Writing, &error)
             .unwrap_or_else(|| {
@@ -2527,12 +2539,11 @@ pub async fn delete_template_release(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(release_id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let result: Result<DeleteRelease, DbError> = async {
-        let mut tx = db.begin().await?;
+        let mut tx = state.pool.begin().await?;
         // Release registration holds the parent template's row lock
         // (`FOR UPDATE`) while it inserts, so locking it here keeps the twin
         // check below and the delete from interleaving with a registration
@@ -2655,12 +2666,11 @@ pub async fn get_base_snapshot_policy(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     match pplx_space_template_store::base_snapshot_policies::get_present(
-        &db,
+        &state.pool,
         &template_name,
     )
     .await
@@ -2674,7 +2684,7 @@ pub async fn get_base_snapshot_policy(
             Some(row.updated_at),
         ))
         .into_response(),
-        Ok(None) => match fetch_template_snapshot_defaults(&db, &template_name).await {
+        Ok(None) => match fetch_template_snapshot_defaults(&state.pool, &template_name).await {
             Ok((vcpu, memory_mib)) => Json(base_snapshot_policy_response(
                 template_name.to_string(),
                 false,
@@ -2712,11 +2722,10 @@ pub async fn update_base_snapshot_policy(
     Path(template_name): Path<TemplateName>,
     Json(request): Json<TemplateBaseSnapshotPolicyRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
-    let defaults = match fetch_template_snapshot_defaults(&db, &template_name).await {
+    let defaults = match fetch_template_snapshot_defaults(&state.pool, &template_name).await {
         Ok(defaults) => defaults,
         Err(error) => {
             if let Some(response) = contention_response(ContentionScope::ReadOnly, &error) {
@@ -2733,7 +2742,7 @@ pub async fn update_base_snapshot_policy(
     let snapshot_vcpu = request.snapshot_vcpu.unwrap_or(defaults.0);
     let snapshot_memory_mib = request.snapshot_memory_mib.unwrap_or(defaults.1);
     let mut tx = match begin_tx(
-        &db,
+        &state.pool,
         Some(&template_name),
         "failed to begin base snapshot update",
     )
@@ -2798,12 +2807,11 @@ pub async fn reconcile_base_snapshot_policy(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let mut tx = match begin_tx(
-        &db,
+        &state.pool,
         Some(&template_name),
         "failed to begin base snapshot reconcile",
     )
@@ -2875,8 +2883,7 @@ pub async fn upsert_template_pool(
     Path(template_name): Path<TemplateName>,
     Json(request): Json<CreatePoolApiRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let boot_mode = request.boot_mode.unwrap_or_else(|| "cold".to_string());
@@ -2896,7 +2903,7 @@ pub async fn upsert_template_pool(
         .into_response();
     }
     let mut tx = match begin_tx(
-        &db,
+        &state.pool,
         Some(&template_name),
         "failed to begin template pool upsert",
     )
@@ -2958,12 +2965,11 @@ pub async fn delete_template_pool(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
     let mut tx = match begin_tx(
-        &db,
+        &state.pool,
         Some(&template_name),
         "failed to begin template pool delete",
     )
@@ -3003,11 +3009,12 @@ pub async fn template_pool_status(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(template_name): Path<TemplateName>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(error) = require_template_admin(&db, &actor).await {
+    if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
     }
-    let policy = match pplx_space_template_store::pool_policies::get(&db, &template_name).await {
+    let policy = match pplx_space_template_store::pool_policies::get(&state.pool, &template_name)
+        .await
+    {
         Ok(policy) => policy,
         Err(error) => {
             if let Some(response) = contention_response(ContentionScope::ReadOnly, &error) {
@@ -3022,7 +3029,7 @@ pub async fn template_pool_status(
         }
     };
     let observed = match pplx_space_node_template_inventory_store::template_pool_observed(
-        &db,
+        &state.pool,
         &template_name,
     )
     .await

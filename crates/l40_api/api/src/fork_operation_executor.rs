@@ -19,7 +19,6 @@ use pplx_space_sandbox_model::{
     EcwCredentialEpoch, ExecutionGeneration, SandboxId, SandboxLifecycle,
 };
 use pplx_space_snapshot_model::{ArtifactKind, BackupAttemptId, BackupSource, SnapshotState};
-use sqlx::PgPool;
 
 use crate::controllers::substrate::{
     CopyDurableArtifact, DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef,
@@ -183,7 +182,7 @@ async fn failed_backup_attempt(
 }
 
 impl ForkSandboxOperationExecutor {
-    pub fn new(pool: PgPool, substrate: Substrate, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, substrate: Substrate, controller: SandboxController) -> Self {
         Self {
             store: ForkOperationStore::new(pool),
             substrate,

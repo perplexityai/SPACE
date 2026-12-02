@@ -14,6 +14,7 @@ use pplx_space_accounts_store::{
     FederatedOrganization, NewSession, NewUser, UserRole, organizations, sessions, users,
 };
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -668,20 +669,20 @@ async fn seed_key(pool: &PgPool, raw_key: &str, org_id: Uuid, surfaces: &[&str])
     Ok(())
 }
 
-async fn session_exists(pool: &PgPool, token: &str) -> TestResult<bool> {
+async fn session_exists(pool: &Db, token: &str) -> TestResult<bool> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash = $1)"
     ))
     .bind(crate::auth::hash_token(token))
-    .fetch_one(pool)
+    .fetch_one(pool.into_sqlx())
     .await?)
 }
 
-async fn session_count(pool: &PgPool, user_id: UserId) -> TestResult<i64> {
+async fn session_count(pool: &Db, user_id: UserId) -> TestResult<i64> {
     Ok(
         sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM sessions WHERE user_id = $1"))
             .bind(user_id)
-            .fetch_one(pool)
+            .fetch_one(pool.into_sqlx())
             .await?,
     )
 }

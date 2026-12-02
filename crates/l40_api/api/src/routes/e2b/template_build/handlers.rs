@@ -211,18 +211,18 @@ pub async fn check_alias(
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     AxumPath(alias): AxumPath<String>,
 ) -> Result<Json<TemplateAliasResponse>, E2bApiError> {
-    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let alias = normalize_template_alias(&alias)?;
     let caller_org = org.id;
-    let TemplateAccess::Authorized { visibility } = gate_template_access(&db, &alias, caller_org)
-        .await
-        .map_err(controller_error)?
+    let TemplateAccess::Authorized { visibility } =
+        gate_template_access(&state.pool, &alias, caller_org)
+            .await
+            .map_err(controller_error)?
     else {
         return Err(E2bApiError::not_found("template alias"));
     };
 
     if resolve_template_release_by_tag(
-        &db,
+        &state.pool,
         &alias,
         &TemplateTag::latest(),
         RuntimeKind::Firecracker,

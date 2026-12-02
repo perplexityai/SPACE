@@ -1,5 +1,4 @@
 use pplx_space_accounts::OrgId;
-use pplx_space_postgres_pool::Db;
 use pplx_space_public_api_http::PublicJson;
 
 use std::str::FromStr;
@@ -162,7 +161,7 @@ async fn apply_process_signal(
     state
         .sandbox_controller
         .spaced_send_signal(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &state.pool,
             &sandbox,
             SandboxApiMetricIdentity::native("process_signal"),
             SpacedSendSignalRequest {
@@ -190,7 +189,7 @@ async fn apply_process_kill(
     state
         .sandbox_controller
         .spaced_kill_process(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &state.pool,
             &sandbox,
             SandboxApiMetricIdentity::native("process_kill"),
             SpacedKillProcessRequest {
@@ -233,7 +232,7 @@ async fn fetch_public_processes(
     let response = state
         .sandbox_controller
         .spaced_list_processes(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &state.pool,
             sandbox,
             SandboxApiMetricIdentity::native("process_list"),
             sandbox_id.into(),
@@ -309,13 +308,7 @@ async fn ensure_sandbox_owner(
     sandbox_id: &str,
 ) -> Result<Sandbox, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
-    authorized_sandbox(
-        authorized,
-        &Db::from(state.pool.clone()),
-        org_id,
-        sandbox_id,
-    )
-    .await
+    authorized_sandbox(authorized, &state.pool, org_id, sandbox_id).await
 }
 
 pub(in crate::routes::public) fn controller_error(error: ControllerError) -> PublicApiError {

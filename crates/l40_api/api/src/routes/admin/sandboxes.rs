@@ -91,15 +91,14 @@ pub async fn get_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let target = match AdminSandboxTarget::parse(&spec) {
         Ok(target) => target,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
-    let response = match fetch_admin_sandbox_response(&db, &state, target).await {
+    let response = match fetch_admin_sandbox_response(&state.pool, &state, target).await {
         Ok(Some(response)) => response,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Sandbox not found").into_response();
@@ -177,8 +176,7 @@ pub async fn create_sandbox(
     headers: HeaderMap,
     AdminCreateJson(request): AdminCreateJson,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let idempotency_key = match idempotency_key(&headers) {
@@ -188,12 +186,13 @@ pub async fn create_sandbox(
     let org_id = request.org_id;
     let requested_by =
         crate::public_sandbox_operations::admin_create_requested_by_enabled().then_some(actor.id);
-    if let Err(err) = admin_create_precheck(&db, &state.sandbox_controller, &request).await {
+    if let Err(err) = admin_create_precheck(&state.pool, &state.sandbox_controller, &request).await
+    {
         tracing::warn!(%org_id, error = %err.message, "admin sandbox create failed");
         return err.into_response();
     }
     // The organization resolved; every answer from here names it.
-    match create_sandbox_for_org(&db, request, &idempotency_key, requested_by).await {
+    match create_sandbox_for_org(&state.pool, request, &idempotency_key, requested_by).await {
         Ok(response) => {
             audit::record_sandbox(AdminSandboxAuditEntry {
                 actor: &actor,
@@ -440,15 +439,14 @@ pub async fn dispatch_sandbox_action(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let (target, action) = match parse_spec(&spec) {
         Ok(value) => value,
         Err(err) => return err.into_response(),
     };
-    let sandbox = match fetch_admin_sandbox(&db, target).await {
+    let sandbox = match fetch_admin_sandbox(&state.pool, target).await {
         Ok(Some(sandbox)) => Some(sandbox),
         Ok(None) if action == SandboxLifecycleAction::Delete => None,
         Ok(None) => {
@@ -497,7 +495,7 @@ pub async fn dispatch_sandbox_action(
         })?;
         let idempotency_key = idempotency_key(&headers)?;
         enqueue_admin_lifecycle_operation(
-            &db,
+            &state.pool,
             operation_org_id,
             actor.id,
             target,
@@ -552,8 +550,7 @@ pub async fn update_sandbox(
     Path(spec): Path<String>,
     Json(request): Json<PublicUpdateSandboxRequest>,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let target = match AdminSandboxTarget::parse(&spec) {
@@ -563,7 +560,7 @@ pub async fn update_sandbox(
                 .into_response();
         }
     };
-    let sandbox = match fetch_admin_sandbox(&db, target).await {
+    let sandbox = match fetch_admin_sandbox(&state.pool, target).await {
         Ok(Some(sandbox)) => sandbox,
         Ok(None) => {
             let err = AdminSandboxActionError::new(StatusCode::NOT_FOUND, "Sandbox not found");
@@ -601,7 +598,7 @@ pub async fn update_sandbox(
         }
         let idempotency_key = idempotency_key(&headers)?;
         enqueue_admin_update_operation(
-            &db,
+            &state.pool,
             operation_org_id,
             actor.id,
             target,
