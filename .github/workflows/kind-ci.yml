@@ -310,6 +310,14 @@ jobs:
   # (rust-artifact-handoff.py started). The shards run whatever this job's
   # result, and setting the SPACE_KIND_PRODUCER_GATE repository variable to
   # `off` skips it.
+  smoke_summary:
+    if: ${{ !cancelled() }}
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Kind smoke finished: ${{ needs.smoke.result }}"
+
   rust_artifacts_started:
     if: github.repository == 'perplexityai/SPACE' && inputs.substrate != 'direct' && vars.SPACE_KIND_PRODUCER_GATE != 'off'
     name: Request the shards once the Rust producer starts
