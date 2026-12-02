@@ -123,14 +123,41 @@ holds bench-only settings that are not test hooks, such as a 45 s
 `SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS` and drain v2 on the API
 (`drainV2.enabled`, `SPACE_DRAIN_V2_ENABLED`); `space-cluster-controller-local`'s
 turns drain v2 on for the controller the same way. `templates/validate.yaml`
-refuses either switch here until drain v2 is ready to enable. This chart reads
-neither file, so those settings keep their binary defaults here. Kind's data
+refuses either switch here until drain v2 is ready to enable. The bring-up
+passes `space-sandbox-manager-local`'s `values-kind.yaml` too, which turns on
+cold-sandbox eviction at a two-minute idle and shortens the cluster-deleted
+eviction quiescence to 10 s. This chart reads none of these files, so those
+settings keep their binary defaults here: eviction off, and 600 s. Kind's data
 plane serves Native files, so `space-api-local`'s file and `space-sandbox-network-policy`'s
 `values-kind.yaml` admit it to the activation listener and to sandbox pods'
 TCP 9800. This chart sets `space-data-plane-local.nativeFiles.enabled`,
 `space-sandbox-network-policy.allowDataPlane` and
 `space-api-local.ingressActivation.allowedServiceAccounts` so it admits the
 data plane to neither.
+
+With cold-sandbox eviction off, nothing reclaims a suspended sandbox's local
+copy for being idle: the copy stays in the node's cache until another path
+removes it, such as the sandbox's delete, a runtime upgrade that replaces the
+copy, or the node's replacement, so idle suspended sandboxes accumulate on the
+node's disk. To reclaim them, set
+`space-sandbox-manager-local.sandboxEviction.enabled: true` in your values file,
+and any of `engageFraction`, `targetFraction`, `minIdleSecs`, `intervalSecs` and
+`reuploadMaxPerTick` you want to differ from the binary's defaults. The chart's
+`templates/daemonset.yaml` renders each one you set as its `SPACE_SBX_EVICT_*`
+variable; one you leave out keeps its default. The target can still move:
+sandbox-manager clamps both fractions to 0–1, and when the target, yours or
+the 0.70 default, is not below a positive `engageFraction`, it logs a warning
+and uses `engageFraction` minus 0.10, never below 0, as the target
+(`validate_fraction_pair` in `crates/l40_api/sbx/mgr/server/src/disk_usage.rs`).
+So with `engageFraction: "0.5"` and no `targetFraction`, a tick that starts
+with the cache at least 50 % full stops evicting eligible copies only once
+the cache is below 40 % full, not 70 %. With `engageFraction` 0 every tick
+runs, and the target is used as set. `EvictionConfig` in
+`crates/l40_api/sbx/mgr/server/src/sandbox_eviction.rs` documents each one and
+its default, and the comments in the chart's `values-kind.yaml` explain the
+bench's choices. `install.sh` passes your file to the `space-builder` release
+after `chart/values-builder.yaml`, so your `sandboxEviction` replaces that
+file's null and turns eviction on in the builder release's sandbox-manager too.
 
 Telemetry follows `global.observability` through the space-kind-telemetry
 helper. A chart's `telemetry.traceExporter: "off"` still vetoes its traces,

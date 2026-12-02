@@ -115,16 +115,29 @@ spec:
             {{- if .enabled }}
             - name: SPACE_SBX_EVICT_ENABLED
               value: "1"
+            {{- /* A key left out or null keeps the binary default
+                   (`EvictionConfig::from_env`). Not `with`, which would
+                   also drop a numeric 0. */}}
+            {{- if not (kindIs "invalid" .engageFraction) }}
             - name: SPACE_SBX_EVICT_ENGAGE_FRACTION
               value: {{ .engageFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .targetFraction) }}
             - name: SPACE_SBX_EVICT_TARGET_FRACTION
               value: {{ .targetFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .minIdleSecs) }}
             - name: SPACE_SBX_EVICT_MIN_IDLE_SECS
               value: {{ .minIdleSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .intervalSecs) }}
             - name: SPACE_SBX_EVICT_INTERVAL_SECS
               value: {{ .intervalSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .reuploadMaxPerTick) }}
             - name: SPACE_SBX_EVICT_REUPLOAD_MAX_PER_TICK
               value: {{ .reuploadMaxPerTick | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- with .Values.snapshotReaper }}
