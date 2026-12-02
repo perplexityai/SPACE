@@ -7473,6 +7473,7 @@ name = "pplx-space-node-id-file"
 version = "0.8.2"
 dependencies = [
  "pplx-space-accounts",
+ "pplx-space-atomic-file",
  "tempfile",
  "thiserror 2.0.20",
  "uuid",

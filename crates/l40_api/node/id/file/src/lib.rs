@@ -1,10 +1,12 @@
 //! This node's id: read from `SPACE_NODE_ID`, else from the node-id file, else
 //! minted and written to that file through a temporary file and a rename, or
-//! with a plain write when that fails and the file exists.
+//! with a plain write when that fails and the file exists. Unix only.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_atomic_file::{self as atomic_file, Durability, WriteOptions};
 
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 const SPACE_NODE_ID_ENV: &str = "SPACE_NODE_ID";
@@ -65,6 +67,7 @@ fn with_cause(error: &NodeIdError) -> String {
 }
 
 fn write_node_id_atomically(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
+    use atomic_file::AtomicWriteError as Failed;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| NodeIdError::CreateDirectory {
             path: parent.to_path_buf(),
@@ -73,17 +76,39 @@ fn write_node_id_atomically(path: &Path, node_id: NodeId) -> Result<(), NodeIdEr
     }
 
     let temp_path = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp_path, format!("{node_id}\n")).map_err(|source| {
-        NodeIdError::WriteTemporary {
-            path: temp_path.clone(),
-            source,
-        }
-    })?;
-    std::fs::rename(&temp_path, path).map_err(|source| NodeIdError::Replace {
+    let write_temporary = |source| NodeIdError::WriteTemporary {
+        path: temp_path.clone(),
+        source,
+    };
+    let replace = |source| NodeIdError::Replace {
         path: path.to_path_buf(),
         source,
-    })?;
-    Ok(())
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = File::open(directory).map_err(write_temporary)?;
+    // `WriteOptions::fixed` needs same-name writes serialised. This call
+    // relies on the name carrying the process id and on each service
+    // resolving its node id once, at startup.
+    atomic_file::write_at_with(
+        &directory,
+        path.file_name().unwrap_or_default(),
+        WriteOptions::fixed(temp_path.file_name().unwrap_or_default()).mode(0o666),
+        Durability::Ephemeral,
+        |mut file| file.write_all(format!("{node_id}\n").as_bytes()),
+    )
+    .map(drop)
+    .map_err(|failure| match failure {
+        Failed::CreateTemporary(error) => write_temporary(error.into()),
+        Failed::Write(error) | Failed::SyncFile(error) => write_temporary(error),
+        refused @ (Failed::InvalidTemporaryName | Failed::InvalidName) => {
+            write_temporary(io::Error::new(ErrorKind::InvalidInput, refused.to_string()))
+        }
+        Failed::Rename(error) => replace(error.into()),
+        Failed::SyncDirectory(error) => replace(error),
+    })
 }
 
 fn write_node_id(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
