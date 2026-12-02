@@ -63,21 +63,26 @@ fn reads_real_tables_and_leaves_drift_alone() {
     assert_eq!(owned_table(&drifted), installed(12)[..2]);
 }
 
-/// A cgroup v2 subtree below the test's own cgroup, so the run touches no
-/// cgroup it doesn't own. Dropped after its guests, it kills any left.
+/// A cgroup v2 subtree at the root of a disposable private cgroup namespace.
+/// Dropped after its guests, it kills any left.
 struct TestTree(PathBuf);
 
 impl TestTree {
     fn create() -> Self {
-        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-        let own = own
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .unwrap();
+        // Opt-in is deliberate: never discover a host cgroup and mutate it.
+        assert_eq!(
+            std::env::var("SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS").as_deref(),
+            Ok("1"),
+            "set SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1 in a disposable private cgroup namespace",
+        );
+        assert_eq!(
+            std::fs::read_to_string("/proc/self/cgroup").unwrap(),
+            "0::/\n",
+            "run in a private cgroup v2 namespace",
+        );
         let name = format!("space-test-{}", Uuid::now_v7().simple());
-        let path = Path::new("/sys/fs/cgroup")
-            .join(own.trim_start_matches('/'))
-            .join(name);
+        let path = Path::new("/sys/fs/cgroup").join(name);
+        // Exclusive creation, so cleanup can only touch this fixture.
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -373,6 +378,10 @@ fn the_tree_census_accounts_for_every_process_and_tap() {
     };
     let idle: Setup = |_, _| Vec::new();
 
+    assert!(
+        Path::new("/dev/vhost-net").exists(),
+        "a case holds /dev/vhost-net"
+    );
     let census = node.census(node.host(&tree), SWEEP_BUDGET);
     let outcomes: Vec<_> = census.slots.iter().map(|slot| slot.outcome).collect();
     assert_eq!(
@@ -438,12 +447,9 @@ fn a_running_vms_kernel_workers_leave_the_census_complete() {
     let tree = TestTree::create();
     let node = Node::new();
     let [vm, _sidecar] = launch(&node, &tree, SLOT_0);
+    // Before Linux 6.13, and its backports, the worker is a kernel thread of
+    // its own outside the tree, and the census must be complete all the same.
     vm.run_vcpu();
-    let tasks = std::fs::read_dir(format!("/proc/{}/task", vm.pid())).unwrap();
-    assert!(
-        tasks.count() > 1,
-        "running the vCPU started no worker thread"
-    );
     let census = node.census(node.host(&tree), SWEEP_BUDGET);
     assert_eq!(census.census.gaps, []);
 }
@@ -504,16 +510,11 @@ fn processes_that_exit_or_reuse_a_pid_mid_scan_are_judged_as_themselves() {
     assert_eq!(census.census.gaps, []);
 }
 
-/// A guest whose PID is `pid`, made the next one by `ns_last_pid`.
+/// A guest that takes `pid`, just freed.
 fn reuse(pid: u32, namespaces: &[&File]) -> Guest {
-    for _ in 0..100 {
-        std::fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).unwrap();
-        let guest = Guest::spawn(namespaces);
-        if guest.pid() == pid {
-            return guest;
-        }
-    }
-    panic!("PID {pid} was never reused");
+    let guest = Guest::spawn_as(namespaces, pid);
+    assert_eq!(guest.pid(), pid);
+    guest
 }
 
 // Catches a launch order in which a guest holds an attached tap the census

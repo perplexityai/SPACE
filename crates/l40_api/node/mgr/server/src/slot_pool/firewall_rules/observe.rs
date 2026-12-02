@@ -71,7 +71,8 @@ pub(crate) const SWEEP_BUDGET: Duration = Duration::from_secs(60);
 /// listing's failure; each extra entry, sorted by path, or each extra member,
 /// by PID. Past [`MAX_CENSUS_GAPS`], the rest are omitted and counted by a
 /// final `Truncated`, as are members the sweep's deadline left unexamined, so
-/// the census is never complete then; only `Extra` gaps are ever omitted. A
+/// the census is never complete then; only `Extra` gaps and such members are
+/// ever omitted, and both count as extra namespaces on the wire. A
 /// `Missing` gap's slot reads `NamespaceMissing`, and an `Unread` one's
 /// `Unconfirmed` or `NamespaceUnreadable`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +110,8 @@ pub enum CensusGap {
     Extra {
         entry: PathBuf,
     },
-    /// Ends an overflowing census: this many gaps were left out.
+    /// Ends an overflowing census: this many gaps, or tree members left
+    /// unexamined, were left out.
     Truncated {
         omitted: u64,
     },

@@ -13,6 +13,11 @@
 //! judged on another process's evidence. The tree's directory name attributes
 //! a member to a sandbox; a wrong name can only produce a gap. Anything that
 //! can't be read about a live member makes the census incomplete.
+//!
+//! Not covered: a VMM outside the tree; a process that moves between tree
+//! cgroups mid-scan, which SPACE never does, and may then be read in neither;
+//! and a tap kept attached by no descriptor table, such as one registered
+//! with io_uring or in flight over a socket.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -89,7 +94,8 @@ pub(super) fn scan(
         }
     }
     let mut scanned = Scanned::default();
-    let majors = match tap_majors() {
+    let devices = std::fs::read_to_string("/proc/devices");
+    let majors = match devices.and_then(|devices| tap_majors(&devices)) {
         Ok(majors) => majors,
         Err(error) => {
             tracing::debug!(%error, "cannot read the character device majors");
@@ -336,19 +342,20 @@ fn descriptors<'a>(
 }
 
 fn device_kind(status: &rustix::fs::Statx, tap_majors: &[u32]) -> Option<Device> {
-    let mode = u32::from(status.stx_mode) & libc::S_IFMT;
     let device = (status.stx_rdev_major, status.stx_rdev_minor);
-    match () {
-        () if mode != libc::S_IFCHR => None,
-        () if device == TUN_DEVICE => Some(Device::Tun),
-        () if device == VHOST_NET_DEVICE || tap_majors.contains(&device.0) => Some(Device::Opaque),
-        () => None,
+    if u32::from(status.stx_mode) & libc::S_IFMT != libc::S_IFCHR {
+        None
+    } else if device == TUN_DEVICE {
+        Some(Device::Tun)
+    } else if device == VHOST_NET_DEVICE || tap_majors.contains(&device.0) {
+        Some(Device::Opaque)
+    } else {
+        None
     }
 }
 
-/// The majors of loaded tap drivers' character devices.
-fn tap_majors() -> io::Result<Vec<u32>> {
-    let devices = std::fs::read_to_string("/proc/devices")?;
+/// The majors of loaded tap drivers' character devices, from `/proc/devices`.
+fn tap_majors(devices: &str) -> io::Result<Vec<u32>> {
     let character = devices
         .split("\n\n")
         .find(|section| section.starts_with("Character devices:"))
@@ -384,7 +391,16 @@ fn kernel_thread(stat: &str) -> io::Result<bool> {
 fn shares_descriptors(pid: u32, tid: u32) -> io::Result<bool> {
     // SAFETY: kcmp compares two tasks' descriptor tables and reads no memory
     // of this process.
-    let compared = unsafe { libc::syscall(libc::SYS_kcmp, pid, tid, KCMP_FILES, 0, 0) };
+    let compared = unsafe {
+        libc::syscall(
+            libc::SYS_kcmp,
+            libc::c_long::from(pid),
+            libc::c_long::from(tid),
+            libc::c_long::from(KCMP_FILES),
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     match compared {
         0 => Ok(true),
         1.. => Ok(false),
@@ -400,12 +416,20 @@ fn shares_descriptors(pid: u32, tid: u32) -> io::Result<bool> {
 /// frames enter, which the process's own namespace need not be. None while
 /// it is attached to no tap, or once its number names another file.
 fn tap_namespace(descriptor: &OwnedFd) -> io::Result<Option<NamespaceIdentity>> {
+    let status = rustix::fs::fstat(descriptor)?;
+    let device = (
+        rustix::fs::major(status.st_rdev),
+        rustix::fs::minor(status.st_rdev),
+    );
+    if status.st_mode & libc::S_IFMT != libc::S_IFCHR || device != TUN_DEVICE {
+        return Ok(None);
+    }
     // SAFETY: TUNGETDEVNETNS takes no argument and returns a new descriptor
     // for the tap device's current namespace, owned below.
     let namespace = unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::TUNGETDEVNETNS as _) };
     if namespace < 0 {
         return match io::Error::last_os_error() {
-            error if matches!(error.raw_os_error(), Some(libc::EBADFD | libc::ENOTTY)) => Ok(None),
+            error if error.raw_os_error() == Some(libc::EBADFD) => Ok(None),
             error => Err(error),
         };
     }

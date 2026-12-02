@@ -12,3 +12,17 @@ fn only_the_kernel_thread_flag_marks_a_kernel_thread() {
     }
     kernel_thread("41 (x").unwrap_err();
 }
+
+// Catches a census that misses a loaded macvtap or ipvtap driver, whose taps
+// it can't follow, or takes a block device's major for one.
+#[test]
+fn tap_drivers_are_found_among_the_character_devices() {
+    let devices = "Character devices:\n  1 mem\n 10 misc\n236 macvtap\n237 ipvtap\n\n\
+                   Block devices:\n238 macvtap\n259 blkext\n";
+    assert_eq!(tap_majors(devices).unwrap(), [236, 237]);
+    assert_eq!(
+        tap_majors("Character devices:\n  1 mem\n").unwrap(),
+        [] as [u32; 0]
+    );
+    tap_majors("Block devices:\n259 blkext\n").unwrap_err();
+}

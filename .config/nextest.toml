@@ -133,8 +133,10 @@ test-group = "state-render"
 #
 # Root to create network namespaces and nftables tables: the node-mgr firewall
 # installation tests and the external address read. The firewall census tests
-# also create cgroups below their own and pin, inspect and duplicate the
-# descriptors of guest processes they fork (pidfd_getfd, CAP_SYS_PTRACE).
+# also need SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1, as the embedding probe
+# does, to create cgroups at its namespace's root; fork guests at chosen PIDs
+# (clone3 set_tid); pin, inspect and duplicate their descriptors (pidfd_getfd,
+# CAP_SYS_PTRACE); and open /dev/kvm and /dev/vhost-net.
 #
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).

@@ -32,6 +32,16 @@ struct ThreadArgument {
 impl Guest {
     /// A guest that may later enter any of `namespaces`, by index.
     pub(super) fn spawn(namespaces: &[&File]) -> Self {
+        Self::fork(namespaces, None)
+    }
+
+    /// [`Guest::spawn`], with exactly `pid`, which must be free. Choosing it
+    /// through clone3 changes nothing another process sees.
+    pub(super) fn spawn_as(namespaces: &[&File], pid: u32) -> Self {
+        Self::fork(namespaces, Some(pid.cast_signed()))
+    }
+
+    fn fork(namespaces: &[&File], pid: Option<libc::pid_t>) -> Self {
         let namespaces: Vec<RawFd> = namespaces.iter().map(|file| file.as_raw_fd()).collect();
         let (command_read, commands) = nix::unistd::pipe().unwrap();
         let (acks, ack_write) = nix::unistd::pipe().unwrap();
@@ -42,21 +52,28 @@ impl Guest {
                 acks: ack_write.as_raw_fd(),
             })
             .collect();
-        // SAFETY: the child runs only `serve`, which makes raw system calls on
-        // memory allocated above and never returns.
-        match unsafe { nix::unistd::fork() }.unwrap() {
-            nix::unistd::ForkResult::Child => serve(
+        let child = match pid {
+            // SAFETY: the child runs only `serve`, which makes raw system
+            // calls on memory allocated above and never returns.
+            None => match unsafe { nix::unistd::fork() }.unwrap() {
+                nix::unistd::ForkResult::Child => 0,
+                nix::unistd::ForkResult::Parent { child } => child.as_raw(),
+            },
+            Some(pid) => clone_as(pid),
+        };
+        if child == 0 {
+            serve(
                 command_read.as_raw_fd(),
                 ack_write.as_raw_fd(),
                 &namespaces,
                 &mut stacks,
                 &mut arguments,
-            ),
-            nix::unistd::ForkResult::Parent { child } => Self {
-                pid: child.as_raw(),
-                commands,
-                acks,
-            },
+            )
+        }
+        Self {
+            pid: child,
+            commands,
+            acks,
         }
     }
 
@@ -120,6 +137,44 @@ impl Drop for Guest {
     }
 }
 
+/// `struct clone_args` from `linux/sched.h`, up to `set_tid_size`.
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+}
+
+/// Forks, as `fork` does, with the child's PID set to `pid`: 0 in the child.
+fn clone_as(pid: libc::pid_t) -> libc::pid_t {
+    let tids = [pid];
+    let arguments = CloneArgs {
+        exit_signal: libc::SIGCHLD as u64,
+        set_tid: tids.as_ptr() as u64,
+        set_tid_size: 1,
+        ..CloneArgs::default()
+    };
+    // SAFETY: with no flags clone3 forks as fork does; `arguments` and `tids`
+    // outlive the call, and the child runs only `serve`.
+    let child = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &raw const arguments,
+            size_of::<CloneArgs>(),
+        )
+    };
+    assert!(child >= 0, "clone3: {}", std::io::Error::last_os_error());
+    libc::pid_t::try_from(child).unwrap()
+}
+
 fn serve(
     commands: RawFd,
     acks: RawFd,
@@ -127,6 +182,9 @@ fn serve(
     stacks: &mut [Vec<u8>],
     arguments: &mut [ThreadArgument],
 ) -> ! {
+    // Ends with the thread that forked it, should the test die unreaped.
+    // SAFETY: prctl takes a signal number.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     let mut threads = 0;
     loop {
         let mut command = [0u8; 2];
@@ -249,6 +307,8 @@ fn spawn_thread(own_namespace: bool, stack: &mut [u8], argument: &mut ThreadArgu
     let top = stack.as_mut_ptr_range().end as usize & !15;
     // SAFETY: the thread runs on its own stack, which the child never frees,
     // and makes only raw system calls through `argument`, which outlives it.
+    // It shares the leader's thread-local errno, which the leader, blocked
+    // reading its next command, doesn't read meanwhile.
     let thread = unsafe {
         libc::clone(
             entry,
