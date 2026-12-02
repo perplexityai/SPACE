@@ -3,8 +3,8 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_cluster_trigger_queue::ref_claims::{claim_node_refs, retry_claimed_ref};
+use pplx_space_cluster_trigger_queue::test_support::node_refs;
 use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
 /// The synthetic caller context the enqueues under test run in.
@@ -76,37 +76,22 @@ pub(crate) async fn queued_ref_progress(
     facet: &str,
     element: &str,
 ) -> TestResult<(QueuedRefProgress, bool)> {
-    let (progress, traceparent): (QueuedRefProgress, Option<String>) = sqlx::query_as::<
-        _,
-        (i64, i32, String, String, bool, bool, Option<String>),
-    >(sql!(
-        "SELECT generation, attempts, last_error, claim_token,
-                requested_at = updated_at, next_attempt_at = updated_at, traceparent
-         FROM node_reconcile_queue
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .fetch_one(pool)
-    .await
-    .map(
-        |(generation, attempts, last_error, claim_token, requested_now, due_now, traceparent)| {
-            (
-                QueuedRefProgress {
-                    generation,
-                    attempts,
-                    last_error,
-                    claim_token,
-                    requested_now,
-                    due_now,
-                },
-                traceparent,
-            )
-        },
-    )?;
+    let queued = node_refs(pool, node_id)
+        .await?
+        .into_iter()
+        .find(|queued| queued.facet == facet && queued.element.as_deref().unwrap_or("") == element)
+        .ok_or_else(|| format!("{facet} ref {element} is not queued on {node_id}"))?;
     Ok((
-        progress,
-        traceparent.is_some_and(|saved| saved.starts_with(CALLER_TRACE)),
+        QueuedRefProgress {
+            generation: queued.generation,
+            attempts: queued.attempts,
+            last_error: queued.last_error,
+            claim_token: queued.claim_token,
+            requested_now: queued.requested_at == queued.updated_at,
+            due_now: queued.next_attempt_at == queued.updated_at,
+        },
+        queued
+            .traceparent
+            .is_some_and(|saved| saved.starts_with(CALLER_TRACE)),
     ))
 }
