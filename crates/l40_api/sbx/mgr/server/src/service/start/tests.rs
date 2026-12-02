@@ -1975,8 +1975,9 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
 
 mod encrypted_cold_start;
 
-// An in-place restore reports the requested class only when it staged the
-// remote snapshot; one that reads its local files reports `default`.
+// An in-place restore reports the requested class only when its files were
+// staged from the remote snapshot; one that reads its local files reports
+// `default`.
 #[test]
 fn in_place_restore_reports_the_class_only_after_staging_remotely() {
     use crate::metrics::snapshot::StorageClassTag;
