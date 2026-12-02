@@ -549,7 +549,7 @@ async fn scoped_sandbox_pages_leave_out_tombstones() -> TestResult {
         };
         let sandbox_id =
             insert_owned_sandbox_as(&fixture.db.pool, ids[offset], owner, &listed).await?;
-        if !crate::models::is_tombstone(lifecycle) {
+        if !pplx_space_sandbox_model::is_tombstone(lifecycle) {
             live.insert(0, sandbox_id);
             if local {
                 local_live.insert(0, sandbox_id);

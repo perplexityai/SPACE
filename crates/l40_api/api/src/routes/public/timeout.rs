@@ -63,7 +63,7 @@ pub(super) async fn set_timeout(
             .map(Json)
             .map_err(|_| PublicApiError::internal());
     }
-    if crate::models::is_tombstone(&sandbox.lifecycle) {
+    if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle) {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
     let public = read_public_sandbox(&db, org_id, sandbox_id).await?;

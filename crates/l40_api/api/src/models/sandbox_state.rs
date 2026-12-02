@@ -1,5 +1,5 @@
 use pplx_space_accounts::NodeId;
-use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sandbox_model::{SandboxLifecycle, is_tombstone};
 
 /// What the admin response's `lifecycle` and `status` and the ECW sandbox
 /// state are rendered from: the row's stored lifecycle and the status its node
@@ -147,17 +147,6 @@ fn stored_lifecycle_decides(stored: &str) -> bool {
         // An unknown value keeps reading the node.
         Err(_) => is_tombstone(&normalized),
     }
-}
-
-/// Whether `lifecycle` is a delete tombstone, `deleted`: the stored lifecycle
-/// outside `SandboxLifecycle`. It matches the column's form exactly; a caller
-/// that accepts padded or mixed-case values normalizes first. The SQL list
-/// filters spell the same set as `lifecycle NOT IN ('deleted')`: the native
-/// reads in
-/// `routes/public/sandboxes.rs` and the ECW list's candidate rows in
-/// `controllers/sandbox/org.rs`.
-pub fn is_tombstone(lifecycle: &str) -> bool {
-    lifecycle == "deleted"
 }
 
 #[cfg(test)]
