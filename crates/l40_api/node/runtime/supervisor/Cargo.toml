@@ -34,6 +34,7 @@ tracing = { workspace = true }
 
 # internal
 pplx-space-sandbox-model = { workspace = true }
+pplx-space-atomic-file = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
