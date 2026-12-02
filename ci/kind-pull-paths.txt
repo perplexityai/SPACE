@@ -120,6 +120,8 @@ crates/l40_api/api/src/public_sandbox_operations/**
 crates/l40_api/api/src/public_sandbox_projection.rs
 crates/l40_api/data/plane/**
 crates/l50_app/data/plane/svc/**
+# The per-key lock the data plane takes each route refresh slot from.
+crates/l10_foundation/keyed/lock/**
 
 # Guest execution, its O_DIRECT upload writer and shared gRPC admission
 # run in every sandbox.

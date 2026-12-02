@@ -10,6 +10,7 @@ use pplx_space_api_route::SpaceApiRoutePurpose as CommonSpaceApiRoutePurpose;
 use pplx_space_api_route::{
     ed25519::SpaceApiRouteEd25519Token, ed25519::decode_unverified_space_api_route_ed25519_claims,
 };
+use pplx_space_keyed_lock::{KeyedLock, OwnedKeyedLockGuard};
 use pplx_space_node_api_client::proto::SpaceApiRouteToken as ProtoSpaceApiRouteToken;
 use pplx_space_sandbox_model::SpaceApiRouteIdentity;
 
@@ -926,7 +927,7 @@ pub(super) struct RouteCache {
     /// stale route performs one authoritative resolve between them instead of
     /// one each. Shared by the ECW and native surfaces, keyed by ECW cache key
     /// and native session prefix respectively.
-    refresh_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    refresh_locks: Arc<KeyedLock<String>>,
 }
 
 impl Default for RouteCache {
@@ -938,7 +939,7 @@ impl Default for RouteCache {
             last_native_sweep: Mutex::new(tokio::time::Instant::now()),
             last_ecw_sweep: Mutex::new(tokio::time::Instant::now()),
             next_cache_epoch: AtomicU64::new(1),
-            refresh_locks: DashMap::new(),
+            refresh_locks: Arc::default(),
         }
     }
 }
@@ -1189,23 +1190,8 @@ impl RouteCache {
             .is_some()
     }
 
-    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> RouteRefreshSlot<'_> {
-        let lock = self
-            .refresh_locks
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let mut slot = RouteRefreshSlot {
-            cache: self,
-            key: key.to_string(),
-            lock: Some(lock),
-            guard: None,
-        };
-        let guard = Arc::clone(slot.lock.as_ref().expect("refresh slot owns its lock"))
-            .lock_owned()
-            .await;
-        slot.guard = Some(guard);
-        slot
+    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> OwnedKeyedLockGuard<String> {
+        self.refresh_locks.owned_gate(key.to_string()).lock().await
     }
 
     #[cfg(test)]
@@ -1282,23 +1268,6 @@ impl RouteCache {
             },
         )
         .map(|entry| entry.value)
-    }
-}
-
-pub(super) struct RouteRefreshSlot<'a> {
-    cache: &'a RouteCache,
-    key: String,
-    lock: Option<Arc<tokio::sync::Mutex<()>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for RouteRefreshSlot<'_> {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.lock.take();
-        self.cache
-            .refresh_locks
-            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
     }
 }
 

@@ -194,6 +194,22 @@ pub struct OwnedKeyedLockGuard<K: Eq + Hash> {
     _gate: OwnedKeyedLockGate<K>,
 }
 
+// Prints the type name only: the keys are the caller's to print, and the
+// map can be large.
+impl<K> fmt::Debug for KeyedLock<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedLock").finish_non_exhaustive()
+    }
+}
+
+// Prints the type name only: the key is the caller's to print, and the
+// map behind the gate can be large.
+impl<K: Eq + Hash> fmt::Debug for KeyedLockGate<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedLockGate").finish_non_exhaustive()
+    }
+}
+
 // Prints the type name only: the key is the caller's to print, and the
 // map behind the gate can be large.
 impl<K: Eq + Hash> fmt::Debug for OwnedKeyedLockGate<K> {
