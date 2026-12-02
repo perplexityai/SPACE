@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use pplx_space_cgroup_v2::cpu::{CgroupCpuStat, parse_cgroup_cpu_stat};
+use pplx_space_cgroup_v2::pressure::parse_psi_some_avg10;
 use pplx_space_node_runtime_core::cgroup_paths::CGROUP_BASE;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -84,13 +86,6 @@ pub(crate) struct NodeCpuTickSample {
     pub cgroup_usage_usec_per_sec: Option<f64>,
     pub cgroup_nr_throttled_per_sec: Option<f64>,
     pub cgroup_throttled_usec_per_sec: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CgroupCpuStat {
-    usage_usec: Option<u64>,
-    nr_throttled: Option<u64>,
-    throttled_usec: Option<u64>,
 }
 
 impl NodeCpuSampler {
@@ -218,12 +213,6 @@ impl NodeCpuSampler {
     }
 }
 
-impl CgroupCpuStat {
-    fn is_empty(&self) -> bool {
-        self.usage_usec.is_none() && self.nr_throttled.is_none() && self.throttled_usec.is_none()
-    }
-}
-
 fn counter_rate(
     prev_at: Instant,
     prev_value: Option<u64>,
@@ -237,38 +226,6 @@ fn counter_rate(
     let delta = curr_value?.checked_sub(prev_value?)?;
     let rate = (delta as f64) / elapsed_secs;
     rate.is_finite().then_some(rate)
-}
-
-fn parse_psi_some_avg10(content: &str) -> Option<f64> {
-    let line = content
-        .lines()
-        .find(|line| line.split_whitespace().next() == Some("some"))?;
-    let avg10: f64 = line.split_whitespace().find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == "avg10").then(|| value.parse().ok()).flatten()
-    })?;
-    (avg10.is_finite() && avg10 >= 0.0).then_some(avg10)
-}
-
-fn parse_cgroup_cpu_stat(content: &str) -> CgroupCpuStat {
-    let mut stat = CgroupCpuStat::default();
-    for line in content.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(key), Some(raw_value), None) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(value) = raw_value.parse::<u64>() else {
-            continue;
-        };
-        match key {
-            "usage_usec" => stat.usage_usec = Some(value),
-            "nr_throttled" => stat.nr_throttled = Some(value),
-            "throttled_usec" => stat.throttled_usec = Some(value),
-            _ => {}
-        }
-    }
-    stat
 }
 
 #[cfg(test)]

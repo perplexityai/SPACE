@@ -38,6 +38,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::metrics::sandbox::worker::{SandboxHealthEvidenceOutcome, SandboxRawVsockCheckOutcome};
+use pplx_space_cgroup_v2::io::io_stat_total;
+use pplx_space_cgroup_v2::pressure::psi_average;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
@@ -55,6 +57,7 @@ pub(super) mod admission;
 mod tail;
 
 use admission::{Admission, EvidenceQueue, EvidenceRequest};
+pub(super) use pplx_space_cgroup_v2::flat_keyed::keyed_u64;
 use tail::{TailBuffers, TailWindow};
 
 /// Shorter than Firecracker's own 2 s deadline for a host-initiated
@@ -1124,54 +1127,6 @@ const GUEST_CONSOLE_TAIL: TailWindow = TailWindow {
     keep_bytes: CONSOLE_TAIL_MAX_BYTES,
     noise: tail::no_noise,
 };
-
-/// The value of a `key value` line, as in `cpu.stat`, `memory.stat`, and
-/// `memory.events`.
-pub(super) fn keyed_u64(content: &str, key: &str) -> Option<u64> {
-    content.lines().find_map(|line| {
-        let (name, value) = line.split_once(' ')?;
-        (name == key).then(|| value.trim().parse().ok()).flatten()
-    })
-}
-
-/// The sum of one counter over the device lines of `io.stat`, such as
-/// `259:0 rbytes=4096 wbytes=0 rios=1 wios=0 dbytes=0 dios=0`. The kernel
-/// lists only devices the cgroup has used, so a file without device lines
-/// reads as zero; a counter no device line carries is unknown. Stacked
-/// block devices appear on separate lines and can be counted more than once.
-fn io_stat_total(content: &str, key: &str) -> Option<u64> {
-    let mut total = 0u64;
-    let mut devices = 0;
-    let mut carried = false;
-    for line in content.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next().is_none() {
-            continue;
-        }
-        devices += 1;
-        let value = fields.find_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            (name == key).then(|| value.parse::<u64>().ok()).flatten()
-        });
-        if let Some(value) = value {
-            total = total.saturating_add(value);
-            carried = true;
-        }
-    }
-    (carried || devices == 0).then_some(total)
-}
-
-/// One average from a PSI file line such as
-/// `some avg10=1.50 avg60=0.20 avg300=0.00 total=12345`.
-fn psi_average(content: &str, kind: &str, field: &str) -> Option<f64> {
-    let line = content
-        .lines()
-        .find(|line| line.split_whitespace().next() == Some(kind))?;
-    line.split_whitespace().find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == field).then(|| value.parse().ok()).flatten()
-    })
-}
 
 fn millis(micros: u64) -> f64 {
     round_tenths(micros as f64 / 1_000.0)
