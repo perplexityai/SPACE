@@ -255,13 +255,12 @@ async fn build_submission_grants_the_base_before_dispatch(
         .await
         .expect_err("no builder node is registered");
 
-    let grant: Option<(Uuid,)> = sqlx::query_as(sql!(
-        "SELECT org_id FROM template_build_base_grants
-         WHERE template_id = 'child' AND base_template_name = 'private-base'"
-    ))
-    .fetch_optional(&db.pool)
-    .await?;
-    assert_eq!(grant, Some((owner,)));
+    let grant = pplx_space_template_store::test_support::base_grants(&db.pool)
+        .await?
+        .into_iter()
+        .find(|grant| grant.template_id == "child" && grant.base_template_name == "private-base")
+        .map(|grant| grant.org_id);
+    assert_eq!(grant, Some(owner));
 
     // A resubmission adds a fresh, unpinned grant of its own and leaves the
     // earlier submission's grant alone; grants past the longest validity are
@@ -291,22 +290,22 @@ async fn build_submission_grants_the_base_before_dispatch(
     let second = store
         .record_base_grant(OrgId::from_uuid(owner), &child, &base)
         .await?;
-    let grants: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(sql!(
-        "SELECT id, granted_at > NOW() - INTERVAL '1 minute', builder_node_id
-         FROM template_build_base_grants
-         WHERE template_id = 'child'
-         ORDER BY granted_at"
-    ))
-    .fetch_all(&db.pool)
-    .await?;
+    let recent = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let grants: Vec<(Uuid, bool, Option<Uuid>)> =
+        pplx_space_template_store::test_support::base_grants(&db.pool)
+            .await?
+            .into_iter()
+            .filter(|grant| grant.template_id == "child")
+            .map(|grant| (grant.id, grant.granted_at > recent, grant.builder_node_id))
+            .collect();
     assert_eq!(grants.len(), 2, "each submission keeps its own grant");
     assert!(!grants[0].1, "the earlier submission's grant keeps its age");
     assert_eq!(grants[1], (second.as_uuid(), true, None));
-    let stale: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM template_build_base_grants WHERE template_id = 'stale-child'"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let stale = pplx_space_template_store::test_support::base_grants(&db.pool)
+        .await?
+        .iter()
+        .filter(|grant| grant.template_id == "stale-child")
+        .count();
     assert_eq!(stale, 0, "grants past the longest validity are swept");
     Ok(())
 }
@@ -335,12 +334,12 @@ async fn accepted_build_pins_only_its_own_base_grant(
         pool: &sqlx::PgPool,
         grant: BuildBaseGrantId,
     ) -> TestDbResult<Option<Uuid>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT builder_node_id FROM template_build_base_grants WHERE id = $1"
-        ))
-        .bind(grant.as_uuid())
-        .fetch_one(pool)
-        .await?)
+        Ok(pplx_space_template_store::test_support::base_grants(pool)
+            .await?
+            .into_iter()
+            .find(|row| row.id == grant.as_uuid())
+            .ok_or("no such base grant")?
+            .builder_node_id)
     }
 
     let first = fixture
@@ -822,11 +821,12 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         .await?;
         TestDbResult::Ok(())
     };
-    let grants = || {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*) FROM template_system_publication_grants"
-        ))
-        .fetch_one(&db.pool)
+    let grants = || async {
+        TestDbResult::Ok(
+            pplx_space_template_store::test_support::system_publication_grants(&db.pool)
+                .await?
+                .len(),
+        )
     };
     let submission = |target| TemplateBuildSubmission {
         environment: None,
@@ -839,11 +839,12 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         org_id: TEST_ORG,
     };
 
-    let tenant_grants = || {
-        sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*) FROM template_tenant_publication_grants"
-        ))
-        .fetch_one(&db.pool)
+    let tenant_grants = || async {
+        TestDbResult::Ok(
+            pplx_space_template_store::test_support::tenant_publication_grants(&db.pool)
+                .await?
+                .len(),
+        )
     };
     insert_stale_grant().await?;
     // `TEST_ORG` is the database's seeded org.
@@ -1006,15 +1007,21 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
         .lookup_build(TEST_ORG, &name, &job_id.to_string())
         .await?;
     assert_eq!(job.map(|job| job.daemon_job_id), accepted.then_some(job_id));
-    let query = if system {
-        sql!("SELECT id FROM template_system_publication_grants WHERE template_name = $1")
+    let mut remaining: Vec<Uuid> = if system {
+        pplx_space_template_store::test_support::system_publication_grants(pool)
+            .await?
+            .into_iter()
+            .filter(|row| row.template_name == name.as_str())
+            .map(|row| row.id)
+            .collect()
     } else {
-        sql!("SELECT id FROM template_tenant_publication_grants WHERE template_name = $1")
+        pplx_space_template_store::test_support::tenant_publication_grants(pool)
+            .await?
+            .into_iter()
+            .filter(|row| row.template_name == name.as_str())
+            .map(|row| row.id)
+            .collect()
     };
-    let mut remaining: Vec<Uuid> = sqlx::query_scalar(query)
-        .bind(name.as_str())
-        .fetch_all(pool)
-        .await?;
     let grant_id = |grant| match grant {
         PublicationGrant::System(id) => id.as_uuid(),
         PublicationGrant::Tenant(id) => id.as_uuid(),

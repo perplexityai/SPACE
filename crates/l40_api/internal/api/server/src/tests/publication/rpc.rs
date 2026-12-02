@@ -77,13 +77,14 @@ async fn grant_system_publication(pool: &sqlx::PgPool, template: &str) -> TestRe
     Ok(grant)
 }
 
-async fn system_publication_grants(pool: &sqlx::PgPool, template: &str) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_system_publication_grants WHERE template_name = $1"
-    ))
-    .bind(template)
-    .fetch_one(pool)
-    .await?)
+async fn system_publication_grants(pool: &sqlx::PgPool, template: &str) -> TestResult<usize> {
+    Ok(
+        pplx_space_template_store::test_support::system_publication_grants(pool)
+            .await?
+            .iter()
+            .filter(|grant| grant.template_name == template)
+            .count(),
+    )
 }
 
 /// Run `scenario` in a child process whose ClusterApi authenticates through a
@@ -417,11 +418,13 @@ async fn run() -> TestResult {
     client
         .register_template_release(request(publication_b.clone(), "space-build-manager"))
         .await?;
-    let remaining: Vec<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT id FROM template_system_publication_grants WHERE template_name = 'code-runtime'"
-    ))
-    .fetch_all(&db.pool)
-    .await?;
+    let remaining: Vec<Uuid> =
+        pplx_space_template_store::test_support::system_publication_grants(&db.pool)
+            .await?
+            .into_iter()
+            .filter(|grant| grant.template_name == "code-runtime")
+            .map(|grant| grant.id)
+            .collect();
     assert_eq!(remaining, vec![grant_a], "B must consume its own grant");
     // A's still-valid grant cannot authorize a replay of B.
     assert_eq!(
@@ -734,12 +737,12 @@ async fn tenant_grant_covers(
 }
 
 async fn tenant_publication_grant_exists(pool: &sqlx::PgPool, grant: Uuid) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (SELECT 1 FROM template_tenant_publication_grants WHERE id = $1)"
-    ))
-    .bind(grant)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_template_store::test_support::tenant_publication_grants(pool)
+            .await?
+            .iter()
+            .any(|row| row.id == grant),
+    )
 }
 
 fn tenant_registration(name: &str, org: Uuid, grant: Option<String>) -> RegisterTemplateRequest {

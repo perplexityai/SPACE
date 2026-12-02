@@ -168,12 +168,12 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
     .filter(|release| release.template_name == output.as_str())
     .count();
     let releases = i64::try_from(releases)?;
-    let grants: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1"
-    ))
-    .bind(grant_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let grants = pplx_space_template_store::test_support::tenant_publication_grants(&db.pool)
+        .await?
+        .iter()
+        .filter(|row| row.id == grant_id)
+        .count();
+    let grants = i64::try_from(grants)?;
     if matches!(grant, Grant::Valid) {
         assert_eq!((templates, releases, grants), (1, 1, 0));
         let replay = client

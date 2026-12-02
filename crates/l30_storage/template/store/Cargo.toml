@@ -30,8 +30,8 @@ postgres = [
 workspace = true
 
 [features]
-# Tag seeding for other crates' tests; enable it only from
-# [dev-dependencies].
+# Tag seeding and test-only reads for other crates' tests; enable it only
+# from [dev-dependencies].
 test-support = []
 
 [dependencies]
