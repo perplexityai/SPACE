@@ -2466,6 +2466,10 @@ enum DrainPendingReason {
   DRAIN_PENDING_REASON_QUARANTINED = 12;
   DRAIN_PENDING_REASON_CLEANUP_FAILED = 13;
   DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN = 14;
+  // The control plane answered the reupload's destination lookup NOT_FOUND: it holds no
+  // sandbox placed on this node by that id. The entry stays pending, as any other; the code
+  // changes no hold, retry or drop, and never says why the control plane answered so.
+  DRAIN_PENDING_REASON_UPLOAD_REFUSED = 15;
 }
 
 // Node-local facts about the current legacy quarantine-recovery episode.
