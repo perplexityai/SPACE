@@ -134,6 +134,11 @@ test-group = "state-render"
 # Root to create network namespaces and nftables tables: the node-mgr firewall
 # installation tests and the external address read.
 #
+# Root to mount a private root over the node's fixed paths, as the
+# net-gateway-client test does: sbx-mgr's guest-update driver tests serve a
+# sandbox's spaced-host socket and the root-owned update authority there. They
+# skip when not root, and fail when CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE.
+#
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).
 #
@@ -197,6 +202,7 @@ or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::test
 or (package(pplx-space-sbx-mgr) and test(=transfer_directory::tests::distinct_service_uids_can_exchange_downloads))
 or (package(pplx-space-sbx-mgr) and test(=snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group))
 or (package(pplx-space-sbx-mgr) and test(=snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group))
+or (package(pplx-space-sbx-mgr) and test(/^service::guest_update::tests::driver::/))
 or (package(pplx-space-credmgr) and test(=run::tests::volume_socket::real_peers_obey_volume_listener_policy))
 or (package(pplx-space-credmgr) and test(=run::volume_socket::tests::preflight_checks_real_permissions_without_replacing_live_socket))
 or binary_id(pplx-space-spaced-guest-server::worker_subprocess)
