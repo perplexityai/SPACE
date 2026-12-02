@@ -72,6 +72,14 @@ impl ReadinessFallbackGate {
         };
         let fut = self.in_flight.clone().acquire_owned();
         let permit = tokio::time::timeout_at(deadline, fut).await.ok()?.ok()?;
+        (Instant::now() < deadline).then_some(ReadinessFallbackPermit { _permit: permit })
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) async fn pace_until(
+        &self,
+        deadline: Instant,
+        allow: impl FnOnce(Instant) -> bool,
+    ) -> Option<Instant> {
         let mut last = tokio::time::timeout_at(deadline, self.last_dispatched_at.lock())
             .await
             .ok()?;
@@ -83,9 +91,9 @@ impl ReadinessFallbackGate {
             tokio::time::sleep_until(earliest).await;
         }
         let now = Instant::now();
-        (now < deadline).then(|| {
+        (now < deadline && allow(now)).then(|| {
             *last = Some(now);
-            ReadinessFallbackPermit { _permit: permit }
+            now
         })
     }
 }

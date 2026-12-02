@@ -148,45 +148,6 @@ impl KubernetesSubstrate {
         Ok(permit)
     }
 
-    async fn gated_fallback_resolve_pod_ip_for_readiness(
-        &self,
-        sandbox_id: SandboxId,
-        target: &PodProxyWaitTarget<'_>,
-        (deadline, for_terminal_or_absent): (Instant, bool),
-        observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-        (rx, closed, fallback_since): (
-            &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
-            &mut bool,
-            &mut Option<Instant>,
-        ),
-        unseen_dispatched: &mut bool,
-    ) -> Result<ReadinessFallback, SubstrateError> {
-        let permit = match self
-            .acquire_readiness_fallback_permit(target.pod_name, deadline, rx, closed, |is_closed| {
-                self.pre_ip_fallback_settled_or_in_grace(
-                    target,
-                    for_terminal_or_absent,
-                    is_closed,
-                    fallback_since,
-                )
-            })
-            .await
-        {
-            Ok(Some(permit)) => permit,
-            Ok(None) => return Ok(ReadinessFallback::TimedOut),
-            Err(()) => return Ok(ReadinessFallback::DeferredInGrace),
-        };
-        self.fallback_resolve_pod_ip_for_readiness(
-            sandbox_id,
-            target,
-            (deadline, false, for_terminal_or_absent),
-            &permit,
-            observed,
-            (fallback_since, unseen_dispatched),
-        )
-        .await
-    }
-
     /// Wait on the shared pod reflector until Kubernetes publishes `target`'s
     /// IP, sending scheduled views of `target` to `observed` once placement is
     /// recorded so [`Self::node_reported_pod_ip`] can race ahead of kubelet.
@@ -214,7 +175,8 @@ impl KubernetesSubstrate {
         let unseen_fallback_at = started_at + self.budgets.readiness_unseen_pod_fallback;
         let mut seen_in_store = false;
         let mut verified_terminal_or_absent = false;
-        let (mut missing_checked_alive, mut unseen_done) = (false, false);
+        let (mut missing_checked_alive, mut unseen_done) =
+            (false, handoff.is_some_and(PreIpHandoff::unseen_get_done));
         let mut terminal_retry_at: Option<Instant> = None;
         let mut fallback_since: Option<Instant> = None;
         let mut in_degraded_mode = false;
@@ -366,16 +328,37 @@ impl KubernetesSubstrate {
             }
 
             let mut unseen_dispatched = false;
-            let res = self
-                .gated_fallback_resolve_pod_ip_for_readiness(
-                    sandbox_id,
-                    target,
-                    (deadline, is_term),
-                    observed,
-                    (&mut rx, &mut channel_closed, &mut fallback_since),
-                    &mut unseen_dispatched,
+            let admitted = self
+                .acquire_readiness_fallback_permit(
+                    pod_name,
+                    deadline,
+                    &mut rx,
+                    &mut channel_closed,
+                    |is_closed| {
+                        self.pre_ip_fallback_settled_or_in_grace(
+                            target,
+                            is_term,
+                            is_closed,
+                            &mut fallback_since,
+                        )
+                    },
                 )
                 .await;
+            let res = match admitted {
+                Ok(Some(permit)) => self
+                    .fallback_resolve_pod_ip_for_readiness(
+                        sandbox_id,
+                        target,
+                        (deadline, false, is_term),
+                        &permit,
+                        observed,
+                        (&mut fallback_since, &mut unseen_dispatched),
+                    )
+                    .await
+                    .map_err(|(e, _)| e),
+                Ok(None) => Ok(ReadinessFallback::TimedOut),
+                Err(()) => Ok(ReadinessFallback::DeferredInGrace),
+            };
             if !seen_in_store && unseen_dispatched {
                 unseen_done = true;
                 if let Some(h) = handoff {
