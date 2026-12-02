@@ -5560,8 +5560,7 @@ mod kubernetes_tests {
     /// stop its renewal: past the member's TTL the restore still counts.
     #[tokio::test(flavor = "current_thread")]
     async fn a_disconnected_restore_keeps_its_live_cap_reservation() -> Result<(), BoxError> {
-        let Some((_node, redis_url)) = crate::client_concurrency::tests::try_redis_url().await?
-        else {
+        let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
             return Ok(());
         };
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -5665,8 +5664,7 @@ mod kubernetes_tests {
     async fn a_disconnected_wake_keeps_the_reservation_its_request_took(
         #[case] activity: Option<ExecutionActivityKind>,
     ) -> Result<(), BoxError> {
-        let Some((_node, redis_url)) = crate::client_concurrency::tests::try_redis_url().await?
-        else {
+        let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
             return Ok(());
         };
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;

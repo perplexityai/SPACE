@@ -11,6 +11,4 @@
 
 pub mod concurrency;
 pub mod span;
-#[cfg(test)]
-mod test_redis;
 pub mod token_bucket;

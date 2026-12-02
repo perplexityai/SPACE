@@ -9,8 +9,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::postgres::PgPoolOptions;
 
 use super::*;
-use crate::client_concurrency::tests::try_redis_url;
 use crate::controllers::substrate::{ActivationClientAttribution, Substrate};
+use pplx_space_db_test_fixtures::try_redis_url;
 
 fn id(value: &str) -> ClientId {
     ClientId::parse(value).expect("valid id")

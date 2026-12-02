@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 
+use pplx_space_db_test_fixtures::try_redis_url;
 use pplx_space_feature_flags::FeatureFlagClient;
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, ImageExt};
-use testcontainers_modules::redis::Redis;
 use uuid::Uuid;
 
 use super::*;
@@ -579,32 +577,6 @@ fn override_only_ids_keep_their_bucket_past_the_interning_cap() {
 // ---------------------------------------------------------------------------
 // Redis-backed behavior (testcontainers, or SPACE_TEST_REDIS_URL).
 // ---------------------------------------------------------------------------
-
-/// Prefers `SPACE_TEST_REDIS_URL` so the Lua can be exercised without Docker;
-/// otherwise starts a throwaway container. `None` skips the test, which only a
-/// run that opted out of required test dependencies allows.
-pub(crate) async fn try_redis_url() -> TestResult<Option<(Option<ContainerAsync<Redis>>, String)>> {
-    if let Ok(url) = std::env::var("SPACE_TEST_REDIS_URL")
-        && !url.trim().is_empty()
-    {
-        return Ok(Some((None, url.trim().to_string())));
-    }
-    let (image_name, image_tag) = pplx_space_db_test_fixtures::redis_image_ref()?;
-    let node = match Redis::default()
-        .with_name(image_name)
-        .with_tag(image_tag)
-        .start()
-        .await
-    {
-        Ok(node) => node,
-        Err(error) => {
-            pplx_space_db_test_fixtures::report_unavailable_dependency("redis", &error)?;
-            return Ok(None);
-        }
-    };
-    let port = node.get_host_port_ipv4(6379).await?;
-    Ok(Some((Some(node), format!("redis://127.0.0.1:{port}"))))
-}
 
 const HOLD: Duration = Duration::from_secs(60);
 const KEY_TTL: Duration = Duration::from_secs(120);
