@@ -33,7 +33,9 @@
 //! with its wakeup. [`fetch_instructions`] reads one node's assignment and
 //! pending round. [`accept_report`] records the node's answer to that round.
 //! [`check_target`] judges a leased due check: it asks, waits, or writes the
-//! item's outcome (done, a retry or failed).
+//! item's outcome (done, a retry or failed). [`complete_rollout`] finishes a
+//! rolling rollout once every saved target is done, adopting its revision;
+//! [`all_targets_done`] says, unlocked, whether it might.
 //!
 //! [`pause_rollout`], [`resume_rollout`] and [`promote_rollout`] are an
 //! operator's phase changes. Promotion trusts the canary's done item and
@@ -44,6 +46,7 @@ use std::fmt;
 use pplx_space_postgres_pool::{DbError, Tx};
 
 mod check;
+mod complete;
 mod fetch;
 mod issue;
 mod lease;
@@ -58,6 +61,7 @@ mod status;
 pub use check::{
     Check, CheckPolicy, CheckPolicyError, RecheckWakeup, Unproven, Wait, check_target,
 };
+pub use complete::{Completion, all_targets_done, complete_rollout};
 pub use fetch::{Assignment, NodeInstructions, PendingRound, fetch_instructions};
 pub use issue::{
     Issuance, Refusal, Stamp, Wakeup, issue_and_release, issue_canary_and_release,

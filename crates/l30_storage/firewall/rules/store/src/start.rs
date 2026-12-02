@@ -2,9 +2,9 @@
 //! of nodes that should receive it. A start adopts nothing and writes no
 //! assignment, observation, lease or wakeup.
 //!
-//! Adoption is the completion step's job: only after verification, it locks
-//! the control row before the rollout row, then adopts the revision, finishes
-//! the rollout and releases the slot in one transaction.
+//! Adoption is [`complete_rollout`](crate::complete_rollout)'s job: only after
+//! verification, it locks the control row before the rollout row, then adopts
+//! the revision, finishes the rollout and releases the slot in one transaction.
 //!
 //! Firewall writers lock the `firewall_rules_control` row first. An
 //! enrollment writer must lock it `FOR SHARE` or stronger, so a node is
@@ -296,8 +296,12 @@ async fn start_in(
 }
 
 /// Lock the control row and read the default. `None` when the row is
-/// missing, an invariant break, never seeded here.
-async fn lock_control(tx: &mut Tx<'_>) -> Result<Option<Option<RevisionId>>, sqlx::Error> {
+/// missing, an invariant break, never seeded here. The caller must pass its
+/// open transaction; the lock lasts until it ends.
+pub(crate) async fn lock_control<C>(tx: &mut C) -> Result<Option<Option<RevisionId>>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     sqlx::query_scalar::<_, Option<RevisionId>>(sql!(
         "SELECT enrollment_default_revision_id
          FROM firewall_rules_control
