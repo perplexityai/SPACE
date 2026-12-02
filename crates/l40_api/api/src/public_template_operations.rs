@@ -538,4 +538,6 @@ fn internal_failure(
 }
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
 pub(crate) mod tests;

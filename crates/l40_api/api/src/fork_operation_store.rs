@@ -466,4 +466,6 @@ fn capture_leader_state_observation(
 }
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
 mod tests;

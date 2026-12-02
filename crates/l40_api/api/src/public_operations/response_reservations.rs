@@ -189,3 +189,6 @@ impl PublicOperationStore {
         .await
     }
 }
+
+#[cfg(test)]
+mod golden_tests;

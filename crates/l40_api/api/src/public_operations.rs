@@ -3111,6 +3111,8 @@ fn duration_secs_i64(duration: Duration) -> i64 {
 }
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
 mod inline_org_limit_plan_tests;
 #[cfg(test)]
 mod tests;

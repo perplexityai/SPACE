@@ -345,6 +345,8 @@ async fn sandboxes_held_tx(
 }
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
 mod plan_tests;
 #[cfg(test)]
 mod tests;
