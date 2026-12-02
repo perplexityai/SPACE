@@ -13,8 +13,8 @@ use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
 use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_db_test_fixtures::{
-    insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db, pool_slot_receipt_state,
-    publish_ready_disk_artifact, try_pg_test_db, try_pg_test_db_with_max_connections,
+    insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state, publish_ready_disk_artifact,
+    try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_internal_api_server::{
@@ -878,6 +878,41 @@ async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult 
     Ok(())
 }
 
+/// Register a `ready` Kubernetes worker at `127.0.0.1`, the address the RPC
+/// tests' requests come from, with its `node_k8s` row, as the Kubernetes node
+/// sync registers one.
+async fn register_ready_worker_node(pool: &PgPool, node_id: NodeId) -> TestResult {
+    register_k8s_node(
+        pool,
+        node_id,
+        &format!("node-{node_id}"),
+        NodeRole::Worker,
+        Some("127.0.0.1"),
+    )
+    .await
+}
+
+/// Register a `ready` Direct worker at `127.0.0.1` with its `node_direct`
+/// row, as a Direct node's registration does.
+async fn register_direct_worker_node(pool: &PgPool, node_id: NodeId) -> TestResult {
+    pplx_space_direct_coordinator::create_node(
+        &Db::from(pool.clone()),
+        &pplx_space_direct_coordinator::DirectNodeRegistration {
+            node_id,
+            name: None,
+            address: Some("127.0.0.1"),
+            node_api_endpoint: "http://127.0.0.1:9",
+            role: NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            state: Some("ready"),
+            metadata: &serde_json::json!({}),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Register a Kubernetes node and its `node_k8s` row under `name`. A new
 /// `nodes` row starts `ready`; an existing one takes `role` but keeps its
 /// state, and keeps its address when `address` is `None`.
@@ -919,7 +954,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "failed").await?;
 
     let k8s_attempt_id = SandboxActivationAttemptId::new();
@@ -1016,7 +1051,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     // A Direct sandbox whose route names the publishing node while its row
     // still names the node it ran on before.
     let stale_sandbox_node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, stale_sandbox_node_id).await?;
+    register_direct_worker_node(&db.pool, stale_sandbox_node_id).await?;
     let direct_sandbox_id = SandboxId::new();
     insert_active_sandbox_with_managed_by(
         &db.pool,
@@ -1093,7 +1128,7 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let local_quarantine_id = Uuid::now_v7();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     // The node's desired-state row already holds a local suspend handoff
     // from before the restore.
     let handoff =
@@ -1304,8 +1339,8 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     let active_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let local_quarantine_id = Uuid::now_v7();
-    insert_ready_worker_node(&db.pool, publishing_node_id).await?;
-    insert_ready_worker_node(&db.pool, active_node_id).await?;
+    register_ready_worker_node(&db.pool, publishing_node_id).await?;
+    register_ready_worker_node(&db.pool, active_node_id).await?;
     // The publishing node recorded a local suspend handoff before the
     // sandbox was restored onto the active node.
     let handoff = restore_after_local_suspend_handoff(
@@ -1393,7 +1428,7 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let local_quarantine_id = Uuid::now_v7();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     let mut state = published_sandbox_state(sandbox_id, "restoring");
     state.quarantine_recovery = Some(
@@ -1460,7 +1495,7 @@ async fn publish_updates_observed_state_with_its_execution() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut initial = published_sandbox_state(sandbox_id, "started");
@@ -1511,7 +1546,7 @@ async fn unknown_sandbox_publish_does_not_enqueue_desired_state() -> TestResult 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_sandbox_states(
@@ -1546,7 +1581,7 @@ async fn invalid_spaced_version_does_not_fail_sandbox_publish_batch() -> TestRes
     let node_id = NodeId::new();
     let invalid_version_sandbox_id = SandboxId::new();
     let valid_version_sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, invalid_version_sandbox_id, node_id, "started").await?;
     insert_active_sandbox(&db.pool, valid_version_sandbox_id, node_id, "started").await?;
 
@@ -1581,7 +1616,7 @@ async fn assigned_sandbox_publish_enqueues_desired_state_once() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -1651,7 +1686,7 @@ async fn repeated_sandbox_publish_does_not_rewrite_observed_state() -> TestResul
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut state = published_sandbox_state(sandbox_id, "started");
@@ -1686,7 +1721,7 @@ async fn sandbox_publish_without_disk_usage_preserves_last_measurement() -> Test
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut measured = published_sandbox_state(sandbox_id, "started");
@@ -1734,7 +1769,7 @@ async fn inventory_publish_without_policy_does_not_write_network_policy_facet() 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -1765,7 +1800,7 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     let element = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
 
@@ -1816,7 +1851,7 @@ async fn absent_sandbox_publish_removes_network_policy_facet() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -1850,7 +1885,7 @@ async fn changed_sandbox_publish_updates_observed_state() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let state = published_sandbox_state(sandbox_id, "started");
@@ -1885,8 +1920,8 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
     let previous_node_id = NodeId::new();
     let active_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, previous_node_id).await?;
-    insert_ready_worker_node(&db.pool, active_node_id).await?;
+    register_ready_worker_node(&db.pool, previous_node_id).await?;
+    register_ready_worker_node(&db.pool, active_node_id).await?;
     // The previous node published the sandbox before the control plane wrote
     // its row on the active node; the writer accepts a sandbox it has no row
     // for.
@@ -1963,8 +1998,8 @@ async fn concurrent_unknown_sandbox_publish_applies_losing_insert_as_update() ->
     let fast_node_id = NodeId::new();
     let slow_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, fast_node_id).await?;
-    insert_ready_worker_node(&db.pool, slow_node_id).await?;
+    register_ready_worker_node(&db.pool, fast_node_id).await?;
+    register_ready_worker_node(&db.pool, slow_node_id).await?;
 
     sqlx::query(
         "CREATE OR REPLACE FUNCTION block_observed_insert_for_test()
@@ -2059,7 +2094,7 @@ async fn publishing_owned_suspended_sandbox_without_durable_snapshot_preserves_c
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.1")).await?;
 
@@ -2098,7 +2133,7 @@ async fn publishing_owned_suspended_sandbox_with_current_durable_snapshot_projec
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.2")).await?;
     // An open exposure the node applied and then reported failing, so it
@@ -2186,7 +2221,7 @@ async fn publishing_owned_suspended_sandbox_retires_warm_pool_receipt() -> TestR
         return Ok(());
     };
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     let retired_sandbox_id = SandboxId::new();
     let cleanup_pending_sandbox_id = SandboxId::new();
     for (sandbox_id, pod_ip) in [
@@ -2239,7 +2274,7 @@ async fn publishing_suspended_node_state_does_not_finalize_api_owned_suspend() -
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.3")).await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2267,7 +2302,7 @@ async fn publishing_suspended_node_state_cannot_pin_a_deleting_snapshot() -> Tes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.30")).await?;
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2307,7 +2342,7 @@ async fn publishing_suspended_node_state_accepts_a_ready_copy_of_a_deleting_arti
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.30")).await?;
     let ready_snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2372,7 +2407,7 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.31")).await?;
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2402,14 +2437,18 @@ async fn publishing_local_suspend_handoff_records_only_kubernetes_rows() -> Test
         return Ok(());
     };
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     let mut published = Vec::new();
     let mut sandboxes = Vec::new();
-    for managed_by in ["k8s", "space"] {
+    for (managed_by, pod_ip) in [("k8s", "100.64.0.32"), ("space", "100.64.0.35")] {
         let sandbox_id = SandboxId::new();
         insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "started", managed_by)
             .await?;
-        insert_k8s_execution(&db.pool, sandbox_id, 1, "running", None).await?;
+        // No writer gives a Direct (`'space'`) row a Kubernetes execution,
+        // but without one the execution join already refuses the row, so
+        // only this shape tests the `s.managed_by` filter in
+        // `pplx_space_sandbox_teardown::observed_status::record_local_suspend_handoffs`.
+        insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some(pod_ip)).await?;
         let mut state = published_sandbox_state(sandbox_id, "suspended");
         state.execution_generation = Some(1);
         state.pod_uid = Some("pod-uid-1".to_string());
@@ -2452,9 +2491,9 @@ async fn publishing_local_suspend_handoff_clears_once_node_reports_running() -> 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, "running", None).await?;
+    insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.34")).await?;
     let mut suspended = published_sandbox_state(sandbox_id, "suspended");
     suspended.execution_generation = Some(1);
     suspended.pod_uid = Some("pod-uid-1".to_string());
@@ -2498,7 +2537,7 @@ async fn publishing_exact_suspend_recovers_execution_with_cleared_pod_uid() -> T
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.33")).await?;
     // The pod watch reports the running pod without its UID.
@@ -2542,7 +2581,7 @@ async fn publishing_suspended_node_state_finalizes_committed_suspend() -> TestRe
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "suspended", Some("100.64.0.4")).await?;
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2574,7 +2613,7 @@ async fn publishing_suspended_node_state_with_mismatched_artifact_preserves_susp
         return Ok(());
     };
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     for (kind, origin) in [
         (
             pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
@@ -2616,7 +2655,7 @@ async fn publishing_suspended_node_state_without_committed_artifact_preserves_su
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "suspended", Some("100.64.0.5")).await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -2643,7 +2682,7 @@ async fn publishing_stopped_node_state_does_not_override_api_owned_suspend() -> 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.6")).await?;
 
@@ -2670,7 +2709,7 @@ async fn publishing_owned_stopped_sandbox_promotes_central_lifecycle() -> TestRe
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_direct_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "suspended", "space")
         .await?;
 
@@ -2697,7 +2736,7 @@ async fn publishing_absent_stopped_space_sandbox_deletes_central_row() -> TestRe
     let sandbox_id = SandboxId::new();
     // Otherwise identical, but Kubernetes-managed: absence does not delete it.
     let k8s_sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "stopped", "space")
         .await?;
     insert_active_sandbox_with_managed_by(&db.pool, k8s_sandbox_id, node_id, "stopped", "k8s")
@@ -2755,7 +2794,7 @@ async fn publishing_absent_released_stopped_sandbox_keeps_it_and_its_artifact() 
     let node_id = NodeId::new();
     let released_id = SandboxId::new();
     let lost_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_direct_worker_node(&db.pool, node_id).await?;
     for sandbox_id in [released_id, lost_id] {
         insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "stopped", "space")
             .await?;
@@ -2807,7 +2846,7 @@ async fn publish_sandbox_state_updates_central_last_used_at() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
@@ -2837,7 +2876,7 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
@@ -2884,7 +2923,7 @@ async fn publish_sandbox_state_updates_activity_clocks_without_touching_updated_
         1_800_000_120
     );
     let foreign_node = NodeId::new();
-    insert_ready_worker_node(&db.pool, foreign_node).await?;
+    register_ready_worker_node(&db.pool, foreign_node).await?;
     let mut foreign_state = published_sandbox_state(sandbox_id, "started");
     foreign_state.last_used_at = Some(timestamp(1_900_000_000));
     foreign_state.last_access_at = Some(timestamp(1_900_000_000));
@@ -2922,7 +2961,7 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     let original_updated_at = sandbox_updated_at(&db.pool, sandbox_id).await?;
 
@@ -2962,7 +3001,7 @@ async fn publish_sandbox_state_records_the_idle_deadline_without_touching_update
     }
 
     let foreign_node = NodeId::new();
-    insert_ready_worker_node(&db.pool, foreign_node).await?;
+    register_ready_worker_node(&db.pool, foreign_node).await?;
     let mut foreign_state = published_sandbox_state(sandbox_id, "started");
     foreign_state.next_auto_event_at = Some(timestamp(1_900_000_000));
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -2989,7 +3028,7 @@ async fn publish_sandbox_state_throttles_central_last_used_at() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut initial = published_sandbox_state(sandbox_id, "started");
@@ -3028,7 +3067,7 @@ async fn publishing_owned_failed_sandbox_marks_central_lifecycle_failed() -> Tes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -3057,7 +3096,7 @@ async fn publishing_owned_quarantined_sandbox_marks_central_lifecycle_and_record
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -3107,7 +3146,7 @@ async fn publishing_unknown_quarantine_reason_downgrades_without_rejecting_batch
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
 
     let mut state = quarantined_sandbox_state(sandbox_id);
@@ -3137,7 +3176,7 @@ async fn publishing_unknown_quarantine_reason_downgrades_without_rejecting_batch
 async fn node_inventory_recovers_pause_failed_quarantine_to_reported_lifecycle() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     for target_state in ["started", "paused"] {
         let sandbox_id = SandboxId::new();
@@ -3218,8 +3257,8 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let other_node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    insert_ready_worker_node(&db.pool, other_node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, other_node_id).await?;
 
     for (source, reason_code, owner_node_id, reported_status) in [
         (
@@ -3289,7 +3328,7 @@ async fn node_inventory_only_recovers_sbx_manager_pause_failed_quarantines() -> 
 async fn node_publish_recovers_pause_failed_rows_past_a_non_canonical_one() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     let canonical = SandboxId::new();
     let padded = SandboxId::new();
@@ -3374,7 +3413,7 @@ async fn node_publish_recovers_pause_failed_rows_past_a_non_canonical_one() -> T
 async fn recovery_receipt_converges_each_safe_pre_resume_failure_to_suspended() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     for reason_code in [
         SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
         SandboxQuarantineReasonCode::RestorePrepareFailed,
@@ -3437,7 +3476,7 @@ async fn recovery_plan_binds_node_episode_generation_and_exact_artifact() -> Tes
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 11, "running", Some("100.64.0.11")).await?;
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -3501,8 +3540,8 @@ async fn recovery_plan_preserves_known_rejection_distinctions() -> TestResult {
     let node_id = NodeId::new();
     let other_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    insert_ready_worker_node(&db.pool, other_node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, other_node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 11, "running", Some("100.64.0.11")).await?;
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -3673,7 +3712,7 @@ async fn pre_quarantine_recovery_ignores_only_failed_retry_of_same_artifact() ->
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 12, "running", Some("100.64.0.12")).await?;
     let ready_snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -3722,7 +3761,7 @@ async fn recovery_plan_supports_current_legacy_snapshot_without_artifact_identit
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 12, "running", Some("100.64.0.12")).await?;
     let snapshot_id = insert_ready_legacy_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -3761,7 +3800,7 @@ async fn legacy_recovery_receipt_converges_orphan_quarantine_to_suspended() -> T
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 13, "running", Some("100.64.0.13")).await?;
     insert_ready_legacy_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
@@ -3802,7 +3841,7 @@ async fn unfenced_recovery_receipt_preserves_new_restore_without_blocking_ordina
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", None).await?;
     claim_legacy_resident_attempt(&db.pool, sandbox_id, 7, Uuid::now_v7()).await?;
@@ -3907,7 +3946,7 @@ async fn forward_compatible_transition_reason_does_not_wedge_rollback_or_healthy
     let node_id = NodeId::new();
     let malformed_id = SandboxId::new();
     let healthy_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, malformed_id, node_id, "stopped").await?;
     insert_active_sandbox(&db.pool, healthy_id, node_id, "started").await?;
     insert_k8s_execution(&db.pool, malformed_id, 7, "creating", None).await?;
@@ -3950,7 +3989,7 @@ async fn degraded_publication_updates_presence_and_state_without_erasing_richer_
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     let initial = published_sandbox_state(sandbox_id, "started");
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -4000,7 +4039,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         return Ok(());
     };
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
 
     // A rollback to `suspended` retires its execution as `replaced`, which the
     // backup fence refuses a capture of, only with abandoned-restore
@@ -4270,15 +4309,7 @@ async fn node_publish_applies_completion_after_same_transaction_lifecycle_projec
         }],
         ..Default::default()
     };
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    register_k8s_node(
-        &db.pool,
-        node_id,
-        &format!("node-{node_id}"),
-        NodeRole::Worker,
-        None,
-    )
-    .await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     if !pplx_space_sandbox_store::set_auto_lifecycle_policy(&db.pool, sandbox_id, &policy).await? {
         return Err(format!("sandbox {sandbox_id} took no auto-lifecycle policy").into());
@@ -4477,7 +4508,7 @@ async fn node_publish_refuses_a_name_registered_under_another_role() -> TestResu
 async fn split_operation_receipt_expiry_does_not_converge_proof() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     for rollback in [false, true] {
         let sandbox_id = SandboxId::new();
         let route_a = Uuid::now_v7();
@@ -4552,7 +4583,7 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let attempt_a = Uuid::now_v7();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", None).await?;
     claim_legacy_resident_attempt(&db.pool, sandbox_id, 7, attempt_a).await?;
@@ -4649,7 +4680,7 @@ async fn activation_completion_receipt_cannot_overwrite_a_newer_suspend_claim() 
         return Ok(());
     };
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     for suspend_lifecycle in ["suspending", "suspended"] {
         let sandbox_id = SandboxId::new();
         let activation_attempt_id = Uuid::now_v7();
@@ -4694,8 +4725,8 @@ async fn publishing_failed_sandbox_from_non_active_node_does_not_mark_central_li
     let active_node_id = NodeId::new();
     let publishing_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, active_node_id).await?;
-    insert_ready_worker_node(&db.pool, publishing_node_id).await?;
+    register_ready_worker_node(&db.pool, active_node_id).await?;
+    register_ready_worker_node(&db.pool, publishing_node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "started").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -4721,7 +4752,7 @@ async fn publishing_direct_failed_sandbox_does_not_mark_central_lifecycle_failed
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_direct_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox_with_managed_by(&db.pool, sandbox_id, node_id, "started", "space")
         .await?;
 
@@ -4746,7 +4777,7 @@ async fn publishing_failed_sandbox_does_not_override_deleting() -> TestResult {
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "deleting").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -4765,8 +4796,9 @@ async fn publishing_failed_sandbox_does_not_override_deleting() -> TestResult {
 
 /// A node-local restore can finish after the API caller timed out, but a
 /// published `started` status cannot safely complete the control-plane row
-/// until the active Kubernetes execution is routable. An otherwise identical
-/// Direct (`'space'`) row has no such contract and converges.
+/// until the active Kubernetes execution is routable. A Direct (`'space'`)
+/// row, which has no Kubernetes execution at all, has no such contract and
+/// converges.
 #[tokio::test(flavor = "current_thread")]
 async fn publishing_owned_started_sandbox_leaves_unroutable_restoring_lifecycle() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -4775,12 +4807,17 @@ async fn publishing_owned_started_sandbox_leaves_unroutable_restoring_lifecycle(
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let direct_sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    for (id, managed_by) in [(sandbox_id, "k8s"), (direct_sandbox_id, "space")] {
-        insert_active_sandbox_with_managed_by(&db.pool, id, node_id, "restoring", managed_by)
-            .await?;
-        insert_k8s_execution(&db.pool, id, 7, "creating", None).await?;
-    }
+    register_ready_worker_node(&db.pool, node_id).await?;
+    insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
+    insert_k8s_execution(&db.pool, sandbox_id, 7, "creating", None).await?;
+    insert_active_sandbox_with_managed_by(
+        &db.pool,
+        direct_sandbox_id,
+        node_id,
+        "restoring",
+        "space",
+    )
+    .await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(
@@ -4812,7 +4849,7 @@ async fn publishing_owned_started_sandbox_converges_restoring_lifecycle() -> Tes
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.10.7")).await?;
 
@@ -4840,7 +4877,7 @@ async fn publishing_owned_suspended_sandbox_promotes_restoring_lifecycle() -> Te
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "restoring").await?;
     insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
 
@@ -4868,8 +4905,8 @@ async fn publishing_started_sandbox_from_non_active_node_does_not_converge() -> 
     let active_node_id = NodeId::new();
     let publishing_node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, active_node_id).await?;
-    insert_ready_worker_node(&db.pool, publishing_node_id).await?;
+    register_ready_worker_node(&db.pool, active_node_id).await?;
+    register_ready_worker_node(&db.pool, publishing_node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, active_node_id, "restoring").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -4895,7 +4932,7 @@ async fn publishing_started_sandbox_spares_evacuation_marked_restoring_row() -> 
     };
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
     restore_as_evacuation(&db.pool, sandbox_id, node_id).await?;
     // The restore's pod runs, so only the evacuation marker keeps the
@@ -5030,7 +5067,7 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
 async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
+    register_ready_worker_node(&db.pool, node_id).await?;
     // Registered as release registration inserts a template, at network
     // policy generation 1, then its policy replaced until the generation is 7,
     // so the reported generation reads apart from the registration default.
