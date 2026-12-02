@@ -428,6 +428,7 @@ A service's crates share one area path in every layer. Sandbox-manager's are:
 | `pplx-space-sbx-mgr-migrations` | `crates/l30_storage/sbx/mgr/migrations` |
 | `pplx-space-sbx-mgr` | `crates/l40_api/sbx/mgr/server` |
 | `pplx-space-sbx-mgr-client` | `crates/l40_api/sbx/mgr/client` |
+| `pplx-space-sbx-mgr-vm-diagnostics` | `crates/l40_api/sbx/mgr/vm/diagnostics` |
 | `pplx-space-sbx-mgr-svc` | `crates/l50_app/sbx/mgr/svc` |
 | `pplx-space-sbx-mgr-cli` | `crates/l50_app/sbx/mgr/cli` |
 

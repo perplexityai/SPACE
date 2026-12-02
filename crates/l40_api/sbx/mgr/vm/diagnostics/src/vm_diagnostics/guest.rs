@@ -3,7 +3,7 @@
 //! The guest sends callsite identity only (level, target, file, line, count),
 //! never message text. Its answer is still tenant-controlled: the probe's
 //! client bounds the bytes it decodes
-//! ([`pplx_space_spaced_client::BRIDGE_GUEST_PING_MAX_DECODE_BYTES`]), and this
+//! (`pplx_space_spaced_client::BRIDGE_GUEST_PING_MAX_DECODE_BYTES`), and this
 //! module bounds the work per drain, so strings are truncated and stripped of
 //! control characters, counts clamped
 //! and only a fixed number of entries read; nothing reaches a metric tag.
@@ -31,17 +31,15 @@ const MAX_FIELD_BYTES: usize = 128;
 /// taken from. The guest discards it on a snapshot-restore resume notice, but
 /// that notice is best effort and is not sent at all for a restore that ends
 /// paused, so the host also drops the first drain after every restore.
-#[derive(Clone, Default)]
-pub(crate) struct RestoredGuests(
-    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-);
+#[derive(Clone, Debug, Default)]
+pub struct RestoredGuests(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
 
 impl RestoredGuests {
-    pub(crate) fn mark(&self, sandbox_id: &str) {
+    pub fn mark(&self, sandbox_id: &str) {
         self.lock().insert(sandbox_id.to_string());
     }
 
-    pub(crate) fn forget(&self, sandbox_id: &str) {
+    pub fn forget(&self, sandbox_id: &str) {
         self.lock().remove(sandbox_id);
     }
 
@@ -57,7 +55,7 @@ impl RestoredGuests {
     }
 }
 
-pub(crate) fn forward_guest_diagnostics(
+pub fn forward_guest_diagnostics(
     sandbox_id: &str,
     response: &PingResponse,
     restored: &RestoredGuests,
