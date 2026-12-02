@@ -11,6 +11,8 @@ decision, and judge that decision:
 - a finished sandbox the catalog doesn't hold as ready and live, under the
   node's own artifact id, holds it, and so does a capture newer than the
   control plane's marker;
+- a capture the drain's own suspend left while uploads are cut holds it
+  until a ready, live row of that capture exists;
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at

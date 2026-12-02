@@ -164,6 +164,7 @@ _DURATION_SECONDS = {
         "native.v2_drain_replaced_while_shutting_down": 169,
         "native.v2_drain_survives_controller_restarts": 266,
         "native.v2_drain_survives_sandbox_manager_restarts": 199,
+        "native.v2_drain_terminates_after_its_own_suspend_uploads": 570,
         "native.v2_drain_terminates_its_worker": 282,
         "native.v2_drain_terminates_past_placed_rows_it_lacks": 900,
         "native.v2_drain_terminates_past_stale_pins": 1500,
