@@ -307,12 +307,10 @@ async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String
 }
 
 pub(super) async fn marker_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
-        "SELECT evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .evacuation_restore_target)
 }
 
 /// [`pplx_space_sandbox_portability::current_disk_artifact_backup_ready`]

@@ -1,7 +1,7 @@
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_k8s_ids::PodUid;
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxTransitionTargetState};
 use pplx_space_snapshot_model::{
     ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
@@ -23,8 +23,12 @@ use pplx_space_sandbox_store::drain::{
     schedule_restore_retry,
 };
 use pplx_space_sandbox_store::ingest::{SuspendedFinalizationCandidate, finalize_suspended};
+use pplx_space_sandbox_store::k8s_executions::claim as k8s_claim;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
+use pplx_space_sandbox_store::node_local_backup_pending;
 use pplx_space_sandbox_store::{restore_lease, suspend};
-use pplx_space_snapshot_store::upload::finalize_attempt;
+use pplx_space_snapshot_store::SnapshotArtifact;
+use pplx_space_snapshot_store::upload::{finalize_attempt, touch_attempt};
 
 use super::tests::seed;
 use super::*;
@@ -57,12 +61,11 @@ fn secs(secs: u64) -> TestResult<PositiveDuration> {
 /// of the suspended execution, which clears `active_node_id`, and the
 /// controller's `suspended` commit (see
 /// [`redrive_stranded_suspending_evacuations`]); no single production write
-/// leaves it, so it is seeded directly. `created` is written directly in
-/// the same shape, for the gone-node give-up tests. Production leaves such
-/// a row when a node rolls an activation back to `created`
-/// (`pplx_space_sandbox_store::quarantine::converge_activation_rollback`):
-/// unplaced, no active node, its target node kept or backfilled from the
-/// active one.
+/// leaves it, so it is seeded directly. `created`, for the gone-node
+/// give-up tests, is the row a node's rollback of the create's activation
+/// leaves (`pplx_space_sandbox_store::quarantine::converge_activation_rollback`
+/// on a row whose pod was scheduled on `node`): unplaced, no active node,
+/// `node` kept as its target node.
 async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -92,7 +95,24 @@ async fn insert_sandbox(
                 _ => {}
             }
         }
-        "suspending" | "created" => {
+        "created" => {
+            seed::create(pool, sandbox_id).await?;
+            seed::place_pod(pool, sandbox_id, node).await?;
+            let mut tx = pool.begin().await?;
+            if !sandbox_store::quarantine::converge_activation_rollback(
+                &mut *tx,
+                node,
+                sandbox_id,
+                SandboxTransitionTargetState::Created,
+                false,
+            )
+            .await?
+            {
+                return Err(format!("sandbox {sandbox_id}: the rollback matched no row").into());
+            }
+            tx.commit().await?;
+        }
+        "suspending" => {
             sqlx::query(sql!(
                 "INSERT INTO sandboxes (
                      id, user_id, org_id, lifecycle, placement, managed_by,
@@ -333,21 +353,43 @@ async fn register_snapshot(
     source_node_id: NodeId,
     state: SnapshotState,
 ) -> TestResult {
-    let storage_uri =
-        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?;
-    let snapshot = NewSnapshot::new(
+    let snapshot = new_snapshot(
         snapshot_id,
         sandbox_id,
         SnapshotKind::Full,
         state,
+        source_node_id,
+    )?;
+    register(&mut *pool.acquire().await?, &snapshot).await
+}
+
+/// Snapshot `snapshot_id` of `sandbox_id`, a `kind` snapshot in `state` from
+/// `source_node_id`, with its storage location, as the upload registers it.
+fn new_snapshot(
+    snapshot_id: SnapshotId,
+    sandbox_id: SandboxId,
+    kind: SnapshotKind,
+    state: SnapshotState,
+    source_node_id: NodeId,
+) -> TestResult<NewSnapshot> {
+    let storage_uri =
+        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?;
+    Ok(NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        kind,
+        state,
         OrgId::from_uuid(SEED_ORG_ID),
         storage_uri,
     )
-    .with_source_node_id(Some(source_node_id));
-    let (_, outcome) =
-        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    .with_source_node_id(Some(source_node_id)))
+}
+
+/// Register `snapshot` on `conn`, failing when its id was already taken.
+async fn register(conn: &mut sqlx::PgConnection, snapshot: &NewSnapshot) -> TestResult {
+    let (record, outcome) = pplx_space_snapshot_store::insert(conn, snapshot).await?;
     if outcome != InsertOutcome::Created {
-        return Err(format!("snapshot {snapshot_id} was already registered").into());
+        return Err(format!("snapshot {} was already registered", record.id()).into());
     }
     Ok(())
 }
@@ -422,16 +464,16 @@ async fn give_up_columns(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(Option<String>, Option<Uuid>, bool)> {
-    let row: (Option<String>, Option<Uuid>, bool) = sqlx::query_as(sql!(
-        "SELECT evacuation_restore_target,
-                current_local_artifact_id,
-                placement_changed_at IS NULL
-           FROM sandboxes WHERE id = $1"
+    let record = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    Ok((
+        record.evacuation_restore_target,
+        record
+            .current_local_artifact_id
+            .map(LocalArtifactId::as_uuid),
+        record.placement_changed_at.is_none(),
     ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(row)
 }
 
 /// Register a `state='ready'` `type='full'` snapshot taken `age_secs` ago
@@ -1492,14 +1534,7 @@ async fn evacuation_marker_auto_cleared_when_leaving_suspend_window() -> TestRes
     let sandbox = SandboxId::new();
     evacuated(pool, sandbox, node, SandboxLifecycle::Started).await?;
 
-    let marker_of = |id: SandboxId| async move {
-        sqlx::query_scalar::<_, Option<String>>(sql!(
-            "SELECT evacuation_restore_target FROM sandboxes WHERE id = $1"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await
-    };
+    let marker_of = |id: SandboxId| evacuation_marker_of(pool, id);
 
     // suspended → restoring keeps the marker (still mid-evacuation).
     claim_evacuation_restore(pool, sandbox).await?;
@@ -1555,8 +1590,8 @@ async fn insert_draining_node(pool: &PgPool, node_id: NodeId) -> TestResult {
     seed::start_drain(pool, node_id, PHASE_DRAINING, Some(NodeDrainMode::Forced)).await
 }
 
-/// Pin a sandbox onto `node` as its active node, optionally set the
-/// evacuation marker, and backdate `lifecycle_changed_at` by `age_secs`.
+/// Pin a sandbox onto `node` as its active node and backdate
+/// `lifecycle_changed_at` by `age_secs`.
 /// The dedicated `UPDATE` of `lifecycle_changed_at` sticks because the
 /// `sandboxes_lifecycle_changed_at` trigger only rewrites the column when
 /// `lifecycle` itself changes — which this UPDATE leaves untouched.
@@ -1564,19 +1599,16 @@ async fn pin_active_and_age(
     pool: &PgPool,
     sandbox_id: SandboxId,
     node: NodeId,
-    evacuation_marker: Option<&str>,
     age_secs: i64,
 ) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET active_node_id = $2,
-                evacuation_restore_target = $3,
-                lifecycle_changed_at = NOW() - make_interval(secs => $4)
+                lifecycle_changed_at = NOW() - make_interval(secs => $3)
           WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(node)
-    .bind(evacuation_marker)
     .bind(age_secs)
     .execute(pool)
     .await?;
@@ -1610,6 +1642,54 @@ async fn suspended_still_active_on(
     {
         return Err(format!("sandbox {sandbox_id} must exist").into());
     }
+    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Seed `sandbox_id` (a suspended row) suspended, unplaced, with an active
+/// execution on the Kubernetes node `k8s_node_name`: a user restore claims
+/// it and claims its next generation, the pod watcher records the node its
+/// pod was scheduled on, and the claim is reverted before the pod placement
+/// moves the row there (`revert_restore_claim_lifecycle` leaves the
+/// execution).
+async fn restore_scheduled_then_reverted(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    k8s_node_name: &str,
+) -> TestResult {
+    sandbox_store::restore_lease::claim_user_restore(
+        pool,
+        sandbox_id,
+        60,
+        Uuid::now_v7(),
+        60,
+        None,
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}: the restore claim matched no row"))?;
+    let mut tx = pool.begin().await?;
+    sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} must exist"))?;
+    let generation = k8s_claim::mint_generation(&mut *tx, sandbox_id).await?;
+    k8s_claim::insert_creating_claim(
+        &mut *tx,
+        sandbox_id,
+        generation,
+        &format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple()),
+        "default",
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}: the restore's execution claim conflicted"))?;
+    tx.commit().await?;
+    if !record_node_name(pool, sandbox_id, k8s_node_name).await? {
+        return Err(format!("sandbox {sandbox_id} must have an active execution").into());
+    }
+    let mut tx = pool.begin().await?;
+    sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} must exist"))?;
     sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
     tx.commit().await?;
     Ok(())
@@ -1820,12 +1900,10 @@ async fn mark_failed_on_node(
 }
 
 async fn evacuation_marker_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
-        "SELECT evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?
+        .evacuation_restore_target)
 }
 
 /// The failed-on-node give-up flip. A sandbox `started`/`paused`
@@ -1970,15 +2048,18 @@ async fn backoff_window_passed(pool: &PgPool, sandbox_id: SandboxId, ago_secs: i
     Ok(())
 }
 
-/// Whole seconds from `NOW()` to the row's `next_restore_attempt_at`.
-async fn next_attempt_delay_secs(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
-    Ok(sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT EXTRACT(EPOCH FROM (next_restore_attempt_at - NOW()))::BIGINT
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+/// Time from the row's last write to its `next_restore_attempt_at`, both on
+/// the database clock: the retry's `UPDATE` sets the attempt to `NOW()` plus
+/// the backoff, and the `sandboxes_set_updated_at` trigger stamps `updated_at`
+/// with the same `NOW()`. Read it right after the retry.
+async fn next_attempt_delay(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<time::Duration> {
+    let row = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let next = row
+        .next_restore_attempt_at
+        .ok_or("the row must have a next restore attempt")?;
+    Ok(next - row.updated_at)
 }
 
 /// Plant backoff state directly (`offset_secs` is relative to `NOW()`;
@@ -2125,10 +2206,11 @@ async fn schedule_restore_retry_backs_off_exponentially_to_cap() -> TestResult {
             Some(attempt),
             "bump must report the post-increment attempt count"
         );
-        let delay = next_attempt_delay_secs(pool, sandbox).await?;
+        let delay = next_attempt_delay(pool, sandbox).await?;
         assert!(
-            (expected - 5..=*expected).contains(&delay),
-            "attempt {attempt}: expected ~{expected}s of backoff, got {delay}s"
+            (time::Duration::seconds(expected - 5)..=time::Duration::seconds(*expected))
+                .contains(&delay),
+            "attempt {attempt}: expected ~{expected}s of backoff, got {delay}"
         );
     }
 
@@ -2136,10 +2218,10 @@ async fn schedule_restore_retry_backs_off_exponentially_to_cap() -> TestResult {
     // (and the arithmetic must not overflow).
     set_backoff_state(pool, sandbox, 1000, None).await?;
     assert_eq!(schedule_retry(pool, sandbox, 60, 1800).await?, Some(1001));
-    let delay = next_attempt_delay_secs(pool, sandbox).await?;
+    let delay = next_attempt_delay(pool, sandbox).await?;
     assert!(
-        (1795..=1800).contains(&delay),
-        "clamped attempt must still cap at 1800s, got {delay}s"
+        (time::Duration::seconds(1795)..=time::Duration::seconds(1800)).contains(&delay),
+        "clamped attempt must still cap at 1800s, got {delay}"
     );
     Ok(())
 }
@@ -2277,10 +2359,31 @@ async fn fail_gone_policy(
     Ok(rows.into_iter().map(|(id, _)| id).collect())
 }
 
+/// A `creating` disk upload of `s` from `n`, registered with its storage
+/// location `a` seconds ago and, with `h`, heartbeat `h` seconds ago
+/// (`upload::touch_attempt`); `None` never heartbeat. Both clocks are dated
+/// back after the writes (time passing).
 async fn ins_disk_up(p: &PgPool, s: SandboxId, n: NodeId, a: i64, h: Option<i64>) -> SnapshotId {
     let id = SnapshotId::new();
-    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp, last_attempt_at) VALUES ($1, $2, 'disk', 'creating', $3, NOW() - make_interval(secs => $4), CASE WHEN $5::BIGINT IS NOT NULL THEN NOW() - make_interval(secs => $5) END)"))
-        .bind(id).bind(s).bind(n).bind(a).bind(h).execute(p).await.unwrap();
+    let upload = new_snapshot(id, s, SnapshotKind::Disk, SnapshotState::Creating, n).unwrap();
+    register(&mut p.acquire().await.unwrap(), &upload)
+        .await
+        .unwrap();
+    if h.is_some() && !touch_attempt(p, id).await.unwrap() {
+        panic!("upload {id} must be creating");
+    }
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET timestamp = NOW() - make_interval(secs => $2),
+                last_attempt_at = CASE WHEN $3::BIGINT IS NOT NULL THEN NOW() - make_interval(secs => $3) END
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(a)
+    .bind(h)
+    .execute(p)
+    .await
+    .unwrap();
     id
 }
 
@@ -2366,10 +2469,21 @@ async fn gone_node_bulk_fail_flips_dead_residents_only() -> TestResult {
     let all: [SandboxId; 8] = std::array::from_fn(|_| SandboxId::new());
     let [created, sp_u, sp_d, sp_s, ev_x, ev_d, sp_f, sp_o] = all;
     for id in all {
-        let lc = if id == created { "created" } else { "stopped" };
-        let m = [ev_x, ev_d, sp_f].contains(&id).then_some("stopped");
-        insert_sandbox(pool, id, lc, Some(node)).await?;
-        pin_active_and_age(pool, id, node, m, 3600).await?;
+        if id == created {
+            insert_sandbox(pool, id, "created", Some(node)).await?;
+            pin_active_and_age(pool, id, node, 3600).await?;
+            continue;
+        }
+        // Stopped on the node; the drain's stopped evacuation claims three.
+        insert_sandbox(pool, id, "stopped", Some(node)).await?;
+        if [ev_x, ev_d, sp_f].contains(&id)
+            && !claim_stopped_evacuation(pool, id, node, true, None)
+                .await?
+                .holds()
+        {
+            return Err(format!("sandbox {id}: the stopped evacuation claim was refused").into());
+        }
+        age_lifecycle(pool, id, 3600).await?;
     }
     use pplx_space_db_test_fixtures::publish_ready_disk_artifact as pub_disk;
     for id in [sp_d, ev_d] {
@@ -2381,20 +2495,33 @@ async fn gone_node_bulk_fail_flips_dead_residents_only() -> TestResult {
     let settled_up = ins_disk_up(pool, ev_x, node, quiet, None).await;
     let fresh_up = ins_disk_up(pool, sp_f, node, quiet, Some(30)).await;
     let _ = ins_disk_up(pool, sp_o, NodeId::new(), quiet, None).await;
-    let q_ids: Vec<Uuid> = [created, sp_u].into_iter().map(|i| i.as_uuid()).collect();
-    sqlx::query(sql!("INSERT INTO node_local_backup_pending (node_id, sandbox_id, artifact_id, artifact_kind) SELECT $1, s, space_uuid_v7(), 'disk' FROM UNNEST($2::uuid[]) AS t(s)")).bind(node).bind(&q_ids).execute(pool).await?;
+    // The node's census reports a disk artifact of each still owing a backup.
+    let queued = [created, sp_u];
+    let queued_artifacts = [LocalArtifactId::new(), LocalArtifactId::new()];
+    if node_local_backup_pending::upsert_reported(
+        pool,
+        node,
+        &queued,
+        &queued_artifacts,
+        &[ArtifactKind::Disk, ArtifactKind::Disk],
+    )
+    .await?
+        != 2
+    {
+        return Err("the census must queue both backups".into());
+    }
 
-    type ChkRow = (Option<NodeId>, Option<NodeId>, Option<String>);
-    let q_chk = sql!(
-        "SELECT active_node_id, target_node_id, evacuation_restore_target FROM sandboxes WHERE id = $1"
-    );
     let chk = |id: SandboxId, act: Option<NodeId>, tgt: Option<NodeId>, m: Option<&'static str>| async move {
-        let k: ChkRow = sqlx::query_as(q_chk)
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert_eq!((k.0, k.1, k.2.as_deref()), (act, tgt, m), "{id}");
+        let k = sandbox_store::get(pool, id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                k.active_node_id,
+                k.target_node_id,
+                k.evacuation_restore_target.as_deref()
+            ),
+            (act, tgt, m),
+            "{id}"
+        );
     };
     assert!(
         fail_on_gone_node(pool, node, Some("uid-2"))
@@ -2440,17 +2567,28 @@ async fn gone_node_bulk_fail_flips_dead_residents_only() -> TestResult {
         lifecycle_of(pool, evac_suspend_recoverable).await?,
         "suspending"
     );
-    let st: (String, String, bool) = sqlx::query_as(sql!(
-        "SELECT (SELECT state FROM snapshots WHERE id = $1), (SELECT state FROM snapshots WHERE id = $2), EXISTS (SELECT 1 FROM node_local_backup_pending WHERE node_id = $3 AND sandbox_id = ANY($4))"
-    ))
-    .bind(settled_up).bind(fresh_up).bind(node).bind(vec![created, sp_u]).fetch_one(pool).await?;
-    assert_eq!((&*st.0, &*st.1, st.2), ("failed", "creating", false));
+    let upload_state = |id: SnapshotId| async move {
+        TestResult::Ok(
+            pplx_space_snapshot_store::get(pool, id)
+                .await?
+                .ok_or("the upload must exist")?
+                .state(),
+        )
+    };
+    // `depth` minus `retained_absent`: the node's rows for exactly `queued`.
+    let pending = node_local_backup_pending::depth(pool, node, &queued).await?;
+    let st = (
+        upload_state(settled_up).await?,
+        upload_state(fresh_up).await?,
+        pending.depth - pending.retained_absent > 0,
+    );
+    assert_eq!(st, (SnapshotState::Failed, SnapshotState::Creating, false));
 
     // Drain-phase guard: an admin undrain landing before the sweep makes
     // it a no-op, even with residents still pinned.
     let late_created = SandboxId::new();
     insert_sandbox(pool, late_created, "created", Some(node)).await?;
-    pin_active_and_age(pool, late_created, node, None, 3600).await?;
+    pin_active_and_age(pool, late_created, node, 3600).await?;
     let late = SandboxId::new();
     insert_sandbox(pool, late, "started", Some(node)).await?;
     age_lifecycle(pool, late, 3600).await?;
@@ -2503,8 +2641,22 @@ async fn gone_node_mark_lost_refuses_any_ready_snapshot() -> TestResult {
         insert_sandbox(pool, id, "suspended", Some(node)).await?;
     }
     age_lifecycle(pool, superseded, 7200).await?;
-    insert_ready_snapshot_aged(pool, superseded, node, 0).await?;
-    sqlx::query(sql!("UPDATE snapshots SET local_artifact_id = $2, artifact_kind = 'full', artifact_origin = 'suspend' WHERE sandbox_id = $1")).bind(superseded).bind(LocalArtifactId::new()).execute(pool).await?;
+    // A ready suspend snapshot of one artifact, taken now, then a newer
+    // artifact pinned on the row.
+    let superseded_snapshot = new_snapshot(
+        SnapshotId::new(),
+        superseded,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        node,
+    )?
+    .with_artifact(SnapshotArtifact::new(
+        Some(LocalArtifactId::new()),
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+        None,
+    )?);
+    register(&mut *pool.acquire().await?, &superseded_snapshot).await?;
     set_current_local_artifact(pool, superseded, LocalArtifactId::new()).await?;
     let u1 = Some("uid-1");
     // The verb takes a positive settle; one second is long past for a row
@@ -2515,9 +2667,8 @@ async fn gone_node_mark_lost_refuses_any_ready_snapshot() -> TestResult {
 
     let live_node = NodeId::new();
     insert_draining_node(pool, live_node).await?;
-    pin_active_and_age(pool, active_elsewhere, live_node, None, 60).await?;
-    // Generation 2: the suspend seed's own generation 1 is retired.
-    sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active) VALUES ($1, 2, 'pod-live', 'default', 'live-worker.synthetic', 'running', TRUE)")).bind(exec_elsewhere).execute(pool).await?;
+    pin_active_and_age(pool, active_elsewhere, live_node, 60).await?;
+    restore_scheduled_then_reverted(pool, exec_elsewhere, "live-worker.synthetic").await?;
     for id in [active_elsewhere, exec_elsewhere] {
         assert_eq!(mark_lost_on_gone_node(pool, id, node, u1).await?, 0);
     }
@@ -2563,8 +2714,14 @@ async fn gone_node_mark_lost_refuses_any_ready_snapshot() -> TestResult {
     let holder_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
         .fetch_one(&mut *backup_tx)
         .await?;
-    sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id) VALUES ($1, $2, 'full', 'creating', $3)"))
-        .bind(SnapshotId::new()).bind(inflight).bind(node).execute(&mut *backup_tx).await?;
+    let inflight_upload = new_snapshot(
+        SnapshotId::new(),
+        inflight,
+        SnapshotKind::Full,
+        SnapshotState::Creating,
+        node,
+    )?;
+    register(&mut backup_tx, &inflight_upload).await?;
     use crate::lifecycle_writer_test_support::{bounded, single_backend_pool, wait_until_blocked};
     let (waiter_pool, waiter_pid) = single_backend_pool(&db).await?;
     let sink = SubstrateSink::with_suspend_execution(waiter_pool, |_| async { unreachable!() });

@@ -53,7 +53,7 @@ mod restore_finalize;
 const LISTED: [SandboxLifecycle; 2] = [SandboxLifecycle::Started, SandboxLifecycle::Paused];
 
 /// The Postgres `sandboxes` columns a drain write moves.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
@@ -79,16 +79,23 @@ impl Row {
             .to_owned(),
         }
     }
+
+    /// The columns of `record` a drain write moves.
+    fn of(record: sandbox_store::SandboxRecord) -> Self {
+        Self {
+            lifecycle: record.lifecycle,
+            evacuation_restore_target: record.evacuation_restore_target,
+            active_node_id: record.active_node_id,
+            placement: record.placement,
+        }
+    }
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT lifecycle, evacuation_restore_target, active_node_id, placement
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
+    Ok(Row::of(record))
 }
 
 async fn insert_forced_draining_node(pool: &PgPool) -> TestResult<NodeId> {
@@ -180,14 +187,7 @@ fn evacuation_sink(
                 |error: Box<dyn std::error::Error + Send + Sync>| SubstrateError::Failed {
                     message: error.to_string(),
                 };
-            let observed = sqlx::query_as::<_, Row>(sql!(
-                "SELECT lifecycle, evacuation_restore_target, active_node_id, placement
-                   FROM sandboxes WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_substrate)?;
+            let observed = row(&pool, sandbox_id).await.map_err(seed_failed)?;
             recorded.lock().expect("recorder lock").push(observed);
             let (concurrent_lifecycle, outcome) = match suspend {
                 Suspend::Fails {
