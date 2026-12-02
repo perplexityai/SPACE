@@ -22,6 +22,9 @@ datasources:
     url: ""
 # Optional operator-owned ConfigMaps containing additional dashboard JSON files.
 # Their lifecycle is independent of this release.
+# Each entry is either a ConfigMap name string (mounted into the default SPACE
+# folder) or a mapping {name: "<configmap>", folder: "<folder>"} that creates a
+# dedicated Grafana provisioning provider for that folder.
 dashboards:
   extraConfigMaps: []
 # Dashboards are provisioned read-only from this chart. Persistence keeps
