@@ -38,6 +38,12 @@ pub struct PendingReceiptSupersession {
 }
 
 impl RouteIdentityAdoptionMetadata {
+    /// The route evidence the row retains, `None` unless all four of its
+    /// columns are set.
+    pub fn retained_evidence(self) -> Option<RouteEvidence> {
+        self.retained_evidence
+    }
+
     pub fn is_current(
         self,
         identity: &pplx_space_sandbox_model::SpaceApiRouteIdentity,

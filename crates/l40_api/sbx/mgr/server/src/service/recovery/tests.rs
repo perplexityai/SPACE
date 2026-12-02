@@ -480,12 +480,9 @@ fn cancel_orphan_restore_operation(service: &SandboxManagerService) {
 /// The state of one quarantine episode's retry bookkeeping.
 fn retry_state(service: &SandboxManagerService, sandbox_id: SandboxId) -> (i64, Option<String>) {
     let db = service.db.lock().unwrap();
-    db.query_row(
-        "SELECT attempt_count, last_error FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .unwrap()
+    let retry = crate::db::test_fixtures::quarantine_retry(&db, sandbox_id)
+        .expect("the episode has a quarantine row");
+    (retry.attempt_count, retry.last_error)
 }
 
 fn stub_plan(
@@ -2523,29 +2520,26 @@ pub(in crate::service) fn status_label(
     })
 }
 
+/// The episode's fenced fields beside its sandbox row's, `None` without either
+/// row. Every read runs on the caller's connection, which the caller holds.
 fn quarantine_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Option<QuarantineRow> {
-    conn.query_row(
-        "SELECT qs.claim_token, qs.claim_expires_at, qs.attempt_count, qs.next_action_after,
-                qs.last_error, qs.next_action_owner, s.space_api_route_execution_generation,
-                s.failure_reason
-           FROM sandbox_quarantine_state AS qs
-           JOIN sandboxes AS s ON s.id = qs.sandbox_id
-          WHERE qs.sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-        |row| {
-            Ok(QuarantineRow {
-                claim_token: row.get(0)?,
-                claim_expires_at: row.get(1)?,
-                attempt_count: row.get(2)?,
-                next_action_after: row.get(3)?,
-                last_error: row.get(4)?,
-                next_action_owner: row.get(5)?,
-                route_generation: row.get(6)?,
-                failure_reason: row.get(7)?,
-            })
-        },
-    )
-    .ok()
+    let retry = crate::db::test_fixtures::quarantine_retry(conn, sandbox_id)?;
+    let (next_action_owner, _, next_action_after, claim_token, claim_expires_at) =
+        crate::db::test_fixtures::quarantine_claim_state(conn, sandbox_id);
+    let sandbox = crate::db::read::sandbox(conn, &sandbox_id.to_string()).unwrap()?;
+    Some(QuarantineRow {
+        claim_token,
+        claim_expires_at,
+        attempt_count: retry.attempt_count,
+        next_action_after,
+        last_error: retry.last_error,
+        next_action_owner,
+        route_generation: sandbox
+            .space_api_route_identity
+            .execution_generation
+            .map(pplx_space_sandbox_model::ExecutionGeneration::get),
+        failure_reason: sandbox.failure_reason,
+    })
 }
 
 /// The `sandboxes` columns a fenced statement can write, compared on their own so

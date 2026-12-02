@@ -3640,18 +3640,16 @@ pub(crate) mod service_tests {
         }
     }
 
-    /// The retained route evidence's provenance. Production reads it only
-    /// inside the adoption metadata, which keeps the retained evidence private.
+    /// The provenance of the route evidence the row retains, which adoption
+    /// selects with the current provenance and compares in `is_current`.
     fn retained_route_identity_provenance(
         db: &crate::db::Connection,
         sandbox_id: SandboxId,
-    ) -> Option<String> {
-        db.query_row(
-            "SELECT last_observed_route_identity_provenance FROM sandboxes WHERE id = ?1",
-            [sandbox_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap()
+    ) -> Option<crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance> {
+        crate::db::read::route_identity_adoption(db, sandbox_id)
+            .unwrap()
+            .retained_evidence()
+            .map(|evidence| evidence.provenance)
     }
 
     #[tokio::test]
@@ -3685,18 +3683,18 @@ pub(crate) mod service_tests {
             .unwrap();
 
         let db = service.db.lock().unwrap();
-        // Both provenance columns are read directly, not through `is_current`,
+        // Both provenances are read on their own, not through `is_current`,
         // the predicate adoption itself uses to skip its write.
         assert_eq!(
             (
                 crate::db::read::route_identity_adoption(&db, sandbox_id)
                     .unwrap()
                     .current_provenance,
-                retained_route_identity_provenance(&db, sandbox_id).as_deref(),
+                retained_route_identity_provenance(&db, sandbox_id),
             ),
             (
                 Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
-                Some("cluster_fenced"),
+                Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
             )
         );
         // The retained evidence is this identity's, with that provenance.
@@ -3744,18 +3742,18 @@ pub(crate) mod service_tests {
             .unwrap();
 
         let db = service.db.lock().unwrap();
-        // Both provenance columns are read directly, not through `is_current`,
+        // Both provenances are read on their own, not through `is_current`,
         // the predicate adoption itself uses to skip its write.
         assert_eq!(
             (
                 crate::db::read::route_identity_adoption(&db, sandbox_id)
                     .unwrap()
                     .current_provenance,
-                retained_route_identity_provenance(&db, sandbox_id).as_deref(),
+                retained_route_identity_provenance(&db, sandbox_id),
             ),
             (
                 Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
-                Some("cluster_fenced"),
+                Some(crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced),
             )
         );
         // The retained evidence is this identity's, with that provenance.
@@ -6200,28 +6198,22 @@ pub(crate) mod service_tests {
             crate::db::current_quarantine_reason_wire_value(&conn, &sandbox_id_string).unwrap(),
             Some("orphaned_sandbox_row_missing".to_string())
         );
-        let episode: (String, String, String) = conn
-            .query_row(
-                "SELECT current.next_action, history.action, history.reason_code
-                 FROM sandbox_quarantine_state AS current
-                 JOIN sandbox_quarantine_history AS history
-                   ON history.quarantine_id = current.quarantine_id
-                 WHERE current.sandbox_id = ?1",
-                crate::db::fixture::params![sandbox_id_string],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        let episode = crate::db::test_fixtures::quarantine_audit(&conn, sandbox_id).unwrap();
+        let entered = episode
+            .history
+            .first()
+            .expect("the episode records its entry");
         assert_eq!(
-            episode.0,
+            episode.next_action,
             SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
         );
         assert_eq!(
-            episode.1,
+            entered.action,
             SandboxQuarantineHistoryAction::EnteredQuarantine.as_str()
         );
         assert_eq!(
-            episode.2,
-            SandboxQuarantineReasonCode::OrphanedSandboxRowMissing.as_str()
+            entered.reason_code.as_deref(),
+            Some(SandboxQuarantineReasonCode::OrphanedSandboxRowMissing.as_str())
         );
     }
 
@@ -14297,14 +14289,15 @@ pub(crate) mod service_tests {
             assert_eq!(row.failure_reason.as_deref(), Some(reason), "{keeps_none}");
             assert_eq!(row.erase_safety(), safety, "{keeps_none}");
             if keeps_none {
-                let message: String = db
-                    .query_row(
-                        "SELECT reason_message FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-                        [&sandbox_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(message, cause, "the quarantine keeps the cause");
+                let message =
+                    crate::db::test_fixtures::quarantine_audit(&db, sandbox_id.parse().unwrap())
+                        .unwrap()
+                        .reason_message;
+                assert_eq!(
+                    message.as_deref(),
+                    Some(cause),
+                    "the quarantine keeps the cause"
+                );
             }
         }
     }
@@ -14387,18 +14380,15 @@ pub(crate) mod service_tests {
             let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
             assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
             assert_eq!(row.failure_reason.as_deref(), Some("publish failed"));
-            let quarantine: (String, String, String) = db
-                .query_row(
-                    "SELECT source, reason_code, next_action
-                       FROM sandbox_quarantine_state
-                      WHERE sandbox_id = ?1",
-                    [&sandbox_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap();
-            assert_eq!(quarantine.0, "sbx_manager");
-            assert_eq!(quarantine.1, "suspend_snapshot_publication_failed");
-            assert_eq!(quarantine.2, "requires_operator_attention");
+            let quarantine =
+                crate::db::test_fixtures::quarantine_audit(&db, sandbox_id.parse().unwrap())
+                    .unwrap();
+            assert_eq!(quarantine.source, "sbx_manager");
+            assert_eq!(
+                quarantine.reason_code,
+                "suspend_snapshot_publication_failed"
+            );
+            assert_eq!(quarantine.next_action, "requires_operator_attention");
         }
 
         let published =
@@ -16056,16 +16046,13 @@ pub(crate) mod service_tests {
             assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
             let reason = row.failure_reason.unwrap();
             assert!(!reason.contains(PAYLOAD), "{reason}");
-            let reason: String = service
-                .db
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT reason_message FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let reason = crate::db::test_fixtures::quarantine_audit(
+                &service.db.lock().unwrap(),
+                id.parse().unwrap(),
+            )
+            .expect("the recovery quarantined the sandbox")
+            .reason_message
+            .expect("the quarantine records a reason message");
             assert!(!reason.contains(PAYLOAD), "{reason}");
             let events = capture.events.lock().unwrap();
             assert!(!events.is_empty(), "must capture the quarantine event");
