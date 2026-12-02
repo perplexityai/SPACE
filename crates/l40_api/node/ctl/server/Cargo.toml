@@ -14,9 +14,9 @@ workspace = true
 default = []
 # `serve_firewall_wake_for_test`, for another crate's end-to-end test.
 test-support = ["pplx-space-node-ctl-store/test-support"]
-# `shutdown_events`, the shutdown order the binary-level handoff test reads.
-# Never enabled for release builds.
-test-hooks = ["dep:libc"]
+# `shutdown_events`, the shutdown order the binary-level handoff test reads,
+# and the test-only environment overrides. Never enabled for release builds.
+test-hooks = ["dep:libc", "pplx-space-test-hooks/test-hooks"]
 otel = [
     "pplx-space-observability/otel",
     "pplx-space-template-mgr-client/otel",
@@ -68,6 +68,7 @@ pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-model = { workspace = true }
+pplx-space-test-hooks = { workspace = true }
 pplx-space-uds-peer-auth = { workspace = true }
 pplx-space-unix-socket-bind = { workspace = true }
 prost-types = { workspace = true }
@@ -92,6 +93,7 @@ insta = { workspace = true }
 pplx-space-node-ctl-store = { workspace = true, features = ["test-support"] }
 pplx-space-sbx-mgr-client = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
+pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the facet

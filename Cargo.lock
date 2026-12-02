@@ -7431,6 +7431,7 @@ dependencies = [
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "prost-types",

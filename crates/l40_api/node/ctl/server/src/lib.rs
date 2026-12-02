@@ -717,6 +717,7 @@ pub async fn run(
     let mut firewall_rules = firewall_rules::Delivery::start(
         &pplx_space_env_vars::ProcessEnvironment,
         node_role,
+        &node_id,
         node_manager,
     );
     tracing::info!(
