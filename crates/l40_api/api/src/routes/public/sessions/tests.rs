@@ -619,12 +619,16 @@ mod not_running {
                 assert_not_running(sandbox_id, state, action, &answer);
             }
         }
-        // Every persisted session row, whatever its org, sandbox or expiry: no
-        // store read returns them all.
-        let sessions: i64 = sqlx::query_scalar(sql!("SELECT count(*) FROM data_plane_sessions"))
-            .fetch_one(&fixture.db.pool)
-            .await?;
-        assert_eq!(sessions, 0, "a refused command must not persist a session");
+        // Every persisted session row, whatever its org, sandbox or expiry:
+        // `list_live_sessions` filters by all three.
+        let sessions =
+            pplx_space_data_plane_session_store::test_support::stored_sessions(&fixture.db.pool)
+                .await?;
+        assert_eq!(
+            sessions.len(),
+            0,
+            "a refused command must not persist a session"
+        );
         Ok(())
     }
 

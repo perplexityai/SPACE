@@ -13,6 +13,14 @@ postgres = ["data_plane_org_revocation_epochs", "data_plane_sessions"]
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes `test_support::stored_sessions`, every stored session with its org,
+# actor and attach token, to other crates' test suites as a dev-dependency
+# feature: the api's route tests check who a session acts as, which no
+# production read returns. This crate's unit tests get it under `cfg(test)`.
+test-support = []
+
 [dependencies]
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "time", "tls-rustls-aws-lc-rs", "uuid"] }
