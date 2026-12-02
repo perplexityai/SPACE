@@ -1,6 +1,9 @@
 name: DHCP fuzz CI
 
 on:
+  pull_request_target:
+    paths:
+      - crates/l20_domain/net/common/src/slot_dhcp.rs
   pull_request:
     paths:
       - Cargo.toml
