@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::metrics::operations::ClaimAttempt;
+use pplx_space_credmgr_client::STORAGE_SESSION_TTL_SECONDS;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_public_api::{
@@ -16,6 +17,7 @@ use pplx_space_public_operation_store as operation_store;
 use pplx_space_public_operation_store::operations::{ClaimedPublicOperationRow, JoinableOperation};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
+use pplx_space_snapshot_store::orphan_locations;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -2783,6 +2785,16 @@ async fn gc_expired(
         .await?;
     }
 
+    let horizon = Duration::from_secs(u64::from(STORAGE_SESSION_TTL_SECONDS));
+    for (id, org_id, uri) in
+        operation_store::operations::expired_archive_cleanups(&mut tx, horizon, max_records).await?
+    {
+        if orphan_locations::adopt(&mut tx, id, &uri, org_id).await? {
+            operation_store::operations::clear_archive_cleanup(&mut tx, id).await?;
+        } else {
+            tracing::warn!(operation_id = %id, "archive cleanup destination conflicts with an existing location");
+        }
+    }
     let operation_ids = operation_store::operations::due_for_gc(&mut tx, max_records).await?;
 
     let idempotency_rows =

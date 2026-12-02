@@ -25,6 +25,40 @@ pub struct OrphanLocation {
     pub has_encrypted_fields: bool,
 }
 
+/// Hand off a destination or confirm its existing orphan without resetting its age.
+/// Call in the transaction consuming the cleanup intent.
+pub async fn adopt<C>(tx: &mut C, id: Uuid, uri: &str, org_id: Uuid) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let inserted = sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations
+             (id, storage_connection_string, org_id, orphaned_at)
+         VALUES ($1, $2, $3, NOW()) ON CONFLICT (id) DO NOTHING"
+    ))
+    .bind(id)
+    .bind(uri)
+    .bind(org_id)
+    .execute((&mut *tx).into_sqlx())
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
+        "SELECT id FROM snapshot_storage_locations
+          WHERE id = $1 AND storage_connection_string = $2 AND org_id = $3
+            AND snapshot_id IS NULL AND orphaned_at IS NOT NULL
+          FOR UPDATE"
+    ))
+    .bind(id)
+    .bind(uri)
+    .bind(org_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?
+    .is_some())
+}
+
 /// Up to `limit` orphan locations with ids above `after`, in id order. With
 /// `min_age`, only those orphaned longer ago than that by the database clock.
 pub async fn page(

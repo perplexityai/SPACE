@@ -375,7 +375,9 @@ async fn cold_snapshot_write_requires_the_matching_active_archive_operation() ->
         };
         sqlx::query(sql!(
             "UPDATE public_operations
-                SET state = $2, kind = $3, target_id = $4, org_id = $5, payload_json = $6
+                SET state = $2, kind = $3, target_id = $4, org_id = $5,
+                    payload_json = $6::jsonb || jsonb_build_object(
+                        'copy_issued', jsonb_build_object('not_after', NOW() + INTERVAL '1 hour'))
               WHERE operation_id = $1"
         ))
         .bind(operation)
@@ -457,6 +459,37 @@ async fn cold_snapshot_write_requires_the_matching_active_archive_operation() ->
         );
     }
 
+    for deadline in [
+        None,
+        Some("2026-02-30T00:00:00Z"),
+        Some("2000-01-01T00:00:00Z"),
+    ] {
+        sqlx::query(sql!(
+            "UPDATE public_operations SET payload_json = (payload_json - 'copy_issued') ||
+                CASE WHEN $2::text IS NULL THEN '{}'::jsonb ELSE
+                    jsonb_build_object('copy_issued', jsonb_build_object('not_after', $2)) END
+              WHERE operation_id = $1"
+        ))
+        .bind(operation)
+        .bind(deadline)
+        .execute(&db.pool)
+        .await?;
+        assert!(
+            matches!(
+                authorize_exchange(&store, &attributed, exact.clone()).await,
+                Err(crate::storage_exchange::StorageExchangeError::UnauthorizedResource)
+            ),
+            "archive grant was not refused cleanly for deadline {deadline:?}"
+        );
+    }
+    sqlx::query(sql!(
+        "UPDATE public_operations SET payload_json = jsonb_set(
+             payload_json, '{copy_issued,not_after}', to_jsonb(NOW() + INTERVAL '1 hour'))
+         WHERE operation_id = $1"
+    ))
+    .bind(operation)
+    .execute(&db.pool)
+    .await?;
     set_snapshot_base_uri(&db, "s3://example-snapshots/elsewhere?region=us-east-1").await?;
     for denied in [
         exact.clone(),

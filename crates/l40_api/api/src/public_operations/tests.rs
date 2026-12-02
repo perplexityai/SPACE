@@ -2073,6 +2073,150 @@ async fn admin_operations_name_the_actor_by_email() -> TestResult {
 }
 
 #[tokio::test]
+async fn archive_cleanup_gc_hands_off_only_after_the_credential_horizon() -> TestResult {
+    Box::pin(archive_cleanup_gc_cases()).await
+}
+
+async fn archive_cleanup_gc_cases() -> TestResult {
+    use pplx_space_artifact_model::StorageUri;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let org_id = SEED_ORG_ID;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let [failed, succeeded, malformed, conflict, ordinary] =
+        std::array::from_fn(|_| Uuid::now_v7());
+    let sandbox = SandboxId::new();
+    seed_sandbox(
+        &db.pool,
+        sandbox,
+        UserId::from_uuid(SEED_USER_ID),
+        OrgId::from_uuid(org_id),
+        "suspended",
+    )
+    .await?;
+    let base = StorageUri::parse("s3://example-snapshots/tenant?region=us-east-1")?;
+    let uri = |id: Uuid| {
+        base.cold_snapshot_destination(&id.to_string(), &sandbox.to_string(), &id.to_string())
+            .to_string()
+    };
+    let destination = uri(failed);
+    let past_horizon = f64::from(STORAGE_SESSION_TTL_SECONDS) + 1.0;
+    let insert = |id, kind, state, age: Option<f64>| {
+        sqlx::query(sql!(
+            "INSERT INTO public_operations
+                (operation_id, org_id, kind, state, gc_after, payload_json)
+             VALUES ($1, $2, $3, $4, NOW(), jsonb_build_object(
+                'destination_uri', $5::text, 'copy_issued', jsonb_build_object(
+                     'not_after', COALESCE(to_jsonb(NOW() - make_interval(secs => $6)),
+                                          to_jsonb('2026-02-30T00:00:00Z'::text)))))"
+        ))
+        .bind(id)
+        .bind(org_id)
+        .bind(kind)
+        .bind(state)
+        .bind(uri(id))
+        .bind(age)
+        .execute(&db.pool)
+    };
+    insert(failed, "archive_sandbox", "failed", Some(1.0)).await?;
+    insert(malformed, "archive_sandbox", "failed", None).await?;
+    insert(ordinary, "wake_sandbox", "succeeded", None).await?;
+    for (id, state) in [(succeeded, "succeeded"), (conflict, "failed")] {
+        insert(id, "archive_sandbox", state, Some(past_horizon)).await?;
+        sqlx::query(sql!(
+            "WITH snapshot AS (
+                 INSERT INTO snapshots (id, sandbox_id, type, state, org_id, timestamp)
+                 VALUES ($1, $2, 'full', 'ready', $3, NOW()) RETURNING id
+             )
+             INSERT INTO snapshot_storage_locations
+                 (id, snapshot_id, storage_connection_string, org_id)
+             SELECT id, id, $4, $3 FROM snapshot"
+        ))
+        .bind(id)
+        .bind(sandbox)
+        .bind(org_id)
+        .bind(uri(id))
+        .execute(&db.pool)
+        .await?;
+    }
+    let gc = || {
+        store.gc_expired(PublicOperationGcRequest {
+            max_records: 100,
+            payload_scrub_rules: &[],
+        })
+    };
+    let orphans = || {
+        sqlx::query_as::<_, (Uuid, String, Uuid, OffsetDateTime)>(sql!(
+            "SELECT id, storage_connection_string, org_id, orphaned_at
+               FROM snapshot_storage_locations
+              WHERE snapshot_id IS NULL AND orphaned_at IS NOT NULL"
+        ))
+        .fetch_all(&db.pool)
+    };
+    let intent = |id| {
+        sqlx::query_scalar::<_, String>(sql!(
+        "SELECT payload_json ->> 'destination_uri' FROM public_operations WHERE operation_id = $1"
+    )).bind(id).fetch_optional(&db.pool)
+    };
+    assert_eq!(
+        gc().await?.operations_deleted,
+        2,
+        "collect ordinary and success only"
+    );
+    assert!(orphans().await?.is_empty());
+    assert_eq!(intent(failed).await?.as_deref(), Some(destination.as_str()));
+    assert!(intent(ordinary).await?.is_none());
+
+    sqlx::query(sql!(
+        "UPDATE public_operations SET payload_json = jsonb_set(
+             payload_json, '{copy_issued,not_after}',
+             to_jsonb(NOW() - make_interval(secs => $2))), gc_after = NOW() + INTERVAL '1 hour'
+         WHERE operation_id = $1"
+    ))
+    .bind(failed)
+    .bind(past_horizon)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(gc().await?, PublicOperationGcReport::default());
+    assert!(orphans().await?.is_empty(), "not yet due for row GC");
+    sqlx::query(sql!(
+        "UPDATE public_operations SET gc_after = NOW() WHERE operation_id = $1"
+    ))
+    .bind(failed)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(gc().await?.operations_deleted, 1, "handoff releases GC");
+    let adopted = orphans().await?;
+    let [(id, adopted_uri, adopted_org, _)] = adopted.as_slice() else {
+        return Err("expected one orphan".into());
+    };
+    assert_eq!(
+        (*id, adopted_uri.as_str(), *adopted_org),
+        (failed, destination.as_str(), org_id)
+    );
+    // Replay the intent while the first handoff's orphan still exists.
+    insert(failed, "archive_sandbox", "failed", Some(past_horizon)).await?;
+    assert_eq!(gc().await?.operations_deleted, 1);
+    assert_eq!(gc().await?, PublicOperationGcReport::default());
+    assert_eq!(orphans().await?, adopted);
+    for id in [malformed, conflict] {
+        assert_eq!(intent(id).await?, Some(uri(id)));
+    }
+    for id in [succeeded, conflict] {
+        let attached: (Uuid, String) = sqlx::query_as(sql!(
+            "SELECT snapshot_id, storage_connection_string FROM snapshot_storage_locations
+             WHERE id = $1 AND orphaned_at IS NULL"
+        ))
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(attached, (id, uri(id)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

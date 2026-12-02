@@ -540,7 +540,11 @@ pub async fn active_archive_snapshot_destination(
                AND target_type = 'sandbox'
                AND target_id IN ($4, 'sbx_' || $4)
                AND state IN ('queued', 'running')
-               AND payload_json ->> 'source_snapshot_id' = $5"
+               AND payload_json ->> 'source_snapshot_id' = $5
+               AND CASE WHEN pg_input_is_valid(payload_json -> 'copy_issued' ->> 'not_after', 'timestamptz')
+                          AND payload_json -> 'copy_issued' ->> 'not_after' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                        THEN (payload_json -> 'copy_issued' ->> 'not_after')::timestamptz
+                   END > NOW()"
     ))
     .bind(operation_id)
     .bind(org_id)
@@ -1682,6 +1686,42 @@ pub async fn scrub_finished_payload_path(
     .await?
     .rows_affected();
     Ok(scrubbed)
+}
+
+/// Lock due, unsuccessful archive cleanup intents once issued credentials have aged out.
+pub async fn expired_archive_cleanups(
+    tx: impl Executor<'_>,
+    horizon: Duration,
+    limit: i64,
+) -> Result<Vec<(Uuid, Uuid, String)>, DbError> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT operation_id, org_id, payload_json ->> 'destination_uri'
+           FROM public_operations
+          WHERE kind = 'archive_sandbox' AND state IN ('failed', 'canceled', 'expired')
+            AND gc_after <= NOW()
+            AND payload_json ? 'copy_issued' AND payload_json ->> 'destination_uri' IS NOT NULL
+            AND CASE WHEN pg_input_is_valid(payload_json -> 'copy_issued' ->> 'not_after', 'timestamptz')
+                       AND payload_json -> 'copy_issued' ->> 'not_after' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                     THEN (payload_json -> 'copy_issued' ->> 'not_after')::timestamptz
+                END < NOW() - make_interval(secs => $1)
+          ORDER BY gc_after, operation_id LIMIT $2 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(horizon.as_secs_f64())
+    .bind(limit)
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
+/// Clear the intent on an archive locked by `expired_archive_cleanups`, after adoption.
+pub async fn clear_archive_cleanup(tx: impl Executor<'_>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "UPDATE public_operations SET payload_json = payload_json - 'destination_uri'
+          WHERE operation_id = $1"
+    ))
+    .bind(id)
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
 }
 
 /// Up to `limit` finished operations past their `gc_after` by the database
