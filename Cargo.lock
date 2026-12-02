@@ -5206,6 +5206,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-aws-imds"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "reqwest 0.13.5",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-bearer-token"
 version = "0.8.2"
 dependencies = [
@@ -7457,6 +7466,7 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-artifact-model",
  "pplx-space-atomic-file",
+ "pplx-space-aws-imds",
  "pplx-space-btrfs",
  "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
@@ -7509,7 +7519,6 @@ dependencies = [
  "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
- "reqwest 0.13.5",
  "rstest",
  "rusqlite",
  "rustix",

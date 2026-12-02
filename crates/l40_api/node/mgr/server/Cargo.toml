@@ -37,7 +37,6 @@ pplx-space-template-model = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "process"] }
 nix = { workspace = true, features = ["dir", "fs", "mount", "sched", "process", "resource", "user"] }
 socket2 = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -55,6 +54,7 @@ zeroize = { workspace = true }
 
 # internal
 pplx-space-accounts = { workspace = true }
+pplx-space-aws-imds = { workspace = true }
 pplx-space-atomic-file = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-node-mgr-store = { workspace = true }
