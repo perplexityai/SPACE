@@ -6,11 +6,15 @@
 //! verification, it locks the control row before the rollout row, then adopts
 //! the revision, finishes the rollout and releases the slot in one transaction.
 //!
-//! Firewall writers lock the `firewall_rules_control` row first. An
-//! enrollment writer must lock it `FOR SHARE` or stronger, so a node is
-//! either in a start's targets or enrolled after the start commits. A start
-//! locks no existing header or item, and leasing, renewal and the operator
-//! verbs never take the control row, so none waits on a start in a cycle.
+//! Firewall writers lock the `firewall_rules_control` row first, and a start
+//! reads its targets after it. A per-node enrollment writer, if one is
+//! added, must lock it `FOR SHARE` or stronger, so a node is either in a
+//! start's targets or enrolled after the start commits.
+//! `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` has no writer: a worker that
+//! registers while a start runs is a target only if its registration
+//! committed before the start read them. A start locks no existing header or
+//! item, and leasing, renewal and the operator verbs never take the control
+//! row, so none waits on a start in a cycle.
 //!
 //! A lost response is an unknown outcome: there's no receipt or retry, and a
 //! repeated start is refused by the slot while the first is unfinished.
@@ -18,7 +22,7 @@
 use std::fmt;
 
 use pplx_space_accounts::{NodeId, UserId};
-use pplx_space_firewall_rules_model::{FirewallRuleRevision, RuleRevisionDiff, diff};
+use pplx_space_firewall_rules_model::{Enrollment, FirewallRuleRevision, RuleRevisionDiff, diff};
 use pplx_space_firewall_rules_protocol::{DecodeError, decode_revision, encode_revision};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::HeaderPhase;
@@ -116,6 +120,9 @@ pub enum StartError {
     SlotTaken,
     #[error("node {0} can't enforce the candidate firewall revision")]
     Unqualified(NodeId),
+    /// A rollout without targets would hold the only slot for good.
+    #[error("there is no live Kubernetes worker to target")]
+    NoLiveWorkers,
     #[error(
         "starting a firewall rules rollout is disabled: no enrollment predicate or target \
          qualification is approved"
@@ -156,9 +163,8 @@ trait Targets {
     -> Result<(), StartError>;
 }
 
-/// Production's targets until an enrollment predicate and a qualification
-/// contract are approved: refused, with no fallback, before anything is
-/// written.
+/// The targets with the enrollment switch off: refused, with no fallback,
+/// before anything is written.
 struct Unapproved;
 
 impl Targets for Unapproved {
@@ -172,6 +178,28 @@ impl Targets for Unapproved {
     }
 }
 
+/// Every live Kubernetes worker, offline ones included: an offline target
+/// holds the rollout's slot until it proves, and otherwise only an abort,
+/// which no verb offers yet, frees it.
+struct EveryLiveWorker;
+
+impl Targets for EveryLiveWorker {
+    async fn enrolled(&mut self, tx: &mut Tx<'_>) -> Result<Vec<NodeId>, StartError> {
+        let workers = pplx_space_node_registration_store::live_workers(&mut *tx).await?;
+        if workers.is_empty() {
+            return Err(StartError::NoLiveWorkers);
+        }
+        Ok(workers)
+    }
+
+    /// Every worker qualifies. The switch is Kind-only, for test rollouts
+    /// whose candidate the operator chooses; enrollment outside Kind needs a
+    /// qualification contract first.
+    fn qualify(&self, _: &FirewallRuleRevision, _: &[NodeId]) -> Result<(), StartError> {
+        Ok(())
+    }
+}
+
 /// Start rolling `start.revision` out as a canary, if the adopted default is
 /// `start.expected_adopted` and no rollout is unfinished. Commits before it
 /// returns; on any error nothing is written. Opens a transaction on `db`.
@@ -182,8 +210,18 @@ impl Targets for Unapproved {
 /// after the lock would miss what the lock's previous holder committed: the
 /// slot check could miss a rollout it started, and the targets a node it
 /// enrolled.
-pub async fn start_rollout(db: &Db, start: &StartRollout) -> Result<StartedRollout, StartError> {
-    start_with(db, start, &mut Unapproved).await
+///
+/// The targets are every live Kubernetes worker while `enrollment` enrolls
+/// them; otherwise every start is [`StartError::NotEnabled`].
+pub async fn start_rollout(
+    db: &Db,
+    start: &StartRollout,
+    enrollment: Enrollment,
+) -> Result<StartedRollout, StartError> {
+    match enrollment {
+        Enrollment::Unapproved => start_with(db, start, &mut Unapproved).await,
+        Enrollment::EveryWorker => start_with(db, start, &mut EveryLiveWorker).await,
+    }
 }
 
 async fn start_with(

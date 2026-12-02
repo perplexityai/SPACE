@@ -98,6 +98,9 @@ pub struct AppState {
     /// drop. Read from the same switch the cluster controller's executor
     /// reads; see [`crate::controllers::sandbox::memory_drop`].
     pub memory_drop_enabled: bool,
+    /// Which workers `POST /firewall-rollouts` targets
+    /// (`SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`, read once at startup).
+    pub firewall_enrollment: pplx_space_firewall_rules_model::Enrollment,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -300,6 +303,7 @@ impl AppState {
                 .as_deref(),
         )
         .map_err(AppStateError::DrainV2MaxEvacuatingNodes)?;
+        let firewall_enrollment = pplx_space_firewall_rules_model::Enrollment::from_env();
         Ok(Self {
             pool,
             credentials_pool,
@@ -329,6 +333,7 @@ impl AppState {
                 crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
                 false,
             ),
+            firewall_enrollment,
         })
     }
 

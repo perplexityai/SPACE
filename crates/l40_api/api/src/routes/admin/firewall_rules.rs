@@ -170,7 +170,7 @@ pub(super) async fn start_rollout(
         revision,
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    match store::start_rollout(&state.pool, &start).await {
+    match store::start_rollout(&state.pool, &start, state.firewall_enrollment).await {
         Ok(started) => (StatusCode::CREATED, Json(started_response(started))).into_response(),
         Err(error) => start_error(error),
     }
@@ -196,7 +196,10 @@ fn start_error(error: StartError) -> Response {
             let body = json!({ "error": error.to_string(), "rollout_id": id.0 });
             (StatusCode::CONFLICT, Json(body)).into_response()
         }
-        error @ (StartError::SlotTaken | StartError::Unqualified(_) | StartError::NotEnabled) => {
+        error @ (StartError::SlotTaken
+        | StartError::Unqualified(_)
+        | StartError::NoLiveWorkers
+        | StartError::NotEnabled) => {
             api_error(StatusCode::CONFLICT, error.to_string()).into_response()
         }
         StartError::Stored(error) => stored_state_error(error, |err| db_error(err).into_response()),

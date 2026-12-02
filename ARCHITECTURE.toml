@@ -508,6 +508,7 @@ pplx-space-node-registration-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-direct-coordinator",
+  "pplx-space-firewall-rules-store",
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-lifecycle",
   "pplx-space-substrate-direct",

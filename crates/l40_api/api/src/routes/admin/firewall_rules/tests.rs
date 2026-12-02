@@ -1,8 +1,8 @@
 //! Route tests against Postgres, through the admin router's real auth and
-//! audit middleware, and unit tests of the responses the store can't give in
-//! production. The decoder's rejection tables (protocol crate) and the store's
-//! start tests cover the rest: unsupported schemas, rules, and writing nothing
-//! on a refusal.
+//! audit middleware, and unit tests of the responses no route test reaches.
+//! The decoder's rejection tables (protocol crate) and the store's start
+//! tests cover the rest: unsupported schemas, rules, and writing nothing on a
+//! refusal.
 
 use axum::http::Method;
 use pplx_space_accounts::NodeId;
@@ -230,6 +230,53 @@ async fn a_valid_push_reaches_the_store_and_keeps_its_refusals() -> TestResult {
     Ok(())
 }
 
+/// Catches the startup read of the enrollment switch dropped, a push that
+/// doesn't hand it to the store, and a push with no live worker not refused
+/// as a 409.
+#[tokio::test(flavor = "current_thread")]
+async fn an_enabled_push_starts() -> TestResult {
+    // The child process builds the router from its environment.
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_K8S_CONTROL_PLANE",
+            Some(std::ffi::OsStr::new("false")),
+        ),
+        (
+            pplx_space_firewall_rules_model::Enrollment::ENV,
+            Some(std::ffi::OsStr::new("true")),
+        ),
+    ]) {
+        return Ok(());
+    }
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    let (status, body) = post(&h, push("null", EMPTY)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": StartError::NoLiveWorkers.to_string()})
+    );
+    let mut conn = h.db.pool.acquire().await?;
+    let registration = pplx_space_node_registration_store::K8sNodeRegistration {
+        node_id: NodeId::new(),
+        name: "worker-a",
+        uid: "uid-a",
+        role: pplx_space_node_model::NodeRole::Worker,
+        address: None,
+        state: "ready",
+        manage_state: true,
+        instance_id: None,
+    };
+    assert!(
+        pplx_space_node_registration_store::register_k8s_node(&mut *conn, registration, |_| {})
+            .await?
+    );
+    let (status, body) = post(&h, push("null", EMPTY)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Ok(())
+}
+
 /// A revision of rules each dropping one TCP destination port.
 fn revision(rules: &[(&str, u16)]) -> FirewallRuleRevision {
     let rules: Vec<_> = rules
@@ -298,8 +345,7 @@ fn a_started_rollout_keeps_its_review() -> TestResult {
     Ok(())
 }
 
-/// Catches the refusals production can't reach yet sharing a message or
-/// status.
+/// Catches the refusals no route test reaches sharing a message or status.
 #[tokio::test(flavor = "current_thread")]
 async fn unreachable_refusals_stay_distinct() -> TestResult {
     async fn answer(error: StartError) -> TestResult<(StatusCode, Value)> {

@@ -6,8 +6,11 @@ use pplx_space_db_test_fixtures::{
     SEED_USER_ID, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_firewall_rules_model::{
-    FirewallRuleRevision, Match, Name, PayloadHeader, Read, Rule, RuleId, Value, diff,
+    Enrollment, FirewallRuleRevision, Match, Name, PayloadHeader, Read, Rule, RuleId, Value, diff,
 };
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -308,7 +311,7 @@ async fn a_start_matches_exactly_the_expected_default() -> TestResult {
         revision: candidate.clone(),
         expected_adopted: AdoptedRevision::NoRevision,
     };
-    let refused = start_rollout(&Db::from(pool.clone()), &production).await;
+    let refused = start_rollout(&Db::from(pool.clone()), &production, Enrollment::Unapproved).await;
     assert!(
         matches!(refused, Err(StartError::NotEnabled)),
         "{refused:?}"
@@ -624,7 +627,7 @@ async fn a_reason_the_schema_refuses_is_invalid_before_anything_else() -> TestRe
     };
     let longest = "é".repeat(REASON_MAX_CHARS);
     for reason in [String::new(), format!("{longest}é"), "a\0b".to_owned()] {
-        let refused = start_rollout(&db, &start(reason)).await;
+        let refused = start_rollout(&db, &start(reason), Enrollment::Unapproved).await;
         assert!(
             matches!(refused, Err(StartError::InvalidReason)),
             "{refused:?}"
@@ -632,5 +635,69 @@ async fn a_reason_the_schema_refuses_is_invalid_before_anything_else() -> TestRe
     }
     // The schema stores the longest reason.
     start_with(&db, &start(longest), &mut Fixture::default()).await?;
+    Ok(())
+}
+
+/// A Kubernetes registration of `role` in `state`, with no status, so it's
+/// offline.
+async fn register(pool: &PgPool, role: NodeRole, state: &str) -> TestResult<NodeId> {
+    let node = NodeId::new();
+    let name = format!("node-{}", node.as_uuid().simple());
+    let mut conn = pool.acquire().await?;
+    let registration = K8sNodeRegistration {
+        node_id: node,
+        name: &name,
+        uid: &name,
+        role,
+        address: None,
+        state,
+        manage_state: true,
+        instance_id: None,
+    };
+    assert!(register_k8s_node(&mut *conn, registration, |_| {}).await?);
+    Ok(node)
+}
+
+/// Catches a builder, a deleted registration or a worker row with no
+/// Kubernetes registration targeted (none can ever fetch, so the rollout
+/// would never complete), a start with no target written or refused as
+/// another 409, and an offline worker or one with no state left out.
+#[tokio::test(flavor = "current_thread")]
+async fn every_live_worker_is_a_target() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let db = Db::from(pool.clone());
+    register(pool, NodeRole::Builder, "ready").await?;
+    register(pool, NodeRole::Worker, "deleted").await?;
+    pplx_space_db_test_fixtures::insert_ready_worker_node(pool, NodeId::new()).await?;
+    let start = StartRollout {
+        actor: UserId::from_uuid(SEED_USER_ID),
+        reason: REASON.to_owned(),
+        revision: revision(&[dns()]),
+        expected_adopted: AdoptedRevision::NoRevision,
+    };
+    let before = state(pool).await?;
+    let refused = start_rollout(&db, &start, Enrollment::EveryWorker).await;
+    assert!(
+        matches!(refused, Err(StartError::NoLiveWorkers)),
+        "{refused:?}"
+    );
+    assert_eq!(state(pool).await?, before);
+
+    let offline = register(pool, NodeRole::Worker, "ready").await?;
+    let online = register(pool, NodeRole::Worker, "ready").await?;
+    upsert_snapshot(pool, online, SnapshotSeed::default()).await?;
+    let stateless = register(pool, NodeRole::Worker, "ready").await?;
+    sqlx::query(sql!("UPDATE nodes SET state = NULL WHERE id = $1"))
+        .bind(stateless)
+        .execute(pool)
+        .await?;
+    let started = start_rollout(&db, &start, Enrollment::EveryWorker).await?;
+    assert_eq!(
+        targets_of(pool, started.rollout_id).await?,
+        sorted(vec![offline, online, stateless])
+    );
     Ok(())
 }
