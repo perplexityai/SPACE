@@ -3,10 +3,11 @@
 //! it: execution bindings and activations, [`SubstrateError`], execution
 //! fences, capabilities and the node-api client. It also holds the
 //! request-scoped state substrate work reads across detached tasks
-//! ([`wake_trace`], [`retry_deferral`]), the per-client live cap's reservation
-//! handles ([`client_live_cap`]), the `Retry-After` hints substrate refusals
-//! carry ([`retry_after`]), and [`ControllerError`], the error substrate
-//! callers answer with.
+//! ([`wake_trace`], [`retry_deferral`]), the mark a Native data-plane request
+//! puts on its own task ([`native_access`]), the per-client live cap's
+//! reservation handles ([`client_live_cap`]), the `Retry-After` hints substrate
+//! refusals carry ([`retry_after`]), and [`ControllerError`], the error
+//! substrate callers answer with.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -63,6 +64,7 @@ pub mod controller_error;
 pub mod environment_placement;
 pub mod metrics;
 pub mod models;
+pub mod native_access;
 #[cfg(feature = "kubernetes")]
 pub mod node_group_placement;
 pub mod retry_after;

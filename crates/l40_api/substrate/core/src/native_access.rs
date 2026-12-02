@@ -13,14 +13,13 @@ tokio::task_local! {
 }
 
 /// Run `work` as part of a Native public data-plane request.
-pub(crate) fn scope<F: Future>(work: F) -> impl Future<Output = F::Output> {
+pub fn scope<F: Future>(work: F) -> impl Future<Output = F::Output> {
     NATIVE_DATA_PLANE.scope((), work)
 }
 
 /// Whether the current task is running a Native public data-plane request.
 // Only the Kubernetes substrate reads it.
-#[cfg_attr(not(feature = "kubernetes"), allow(dead_code))]
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     NATIVE_DATA_PLANE.try_with(|_| ()).is_ok()
 }
 

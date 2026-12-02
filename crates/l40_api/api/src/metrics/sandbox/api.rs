@@ -1,17 +1,18 @@
-use pplx_space_sandbox_model::SandboxId;
-
 use std::time::Instant;
 
 use pplx_space_metrics_emit::{
     counter, distribution, elapsed_ms, metric_vocabulary, tag, timing_ms,
 };
 use pplx_space_sandbox_metrics::admission::AdmissionDecision;
-
-use super::sandbox_tags;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_substrate::metrics::sandbox::api::api_identity_tags;
+use pplx_space_substrate::metrics::sandbox::sandbox_tags;
 
 pub use pplx_space_substrate::metrics::sandbox::api::{
-    ClientClass, ClientIdTag, ParseClientClassError, SandboxApiMetricIdentity, SandboxApiSurface,
-    request_client_id, scope_request_client_id,
+    ApiStep, ApiStepError, ClientClass, ClientIdTag, CreateStep, ParseClientClassError,
+    SandboxApiMetricIdentity, SandboxApiSurface, api_step_error, api_step_latency,
+    create_step_error, create_step_latency, lifecycle_error, request_client_id,
+    scope_request_client_id,
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -534,86 +535,6 @@ pub fn route_outcome(
     }
 }
 
-pub struct ApiStep<'a> {
-    /// Caller-facing operation and surface, such as `create/native` or
-    /// `resume/ecw`.
-    pub identity: SandboxApiMetricIdentity,
-    pub backend: &'a str,
-    pub template: Option<&'a str>,
-    /// Stable step name within the operation.
-    pub step: &'a str,
-    pub result: &'a str,
-    pub started_at: Instant,
-    /// Optional lifecycle phase only when a single operation metric spans more
-    /// than one lifecycle phase. Do not repeat `operation` here.
-    pub phase: Option<&'a str>,
-    /// Optional sub-phase for wait loops such as command probes.
-    pub wait_phase: Option<&'a str>,
-    /// Optional origin of the state being waited on.
-    pub since: Option<&'a str>,
-}
-
-pub struct ApiStepError<'a> {
-    pub identity: SandboxApiMetricIdentity,
-    pub backend: &'a str,
-    pub template: Option<&'a str>,
-    pub step: &'a str,
-    pub reason: &'a str,
-    pub phase: Option<&'a str>,
-    pub wait_phase: Option<&'a str>,
-    pub grpc_code: Option<&'a str>,
-}
-
-pub struct CreateStep<'a> {
-    pub identity: SandboxApiMetricIdentity,
-    pub backend: &'a str,
-    pub template: Option<&'a str>,
-    pub step: &'a str,
-    pub result: &'a str,
-    pub started_at: Instant,
-    pub phase: Option<&'a str>,
-}
-
-pub fn api_step_latency(_sandbox_id: SandboxId, sample: ApiStep<'_>) {
-    let tags = api_step_tags(
-        sample.identity,
-        sample.backend,
-        sample.template,
-        sample.result,
-        sample.step,
-        StepTagOptions {
-            phase: sample.phase,
-            wait_phase: sample.wait_phase,
-            since: sample.since,
-        },
-    );
-    timing_ms(
-        "sandbox.api.step.latency_ms",
-        elapsed_ms(sample.started_at),
-        &tags,
-    );
-}
-
-pub fn api_step_error(_sandbox_id: SandboxId, sample: ApiStepError<'_>) {
-    let mut tags = api_step_tags(
-        sample.identity,
-        sample.backend,
-        sample.template,
-        "error",
-        sample.step,
-        StepTagOptions {
-            phase: sample.phase,
-            wait_phase: sample.wait_phase,
-            since: None,
-        },
-    );
-    tags.push(tag("reason", sample.reason));
-    if let Some(grpc_code) = sample.grpc_code {
-        tags.push(tag("grpc_code", grpc_code));
-    }
-    counter("sandbox.api.error", 1, &tags);
-}
-
 /// One sandbox returned successfully from a warm or cold create, including
 /// accepted creates whose guest readiness is still pending.
 pub fn sandbox_created(tls_interception_on: bool) {
@@ -715,47 +636,6 @@ pub fn requested_size(sample: RequestedSize<'_>) {
         "sandbox.api.requested.memory_bytes",
         (u64::from(compute.memory_mib) * BYTES_PER_MIB) as f64,
         &tags,
-    );
-}
-
-pub fn create_step_latency(sandbox_id: SandboxId, sample: CreateStep<'_>) {
-    api_step_latency(
-        sandbox_id,
-        ApiStep {
-            identity: sample.identity,
-            backend: sample.backend,
-            template: sample.template,
-            step: sample.step,
-            result: sample.result,
-            started_at: sample.started_at,
-            phase: sample.phase,
-            wait_phase: None,
-            since: None,
-        },
-    );
-}
-
-pub fn create_step_error(
-    sandbox_id: SandboxId,
-    identity: SandboxApiMetricIdentity,
-    backend: &str,
-    template: Option<&str>,
-    step: &str,
-    reason: &str,
-    phase: Option<&str>,
-) {
-    api_step_error(
-        sandbox_id,
-        ApiStepError {
-            identity,
-            backend,
-            template,
-            step,
-            reason,
-            phase,
-            wait_phase: None,
-            grpc_code: None,
-        },
     );
 }
 
@@ -941,67 +821,6 @@ pub fn k8s_blocking_delete_latency(
         elapsed_ms(started_at),
         &tags,
     );
-}
-
-pub fn lifecycle_error(_sandbox_id: SandboxId, identity: SandboxApiMetricIdentity, reason: &str) {
-    let mut tags = sandbox_tags_with_identity(identity, "fc", None, "error");
-    tags.push(tag("reason", reason));
-    counter("sandbox.api.error", 1, &tags);
-}
-
-struct StepTagOptions<'a> {
-    phase: Option<&'a str>,
-    wait_phase: Option<&'a str>,
-    since: Option<&'a str>,
-}
-
-fn api_step_tags(
-    identity: SandboxApiMetricIdentity,
-    backend: &str,
-    template: Option<&str>,
-    result: &str,
-    step: &str,
-    options: StepTagOptions<'_>,
-) -> Vec<String> {
-    let mut tags = sandbox_tags_with_identity(identity, backend, template, result);
-    tags.push(tag("step", step));
-    if let Some(phase) = options.phase {
-        tags.push(tag("phase", phase));
-    }
-    if let Some(wait_phase) = options.wait_phase {
-        tags.push(tag("wait_phase", wait_phase));
-    }
-    if let Some(since) = options.since {
-        tags.push(tag("since", since));
-    }
-    tags
-}
-
-fn sandbox_tags_with_identity(
-    identity: SandboxApiMetricIdentity,
-    backend: &str,
-    template: Option<&str>,
-    result: &str,
-) -> Vec<String> {
-    let mut tags = api_identity_tags(identity);
-    tags.extend(sandbox_tags(backend, template, result));
-    tags
-}
-
-fn api_identity_tags(identity: SandboxApiMetricIdentity) -> Vec<String> {
-    vec![
-        tag("op", identity.op),
-        tag("surface", identity.surface.as_str()),
-        tag("client_id", identity_client_id(identity).as_str()),
-    ]
-}
-
-fn identity_client_id(identity: SandboxApiMetricIdentity) -> ClientIdTag {
-    if identity.client_id == ClientIdTag::UNKNOWN {
-        request_client_id()
-    } else {
-        identity.client_id
-    }
 }
 
 fn dormant_activation_age_bucket(idle_age_secs: u64) -> Option<DormantActivationAgeBucket> {

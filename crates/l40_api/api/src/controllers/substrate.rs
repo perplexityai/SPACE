@@ -1,7 +1,6 @@
 pub mod direct;
 #[cfg(feature = "kubernetes")]
 pub mod kubernetes;
-pub(crate) mod native_access;
 pub mod twin_readers;
 mod worker_channels;
 
