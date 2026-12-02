@@ -215,7 +215,7 @@ spec:
             {{- include "space-node-service.mount.cache" (dict) | nindent 12 }}
             # HostToContainer: each build VM's network-namespace handle is a
             # bind mount node-manager makes on the node after build-manager
-            # started (crates/l40_api/node/mgr/server/src/net/linux.rs); without
+            # started (crates/l10_foundation/netns/src/linux.rs); without
             # propagation the pod would see only the empty placeholder file and
             # `nsenter --net` into the VM would fail (build/mgr/src/ssh.rs).
             - name: netns
