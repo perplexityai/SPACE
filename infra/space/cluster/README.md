@@ -183,8 +183,12 @@ idle are test hooks (`GcConfig::from_env` in
 release binary keeps its own target of 0.40 and its 300 s interval, 1800 s
 grace and 24 h idle. When that 0.40 is not below a positive `engageFraction`,
 sandbox-manager logs a warning and uses `engageFraction` minus 0.10, never
-below 0, as the target. With `engageFraction` 0, every tick runs and frees
-down to 0.40. The chart renders the four only when `rustBuild` is
+below 0, as the target. With `engageFraction` 0, every tick runs. Each tick
+examines one bounded page of local artifacts and deletes the eligible ones
+(backed up, unpinned, idle and past grace) toward the target, so it can stop
+above the target when the page holds too few; later ticks continue the sweep.
+The target is an aim, not a bound: don't rely on the reaper to keep a node's
+disk from filling. The chart renders the four only when `rustBuild` is
 `test-hooks`, its default. As with eviction, your
 `snapshotReaper` replaces `chart/values-builder.yaml`'s null in the builder
 release.
