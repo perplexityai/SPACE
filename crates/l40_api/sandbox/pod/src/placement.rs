@@ -18,7 +18,20 @@ use pplx_space_accounts::OrgId;
 use pplx_space_node_model::{NodeGroup, NodeGroupName, TemplateCompatSpec};
 use pplx_space_template_model::TemplateName;
 
-/// Node label naming the node group a worker node belongs to.
+/// Node label naming the node group a worker node belongs to. The value is the
+/// validated `node_groups.name` slug ([`NodeGroupName`]).
+///
+/// This label is the scheduling source of truth for node-group membership; the
+/// cluster-controller's `node_group_mirror` resolves it into
+/// `nodes.node_group_id` for admin reporting and the `:assign-org` and `delete`
+/// residue guards. Deployment configuration doesn't assign this key: an EKS
+/// managed-node-group label applies one constant value across its group,
+/// whereas membership is per-node state the control plane revises. The
+/// cluster-controller's `node_group_labeler` writes the default group's label
+/// while the default group is the only `node_groups` row; once a second group
+/// exists, the labeler stops writing labels and membership is set via
+/// admin-credentialed Node patches (`kubectl label`), since no admin API
+/// endpoint writes Node labels.
 ///
 /// The key sits under the `node-restriction.kubernetes.io/` prefix, which the
 /// NodeRestriction admission plugin forbids a **kubelet** credential

@@ -64,7 +64,10 @@ fn label_patch_carries_resource_version_precondition() {
         .expect("named node with a resourceVersion projects");
     let patch = label_patch(&node, "workers");
     assert_eq!(patch["metadata"]["resourceVersion"], "12345");
-    assert_eq!(patch["metadata"]["labels"][NODE_GROUP_LABEL], "workers");
+    assert_eq!(
+        patch["metadata"]["labels"][SANDBOX_NODE_GROUP_LABEL],
+        "workers"
+    );
     // The body must carry nothing else — a merge patch that also sent, say,
     // spec or status would overwrite fields this reconciler has no business
     // touching.
@@ -73,7 +76,7 @@ fn label_patch_carries_resource_version_precondition() {
         serde_json::json!({
             "metadata": {
                 "resourceVersion": "12345",
-                "labels": { NODE_GROUP_LABEL: "workers" }
+                "labels": { SANDBOX_NODE_GROUP_LABEL: "workers" }
             }
         })
     );
@@ -82,7 +85,10 @@ fn label_patch_carries_resource_version_precondition() {
 #[test]
 fn worker_node_projects_group_label_and_dedicated_taint() {
     let projected = worker_node(&node_with(
-        &[("pool", "workers"), (NODE_GROUP_LABEL, "acme-dedicated")],
+        &[
+            ("pool", "workers"),
+            (SANDBOX_NODE_GROUP_LABEL, "acme-dedicated"),
+        ],
         Some("77"),
         &[DEDICATED_TAINT_KEY],
     ))

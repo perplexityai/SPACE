@@ -10,7 +10,7 @@ use pplx_space_db_test_fixtures::{
 use pplx_space_node_group_store::{NewNodeGroup, insert_node_group};
 use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy, NodeRole};
 use pplx_space_node_registration_store::direct::admin_node;
-use pplx_space_sandbox_pod::NODE_GROUP_LABEL;
+use pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgPool};
@@ -781,11 +781,11 @@ async fn list_labeled_nodes_reads_names_and_group_labels_from_a_metadata_list() 
         "items": [
             item(json!({
                 "name": "ip-10-0-0-1.ec2.internal",
-                "labels": { NODE_GROUP_LABEL: "org-a-dedicated", "pool": "sandbox" },
+                "labels": { SANDBOX_NODE_GROUP_LABEL: "org-a-dedicated", "pool": "sandbox" },
             })),
             item(json!({ "name": "ip-10-0-0-2.ec2.internal", "labels": { "pool": "sandbox" } })),
             item(json!({ "name": "ip-10-0-0-3.ec2.internal" })),
-            item(json!({ "labels": { NODE_GROUP_LABEL: "org-a-dedicated" } })),
+            item(json!({ "labels": { SANDBOX_NODE_GROUP_LABEL: "org-a-dedicated" } })),
         ],
     });
     let (client, seen) = fake_apiserver((StatusCode::OK, list));
