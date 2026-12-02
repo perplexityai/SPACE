@@ -1014,6 +1014,7 @@ pub(crate) fn lazy_tcp_channel(
 
 /// [`lazy_tcp_channel`] whose dials go through a [`HoldFailedDials`] that
 /// holds dialing for `hold` after one fails.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 pub(crate) fn lazy_tcp_channel_holding_failed_dials(
     endpoint: tonic::transport::Endpoint,
     tls_handshake_timeout: Option<std::time::Duration>,
@@ -1141,6 +1142,7 @@ where
 /// calls queued behind one therefore fail a dial bound apart, the last of N
 /// after about N bounds. Holding dials fails all of them with the first, and
 /// the channel reaches a peer that answers again within `hold` plus a dial.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 #[derive(Clone)]
 struct HoldFailedDials<C> {
     tcp: C,
@@ -1148,6 +1150,7 @@ struct HoldFailedDials<C> {
     failed_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 impl<C> HoldFailedDials<C> {
     fn new(tcp: C, hold: std::time::Duration) -> Self {
         Self {
@@ -1158,6 +1161,7 @@ impl<C> HoldFailedDials<C> {
     }
 }
 
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 fn lock_failed_at(
     failed_at: &std::sync::Mutex<Option<tokio::time::Instant>>,
 ) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
@@ -1167,12 +1171,14 @@ fn lock_failed_at(
 }
 
 /// A dial [`HoldFailedDials`] did not make, since one failed within its hold.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 #[derive(Debug, thiserror::Error)]
 #[error("not dialing: a dial failed within the last {hold:?}")]
 struct DialHeld {
     hold: std::time::Duration,
 }
 
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
 impl<C> tower::Service<http::Uri> for HoldFailedDials<C>
 where
     C: tower::Service<http::Uri, Error = ConnectPhaseError>,
