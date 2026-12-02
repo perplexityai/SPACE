@@ -617,9 +617,9 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
 
 /// An answer to an expired round, replaced by the opener's newer round while
 /// the answer waits on the observation row the opener holds, is not pending
-/// and leaves the newer round alone. Catches a round read before the lock,
-/// and a write keyed by the node rather than the pending round. The opener's
-/// own transaction moves `updated_at`, so the row is compared without it.
+/// and leaves the opener's row as it committed it. Catches a round read
+/// before the lock, a write keyed by the node rather than the pending round,
+/// and a refusal that writes, even only `updated_at`.
 #[tokio::test(flavor = "current_thread")]
 async fn delayed_answers_leave_a_newer_round_pending() -> TestResult {
     let Some(r) = reporter(5).await? else {
@@ -628,7 +628,6 @@ async fn delayed_answers_leave_a_newer_round_pending() -> TestResult {
     let pool = &r.pool;
     let round = ask(pool, &r.issued, 1).await?;
     age_round(pool, r.node, REPORT_MAX_AGE).await?;
-    let before = row(pool, r.node).await?;
     let (mut gate, entered, release) = gate();
     let opening = tokio::spawn({
         let (pool, target) = (pool.clone(), r.issued.target.clone());
@@ -639,42 +638,48 @@ async fn delayed_answers_leave_a_newer_round_pending() -> TestResult {
     });
     // The opener holds the observation row, its round not yet written.
     tokio::time::timeout(WAIT, entered).await??;
+    // A holder queued on the row ahead of the answer reads the row the opener
+    // commits, then keeps the answer waiting until it ends.
+    let (read, replaced) = tokio::sync::oneshot::channel();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let holding = tokio::spawn({
+        let (pool, node) = (pool.clone(), r.node);
+        async move {
+            let mut holder = pool.begin().await?;
+            let replaced = sqlx::query_scalar::<_, String>(sql!(
+                "SELECT row_to_json(o)::text FROM firewall_rules_node_observations o
+                 WHERE node_id = $1
+                 FOR UPDATE"
+            ))
+            .bind(node)
+            .fetch_optional(&mut *holder)
+            .await?;
+            let _ = read.send(replaced);
+            let _ = ended.await;
+            holder.commit().await?;
+            TestResult::Ok(())
+        }
+    });
+    wait_for_lock_waiters(pool, 1).await?;
     let (mut client, token) = (r.harness.client.clone(), r.token.clone());
     let request = answer(r.node, round, r.issued.assigned, 1);
     let waiting = tokio::spawn(async move { report(&mut client, &token, request).await.unwrap() });
-    wait_for_lock_waiters(pool, 1).await?;
+    wait_for_lock_waiters(pool, 2).await?;
     release.send(()).map_err(|()| "the opener ended early")?;
     let Opening::Opened(newer) = tokio::time::timeout(WAIT, opening).await??? else {
         return Err("the opener asked no newer round".into());
     };
+    let replaced = tokio::time::timeout(WAIT, replaced).await??;
+    end.send(()).map_err(|()| "the holder ended early")?;
+    tokio::time::timeout(WAIT, holding).await???;
     assert_eq!(
         tokio::time::timeout(WAIT, waiting).await??,
         Ok(Outcome::NotPending)
     );
     let mut conn = pool.acquire().await?;
     let pending = fetch_instructions(&mut *conn, r.node).await?.pending_round;
-    assert_eq!(
-        (without_round(row(pool, r.node).await?)?, pending),
-        (without_round(before)?, Some(newer))
-    );
+    assert_eq!((row(pool, r.node).await?, pending), (replaced, Some(newer)));
     Ok(())
-}
-
-/// An observation row snapshot without its pending round and `updated_at`.
-fn without_round(row: Option<String>) -> TestResult<serde_json::Value> {
-    let mut row: serde_json::Value = serde_json::from_str(&row.ok_or("no observation row")?)?;
-    let columns = row.as_object_mut().ok_or("not an object")?;
-    for column in [
-        "pending_round",
-        "pending_round_issued_at",
-        "pending_assignment_generation",
-        "updated_at",
-    ] {
-        columns
-            .remove(column)
-            .ok_or_else(|| format!("no {column}"))?;
-    }
-    Ok(row)
 }
 
 /// End `target`'s lease, finish its rollout and save its node as a later
@@ -791,14 +796,15 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 /// generations, extra-namespace count and first slot id are 0, whose round
 /// and generation are 1, as the opener and issuance number from 1, and whose
 /// census lists every gap kind, is INVALID_ARGUMENT and writes nothing; a
-/// round or a generation of 0 is refused as another round or generation and
-/// writes nothing; and the report itself is accepted: 0 is a value, and an
-/// unset field never reads as 0. Catches a decoder that defaults an unset
-/// field or enum or refuses a round or generation of 0, accepts an unknown
-/// enum value, a reason or gap slot that doesn't fit, a complete census with
-/// gaps or extra namespaces, or a bare census standing in for evidence, and a
-/// report the store refuses, here a duplicate slot, answered as anything but
-/// INVALID_ARGUMENT. The store's own tests cover each of its refusals.
+/// round or a generation of 0, or both, is refused as another round or
+/// generation and writes nothing; and the report itself is accepted: 0 is a
+/// value, and an unset field never reads as 0. Catches a decoder that
+/// defaults an unset field or enum or refuses a round or generation of 0,
+/// alone or together, accepts an unknown enum value, a reason or gap slot
+/// that doesn't fit, a complete census with gaps or extra namespaces, or a
+/// bare census standing in for evidence, and a report the store refuses, here
+/// a duplicate slot, answered as anything but INVALID_ARGUMENT. The store's
+/// own tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
@@ -876,10 +882,11 @@ async fn malformed_reports_write_nothing() -> TestResult {
         );
         assert_eq!(row(pool, r.node).await?, before, "{label}");
     }
-    // 0 is a value for the round and the generation too: each is judged as
-    // another round or generation, not refused as malformed.
-    for (zeroed, expected) in [
+    // 0 is a value for the round and the generation too: each, and both, are
+    // judged as another round or generation, not refused as malformed.
+    for (label, zeroed, expected) in [
         (
+            "round 0",
             ReportFirewallRulesRequest {
                 round: Some(0),
                 ..base.clone()
@@ -887,15 +894,29 @@ async fn malformed_reports_write_nothing() -> TestResult {
             Outcome::NotPending,
         ),
         (
+            "generation 0",
             ReportFirewallRulesRequest {
                 assignment_generation: Some(0),
                 ..base.clone()
             },
             Outcome::GenerationMismatch,
         ),
+        (
+            "round and generation 0",
+            ReportFirewallRulesRequest {
+                round: Some(0),
+                assignment_generation: Some(0),
+                ..base.clone()
+            },
+            Outcome::NotPending,
+        ),
     ] {
-        assert_eq!(report(client, &r.token, zeroed).await?, Ok(expected));
-        assert_eq!(row(pool, r.node).await?, before, "{expected:?}");
+        assert_eq!(
+            report(client, &r.token, zeroed).await?,
+            Ok(expected),
+            "{label}"
+        );
+        assert_eq!(row(pool, r.node).await?, before, "{label}");
     }
     assert_eq!(report(client, &r.token, base).await?, Ok(Outcome::Accepted));
     Ok(())
