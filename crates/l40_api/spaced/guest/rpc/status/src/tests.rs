@@ -47,3 +47,36 @@ fn a_full_disk_or_quota_is_marked_apart_from_admission_limits() {
     let other = map_io_error(std::io::Error::from_raw_os_error(libc::EACCES));
     assert_eq!(reason(&other), None);
 }
+
+#[test]
+fn a_path_the_guest_refuses_is_marked_apart_from_a_hops_refusal() {
+    use pplx_space_guest_process::status::{ERROR_REASON_METADATA_KEY, GUEST_PATH_REFUSED};
+    for errno in [libc::EISDIR, libc::ENOTDIR, libc::ENXIO, libc::ESPIPE] {
+        let status = map_io_error(std::io::Error::from_raw_os_error(errno));
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "errno {errno}"
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get(ERROR_REASON_METADATA_KEY)
+                .map(|reason| reason.to_str().unwrap()),
+            Some(GUEST_PATH_REFUSED),
+            "errno {errno}"
+        );
+    }
+    for errno in [libc::EXDEV, libc::ELOOP, libc::ENOEXEC, libc::ENOTEMPTY] {
+        let status = map_io_error(std::io::Error::from_raw_os_error(errno));
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "errno {errno}"
+        );
+        assert!(
+            status.metadata().get(ERROR_REASON_METADATA_KEY).is_none(),
+            "errno {errno}"
+        );
+    }
+}
