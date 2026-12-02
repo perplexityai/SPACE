@@ -58,9 +58,6 @@
 [layers.model_protocol]
 
 [layers.storage_access]
-pplx-space-api = [
-  "sqlx",
-]
 pplx-space-build-mgr = [
   "pplx-space-object-store",
 ]

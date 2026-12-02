@@ -18,7 +18,6 @@ use axum::{
 };
 use pplx_space_http_server::{HttpServerMakeSpan, HttpSpanMetadata, http_trace_layer};
 use pplx_space_postgres_pool::Db;
-use sqlx::PgPool;
 use std::borrow::Cow;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::cors::CorsLayer;
@@ -175,7 +174,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub async fn from_pool(pool: PgPool) -> Result<Self, AppStateError> {
+    pub async fn from_pool(pool: sqlx::PgPool) -> Result<Self, AppStateError> {
         let route_ed25519_authority =
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_from_env()?
                 .map(std::sync::Arc::new);
@@ -192,7 +191,7 @@ impl AppState {
     }
 
     pub async fn from_pools_with_lifecycle(
-        pool: PgPool,
+        pool: impl Into<Db>,
         credentials_pool: pplx_space_postgres_pool::CredentialsPool,
         drain_signal: pplx_space_service_lifecycle::DrainSignal,
         shutdown_token: CancellationToken,
@@ -215,7 +214,7 @@ impl AppState {
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;
         // Every holder of the app pool, the substrate first, gets this `Db`,
         // which wraps that same pool.
-        let pool = Db::from(pool);
+        let pool: Db = pool.into();
         // Cloned into the substrate, which consumes both, so the limiter
         // heartbeats below can still be spawned from the originals.
         let substrate = crate::controllers::substrate::Substrate::from_env_with_lifecycle(

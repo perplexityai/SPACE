@@ -9,7 +9,6 @@
 
 use kube::runtime::{reflector, watcher::Event};
 use pplx_space_postgres_pool::Db;
-use sqlx::PgPool;
 
 use super::execution::RecoveryJoinBackoffPolicy;
 use super::*;
@@ -53,7 +52,7 @@ impl KubernetesSubstrate {
     /// production's. The node-api client still reads its transport and bearer tokens from the
     /// process environment, as in production.
     pub fn with_seeded_caches(
-        pool: PgPool,
+        pool: impl Into<pplx_space_postgres_pool::Db>,
         client: Client,
         sandbox_proxy_port: u16,
         pods: Vec<Pod>,
@@ -242,7 +241,7 @@ impl PodCacheFeed {
 
 #[cfg(test)]
 pub(super) fn substrate_with_pod_cache_feed(
-    pool: PgPool,
+    pool: sqlx::PgPool,
     client: Client,
     sandbox_proxy_port: u16,
     initial_pods: Vec<Pod>,
@@ -325,7 +324,7 @@ impl KubernetesSubstrate {
 /// crate's test that fakes only the pod delete still exercises the real fence.
 /// `Ok(false)` when the fence refused and nothing changed.
 pub async fn retire_executions_predating_current_stop(
-    pool: PgPool,
+    pool: impl Into<pplx_space_postgres_pool::Db>,
     sandbox_id: SandboxId,
 ) -> Result<bool, SubstrateError> {
     K8sStore::new(
@@ -345,7 +344,7 @@ pub async fn retire_executions_predating_current_stop(
 /// that fakes only the pod delete still exercises the real release guard.
 /// `Ok(false)` when the guard refused and nothing changed.
 pub async fn release_stopped_evacuation_placement(
-    pool: PgPool,
+    pool: impl Into<pplx_space_postgres_pool::Db>,
     sandbox_id: SandboxId,
     source_node_id: pplx_space_accounts::NodeId,
 ) -> Result<bool, SubstrateError> {
