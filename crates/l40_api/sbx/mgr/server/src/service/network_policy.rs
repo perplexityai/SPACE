@@ -494,7 +494,7 @@ struct NetworkPolicyReconcileQueueState {
     pending: VecDeque<String>,
     retry_after: BTreeMap<String, NetworkPolicyRetryEntry>,
     attempts: BTreeMap<String, u32>,
-    dead: BTreeMap<String, String>,
+    dead: std::collections::BTreeSet<String>,
     active: BTreeMap<String, uuid::Uuid>,
     /// The latest traced enqueuer's `traceparent` per sandbox, which the next
     /// attempt links to.
@@ -577,10 +577,10 @@ impl NetworkPolicyReconcileQueue {
     }
 
     #[cfg(test)]
-    fn enqueue_retry(&self, sandbox_id: String, base_delay: Duration, error: &str) {
+    fn enqueue_retry(&self, sandbox_id: String, base_delay: Duration) {
         let should_notify = {
             let mut state = self.state();
-            Self::enqueue_retry_locked(&mut state, sandbox_id, base_delay, error)
+            Self::enqueue_retry_locked(&mut state, sandbox_id, base_delay)
         };
         self.emit_metrics();
         if should_notify {
@@ -592,7 +592,6 @@ impl NetworkPolicyReconcileQueue {
         state: &mut NetworkPolicyReconcileQueueState,
         sandbox_id: String,
         base_delay: Duration,
-        error: &str,
     ) -> bool {
         state.pending.retain(|pending| pending != &sandbox_id);
         let attempts = state
@@ -604,7 +603,7 @@ impl NetworkPolicyReconcileQueue {
         if attempts >= NETWORK_POLICY_RECONCILE_MAX_ATTEMPTS {
             state.retry_after.remove(&sandbox_id);
             state.attempts.remove(&sandbox_id);
-            state.dead.insert(sandbox_id, error.to_string());
+            state.dead.insert(sandbox_id);
             pplx_space_reconcile_metrics::queue_dead_letter(NETWORK_POLICY_RECONCILE_FACET);
             false
         } else {
@@ -711,8 +710,8 @@ impl NetworkPolicyReconcileQueue {
             return;
         }
         state.active.remove(&attempt.sandbox_id);
-        let notify = if let Some(error) = failure {
-            Self::enqueue_retry_locked(&mut state, attempt.sandbox_id, base_delay, error)
+        let notify = if failure.is_some() {
+            Self::enqueue_retry_locked(&mut state, attempt.sandbox_id, base_delay)
         } else {
             state.retry_after.remove(&attempt.sandbox_id);
             state.attempts.remove(&attempt.sandbox_id);
