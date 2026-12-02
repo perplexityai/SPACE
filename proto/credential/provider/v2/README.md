@@ -1,7 +1,7 @@
 # Intermediate-key broker v2
 
 The `IntermediateKeyBroker` gRPC service is SPACE's provider-neutral boundary
-for an external key authority. It supports BYOK without exposing a cloud,
+for an external key authority. It supports bring-your-own-key (BYOK) without exposing a cloud,
 vault, HSM, account, or key-resource model to SPACE. A broker may route to any
 number of backing key systems; SPACE sees one logical broker and treats its key
 identifiers and wrapped key bytes as opaque.

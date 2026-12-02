@@ -8,8 +8,8 @@ assumes to push to them. They serve SPACE's own deployments in the OSS AWS
 account. They have no repository policy, so they aren't a distribution
 channel: nothing outside the account can pull from them.
 
-A person applies this root, never CI: the push role must not be able to
-rewrite its own trust policy.
+A person applies this root; CI never does, because the push role must not be
+able to rewrite its own trust policy.
 
 The repositories and their lifecycle rules come from the shared
 [`ecr-repositories`](../modules/ecr-repositories/README.md) module. This root
