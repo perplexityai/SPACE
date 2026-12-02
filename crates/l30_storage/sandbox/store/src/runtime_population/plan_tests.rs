@@ -6,10 +6,9 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, physical_table, try_pg_test_db,
-};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, physical_table, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;

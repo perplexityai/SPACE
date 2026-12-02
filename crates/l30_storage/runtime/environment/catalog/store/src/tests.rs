@@ -2,10 +2,9 @@ use std::collections::BTreeSet;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
-use pplx_space_db_test_fixtures::{
-    insert_ready_worker_node, try_pg_test_db, try_pg_test_db_with_max_connections,
-};
+use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_execution_spec::{EnvironmentReference, VersionSortKey};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;

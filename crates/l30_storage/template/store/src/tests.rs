@@ -314,7 +314,7 @@ async fn publication_grants_touch_only_the_named_grant() -> TestResult {
     publication_grants::insert_tenant(&db.pool, pinned, &template, seed_org()).await?;
     publication_grants::insert_tenant(&db.pool, revoked, &template, seed_org()).await?;
     let node = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
     publication_grants::pin_tenant_to_builder(&db.pool, pinned, node).await?;
     let revoked_pin: Option<Uuid> = sqlx::query_scalar(
         "SELECT builder_node_id FROM template_tenant_publication_grants WHERE id = $1",
@@ -598,7 +598,7 @@ async fn build_inputs_are_scoped_to_their_grant_and_org() -> TestResult {
     super::build_base_grants::insert(&db.pool, pinned, &template, &base, seed_org()).await?;
     super::build_base_grants::insert(&db.pool, unpinned, &template, &base, seed_org()).await?;
     let node = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
     super::build_base_grants::pin_to_builder(&db.pool, pinned, node).await?;
     let grants: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, template_id, base_template_name, builder_node_id
@@ -839,7 +839,7 @@ async fn insert_delete_operation(pool: &PgPool, template: &str) -> TestResult<Uu
 /// Record that a fresh node's inventory holds `template`.
 async fn insert_inventory(pool: &PgPool, template: &str) -> TestResult {
     let node = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(pool, node).await?;
     sqlx::query("INSERT INTO node_template_inventory (node_id, template_name) VALUES ($1, $2)")
         .bind(node.as_uuid())
         .bind(template)
@@ -1208,8 +1208,8 @@ async fn grant_checks_and_consumption_need_a_fresh_grant_for_their_target() -> T
 
     let builder = NodeId::new();
     let worker = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, builder).await?;
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, worker).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, builder).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, worker).await?;
     sqlx::query("UPDATE nodes SET role = 'builder' WHERE id = $1")
         .bind(builder.as_uuid())
         .execute(&db.pool)

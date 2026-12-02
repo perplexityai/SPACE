@@ -636,7 +636,7 @@ async fn storage_placements_report_object_store_and_node_copies() -> TestResult 
     let source = NodeId::new();
     let destination = NodeId::new();
     for node in [source, destination] {
-        pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
     }
     let unsnapshotted = SandboxId::new();
     insert_placed_sandbox(

@@ -1,5 +1,8 @@
 //! Which worker nodes hold a template campaign toward a target.
 
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+
 use super::*;
 
 /// `node`'s snapshot is `seed`, lists `usable` as its usable environments,
@@ -134,21 +137,39 @@ async fn kubernetes_worker_statuses_drop_confirmed_gone_and_fail_closed() -> Tes
     let gone_stale = NodeId::from_uuid(uuid::Uuid::from_u128(2));
     let missing_k8s = NodeId::from_uuid(uuid::Uuid::from_u128(3));
     let live_holder = NodeId::from_uuid(uuid::Uuid::from_u128(4));
-    for worker in [live_holder, missing_k8s, gone_stale, live_reader] {
-        insert_ready_worker_node(&db.pool, worker).await?;
+    // `missing_k8s` and `live_holder` keep the bare rows: `missing_k8s` has
+    // no `node_k8s` identity, and `live_holder` gets one with no UID, which
+    // `register_k8s_node` can't write. The other two are registered under the
+    // names and UIDs the statuses compare.
+    for worker in [live_holder, missing_k8s] {
+        pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, worker).await?;
     }
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
+    ))
+    .bind(live_holder)
+    .bind("node-live-holder")
+    .bind(None::<&str>)
+    .execute(&db.pool)
+    .await?;
     for (worker, name, uid) in [
-        (live_reader, "node-live-reader", Some("uid-live-reader")),
-        (gone_stale, "node-gone-stale", Some("uid-gone-stale")),
-        (live_holder, "node-live-holder", None),
+        (live_reader, "node-live-reader", "uid-live-reader"),
+        (gone_stale, "node-gone-stale", "uid-gone-stale"),
     ] {
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-        ))
-        .bind(worker)
-        .bind(name)
-        .bind(uid)
-        .execute(&db.pool)
+        register_k8s_node(
+            &mut *db.pool.acquire().await?,
+            K8sNodeRegistration {
+                node_id: worker,
+                name,
+                uid,
+                role: NodeRole::Worker,
+                address: Some("127.0.0.1"),
+                state: "ready",
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
         .await?;
     }
     snapshot(&db.pool, live_reader, fresh, &[target], Some(READS)).await?;

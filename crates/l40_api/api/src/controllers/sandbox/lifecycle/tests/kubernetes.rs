@@ -13,6 +13,7 @@ use pplx_space_node_registration_store::drain_v2::{
     drain_v2_columns, finish_v2_cancel, start_v2_drain,
 };
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_test_fixtures::{insert_ready_worker_node, ready_worker_node_uid};
 
 async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(ActionStamp::Stop)).await
@@ -381,25 +382,8 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
 
     let db = pg_test_db_with_max_connections(3).await?;
     let node_id = pplx_space_accounts::NodeId::new();
-    let node_uid = format!("uid-{node_id}");
-    if !pplx_space_node_registration_store::register_k8s_node(
-        &mut *db.pool.acquire().await?,
-        pplx_space_node_registration_store::K8sNodeRegistration {
-            node_id,
-            name: &format!("node-{node_id}"),
-            uid: &node_uid,
-            role: NodeRole::Worker,
-            address: Some("127.0.0.1"),
-            state: "ready",
-            manage_state: false,
-            instance_id: None,
-        },
-        |_| {},
-    )
-    .await?
-    {
-        return Err("the Kubernetes node registers".into());
-    }
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let node_uid = ready_worker_node_uid(node_id);
     // A v2 drain as the admin route starts one: `draining` with its start
     // stamped, then the v2 columns, holding for no time.
     if !update_drain_columns(
