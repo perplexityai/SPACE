@@ -25,6 +25,10 @@ datasources:
 # Each entry is either a ConfigMap name string (mounted into the default SPACE
 # folder) or a mapping {name: "<configmap>", folder: "<folder>"} that creates a
 # dedicated Grafana provisioning provider for that folder.
+# Changing an entry's folder, or giving a string entry a folder, moves its
+# dashboards to a different provider. Grafana deletes and re-creates them, so
+# their annotations and dashboard permissions are not kept. Set a fixed "uid"
+# in each dashboard JSON so links survive the move.
 dashboards:
   extraConfigMaps: []
 # Dashboards are provisioned read-only from this chart. Persistence keeps
