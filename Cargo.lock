@@ -6057,6 +6057,7 @@ dependencies = [
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
  "pplx-space-k8s-ids",
+ "pplx-space-keyed-lock",
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-gateway-client",

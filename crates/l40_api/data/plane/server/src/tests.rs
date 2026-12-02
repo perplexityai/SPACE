@@ -984,11 +984,9 @@ async fn cancelled_refresh_waiter_does_not_strand_the_slot() {
     let key = "ecw:cancelled-refresh-slot";
     let held = cache.acquire_refresh_slot(key).await;
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(5), cache.acquire_refresh_slot(key))
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_millis(5), cache.acquire_refresh_slot(key))
+        .await
+        .unwrap_err();
     drop(held);
 
     assert_eq!(
@@ -996,6 +994,25 @@ async fn cancelled_refresh_waiter_does_not_strand_the_slot() {
         0,
         "cancellation must not leave RouteCache cleanup to the caller"
     );
+}
+
+/// The slot is per cache key: a refresh of one route must not wait behind a
+/// refresh of another.
+#[tokio::test]
+async fn refresh_slots_for_different_keys_do_not_wait_on_each_other() {
+    let cache = RouteCache::default();
+    let held = cache.acquire_refresh_slot("ecw:first-refresh-slot").await;
+
+    let other = tokio::time::timeout(
+        Duration::from_millis(5),
+        cache.acquire_refresh_slot("ecw:second-refresh-slot"),
+    )
+    .await
+    .expect("a held slot must not block another key's slot");
+    assert_eq!(cache.refresh_lock_len(), 2);
+
+    drop(other);
+    drop(held);
 }
 
 #[tokio::test]
