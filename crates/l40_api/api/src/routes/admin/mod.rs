@@ -437,9 +437,12 @@ async fn require_admin_auth(
         }
     };
 
-    match authz::is_managing_org_admin(&state.pool, &user)
-        .await
-        .map_err(DbError::from)
+    match authz::is_managing_org_admin(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &user,
+    )
+    .await
+    .map_err(DbError::from)
     {
         Ok(true) => {}
         Ok(false) => {

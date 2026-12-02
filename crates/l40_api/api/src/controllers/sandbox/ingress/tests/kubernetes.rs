@@ -78,7 +78,7 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         worker.state().insert_new(record).await?;
         let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;
         let backend = StoredAccess {
-            pool: db.pool.clone(),
+            db: Db::from(db.pool.clone()),
             controller: SandboxController::new(kubernetes(substrate)),
             inline: None,
         };
@@ -175,7 +175,7 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
         insert_live_execution(&db.pool, id, RouteIdentity::Published).await?;
     let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;
     let backend = StoredAccess {
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         controller: SandboxController::new(kubernetes(substrate)),
         inline: None,
     };

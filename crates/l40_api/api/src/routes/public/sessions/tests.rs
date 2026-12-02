@@ -1404,9 +1404,15 @@ mod not_running {
             let case = format!("{lifecycle} {wake_on:?} {activity:?}");
             for _ in 0..2 {
                 assert_eq!(
-                    queue_implicit_wake(&fixture.db.pool, None, &stored, activity, true)
-                        .await
-                        .map_err(|e| format!("{e:?}"))?,
+                    queue_implicit_wake(
+                        &Db::from(fixture.db.pool.clone()),
+                        None,
+                        &stored,
+                        activity,
+                        true
+                    )
+                    .await
+                    .map_err(|e| format!("{e:?}"))?,
                     queued,
                     "{case}"
                 );
@@ -1443,9 +1449,15 @@ mod not_running {
                 .await?
                 .expect("seeded sandbox");
         assert!(
-            queue_implicit_wake(&fixture.db.pool, None, &stored, Command, true)
-                .await
-                .map_err(|e| format!("{e:?}"))?
+            queue_implicit_wake(
+                &Db::from(fixture.db.pool.clone()),
+                None,
+                &stored,
+                Command,
+                true
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?
         );
         assert!(wake_activities(&fixture, sandbox_id).await?.is_empty());
 
@@ -1458,9 +1470,15 @@ mod not_running {
                 .expect("seeded sandbox");
         set_lifecycle(&fixture, sandbox_id, "started").await?;
         assert!(
-            queue_implicit_wake(&fixture.db.pool, None, &stored, Command, true)
-                .await
-                .map_err(|e| format!("{e:?}"))?
+            queue_implicit_wake(
+                &Db::from(fixture.db.pool.clone()),
+                None,
+                &stored,
+                Command,
+                true
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?
         );
         assert!(wake_activities(&fixture, sandbox_id).await?.is_empty());
 
@@ -1472,9 +1490,15 @@ mod not_running {
                 .await?
                 .expect("seeded sandbox");
         assert!(
-            queue_implicit_wake(&fixture.db.pool, None, &stored, Access, false)
-                .await
-                .map_err(|e| format!("{e:?}"))?
+            queue_implicit_wake(
+                &Db::from(fixture.db.pool.clone()),
+                None,
+                &stored,
+                Access,
+                false
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?
         );
         assert_eq!(
             wake_payloads(&fixture, sandbox_id).await?,
@@ -1538,9 +1562,15 @@ mod not_running {
         .ok_or("the sandbox is recorded")?;
 
         assert!(
-            queue_implicit_wake(&fixture.db.pool, None, &stored, Access, true)
-                .await
-                .map_err(|e| format!("{e:?}"))?
+            queue_implicit_wake(
+                &Db::from(fixture.db.pool.clone()),
+                None,
+                &stored,
+                Access,
+                true
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?
         );
         assert_eq!(
             wake_activities(&fixture, sandbox_id).await?,
@@ -1803,7 +1833,7 @@ mod not_running {
                         .expect("seeded sandbox");
                 assert!(
                     queue_implicit_wake(
-                        &fixture.db.pool,
+                        &Db::from(fixture.db.pool.clone()),
                         Some(&fixture.state.inline_lifecycle),
                         &stored,
                         crate::controllers::substrate::ExecutionActivityKind::Access,

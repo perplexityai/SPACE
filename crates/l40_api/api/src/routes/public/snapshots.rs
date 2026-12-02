@@ -1,5 +1,6 @@
 use crate::routes::public::error::database_error;
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::Db;
 use pplx_space_snapshot_model::SnapshotId;
 
 use pplx_space_snapshot_store::public::PublicSnapshotRow as SnapshotRow;
@@ -14,7 +15,6 @@ use pplx_space_public_api::{
     PublicSnapshotType, SandboxResources,
 };
 use serde::Deserialize;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 
 use crate::{middleware::auth::AuthOrg, routes::AppState};
@@ -35,7 +35,7 @@ pub async fn list_snapshots(
     Query(query): Query<ListSnapshotsQuery>,
 ) -> Result<Json<PublicPage<PublicSnapshot>>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    snapshot_page(&state.pool, org.id, sandbox_id, &query)
+    snapshot_page(&Db::from(state.pool.clone()), org.id, sandbox_id, &query)
         .await
         .map(Json)
 }
@@ -43,14 +43,14 @@ pub async fn list_snapshots(
 /// One page of the snapshots of a sandbox `org_id` owns. Shared with the
 /// admin route, which resolves the owning organization itself.
 pub(crate) async fn snapshot_page(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     query: &ListSnapshotsQuery,
 ) -> Result<PublicPage<PublicSnapshot>, PublicApiError> {
     let limit = query.limit();
     let cursor = query.cursor_parts()?;
-    let rows = fetch_snapshot_rows(pool, org_id, sandbox_id, cursor, limit)
+    let rows = fetch_snapshot_rows(db, org_id, sandbox_id, cursor, limit)
         .await
         .map_err(database_error)?;
     let (rows, next_cursor) = snapshot_page_rows(rows, limit)?;
@@ -69,9 +69,14 @@ pub async fn get_snapshot(
 ) -> Result<Json<PublicSnapshot>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     let snapshot_id = parse_public_snapshot_id(&snapshot_id)?;
-    let Some(row) = fetch_snapshot_row(&state.pool, org.id, sandbox_id, snapshot_id.into())
-        .await
-        .map_err(database_error)?
+    let Some(row) = fetch_snapshot_row(
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+        snapshot_id.into(),
+    )
+    .await
+    .map_err(database_error)?
     else {
         return Err(PublicApiError::not_found("snapshot not found"));
     };
@@ -104,14 +109,14 @@ impl ListSnapshotsQuery {
 }
 
 async fn fetch_snapshot_rows(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     cursor: Option<(OffsetDateTime, SnapshotId)>,
     limit: u16,
 ) -> Result<Vec<SnapshotRow>, pplx_space_postgres_pool::DbError> {
     pplx_space_snapshot_store::public::page(
-        pool,
+        db,
         org_id,
         sandbox_id.into(),
         cursor,
@@ -121,12 +126,12 @@ async fn fetch_snapshot_rows(
 }
 
 async fn fetch_snapshot_row(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
     snapshot_id: SnapshotId,
 ) -> Result<Option<SnapshotRow>, pplx_space_postgres_pool::DbError> {
-    pplx_space_snapshot_store::public::get(pool, org_id, sandbox_id.into(), snapshot_id).await
+    pplx_space_snapshot_store::public::get(db, org_id, sandbox_id.into(), snapshot_id).await
 }
 
 fn public_snapshot_from_row(row: SnapshotRow) -> Result<PublicSnapshot, PublicApiError> {

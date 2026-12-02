@@ -4177,7 +4177,7 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
     assert_eq!(record.lifecycle, "started");
     assert_eq!(record.active_node_id, Some(node_id));
     let public = crate::routes::public::sandboxes::read_public_sandbox(
-        &fixture.db.pool,
+        &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
         fixture.org_id,
         pplx_space_public_api::PublicSandboxId::from(slot.reserved_sandbox_id),
     )

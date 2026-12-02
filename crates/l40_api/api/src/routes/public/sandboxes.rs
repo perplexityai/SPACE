@@ -19,6 +19,7 @@ use axum::{
     },
 };
 use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     ConditionStatus, CreateSandboxRequest, OperationId, OperationKind, OperationState,
     OperationTargetType, PageCursor, PublicErrorCode, PublicOperationRecord, PublicPage,
@@ -35,7 +36,6 @@ use pplx_space_sandbox_store::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use time::OffsetDateTime;
 
 use crate::{
@@ -113,7 +113,7 @@ pub async fn create_sandbox(
             inline: inline_create::InlineCreate::from_env(&state),
         });
     let response = create_native_sandbox_operation(
-        &state.pool,
+        &Db::from(state.pool.clone()),
         org.id,
         actor.id,
         &idempotency_key,
@@ -235,7 +235,7 @@ pub(crate) struct NativeCreatePoolClaims<'a> {
     reason = "the native create's request-scoped inputs; bundling them only moves the list"
 )]
 pub(crate) async fn create_native_sandbox_operation(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
@@ -265,11 +265,7 @@ pub(crate) async fn create_native_sandbox_operation(
         Some(controller) => {
             let controller_request = controller_create_request(request.clone(), None);
             match controller
-                .plan_admission_pool_claim(
-                    &pplx_space_postgres_pool::Db::from(pool.clone()),
-                    org_id,
-                    &controller_request,
-                )
+                .plan_admission_pool_claim(db, org_id, &controller_request)
                 .await
             {
                 AdmissionPoolPlan::Eligible {
@@ -293,7 +289,7 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let idempotency = CreatePublicOperationIdempotency {
         method: HttpOperationMethod::Post,
         path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
@@ -698,7 +694,7 @@ pub async fn list_sandboxes(
         })
         .transpose()?;
     let rows = fetch_sandboxes_page(
-        &state.pool,
+        &Db::from(state.pool.clone()),
         org.id,
         subject_id,
         cursor,
@@ -717,16 +713,16 @@ pub async fn get_sandbox(
 ) -> Result<Json<PublicSandbox>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     Ok(Json(
-        read_public_sandbox(&state.pool, org.id, sandbox_id).await?,
+        read_public_sandbox(&Db::from(state.pool.clone()), org.id, sandbox_id).await?,
     ))
 }
 
 pub(crate) async fn read_public_sandbox(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<PublicSandbox, PublicApiError> {
-    let Some(sandbox) = fetch_public_sandbox(pool, org_id, sandbox_id)
+    let Some(sandbox) = fetch_public_sandbox(db, org_id, sandbox_id)
         .await
         .map_err(database_error)?
     else {
@@ -881,7 +877,7 @@ pub async fn update_sandbox(
     let idempotency_key = idempotency_key(&headers)?;
     validate_update_request(&request)?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
+    ensure_sandbox_owner(&Db::from(state.pool.clone()), org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = UpdateSandboxOperationPayload {
@@ -948,7 +944,7 @@ pub async fn apply_custom_sandbox_action(
     })?;
     let rollback = rollback_request(action, &body)?;
     enqueue_lifecycle_operation(
-        &state.pool,
+        &Db::from(state.pool.clone()),
         Some(&state.inline_lifecycle),
         org.id,
         actor.id,
@@ -969,7 +965,7 @@ pub async fn delete_sandbox(
     Path(sandbox_id): Path<String>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     enqueue_lifecycle_operation(
-        &state.pool,
+        &Db::from(state.pool.clone()),
         None,
         org.id,
         actor.id,
@@ -1006,7 +1002,7 @@ impl ListSandboxesQuery {
 }
 
 pub(super) async fn delete_replay_in_owner_scope(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     subject_id: Option<UserId>,
     headers: &HeaderMap,
@@ -1018,7 +1014,7 @@ pub(super) async fn delete_replay_in_owner_scope(
     let key = idempotency_key(headers)?;
     let action = SandboxLifecycleAction::Delete;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None)?;
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let observation = store
         .observe_operation_idempotency(
             org_id,
@@ -1049,7 +1045,7 @@ pub(super) async fn delete_replay_in_owner_scope(
     reason = "the lifecycle action's request-scoped inputs; bundling them only moves the list"
 )]
 async fn enqueue_lifecycle_operation(
-    pool: &PgPool,
+    db: &Db,
     inline: Option<&InlineLifecycle>,
     org_id: OrgId,
     actor_user_id: UserId,
@@ -1061,7 +1057,7 @@ async fn enqueue_lifecycle_operation(
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, rollback.as_ref())?;
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let idempotency = CreatePublicOperationIdempotency {
         method: lifecycle_method(action),
         path_template: lifecycle_path_template(action),
@@ -1248,12 +1244,12 @@ pub(crate) fn parse_rollback_body(
 }
 
 async fn ensure_sandbox_owner(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<(), PublicApiError> {
     let found =
-        pplx_space_sandbox_store::row_reads::org_owns(pool, SandboxId::from(sandbox_id), org_id)
+        pplx_space_sandbox_store::row_reads::org_owns(db, SandboxId::from(sandbox_id), org_id)
             .await
             .map_err(database_error)?;
     if !found {
@@ -1263,15 +1259,15 @@ async fn ensure_sandbox_owner(
 }
 
 async fn fetch_public_sandbox(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<Option<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
-    sandbox_listing::public::by_id(pool, SandboxId::from(sandbox_id), org_id).await
+    sandbox_listing::public::by_id(db, SandboxId::from(sandbox_id), org_id).await
 }
 
 async fn fetch_sandboxes_page(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     subject_id: Option<UserId>,
     cursor: Option<(OffsetDateTime, SandboxId)>,
@@ -1279,7 +1275,7 @@ async fn fetch_sandboxes_page(
     max_bytes: i64,
 ) -> Result<Vec<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
     sandbox_listing::public::page(
-        pool,
+        db,
         org_id,
         subject_id,
         &PageWalk {

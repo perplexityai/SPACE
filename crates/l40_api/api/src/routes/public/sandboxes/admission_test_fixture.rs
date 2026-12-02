@@ -254,7 +254,7 @@ impl AdmissionPoolFixture {
         request: CreateSandboxRequest,
     ) -> Result<SandboxOperationResponse, PublicApiError> {
         super::create_native_sandbox_operation(
-            &self.db.pool,
+            &pplx_space_postgres_pool::Db::from(self.db.pool.clone()),
             self.org_id,
             self.user_id,
             &IdempotencyKey::parse(idempotency_key).expect("fixture idempotency key parses"),

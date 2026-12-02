@@ -2,6 +2,7 @@ use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_sql_locator::sql;
+use sqlx::PgPool;
 
 use super::*;
 
@@ -50,7 +51,7 @@ async fn fetch_treats_blank_pod_uid_as_absent() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let pods = fetch(&db.pool, sandbox_id).await?;
+    let pods = fetch(&Db::from(db.pool.clone()), sandbox_id).await?;
 
     assert_eq!(pods.len(), 1);
     assert_eq!(pods[0].pod_uid, None);

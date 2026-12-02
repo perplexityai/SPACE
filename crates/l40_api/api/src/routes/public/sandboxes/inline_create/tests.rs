@@ -1151,7 +1151,7 @@ mod postgres {
         crate::routes::public::error::PublicApiError,
     > {
         crate::routes::public::sandboxes::create_native_sandbox_operation(
-            &fixture.db.pool,
+            &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
             fixture.org_id,
             fixture.user_id,
             &pplx_space_guest_process::IdempotencyKey::parse(idempotency_key)

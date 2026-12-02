@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::PgPool;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -378,7 +379,7 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
     )
     .await?;
     let backend = StoredAccess {
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),
@@ -528,7 +529,7 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
     use pplx_space_auto_lifecycle::AutoLifecycleWakeSource;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let backend = StoredAccess {
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),

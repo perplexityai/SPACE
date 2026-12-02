@@ -4,7 +4,6 @@ use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_node_api_client::activation::IngressActivation;
 use pplx_space_node_api_client::proto::ImplicitWakeActivity;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -16,7 +15,7 @@ struct Activator {
     owners: ActivationOwners,
 }
 struct StoredAccess {
-    pool: PgPool,
+    db: Db,
     controller: SandboxController,
     /// Runs a wake it queues in this process when offered; `None` leaves
     /// every wake queued for the dispatcher.
@@ -95,7 +94,7 @@ impl ActivationOwners {
 
 /// Reuse the API's controller, admission, caches and lifecycle task ownership.
 pub(crate) fn ingress_activation(
-    pool: PgPool,
+    db: impl Into<Db>,
     controller: SandboxController,
     inline: crate::inline_operations::InlineLifecycle,
     tasks: TaskTracker,
@@ -103,7 +102,7 @@ pub(crate) fn ingress_activation(
 ) -> Arc<dyn IngressActivation> {
     Arc::new(Activator {
         backend: Arc::new(StoredAccess {
-            pool,
+            db: db.into(),
             controller,
             inline: Some(inline),
         }),
@@ -122,14 +121,14 @@ impl AccessBackend for StoredAccess {
         id: SandboxId,
         activity: ExecutionActivityKind,
     ) -> Result<bool, Status> {
-        let Some(sandbox) = fetch_sandbox(&self.pool, id)
+        let Some(sandbox) = fetch_sandbox(&self.db, id)
             .await
             .map_err(|error| Status::internal(error.to_string()))?
         else {
             return Ok(false);
         };
         crate::routes::public::sessions::queue_implicit_wake(
-            &self.pool,
+            &self.db,
             self.inline.as_ref(),
             &sandbox,
             activity,
@@ -141,7 +140,7 @@ impl AccessBackend for StoredAccess {
         })
     }
     async fn observe(&self, id: SandboxId) -> Result<Observation, Status> {
-        let sandbox = fetch_sandbox(&self.pool, id)
+        let sandbox = fetch_sandbox(&self.db, id)
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
@@ -152,13 +151,13 @@ impl AccessBackend for StoredAccess {
                 .map_err(|error| Status::internal(error.to_string()))?,
             access_wake: ExecutionActivityKind::Access
                 .allows_implicit_wake(&sandbox.auto_lifecycle),
-            restore_owned: pplx_space_sandbox_store::restore_owner_active(&self.pool, id)
+            restore_owned: pplx_space_sandbox_store::restore_owner_active(&self.db, id)
                 .await
                 .map_err(|error| Status::internal(error.to_string()))?,
         })
     }
     async fn reachable(&self, id: SandboxId) -> Result<bool, Status> {
-        let sandbox = fetch_sandbox(&self.pool, id)
+        let sandbox = fetch_sandbox(&self.db, id)
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
@@ -169,7 +168,7 @@ impl AccessBackend for StoredAccess {
             return Ok(false);
         }
         super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            &Db::from(self.pool.clone()),
+            &self.db,
             &sandbox,
             super::lifecycle::SandboxAction::Spaced,
         )
@@ -185,7 +184,7 @@ impl AccessBackend for StoredAccess {
     async fn access(&self, id: SandboxId) -> Result<AccessOutcome, Status> {
         // Re-read policy/lifecycle at activation entry; the observation is not
         // authority to wake after an intervening policy or lifecycle change.
-        let sandbox = fetch_sandbox(&self.pool, id)
+        let sandbox = fetch_sandbox(&self.db, id)
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
@@ -203,7 +202,7 @@ impl AccessBackend for StoredAccess {
             // lifecycle publication, inside the cancellation-independent owner.
             self.controller
                 .action(
-                    &Db::from(self.pool.clone()),
+                    &self.db,
                     id,
                     Some(&sandbox),
                     SandboxApiMetricIdentity::native("ingress"),
@@ -224,7 +223,7 @@ impl AccessBackend for StoredAccess {
             &self.controller.substrate,
             self.controller.cluster_admission.as_ref(),
             true,
-            &Db::from(self.pool.clone()),
+            &self.db,
             &sandbox,
             SandboxApiMetricIdentity::native("ingress"),
             Some(ExecutionActivityKind::Access),

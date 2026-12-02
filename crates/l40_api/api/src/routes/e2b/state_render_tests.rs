@@ -17,6 +17,7 @@ use axum::response::IntoResponse;
 use futures_util::StreamExt as _;
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::SandboxConditionType;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{StoredSandboxLifecycle, test_support::NON_CANONICAL_ROWS};
@@ -233,21 +234,26 @@ async fn render_row(
         &tracked,
         0,
     );
-    let native =
-        match read_public_sandbox(pool, OrgId::from_uuid(SEED_ORG_ID), sandbox_id.into()).await {
-            Ok(sandbox) => {
-                let ready = sandbox
-                    .conditions
-                    .iter()
-                    .find(|condition| condition.condition_type == SandboxConditionType::Ready)
-                    .map_or_else(
-                        || "none".to_string(),
-                        |condition| condition.status.to_string(),
-                    );
-                format!("{} ready={ready}", sandbox.state)
-            }
-            Err(error) => error.into_response().status().as_u16().to_string(),
-        };
+    let native = match read_public_sandbox(
+        &Db::from(pool.clone()),
+        OrgId::from_uuid(SEED_ORG_ID),
+        sandbox_id.into(),
+    )
+    .await
+    {
+        Ok(sandbox) => {
+            let ready = sandbox
+                .conditions
+                .iter()
+                .find(|condition| condition.condition_type == SandboxConditionType::Ready)
+                .map_or_else(
+                    || "none".to_string(),
+                    |condition| condition.status.to_string(),
+                );
+            format!("{} ready={ready}", sandbox.state)
+        }
+        Err(error) => error.into_response().status().as_u16().to_string(),
+    };
 
     Ok(format!(
         "admin={admin:<40} ecw list={ecw_list:<7} get={ecw_get:<7} gate={ecw_gate:<4} \

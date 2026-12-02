@@ -1,4 +1,5 @@
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api_http::PublicJson;
 
 use std::sync::Arc;
@@ -55,13 +56,14 @@ pub async fn stat_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileStatRequest>,
 ) -> Result<Json<FileStatResponse>, PublicApiError> {
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let db = Db::from(state.pool.clone());
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
     let response = state
         .sandbox_controller
         .spaced_stat(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_stat"),
             sandbox.id,
@@ -84,14 +86,15 @@ pub async fn list_files(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileListRequest>,
 ) -> Result<Json<FileListResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let depth = list_depth(request.depth)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
     let mut stream = state
         .sandbox_controller
         .spaced_list(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_list"),
             sandbox.id,
@@ -122,14 +125,15 @@ pub async fn read_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileReadRequest>,
 ) -> Result<Response, PublicApiError> {
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let db = Db::from(state.pool.clone());
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     validate_read_length(request.length)?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
     let stream = state
         .sandbox_controller
         .spaced_read(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_read"),
             pplx_space_native_files::read_request(
@@ -186,8 +190,9 @@ pub async fn write_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileWriteRequest>,
 ) -> Result<Json<FileWriteResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let idempotency_key = idempotency_key(&headers)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let FileWriteRequest {
         path,
         data_base64,
@@ -210,7 +215,7 @@ pub async fn write_file(
         let response = state
             .sandbox_controller
             .spaced_write(
-                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &db,
                 &sandbox,
                 metric,
                 stream::iter(spaced_write_requests(
@@ -225,7 +230,6 @@ pub async fn write_file(
     }
     // Kept for a second attempt; each attempt copies one chunk at a time.
     let chunks: Arc<[Vec<u8>]> = chunks.into();
-    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let attempt = |key: IdempotencyKey| {
         state.sandbox_controller.spaced_write(
             &db,
@@ -264,9 +268,10 @@ pub async fn write_file_batch(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileWriteBatchRequest>,
 ) -> Result<Json<FileWriteBatchResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let idempotency_key = idempotency_key(&headers)?;
     validate_write_batch_shape(&request)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let parents = request.parents;
     let entries = decode_write_batch_entries(request.entries)?;
@@ -288,7 +293,6 @@ pub async fn write_file_batch(
         &fingerprint,
     )
     .await?;
-    let db = pplx_space_postgres_pool::Db::from(state.pool.clone());
     let attempt = |entries: Vec<SpacedWriteBatchEntry>, key: &IdempotencyKey| {
         state.sandbox_controller.spaced_write_batch(
             &db,
@@ -327,8 +331,9 @@ pub async fn mkdir_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileMkdirRequest>,
 ) -> Result<Json<FileMutationResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let idempotency_key = idempotency_key(&headers)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
     bind_request_key(
@@ -342,7 +347,7 @@ pub async fn mkdir_file(
     state
         .sandbox_controller
         .spaced_mkdir(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_mkdir"),
             pplx_space_native_files::spaced_mkdir_request(
@@ -365,8 +370,9 @@ pub async fn remove_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileRemoveRequest>,
 ) -> Result<Json<FileMutationResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let idempotency_key = idempotency_key(&headers)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
     bind_request_key(
@@ -380,7 +386,7 @@ pub async fn remove_file(
     state
         .sandbox_controller
         .spaced_remove(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_remove"),
             pplx_space_native_files::remove_request(
@@ -403,8 +409,9 @@ pub async fn rename_file(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileRenameRequest>,
 ) -> Result<Json<FileMutationResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let idempotency_key = idempotency_key(&headers)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let old_path = parse_guest_path(request.old_path)?;
     let new_path = parse_guest_path(request.new_path)?;
@@ -422,7 +429,7 @@ pub async fn rename_file(
     state
         .sandbox_controller
         .spaced_rename(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_rename"),
             pplx_space_native_files::rename_request(
@@ -446,10 +453,11 @@ pub async fn enable_file_change_tracking(
     Path(sandbox_id): Path<String>,
     body: Option<PublicJson<FileChangeTrackingRequest>>,
 ) -> Result<Json<FileChangeTrackingResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let _idempotency_key = idempotency_key(&headers)?;
     let request = body.map(|PublicJson(request)| request).unwrap_or_default();
     validate_tracking_enabled(&request)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let roots = request
         .roots
@@ -459,7 +467,7 @@ pub async fn enable_file_change_tracking(
     let response = state
         .sandbox_controller
         .spaced_enable_file_changes(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_changes_enable"),
             pplx_space_native_files::enable_file_changes_request(
@@ -489,14 +497,15 @@ pub async fn disable_file_change_tracking(
     Path(sandbox_id): Path<String>,
     body: Option<PublicJson<FileChangeTrackingRequest>>,
 ) -> Result<Json<FileMutationResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     let _idempotency_key = idempotency_key(&headers)?;
     let request = body.map(|PublicJson(request)| request).unwrap_or_default();
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     state
         .sandbox_controller
         .spaced_disable_file_changes(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_changes_disable"),
             pplx_space_native_files::disable_file_changes_request(sandbox.id, user.as_ref()),
@@ -513,13 +522,14 @@ pub async fn modified_files(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<FileModifiedRequest>,
 ) -> Result<Json<FileModifiedResponse>, PublicApiError> {
+    let db = Db::from(state.pool.clone());
     validate_modified_filters(&request)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let response = state
         .sandbox_controller
         .spaced_get_modified_files(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &db,
             &sandbox,
             SandboxApiMetricIdentity::native("files_modified"),
             pplx_space_native_files::modified_files_request(
@@ -539,12 +549,12 @@ pub async fn modified_files(
 
 async fn ensure_sandbox_owner(
     authorized: Option<Extension<AuthorizedSandbox>>,
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: &str,
 ) -> Result<Sandbox, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
-    authorized_sandbox(authorized, pool, org_id, sandbox_id).await
+    authorized_sandbox(authorized, db, org_id, sandbox_id).await
 }
 
 async fn mkdir_parent(

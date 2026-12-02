@@ -1,4 +1,5 @@
 use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api_http::PublicJson;
 
 use std::str::FromStr;
@@ -308,7 +309,13 @@ async fn ensure_sandbox_owner(
     sandbox_id: &str,
 ) -> Result<Sandbox, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
-    authorized_sandbox(authorized, &state.pool, org_id, sandbox_id).await
+    authorized_sandbox(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org_id,
+        sandbox_id,
+    )
+    .await
 }
 
 pub(in crate::routes::public) fn controller_error(error: ControllerError) -> PublicApiError {

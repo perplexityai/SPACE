@@ -12,6 +12,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_guest_process::{
     GuestUserName, IdempotencyKey, ProcessCommand, validate_linux_guest_path_input,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     CreateCommandRequest, CreateFileWatchSessionRequest, CreatePortSessionRequest,
     CreateProcessRequest, CreateProtocolSessionRequest, CreateTerminalSessionRequest,
@@ -76,7 +77,13 @@ pub async fn create_terminal_session(
 ) -> Result<(StatusCode, Json<PublicSession>), PublicApiError> {
     validate_terminal_size(request.size.as_ref())?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let _sandbox = ensure_sandbox_owner(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+    )
+    .await?;
     let session = create_terminal_session_for_sandbox(
         &state,
         org.id,
@@ -149,7 +156,8 @@ pub async fn create_process_session(
 ) -> Result<(StatusCode, Json<PublicSession>), PublicApiError> {
     validate_process_request(&request)?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let db = Db::from(state.pool.clone());
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, sandbox_id).await?;
     let lifecycle = sandbox_lifecycle(&sandbox)?;
     let admission = command_admission(lifecycle, &sandbox.auto_lifecycle);
     let request_json = serde_json::to_value(&request).map_err(|error| {
@@ -184,7 +192,7 @@ pub async fn create_process_session(
     .await?;
     if admission == CommandAdmission::AdmitAndWake {
         enqueue_implicit_wake(
-            &state.pool,
+            &db,
             Some(&state.inline_lifecycle),
             org.id,
             sandbox_id,
@@ -207,7 +215,8 @@ pub async fn create_command(
     PublicJson(request): PublicJson<CreateCommandRequest>,
 ) -> Result<Response, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let db = Db::from(state.pool.clone());
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, sandbox_id).await?;
     let idempotency_key = idempotency_key(&headers)?;
     let event_stream = accepts_event_stream(&headers);
     if event_stream {
@@ -230,7 +239,7 @@ pub async fn create_command(
     .await?;
     if admission == CommandAdmission::AdmitAndWake {
         enqueue_implicit_wake(
-            &state.pool,
+            &db,
             Some(&state.inline_lifecycle),
             org.id,
             sandbox_id,
@@ -364,7 +373,7 @@ fn sandbox_lifecycle(sandbox: &Sandbox) -> Result<SandboxLifecycle, PublicApiErr
 /// With `inline`, a wake it creates rather than joins may run in this
 /// process instead (see [`InlineLifecycle`]); the caller does not wait for it.
 async fn enqueue_implicit_wake(
-    pool: &sqlx::PgPool,
+    db: &Db,
     inline: Option<&InlineLifecycle>,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
@@ -382,7 +391,7 @@ async fn enqueue_implicit_wake(
         wake_activity: record_activity.then_some(activity.into()),
     }
     .into_json();
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let target_id = sandbox_id.to_string();
     let traceparent = crate::public_operations::request_traceparent();
     let path = InlineAdmissionPath::ImplicitWake;
@@ -428,7 +437,7 @@ async fn enqueue_implicit_wake(
 /// records `activity` as [`enqueue_implicit_wake`] says for
 /// `record_activity`.
 pub(crate) async fn queue_implicit_wake(
-    pool: &sqlx::PgPool,
+    db: &Db,
     inline: Option<&InlineLifecycle>,
     sandbox: &Sandbox,
     activity: ExecutionActivityKind,
@@ -449,7 +458,7 @@ pub(crate) async fn queue_implicit_wake(
         // then is judged as it is now, so one that has come to allow
         // `activity` wakes the sandbox.
         let observed = pplx_space_sandbox_store::activation_observation(
-            pool,
+            db,
             sandbox.org_id,
             sandbox.id,
             &sandbox_id.to_string(),
@@ -475,7 +484,7 @@ pub(crate) async fn queue_implicit_wake(
         CommandAdmission::Refuse => Ok(false),
         CommandAdmission::AdmitAndWake => {
             enqueue_implicit_wake(
-                pool,
+                db,
                 inline,
                 sandbox.org_id,
                 sandbox_id,
@@ -569,7 +578,13 @@ pub async fn create_file_watch_session(
         return Err(PublicApiError::bad_request("path must not be empty"));
     }
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let _sandbox = ensure_sandbox_owner(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+    )
+    .await?;
     let request_json = serde_json::to_value(&request).map_err(|error| {
         tracing::error!(error = %error, "failed to serialize file watch session request");
         PublicApiError::internal()
@@ -613,21 +628,17 @@ pub async fn create_port_session(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<CreatePortSessionRequest>,
 ) -> Result<(StatusCode, Json<PublicSession>), PublicApiError> {
+    let db = Db::from(state.pool.clone());
     if request.port == 0 {
         return Err(PublicApiError::bad_request(
             "port must be between 1 and 65535",
         ));
     }
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, sandbox_id).await?;
     state
         .sandbox_controller
-        .ensure_sandbox_port_exposure_applied(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandbox,
-            request.port,
-            "native",
-        )
+        .ensure_sandbox_port_exposure_applied(&db, &sandbox, request.port, "native")
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -682,21 +693,17 @@ pub async fn create_protocol_session(
     Path(sandbox_id): Path<String>,
     PublicJson(request): PublicJson<CreateProtocolSessionRequest>,
 ) -> Result<(StatusCode, Json<PublicSession>), PublicApiError> {
+    let db = Db::from(state.pool.clone());
     if request.port == 0 {
         return Err(PublicApiError::bad_request(
             "port must be between 1 and 65535",
         ));
     }
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &db, org.id, sandbox_id).await?;
     state
         .sandbox_controller
-        .ensure_sandbox_port_exposure_applied(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandbox,
-            request.port,
-            "native",
-        )
+        .ensure_sandbox_port_exposure_applied(&db, &sandbox, request.port, "native")
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -750,7 +757,13 @@ pub async fn get_session(
     Path((sandbox_id, session_id)): Path<(String, String)>,
 ) -> Result<Json<PublicSession>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let _sandbox = ensure_sandbox_owner(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+    )
+    .await?;
     let session_id = parse_session_id(&session_id)?;
     let store = state.public_session_store();
     let Some(session) = store.fetch_session(org.id, sandbox_id, session_id).await? else {
@@ -767,7 +780,13 @@ pub async fn list_sessions(
     Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<PublicPage<PublicSession>>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let _sandbox = ensure_sandbox_owner(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+    )
+    .await?;
     let limit = query.limit();
     let store = state.public_session_store();
     let mut sessions = store
@@ -806,7 +825,13 @@ pub async fn revoke_session(
     Path((sandbox_id, session_id)): Path<(String, String)>,
 ) -> Result<Json<PublicSession>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let _sandbox = ensure_sandbox_owner(
+        authorized,
+        &Db::from(state.pool.clone()),
+        org.id,
+        sandbox_id,
+    )
+    .await?;
     let session_id = parse_session_id(&session_id)?;
     let store = state.public_session_store();
     let Some(session) = store
@@ -904,11 +929,11 @@ struct RouteSessionCreate<'a> {
 
 async fn ensure_sandbox_owner(
     authorized: Option<Extension<AuthorizedSandbox>>,
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<Sandbox, PublicApiError> {
-    authorized_sandbox(authorized, pool, org_id, sandbox_id).await
+    authorized_sandbox(authorized, db, org_id, sandbox_id).await
 }
 
 fn validate_terminal_size(size: Option<&TerminalSize>) -> Result<(), PublicApiError> {

@@ -1,17 +1,16 @@
 use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_teardown::observed_states::{self, ObservedStateWithNode};
-use sqlx::PgPool;
 
-use crate::routes::debug::{response::ObservedResources, sources::begin_read_only};
+use crate::routes::debug::response::ObservedResources;
 
 pub(in crate::routes::debug) async fn fetch(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<Option<ObservedResources>, DbError> {
-    let mut tx = begin_read_only(pool).await?;
-    let observed = observed_states::get_with_node(&mut *tx, sandbox_id).await?;
+    let mut tx = db.begin_snapshot().await?;
+    let observed = observed_states::get_with_node(&mut tx, sandbox_id).await?;
     tx.commit().await?;
     Ok(observed.map(ObservedResources::from))
 }

@@ -138,7 +138,8 @@ async fn federated_replay_uses_the_owner_organization_namespace() -> TestResult 
     .await?;
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, api_key_org_id, Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), api_key_org_id, Some(&owner))
+            .await?,
         Some(owner_org_id)
     );
     Ok(())
@@ -154,7 +155,7 @@ async fn first_federated_fork_materializes_the_owner_namespace() -> TestResult {
     };
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), OrgId::new(), Some(&owner)).await?,
         None
     );
     let materialized = crate::federated_identity::materialize_owner(
@@ -164,7 +165,7 @@ async fn first_federated_fork_materializes_the_owner_namespace() -> TestResult {
     .await?;
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), OrgId::new(), Some(&owner)).await?,
         Some(materialized.org_id)
     );
     Ok(())
@@ -180,7 +181,7 @@ async fn invalid_federated_grant_does_not_materialize_owner_namespace() -> TestR
     };
 
     let error = prepare_fork_owner(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::new(),
         None,
         &HeaderMap::new(),
