@@ -2,7 +2,7 @@
 //! report, the `drained` edge, the cancel, the terminate transaction and
 //! the listing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use pplx_space_accounts::{OrgId, UserId};
@@ -1006,17 +1006,17 @@ async fn listed(pool: &PgPool, node_id: NodeId) -> TestResult<V2Node> {
 }
 
 /// The terminate transaction fences only its generation's unfenced
-/// `terminating` node with a recorded instance, after its reference
-/// cleanup: the durably suspended rows naming it released, their executions
-/// retired, and counted in `evacuated_total`, though no drained tick ran
-/// before the terminate. A row or execution that still names it holds the
-/// fence, recorded in `drain_last_error`, while the cleanup it ran commits,
-/// its count included: a pin, a stopped row, a row placed on the node by
+/// `terminating` node with a recorded instance, holding the clean report the
+/// tick stored, once nothing names it. It releases nothing: a durable
+/// suspended row the pin repair left still names the node and holds the
+/// fence, and no `evacuated_total` is written. A row or execution that names
+/// it holds the fence, recorded in `drain_last_error` with the rows the
+/// repair held: a pin, a stopped row, a row placed on the node by
 /// `active_node_id` alone, an active execution on its Kubernetes name. The
 /// fence is refused as moved when the row no longer carries the Kubernetes
 /// UID, or the instance, the tick listed and its `DrainNode` call was made
-/// against; an instance recorded since a listing that had none, under the
-/// same UID, is fenced.
+/// against, or another report than the tick's clean one; an instance
+/// recorded since a listing that had none, under the same UID, is fenced.
 #[tokio::test(flavor = "current_thread")]
 async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -1025,7 +1025,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
     let pool = &db.pool;
     for case in [
         "fenced",
-        "released then fenced",
+        "a durable pin the repair left holds",
         "another generation",
         "already fenced",
         "drained",
@@ -1037,6 +1037,8 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         "listed under another uid",
         "listed with another instance",
         "an instance recorded since a listing with none",
+        "another report stored since",
+        "a report with an entry pending",
     ] {
         let reached = if case == "drained" {
             Reached::Drained
@@ -1047,23 +1049,33 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         if case == "already fenced" {
             fence(pool, node_id, "i-0000000000000e0e0").await?;
         }
-        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
         let name = identity(pool, node_id, (case != "no instance").then_some(INSTANCE)).await?;
+        if case == "a report with an entry pending" {
+            let mut pending = finished();
+            pending.pending.push(drain_v2::StoredV2Pending {
+                sandbox_id: SandboxId::new().to_string(),
+                wait: drain_v2::StoredV2Wait::Moving,
+                running: false,
+                reason: String::new(),
+                since: None,
+                pool_member: false,
+            });
+            record_v2_report(pool, node_id, drain, &pending, &[], &[]).await?;
+        }
+        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
         let generation = if case == "another generation" {
             drain + 1
         } else {
             drain
         };
-        let mut releasable = None;
+        let mut left = None;
         let mut holder = None;
         match case {
-            "released then fenced" | "held by a row" => {
+            "a durable pin the repair left holds" | "held by a row" => {
                 let id = suspended(pool, node_id).await?;
                 durable(pool, id).await?;
-                releasable = Some(id);
-                if case == "held by a row" {
-                    holder = Some(suspended(pool, node_id).await?);
-                }
+                left = Some(id);
+                holder = Some(id);
             }
             "held by a stopped row" => {
                 holder = Some(stamped(pool, node_id, ActionStamp::Stop).await?);
@@ -1078,13 +1090,24 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             }
             _ => {}
         }
-        let (listed_uid, listed_instance) = match case {
-            "listed under another uid" => (Some("uid-before"), Some(INSTANCE)),
-            "listed with another instance" => (Some("uid"), Some("i-0000000000000b0b0")),
-            "an instance recorded since a listing with none" | "no instance" => (Some("uid"), None),
-            _ => (Some("uid"), Some(INSTANCE)),
+        let mut node = listed(pool, node_id).await?;
+        match case {
+            "listed under another uid" => node.k8s_node_uid = Some("uid-before".to_owned()),
+            "listed with another instance" => {
+                node.instance_id = Some("i-0000000000000b0b0".to_owned());
+            }
+            "an instance recorded since a listing with none" => node.instance_id = None,
+            _ => {}
+        }
+        let reported_at = if case == "another report stored since" {
+            finished().reported_at + 1
+        } else {
+            finished().reported_at
         };
-        let fence = fence_v2_node(pool, node_id, generation, listed_uid, listed_instance).await?;
+        let repair_held = holder
+            .map(|id| vec![(id, "a synthetic hold".to_owned())])
+            .unwrap_or_default();
+        let fence = fence_v2_node(pool, &node, generation, reported_at, &repair_held).await?;
         let (_, _, stored, last_error) = columns(pool, node_id).await?;
         let fenced = stored
             .as_ref()
@@ -1092,9 +1115,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match case {
-            "fenced"
-            | "released then fenced"
-            | "an instance recorded since a listing with none" => {
+            "fenced" | "an instance recorded since a listing with none" => {
                 assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
                 assert_eq!(fenced.as_deref(), Some(INSTANCE), "{case}");
                 assert_eq!(
@@ -1106,7 +1127,8 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
                 assert_eq!(fence, Fence::NoInstance, "{case}");
                 assert_eq!(stored.as_ref(), Some(&status), "{case}");
             }
-            "held by a row"
+            "a durable pin the repair left holds"
+            | "held by a row"
             | "held by a stopped row"
             | "held by a placed row"
             | "held by an execution" => {
@@ -1115,6 +1137,12 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
                 };
                 let holder = holder.ok_or("holder")?;
                 assert!(held.contains(&holder.to_string()), "{case}: {held}");
+                assert!(
+                    held.starts_with(&format!(
+                        "terminate held: {holder}: a synthetic hold; references: "
+                    )),
+                    "{case}: the repair's reason leads, then the references: {held}"
+                );
                 assert_eq!(last_error.as_deref(), Some(held.as_str()), "{case}");
                 assert_eq!(fenced, None, "{case}");
             }
@@ -1123,13 +1151,143 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
                 assert_eq!(stored.as_ref(), Some(&status), "{case}");
             }
         }
-        if let Some(id) = releasable {
-            let (active, target) = homes(pool, id).await?;
-            assert_eq!((active, target), (None, None), "{case}: released");
+        if let Some(id) = left {
+            assert_eq!(
+                homes(pool, id).await?,
+                (Some(node_id), Some(node_id)),
+                "{case}: the fence releases nothing"
+            );
             let status = StoredV2Status::from_column(stored.as_ref())?.ok_or("status")?;
-            assert_eq!(status.evacuated_total, [id.to_string()], "{case}: counted");
+            assert!(status.evacuated_total.is_empty(), "{case}: nothing counted");
         }
     }
+    Ok(())
+}
+
+/// One pin repair batch, under the node's lock: on the unfenced drain the
+/// tick listed, `draining` or `terminating`, holding the clean report it
+/// stored, it releases a durable suspended row naming the node that the
+/// node never listed, and writes no `evacuated_total`; a row the node listed
+/// with another capture than the catalog's is held, named. Nothing is
+/// released, and the batch is moved, on a fenced row, a `drained` listing
+/// (no fresh report), another report than the tick's, a report with an
+/// entry pending, or a registration that moved the machine.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for case in [
+        "terminating",
+        "draining",
+        "fenced",
+        "drained",
+        "another report",
+        "pending",
+        "another uid",
+    ] {
+        let reached = match case {
+            "draining" | "pending" => Reached::Draining,
+            "drained" => Reached::Drained,
+            _ => Reached::Terminating,
+        };
+        let (node_id, generation) = done(pool, reached, &[]).await?;
+        identity(pool, node_id, Some(INSTANCE)).await?;
+        let unlisted = suspended(pool, node_id).await?;
+        durable(pool, unlisted).await?;
+        let listed_other = suspended(pool, node_id).await?;
+        durable(pool, listed_other).await?;
+        if case == "fenced" {
+            fence(pool, node_id, INSTANCE).await?;
+        }
+        if case == "pending" {
+            let mut pending = finished();
+            pending.pending.push(drain_v2::StoredV2Pending {
+                sandbox_id: SandboxId::new().to_string(),
+                wait: drain_v2::StoredV2Wait::Moving,
+                running: false,
+                reason: String::new(),
+                since: None,
+                pool_member: false,
+            });
+            record_v2_report(pool, node_id, generation, &pending, &[], &[]).await?;
+        }
+        let mut node = listed(pool, node_id).await?;
+        if case == "another uid" {
+            node.k8s_node_uid = Some("uid-before".to_owned());
+        }
+        let reported_at = if case == "another report" {
+            finished().reported_at + 1
+        } else {
+            finished().reported_at
+        };
+        let listed_captures = HashMap::from([(listed_other, Uuid::now_v7())]);
+        let batch =
+            repair_v2_pins(pool, &node, generation, reported_at, &listed_captures, None).await?;
+        let status = StoredV2Status::from_column(columns(pool, node_id).await?.2.as_ref())?
+            .ok_or("status")?;
+        assert!(status.evacuated_total.is_empty(), "{case}: nothing counted");
+        match case {
+            "terminating" | "draining" => {
+                let PinRepair::Batch(batch) = batch else {
+                    panic!("{case}: {batch:?}");
+                };
+                assert_eq!(batch.released, [unlisted], "{case}");
+                assert!(batch.end, "{case}");
+                let (held, why) = batch.held.first().ok_or("one held")?;
+                assert_eq!(*held, listed_other, "{case}");
+                assert!(why.contains("the node listed"), "{case}: {why}");
+                assert_eq!(homes(pool, unlisted).await?, (None, None), "{case}");
+                assert_eq!(
+                    homes(pool, listed_other).await?,
+                    (Some(node_id), Some(node_id)),
+                    "{case}"
+                );
+            }
+            _ => {
+                assert_eq!(batch, PinRepair::Moved, "{case}");
+                assert_eq!(
+                    homes(pool, unlisted).await?,
+                    (Some(node_id), Some(node_id)),
+                    "{case}: nothing released"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A repair batch that finds a candidate's lock held by another writer past
+/// its bound is contended and changes nothing; the next batch, once the
+/// writer let go, releases the row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_contended_repair_batch_changes_nothing_and_the_next_resumes() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    let id = suspended(pool, node_id).await?;
+    durable(pool, id).await?;
+    let node = listed(pool, node_id).await?;
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(id)
+        .execute(&mut *holder)
+        .await?;
+    let reported_at = finished().reported_at;
+    let batch = repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), None).await?;
+    assert_eq!(batch, PinRepair::Contended);
+    assert_eq!(homes(pool, id).await?, (Some(node_id), Some(node_id)));
+    holder.rollback().await?;
+    let PinRepair::Batch(batch) =
+        repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), None).await?
+    else {
+        panic!("a batch");
+    };
+    assert_eq!(batch.released, [id]);
     Ok(())
 }
 
@@ -1852,5 +2010,518 @@ async fn retention_keeps_the_source_the_verdict_accepted() -> TestResult {
             .map(|candidate| candidate.snapshot_id.as_uuid())
             .collect();
     assert_eq!(candidates, [older]);
+    Ok(())
+}
+
+/// The pin repair's wall time on a synthetic shape of 200,000 pins (each a
+/// suspended row pinned to the node by `target_node_id`, with a marked ready
+/// full capture at a parseable location and a stale active execution on the
+/// node's name), 2,000 held rows (no capture) and 200,000 started rows on
+/// another node: every batch of the production transaction
+/// ([`repair_v2_pins`]) of a pass, timed, and the batches grouped into the
+/// step's budget ([`crate::node_drain::v2`]'s 3 s) as ticks would run them;
+/// then the fence on what the pass held. Ignored: run with
+/// `--ignored --nocapture` to measure. Synthetic inputs only.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "a measurement on a 400,000-row synthetic shape"]
+async fn the_repair_pass_on_the_synthetic_pin_shape() -> TestResult {
+    const PINS: i64 = 200_000;
+    const HELD: i64 = 2_000;
+    const BACKGROUND: i64 = 200_000;
+    const BUDGET: Duration = Duration::from_secs(3);
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    let name = identity(pool, node_id, Some(INSTANCE)).await?;
+    let other = worker(pool).await?;
+    let seeded = std::time::Instant::now();
+    for statement in [
+        sql!(
+            "INSERT INTO sandboxes
+                (id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
+                 network_policy_generation, placement_changed_at, current_local_artifact_id,
+                 current_local_artifact_kind, current_local_artifact_origin)
+             SELECT id, $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced', $3, 1,
+                    NOW() - INTERVAL '1 hour', id, 'full', 'suspend'
+               FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, $4)) pins"
+        ),
+        sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                    artifact_kind, artifact_origin, org_id)
+             SELECT gen_random_uuid(), id, 'full', 'ready', NOW() - INTERVAL '1 minute', id,
+                    'full', 'suspend', org_id
+               FROM sandboxes WHERE target_node_id = $3 AND $4 > 0 AND $1::UUID IS NOT NULL
+                AND $2::UUID IS NOT NULL"
+        ),
+    ] {
+        sqlx::query(statement)
+            .bind(SEED_USER_ID)
+            .bind(Uuid::parse_str(ORG)?)
+            .bind(node_id)
+            .bind(PINS)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
+         SELECT gen_random_uuid(), sn.id,
+                's3://test-bucket/pin-shape/' || sn.sandbox_id || '?region=us-east-1', sn.org_id
+           FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
+          WHERE s.target_node_id = $1"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+         SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $2, 'suspended',
+                TRUE
+           FROM sandboxes WHERE target_node_id = $1"
+    ))
+    .bind(node_id)
+    .bind(&name)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes
+            (id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
+             network_policy_generation, placement_changed_at)
+         SELECT gen_random_uuid(), $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced', $3, 1,
+                NOW() - INTERVAL '1 hour'
+           FROM generate_series(1, $4)"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(Uuid::parse_str(ORG)?)
+    .bind(node_id)
+    .bind(HELD)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes
+            (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+             target_node_id, network_policy_generation, placement_changed_at)
+         SELECT gen_random_uuid(), $1::UUID, $2::UUID, 'k8s', 'started', 'on_node', $3, $3, 1,
+                NOW() - INTERVAL '1 hour'
+           FROM generate_series(1, $4)"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(Uuid::parse_str(ORG)?)
+    .bind(other)
+    .bind(BACKGROUND)
+    .execute(pool)
+    .await?;
+    for table in [
+        "sandboxes",
+        "snapshots",
+        "snapshot_storage_locations",
+        "sandbox_k8s_executions",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            .execute(pool)
+            .await?;
+    }
+    println!("seeded in {:?}", seeded.elapsed());
+
+    let node = listed(pool, node_id).await?;
+    let reported_at = finished().reported_at;
+    let mut after = None;
+    let mut times = Vec::new();
+    let mut released = 0;
+    let mut held = Vec::new();
+    let pass = std::time::Instant::now();
+    loop {
+        let started = std::time::Instant::now();
+        let PinRepair::Batch(batch) =
+            repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), after).await?
+        else {
+            return Err("a batch".into());
+        };
+        times.push(started.elapsed());
+        released += batch.released.len();
+        held.extend(
+            batch
+                .held
+                .into_iter()
+                .take(3usize.saturating_sub(held.len())),
+        );
+        if batch.end {
+            break;
+        }
+        after = batch.last;
+    }
+    let total = pass.elapsed();
+    let mut ticks = 0;
+    let mut spent = Duration::ZERO;
+    for time in &times {
+        if spent.is_zero() {
+            ticks += 1;
+        }
+        spent += *time;
+        if spent >= BUDGET {
+            spent = Duration::ZERO;
+        }
+    }
+    let mut sorted = times.clone();
+    sorted.sort();
+    let at = |percent: usize| sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)];
+    println!(
+        "=== pass: {} batches, {released} released, {} held sample, total {total:?}, \
+         batch p50 {:?} p95 {:?} max {:?}, first {:?}, last {:?}, {ticks} budget slices of {BUDGET:?}",
+        times.len(),
+        held.len(),
+        at(50),
+        at(95),
+        sorted.last().copied().unwrap_or_default(),
+        times.first().copied().unwrap_or_default(),
+        times.last().copied().unwrap_or_default(),
+    );
+    for (n, chunk) in times.chunks(100).enumerate() {
+        let sum: Duration = chunk.iter().sum();
+        println!(
+            "batches {}..{}: mean {:?}",
+            n * 100,
+            n * 100 + chunk.len(),
+            sum / u32::try_from(chunk.len())?
+        );
+    }
+    let started = std::time::Instant::now();
+    let fence = fence_v2_node(pool, &node, generation, reported_at, &held).await?;
+    println!("=== fence {:?}: {fence:?}", started.elapsed());
+    assert!(matches!(fence, Fence::Held(_)));
+    assert_eq!(released, usize::try_from(PINS)?);
+    Ok(())
+}
+
+/// Seed `count` holds on `node` (Kubernetes name `node_name`) with ids below
+/// every generated one (`prefix` keeps each case's apart): `suspended`,
+/// pinned to the node by `target_node_id`, no observed-state row, an active
+/// execution in `execution_state` on the node's name last updated a day ago
+/// (no pod tracks it), and `snapshot`: none, or a full snapshot in that state
+/// with a live location. Returns their ids, by id.
+async fn stale_no_copy_holds(
+    pool: &PgPool,
+    node: NodeId,
+    node_name: &str,
+    prefix: u16,
+    count: i64,
+    execution_state: &str,
+    snapshot: Option<&str>,
+) -> TestResult<Vec<SandboxId>> {
+    let ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
+        "INSERT INTO sandboxes
+            (id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
+             network_policy_generation, placement_changed_at)
+         SELECT ('00000000-0000-7000-8' || lpad(to_hex($5::INT), 3, '0') || '-'
+                 || lpad(to_hex(n), 12, '0'))::UUID,
+                $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced', $3, 1,
+                NOW() - INTERVAL '1 hour'
+           FROM generate_series(1, $4) n
+         RETURNING id"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(Uuid::parse_str(ORG)?)
+    .bind(node)
+    .bind(count)
+    .bind(i32::from(prefix))
+    .fetch_all(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active,
+             updated_at)
+         SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $2, $3, TRUE,
+                NOW() - INTERVAL '1 day'
+           FROM UNNEST($1::UUID[]) AS hold(id)"
+    ))
+    .bind(&ids)
+    .bind(node_name)
+    .bind(execution_state)
+    .execute(pool)
+    .await?;
+    if let Some(state) = snapshot {
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                    artifact_kind, artifact_origin, org_id)
+             SELECT gen_random_uuid(), id, 'full', $2, NOW() - INTERVAL '1 minute',
+                    gen_random_uuid(), 'full', 'suspend', $3::UUID
+               FROM UNNEST($1::UUID[]) AS hold(id)"
+        ))
+        .bind(&ids)
+        .bind(state)
+        .bind(Uuid::parse_str(ORG)?)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations
+                (id, snapshot_id, storage_connection_string, org_id)
+             SELECT gen_random_uuid(), sn.id,
+                    's3://test-bucket/stale-hold/' || sn.sandbox_id || '?region=us-east-1',
+                    sn.org_id
+               FROM snapshots sn WHERE sn.sandbox_id = ANY($1)"
+        ))
+        .bind(&ids)
+        .execute(pool)
+        .await?;
+    }
+    let mut ids = ids;
+    ids.sort();
+    Ok(ids)
+}
+
+/// A digest of every row, execution and snapshot of `ids`: what a repair
+/// that holds them must leave byte for byte.
+async fn holds_fingerprint(pool: &PgPool, ids: &[SandboxId]) -> TestResult<String> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT md5(string_agg(row_text, '|' ORDER BY row_text)) FROM (
+             SELECT to_jsonb(s)::TEXT AS row_text FROM sandboxes s WHERE s.id = ANY($1)
+             UNION ALL
+             SELECT to_jsonb(e)::TEXT FROM sandbox_k8s_executions e WHERE e.sandbox_id = ANY($1)
+             UNION ALL
+             SELECT to_jsonb(sn)::TEXT FROM snapshots sn WHERE sn.sandbox_id = ANY($1)
+         ) rows"
+    ))
+    .bind(ids)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// One whole repair pass of `node`: every batch until the last row, as the
+/// loop runs them. Returns what it released and what it held, each by id.
+async fn repair_pass(
+    pool: &PgPool,
+    node: &V2Node,
+    generation: i64,
+) -> TestResult<(Vec<SandboxId>, Vec<(SandboxId, String)>, usize)> {
+    let mut after = None;
+    let mut released = Vec::new();
+    let mut held = Vec::new();
+    let mut batches = 0;
+    loop {
+        let PinRepair::Batch(batch) = repair_v2_pins(
+            pool,
+            node,
+            generation,
+            finished().reported_at,
+            &HashMap::new(),
+            after,
+        )
+        .await?
+        else {
+            return Err("a batch".into());
+        };
+        batches += 1;
+        released.extend(batch.released);
+        held.extend(batch.held);
+        if batch.end {
+            return Ok((released, held, batches));
+        }
+        after = batch.last;
+    }
+}
+
+/// More than a batch of the lowest-id rows naming the node are stale holds:
+/// suspended, pinned by `target_node_id`, no observed state, an active
+/// execution on the node's name in `running` or `created` last updated a day
+/// ago with no pod, and no usable ready full remote copy (no snapshot at
+/// all, or a full snapshot still `creating` or `failed`). The pass holds
+/// every one of them, each row, execution and snapshot byte for byte, for
+/// the lack of a ready remote copy, the first reason the proof finds (age
+/// alone doesn't make the stale execution a restore in flight), and reaches
+/// the releasable tail above them. With no work left the fence is held, and
+/// the node shows a named hold, not a progress line: the reference check
+/// names the pins and, separately, their active executions, and the repair's
+/// reason. A hold whose execution was updated just now is a restore in
+/// flight instead, the reason the proof finds before any snapshot's.
+#[tokio::test(flavor = "current_thread")]
+async fn stale_holds_below_a_releasable_tail_stay_pinned_and_named() -> TestResult {
+    const HOLDS: i64 = 260;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let mut prefix = 0;
+    for execution_state in ["running", "created"] {
+        for snapshot in [None, Some("creating"), Some("failed")] {
+            prefix += 1;
+            let case = format!("{execution_state} execution, snapshot {snapshot:?}");
+            let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+            let name = identity(pool, node_id, Some(INSTANCE)).await?;
+            let holds = stale_no_copy_holds(
+                pool,
+                node_id,
+                &name,
+                prefix,
+                HOLDS,
+                execution_state,
+                snapshot,
+            )
+            .await?;
+            let mut tail = Vec::new();
+            for _ in 0..3 {
+                let id = suspended(pool, node_id).await?;
+                durable(pool, id).await?;
+                tail.push(id);
+            }
+            tail.sort();
+            assert!(holds.last() < tail.first(), "{case}: the holds come first");
+            let in_flight = suspended(pool, node_id).await?;
+            durable(pool, in_flight).await?;
+            first_generation(
+                pool,
+                in_flight,
+                &format!("space-sbx-in-flight-{prefix}"),
+                "sandboxes",
+                &name,
+            )
+            .await?;
+            let before = holds_fingerprint(pool, &holds).await?;
+
+            let node = listed(pool, node_id).await?;
+            let (released, held, batches) = repair_pass(pool, &node, generation).await?;
+            assert!(batches >= 2, "{case}: {batches} batches");
+            assert_eq!(released, tail, "{case}: the tail is released");
+            let reasons: HashMap<SandboxId, String> = held.iter().cloned().collect();
+            for id in &holds {
+                let why = reasons
+                    .get(id)
+                    .ok_or_else(|| format!("{case}: {id} held"))?;
+                assert!(
+                    why.contains("the placement-fresh selection loads no ready full snapshot"),
+                    "{case}: {id}: {why}"
+                );
+            }
+            let why = reasons.get(&in_flight).ok_or("the in-flight row held")?;
+            assert!(
+                why.contains("a restore of it may be in flight"),
+                "{case}: {why}"
+            );
+            assert_eq!(reasons.len(), holds.len() + 1, "{case}");
+            assert_eq!(
+                holds_fingerprint(pool, &holds).await?,
+                before,
+                "{case}: each hold's row, execution and snapshot are as they were"
+            );
+
+            let sample: Vec<_> = held.iter().take(3).cloned().collect();
+            let fence =
+                fence_v2_node(pool, &node, generation, finished().reported_at, &sample).await?;
+            let Fence::Held(text) = fence else {
+                panic!("{case}: {fence:?}");
+            };
+            let lowest = holds.first().ok_or("a hold")?;
+            let reason = format!(
+                "terminate held: {lowest}: the placement-fresh selection loads no ready full \
+                 snapshot with a live location; "
+            );
+            assert!(
+                text.starts_with(&reason),
+                "{case}: the reason leads: {text}"
+            );
+            let references = text
+                .find("; references: ")
+                .ok_or_else(|| format!("{case}: references follow: {text}"))?;
+            for named in [
+                format!("target_node_id held by {lowest}"),
+                format!("active execution held by {lowest}"),
+            ] {
+                let at = text
+                    .find(&named)
+                    .ok_or_else(|| format!("{case}: {named}: {text}"))?;
+                assert!(at > references, "{case}: {named} after the reason: {text}");
+            }
+            let last_error = columns(pool, node_id).await?.3;
+            assert_eq!(last_error.as_deref(), Some(text.as_str()), "{case}");
+            assert!(!text.contains("pin repair in progress"), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Rows of another worker B don't enter A's repair or verdict, nor does B's
+/// heartbeat or status. A row whose pin and active execution both name B is
+/// no candidate of A's and isn't among what names A, so A's pass releases
+/// its own tail and leaves the row as it was. A row whose pin moved to B
+/// while its active execution still names A is no candidate of A's either:
+/// A's pass leaves its placement on B as it is, and the reference check,
+/// unchanged, still names and holds A for its active execution.
+#[tokio::test(flavor = "current_thread")]
+async fn another_workers_rows_neither_repair_nor_unblock_a_drain() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for case in ["pin and execution on B", "pin on B, execution on A"] {
+        let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+        let name = identity(pool, node_id, Some(INSTANCE)).await?;
+        let other = worker(pool).await?;
+        let other_name = identity(pool, other, Some("i-0000000000000b0b0")).await?;
+        let status_rows: i64 = sqlx::query_scalar(sql!(
+            "SELECT count(*) FROM node_status_snapshots WHERE node_id = $1"
+        ))
+        .bind(other)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            status_rows, 0,
+            "{case}: B has no status record, live or stale"
+        );
+        let foreign = suspended(pool, other).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET active_node_id = NULL, target_node_id = $2 WHERE id = $1"
+        ))
+        .bind(foreign)
+        .bind(other)
+        .execute(pool)
+        .await?;
+        let execution_on = if case == "pin and execution on B" {
+            &other_name
+        } else {
+            &name
+        };
+        first_generation(
+            pool,
+            foreign,
+            &format!("space-sbx-foreign-{}", foreign.as_uuid().simple()),
+            "sandboxes",
+            execution_on,
+        )
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '1 day'
+              WHERE sandbox_id = $1"
+        ))
+        .bind(foreign)
+        .execute(pool)
+        .await?;
+        let tail = suspended(pool, node_id).await?;
+        durable(pool, tail).await?;
+        let before = holds_fingerprint(pool, &[foreign]).await?;
+
+        let node = listed(pool, node_id).await?;
+        let (released, held, _) = repair_pass(pool, &node, generation).await?;
+        assert_eq!(released, [tail], "{case}");
+        assert!(held.is_empty(), "{case}: {held:?}");
+        assert_eq!(holds_fingerprint(pool, &[foreign]).await?, before, "{case}");
+        assert_eq!(homes(pool, foreign).await?, (None, Some(other)), "{case}");
+        let fence = fence_v2_node(pool, &node, generation, finished().reported_at, &[]).await?;
+        match case {
+            "pin and execution on B" => {
+                assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
+            }
+            _ => {
+                let Fence::Held(text) = fence else {
+                    panic!("{case}: {fence:?}");
+                };
+                assert!(
+                    text.contains(&format!("active execution held by {foreign}")),
+                    "{case}: {text}"
+                );
+                assert!(!text.contains("target_node_id"), "{case}: {text}");
+            }
+        }
+    }
     Ok(())
 }

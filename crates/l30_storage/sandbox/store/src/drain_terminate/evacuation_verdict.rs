@@ -74,22 +74,22 @@ pub enum ReleaseReason {
 /// selection picks it ([`crate::restore_source::suspend_restore_candidate`],
 /// newest by snapshot timestamp).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WakePick {
+pub(super) struct WakePick {
     /// The picked snapshot's local artifact, and its kind.
-    artifact_id: Option<Uuid>,
-    artifact_kind: Option<String>,
+    pub(super) artifact_id: Option<Uuid>,
+    pub(super) artifact_kind: Option<String>,
     /// Its storage connection string, unvalidated.
-    storage_uri: String,
+    pub(super) storage_uri: String,
     /// Another candidate shares its timestamp with another artifact, kind
     /// or location: the selection's order can't say which a wake loads.
-    tied: bool,
+    pub(super) tied: bool,
 }
 
 impl WakePick {
     /// The pick is exactly the reported full artifact, unambiguous, at a
     /// location that parses as a storage URI, as the wake requires before
     /// it hands the location to a node.
-    fn restores(&self, reported: Uuid) -> bool {
+    pub(super) fn restores(&self, reported: Uuid) -> bool {
         !self.tied
             && self.artifact_id == Some(reported)
             && self.artifact_kind.as_deref() == Some("full")
@@ -296,7 +296,7 @@ struct FactsRow {
 }
 
 /// One selector's pick from its four columns: none when it picks nothing.
-fn pick(
+pub(super) fn pick(
     artifact_id: Option<Uuid>,
     artifact_kind: Option<String>,
     uri: Option<String>,
@@ -314,7 +314,7 @@ fn pick(
 /// for the `sandboxes`-shaped row aliased `sandbox`: its newest candidate by
 /// snapshot timestamp, and whether another candidate ties it with another
 /// artifact, kind or location.
-fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
+pub(super) fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
     let candidate = suspend_restore_candidate(selector, sandbox, "sn", "ssl");
     format!(
         "LEFT JOIN LATERAL (

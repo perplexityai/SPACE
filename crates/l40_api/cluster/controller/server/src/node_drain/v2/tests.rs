@@ -14,6 +14,10 @@ use pplx_space_sbx_mgr_client::proto::{
 use super::cleanup::NO_INSTANCE_TO_TERMINATE;
 use super::*;
 
+/// One pin repair batch the fake sink was asked for: the node, the
+/// generation, the report it is bound to, and where it resumes.
+type Repaired = (NodeId, u64, i64, Option<SandboxId>);
+
 #[derive(Default)]
 struct FakeSink {
     nodes: Vec<V2Node>,
@@ -81,6 +85,15 @@ struct FakeSink {
     registered_instance: Mutex<HashMap<NodeId, String>>,
     /// When set, each Node GET takes this long.
     node_lookup_takes: Option<Duration>,
+    /// The pin repair's answers, in order; once they run out, each batch
+    /// answers that the pass reached the last row with nothing to release.
+    repairs: Mutex<std::collections::VecDeque<Result<PinRepair, String>>>,
+    /// Every pin repair batch asked, in order: the node, the generation,
+    /// the report it is bound to, and where it resumes. Kept out of
+    /// `calls`, since every clean report asks at least one.
+    repaired: Mutex<Vec<Repaired>>,
+    /// What each fence was handed as the repair's held rows, in order.
+    fence_held: Mutex<Vec<Vec<(SandboxId, String)>>>,
     /// When set, each `DrainNode` call reports its arrival on the sender,
     /// then waits for a permit of the semaphore.
     call_gate: Option<(
@@ -290,7 +303,34 @@ impl DrainV2Sink for FakeSink {
         Ok(true)
     }
 
-    async fn fence(&self, node: &V2Node, generation: u64) -> Result<Fence, String> {
+    async fn repair_pins(
+        &self,
+        node: &V2Node,
+        generation: u64,
+        reported_at: i64,
+        _listed: &HashMap<SandboxId, Uuid>,
+        after: Option<SandboxId>,
+    ) -> Result<PinRepair, String> {
+        self.repaired
+            .lock()
+            .unwrap()
+            .push((node.id, generation, reported_at, after));
+        self.repairs.lock().unwrap().pop_front().unwrap_or_else(|| {
+            Ok(PinRepair::Batch(RepairBatch {
+                end: true,
+                ..RepairBatch::default()
+            }))
+        })
+    }
+
+    async fn fence(
+        &self,
+        node: &V2Node,
+        generation: u64,
+        _reported_at: i64,
+        held: &[(SandboxId, String)],
+    ) -> Result<Fence, String> {
+        self.fence_held.lock().unwrap().push(held.to_vec());
         self.log(format!("fence {} {generation}", node.id));
         if let Some(error) = &self.fence_error {
             return Err(error.clone());
@@ -862,8 +902,6 @@ async fn a_node_that_does_not_answer_records_why() {
 /// row held: nothing confirmed the node cordoned.
 #[tokio::test(flavor = "current_thread")]
 async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
-    let config = V2LoopConfig::default();
-    let backoff = DispatchBackoff::new(config.dispatch_backoff_base);
     for (case, cordon_error) in [
         (
             "the cordon failed",
@@ -896,9 +934,7 @@ async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
             &FakeAuthority::ok(),
             &draining,
             None,
-            &backoff,
-            &config,
-            &PerNodeWarnPacer::new(Duration::from_secs(60)),
+            &V2LoopState::default(),
         )
         .await;
         assert_eq!(outcome.step, None, "{case}");
@@ -3231,8 +3267,6 @@ async fn a_refused_terminate_publishes_what_its_return_did() {
         Unstalled,
         Kept,
     }
-    let config = V2LoopConfig::default();
-    let backoff = DispatchBackoff::new(config.dispatch_backoff_base);
     let report = || {
         Ok(answer(
             5,
@@ -3304,9 +3338,7 @@ async fn a_refused_terminate_publishes_what_its_return_did() {
                 &FakeAuthority::ok(),
                 &target,
                 None,
-                &backoff,
-                &config,
-                &PerNodeWarnPacer::new(Duration::from_secs(60)),
+                &V2LoopState::default(),
             )
             .await;
             gauges.push(outcome.gauges);
@@ -3343,8 +3375,6 @@ async fn a_refused_terminate_publishes_what_its_return_did() {
 /// guard refused, acted on nothing and change no gauge.
 #[tokio::test]
 async fn a_finished_terminate_publishes_what_its_transaction_did() {
-    let config = V2LoopConfig::default();
-    let backoff = DispatchBackoff::new(config.dispatch_backoff_base);
     for (case, fence, fence_error, returned, publishes) in [
         ("fenced", None, None, Ok(true), true),
         (
@@ -3398,9 +3428,7 @@ async fn a_finished_terminate_publishes_what_its_transaction_did() {
             &FakeAuthority::ok(),
             &target,
             None,
-            &backoff,
-            &config,
-            &PerNodeWarnPacer::new(Duration::from_secs(60)),
+            &V2LoopState::default(),
         )
         .await;
         if publishes {
@@ -3480,7 +3508,9 @@ async fn a_tick_after_shutdown_takes_no_node() {
 
 /// Once shutdown is requested, a tick over more nodes than it calls at once
 /// takes no new node, and the calls already in flight finish: each of those
-/// nodes' reports is stored.
+/// nodes' reports is stored. Their pin repair, which runs only after a clean
+/// report, starts no batch once shutdown began, so none moves to `drained`:
+/// the next controller's tick repairs and advances them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tick_takes_no_new_node_after_shutdown() {
     let nodes: Vec<V2Node> = (0..NODE_CONCURRENCY + 4)
@@ -3521,7 +3551,8 @@ async fn a_tick_takes_no_new_node_after_shutdown() {
     );
     assert_eq!(sink.requests().len(), NODE_CONCURRENCY);
     assert_eq!(sink.reports.lock().unwrap().len(), NODE_CONCURRENCY);
-    assert_eq!(report.drained.len(), NODE_CONCURRENCY);
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(report.drained.is_empty(), "{report:?}");
 }
 
 /// A hold shortened into the past doesn't stall the drain on the next tick:
@@ -3785,4 +3816,193 @@ async fn an_unrestorable_artifact_is_named_across_ticks_and_terminates() {
             "sb-two: recording failed: connection reset"
         ]
     );
+}
+
+fn repair_batch(released: usize, last: Option<SandboxId>, end: bool) -> Result<PinRepair, String> {
+    Ok(PinRepair::Batch(RepairBatch {
+        released: (0..released).map(|_| SandboxId::new()).collect(),
+        held: Vec::new(),
+        last,
+        end,
+    }))
+}
+
+/// A draining node's clean report runs its pin repair before it moves to
+/// `drained`: each batch resumes after the last candidate of the one before,
+/// bound to the report the tick stored, and the node advances only once the
+/// pass reached the last row. A batch whose lock wait was cut off keeps the
+/// node `draining` with a progress line, not a hold, and the next tick
+/// resumes the pass where it stopped, on its own fresh report.
+#[tokio::test]
+async fn a_draining_node_repairs_its_pins_before_it_moves_to_drained() {
+    let draining = node(Some("draining"), Some(5));
+    let (first, second) = (SandboxId::new(), SandboxId::new());
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+        repairs: Mutex::new(
+            [
+                repair_batch(3, Some(first), false),
+                Ok(PinRepair::Contended),
+                repair_batch(2, Some(second), false),
+                repair_batch(0, None, true),
+            ]
+            .into(),
+        ),
+        ..FakeSink::default()
+    };
+    let state = V2LoopState::default();
+    let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+    assert!(report.drained.is_empty(), "{report:?}");
+    assert!(!called(&sink, "drained", &draining));
+    let progress = repair::repair_progress("the node moves to drained", true);
+    assert!(
+        sink.calls()
+            .contains(&format!("error {} {progress}", draining.id)),
+        "{:?}",
+        sink.calls()
+    );
+    let reported_at = sink.stored().reported_at;
+    assert_eq!(
+        *sink.repaired.lock().unwrap(),
+        [
+            (draining.id, 5, reported_at, None),
+            (draining.id, 5, reported_at, Some(first)),
+        ]
+    );
+
+    let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+    assert_eq!(report.drained, [draining.id]);
+    let repaired = sink.repaired.lock().unwrap().clone();
+    assert_eq!(
+        repaired[2..],
+        [
+            (draining.id, 5, reported_at, Some(first)),
+            (draining.id, 5, reported_at, Some(second)),
+        ]
+    );
+}
+
+/// A draining node whose report isn't clean runs no repair: the repair
+/// follows only a fresh report with nothing pending, blocked or unrecorded.
+#[tokio::test]
+async fn a_report_that_is_not_clean_runs_no_repair() {
+    let draining = node(Some("draining"), Some(5));
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([(
+            (draining.id, false),
+            Ok(answer(
+                5,
+                DrainReport {
+                    pending: vec![pending("a", DrainWait::Moving)],
+                    ..DrainReport::default()
+                },
+            )),
+        )]),
+        ..FakeSink::default()
+    };
+    run_tick(&sink, &FakeAuthority::ok()).await;
+    assert!(sink.repaired.lock().unwrap().is_empty());
+}
+
+/// A terminating node, whichever controller advanced it there without a
+/// repair (an older one never runs one), repairs its pins on its fresh clean
+/// report before the fence, and hands the fence the rows the pass held, to
+/// name if the fence is held. A pass the row moved under fences nothing. A
+/// node an older controller already fenced is past the repair: its tick
+/// asks EC2 and runs no batch.
+#[tokio::test]
+async fn a_terminating_node_repairs_before_its_fence_and_never_after() {
+    let held = SandboxId::new();
+    for case in ["held then fenced", "moved", "failed", "already fenced"] {
+        let target = if case == "already fenced" {
+            fenced(false)
+        } else {
+            node(Some("terminating"), Some(5))
+        };
+        let repairs: std::collections::VecDeque<_> = match case {
+            "held then fenced" => [Ok(PinRepair::Batch(RepairBatch {
+                released: vec![SandboxId::new()],
+                held: vec![(held, "no copy".to_owned())],
+                last: None,
+                end: true,
+            }))]
+            .into(),
+            "moved" => [Ok(PinRepair::Moved)].into(),
+            "failed" => [Err("synthetic".to_owned())].into(),
+            _ => std::collections::VecDeque::new(),
+        };
+        let sink = FakeSink {
+            nodes: vec![target.clone()],
+            responses: HashMap::from([((target.id, false), Ok(response(5, &[])))]),
+            repairs: Mutex::new(repairs),
+            ..FakeSink::default()
+        };
+        let report = run_tick(&sink, &FakeAuthority::ok()).await;
+        let repaired = sink.repaired.lock().unwrap().len();
+        match case {
+            "held then fenced" => {
+                assert_eq!(repaired, 1, "{case}");
+                assert_eq!(report.fenced, [target.id], "{case}");
+                assert_eq!(
+                    *sink.fence_held.lock().unwrap(),
+                    [vec![(held, "no copy".to_owned())]],
+                    "{case}"
+                );
+            }
+            "moved" => {
+                assert_eq!(repaired, 1, "{case}");
+                assert!(!called(&sink, "fence", &target), "{case}");
+                assert!(report.returned.is_empty(), "{case}");
+            }
+            "failed" => {
+                assert!(!called(&sink, "fence", &target), "{case}");
+                assert!(report.returned.is_empty(), "{case}: stays terminating");
+                assert!(
+                    sink.calls().iter().any(|call| call.contains(
+                        "pin repair before the fence failed: synthetic; the next tick retries"
+                    )),
+                    "{case}: {:?}",
+                    sink.calls()
+                );
+            }
+            _ => {
+                assert_eq!(repaired, 0, "{case}");
+                assert!(!called(&sink, "fence", &target), "{case}");
+                assert!(sink.requests().is_empty(), "{case}: no DrainNode call");
+            }
+        }
+    }
+}
+
+/// A pass belongs to its node's generation: a new drain of the node starts
+/// its pass again from the first row, not where the old generation's
+/// stopped.
+#[tokio::test]
+async fn a_new_generation_starts_its_pass_from_the_first_row() {
+    let mut draining = node(Some("draining"), Some(5));
+    let stopped_at = SandboxId::new();
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+        repairs: Mutex::new(
+            [
+                repair_batch(1, Some(stopped_at), false),
+                Ok(PinRepair::Contended),
+            ]
+            .into(),
+        ),
+        ..FakeSink::default()
+    };
+    let state = V2LoopState::default();
+    tick(&sink, &FakeAuthority::ok(), &state).await;
+    draining.generation = Some(6);
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(6, &[])))]),
+        ..FakeSink::default()
+    };
+    tick(&sink, &FakeAuthority::ok(), &state).await;
+    assert_eq!(sink.repaired.lock().unwrap()[0].3, None);
 }
