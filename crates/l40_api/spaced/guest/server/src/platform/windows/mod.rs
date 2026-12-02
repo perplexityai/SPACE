@@ -12,7 +12,7 @@ mod process;
 mod recovery;
 pub use recovery::{RecoveryError, recover};
 mod service;
-mod transport;
+use pplx_space_windows_vsock as transport;
 #[path = "../../maintenance.rs"]
 mod update;
 mod update_backend;
