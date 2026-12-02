@@ -25,6 +25,7 @@ PATH = "/tmp/space-smoke-v2-natural-only-copy.txt"
     "native.v2_drain_holds_a_natural_only_copy_until_its_upload_lands",
     api_surfaces=("native",),
     substrates=("kubernetes",),
+    backends=("kind",),
     timeout_minutes=45,
     tier="manual",
     manual_reason="cuts a worker's object store and terminates it, too invasive for the per-merge set",

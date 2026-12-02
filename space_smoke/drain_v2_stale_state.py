@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import DrainV2StaleStateControl
@@ -43,7 +44,7 @@ from space_smoke.drain_v2 import (
     DrainV2Assertions,
 )
 from space_smoke.runtime import InconclusiveSmoke, ResourceScope
-from space_smoke.stale_state_seed import SeedOwner, StaleStateSeed
+from space_smoke.stale_state_seed import NodePin, SeedOwner, StaleStateSeed
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import CommandSandboxFixture
@@ -118,13 +119,97 @@ def reason_category(reason: str) -> str:
 
 @dataclass
 class TerminateDecision:
-    """How a `:terminate` ended its decision: fenced, or held or refused, why."""
+    """How a `:terminate` ended its decision: dispatched; held or refused,
+    with the fresh `drain_last_error` that says so (`refused`); or neither
+    within the decision's time, which is not a hold."""
 
     dispatched: bool
     phase: str | None
     last_error: str | None
     seconds: float
     request: tuple[dict[str, str], str, str] | None = field(default=None, repr=False)
+    refused: bool = False
+
+    def names(self, sandbox_id: str) -> bool:
+        """Whether a fresh hold or refusal names the sandbox by id."""
+
+        return self.refused and sandbox_id in _UUID_IN_TEXT.findall(self.last_error or "")
+
+
+def pods_seen(
+    versions: Sequence[tuple[object, Mapping[str, Any]]], before: frozenset[str]
+) -> dict[str, dict[str, Any]]:
+    """Every pod a pod watch delivered that didn't exist before it started
+    (`before`, by uid), keyed by uid, in the order each first appeared: its
+    name, last node, phase, restore source node and storage URI, its
+    required node affinity's node names and its `spec.affinity` as the first
+    version had it, and, by the API server's timestamps, when it was
+    created, found unschedulable, scheduled and deleted, with how long it sat
+    unscheduled."""
+
+    pods: dict[str, dict[str, Any]] = {}
+    for view, document in versions:
+        metadata = document.get("metadata") if isinstance(document, dict) else None
+        meta = metadata if isinstance(metadata, dict) else {}
+        uid = str(meta.get("uid") or "")
+        if not uid or uid in before:
+            continue
+        spec = document.get("spec") if isinstance(document, dict) else None
+        seen = pods.setdefault(uid, {
+            "name": str(getattr(view, "pod_name", "")), "ever_unscheduled": False,
+            "required_nodes": required_nodes(document),
+            "affinity": (spec or {}).get("affinity") if isinstance(spec, dict) else None,
+        })
+        phase, node = str(getattr(view, "phase", "")), str(getattr(view, "node_name", ""))
+        seen.update(node=node, phase=phase, restore_source_node=str(getattr(view, "restore_source_node", "")),
+                    restore_storage_uri=str(getattr(view, "restore_storage_uri", "")),
+                    deleted=bool(getattr(view, "deleting", False)))
+        if phase == "Pending" and not node:
+            seen["ever_unscheduled"] = True
+        seen["created_at"] = meta.get("creationTimestamp")
+        seen["deleted_at"] = meta.get("deletionTimestamp") or seen.get("deleted_at")
+        status = document.get("status") if isinstance(document, dict) else None
+        conditions = status.get("conditions") if isinstance(status, dict) else None
+        for condition in conditions or []:
+            if condition.get("type") != "PodScheduled":
+                continue
+            if condition.get("status") == "True":
+                seen["scheduled_at"] = condition.get("lastTransitionTime")
+            elif condition.get("reason") == "Unschedulable":
+                seen.setdefault("unschedulable_at", condition.get("lastTransitionTime"))
+                seen["unschedulable_message"] = str(condition.get("message") or "")[:300]
+    for seen in pods.values():
+        until = seen.get("scheduled_at") or seen.get("deleted_at")
+        seen["unscheduled_seconds"] = _seconds_between(seen.get("created_at"), until)
+    return pods
+
+
+def _seconds_between(start: object, end: object) -> float | None:
+    """Seconds between two API server timestamps, or `None` if either is missing."""
+
+    if not isinstance(start, str) or not isinstance(end, str):
+        return None
+    return (_parsed(end) - _parsed(start)).total_seconds()
+
+
+def _parsed(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+def required_nodes(document: Mapping[str, Any]) -> list[str]:
+    """The node names a pod's required node affinity matches by name."""
+
+    spec = document.get("spec") if isinstance(document, dict) else None
+    affinity = (spec or {}).get("affinity") if isinstance(spec, dict) else None
+    node_affinity = (affinity or {}).get("nodeAffinity") if isinstance(affinity, dict) else None
+    required = (node_affinity or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    return [
+        value
+        for term in required.get("nodeSelectorTerms") or []
+        for match in term.get("matchFields") or []
+        if match.get("key") == "metadata.name"
+        for value in match.get("values") or []
+    ]
 
 
 class StaleState:
@@ -295,7 +380,7 @@ class StaleState:
             if fresh and (
                 error.startswith(TERMINATE_HELD_PREFIX) or error.startswith(TERMINATE_REFUSED_PREFIX)
             ):
-                return TerminateDecision(False, phase, error, time.monotonic() - started, pending)
+                return TerminateDecision(False, phase, error, time.monotonic() - started, pending, refused=True)
             if time.monotonic() >= deadline:
                 return TerminateDecision(False, phase, error, time.monotonic() - started, pending)
             self._fixture.wait(2)
@@ -306,7 +391,7 @@ class StaleState:
         self._fixture.record(
             "terminate_decision",
             {
-                "dispatched": decision.dispatched, "phase": decision.phase,
+                "dispatched": decision.dispatched, "refused": decision.refused, "phase": decision.phase,
                 "last_error": decision.last_error, "seconds": round(decision.seconds, 1),
             },
         )
@@ -386,16 +471,20 @@ class StaleState:
         allow_stall: bool = False,
     ) -> dict[str, Any]:
         """The drain holds the node for the seeded sandbox: across
-        `watch_seconds` and at least `attempts` `:terminate`s, nothing fences
+        `watch_seconds` and exactly `attempts` `:terminate`s, nothing fences
         or dispatches a termination and the node's row stays. Each read must
         show the hold for the stated reason in the stored report, the node's
         full one: it lists the sandbox `listed` (`evacuated`, with
         `artifact_id`, among the evacuations not recorded; or `pending`, its
         reason given, and with `pending_wait` its wait, the category of what
-        it waits on). Once a `:terminate` was accepted and the node is back in
-        `drained`, `drain_last_error` must be non-empty and start with the
-        terminate's refusal; its wording, and which sandboxes it lists, are
-        not read. With `allow_stall`, a watch longer than any stall bound a
+        it waits on). Each `:terminate` must answer as documented for a node
+        it doesn't take: a 409 while the node isn't `drained`, or an accepted
+        call followed, within `TERMINATE_DECISION_SECONDS`, by a fresh hold or
+        refusal in `drain_last_error` (its wording, and which sandboxes it
+        lists, are not read); any other answer fails the run. Once the last
+        call is answered, the fence, dispatch, node row and `shape` are read
+        once more, so no request lands after the last safety read and before
+        the caller releases its fault. With `allow_stall`, a watch longer than any stall bound a
         run can scope records when the drain was marked stalled, which
         changes nothing else, instead of ending inconclusive. `shape` re-reads the
         seeded state and says how it changed, if it did; a repaired shape, a
@@ -409,10 +498,12 @@ class StaleState:
         answers: list[dict[str, Any]] = []
         reads = 0
         last_attempt = 0.0
-        accepted = False
+        # An accepted `:terminate` still waiting for its fresh hold or refusal.
+        awaiting: dict[str, Any] | None = None
         stalled_at: int | None = None
         samples: list[dict[str, Any]] = []
-        while True:
+
+        def safety_read() -> tuple[str | None, str]:
             status = drain.status()
             phase = drain.drain_phase()
             error = drain.last_error() or ""
@@ -426,10 +517,15 @@ class StaleState:
                 drain_last_error=error,
                 fence=status.get(STATUS_FENCE_FIELD),
                 dispatched_at=status.get(STATUS_DISPATCHED_FIELD),
+                terminate_answers=answers,
             )
             changed = shape()
             if changed is not None:
                 raise InconclusiveSmoke(f"the seeded shape changed before the decision: {changed}")
+            return phase, error
+
+        while True:
+            phase, error = safety_read()
             stored = drain.stored_report()
             if error.startswith(STALL_ERROR_PREFIX):
                 if not allow_stall:
@@ -465,14 +561,21 @@ class StaleState:
                 drain_last_error=error,
                 stored_report=stored,
             )
-            if accepted and phase == "drained":
-                self._fixture.verify(
-                    error.startswith(TERMINATE_REFUSED_PREFIX),
-                    "a :terminate the drain refused left no refusal in drain_last_error",
-                    sandbox_id=bare,
-                    drain_last_error=error,
-                    terminate_answers=answers,
-                )
+            if awaiting is not None:
+                if error != awaiting["error_before"] and (
+                    error.startswith(TERMINATE_HELD_PREFIX) or error.startswith(TERMINATE_REFUSED_PREFIX)
+                ):
+                    awaiting["answer"]["then"] = error[:300]
+                    awaiting = None
+                else:
+                    self._fixture.verify(
+                        time.monotonic() < awaiting["deadline"],
+                        "an accepted :terminate of the held node was never held or refused",
+                        sandbox_id=bare,
+                        drain_phase=phase,
+                        drain_last_error=error,
+                        terminate_answers=answers,
+                    )
             reads += 1
             pending_entry = next(
                 (entry for entry in stored.get("pending") or [] if str(entry.get("sandbox_id")) == bare), None
@@ -485,16 +588,29 @@ class StaleState:
                 **(dict(observe()) if observe is not None else {}),
             })
             now = time.monotonic()
-            if now - last_attempt >= 2 * TICK_SECONDS and len(answers) < attempts + 2:
+            if awaiting is None and len(answers) < attempts and now - last_attempt >= 2 * TICK_SECONDS:
                 code = drain.terminate_status()
-                answers.append({"status": code, "phase": phase, "at": round(now - (until - watch_seconds))})
-                accepted = accepted or code in (200, 202)
+                answer: dict[str, Any] = {"status": code, "phase": phase, "at": round(now - (until - watch_seconds))}
+                answers.append(answer)
                 last_attempt = now
-            if now >= until and len(answers) >= attempts:
+                if code in (200, 202):
+                    awaiting = {"error_before": error, "deadline": now + TERMINATE_DECISION_SECONDS, "answer": answer}
+                else:
+                    after = drain.drain_phase()
+                    answer["phase_after"] = after
+                    self._fixture.verify(
+                        code == 409 and "drained" not in (phase, after),
+                        "a :terminate of the held node answered neither the documented 409 for a node not "
+                        "drained nor an accepted call",
+                        sandbox_id=bare,
+                        terminate_answers=answers,
+                    )
+            if now >= until and len(answers) >= attempts and awaiting is None:
                 break
             self._fixture.wait(TICK_SECONDS)
+        safety_read()
         seen = {
-            "reads": reads, "terminate_answers": answers, "last_error": drain.last_error(), "samples": samples,
+            "reads": reads + 1, "terminate_answers": answers, "last_error": drain.last_error(), "samples": samples,
             "stalled_at": stalled_at,
         }
         self._fixture.record(f"held_{bare}", seen)
@@ -638,9 +754,11 @@ class StaleState:
         """The failed restore's shape before the action under test: the
         node's row `restoring` with its failure and a ready snapshot with a
         live storage location; with `reverted`, the control plane's row
-        reverted to `suspended` with no restore lease. Where the revert left
-        its pointers is recorded, not judged: that is undecided. Anything
-        else ends the run inconclusive. What it read."""
+        reverted to `suspended` with no restore lease, its marker naming that
+        snapshot. Where the revert left its pointers is recorded, not judged:
+        that is undecided. Anything else ends the run inconclusive. What it
+        read, with the marked capture's artifact and live URIs as
+        `marked_capture`."""
 
         drain = self._drain
         bare = remnant["sandbox_id"]
@@ -648,7 +766,11 @@ class StaleState:
         row = self._seed.node_row(drain.node_name, bare)
         now = self._seed.control_row(bare)
         remote = self.live_copies(bare)
-        seen = {"node_row": row, "control_row": now, "row_after_failure": before, "remote_copies": remote}
+        marked = self.marked_capture(bare)
+        seen = {
+            "node_row": row, "control_row": now, "row_after_failure": before, "remote_copies": remote,
+            "marked_capture": marked,
+        }
         self._fixture.record("remnant_precondition", seen)
         problems = []
         if row is None or row["state"] != "restoring" or not (row["failure_reason"] or "").strip():
@@ -657,6 +779,8 @@ class StaleState:
             problems.append("no ready snapshot with a live storage location")
         if reverted and (now["lifecycle"] != "suspended" or now["restore_lease_token"]):
             problems.append("the control plane hasn't reverted the failed restore (suspended, no restore lease)")
+        if reverted and marked is None:
+            problems.append("the row's marker names no ready full snapshot with a live location")
         if problems:
             raise InconclusiveSmoke("the failed restore's precondition doesn't hold: " + "; ".join(problems))
         return seen
@@ -714,6 +838,15 @@ class StaleState:
         previous = self._seed.node_pin(drain.node_name, bare)
         operation = self._control.suspend_without_waiting(bare)
         self._fixture.record(f"local_suspend_{bare}", operation)
+        return self.wait_for_local_capture(bare, previous, timeout=timeout)
+
+    def wait_for_local_capture(self, sandbox_id: str, previous: NodePin | None, *, timeout: float = 180) -> str:
+        """Wait until the drained worker's row of the sandbox is `suspending`
+        (or `suspended`) pinning an artifact `previous` didn't; that
+        artifact id."""
+
+        drain = self._drain
+        bare = drain.bare_id(sandbox_id)
         deadline = time.monotonic() + timeout
         while True:
             pin = self._seed.node_pin(drain.node_name, bare)
@@ -765,6 +898,18 @@ class StaleState:
             return f"node pin {now}, live copies {copies}"
 
         return capture, shape
+
+    def marked_capture(self, sandbox_id: str) -> dict[str, Any] | None:
+        """The ready full snapshot the control plane's row marks
+        (`current_local_artifact_id`), with its live storage URIs, sorted;
+        None when the row has no marker or it names no such snapshot."""
+
+        bare = self._drain.bare_id(sandbox_id)
+        marker = self._seed.control_row(bare)["marker"]
+        for src in self._seed.snapshot_sources(bare):
+            if marker is not None and src["artifact"] == marker and src["state"] == "ready" and src["live_uris"]:
+                return {"artifact": marker, "uris": sorted(src["live_uris"])}
+        return None
 
     def live_copies(self, sandbox_id: str) -> dict[str, int]:
         """Each ready full snapshot's artifact and its live (not orphaned)

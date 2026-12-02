@@ -87,6 +87,7 @@ _TERMINAL = ("succeeded", "failed", "canceled", "expired")
     "native.v2_drain_terminates_past_stale_pins",
     api_surfaces=("native",),
     substrates=("kubernetes",),
+    backends=("kind",),
     timeout_minutes=75,
     tier="manual",
     manual_reason="seeds stale pins and an active record on a Kind worker and terminates it",

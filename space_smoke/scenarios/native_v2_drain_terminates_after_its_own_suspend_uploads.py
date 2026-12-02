@@ -24,11 +24,13 @@ WATCH_SECONDS = 150
 # instance whose path to the object store is cut, so its capture is the only
 # copy. While the path is cut, across a window longer than the node's
 # inventory interval, nothing fences the worker, `:terminate`s are refused,
-# and the drain holds it for that sandbox. Once the path is back, the drain
-# reaches `drained`; the capture is the one new ready full snapshot the
-# control plane's catalog holds for the resident beside those it held
-# before the drain, and the terminate must be dispatched with that row
-# ready and live. The node's report need not still name the resident: the
+# and the drain holds it for that sandbox: each read finds the node's row
+# still pinning the capture the drain's suspend left there, the control
+# plane's marker as it was, and no ready row of that capture or any other
+# new one. Once the path is back, the drain reaches `drained`; the one new
+# ready full snapshot the catalog holds for the resident beside those it
+# held before the drain must be that exact capture, and the terminate must
+# be dispatched with its row ready and live. The node's report need not still name the resident: the
 # node may drop a durable copy before a report lists it evacuated, so what
 # its last report lists is recorded, not judged. The resident holds a guest
 # file. Not woken until the node's row is gone, its control-plane row is
@@ -39,6 +41,7 @@ WATCH_SECONDS = 150
     "native.v2_drain_terminates_after_its_own_suspend_uploads",
     api_surfaces=("native",),
     substrates=("kubernetes",),
+    backends=("kind",),
     timeout_minutes=45,
     tier="manual",
     manual_reason="cuts a worker's object store and terminates it, too invasive for the per-merge set",
@@ -47,10 +50,10 @@ def v2_drain_terminates_after_its_own_suspend_uploads(test: smoke.CommandSandbox
     """A v2 drain, due now, of a worker under a fake instance with its object
     store cut suspends the running resident there. Across `WATCH_SECONDS`
     and two `:terminate`s nothing fences the worker, and the drain holds it
-    for that sandbox, with no ready row of its capture. Once the path is
-    back, the drain is `drained`, and its terminate is dispatched with a
-    ready, live row of the drain's capture in the catalog. The resident
-    wakes again with its file."""
+    for that sandbox, the node pinning the drain's capture with no ready
+    row of it. Once the path is back, the drain is `drained`, and its
+    terminate is dispatched with a ready, live row of that exact capture in
+    the catalog. The resident wakes again with its file."""
 
     stale = test.drain_v2_stale
     drain = stale.drain
@@ -65,16 +68,23 @@ def v2_drain_terminates_after_its_own_suspend_uploads(test: smoke.CommandSandbox
             test.sandbox.suspend()
             drain.release_other_worker()
             earlier = set(stale.live_copies(sandbox_id))
+            previous = stale.seed.node_pin(drain.node_name, sandbox_id)
 
         with test.phase("uploads cut; the drain, due now, suspends the resident on the node"):
             uploads = drain.block("object-store")
             drain.drain()
             drain.expect_left_started(sandbox_id)
+            local = stale.wait_for_local_capture(sandbox_id, previous)
+            marker = stale.seed.control_row(sandbox_id)["marker"]
+            test.record("drain_local_capture", {"artifact": local, "marker": marker, "earlier": sorted(earlier)})
 
-        def no_new_ready_capture() -> str | None:
+        def node_keeps_its_only_copy() -> str | None:
+            pin = stale.seed.node_pin(drain.node_name, sandbox_id)
+            now_marker = stale.seed.control_row(sandbox_id)["marker"]
             fresh = set(stale.live_copies(sandbox_id)) - earlier
-            if fresh:
-                return f"a capture of the drain's suspend is ready while uploads are cut: {sorted(fresh)}"
+            if pin is None or pin.artifact_id != local or now_marker != marker or fresh:
+                return (f"node pin {pin and pin.__dict__}, marker {now_marker} (was {marker}), "
+                        f"new ready captures {sorted(fresh)}")
             return None
 
         with test.phase("while the path is cut, nothing fences the worker"):
@@ -82,7 +92,7 @@ def v2_drain_terminates_after_its_own_suspend_uploads(test: smoke.CommandSandbox
                 sandbox_id,
                 artifact_id=None,
                 listed="pending",
-                shape=no_new_ready_capture,
+                shape=node_keeps_its_only_copy,
                 watch_seconds=WATCH_SECONDS,
             )
 
@@ -97,9 +107,9 @@ def v2_drain_terminates_after_its_own_suspend_uploads(test: smoke.CommandSandbox
             while not (fresh := set(stale.live_copies(sandbox_id)) - earlier) and time.monotonic() < deadline:
                 test.wait(3)
             test.record("drain_capture", {"before": sorted(earlier), "new": sorted(fresh)})
-            test.verify(len(fresh) == 1, "the catalog holds no one new ready capture of the drain's suspend",
-                        before=sorted(earlier), new=sorted(fresh))
-            capture = next(iter(fresh))
+            test.verify(fresh == {local}, "the catalog's one new ready capture isn't the one the drain left on the node",
+                        before=sorted(earlier), new=sorted(fresh), local=local)
+            capture = local
             before = stale.row_before_terminate([sandbox_id])
             decision = stale.terminate_decision(timeout=TERMINATE_DECISION_SECONDS)
             ready = stale.live_copies(sandbox_id)

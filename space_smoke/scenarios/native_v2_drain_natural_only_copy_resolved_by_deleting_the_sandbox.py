@@ -12,6 +12,13 @@ PATH = "/tmp/space-smoke-v2-deleted-only-copy.txt"
 # How often a refused delete is asked again, and for how long.
 DELETE_RETRY_SECONDS = 10
 DELETE_DEADLINE_SECONDS = 900
+# How long one delete operation may take to end: the executor's retries of
+# a deferred node-local delete (about 300 s measured on Kind), with margin.
+DELETE_OPERATION_SECONDS = 600
+# The typed refusal of a delete while the sandbox's suspend snapshot upload
+# is in flight (`terminal_error_code`); its message is display text and is
+# not read.
+UPLOAD_IN_FLIGHT_REFUSAL = "conflict"
 # How long the node's own cleanup of the deleted sandbox is watched for: the
 # product's cluster-deleted quiescence (600 s), a sync and the retry slack,
 # with margin.
@@ -31,15 +38,20 @@ _TERMINAL = ("succeeded", "failed", "canceled", "expired")
 # sandbox's snapshot attempts, the control plane's row (none, or a
 # tombstone), the node's own cleanup while sealed and draining beside its
 # upload jobs, the drain finishing, its terminate, and a wake answering not
-# found. Whether a `creating` attempt was open at a delete, and an upload in
-# flight during the cleanup, is recorded: a blocker that never occurred is
-# not exercised. Each is judged on its own. The node's cluster-deleted
-# quiescence is whatever the bench runs. It stops a worker, so it runs only
-# by name.
+# found. A delete refused with `UPLOAD_IN_FLIGHT_REFUSAL` counts as the
+# in-flight-upload blocker exercised only if the same `creating` snapshot
+# attempt was open both before the call and once it ended; otherwise that
+# refusal is recorded inconclusive, and with none the blocker is recorded
+# unexercised. Any other HTTP answer or terminal error ends the deletes and
+# fails the run. Whether an upload was in flight during the node's cleanup
+# is a diagnostic, recorded and not judged. Each check is judged on its
+# own. The node's cluster-deleted quiescence is whatever the bench runs. It
+# stops a worker, so it runs only by name.
 @smoke.scenario(
     "native.v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox",
     api_surfaces=("native",),
     substrates=("kubernetes",),
+    backends=("kind",),
     timeout_minutes=75,
     tier="manual",
     manual_reason="cuts a worker's object store, deletes a sandbox under its drain and terminates it",
@@ -51,7 +63,8 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
     plane's row goes, the node removes its row and the cache while still
     sealed and draining, the drain finishes and the worker is terminated,
     and a wake answers not found. Each step is timed against the delete
-    call, with whether each blocker was met."""
+    call; a refusal counts as the in-flight-upload blocker only while the
+    same snapshot attempt is open, and any other answer fails the run."""
 
     stale = test.drain_v2_stale
     drain = stale.drain
@@ -80,48 +93,78 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
             )
             test.record("pending_before_delete", drain.stored_report().get("pending"))
 
-        def attempts_now() -> dict[str, Any]:
-            sources = seed.snapshot_sources(sandbox_id) if sandbox_id in drain.placements([sandbox_id]) else []
-            states = [src["state"] for src in sources]
-            return {"states": states, "creating": states.count("creating")}
+        def creating_now() -> list[str]:
+            """The artifacts of the sandbox's snapshot attempts still `creating`."""
+
+            if sandbox_id not in drain.placements([sandbox_id]):
+                return []
+            return sorted(
+                str(src["artifact"]) for src in seed.snapshot_sources(sandbox_id)
+                if src["state"] == "creating" and src["artifact"]
+            )
 
         with test.phase("an admin force-delete of the sandbox, the upload fault kept"):
             started = time.monotonic()
             attempts: list[dict[str, Any]] = []
             deleted = False
-            while not deleted and time.monotonic() - started < DELETE_DEADLINE_SECONDS:
-                snapshot_attempts = attempts_now()
+            unexpected: dict[str, Any] | None = None
+            while not deleted and unexpected is None and time.monotonic() - started < DELETE_DEADLINE_SECONDS:
+                creating_before = creating_now()
                 answer = control.admin_force_delete_answer(sandbox_id)
                 attempt: dict[str, Any] = {
                     "at": round(time.monotonic() - started, 1), "status": answer.status, "body": answer.body,
-                    "snapshot_attempts": snapshot_attempts,
+                    "creating_before": creating_before,
                 }
-                operation_id = answer.body.get("operation_id") if answer.status in (200, 202) else None
-                while operation_id:
-                    operation = dict(control.admin_operation(str(operation_id)))
-                    if operation.get("state") in _TERMINAL:
-                        attempt["operation"] = {
-                            key: operation.get(key)
-                            for key in ("state", "terminal_error_code", "terminal_error", "progress_message")
-                        }
-                        attempt["ended_at"] = round(time.monotonic() - started, 1)
-                        deleted = operation.get("state") == "succeeded"
-                        break
-                    test.wait(2)
                 attempts.append(attempt)
-                if not deleted:
+                operation_id = answer.body.get("operation_id") if answer.status in (200, 202) else None
+                if not operation_id:
+                    unexpected = attempt
+                    attempt["judged"] = "unexpected answer"
+                    break
+                deadline = time.monotonic() + DELETE_OPERATION_SECONDS
+                operation = dict(control.admin_operation(str(operation_id)))
+                while operation.get("state") not in _TERMINAL and time.monotonic() < deadline:
+                    test.wait(2)
+                    operation = dict(control.admin_operation(str(operation_id)))
+                attempt["operation"] = {
+                    key: operation.get(key)
+                    for key in ("state", "terminal_error_code", "terminal_error", "progress_message")
+                }
+                attempt["ended_at"] = round(time.monotonic() - started, 1)
+                state, code = operation.get("state"), operation.get("terminal_error_code")
+                if state == "succeeded":
+                    deleted = True
+                    attempt["judged"] = "deleted"
+                elif state == "failed" and code == UPLOAD_IN_FLIGHT_REFUSAL:
+                    attempt["creating_after"] = creating_now()
+                    same = sorted(set(creating_before) & set(attempt["creating_after"]))
+                    attempt["judged"] = (
+                        "refused while the same creating attempt was open" if same
+                        else "refused, no creating attempt open across it: inconclusive"
+                    )
                     test.wait(DELETE_RETRY_SECONDS)
+                else:
+                    unexpected = attempt
+                    attempt["judged"] = (
+                        f"operation still {state} after {DELETE_OPERATION_SECONDS} s"
+                        if state not in _TERMINAL else "unexpected terminal error"
+                    )
             test.record("delete_attempts", attempts)
-            refused = [a for a in attempts if (a.get("operation") or {}).get("state") != "succeeded"]
-            creating_seen = any(a["snapshot_attempts"]["creating"] for a in attempts)
+            exercised = [a for a in attempts if a.get("judged") == "refused while the same creating attempt was open"]
             test.record(
                 "delete_refusals",
                 {
-                    "count": len(refused),
+                    "refusals": sum(1 for a in attempts if str(a.get("judged", "")).startswith("refused")),
+                    "exact_refusals_while_creating": len(exercised),
                     "succeeded_at": attempts[-1].get("ended_at") if deleted else None,
-                    "creating_attempt_open_at_a_delete": creating_seen,
-                    "blocker": "exercised" if creating_seen else "not exercised",
+                    "upload_in_flight_blocker": "exercised" if exercised else "unexercised",
                 },
+            )
+            stale.check(
+                "delete_answers_as_documented",
+                unexpected is None,
+                "a force-delete answered an unexpected HTTP status or terminal error, or never ended",
+                attempt=unexpected,
             )
             stale.check("delete_succeeds", deleted, "the admin force-delete never succeeded", attempts=attempts)
 
@@ -141,7 +184,8 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
             cache_dir = f"{SANDBOX_CACHE_DIR}/{sandbox_id}"
             cleanup: dict[str, Any] = {"row_gone_at": None, "bytes_gone_at": None, "samples": []}
             gone_sample: dict[str, Any] | None = None
-            while time.monotonic() - started < DELETE_DEADLINE_SECONDS + NODE_CLEANUP_WATCH_SECONDS:
+            watched = time.monotonic()
+            while time.monotonic() - watched < NODE_CLEANUP_WATCH_SECONDS:
                 row = seed.node_row(drain.node_name, sandbox_id)
                 present = seed.node_path_exists(drain.node_name, cache_dir)
                 status = drain.status()
@@ -165,8 +209,8 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
             in_flight = any(
                 job["status"] in ("pending", "running") for sample in cleanup["samples"] for job in sample["upload_jobs"]
             )
-            cleanup["upload_in_flight_during_cleanup"] = in_flight
-            cleanup["blocker"] = "exercised" if in_flight else "not exercised"
+            # A diagnostic: nothing asserts on it.
+            cleanup["diagnostic_upload_in_flight_during_cleanup"] = in_flight
             if len(cleanup["samples"]) > 65:
                 cleanup["samples"] = cleanup["samples"][:5] + cleanup["samples"][-60:]
             test.record("node_cleanup", cleanup)
