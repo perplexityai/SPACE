@@ -55,7 +55,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 mod artifact_role;
-mod codec_concurrency;
+use pplx_space_cpu_admission::quota as codec_concurrency;
 mod decode_sinks;
 mod pull;
 mod replica_provenance;
@@ -1035,6 +1035,14 @@ pub struct TransferExecutor {
     destination_pull_locks: DestinationPullLocks,
     /// Admission for CPU-bound codec passes, with an optional reserve for
     /// high-priority jobs.
+    ///
+    /// Callers normally move the permit into the blocking closure that runs
+    /// the CPU work, so it releases only when that work exits, also when the
+    /// async caller is cancelled. The exceptions: a sparse-shadow comparison
+    /// holds its permit in the async task around its `spawn_blocking`, a
+    /// streaming producer's slot is lent while the producer is blocked on its
+    /// output, and a streamed pull's decode guard is held by the object-store
+    /// download path.
     codec: CodecAdmission,
     /// Priority at or above which a job may draw on the codec reserve;
     /// `None` disables priority-aware admission.

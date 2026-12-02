@@ -2,7 +2,7 @@
 
 pub mod artifact;
 mod btrfs_push;
-mod codec_admission;
+use pplx_space_cpu_admission::admission as codec_admission;
 pub mod credentials;
 pub mod crypto;
 pub(crate) mod db;

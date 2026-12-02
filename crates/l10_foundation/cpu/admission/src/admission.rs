@@ -7,13 +7,10 @@
 //! hand released permits to queued waiters first, so admission starts passes
 //! in arrival order within each pool; it does not finish them in order.
 //!
-//! Every permit is an RAII value. Callers normally move it into the blocking
-//! closure that runs the CPU work, so it releases only when that work exits,
-//! also when the async caller is cancelled. The exceptions: a sparse-shadow
-//! comparison holds its permit in the async task around its `spawn_blocking`,
-//! a streaming producer's slot is lent while the producer is blocked on its
-//! output, and a streamed pull's decode guard is held by the object-store
-//! download path.
+//! Every permit is an RAII value: dropping it releases the permit. A permit
+//! moved into the `spawn_blocking` closure that runs the CPU work is owned
+//! by that closure, so cancelling the async caller does not release it. A
+//! [`CodecSlot`] is a permit its holder can lend while it cannot run.
 
 use std::sync::Arc;
 
@@ -106,12 +103,14 @@ impl CodecAdmission {
             .map(|permit| CodecPermit { _permit: permit })
     }
 
-    #[cfg(test)]
+    /// Free shared permits right now. Exists for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn shared_available(&self) -> usize {
         self.shared.available_permits()
     }
 
-    #[cfg(test)]
+    /// Free reserved permits right now. Exists for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reserve_available(&self) -> usize {
         self.reserve.available_permits()
     }
