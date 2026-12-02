@@ -173,7 +173,7 @@ mod local_admission;
 mod memlock;
 mod meta;
 mod networking;
-mod port_forward;
+use pplx_space_spaced_guest_port_forward as port_forward;
 #[cfg(test)]
 mod transport;
 #[path = "../../maintenance.rs"]
