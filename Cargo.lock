@@ -8472,6 +8472,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-sandbox-admission-model"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-sandbox-model",
+]
+
+[[package]]
 name = "pplx-space-sandbox-admission-store"
 version = "0.8.2"
 dependencies = [
@@ -9610,7 +9619,6 @@ name = "pplx-space-substrate"
 version = "0.8.2"
 dependencies = [
  "axum",
- "futures-util",
  "k8s-openapi",
  "pplx-space-accounts",
  "pplx-space-auto-lifecycle",
@@ -9641,6 +9649,7 @@ dependencies = [
  "pplx-space-rpc-contracts",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
+ "pplx-space-sandbox-admission-model",
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-pod",

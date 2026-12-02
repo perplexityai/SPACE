@@ -20,7 +20,6 @@ test-support = []
 
 [dependencies]
 axum = { workspace = true }
-futures-util = { workspace = true }
 k8s-openapi = { workspace = true, features = ["v1_32"], optional = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
@@ -59,6 +58,7 @@ pplx-space-rpc-auth = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-runtime-environment-catalog-store = { workspace = true }
 pplx-space-runtime-environment-policy-store = { workspace = true }
+pplx-space-sandbox-admission-model = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-sandbox-pod = { workspace = true, optional = true }
