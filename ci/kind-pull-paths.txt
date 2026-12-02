@@ -53,6 +53,9 @@ crates/l10_foundation/root/command/**
 # The OCI registry resolver build-manager pulls base images through.
 crates/l10_foundation/oci/registry/**
 crates/l40_api/cluster/controller/**
+# The cluster-controller's leader election, which
+# local.leader_election_brownout_keeps_one_leader drives.
+crates/l10_foundation/kube/leader/election/**
 crates/l40_api/rpc/auth/src/build.rs
 crates/l40_api/rpc/auth/src/build/**
 crates/l40_api/internal/api/server/src/adapter.rs

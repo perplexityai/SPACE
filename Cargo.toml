@@ -189,6 +189,7 @@ members = [
     "crates/l40_api/internal/api/server",
     "crates/l10_foundation/k8s/ids",
     "crates/l10_foundation/kube/client",
+    "crates/l10_foundation/kube/leader/election",
     "crates/l20_domain/state/reconciliation",
     "crates/l20_domain/cluster/id",
     "crates/l20_domain/accounts",
@@ -547,6 +548,7 @@ pplx-space-observability = { path = "crates/l10_foundation/observability", defau
 pplx-space-internal-api-server = { path = "crates/l40_api/internal/api/server" }
 pplx-space-k8s-ids = { path = "crates/l10_foundation/k8s/ids" }
 pplx-space-kube-client = { path = "crates/l10_foundation/kube/client" }
+pplx-space-kube-leader-election = { path = "crates/l10_foundation/kube/leader/election" }
 pplx-space-cluster-id = { path = "crates/l20_domain/cluster/id" }
 pplx-space-accounts = { path = "crates/l20_domain/accounts" }
 pplx-space-federated-identity = { path = "crates/l20_domain/federated/identity" }

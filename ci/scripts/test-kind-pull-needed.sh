@@ -59,7 +59,8 @@ assert_needed true crates/l40_api/oci/guest/bundle/src/install.rs
 assert_needed true crates/l10_foundation/root/command/src/lib.rs
 assert_needed true crates/l10_foundation/oci/registry/src/ecr_auth.rs
 assert_needed true crates/l50_app/cluster/controller/svc/src/main.rs
-assert_needed true crates/l40_api/cluster/controller/server/src/leader_election/mod.rs
+assert_needed true crates/l40_api/cluster/controller/server/src/leader_election.rs
+assert_needed true crates/l10_foundation/kube/leader/election/src/lib.rs
 assert_needed true crates/l40_api/internal/api/server/src/template_builds.rs
 assert_needed true shim/telemetry_export.go
 assert_needed true docs/unrelated.md crates/l40_api/template/mgr/server/src/volume.rs

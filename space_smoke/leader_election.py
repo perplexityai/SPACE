@@ -148,8 +148,9 @@ from space_smoke.runtime import Compensation, ResourceScope, SmokeConfigurationE
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindAdmin
 
-# The timings `LeaderElectionConfig::from_environment` resolves
-# (crates/l40_api/cluster/controller/server/src/leader_election/mod.rs): the
+# The timings `config_from_environment` resolves
+# (crates/l40_api/cluster/controller/server/src/leader_election.rs, through
+# crates/l10_foundation/kube/leader/election/src/lib.rs): the
 # lease TTL, which this run requests at MIN_LEASE_TTL through
 # LEASE_TTL_TEST_ENV (checked against the Lease), and the standby retry
 # interval, DEFAULT_RETRY_INTERVAL clamped to the 2 s that TTL's renew deadline
@@ -1169,8 +1170,9 @@ class LeaderElectionAssertions:
              "renewal_before_cut_end_seconds": round(cut_ended - lease.renew_time, 1)},
         )
         # The holder stamps `renewTime` from its own clock before it sends the
-        # write (`renewed_spec`, then `replace`, in the controller's
-        # leader_election/store.rs), and the cut rejects every packet sent
+        # write (`renewed_spec`, then `replace`, in
+        # crates/l10_foundation/kube/leader/election/src/store.rs), and the cut
+        # rejects every packet sent
         # after its transaction commits, on open connections too. So a renewal
         # the cut let through, one already in flight when it landed included,
         # is stamped before that commit, which precedes the end of the cut's
