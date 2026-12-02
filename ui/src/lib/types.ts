@@ -460,6 +460,9 @@ export interface NodeView {
   cordoned?: boolean;
   node_group_id?: string;
   runtime_installations?: NodeRuntimeInstallation[];
+  /** As `AdminNodeResponse` reports it; null when none is recorded or the
+   * API does not send it. */
+  instance_id: string | null;
 }
 
 /// Response shape for GET /admin/api/v1/nodes and action endpoints.
@@ -539,6 +542,10 @@ export interface AdminNodeResponse {
    * can't read the stored state. */
   drain?: AdminNodeDrain;
   k8s_node_name: string | null;
+  /** The EC2 instance the node's Kubernetes registration last reported;
+   * null when none is recorded (a Direct node, a provider other than AWS, an
+   * older registration), and absent from releases that do not send it. */
+  instance_id?: string | null;
   metadata: Record<string, unknown>;
   last_heartbeat: string | null;
   created_at: string;

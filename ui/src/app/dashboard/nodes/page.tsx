@@ -4,7 +4,17 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
-import { confirmationPhrase, formatDuration, heartbeat as nodeHeartbeat, terminateRefusal } from '@/lib/node-drain';
+import {
+  confirmationPhrase,
+  formatDuration,
+  heartbeat as nodeHeartbeat,
+  liveness as nodeLiveness,
+  STALE_CRITICAL_MS,
+  STALE_SERIOUS_MS,
+  terminateRefusal,
+  type StaleLevel,
+} from '@/lib/node-drain';
+import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
 import {
@@ -48,7 +58,7 @@ import {
   NodeView,
   ReconciliationStatus,
 } from '@/lib/types';
-import { tablePagination } from '@/lib/table-pagination';
+import { nextTablePage, tablePagination } from '@/lib/table-pagination';
 import {
   markViewRefreshed,
   runLockedViewRefresh,
@@ -77,6 +87,7 @@ import {
 } from '@ant-design/icons';
 import { runtimeInstallationLines } from '@/lib/node-state';
 import type { ColumnsType } from 'antd/es/table';
+import type { SorterResult } from 'antd/es/table/interface';
 
 const { Title, Text } = Typography;
 
@@ -187,29 +198,10 @@ function triggerReasons(node: NodeView) {
   return node.reconcile_trigger?.reasons ?? [];
 }
 
-function latestIsoTimestamp(values: Array<string | null | undefined>) {
-  return values.reduce<{ value: string | null; ms: number }>(
-    (latest, value) => {
-      if (!value) {
-        return latest;
-      }
-      const ms = new Date(value).getTime();
-      if (!Number.isFinite(ms) || ms <= latest.ms) {
-        return latest;
-      }
-      return { value, ms };
-    },
-    { value: null, ms: 0 },
-  ).value;
-}
-
-function heartbeatValue(node: NodeView) {
-  return latestIsoTimestamp([node.status?.observed_at, node.last_heartbeat]);
-}
-
-// Stale is the API's own `status.stale` rule: past the node's status `stale_after` (see `heartbeat` in `lib/node-drain.ts`).
+// Not live, as the Liveness column reads it: stale, unreachable or never
+// reported (see `liveness` in `lib/node-drain.ts`).
 function isNodeHeartbeatStale(node: NodeView, nowMs: number) {
-  return nodeHeartbeat(node, nowMs).state !== 'fresh';
+  return nodeLiveness(node, nowMs).state !== 'live';
 }
 
 function reconcileUnavailableReason(node: NodeView) {
@@ -251,25 +243,34 @@ function mergeNodesMonotonic(previous: NodeView[], next: NodeView[]) {
   });
 }
 
-function renderNodeStatus(node: NodeView, nowMs: number) {
+// A stale or unreachable node's tag by how long the node has been silent.
+const STALE_COLOR: Record<StaleLevel, string> = { minor: 'gold', serious: 'orange', critical: 'red' };
+
+function renderNodeLiveness(node: NodeView, nowMs: number) {
   if (node.role === 'cluster') {
     return <Text type="secondary">—</Text>;
   }
-  const heartbeat = heartbeatValue(node);
-  const seen = formatIsoAge(heartbeat, nowMs);
   const beat = nodeHeartbeat(node, nowMs);
-  const stale = beat.state !== 'fresh';
+  const live = nodeLiveness(node, nowMs);
   const scheduling = node.status?.scheduling;
   const reachable = node.status?.reachable ?? false;
-  const current = beat.state === 'no-status'
-    ? 'no status'
-    : stale
-      ? 'stale'
-      : !reachable
-        ? 'unreachable'
-        : 'ok';
+  const notDead = 'The machine may be gone, or its node-api may be wedged or unable to reach the control plane.';
   const tooltip = [
-    `heartbeat: ${heartbeat ? new Date(heartbeat).toLocaleString() : 'never'}`,
+    live.state === 'live'
+      ? 'live: the node answered its last status observation, and it is still fresh'
+      : live.state === 'unreachable'
+        ? `unreachable: the last status observation, ${formatDuration(live.atLeastMs)} ago, did not reach the node; it may have stopped answering earlier. ${notDead}`
+        : live.state === 'stale'
+          ? `stale: nothing heard for ${formatDuration(live.silentMs)}, since the last ${node.status ? 'status observation that answered' : 'heartbeat'}. ${notDead}`
+          : 'never reported: the control plane has no status snapshot or heartbeat from this node',
+    // The timestamp the state is measured from.
+    live.state === 'live'
+      ? `last observation: ${new Date(live.observedAtMs).toLocaleString()}`
+      : live.state === 'unreachable'
+        ? `failed observation: ${new Date(live.sinceMs).toLocaleString()}`
+        : live.state === 'stale'
+          ? `${node.status ? 'last answered' : 'last heartbeat'}: ${new Date(live.heardAtMs).toLocaleString()}`
+          : null,
     node.status
       ? `stale after: ${new Date(node.status.stale_after).toLocaleString()}${beat.windowMs !== null ? ` (the node's ${formatDuration(beat.windowMs)} window)` : ''}`
       : 'no status snapshot received',
@@ -280,18 +281,36 @@ function renderNodeStatus(node: NodeView, nowMs: number) {
     `ready slots: ${scheduling?.network_slots_ready ?? '—'}`,
     `leased slots: ${scheduling?.network_slots_leased ?? '—'}`,
     `max slots: ${scheduling?.network_pool_max_slots ?? '—'}`,
+    `stale and unreachable show gold, orange after ${STALE_SERIOUS_MS / 60_000} minutes of silence, red after ${STALE_CRITICAL_MS / 3_600_000} hour`,
   ]
     .filter(Boolean)
     .join('\n');
-  const failed = stale || (node.status ? !reachable : false);
-  const color = failed ? 'red' : 'green';
+  const levelStyle = (level: StaleLevel) => (level === 'critical' ? { fontWeight: 600 } : undefined);
+  const tag = live.state === 'live'
+    ? <Tag color="green">live · {formatDuration(Math.max(0, nowMs - live.observedAtMs))} ago</Tag>
+    : live.state === 'unreachable'
+      ? (
+        <Tag color={STALE_COLOR[live.level]} style={levelStyle(live.level)}>
+          unreachable for at least {formatDuration(live.atLeastMs)}
+        </Tag>
+      )
+      : live.state === 'stale'
+        ? (
+          <Tag color={STALE_COLOR[live.level]} style={levelStyle(live.level)}>
+            no heartbeat for {formatDuration(live.silentMs)}
+          </Tag>
+        )
+        : <Tag>never reported</Tag>;
   return (
     <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
-      <Tag color={color}>
-        {current} · seen {seen}
-      </Tag>
+      {tag}
     </Tooltip>
   );
+}
+
+function renderInstanceId(instanceId: string | null | undefined) {
+  if (!instanceId) return <Text type="secondary">—</Text>;
+  return <Text code copyable style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{instanceId}</Text>;
 }
 
 function renderReconciler(node: NodeView, nowMs: number) {
@@ -444,6 +463,8 @@ export default function NodesPage() {
   // Applied to the loaded rows; cluster nodes have no heartbeat and are left
   // out of either filter.
   const [heartbeatFilter, setHeartbeatFilter] = useState<'all' | 'stale' | 'fresh'>('all');
+  // The column sort; null keeps the API's order.
+  const [sort, setSort] = useState<{ key: NodeSortKey; order: NodeSortOrder } | null>(null);
   // A forced drain or terminate waiting on its typed confirmation.
   const [typedAction, setTypedAction] = useState<{ node: NodeView; item: NodeAction } | null>(null);
   const [nodeAgeReferenceMs, setNodeAgeReferenceMs] = useState(() => Date.now());
@@ -526,6 +547,8 @@ export default function NodesPage() {
     cordoned: admin.cordoned,
     node_group_id: admin.node_group_id,
     runtime_installations: admin.runtime_installations,
+    // An API that predates the field sends none.
+    instance_id: admin.instance_id ?? null,
   });
 
   const fillOccupancyTargets = (abort: AbortSignal) => {
@@ -755,9 +778,16 @@ export default function NodesPage() {
   const visibleNodes = heartbeatFilter === 'all'
     ? nodes
     : nodes.filter((node) => node.role !== 'cluster' && isNodeHeartbeatStale(node, nodeAgeReferenceMs) === (heartbeatFilter === 'stale'));
+  // Display order, and with it which rows are on the table's page and
+  // counted. The heartbeat filter above, and the preview's targets, read
+  // `visibleNodes`.
+  const sortFacts = (node: NodeView): NodeSortFacts => ({
+    liveness: node.role === 'cluster' ? null : nodeLiveness(node, nodeAgeReferenceMs),
+  });
+  const sortedNodes = sortNodes(visibleNodes, sort?.key ?? null, sort?.order ?? null, sortFacts);
   // The table's page, clamped as the table clamps it when the rows shrink.
   const tableCurrent = Math.min(tablePage.current, Math.max(1, Math.ceil(visibleNodes.length / tablePage.pageSize)));
-  const pageTargets = pageOccupancyTargets(visibleNodes, tableCurrent, tablePage.pageSize);
+  const pageTargets = pageOccupancyTargets(sortedNodes, tableCurrent, tablePage.pageSize);
   // The fill counts the rows in display order, so a reorder of the same rows
   // only changes the order later fills read them in. Declared before the
   // restart below, so when the rows change the ref is fresh before it reads it.
@@ -803,6 +833,18 @@ export default function NodesPage() {
     });
   };
 
+  // Antd sorts nothing itself (`sorter: true`); the order comes from `sortNodes`.
+  const sortable = (key: NodeSortKey) => ({
+    key,
+    sorter: true,
+    sortOrder: sort?.key === key ? sort.order : null,
+  });
+  const onSortChange = (sorter: SorterResult<NodeView> | SorterResult<NodeView>[]) => {
+    const chosen = Array.isArray(sorter) ? sorter[0] : sorter;
+    const key = chosen?.columnKey;
+    setSort(chosen?.order && isNodeSortKey(key) ? { key, order: chosen.order } : null);
+  };
+
   const stopPreviewAll = () => {
     previewAllAbort.current?.abort();
     setPreviewAll((current) => (current ? { ...current, running: false } : current));
@@ -815,6 +857,7 @@ export default function NodesPage() {
       title: 'Name',
       dataIndex: 'name',
       width: 180,
+      ...sortable('name'),
       render: (name: string | null, record) => (
         <Space orientation="vertical" size={0}>
           <Link href={`/dashboard/nodes/${record.id}`}>{name || record.id.slice(0, 8)}</Link>
@@ -830,12 +873,14 @@ export default function NodesPage() {
       title: 'Role',
       dataIndex: 'role',
       width: 100,
+      ...sortable('role'),
       render: (role: NodeRole) => <Tag color={roleColor(role)}>{role}</Tag>,
     },
     {
       title: 'Substrate',
       dataIndex: 'managed_by',
       width: 100,
+      ...sortable('substrate'),
       render: (value: string) => <Tag color={managedByColor(value)}>{value}</Tag>,
     },
     {
@@ -845,9 +890,17 @@ export default function NodesPage() {
     },
     { title: 'Address', dataIndex: 'address', width: 140, render: (value: string | null) => value || '—' },
     {
+      title: 'Instance',
+      dataIndex: 'instance_id',
+      width: 200,
+      ...sortable('instance_id'),
+      render: (value: string | null | undefined) => renderInstanceId(value),
+    },
+    {
       title: 'State',
       dataIndex: 'state',
       width: 130,
+      ...sortable('state'),
       render: (value: string | null, record) => (
         <Space size={4} wrap>
           <span>{value || 'registered'}</span>
@@ -886,6 +939,7 @@ export default function NodesPage() {
     {
       title: 'Drain',
       width: 170,
+      ...sortable('drain'),
       render: (_, record) => {
         // A v2 drain, its cancel included, which has no phase: the node's
         // last report in one line, and its phase as v1 shows it.
@@ -1010,9 +1064,10 @@ export default function NodesPage() {
       },
     },
     {
-      title: 'Status',
+      title: 'Liveness',
       width: 210,
-      render: (_, record) => renderNodeStatus(record, nodeAgeReferenceMs),
+      ...sortable('liveness'),
+      render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
     },
     {
       title: 'Reconciler',
@@ -1262,15 +1317,15 @@ export default function NodesPage() {
       </Space>
       <Table
         columns={nodeColumns}
-        dataSource={visibleNodes}
+        dataSource={sortedNodes}
         rowKey="id"
         loading={loadingNodes}
         size="small"
         pagination={{ ...tablePagination('nodes', NODES_PAGE_SIZE), current: tableCurrent, pageSize: tablePage.pageSize }}
-        onChange={(pagination) => setTablePage({
-          current: pagination.current ?? 1,
-          pageSize: pagination.pageSize ?? tablePage.pageSize,
-        })}
+        onChange={(pagination, _filters, sorter, { action }) => {
+          if (action === 'sort') onSortChange(sorter);
+          setTablePage((prev) => nextTablePage(prev, action, pagination));
+        }}
         style={{ marginBottom: 24 }}
       />
       <TypedConfirmModal

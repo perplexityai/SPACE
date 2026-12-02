@@ -71,6 +71,7 @@ fn test_admin_node_row() -> AdminNodeRow {
         updated_at: None,
         deleted_at: None,
         substrate_node_id: None,
+        instance_id: None,
     }
 }
 
@@ -3094,6 +3095,89 @@ fn require_undrained_refuses_every_existing_drain_phase() {
         );
     }
     assert!(!refuses_existing_drain(DrainAction::Drain, true, None));
+}
+
+/// The list and detail reads carry the EC2 instance `node_k8s` recorded for
+/// a node, and `null`, present rather than omitted, for a Kubernetes node
+/// with none recorded and for a Direct node, which has no `node_k8s` row.
+#[tokio::test]
+async fn node_reads_report_the_recorded_instance_id_or_null() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (recorded, unrecorded, direct) = (NodeId::new(), NodeId::new(), NodeId::new());
+    register_k8s(
+        &db.pool,
+        recorded,
+        NodeRole::Worker,
+        "synthetic-recorded",
+        "127.0.0.1",
+        Some("i-0123456789abcdef0"),
+    )
+    .await?;
+    register_k8s(
+        &db.pool,
+        unrecorded,
+        NodeRole::Worker,
+        "synthetic-unrecorded",
+        "127.0.0.1",
+        None,
+    )
+    .await?;
+    register_worker(&db.pool, direct, "127.0.0.1").await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let app = axum::Router::new()
+        .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
+        .route(
+            "/admin/api/v1/nodes/{spec}",
+            axum::routing::get(get_admin_node),
+        )
+        .layer(Extension(AuthUser(actor)))
+        .with_state(AppState::from_pool(db.pool.clone()).await?);
+    let read = |uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(&uri)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            TestResult::Ok(serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(response.into_body(), 100_000).await?,
+            )?)
+        }
+    };
+    let expected = [
+        (recorded, serde_json::json!("i-0123456789abcdef0")),
+        (unrecorded, serde_json::Value::Null),
+        (direct, serde_json::Value::Null),
+    ];
+    for suffix in ["", "?include_occupancy=false"] {
+        let listed = read(format!("/admin/api/v1/nodes{suffix}")).await?;
+        for (node_id, instance_id) in &expected {
+            let from_list = listed
+                .as_array()
+                .expect("node list")
+                .iter()
+                .find(|row| row["id"] == node_id.to_string())
+                .expect("listed node")
+                .clone();
+            let detail = read(format!("/admin/api/v1/nodes/{node_id}{suffix}")).await?;
+            for (route, row) in [("list", from_list), ("detail", detail)] {
+                assert_eq!(
+                    row.get("instance_id"),
+                    Some(instance_id),
+                    "{route}{suffix}: {node_id}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

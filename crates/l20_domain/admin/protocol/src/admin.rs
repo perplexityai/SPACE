@@ -149,6 +149,13 @@ pub struct AdminNodeResponse {
     #[serde(default)]
     pub terminate_decrement_capacity: bool,
     pub k8s_node_name: Option<String>,
+    /// The EC2 instance the node's Kubernetes registration last reported,
+    /// from its Node's AWS providerID. `null` when none is recorded: a Direct
+    /// node, a provider other than AWS, or a registration written by a
+    /// release too old to report one. Always serialized, so a client can tell
+    /// "none recorded" (`null`) from an API that predates the field (absent).
+    #[serde(default)]
+    pub instance_id: Option<String>,
     #[serde(default)]
     pub metadata: serde_json::Value,
     pub last_heartbeat: Option<String>,
