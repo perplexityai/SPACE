@@ -632,6 +632,33 @@ pub fn db_contention_error(message: &str, error: &impl DbErrorLike) -> Controlle
     ControllerError::internal(format!("{message}: {error}"))
 }
 
+/// The release a create of `template`'s build at `content_hash` runs, where
+/// creates boot the twin they resolve to (`boots_template_twins`, the
+/// substrate's `Substrate::boots_template_twins`): the one
+/// `pplx_space_template_release_store::resolved_release_sql` picks, which may
+/// be the original or a twin. `None` anywhere else, and when no release of
+/// the build qualifies, so the caller keeps the release its tag or digest
+/// names.
+pub async fn resolved_create_release(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    template: &str,
+    content_hash: &str,
+    boots_template_twins: bool,
+) -> Result<Option<uuid::Uuid>, ControllerError> {
+    if !boots_template_twins {
+        return Ok(None);
+    }
+    let resolved = pplx_space_template_release_store::resolved_release(
+        executor,
+        template,
+        content_hash,
+        pplx_space_execution_catalog::catalog::initial_environment_reference(),
+    )
+    .await
+    .map_err(|err| db_contention_error("failed to resolve the release a create runs", &err))?;
+    Ok(resolved.map(|(release, _)| release))
+}
+
 /// How long a call refused while its sandbox's node drain still makes the
 /// sandbox durable is told to wait before it asks again: once the drain has,
 /// the same call lands on another node.

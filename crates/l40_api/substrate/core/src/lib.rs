@@ -858,7 +858,7 @@ impl<T> DbContext<T> for Result<T, pplx_space_postgres_pool::DbError> {
 /// sites cannot use the trait — `kubernetes::pool` maps
 /// `PoolError::EncryptableConfigFenced` to a 400 in a `match` whose fallback
 /// arm this is, and one site returns the mapped result as a tail expression
-/// with no `?` to convert through. `pplx_space_api::controllers::pool_store_error`
+/// with no `?` to convert through. [`pool_store_error`]
 /// wraps this for them, so the variant split is written once.
 pub fn pool_error(what: &str, error: &pplx_space_cluster_pool::PoolError) -> SubstrateError {
     match error {
@@ -867,6 +867,27 @@ pub fn pool_error(what: &str, error: &pplx_space_cluster_pool::PoolError) -> Sub
             message: format!("{what}: {other}"),
         },
     }
+}
+
+/// [`controller_error::db_contention_error`] for the warm-pool store's errors.
+///
+/// Used mostly in the Kubernetes adapter's `pool`, and in the API's
+/// `sandbox::queries` and the admin sandbox list. A `.map_err(…)?` call site
+/// could equally call [`DbContext::db_context`], since
+/// `From<SubstrateError> for ControllerError` converts; this function exists
+/// for those that cannot (see [`pool_error`] for why).
+///
+/// The variant split lives once, on [`pool_error`]; this only
+/// converts. The two are equivalent because
+/// `From<SubstrateError> for ControllerError` maps `Failed { message }` to
+/// `internal(message)` and `LockContention` to
+/// [`ControllerError::lock_contention`] — the same two outcomes
+/// [`controller_error::db_contention_error`] produces.
+pub fn pool_store_error(
+    message: &str,
+    error: &pplx_space_cluster_pool::PoolError,
+) -> ControllerError {
+    pool_error(message, error).into()
 }
 
 impl<T> DbContext<T> for Result<T, pplx_space_cluster_pool::PoolError> {
