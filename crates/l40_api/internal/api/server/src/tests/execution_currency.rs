@@ -9,7 +9,7 @@ use pplx_space_sandbox_store::k8s_executions;
 
 /// A sandbox started on a Kubernetes worker named `worker-a`, beside another
 /// worker named `worker-b`. Returns the sandbox and each node's address.
-async fn seed_sandbox_on_named_nodes(
+pub(super) async fn seed_sandbox_on_named_nodes(
     pool: &sqlx::PgPool,
 ) -> TestResult<(SandboxId, std::net::IpAddr, std::net::IpAddr)> {
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_source_node(pool).await?;
@@ -30,7 +30,7 @@ async fn seed_sandbox_on_named_nodes(
 /// Claim `sandbox_id`'s execution at `generation` and record its pod on
 /// Kubernetes node `k8s_node_name`: running with a pod IP when `active`,
 /// otherwise retired as `replaced`.
-async fn insert_execution_on(
+pub(super) async fn insert_execution_on(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     generation: i64,

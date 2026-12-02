@@ -1575,6 +1575,7 @@ mod execution_currency;
 mod execution_observation;
 mod firewall_rules;
 mod metadata;
+mod node_cleanup_disposition;
 mod node_local_backup_pending;
 mod publish;
 mod release_registration;

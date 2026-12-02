@@ -1644,14 +1644,11 @@ impl ClusterApi for ClusterApiService {
         ClusterApiService::report_firewall_rules(self, request).await
     }
 
-    /// Not answered yet: a caller reads an error as keeping every leftover.
     async fn check_node_cleanup_disposition(
         &self,
-        _request: Request<crate::proto::CheckNodeCleanupDispositionRequest>,
+        request: Request<crate::proto::CheckNodeCleanupDispositionRequest>,
     ) -> Result<Response<crate::proto::CheckNodeCleanupDispositionResponse>, Status> {
-        Err(Status::unimplemented(
-            "CheckNodeCleanupDisposition is not answered by this server",
-        ))
+        ClusterApiService::check_node_cleanup_disposition(self, request).await
     }
 }
 

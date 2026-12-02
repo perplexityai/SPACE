@@ -185,6 +185,93 @@ async fn k8s_executions_decode_the_columns_they_alias_or_trim() -> TestResult {
     Ok(())
 }
 
+/// The active execution's node comes back with every registered node under
+/// its Kubernetes name, and none when the name maps to no node or there is no
+/// active execution.
+#[tokio::test(flavor = "current_thread")]
+async fn active_execution_node_reads_the_nodes_behind_its_name() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let node_id = NodeId::new();
+        sqlx::query(sql!(
+            "INSERT INTO nodes (id, address, role, managed_by, state)
+             VALUES ($1, '10.0.0.10', 'worker', 'k8s', 'ready')"
+        ))
+        .bind(node_id)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'node-a')"
+        ))
+        .bind(node_id)
+        .execute(&db.pool)
+        .await?;
+        nodes.push(node_id);
+    }
+    nodes.sort();
+    let mapped = insert_sandbox(&db.pool, None, "started").await?;
+    insert_execution(
+        &db.pool,
+        mapped,
+        1,
+        "uid-1",
+        Some("node-b"),
+        "replaced",
+        false,
+    )
+    .await?;
+    insert_execution(
+        &db.pool,
+        mapped,
+        2,
+        "uid-2",
+        Some("node-a"),
+        "running",
+        true,
+    )
+    .await?;
+    let unmapped = insert_sandbox(&db.pool, None, "started").await?;
+    insert_execution(&db.pool, unmapped, 3, " ", Some("node-b"), "creating", true).await?;
+    let retired = insert_sandbox(&db.pool, None, "suspended").await?;
+    insert_execution(
+        &db.pool,
+        retired,
+        4,
+        "uid-4",
+        Some("node-a"),
+        "suspended",
+        false,
+    )
+    .await?;
+
+    assert_eq!(
+        k8s_executions::active_execution_node(&db.pool, SandboxId::from_uuid(mapped)).await?,
+        Some(k8s_executions::ActiveExecutionNode {
+            k8s_node_name: Some("node-a".to_string()),
+            node_ids: nodes,
+            state: "running".to_string(),
+            pod_materialized: true,
+        })
+    );
+    assert_eq!(
+        k8s_executions::active_execution_node(&db.pool, SandboxId::from_uuid(unmapped)).await?,
+        Some(k8s_executions::ActiveExecutionNode {
+            k8s_node_name: Some("node-b".to_string()),
+            node_ids: Vec::new(),
+            state: "creating".to_string(),
+            pod_materialized: false,
+        })
+    );
+    assert_eq!(
+        k8s_executions::active_execution_node(&db.pool, SandboxId::from_uuid(retired)).await?,
+        None
+    );
+    Ok(())
+}
+
 /// The debug view's executions carry each row's activation attempt and route
 /// activation ids, `None` where the row has none.
 #[tokio::test(flavor = "current_thread")]

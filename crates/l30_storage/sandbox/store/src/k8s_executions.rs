@@ -112,6 +112,56 @@ pub async fn generation_active_on_nodes(
     .await?)
 }
 
+/// Where the sandbox's active execution runs, as [`active_execution_node`]
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveExecutionNode {
+    /// The Kubernetes node the execution's pod was last seen bound to.
+    pub k8s_node_name: Option<String>,
+    /// The registered nodes under that Kubernetes node name; empty when it
+    /// names none, or the execution names no node.
+    pub node_ids: Vec<NodeId>,
+    /// Raw `state`; the caller parses it.
+    pub state: String,
+    /// The row records a non-blank pod UID.
+    pub pod_materialized: bool,
+}
+
+/// The sandbox's active execution's node, if it has an active execution,
+/// with every registered node behind that node's Kubernetes name.
+pub async fn active_execution_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<ActiveExecutionNode>, DbError> {
+    type Row = (Option<String>, String, bool, Option<NodeId>);
+    let rows: Vec<Row> = sqlx::query_as(sql!(
+        "SELECT e.k8s_node_name, e.state,
+                NULLIF(BTRIM(e.pod_uid), '') IS NOT NULL AS pod_materialized,
+                nk.node_id
+           FROM sandbox_k8s_executions e
+           LEFT JOIN node_k8s nk ON nk.k8s_node_name = e.k8s_node_name
+          WHERE e.sandbox_id = $1
+            AND e.active
+          ORDER BY nk.node_id"
+    ))
+    .bind(sandbox_id)
+    .fetch_all(executor.into_sqlx())
+    .await?;
+    let mut rows = rows.into_iter();
+    let Some((k8s_node_name, state, pod_materialized, node_id)) = rows.next() else {
+        return Ok(None);
+    };
+    Ok(Some(ActiveExecutionNode {
+        k8s_node_name,
+        node_ids: node_id
+            .into_iter()
+            .chain(rows.filter_map(|(_, _, _, node_id)| node_id))
+            .collect(),
+        state,
+        pod_materialized,
+    }))
+}
+
 /// Milliseconds left, by the database clock and never negative, until the
 /// newest active execution at or past `generation` is `lease_ttl_secs` past
 /// its last update. `None` when there is no such execution.

@@ -8159,6 +8159,7 @@ mod backup_generation_fence;
 mod execution_currency;
 #[cfg(feature = "kubernetes")]
 mod firewall_rules;
+mod node_cleanup_disposition;
 mod publication;
 mod restoring_routes;
 
