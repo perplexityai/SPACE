@@ -29,7 +29,10 @@ impl From<RuntimeRpcError> for ControllerError {
 
 /// A runtime RPC on a [`RuntimeClient`] that re-resolves its worker through
 /// the substrate when the first attempt was never sent.
-#[allow(async_fn_in_trait)]
+#[allow(
+    async_fn_in_trait,
+    reason = "RuntimeClient is the only implementor and every caller uses it as that concrete type, so the returned future's Send-ness is inferred from this impl, as it was for the inherent `RuntimeClient::call` this trait replaces now that RuntimeClient lives in pplx-space-node-api-client"
+)]
 pub trait RuntimeCall: Sized {
     /// Retry once only if the local transport proves the RPC was never sent.
     /// Resolution and both attempts share `deadline`. A fresh probe may change
