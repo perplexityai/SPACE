@@ -1765,12 +1765,26 @@ pub fn delete_abandoned_remote_restore_if_witness_matches(
     let Some(current) = get_sandbox(&tx, &observed.id)? else {
         return Ok(InventoryStaleRowMutation::Missing);
     };
-    if !inventory_deletion_witness_matches(&current, observed)
+    if !abandoned_restore_witness_matches(&current, observed)
         || !scan::is_abandoned_remote_restore(&tx, &observed.id)?
     {
         return Ok(InventoryStaleRowMutation::WitnessChanged);
     }
     delete_inventory_row(tx, &current)
+}
+
+/// The witness an abandoned-restore removal re-reads: inventory's, plus
+/// everything a retry of the restore writes. `updated_at` holds whole
+/// seconds, so a retry in the same second that failed with the same text
+/// leaves it and `failure_reason` as they were. It still moves at least one
+/// of these: the restore's origin, phase and exact source
+/// (`restore_operation`), the route identity it runs under, with its
+/// execution generation, and the node execution id.
+fn abandoned_restore_witness_matches(current: &SandboxRow, observed: &SandboxRow) -> bool {
+    inventory_deletion_witness_matches(current, observed)
+        && current.restore_operation == observed.restore_operation
+        && current.space_api_route_identity == observed.space_api_route_identity
+        && current.node_execution_id == observed.node_execution_id
 }
 
 /// Delete `current`'s row and its child rows in `tx`, record the delete

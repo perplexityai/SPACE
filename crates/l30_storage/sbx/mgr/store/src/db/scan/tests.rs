@@ -262,3 +262,56 @@ fn pins_without_artifact_rows_lists_only_pins_no_row_has() {
         );
     }
 }
+
+/// A retry of an abandoned restore in the same second, with the same failure
+/// text, leaves `updated_at` (whole seconds) and `failure_reason` as they
+/// were, but moves its execution generation, its restore source or its
+/// phase: a removal witnessed before it is refused, and the row is kept.
+#[test]
+fn a_same_second_retry_refuses_an_abandoned_restore_removal() {
+    use crate::db::{
+        InventoryStaleRowMutation, delete_abandoned_remote_restore_if_witness_matches,
+    };
+    for (retry, change) in [
+        (
+            "a newer execution generation",
+            "UPDATE sandboxes SET space_api_route_execution_generation = 9 WHERE id = ?1",
+        ),
+        (
+            "another restore source",
+            "UPDATE sandboxes
+                SET restore_storage_uri =
+                    's3://test-bucket/suspend_snapshots/other-source?region=us-east-1'
+              WHERE id = ?1",
+        ),
+        (
+            "a restart of the staging",
+            "UPDATE sandboxes SET restore_phase = 'metadata_staging' WHERE id = ?1",
+        ),
+    ] {
+        let conn = test_conn();
+        let id = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+        let observed = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        conn.execute(change, [&id]).unwrap();
+        let retried = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        assert_eq!(
+            (&retried.updated_at, &retried.failure_reason),
+            (&observed.updated_at, &observed.failure_reason),
+            "{retry}: the same second, the same failure"
+        );
+        assert!(
+            is_abandoned_remote_restore(&conn, &id).unwrap(),
+            "{retry}: still an abandoned restore"
+        );
+
+        assert_eq!(
+            delete_abandoned_remote_restore_if_witness_matches(&conn, &observed).unwrap(),
+            InventoryStaleRowMutation::WitnessChanged,
+            "{retry}"
+        );
+        assert!(
+            crate::db::get_sandbox(&conn, &id).unwrap().is_some(),
+            "{retry}"
+        );
+    }
+}
