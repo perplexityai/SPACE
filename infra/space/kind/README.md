@@ -721,8 +721,12 @@ environment from [the first-sandbox guide](../../../docs/first-sandbox.md).
 nightly on `main`, on demand (`workflow_dispatch`), and on pull requests that
 change a path in its `paths:` filter: the Direct substrate controller and the
 substrate core it runs on, the
-node-maintenance admin routes, the internal API and cluster-controller servers,
-sandbox-manager, this directory, the root `Tiltfile`,
+node-maintenance admin routes, the two Direct storage crates under
+`crates/l30_storage/direct/` that the substrate and those routes call, the
+internal API server and the node-id file
+crate it resolves its node id from, the cluster-controller server and the
+leader-election crate it runs under, sandbox-manager and the cgroup v2 crate
+its watchdog parses with, this directory, the root `Tiltfile`,
 `scripts/tests/lib/bootstrap-kind-stack.sh`,
 `scripts/tests/smoke-kind-typed.sh`, `examples/first_sandbox.py`, the suite's
 runner and registry, the known-failures list and the two workflows; the

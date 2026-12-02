@@ -18,11 +18,21 @@ on:
       - crates/l40_api/substrate/core/src/**
       - crates/l40_api/api/src/routes/admin/node_maintenance*
       - crates/l40_api/api/src/routes/admin/node_maintenance/**
+      # The Direct tables' store, which the Direct substrate calls, and the
+      # admin Direct node registry's transactions, which the node-maintenance
+      # routes call.
+      - crates/l30_storage/direct/**
       - crates/l40_api/internal/api/server/**
+      # The node-id file the internal API server resolves its node id from.
+      - crates/l40_api/node/id/file/**
       - crates/l40_api/cluster/controller/server/**
+      # The Lease leader election the cluster controller runs under.
+      - crates/l10_foundation/kube/leader/election/**
       - crates/l20_domain/sbx/mgr/**
       - crates/l30_storage/sbx/mgr/**
       - crates/l40_api/sbx/mgr/**
+      # The cgroup v2 parsers sandbox-manager's watchdog calls.
+      - crates/l10_foundation/cgroup/v2/**
       - infra/space/kind/**
       - Tiltfile
       - scripts/tests/lib/bootstrap-kind-stack.sh
