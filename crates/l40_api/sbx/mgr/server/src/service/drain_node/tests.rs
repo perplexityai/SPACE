@@ -5522,44 +5522,52 @@ async fn a_read_plan_reads_given_up_stops_at_its_check() {
 /// nothing: the upload its plan asks for never runs, nor is it queued. Once
 /// the stall ends the read, given up, drops the lock, and the next call
 /// confirms the finished row and starts the upload.
+///
+/// The service's background loops run on a runtime of their own, so one
+/// that waits for the stalled database, as the watchdog's sweep does, never
+/// stops the runtime that runs the call and its deadline. The stall is the
+/// first statement run on a thread other than the call's and the background
+/// loops': the confirm's blocking thread, whose first statement is its read,
+/// after it has taken the lock; the lookups counted are that thread's too.
 #[tokio::test]
 async fn a_stalled_drain_confirm_answers_by_its_deadline_and_starts_nothing() {
     use crate::db::fixture::{TraceEvent, TraceEventCodes};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Mutex, OnceLock, mpsc};
     struct Stall {
-        gate: crate::service::write_gate::NodeWriteGate,
         stalled: mpsc::Sender<()>,
         released: mpsc::Receiver<()>,
     }
     static STALL: Mutex<Option<Stall>> = Mutex::new(None);
     static COUNTING: AtomicBool = AtomicBool::new(false);
     static JOB_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
-    // The first statement run while the failed row's artifact lock is held,
-    // which only the confirm takes, is the confirm's read: it waits there,
-    // holding the database, until the test releases it. While counting, the
-    // upload-job lookups are counted.
+    static CALL_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    const BACKGROUND: &str = "drain-stall-test-background";
+    // The confirm's first statement waits there, holding the database, until
+    // the test releases it. While counting, its upload-job lookups are
+    // counted.
     fn stall_the_confirm(event: TraceEvent<'_>) {
+        let thread = std::thread::current();
+        if thread.name() == Some(BACKGROUND) || CALL_THREAD.get() == Some(&thread.id()) {
+            return;
+        }
         if let TraceEvent::Stmt(_, sql) = event
             && COUNTING.load(Ordering::SeqCst)
             && sql.contains("FROM jobs")
         {
             JOB_LOOKUPS.fetch_add(1, Ordering::SeqCst);
         }
-        let mut stall = STALL.lock().unwrap();
-        if stall
-            .as_ref()
-            .is_some_and(|stall| stall.gate.artifact_lock_handles("sbx-f") > 0)
-        {
-            let Stall {
-                stalled, released, ..
-            } = stall.take().unwrap();
-            drop(stall);
-            stalled.send(()).unwrap();
+        let stall = STALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(Stall { stalled, released }) = stall {
+            let _ = stalled.send(());
             // Bounded, so a confirm that blocks the call fails rather than hangs.
             let _ = released.recv_timeout(Duration::from_secs(3));
         }
     }
+    CALL_THREAD.set(std::thread::current().id()).unwrap();
     let node_manager = orphan_inventory(Default::default());
     let mut conn = crate::db::test_conn();
     // A failed row, finished, and a suspended one whose pinned snapshot has
@@ -5576,17 +5584,23 @@ async fn a_stalled_drain_confirm_answers_by_its_deadline_and_starts_nothing() {
     insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
     conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(stall_the_confirm))
         .unwrap();
-    let mut service = service_with_node_manager(conn, &node_manager);
+    let background = BackgroundRuntime::named(BACKGROUND);
+    let mut service = background.build(|| service_with_node_manager(conn, &node_manager));
     let mut actions = DrainActions::default();
     actions.call_timeout = Duration::from_secs(1);
     service.drain_actions = std::sync::Arc::new(actions);
     let (stalled, stall_seen) = mpsc::channel();
     let (release, released) = mpsc::channel();
-    *STALL.lock().unwrap() = Some(Stall {
-        gate: service.write_gate.clone(),
-        stalled,
-        released,
-    });
+    *STALL.lock().unwrap() = Some(Stall { stalled, released });
+    let read_lock = || {
+        service
+            .write_gate
+            .try_lock_for_read("sbx-f", crate::service::write_gate::Reader::Test)
+    };
+    assert!(
+        read_lock().is_some(),
+        "the row's lock is free before the call"
+    );
 
     let begun = std::time::Instant::now();
     let error = service
@@ -5599,14 +5613,11 @@ async fn a_stalled_drain_confirm_answers_by_its_deadline_and_starts_nothing() {
         "{:?}",
         begun.elapsed()
     );
+    // The answer may come just before the stall, once the confirm's read has
+    // passed its last check before the database.
     stall_seen
-        .try_recv()
-        .expect("the confirm stalled in its read");
-    let read_lock = || {
-        service
-            .write_gate
-            .try_lock_for_read("sbx-f", crate::service::write_gate::Reader::Test)
-    };
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the confirm stalled in its read under the lock within 2 s");
     assert!(read_lock().is_none(), "the stalled confirm holds its lock");
     assert!(service.drain_actions.running().is_empty());
 
