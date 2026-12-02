@@ -8987,12 +8987,12 @@ dependencies = [
  "pplx-space-spaced-update",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-windows-vsock",
  "prost",
  "prost-types",
  "rustix",
  "serde",
  "serde_json",
- "socket2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -9886,6 +9886,19 @@ dependencies = [
  "tonic",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-windows-vsock"
+version = "0.8.2"
+dependencies = [
+ "socket2",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

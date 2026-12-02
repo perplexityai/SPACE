@@ -169,7 +169,14 @@ fn listener_retry(
     }
 }
 
-pub(super) struct Listener {
+/// Accepts AF_VSOCK connections from the host CID only.
+///
+/// Dropping a `Listener` without calling [`Listener::close`] cancels nothing:
+/// the caller cancels the `shutdown` token it passed to [`Listener::bind`].
+/// Until then the accept loop keeps running, unless it ends by itself, which
+/// also cancels `shutdown`. One way it ends by itself: if [`Listener::stream`]
+/// was never called, the next accepted host connection has nowhere to go.
+pub struct Listener {
     incoming: Option<mpsc::Receiver<io::Result<Stream>>>,
     shutdown: CancellationToken,
     workers: TaskTracker,
@@ -177,7 +184,9 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn bind(port: u32, shutdown: CancellationToken) -> io::Result<Self> {
+    /// Call inside a Tokio runtime context. Cancels `shutdown` when the accept
+    /// loop ends, including when it fails.
+    pub fn bind(port: u32, shutdown: CancellationToken) -> io::Result<Self> {
         let socket = Socket::new(Domain::from(AF_VSOCK as i32), Type::STREAM, None)?;
         socket.bind(&address(port))?;
         socket.listen(MAX_CONNECTIONS as i32)?;
@@ -275,11 +284,25 @@ impl Listener {
         })
     }
 
-    pub(super) fn stream(&mut self) -> ReceiverStream<io::Result<Stream>> {
+    /// The stream stays live until `shutdown` is cancelled, and ends once the
+    /// accept loop stops; whenever the loop stops for another reason, it
+    /// cancels `shutdown` itself. Panics if called more than once.
+    pub fn stream(&mut self) -> ReceiverStream<io::Result<Stream>> {
         ReceiverStream::new(self.incoming.take().expect("listener stream taken once"))
     }
 
-    pub(super) async fn close(self) -> io::Result<()> {
+    /// Cancels `shutdown`, then waits up to five seconds for the accept loop
+    /// and, once it has returned, for every connection worker:
+    ///
+    /// - `Ok(())` or the accept loop's own error: the accept loop and every
+    ///   connection worker have stopped.
+    /// - The accept task's join error, if it panicked: returned as soon as
+    ///   the join fails, without waiting for the connection workers, which
+    ///   may still be running.
+    /// - `TimedOut`: the accept loop or a connection worker had not stopped
+    ///   within five seconds and may still be running. `close` consumes the
+    ///   listener, so the caller cannot wait for them again.
+    pub async fn close(self) -> io::Result<()> {
         self.shutdown.cancel();
         self.workers.close();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -292,7 +315,9 @@ impl Listener {
     }
 }
 
-pub(super) struct Stream {
+/// One accepted connection. Once the listener's `shutdown` is cancelled, reads
+/// return end of file and writes fail with `BrokenPipe`.
+pub struct Stream {
     io: DuplexStream,
     socket: Arc<Socket>,
     shutdown: CancellationToken,

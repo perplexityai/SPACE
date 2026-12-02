@@ -355,7 +355,8 @@ do not remove the admission restriction merely to run the scenario.
 
 `pplx-space-spaced-guest-server` contains explicit Linux, Windows and macOS
 backends. Linux and macOS reuse Unix execution/service code; Windows owns its
-native SCM, Job Object and VirtIO implementations in the same crate. Cargo
+native SCM and Job Object implementations in the same crate, and its VirtIO
+socket listener is the `pplx-space-windows-vsock` crate. Cargo
 target dependencies keep Unix service dependencies out of Windows builds and
 Windows APIs out of Unix builds. The service entry point selects the current
 OS backend explicitly. macOS retains its development/test capabilities; it is
