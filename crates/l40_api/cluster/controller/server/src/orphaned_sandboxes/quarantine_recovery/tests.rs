@@ -33,6 +33,7 @@ use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::lifecycle_writer_test_support::relabel_keeping_lifecycle_age;
@@ -320,13 +321,13 @@ async fn publication_quarantine_repair_preserves_identity_and_retires_stale_owne
     let c = fixture(&db.pool).await?;
     // The old orphan scan excludes this reachable shape entirely.
     assert!(
-        super::super::list_candidates_after(&db.pool, None, c.sandbox_id, 100)
+        super::super::list_candidates_after(&Db::from(db.pool.clone()), None, c.sandbox_id, 100)
             .await?
             .is_empty()
     );
-    assert!(store::recover(&db.pool, &c).await?);
+    assert!(store::recover(&Db::from(db.pool.clone()), &c).await?);
     assert!(
-        !store::recover(&db.pool, &c).await?,
+        !store::recover(&Db::from(db.pool.clone()), &c).await?,
         "idempotent after episode retirement"
     );
     let sandbox = pplx_space_sandbox_store::get(&db.pool, c.sandbox_id)
@@ -553,7 +554,10 @@ async fn publication_quarantine_repair_rechecks_evidence_after_probes() -> TestR
     ] {
         let c = fixture(&db.pool).await?;
         change.apply(&db.pool, &c).await?;
-        assert!(!store::recover(&db.pool, &c).await?, "{label}");
+        assert!(
+            !store::recover(&Db::from(db.pool.clone()), &c).await?,
+            "{label}"
+        );
         let present = active_quarantine(&db.pool, c.sandbox_id).await?.is_some();
         assert!(present, "{label}: retain the quarantine");
     }
@@ -595,7 +599,7 @@ async fn publication_quarantine_repair_recovers_only_a_row_still_quarantined() -
         let c = fixture(&db.pool).await?;
         relabel_keeping_lifecycle_age(&db.pool, c.sandbox_id, stored).await?;
 
-        let recovered = store::recover(&db.pool, &c).await?;
+        let recovered = store::recover(&Db::from(db.pool.clone()), &c).await?;
 
         let lifecycle = record(&db.pool, c.sandbox_id)
             .await?

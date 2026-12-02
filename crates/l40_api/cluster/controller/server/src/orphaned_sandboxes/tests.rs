@@ -39,6 +39,7 @@ use pplx_space_snapshot_model::{
 use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use pplx_space_sql_locator::sql;
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -154,7 +155,7 @@ impl OrphanActionSink for FakeSink {
         batch_size: u32,
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
-    ) -> Result<Vec<OrphanCandidate>, sqlx::Error> {
+    ) -> Result<Vec<OrphanCandidate>, DbError> {
         let candidates = self.candidates.lock().unwrap();
         let mut page: Vec<_> = candidates
             .iter()
@@ -172,7 +173,7 @@ impl OrphanActionSink for FakeSink {
         Ok(page)
     }
 
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error> {
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError> {
         Ok(self
             .candidates
             .lock()
@@ -224,7 +225,9 @@ impl OrphanActionSink for FakeSink {
         guard: ClassifyGuard,
     ) -> Result<Option<OrphanPlan>, OrphanClassifyError> {
         if self.fail_action_for.lock().unwrap().contains(&sandbox_id) {
-            return Err(OrphanClassifyError::Database(sqlx::Error::RowNotFound));
+            return Err(OrphanClassifyError::Database(DbError::from(
+                sqlx::Error::RowNotFound,
+            )));
         }
         if self.skip_terminal_for.lock().unwrap().contains(&sandbox_id) {
             return Ok(None);
@@ -1074,8 +1077,13 @@ async fn split_operation_expired_stopped_row_has_no_orphan_owner_proof() -> Test
         return Err("the execution is gone".into());
     }
     for _ in 0..3 {
-        let candidates =
-            list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 100).await?;
+        let candidates = list_candidates_after(
+            &Db::from(db.pool.clone()),
+            None,
+            SandboxId::from_uuid(Uuid::max()),
+            100,
+        )
+        .await?;
         assert!(candidates.iter().all(|row| row.sandbox_id != sandbox_id));
     }
     Ok(())
@@ -1091,8 +1099,13 @@ async fn candidate_scan_lists_missing_pod_without_node_observation() -> TestResu
     insert_node(&db.pool, node_id).await?;
     insert_started_sandbox_with_active_execution(&db.pool, sandbox_id, node_id).await?;
 
-    let candidates =
-        list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 10).await?;
+    let candidates = list_candidates_after(
+        &Db::from(db.pool.clone()),
+        None,
+        SandboxId::from_uuid(Uuid::max()),
+        10,
+    )
+    .await?;
 
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sandbox_id, sandbox_id);
@@ -1159,8 +1172,13 @@ async fn candidate_scan_skips_sandbox_with_node_observation() -> TestResult {
     insert_started_sandbox_with_active_execution(&db.pool, sandbox_id, node_id).await?;
     insert_observed_sandbox_state(&db.pool, sandbox_id, node_id).await?;
 
-    let candidates =
-        list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 10).await?;
+    let candidates = list_candidates_after(
+        &Db::from(db.pool.clone()),
+        None,
+        SandboxId::from_uuid(Uuid::max()),
+        10,
+    )
+    .await?;
 
     assert!(
         candidates.is_empty(),
@@ -1181,8 +1199,13 @@ async fn candidate_scan_defers_to_projection_gc_for_observed_rows() -> TestResul
     insert_observed_sandbox_state(&db.pool, sandbox_id, node_id).await?;
     age_observed_sandbox_state(&db.pool, sandbox_id, 3_600).await?;
 
-    let candidates =
-        list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 10).await?;
+    let candidates = list_candidates_after(
+        &Db::from(db.pool.clone()),
+        None,
+        SandboxId::from_uuid(Uuid::max()),
+        10,
+    )
+    .await?;
 
     assert!(
         candidates.is_empty(),
@@ -1205,8 +1228,13 @@ async fn candidate_scan_ignores_observation_from_other_node() -> TestResult {
     insert_observed_sandbox_state_before_move(&db.pool, sandbox_id, other_node_id, active_node_id)
         .await?;
 
-    let candidates =
-        list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 10).await?;
+    let candidates = list_candidates_after(
+        &Db::from(db.pool.clone()),
+        None,
+        SandboxId::from_uuid(Uuid::max()),
+        10,
+    )
+    .await?;
 
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sandbox_id, sandbox_id);
@@ -1223,8 +1251,13 @@ async fn candidate_scan_lists_legacy_deleting_row() -> TestResult {
     insert_node(&db.pool, node_id).await?;
     let pod_name = insert_deleting_sandbox(&db.pool, sandbox_id, node_id).await?;
 
-    let candidates =
-        list_candidates_after(&db.pool, None, SandboxId::from_uuid(Uuid::max()), 10).await?;
+    let candidates = list_candidates_after(
+        &Db::from(db.pool.clone()),
+        None,
+        SandboxId::from_uuid(Uuid::max()),
+        10,
+    )
+    .await?;
 
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sandbox_id, sandbox_id);
@@ -3310,7 +3343,7 @@ async fn direct_rows_do_not_bound_the_sweep_or_become_candidates() -> TestResult
     let upper = SandboxId::from_uuid(Uuid::max());
     assert_eq!(sink.current_max_sandbox_id().await?, None);
     assert!(
-        list_candidates_after(&db.pool, None, upper, 10)
+        list_candidates_after(&Db::from(db.pool.clone()), None, upper, 10)
             .await?
             .is_empty()
     );
@@ -3321,7 +3354,7 @@ async fn direct_rows_do_not_bound_the_sweep_or_become_candidates() -> TestResult
     insert_started_sandbox_with_active_execution(&db.pool, sandbox_id, node_id).await?;
     assert_eq!(sink.current_max_sandbox_id().await?, Some(sandbox_id));
     assert_eq!(
-        list_candidates_after(&db.pool, None, upper, 10)
+        list_candidates_after(&Db::from(db.pool.clone()), None, upper, 10)
             .await?
             .len(),
         1,

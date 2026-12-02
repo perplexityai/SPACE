@@ -69,13 +69,13 @@ use pplx_space_events::{
 };
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_sandbox_model::{
     SandboxId, SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
     SandboxQuarantineReasonCode, SandboxQuarantineSource,
 };
 use pplx_space_sandbox_quarantine_store::orphan_quarantine::{self, OrphanQuarantine};
 use pplx_space_sandbox_store::orphan::{self, OrphanGuard};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -350,7 +350,7 @@ pub trait OrphanActionSink: Send + Sync {
         batch_size: u32,
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
-    ) -> Result<Vec<OrphanCandidate>, sqlx::Error>;
+    ) -> Result<Vec<OrphanCandidate>, DbError>;
     /// The `guard` selects how to fence classification against concurrent
     /// state changes. See [`ClassifyGuard`] for the variants.
     async fn classify_orphan(
@@ -369,7 +369,7 @@ pub trait OrphanActionSink: Send + Sync {
     /// Returns the largest `sandboxes.id` (any lifecycle, any substrate) at
     /// call time, or `None` if the table is empty. Used as the per-sweep
     /// high-water mark.
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error>;
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,13 +533,7 @@ fn non_empty_string(value: String) -> Option<String> {
 #[derive(Debug, thiserror::Error)]
 pub enum OrphanClassifyError {
     #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-}
-
-impl From<pplx_space_postgres_pool::DbError> for OrphanClassifyError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
+    Database(#[from] DbError),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1132,30 +1126,33 @@ fn pod_all_containers_terminated(pod: &SandboxPodView) -> bool {
 /// `sandbox_k8s_executions` and classifies missing executions against durable
 /// artifact evidence.
 pub struct SubstrateActionSink {
-    pool: PgPool,
+    pool: Db,
     pod_cleaner: Option<Arc<dyn ProjectionPodCleaner>>,
 }
 
 impl SubstrateActionSink {
-    pub fn new(pool: PgPool, substrate: Arc<KubernetesSubstrate>) -> Self {
+    pub fn new(pool: impl Into<Db>, substrate: Arc<KubernetesSubstrate>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             pod_cleaner: Some(substrate),
         }
     }
 
     #[cfg(test)]
-    fn new_without_substrate(pool: PgPool) -> Self {
+    fn new_without_substrate(pool: impl Into<Db>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             pod_cleaner: None,
         }
     }
 
     #[cfg(test)]
-    fn new_with_pod_cleaner(pool: PgPool, pod_cleaner: Arc<dyn ProjectionPodCleaner>) -> Self {
+    fn new_with_pod_cleaner(
+        pool: impl Into<Db>,
+        pod_cleaner: Arc<dyn ProjectionPodCleaner>,
+    ) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             pod_cleaner: Some(pod_cleaner),
         }
     }
@@ -1185,7 +1182,7 @@ impl OrphanActionSink for SubstrateActionSink {
         batch_size: u32,
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
-    ) -> Result<Vec<OrphanCandidate>, sqlx::Error> {
+    ) -> Result<Vec<OrphanCandidate>, DbError> {
         let limit = i64::from(batch_size);
         let rows = self
             .list_candidates_after(after_sandbox_id, upper_bound, limit)
@@ -1217,14 +1214,13 @@ impl OrphanActionSink for SubstrateActionSink {
             .collect()
     }
 
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error> {
-        Ok(
-            pplx_space_sandbox_store::sandbox_id_bounds::newest_managed_by(
-                &self.pool,
-                SubstrateKind::Kubernetes,
-            )
-            .await?,
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError> {
+        pplx_space_sandbox_store::sandbox_id_bounds::newest_managed_by(
+            &self.pool,
+            SubstrateKind::Kubernetes,
         )
+        .await
+        .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
     }
 
     async fn classify_orphan(
@@ -1279,7 +1275,7 @@ impl OrphanActionSink for SubstrateActionSink {
                 finalize_tx.rollback().await?;
                 return Ok(ClassifyOutcome::SkippedTerminal);
             };
-            delete_with_dependents(&mut *finalize_tx, sandbox_id).await?;
+            delete_with_dependents(&mut finalize_tx, sandbox_id).await?;
             finalize_tx.commit().await?;
             emit_orphan_reconcile_event(
                 sandbox_id,
@@ -1298,7 +1294,7 @@ impl OrphanActionSink for SubstrateActionSink {
 
         if matches!(plan.disposition, OrphanDisposition::RecoverSuspended)
             && let Some(row) = orphan::recover_orphan_to_suspended(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 ORPHAN_RECONCILER_STOP_LIFECYCLES,
                 &guard.store_guard(),
@@ -1310,7 +1306,7 @@ impl OrphanActionSink for SubstrateActionSink {
             // refs). Drop the old node's queue ref/condition in the same
             // transaction — same rule as the quarantine branch below.
             delete_reconcile_state_for_elements(
-                &mut *tx,
+                &mut tx,
                 &[ReconcileElementRef::sandbox_desired_state(sandbox_id)],
             )
             .await?;
@@ -1342,7 +1338,7 @@ impl OrphanActionSink for SubstrateActionSink {
 
         if matches!(plan.disposition, OrphanDisposition::QuarantineAmbiguous)
             && let Some(row) = orphan::quarantine_orphan(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 ORPHAN_RECONCILER_STOP_LIFECYCLES,
                 &guard.store_guard(),
@@ -1354,7 +1350,7 @@ impl OrphanActionSink for SubstrateActionSink {
             // ref/condition in the same transaction so the old node stops
             // retrying a poison ref that can never converge.
             delete_reconcile_state_for_elements(
-                &mut *tx,
+                &mut tx,
                 &[ReconcileElementRef::sandbox_desired_state(sandbox_id)],
             )
             .await?;
@@ -1372,14 +1368,14 @@ impl OrphanActionSink for SubstrateActionSink {
                 evidence: &evidence,
             };
             orphan_quarantine::upsert_state(
-                &mut *tx,
+                &mut tx,
                 &quarantine,
                 row.from_lifecycle,
                 row.active_node_id,
             )
             .await?;
             orphan_quarantine::insert_history(
-                &mut *tx,
+                &mut tx,
                 &quarantine,
                 history_id,
                 SandboxQuarantineHistoryAction::EnteredQuarantine,
@@ -1424,7 +1420,7 @@ impl OrphanActionSink for SubstrateActionSink {
     async fn active_quarantine_count(&self) -> Result<u32, OrphanClassifyError> {
         let count = pplx_space_sandbox_store::active_quarantines::count(&self.pool)
             .await
-            .map_err(sqlx::Error::from)?;
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 }
@@ -1558,16 +1554,16 @@ fn quarantine_reason(guard: &ClassifyGuard) -> (SandboxQuarantineReasonCode, &'s
 }
 
 async fn plan_orphan_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     sandbox_id: SandboxId,
     guard: &ClassifyGuard,
     lock: bool,
-) -> Result<Option<OrphanPlan>, sqlx::Error> {
+) -> Result<Option<OrphanPlan>, DbError> {
     let store_guard = guard.store_guard();
     let row = if lock {
-        orphan::lock_orphan_observation(&mut **tx, sandbox_id).await?;
+        orphan::lock_orphan_observation(&mut *tx, sandbox_id).await?;
         orphan::plan::lock_plan(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             ORPHAN_RECONCILER_STOP_LIFECYCLES,
             &store_guard,
@@ -1575,7 +1571,7 @@ async fn plan_orphan_in_tx(
         .await?
     } else {
         orphan::plan::read_plan(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             ORPHAN_RECONCILER_STOP_LIFECYCLES,
             &store_guard,
@@ -1614,19 +1610,19 @@ impl SubstrateActionSink {
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
         limit: i64,
-    ) -> Result<Vec<orphan::OrphanCandidateRow>, sqlx::Error> {
+    ) -> Result<Vec<orphan::OrphanCandidateRow>, DbError> {
         list_candidates_after(&self.pool, after_sandbox_id, upper_bound, limit).await
     }
 }
 
 async fn list_candidates_after(
-    pool: &PgPool,
+    db: &Db,
     after_sandbox_id: Option<SandboxId>,
     upper_bound: SandboxId,
     limit: i64,
-) -> Result<Vec<orphan::OrphanCandidateRow>, sqlx::Error> {
+) -> Result<Vec<orphan::OrphanCandidateRow>, DbError> {
     orphan::list_candidates_after(
-        pool,
+        db,
         orphan::CandidateScan {
             stop_lifecycles: ORPHAN_RECONCILER_STOP_LIFECYCLES,
             after: after_sandbox_id,
@@ -1640,7 +1636,6 @@ async fn list_candidates_after(
         },
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 /// Run the orphaned-sandbox reconcile loop on the current task until the
@@ -1648,7 +1643,7 @@ async fn list_candidates_after(
 /// `space-cluster-controller` binary alongside other reconcilers. Returns
 /// when shutdown fires.
 pub async fn run(
-    pool: PgPool,
+    pool: impl Into<Db>,
     kube: Arc<KubernetesSubstrate>,
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,
@@ -1672,6 +1667,7 @@ pub async fn run(
         return;
     }
 
+    let pool: Db = pool.into();
     let mut quarantine_repair = quarantine_recovery::Repair::new(pool.clone(), kube.clone());
     let presence = ReflectorPresence::new(kube.clone());
     let sink = SubstrateActionSink::new(pool, kube);
