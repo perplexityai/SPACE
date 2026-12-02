@@ -45,7 +45,7 @@ impl K8sStore {
 
     pub(super) async fn active_execution_row(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<Option<SandboxExecutionRow>, SubstrateError> {
         let what = "failed to query active Kubernetes execution row";
@@ -63,7 +63,7 @@ impl K8sStore {
 
     pub(super) async fn insert_active_execution_claim_in(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<SandboxExecutionClaim, SubstrateError> {
         let sandbox_uuid = sandbox_id;
@@ -123,7 +123,7 @@ impl K8sStore {
     /// `updated_at` as they were.
     pub(super) async fn update_active_execution_pod_metadata(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
         pod_uid: Option<&str>,
@@ -144,7 +144,7 @@ impl K8sStore {
     /// yields `None` here — unlike a plain read, whose statement-start
     /// snapshot could still show the pre-retirement active version.
     pub(super) async fn lock_active_execution_state_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
     ) -> Result<Option<ActiveExecutionState>, SubstrateError> {
@@ -166,7 +166,7 @@ impl K8sStore {
 
     pub(super) async fn update_active_execution_node_name(
         &self,
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         node_name: &str,
     ) -> Result<bool, SubstrateError> {
@@ -179,12 +179,12 @@ impl K8sStore {
 
     pub(super) async fn finish_active_execution_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         state: &str,
     ) -> Result<(), SubstrateError> {
         pplx_space_sandbox_store::k8s_executions::retire::finish_active(
-            &mut **tx, sandbox_id, state,
+            &mut *tx, sandbox_id, state,
         )
         .await
         .db_context("failed to finish active Kubernetes execution")?;
@@ -235,7 +235,7 @@ impl K8sStore {
     /// would fail open on exactly the states most likely to be replaced.
     pub(super) async fn finish_fenced_execution_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         identity: &ExecutionIdentity,
         state: &str,
@@ -243,7 +243,7 @@ impl K8sStore {
         let (generation, activation_attempt_id, pod_uid, route_activation_id) =
             Self::identity_binds(identity);
         let finished = pplx_space_sandbox_store::k8s_executions::retire::finish_fenced(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             pplx_space_sandbox_store::k8s_executions::retire::ExecutionFence {
                 generation,
@@ -264,13 +264,13 @@ impl K8sStore {
 
     pub(super) async fn finish_active_execution_generation_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
         state: &str,
     ) -> Result<bool, SubstrateError> {
         let finished = pplx_space_sandbox_store::k8s_executions::retire::finish_generation(
-            &mut **tx, sandbox_id, generation, state,
+            &mut *tx, sandbox_id, generation, state,
         )
         .await
         .db_context("failed to finish active Kubernetes execution")?;
@@ -283,14 +283,14 @@ impl K8sStore {
 
     pub(super) async fn finish_active_execution_generation_attempt_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
         state: &str,
     ) -> Result<bool, SubstrateError> {
         let finished = pplx_space_sandbox_store::k8s_executions::retire::finish_generation_attempt(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             generation,
             activation_attempt_id,
@@ -307,11 +307,11 @@ impl K8sStore {
 
     async fn invalidate_open_port_exposure_observations_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
         pplx_space_sandbox_store::port_exposures::invalidate_open_observations(
-            &mut **tx, sandbox_id,
+            &mut *tx, sandbox_id,
         )
         .await
         .db_context("failed to invalidate sandbox port exposure observations")?;
@@ -403,7 +403,7 @@ impl K8sStore {
     }
 
     pub(super) async fn lock_sandbox_for_execution_mutation_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
         // Multi-row execution mutations lock the sandbox before execution
@@ -415,7 +415,7 @@ impl K8sStore {
     }
 
     pub(super) async fn lock_sandbox_execution_lifecycle_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<Option<SandboxLifecycle>, SubstrateError> {
         let lifecycle: Option<String> =
@@ -484,7 +484,7 @@ impl K8sStore {
     /// reads the drain of the node the sandbox is active on, from its shared
     /// columns ([`NodeDrain::from_columns`]). It locks only the sandbox row.
     pub(super) async fn lock_sandbox_for_claim_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<Option<(SandboxLifecycle, Option<NodeDrain>)>, SubstrateError> {
         let row = pplx_space_sandbox_store::row_locks::lock_lifecycle_with_active_node_drain(
@@ -514,7 +514,7 @@ impl K8sStore {
     /// lifecycle, unparsed, and the node it is active on with that node's
     /// drain. `None` when the row is absent.
     pub(super) async fn lock_sandbox_for_pod_teardown_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<Option<(String, Option<NodeId>, Option<NodeDrain>)>, SubstrateError> {
         let row = pplx_space_sandbox_store::row_locks::lock_lifecycle_with_active_node_drain(
@@ -532,7 +532,7 @@ impl K8sStore {
     }
 
     pub(super) async fn lock_sandbox_for_execution_lifecycle_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         expected_lifecycle: SandboxLifecycle,
     ) -> Result<(), SubstrateError> {
@@ -635,7 +635,7 @@ impl K8sStore {
         refuse_started_recovery_under_v2_drain(sandbox_id, lifecycle, drain)?;
         if let Some(restore_lease_token) = restore_lease_token {
             let renewed = pplx_space_sandbox_store::wake::renew_restore_lease_for_execution_claim(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 restore_lease_token,
                 super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
@@ -645,7 +645,7 @@ impl K8sStore {
             if !renewed {
                 let lease_remaining_secs =
                     pplx_space_sandbox_store::row_reads::restore_lease_remaining_secs(
-                        &mut *tx, sandbox_id,
+                        &mut tx, sandbox_id,
                     )
                     .await
                     .db_context("failed to query replacement restore lease")?;
@@ -674,7 +674,7 @@ impl K8sStore {
 
     pub(super) async fn ensure_active_execution_claim_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         activation_attempt: Option<(
             pplx_space_sandbox_model::SandboxActivationAttemptId,
@@ -740,7 +740,7 @@ impl K8sStore {
         }
 
         let recovery_in_flight = pplx_space_sandbox_store::k8s_executions::active_in_state(
-            &mut *tx,
+            &mut tx,
             sandbox_uuid,
             generation,
             ActiveExecutionState::Recovering.as_str(),
@@ -765,7 +765,7 @@ impl K8sStore {
         if recovery_in_flight {
             let marked =
                 pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
-                    &mut *tx,
+                    &mut tx,
                     sandbox_uuid,
                     claim.row.generation,
                     ActiveExecutionState::Recovering.as_str(),
@@ -898,7 +898,7 @@ impl K8sStore {
         }
         let abandoned =
             pplx_space_sandbox_store::k8s_executions::retire::abandon_unmaterialized_create_claim(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 generation,
                 activation_attempt_id,
@@ -925,7 +925,7 @@ impl K8sStore {
     /// generation, or blocks until the follower commits and then reads the
     /// follower's token and no-ops.
     async fn locked_lease_owner_matches(
-        tx: &mut PgConnection,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Option<Uuid>,
     ) -> Result<bool, SubstrateError> {
@@ -977,7 +977,7 @@ impl K8sStore {
         // Clearing the pod UID stamps `pod_materialized_at` first if the row
         // held one, so the record that a pod ran outlives the UID.
         let reset = pplx_space_sandbox_store::k8s_executions::claim::reset_to_creating(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             generation,
             activation_attempt_id,

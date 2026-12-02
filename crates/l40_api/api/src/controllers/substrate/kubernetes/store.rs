@@ -25,6 +25,7 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::NodeRole;
+use pplx_space_postgres_pool::{Db, Executor, Tx};
 use pplx_space_sandbox_model::{
     ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SandboxLifecycle,
     SandboxTransitionTargetState,
@@ -32,7 +33,6 @@ use pplx_space_sandbox_model::{
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
 #[cfg(test)]
 use pplx_space_sql_locator::sql;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{controllers::sandbox::fetch_sandbox as fetch_api_sandbox, models::Sandbox};
@@ -62,7 +62,7 @@ pub(super) use restore_source::RestoreSnapshotChoice;
 
 #[derive(Clone)]
 pub(super) struct K8sStore {
-    pool: PgPool,
+    pool: Db,
     namespace: String,
     /// Off, pod tracking never writes the sandbox's record.
     attribution: crate::controllers::substrate::ActivationClientAttribution,
@@ -883,12 +883,12 @@ fn emit_started_suspend_recovery_event(
 
 impl K8sStore {
     pub(super) fn new(
-        pool: PgPool,
+        pool: impl Into<Db>,
         namespace: String,
         attribution: crate::controllers::substrate::ActivationClientAttribution,
     ) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             namespace,
             attribution,
             restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
@@ -907,7 +907,7 @@ impl K8sStore {
         self.restore_dispatch_fence
     }
 
-    pub(super) fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &Db {
         &self.pool
     }
 

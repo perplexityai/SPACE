@@ -20,6 +20,7 @@ use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 
 use super::*;
+use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
 
@@ -2414,7 +2415,7 @@ async fn concurrent_claim_loses_to_cleanup_recovery(lifecycle: SandboxLifecycle)
         .ensure_active_execution_row(sandbox_id)
         .await?;
 
-    let mut cleanup = fixture.pool.begin().await?;
+    let mut cleanup = Db::from(fixture.pool.clone()).begin().await?;
     assert!(K8sStore::lock_sandbox_for_execution_mutation_in(&mut cleanup, sandbox_id).await?);
     assert!(
         fixture

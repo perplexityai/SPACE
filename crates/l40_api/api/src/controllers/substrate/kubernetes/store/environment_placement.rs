@@ -26,7 +26,7 @@ impl K8sStore {
         if gate.refuses() {
             crate::controllers::substrate::environment_placement::resolved_work_environment(
                 gate,
-                &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+                &self.pool,
                 template,
                 Some(content_hash),
                 scope,
@@ -35,7 +35,7 @@ impl K8sStore {
         } else {
             crate::controllers::substrate::environment_placement::work_environment(
                 gate,
-                &pplx_space_postgres_pool::Db::from(self.pool.clone()),
+                &self.pool,
                 template,
                 Some(content_hash),
                 scope,

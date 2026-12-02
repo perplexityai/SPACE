@@ -19,7 +19,7 @@ impl K8sStore {
             .db_context("failed to start suspended pod transaction")?;
 
         let lifecycle = pplx_space_sandbox_store::suspend::lock_committed_artifact(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             published_artifact.id,
             published_artifact.kind,
@@ -34,7 +34,7 @@ impl K8sStore {
 
         let execution_active =
             pplx_space_sandbox_store::k8s_executions::suspend::lock_suspended_execution(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 expected_generation.get(),
                 expected_pod_uid.as_str(),
@@ -50,7 +50,7 @@ impl K8sStore {
         let already_finalized = lifecycle == SandboxLifecycle::Suspended.as_str()
             && !execution_active
             && !pplx_space_sandbox_store::k8s_executions::successor_exists(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 expected_generation.get(),
             )
@@ -66,7 +66,7 @@ impl K8sStore {
 
         if pending_finalization {
             pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 published_artifact.id,
                 published_artifact.kind,
@@ -79,7 +79,7 @@ impl K8sStore {
         // receipt with it. The stale-claimed sweep decides ownership from
         // slot state rather than the retired compatibility projection.
         let slot_deleted =
-            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut *tx, sandbox_id)
+            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut tx, sandbox_id)
                 .await
                 .db_context("failed to delete claimed pool slot")?;
         if slot_deleted {
@@ -108,7 +108,7 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start Kubernetes suspend commit transaction")?;
-        let sandbox_exists = pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+        let sandbox_exists = pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
             .await
             .db_context("failed to lock sandbox for Kubernetes suspend commit")?
             .is_some();
@@ -121,9 +121,9 @@ impl K8sStore {
         // cannot collide with an older claimed snapshot. This fence protects
         // completion retries that replay an artifact after its snapshot row
         // has already moved to `deleting`.
-        reject_deleting_current_local_artifact(&mut *tx, sandbox_id, published_artifact).await?;
+        reject_deleting_current_local_artifact(&mut tx, sandbox_id, published_artifact).await?;
         let execution_updated = pplx_space_sandbox_store::k8s_executions::suspend::mark_committed(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             generation.get(),
             expected_pod_uid.as_str(),
@@ -135,7 +135,7 @@ impl K8sStore {
         if execution_updated == 0 {
             let forgotten_execution_committed =
                 pplx_space_sandbox_store::k8s_executions::suspend::mark_forgotten_committed(
-                    &mut *tx,
+                    &mut tx,
                     sandbox_id,
                     generation.get(),
                     expected_pod_uid.as_str(),
@@ -145,7 +145,7 @@ impl K8sStore {
                 .db_context("failed to commit suspend after terminal Kubernetes pod cleanup")?;
             if forgotten_execution_committed == 1 {
                 pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
-                    &mut *tx,
+                    &mut tx,
                     sandbox_id,
                     published_artifact.id,
                     published_artifact.kind,
@@ -159,7 +159,7 @@ impl K8sStore {
             }
 
             let exact_projection = pplx_space_sandbox_store::suspend_reads::projection_matches(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 pplx_space_sandbox_store::suspend_reads::ProjectedSuspend {
                     generation,
@@ -185,7 +185,7 @@ impl K8sStore {
             });
         }
         let updated = pplx_space_sandbox_store::suspend::record_committed_artifact(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             published_artifact.id,
             published_artifact.kind,
@@ -433,7 +433,7 @@ impl K8sStore {
 
         let clear_marker =
             pplx_space_sandbox_store::suspend_reads::missing_suspending_pod_clear_marker(
-                &mut *tx, sandbox_id, generation, pod_uid,
+                &mut tx, sandbox_id, generation, pod_uid,
             )
             .await
             .db_context("failed to select missing suspended pod finalization")?;
@@ -445,13 +445,13 @@ impl K8sStore {
             .await?;
 
         pplx_space_sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             clear_marker,
         )
         .await
         .db_context("failed to finalize missing suspended pod")?;
-        WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut *tx, sandbox_id)
+        WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut tx, sandbox_id)
             .await
             .db_context("failed to delete claimed pool slot")?;
         tx.commit()

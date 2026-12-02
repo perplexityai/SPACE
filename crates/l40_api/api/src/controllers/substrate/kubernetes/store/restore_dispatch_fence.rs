@@ -16,7 +16,7 @@ impl K8sStore {
     /// owns, in the execution claim's transaction, when the switch is on.
     pub(super) async fn fence_unsent_user_restore_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
     ) -> Result<(), SubstrateError> {
@@ -24,7 +24,7 @@ impl K8sStore {
             return Ok(());
         }
         restore_dispatch_fence::fence_unsent_user_restore(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             restore_lease_token,
             fence_ttl_secs(),
@@ -115,7 +115,7 @@ impl K8sStore {
             .await
             .db_context("failed to start restore dispatch transaction")?;
         let owned = restore_dispatch_fence::lock_dispatch_ownership(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             restore_lease_token,
         )
@@ -124,7 +124,7 @@ impl K8sStore {
         if owned != Some(true) {
             return Ok(false);
         }
-        restore_dispatch_fence::clear_for_dispatch(&mut *tx, sandbox_id)
+        restore_dispatch_fence::clear_for_dispatch(&mut tx, sandbox_id)
             .await
             .db_context("failed to clear the restore's dispatch fence")?;
         tx.commit()
@@ -139,7 +139,7 @@ impl K8sStore {
     /// rather than wait out the execution-age window.
     pub(super) async fn release_reverted_user_restore_fence_in(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
     ) -> Result<(), SubstrateError> {
@@ -147,7 +147,7 @@ impl K8sStore {
             return Ok(());
         }
         restore_dispatch_fence::release_reverted_user_restore_fence(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             restore_lease_token,
         )
@@ -179,7 +179,7 @@ impl K8sStore {
             return Ok(None);
         }
         let mut claim = restore_dispatch_fence::take_over_unsent_user_restore(
-            &mut *tx,
+            &mut tx,
             sandbox_id,
             recovery_lease_ttl_secs(),
             Uuid::now_v7(),
@@ -188,7 +188,7 @@ impl K8sStore {
         .db_context("failed to take over an unsent restore")?;
         if claim.is_none() && unsent == UnsentRestore::RestoringOrReverted {
             claim = restore_dispatch_fence::take_over_reverted_user_restore(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 recovery_lease_ttl_secs(),
                 Uuid::now_v7(),

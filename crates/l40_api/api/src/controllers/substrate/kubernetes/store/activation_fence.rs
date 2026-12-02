@@ -296,7 +296,7 @@ impl K8sStore {
     }
 
     pub(super) async fn assign_activation_attempt_in(
-        conn: &mut PgConnection,
+        conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
         generation: i64,
         requested_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,

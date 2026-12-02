@@ -249,7 +249,7 @@ async fn pod_teardown_never_unplaces_a_stopped_row(
         cells,
         |(stored, (shape, clock), expect)| async move {
             let (sandbox_id, before) = seed(fixture, stored, shape).await?;
-            let mut cleanup = pool.begin().await?;
+            let mut cleanup = Db::from(pool.clone()).begin().await?;
             assert!(
                 K8sStore::lock_sandbox_for_execution_mutation_in(&mut cleanup, sandbox_id).await?
             );
@@ -374,7 +374,7 @@ async fn a_padded_stopped_value_is_unplaced_like_any_value_that_is_not_stopped()
     let fixture = postgres_store().await?;
     let pool = &fixture.pool;
     let (sandbox_id, before) = seed(&fixture, " Stopped ", Shape::PUBLISHED).await?;
-    let mut cleanup = pool.begin().await?;
+    let mut cleanup = Db::from(pool.clone()).begin().await?;
     assert!(K8sStore::lock_sandbox_for_execution_mutation_in(&mut cleanup, sandbox_id).await?);
     fixture
         .store

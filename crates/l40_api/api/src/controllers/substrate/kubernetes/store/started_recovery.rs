@@ -102,7 +102,7 @@ impl K8sStore {
             .ensure_active_execution_claim_in(&mut tx, sandbox_id, None)
             .await?;
         let generation = pplx_space_sandbox_store::k8s_executions::started_recovery::claim(
-            &mut *tx,
+            &mut tx,
             sandbox_uuid,
             claim.row.generation,
             claim.created,
@@ -134,22 +134,17 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
     ) -> Result<StartedRecoveryRestoreContext, SubstrateError> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .db_context("failed to acquire started recovery restore connection")?;
-        self.started_recovery_restore_context_in(&mut conn, sandbox_id, generation)
+        self.started_recovery_restore_context_in(&self.pool, sandbox_id, generation)
             .await
     }
 
     async fn started_recovery_restore_context_in(
         &self,
-        conn: &mut PgConnection,
+        executor: impl Executor<'_>,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
     ) -> Result<StartedRecoveryRestoreContext, SubstrateError> {
-        let candidate = started_recovery_restore_candidate(&mut *conn, sandbox_id, generation)
+        let candidate = started_recovery_restore_candidate(executor, sandbox_id, generation)
             .await
             .db_context("failed to select started recovery restore context")?;
         let Some(StartedRecoveryRestoreCandidate {
@@ -250,7 +245,7 @@ impl K8sStore {
 
         let previous_attempt =
             pplx_space_sandbox_store::k8s_executions::started_recovery::lock_recovering_execution(
-                &mut *tx,
+                &mut tx,
                 sandbox_uuid,
                 generation.get(),
             )
@@ -324,7 +319,7 @@ impl K8sStore {
         }
         let updated =
             pplx_space_sandbox_store::k8s_executions::started_recovery::hand_off_to_successor(
-                &mut *tx,
+                &mut tx,
                 sandbox_uuid,
                 claim.row.generation,
                 activation_attempt_id,
@@ -407,7 +402,7 @@ impl K8sStore {
         }
 
         let failed_generation = pplx_space_sandbox_store::k8s_executions::started_recovery::fail(
-            &mut *tx,
+            &mut tx,
             sandbox_uuid,
             generation.get(),
             StartedRecoveryCompletion::Failed.as_str(),

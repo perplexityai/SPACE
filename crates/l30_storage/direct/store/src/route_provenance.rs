@@ -3,7 +3,7 @@
 //! outlives the route identity, so a later activation allocates past every
 //! generation the sandbox ever reserved.
 
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration, SandboxId};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -21,7 +21,8 @@ pub struct ReservedGenerations {
 /// upsert is correct as a statement of its own. A caller that also writes the
 /// sandbox's route identity passes the transaction that writes it, so the two
 /// commit together; the verb refuses a pool, so such a caller cannot pass the
-/// pool by mistake.
+/// pool by mistake. A caller with nothing else to commit calls
+/// [`retain_generations_alone`].
 pub async fn retain_generations<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -31,6 +32,27 @@ pub async fn retain_generations<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    upsert_generations(tx, sandbox_id, route_generation, execution_generation).await
+}
+
+/// [`retain_generations`] as a statement of its own on the pool, for a caller
+/// that writes nothing else with it.
+pub async fn retain_generations_alone(
+    db: &Db,
+    sandbox_id: SandboxId,
+    route_generation: RouteGeneration,
+    execution_generation: ExecutionGeneration,
+) -> Result<(), DbError> {
+    upsert_generations(db, sandbox_id, route_generation, execution_generation).await
+}
+
+/// The upsert [`retain_generations`] and [`retain_generations_alone`] run.
+async fn upsert_generations(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    route_generation: RouteGeneration,
+    execution_generation: ExecutionGeneration,
+) -> Result<(), DbError> {
     sqlx::query(sql!(
         "INSERT INTO sandbox_direct_route_provenance (
              sandbox_id,
@@ -53,7 +75,7 @@ where
     .bind(sandbox_id)
     .bind(route_generation)
     .bind(execution_generation)
-    .execute(tx.into_sqlx())
+    .execute(executor.into_sqlx())
     .await?;
     Ok(())
 }
