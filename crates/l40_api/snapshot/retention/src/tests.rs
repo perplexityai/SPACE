@@ -2075,7 +2075,7 @@ mod postgres {
     /// snapshot: the row `scripts/admin/prune_cluster_artifacts.py` leaves
     /// when a restore commits between its location detach and its snapshot
     /// delete. Runs the same statement as the script's detach.
-    async fn detach_location(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult {
+    async fn detach_location(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult<Uuid> {
         let location = pplx_space_snapshot_store::get(pool, snapshot_id)
             .await?
             .and_then(|snapshot| snapshot.storage_location().map(|location| location.id()))
@@ -2088,6 +2088,16 @@ mod postgres {
         .await?
         {
             return Err(format!("snapshot {snapshot_id}'s location was not live").into());
+        }
+        Ok(location)
+    }
+
+    /// Finish the storage sweeper's reap of a detached orphan location so its
+    /// route isn't still queued for deletion when registration replays.
+    async fn reap_orphan_location(pool: &PgPool, location_id: Uuid) -> TestResult {
+        if !pplx_space_snapshot_store::orphan_locations::delete_if_orphan(pool, location_id).await?
+        {
+            return Err(format!("location {location_id} was not an orphan").into());
         }
         Ok(())
     }
@@ -2251,7 +2261,7 @@ mod postgres {
         // snapshot. It selected this one but not the older one (for example,
         // the older one's location is outside its bucket scope), and a restore
         // committed between its detach and delete.
-        detach_location(pool, unusable).await?;
+        let detached = detach_location(pool, unusable).await?;
 
         let candidates = store.list_candidates(2, 100, None, None).await?.candidates;
         assert!(
@@ -2269,8 +2279,9 @@ mod postgres {
             Some("ready")
         );
         assert!(location_exists(pool, durable).await?);
-        // A replayed registration of the same snapshot attaches a
-        // location again: the detached one no longer names it.
+        // Once the storage sweeper reaps the detached orphan, a replayed
+        // registration of the same snapshot attaches a location again.
+        reap_orphan_location(pool, detached).await?;
         record_snapshot(
             pool,
             sandbox,
@@ -2846,7 +2857,7 @@ mod postgres {
         let unusable = insert_snapshot(pool, sandbox, "full", "ready", 500).await?;
         insert_snapshot(pool, sandbox, "full", "ready", 100).await?;
         // A restore committed between the operator prune script's detach and delete.
-        detach_location(pool, unusable).await?;
+        let detached = detach_location(pool, unusable).await?;
 
         let candidates = store.list_candidates(1, 100, None, None).await?.candidates;
         let unusable_candidate = candidates
@@ -2863,8 +2874,9 @@ mod postgres {
             snapshot_state(pool, unusable).await?.as_deref(),
             Some("ready")
         );
-        // A replayed registration of the same snapshot attaches a
-        // location again: the detached one no longer names it.
+        // Once the storage sweeper reaps the detached orphan, a replayed
+        // registration of the same snapshot attaches a location again.
+        reap_orphan_location(pool, detached).await?;
         record_snapshot(
             pool,
             sandbox,
