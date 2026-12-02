@@ -35,15 +35,11 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_substrate::retry_after::RETRY_AFTER_FLOOR;
 pub(crate) use pplx_space_substrate::retry_after::{capacity_retry_after, jittered_retry_after};
 
-mod redis_bucket;
 #[cfg(test)]
 mod tests;
 
-use redis_bucket::{ConsumeOutcome, RedisTokenBucket};
+use pplx_space_sandbox_admission_store::{ActivationBucket, TokenOutcome};
 
-/// Redis key for the shared cluster activation bucket. Namespaced so it never
-/// collides with other SPACE keys in a shared Redis.
-const SANDBOX_ACTIVATION_BUCKET: &str = "space:cluster_admission:sandbox_activation";
 const DEFAULT_REFILL_RPS: f64 = 60.0;
 const DEFAULT_BURST: f64 = 60.0;
 const DEFAULT_ENABLED: bool = true;
@@ -62,7 +58,7 @@ const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
 #[derive(Clone)]
 pub struct ClusterSandboxAdmission {
     substrate: Substrate,
-    bucket: Option<RedisTokenBucket>,
+    bucket: Option<ActivationBucket>,
     config: ClusterSandboxAdmissionConfig,
     feature_flags: FeatureFlagClient,
     /// What the rate-limiter flag is evaluated with besides its constant
@@ -419,15 +415,10 @@ impl ClusterSandboxAdmission {
         };
 
         match bucket
-            .consume(
-                SANDBOX_ACTIVATION_BUCKET,
-                self.config.refill_rps,
-                self.config.burst,
-                1.0,
-            )
+            .consume(self.config.refill_rps, self.config.burst, 1.0)
             .await
         {
-            Ok(ConsumeOutcome::Admitted { remaining }) => {
+            Ok(TokenOutcome::Admitted { remaining }) => {
                 emit_decision(
                     class,
                     AdmissionDecision::Accepted,
@@ -436,7 +427,7 @@ impl ClusterSandboxAdmission {
                 );
                 Ok(())
             }
-            Ok(ConsumeOutcome::RateLimited { remaining }) => {
+            Ok(TokenOutcome::RateLimited { remaining }) => {
                 emit_decision(
                     class,
                     AdmissionDecision::Rejected,
@@ -523,7 +514,7 @@ fn live_cap_rejection(refusal: LiveCapRefusal) -> ActivationAdmissionRejection {
     )
 }
 
-fn build_bucket(url: Option<&str>) -> Option<RedisTokenBucket> {
+fn build_bucket(url: Option<&str>) -> Option<ActivationBucket> {
     let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
         tracing::warn!(
             var = REDIS_URL_ENV,
@@ -531,7 +522,7 @@ fn build_bucket(url: Option<&str>) -> Option<RedisTokenBucket> {
         );
         return None;
     };
-    match RedisTokenBucket::from_url(url) {
+    match ActivationBucket::from_url(url) {
         Ok(bucket) => Some(bucket),
         Err(error) => {
             tracing::error!(

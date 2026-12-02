@@ -8,6 +8,11 @@ crates/l40_api/api/src/controllers/substrate/**
 crates/l40_api/substrate/core/src/**
 crates/l40_api/api/src/cluster_admission.rs
 crates/l40_api/api/src/cluster_admission/**
+# The activation bucket's script and wrapper, moved out of cluster_admission/:
+# local.node_selector_extras_render_and_enforce enables cluster admission, so
+# each create it lets through spends a token from that bucket.
+crates/l10_foundation/redis/limiter/**
+crates/l30_storage/sandbox/admission/store/**
 crates/l40_api/cluster/controller/server/src/pod.rs
 crates/l40_api/cluster/controller/server/src/pod/**
 crates/l40_api/cluster/controller/server/src/warm_pool.rs

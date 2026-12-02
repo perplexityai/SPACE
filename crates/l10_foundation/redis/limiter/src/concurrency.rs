@@ -1,15 +1,15 @@
-//! Redis-backed store for the per-client concurrency limiter.
+//! Redis-backed store for a cluster-wide concurrency limiter.
 //!
 //! Each client bucket is one ZSET of in-flight slots (member = per-request id,
 //! score = an absolute deadline). A single atomic `EVALSHA` per acquire purges
 //! expired slots, counts, and conditionally adds this request's slot, so the cap
-//! is shared across every `space-api` replica with no client-clock skew and no
-//! lock. Release is a `ZREM`; a crashed or timed-out holder's slot is reclaimed
+//! is shared across every replica with no client-clock skew and no lock.
+//! Release is a `ZREM`; a crashed or timed-out holder's slot is reclaimed
 //! automatically once its deadline passes (the `hold` TTL), so a lost release
 //! never leaks a slot forever.
 //!
 //! Every Redis round trip is wrapped in a `redis.client` OTel span (via the
-//! shared [`crate::redis_otel`] helpers) so command latency and fail-open errors
+//! shared [`crate::span`] helpers) so command latency and fail-open errors
 //! surface in Datadog like the other instrumented clients.
 
 use std::sync::LazyLock;
@@ -19,18 +19,20 @@ use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use redis::Script;
 use tracing::Instrument as _;
 
-use crate::redis_otel::{RedisEndpoint, record_redis_result, redis_client_span};
+use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
+
+#[cfg(test)]
+mod tests;
 
 /// Hard wall-clock bound on a single Redis round trip (pool checkout +
 /// `EVALSHA`). A Redis that accepts connections but stalls — or an exhausted
-/// pool — must never hang the create/reconnect path; it surfaces as an error the
-/// caller fails open on. ZSET ops are sub-millisecond in-region, so this is
-/// generous.
+/// pool — must never hang the caller; it surfaces as an error the caller fails
+/// open on. ZSET ops are sub-millisecond in-region, so this is generous.
 const OP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Outcome of an acquire attempt against the shared ZSET.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct AcquireOutcome {
+pub struct AcquireOutcome {
     /// The client was already at (or over) its cap before this request.
     pub over_cap: bool,
     /// A slot was added for this request (so it must later be released). Always
@@ -41,7 +43,7 @@ pub(super) struct AcquireOutcome {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RedisConcurrencyError {
+pub enum RedisConcurrencyError {
     #[error("redis pool build failed: {0}")]
     Build(#[from] deadpool_redis::CreatePoolError),
     #[error("redis pool checkout failed: {0}")]
@@ -56,15 +58,15 @@ pub(super) enum RedisConcurrencyError {
 
 /// Lazy connection pool for the per-client concurrency ZSETs.
 #[derive(Clone)]
-pub(super) struct RedisConcurrencyStore {
+pub struct RedisConcurrencyStore {
     pool: Pool,
     endpoint: RedisEndpoint,
 }
 
-// Lua source lives in a sibling `client_concurrency.lua` (KEYS/ARGV contract
+// Lua source lives in a sibling `concurrency.lua` (KEYS/ARGV contract
 // documented there), embedded at compile time so there is no runtime file
 // dependency while keeping Lua highlighting/review in the GitHub UI.
-const ACQUIRE_LUA: &str = include_str!("client_concurrency.lua");
+const ACQUIRE_LUA: &str = include_str!("concurrency.lua");
 
 /// Built once so `invoke_async` reuses the precomputed SHA1 for `EVALSHA`.
 static ACQUIRE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(ACQUIRE_LUA));
@@ -73,7 +75,7 @@ impl RedisConcurrencyStore {
     /// Build a lazy connection pool from a `redis://` / `rediss://` URL.
     /// Connections are created on first use, so this never blocks on Redis
     /// reachability; failures surface at acquire time and the caller fails open.
-    pub(super) fn from_url(url: &str) -> Result<Self, RedisConcurrencyError> {
+    pub fn from_url(url: &str) -> Result<Self, RedisConcurrencyError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(RedisConcurrencyError::Endpoint)?;
         let pool = RedisPoolConfig::from_url(url).create_pool(Some(Runtime::Tokio1))?;
         Ok(Self { pool, endpoint })
@@ -81,7 +83,13 @@ impl RedisConcurrencyStore {
 
     /// Atomically purge expired slots, count, and (unless enforcement rejects an
     /// over-cap request) add `member`'s slot to `key`.
-    pub(super) async fn acquire(
+    ///
+    /// `member` must be unique per acquire: a reused id refreshes that slot's
+    /// deadline instead of adding one, and the returned `count` is one too
+    /// high. `key_ttl` is sent in whole seconds, rounded down, and at least
+    /// one. The whole call, pool checkout included, is bounded by 500 ms and
+    /// returns [`RedisConcurrencyError::Timeout`] past it.
+    pub async fn acquire(
         &self,
         key: &str,
         cap: usize,
@@ -133,11 +141,7 @@ impl RedisConcurrencyStore {
 
     /// Release a previously-acquired slot. Best-effort: a failure just leaves the
     /// slot to expire via its `hold` deadline, so callers can fire-and-forget.
-    pub(super) async fn release(
-        &self,
-        key: &str,
-        member: &str,
-    ) -> Result<(), RedisConcurrencyError> {
+    pub async fn release(&self, key: &str, member: &str) -> Result<(), RedisConcurrencyError> {
         let span = redis_client_span("ZREM", &self.endpoint);
         async move {
             let result = tokio::time::timeout(OP_TIMEOUT, self.release_inner(key, member))
@@ -161,14 +165,14 @@ impl RedisConcurrencyStore {
     }
 
     /// Delete a bucket key outright. Test-only: production code only ever adds
-    /// or reaps individual members. Some bucket keys (the shared `unspecified`
-    /// bucket) are fixed by production semantics rather than test-namespaced, so
-    /// a test exercising one must reset it first — otherwise a run against a
+    /// or reaps individual members. Some bucket keys are fixed by the caller's
+    /// production semantics rather than test-namespaced, so a test exercising
+    /// one must reset it first — otherwise a run against a
     /// shared/reused Redis (or a nextest retry of the same test) can see a
     /// leftover member from a prior attempt and misread the bucket as already
     /// over cap.
-    #[cfg(test)]
-    pub(super) async fn clear(&self, key: &str) -> Result<(), RedisConcurrencyError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn clear(&self, key: &str) -> Result<(), RedisConcurrencyError> {
         let mut conn = self.pool.get().await?;
         redis::cmd("DEL")
             .arg(key)

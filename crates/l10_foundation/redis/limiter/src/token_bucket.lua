@@ -1,4 +1,4 @@
--- Cluster-wide sandbox-activation token bucket: atomic refill + consume + TTL.
+-- Cluster-wide token bucket: atomic refill + consume + TTL.
 --
 -- KEYS[1] = bucket key.
 -- ARGV[1] = refill rate (tokens/sec). ARGV[2] = burst (bucket capacity).

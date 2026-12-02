@@ -123,8 +123,8 @@ LIMITER_ENV_KEYS: tuple[str, ...] = (
 # note in `expect_control_isolated`). The noisy arm is exposed the mirror way:
 # enough leftover members and it draws nothing but rejections, so it never
 # gets the admission of its own that `noisy admitted` requires.
-# `redis_limiter.rs` documents the same hazard for the keys its own tests do
-# not namespace. A per-run id carries no predecessor's members,
+# `admission/store/src/concurrency.rs` documents the same hazard for the keys
+# its own tests do not namespace. A per-run id carries no predecessor's members,
 # short of a collision between two concurrent runs' 20-bit suffixes.
 #
 # And each round gets its own pair, because the per-client guard releases its
@@ -2152,7 +2152,7 @@ class RateLimiterAssertions:
         pass), and every control reconnect returned 2xx.
 
         The round doesn't prove the two ids are on separate buckets: slots
-        churn while a wave is in flight (`client_concurrency.lua` releases by
+        churn while a wave is in flight (`concurrency.lua` releases by
         `ZREM`), so a shared bucket can pass every verdict given lucky
         timings. The timing-free proof is the unit test
         `limiter_at_cap_does_not_spend_another_allowlisted_clients_budget`.
