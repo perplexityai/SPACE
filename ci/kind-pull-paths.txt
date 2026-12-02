@@ -118,6 +118,9 @@ crates/l50_app/data/plane/svc/**
 # Guest execution, its O_DIRECT upload writer and shared gRPC admission
 # run in every sandbox.
 crates/l10_foundation/upload/writer/**
+# The PTY crate, linked into the same guest daemon: guest execution starts,
+# resizes, reads and writes a pty-backed process through it.
+crates/l10_foundation/pty/**
 crates/l10_foundation/spaced/**
 crates/l20_domain/spaced/**
 crates/l40_api/spaced/client/**

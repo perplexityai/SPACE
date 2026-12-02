@@ -1138,9 +1138,12 @@ async fn login_tty_pty_supports_output_input_and_resize() {
         .arg("printf 'ready\n'; IFS= read -r line; stty size; printf 'input:%s\n' \"$line\"");
 
     let control_fd_raw = control_fd.as_raw_fd();
+    // SAFETY: pre_exec runs this in the forked child before exec, and the
+    // child gives up its inherited slave to `login_tty`.
+    let configure = move || unsafe { configure_child_pty(control_fd_raw) };
     // SAFETY: the child inherits this live slave, and the callback only calls login_tty.
     unsafe {
-        command.pre_exec(move || configure_child_pty(control_fd_raw));
+        command.pre_exec(configure);
     }
     let mut child = spawn_child(&mut command).expect("spawn pty child");
     drop(control_fd);

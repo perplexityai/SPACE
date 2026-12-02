@@ -8,14 +8,17 @@ use crate::identity::GuestAccount;
 use dashmap::DashMap;
 use pplx_space_guest_process::{GuestUserName, ProcessCommand, ProcessId, ProcessSignal};
 use pplx_space_pii::Pii;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::VecDeque, io};
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-mod pty;
+use pplx_space_pty as pty;
+#[cfg(not(target_os = "linux"))]
+use pplx_space_pty::PTY_INHERITANCE_LOCK;
+use pplx_space_pty::{configure_child_pty, open_pty_pair, set_winsize};
 use pty::PtyIo;
 mod spawn_stage;
 pub(crate) use spawn_stage::SpawnProgress;
@@ -981,12 +984,6 @@ struct PreparedPty {
     control_fd: OwnedFd,
 }
 
-// Outside Linux, `openpty` cannot create both descriptors with CLOEXEC
-// atomically. PTY creation and every child spawn serialize on this lock there,
-// so no concurrent fork can inherit a PTY during the openpty→fcntl window.
-#[cfg(not(target_os = "linux"))]
-static PTY_INHERITANCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The environment a pty-backed process starts with unless the sandbox or the
 /// request sets these: the values E2B-compatible terminal clients send.
 const PTY_DEFAULT_ENV: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("LANG", "C.UTF-8")];
@@ -1037,7 +1034,7 @@ fn spawn_child(command: &mut Command) -> io::Result<tokio::process::Child> {
 
 fn prepare_pty(size: Option<PtySize>) -> Result<PreparedPty, Status> {
     let winsize = pty_winsize(size)?;
-    let (master, control_fd) = open_pty_pair(&winsize)?;
+    let (master, control_fd) = open_pty_pair(&winsize).map_err(map_io_error)?;
     let master = PtyIo::new(master).map_err(map_io_error)?;
 
     Ok(PreparedPty {
@@ -1048,9 +1045,6 @@ fn prepare_pty(size: Option<PtySize>) -> Result<PreparedPty, Status> {
     })
 }
 
-// Both descriptors are CLOEXEC from creation, so a child spawned concurrently
-// on another thread cannot inherit either one and no lock is needed.
-// `TIOCGPTPEER` needs Linux 4.13 or later; every SPACE guest kernel has it.
 /// Registers a `pre_exec` hook that sets the child's `oom_score_adj` to 0.
 /// Fails closed, like cgroup placement: a workload must not run with
 /// spaced's protection.
@@ -1077,39 +1071,6 @@ fn reset_workload_oom_score(command: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn reset_workload_oom_score(_command: &mut Command) {}
 
-#[cfg(target_os = "linux")]
-fn open_pty_pair(winsize: &libc::winsize) -> Result<(OwnedFd, OwnedFd), Status> {
-    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
-    let io_status = |error: rustix::io::Errno| map_io_error(error.into());
-    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    let master = openpt(flags).map_err(io_status)?;
-    unlockpt(&master).map_err(io_status)?;
-    let control_fd = ioctl_tiocgptpeer(&master, flags).map_err(io_status)?;
-    rustix::termios::tcsetwinsize(
-        &control_fd,
-        rustix::termios::Winsize {
-            ws_row: winsize.ws_row,
-            ws_col: winsize.ws_col,
-            ws_xpixel: winsize.ws_xpixel,
-            ws_ypixel: winsize.ws_ypixel,
-        },
-    )
-    .map_err(io_status)?;
-    Ok((master, control_fd))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_pty_pair(winsize: &libc::winsize) -> Result<(OwnedFd, OwnedFd), Status> {
-    let _inheritance_guard = PTY_INHERITANCE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let nix::pty::OpenptyResult { master, slave } =
-        nix::pty::openpty(Some(winsize), None).map_err(|error| map_io_error(error.into()))?;
-    set_cloexec(&master)?;
-    set_cloexec(&slave)?;
-    Ok((master, slave))
-}
-
 fn pty_winsize(size: Option<PtySize>) -> Result<libc::winsize, Status> {
     let rows = size.as_ref().map_or(DEFAULT_PTY_ROWS, |size| size.rows);
     let cols = size.as_ref().map_or(DEFAULT_PTY_COLS, |size| size.cols);
@@ -1132,28 +1093,7 @@ fn pty_winsize(size: Option<PtySize>) -> Result<libc::winsize, Status> {
 
 fn set_pty_size(fd: impl AsFd, size: PtySize) -> Result<(), Status> {
     let size = pty_winsize(Some(size))?;
-    rustix::termios::tcsetwinsize(
-        fd,
-        rustix::termios::Winsize {
-            ws_row: size.ws_row,
-            ws_col: size.ws_col,
-            ws_xpixel: size.ws_xpixel,
-            ws_ypixel: size.ws_ypixel,
-        },
-    )
-    .map_err(|error| map_io_error(error.into()))
-}
-
-fn configure_child_pty(control_fd: RawFd) -> io::Result<()> {
-    // SAFETY: `control_fd` is the pty slave fd inherited by the forked child.
-    // `login_tty` creates a new session, makes the slave the controlling
-    // terminal, duplicates it onto stdin/stdout/stderr, and closes the original
-    // fd before exec.
-    let result = unsafe { libc::login_tty(control_fd) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    set_winsize(fd, &size).map_err(map_io_error)
 }
 
 struct ProcessSignalHandle {
@@ -1238,17 +1178,6 @@ impl ProcessExitObserver {
         // descendants have been terminated.
         self.pidfd.readable().await.map(|_| ())
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn set_cloexec(fd: impl AsFd) -> Result<(), Status> {
-    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-    let flags = FdFlag::from_bits_retain(
-        fcntl(fd.as_fd(), FcntlArg::F_GETFD).map_err(|error| map_io_error(error.into()))?,
-    );
-    fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC))
-        .map_err(|error| map_io_error(error.into()))?;
-    Ok(())
 }
 
 struct ProcessEventJournal {
@@ -2529,10 +2458,13 @@ impl Process for ExecutionService {
             .transpose()?;
         if let Some(pty) = prepared_pty.as_mut() {
             let control_fd = pty.control_fd.as_raw_fd();
+            // SAFETY: pre_exec runs this in the forked child before exec, and
+            // the child gives up its inherited slave to `login_tty`.
+            let configure = move || unsafe { configure_child_pty(control_fd) };
             // SAFETY: the pre_exec hook calls libc `login_tty` and captures a
             // pty slave fd kept open until `spawn` completes.
             unsafe {
-                command.pre_exec(move || configure_child_pty(control_fd));
+                command.pre_exec(configure);
             }
         } else {
             if stdin_enabled {

@@ -8117,6 +8117,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-pty"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-public-api"
 version = "0.8.2"
 dependencies = [
@@ -9053,6 +9063,7 @@ dependencies = [
  "pplx-space-host-linux",
  "pplx-space-observability",
  "pplx-space-pii",
+ "pplx-space-pty",
  "pplx-space-rpc-contracts",
  "pplx-space-service-host",
  "pplx-space-spaced-guest-file-watch",
