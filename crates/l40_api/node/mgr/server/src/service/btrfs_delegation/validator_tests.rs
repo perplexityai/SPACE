@@ -174,7 +174,7 @@ fn legacy_template_targets_keep_their_directory_and_received_uuid() {
     );
     assert_eq!(
         target.received_uuid(),
-        pplx_space_btrfs::deterministic_template_received_uuid("seed", &hash)
+        pplx_space_template_model::deterministic_template_received_uuid("seed", &hash)
     );
 }
 
@@ -194,8 +194,8 @@ fn environment_template_targets_use_their_own_directory_and_received_uuid() {
     );
     assert_ne!(target.received_uuid(), legacy.received_uuid());
 
-    // The stamp is wire format between nodes; pinned beside the btrfs crate's
-    // own pin for the same build.
+    // The stamp is wire format between nodes; pplx-space-template-model pins
+    // the same value for the same build.
     let pinned = TemplateBuildTarget::parse(
         "seed",
         "",

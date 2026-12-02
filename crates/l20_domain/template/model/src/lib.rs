@@ -1,5 +1,6 @@
 //! Template identifiers, references, digests, builds, visibility, desired
-//! state, system templates, and cache partitions.
+//! state, system templates, cache partitions, and the received UUID a
+//! template build's btrfs subvolume is stamped with.
 //!
 //! SPACE keeps runtime selection separate from template reference strings. The
 //! user-facing template grammar is OCI-like:
@@ -43,6 +44,7 @@ mod cache_partition;
 mod desired_state;
 mod digest;
 mod identity;
+mod received_uuid;
 mod reference;
 mod system;
 mod visibility;
@@ -63,6 +65,7 @@ pub use identity::{
     DEFAULT_TEMPLATE_TAG, ORPHANED_SANDBOX_TEMPLATE, TemplateId, TemplateName, TemplateParseError,
     TemplateTag, TemplateTagParseError,
 };
+pub use received_uuid::{SPACE_TEMPLATE_RECEIVED_UUID_NS, deterministic_template_received_uuid};
 pub use reference::{
     ResolvedTemplateReference, ResolvedTemplateVariant, RuntimeScopedTemplateReference,
     TemplateReference, TemplateReferenceParseError, TemplateReferenceResolveError,

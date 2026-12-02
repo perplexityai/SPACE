@@ -104,7 +104,7 @@ pub async fn create_template_subvolume(
 /// subvolume and toggle it RO. Returns the UUIDv5 nodemgr computed
 /// so the caller can log it. The UUIDv5 derivation is canonical on
 /// the nodemgr side; callers can recompute via
-/// `pplx_space_btrfs::deterministic_template_received_uuid`
+/// `pplx_space_template_model::deterministic_template_received_uuid`
 /// for sanity-checking.
 pub async fn finalize_template_subvolume(
     name: &str,
