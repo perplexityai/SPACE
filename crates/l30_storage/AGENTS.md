@@ -3,13 +3,14 @@
 Database and object-storage reads and writes, in two kinds. New code that
 reads or writes SPACE state in either goes in a store here. The
 `space-data-store-development` skill owns the store boundary and when to add
-a coordinator.
+a coordinator. Beside them sit the test-fixtures crates that tests use to
+write one area's rows or objects.
 
 **Stores** (`<area>/store`, `pplx-space-<area>-store`) own their tables or
 objects and hold all of their SQL; every statement writes only the store's
 own tables, except where a `[rules.layers.state.co_writers]` grant allows
-another store's table. Every other crate here is a store, whatever its name.
-Each is private to the crates that own its state
+another store's table. Every other crate here but a test-fixtures crate is a
+store, whatever its name. Each is private to the crates that own its state
 (`[rules.layers.store_users]` in `ARCHITECTURE.toml`). A store depends on
 Domain and Foundation crates, and on another store only when that store
 lists it as a user or is in `[rules.layers] storage_handles`
@@ -45,8 +46,26 @@ owning no tables and holding no SQL?
   when (`l40_api`); a driver wrapper that names nothing SPACE-specific
   (`l10_foundation`).
 
-archcheck's `layers` rule checks this as `direction`, `store_edges`,
-`coordinators`, `coordinator_edges`, `driver_reexports`, `storage_access`,
-`codec_features` and the `state` checks. "Layers", "Coordinators", "Storage
-access" and "State ownership" in `crates/tools/archcheck/README.md` say how
-to fix each finding.
+**Test-fixtures crates** (`<area>/test/fixtures`,
+`pplx-space-<area>-test-fixtures`) hold fixtures that write one area's rows
+or objects for tests outside the crate that owns them, beside that area's
+store. archcheck checks one as test support: any other kind of crate in the
+stack reaches it only through `[dev-dependencies]`; it builds only a
+library; it declares no state and needs no `store_users` entry; it depends
+only on `l30_storage`, Domain, Foundation and `test_support` crates, the
+last as normal dependencies too. A crate named `*-fixtures` without `-test`
+is a store.
+
+- Belongs: `pplx-space-sandbox-test-fixtures` (path `sandbox/test/fixtures`),
+  raw `sandboxes` and `sandbox_k8s_executions` writes for states no store
+  verb can produce from a test.
+- Does not belong: a fixture only the owning crate's tests use (those
+  tests); test doubles and fixtures that are not one area's rows or objects
+  (`test_support`, as `pplx-space-db-test-fixtures` holds the database setup
+  every area's tests use).
+
+archcheck's `layers` rule checks this as `direction`, `test_only`,
+`store_edges`, `coordinators`, `coordinator_edges`, `driver_reexports`,
+`storage_access`, `codec_features` and the `state` checks. "Layers",
+"Coordinators", "Storage access" and "State ownership" in
+`crates/tools/archcheck/README.md` say how to fix each finding.

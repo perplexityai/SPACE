@@ -354,6 +354,14 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
         let is_store = member.layer == Some(Layer::Storage);
         let Some(declarations) = &member.krate.state else {
             if is_store {
+                // A near miss of a test-fixtures crate's name.
+                let rename = if member.name().ends_with("-fixtures") {
+                    " If it holds only test fixtures, rename it \
+                     pplx-space-<area>-test-fixtures, at <area>/test/fixtures, and archcheck \
+                     checks it as test support."
+                } else {
+                    ""
+                };
                 findings.push(finding(
                     member,
                     member.krate.name_line,
@@ -363,7 +371,7 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
                          reaches and the tables it owns there, as `{POSTGRES} = [\"<table>\"]` \
                          or `sqlite.<database> = [\"<table>\"]`: an empty list for a database \
                          whose tables it doesn't own, or an empty table for a store without a \
-                         database.",
+                         database.{rename}",
                         member.name()
                     ),
                 ));
@@ -371,19 +379,24 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
             continue;
         };
         if !is_store {
-            let layer = member
-                .layer
-                .map_or("no layer".to_owned(), |layer| layer.to_string());
-            findings.push(finding(
-                member,
-                declarations.line,
+            let detail = if member.is_test_fixtures() {
+                format!(
+                    ": {} has a [package.metadata.space.state], but {}. Remove it.",
+                    member.name(),
+                    member.layer_text("which declares no state", "")
+                )
+            } else {
+                let layer = member
+                    .layer
+                    .map_or("no layer".to_owned(), |layer| layer.to_string());
                 format!(
                     ": {} ({layer}) has a [package.metadata.space.state], but only l30_storage \
-                     crates own tables. Move the declaration, with the SQL that \
-                     writes those tables, into the store that owns them, or remove it.",
+                     crates own tables. Move the declaration, with the SQL that writes those \
+                     tables, into the store that owns them, or remove it.",
                     member.name()
-                ),
-            ));
+                )
+            };
+            findings.push(finding(member, declarations.line, detail));
             continue;
         }
         for namespace in declarations.namespaces() {
@@ -614,12 +627,13 @@ fn stale_grants(
                     Some(member) if member.is_coordinator() => {
                         "it is a coordinator, which owns and writes no tables".to_owned()
                     }
-                    Some(member) if member.layer != Some(Layer::Storage) => {
-                        let layer = member
-                            .layer
-                            .map_or("no layer".to_owned(), |layer| layer.to_string());
-                        format!("it is not a store: its layer is {layer}, not l30_storage")
-                    }
+                    Some(member) if member.layer != Some(Layer::Storage) => format!(
+                        "it is not a store: {}",
+                        member.layer_text(
+                            "whose SQL the state checks don't read",
+                            ", not l30_storage"
+                        )
+                    ),
                     Some(_) if !state.owners.contains_key(&key) => {
                         format!("no store owns {}", qualified(&key))
                     }

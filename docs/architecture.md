@@ -339,8 +339,14 @@ archcheck (`cargo arch`) enforces both in CI.
 | `l10_foundation` | Mechanism: building blocks that name nothing SPACE-specific | Name a SPACE noun or read SPACE state | `pplx-space-byte-size` |
 
 Two more directories sit beside the stack. `test_support` holds test doubles
-and fixtures, which crates in the stack reach only through
-`[dev-dependencies]`. `tools` holds repository tools, which nothing depends on.
+and fixtures. A crate in the stack reaches a test_support crate only through
+`[dev-dependencies]`, unless it is a test-fixtures crate, which may use one as
+a normal dependency, as a `tools` crate and another test_support crate may.
+`tools` holds repository tools, which nothing depends on. A test-fixtures
+crate holds fixtures that write one area's rows or objects, in the stack
+beside the crate that owns them, and any other kind of crate in the stack
+reaches it only through `[dev-dependencies]` (see
+[Crate kinds](#crate-kinds)).
 
 ```mermaid
 flowchart TB
@@ -382,14 +388,34 @@ layer, the layers below it and `test_support`.
 | `l10_foundation` | building block | named for what it does | value types, and runtime, transport and observability plumbing |
 | | storage helper | listed in `ARCHITECTURE.toml` | a driver wrapper that names no SPACE state |
 | | codec facade | `pplx-space-sql-codec` | the items a model needs to encode a value for a driver and decode it back |
+| any of these | test-fixtures crate | `<area>/test/fixtures`, `*-test-fixtures` | test support for one area: fixtures that write its rows or objects |
 
 The directory decides a crate's layer. Within a layer, archcheck classifies
-three kinds by name: an `l40_api` crate named `*-client` is a client, an
-`l30_storage` crate named `*-coordinator` is a coordinator, and an `l20_domain`
+four kinds by name: an `l40_api` crate named `*-client` is a client, an
+`l30_storage` crate named `*-coordinator` is a coordinator, an `l20_domain`
 crate named `*-protocol` or `*-proto`, or listed in `[rules.layers] protocols`
-in `ARCHITECTURE.toml`, is a protocol. Every other `l30_storage` crate is a
-store and every other `l20_domain` crate is a model, whatever its name. The
-`*-store`, `*-svc` and `*-cli` names are conventions.
+in `ARCHITECTURE.toml`, is a protocol, and a crate named `*-test-fixtures` in
+any of the five stack directories is a test-fixtures crate. archcheck checks
+a test-fixtures crate as test support: any other kind of crate in the stack
+reaches it only through `[dev-dependencies]`, it builds only a library, and
+it is no store or model. Its own dependencies on the stack still follow its
+directory's layer. A crate in
+`test_support` or `tools` is what its directory says, whatever its name.
+Every other `l30_storage` crate is a store and every other `l20_domain` crate
+is a model, whatever its name. The `*-store`, `*-svc` and `*-cli` names are
+conventions.
+
+What a fixture writes decides where it goes. A fixture that writes one area's
+rows or objects, for tests outside the crate that owns them, goes in that
+area's test-fixtures crate, as `pplx-space-sandbox-test-fixtures` at
+`crates/l30_storage/sandbox/test/fixtures` holds the sandbox rows the cluster
+controller's tests write. A fixture only the owning crate's tests use stays in
+those tests. Test doubles and fixtures that are not one area's rows or objects
+stay in `test_support`. `pplx-space-db-test-fixtures` stays there for the
+database setup every area's tests use; it also holds row helpers, such as
+`insert_ready_worker_node`, `insert_suspended_sandbox` and
+`insert_uploading_snapshot`, which are there already and are not precedent for
+adding more.
 
 ### One service across the layers
 
@@ -447,9 +473,11 @@ directory whose test it passes:
 Where two seem to fit, or none does, each directory's `AGENTS.md` says what
 does not belong there and where it goes instead. Test doubles and fixtures
 that several crates' tests share and no production binary links go in
-`test_support`, and tools that run only in development or CI and that nothing
-depends on go in `tools`, whatever they hold. A new crate in the stack needs
-no second consumer: a clear capability and a simpler host are reason enough.
+`test_support`, but for a fixture that writes one area's rows or objects
+(see [Crate kinds](#crate-kinds)), and tools that run only in development or
+CI and that nothing depends on go in `tools`, whatever they hold. A new crate
+in the stack needs no second consumer: a clear capability and a simpler host
+are reason enough.
 
 Each layer directory's `AGENTS.md` gives that layer's rules, starting from
 [`crates/AGENTS.md`](../crates/AGENTS.md). "Layers" in

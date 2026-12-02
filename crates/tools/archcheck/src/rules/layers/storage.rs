@@ -949,7 +949,7 @@ fn stale_exports(
 }
 
 /// `names` as alternatives for a sentence: `a`, `a or b`, `a, b or c`.
-fn or_list(names: &[String]) -> String {
+pub(super) fn or_list(names: &[String]) -> String {
     match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => names.join(""),
@@ -1000,12 +1000,13 @@ pub(super) fn stale_entries(
     let mut findings = Vec::new();
     let table = format!("[rules.{RULE}.storage]");
     for helper in config.storage.helpers.iter() {
-        let reason = match graph.member(helper).map(|member| member.layer) {
+        let reason = match graph.member(helper) {
             None => "no workspace member has this name".to_owned(),
-            Some(None) => continue,
-            Some(Some(layer)) if layer != Layer::Foundation => {
-                format!("a storage helper is an l10_foundation crate, and its layer is {layer}")
-            }
+            Some(member) if member.layer.is_none() => continue,
+            Some(member) if member.layer != Some(Layer::Foundation) => format!(
+                "a storage helper is an l10_foundation crate, and {}",
+                member.layer_text("which is test support", "")
+            ),
             Some(_) => continue,
         };
         findings.push(config_finding(
@@ -1017,12 +1018,13 @@ pub(super) fn stale_entries(
         ));
     }
     for facade in config.storage.codec_facades.keys() {
-        let reason = match graph.member(facade).map(|member| member.layer) {
+        let reason = match graph.member(facade) {
             None => "no workspace member has this name".to_owned(),
-            Some(None) => continue,
-            Some(Some(layer)) if layer != Layer::Foundation => {
-                format!("a codec facade is an l10_foundation crate, and its layer is {layer}")
-            }
+            Some(member) if member.layer.is_none() => continue,
+            Some(member) if member.layer != Some(Layer::Foundation) => format!(
+                "a codec facade is an l10_foundation crate, and {}",
+                member.layer_text("which is test support", "")
+            ),
             Some(_) if config.storage.helpers.contains(facade) => {
                 "helpers lists it too, and a storage helper may reach storage already".to_owned()
             }

@@ -5518,6 +5518,616 @@ fn layers_edge_checks() {
     });
 }
 
+/// Two test-fixtures crates beside [`LAYERED`]'s members: one in l30_storage
+/// beside `s/store`, and one in l40_api beside `a/server`.
+const TEST_FIXTURES: [(&str, &str); 2] = [
+    (
+        "crates/l30_storage/s/test/fixtures",
+        "pplx-space-s-test-fixtures",
+    ),
+    (
+        "crates/l40_api/a/test/fixtures",
+        "pplx-space-a-test-fixtures",
+    ),
+];
+
+/// A test-fixtures crate, a crate in a stack layer's directory named
+/// `*-test-fixtures`, is test support: any other kind of crate in the stack
+/// reaches it only through `[dev-dependencies]`, whatever `allowed_edges`
+/// says, and it needs no
+/// store's `store_users` entry. Its edges to the stack follow its
+/// directory's layer, a test-fixtures crate's included, and it may use test
+/// support. `layout` checks its path in its directory.
+#[test]
+fn layers_test_fixtures_crates() {
+    const S_TEST_FIXTURES: &str = "crates/l30_storage/s/test/fixtures/Cargo.toml";
+    const SF: &str = "pplx-space-s-test-fixtures";
+    // A test-fixtures name outside the stack.
+    const XF: &str = "pplx-space-x-test-fixtures";
+    const A: &str = "crates/l40_api/a/server/Cargo.toml";
+    const P: &str = "crates/l50_app/p/Cargo.toml";
+    type Case<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [(&'a str, &'a str, &'a str)],
+        &'a str,
+        Vec<(&'a str, String)>,
+        Vec<(&'a str, String, String)>,
+    );
+    let at = |manifest: &str| format!("{manifest}:6");
+    let test_only = |from: &str, manifest: &str, layer: &str, declared: &str| {
+        format!(
+            "{manifest}: {from} ({layer}) depends on pplx-space-s-test-fixtures, a test_support \
+             crate (a test-fixtures crate: named *-test-fixtures in a stack layer's directory), \
+             {declared}, but test support is reachable only through [dev-dependencies]."
+        )
+    };
+    let fixtures_on = |to: &str| {
+        format!(
+            "{S_TEST_FIXTURES}: pplx-space-s-test-fixtures is a test-fixtures crate (named \
+             *-test-fixtures in a stack layer's directory), so its edges to the stack follow its \
+             directory's layer, but it depends on {to} (l40_api), a normal dependency, and a \
+             test-fixtures crate in l30_storage may depend only on test_support crates, \
+             l30_storage, l20_domain and l10_foundation. Fix: remove the dependency, or move \
+             what pplx-space-s-test-fixtures uses out of {to} into a crate in l30_storage, \
+             l20_domain or l10_foundation, which crates in crates/l30_storage may depend on. See \
+             crates/tools/archcheck/README.md#layers."
+        )
+    };
+    // An app's test-fixtures crate on a crate its directory's row forbids,
+    // in the same or a lower layer.
+    let app_fixtures_on = |to: &str, layer: &str| {
+        format!(
+            "crates/l50_app/r/test/fixtures/Cargo.toml: pplx-space-r-test-fixtures is a \
+             test-fixtures crate (named *-test-fixtures in a stack layer's directory), so its \
+             edges to the stack follow its directory's layer, but it depends on {to} ({layer}), a \
+             normal dependency, and a test-fixtures crate in l50_app may depend only on \
+             test_support crates, l40_api, l20_domain and l10_foundation. Fix: remove the \
+             dependency, or move what pplx-space-r-test-fixtures uses out of {to} into a crate \
+             in l40_api, l20_domain or l10_foundation, which crates in crates/l50_app may depend \
+             on. See crates/tools/archcheck/README.md#layers."
+        )
+    };
+    // The move-up hint for a store that depends on an API crate names the
+    // test-fixtures crate in a lower directory that depends on it.
+    let store_up = "crates/l30_storage/s/store/Cargo.toml: pplx-space-s-store (l30_storage) \
+                    depends on pplx-space-a (l40_api), a normal dependency, but l30_storage may \
+                    depend only on the stores that list it, l20_domain and l10_foundation. Fix \
+                    one of: move the items it uses down into l30_storage or below; move \
+                    pplx-space-s-store up into crates/l40_api/s/store, once its dependents whose \
+                    layer can't depend on l40_api have moved too (pplx-space-s-test-fixtures); \
+                    or invert the edge"
+        .to_owned();
+    // An app's binary, as a deployment builds it, that seeds through the
+    // test-fixtures crate.
+    let binary = "[package]\nname = \"pplx-space-p\"\n[[bin]]\nname = \"p\"\n[dependencies]\n\
+                  pplx-space-s-test-fixtures = { path = \"../../l30_storage/s/test/fixtures\" }\n";
+    let p_files = || {
+        vec![
+            (P, binary.to_owned()),
+            (
+                "crates/l50_app/p/src/main.rs",
+                "fn main() {\n    pplx_space_s_test_fixtures::seed();\n}\n".to_owned(),
+            ),
+        ]
+    };
+    let p_allowed =
+        "[rules.layers.allowed_edges]\npplx-space-p = [\"pplx-space-s-test-fixtures\"]\n";
+    let cases: &[Case] = &[
+        (
+            "on test support, a store it is not a user of, and Domain",
+            &TEST_FIXTURES,
+            &[
+                (SF, "dependencies", "pplx-space-fixtures"),
+                (SF, "dependencies", "pplx-space-s-store"),
+                (SF, "dependencies", "pplx-space-d"),
+                (SF, "dev-dependencies", "pplx-space-t-store"),
+            ],
+            "",
+            vec![],
+            vec![],
+        ),
+        (
+            "from test support, tools and a test-fixtures crate in a higher layer",
+            &TEST_FIXTURES,
+            &[
+                ("pplx-space-fixtures", "dependencies", SF),
+                ("pplx-space-bench", "dependencies", SF),
+                ("pplx-space-a-test-fixtures", "dependencies", SF),
+            ],
+            "",
+            vec![],
+            vec![],
+        ),
+        (
+            "from dev-dependencies in the stack, a lower layer's included",
+            &TEST_FIXTURES,
+            &[
+                ("pplx-space-a", "dev-dependencies", SF),
+                ("pplx-space-f", "dev-dependencies", SF),
+            ],
+            "",
+            vec![],
+            vec![],
+        ),
+        (
+            "from an API crate's normal dependency",
+            &TEST_FIXTURES,
+            &[("pplx-space-a", "dependencies", SF)],
+            "",
+            vec![],
+            vec![(
+                "layers.test_only",
+                at(A),
+                test_only("pplx-space-a", A, "l40_api", "a normal dependency"),
+            )],
+        ),
+        (
+            "from a Domain crate's build dependency",
+            &TEST_FIXTURES,
+            &[("pplx-space-d", "build-dependencies", SF)],
+            "",
+            vec![],
+            vec![(
+                "layers.test_only",
+                at("crates/l20_domain/d/Cargo.toml"),
+                test_only(
+                    "pplx-space-d",
+                    "crates/l20_domain/d/Cargo.toml",
+                    "l20_domain",
+                    "a build-dependency",
+                ),
+            )],
+        ),
+        (
+            "from an app's binary",
+            &TEST_FIXTURES,
+            &[],
+            "",
+            p_files(),
+            vec![(
+                "layers.test_only",
+                at(P),
+                format!(
+                    "{} Make it a dev-dependency; if production code needs it, move what it uses \
+                     (pplx_space_s_test_fixtures::seed) out of pplx-space-s-test-fixtures into a \
+                     layer crate.",
+                    test_only("pplx-space-p", P, "l50_app", "a normal dependency")
+                ),
+            )],
+        ),
+        (
+            "from an app's binary, in allowed_edges",
+            &TEST_FIXTURES,
+            &[],
+            p_allowed,
+            p_files(),
+            vec![
+                (
+                    "layers.test_only",
+                    at(P),
+                    test_only("pplx-space-p", P, "l50_app", "a normal dependency"),
+                ),
+                (
+                    "layers.stale_entries",
+                    format!(
+                        "ARCHITECTURE.toml:{}",
+                        line_with(&layers_config(p_allowed, "required"), "pplx-space-p =")
+                    ),
+                    "pplx-space-p: [rules.layers] allowed_edges in ARCHITECTURE.toml lets it \
+                     depend on pplx-space-s-test-fixtures, but allowed_edges does not exempt an \
+                     edge from layers.test_only, which reports it."
+                        .to_owned(),
+                ),
+            ],
+        ),
+        (
+            "on a higher layer",
+            &TEST_FIXTURES,
+            &[(SF, "dependencies", "pplx-space-a")],
+            "",
+            vec![],
+            vec![(
+                "layers.direction.no_crossing",
+                at(S_TEST_FIXTURES),
+                fixtures_on("pplx-space-a"),
+            )],
+        ),
+        (
+            "in l50_app, on another app and on a store",
+            &[(
+                "crates/l50_app/r/test/fixtures",
+                "pplx-space-r-test-fixtures",
+            )],
+            &[
+                ("pplx-space-r-test-fixtures", "dependencies", "pplx-space-q"),
+                (
+                    "pplx-space-r-test-fixtures",
+                    "dependencies",
+                    "pplx-space-s-store",
+                ),
+            ],
+            "",
+            vec![],
+            vec![
+                (
+                    "layers.direction.no_crossing",
+                    "crates/l50_app/r/test/fixtures/Cargo.toml:6".to_owned(),
+                    app_fixtures_on("pplx-space-q", "l50_app"),
+                ),
+                (
+                    "layers.direction.no_crossing",
+                    "crates/l50_app/r/test/fixtures/Cargo.toml:7".to_owned(),
+                    app_fixtures_on("pplx-space-s-store", "l30_storage"),
+                ),
+            ],
+        ),
+        (
+            "in l20_domain, on a store",
+            &[(
+                "crates/l20_domain/e/test/fixtures",
+                "pplx-space-e-test-fixtures",
+            )],
+            &[(
+                "pplx-space-e-test-fixtures",
+                "dependencies",
+                "pplx-space-s-store",
+            )],
+            "",
+            vec![],
+            vec![(
+                "layers.direction.no_crossing",
+                "crates/l20_domain/e/test/fixtures/Cargo.toml:6".to_owned(),
+                "crates/l20_domain/e/test/fixtures/Cargo.toml: pplx-space-e-test-fixtures is a \
+                 test-fixtures crate (named *-test-fixtures in a stack layer's directory), so its \
+                 edges to the stack follow its directory's layer, but it depends on \
+                 pplx-space-s-store (l30_storage), a normal dependency, and a test-fixtures crate \
+                 in l20_domain may depend only on test_support crates, l20_domain and \
+                 l10_foundation. Fix: remove the dependency, or move what \
+                 pplx-space-e-test-fixtures uses out of pplx-space-s-store into a crate in \
+                 l20_domain or l10_foundation, which crates in crates/l20_domain may depend on. \
+                 See crates/tools/archcheck/README.md#layers."
+                    .to_owned(),
+            )],
+        ),
+        (
+            "on a test-fixtures crate in a higher layer",
+            &TEST_FIXTURES,
+            &[(SF, "dependencies", "pplx-space-a-test-fixtures")],
+            "",
+            vec![],
+            vec![(
+                "layers.direction.no_crossing",
+                at(S_TEST_FIXTURES),
+                fixtures_on("pplx-space-a-test-fixtures"),
+            )],
+        ),
+        (
+            "a store moving up, blocked by its test-fixtures crate's normal dependency",
+            &TEST_FIXTURES,
+            &[
+                ("pplx-space-s-store", "dependencies", "pplx-space-a"),
+                (SF, "dependencies", "pplx-space-s-store"),
+            ],
+            "",
+            vec![],
+            vec![(
+                "layers.direction.no_crossing",
+                at("crates/l30_storage/s/store/Cargo.toml"),
+                store_up.clone(),
+            )],
+        ),
+        (
+            "a store moving up, blocked by its test-fixtures crate's dev-dependency",
+            &TEST_FIXTURES,
+            &[
+                ("pplx-space-s-store", "dependencies", "pplx-space-a"),
+                (SF, "dev-dependencies", "pplx-space-s-store"),
+            ],
+            "",
+            vec![],
+            vec![(
+                "layers.direction.no_crossing",
+                at("crates/l30_storage/s/store/Cargo.toml"),
+                store_up.clone(),
+            )],
+        ),
+        (
+            "a dev-dependency on a higher layer",
+            &TEST_FIXTURES,
+            &[(SF, "dev-dependencies", "pplx-space-a")],
+            "",
+            vec![],
+            vec![(
+                "layers.dev_direction.no_crossing",
+                at(S_TEST_FIXTURES),
+                format!(
+                    "{S_TEST_FIXTURES}: pplx-space-s-test-fixtures (l30_storage) dev-depends on \
+                     pplx-space-a (l40_api), a dev-dependency, but a dev-dependency may point \
+                     only at the crate's own or a lower layer, or at test_support. Fix: remove \
+                     the dependency, or move what pplx-space-s-test-fixtures uses out of \
+                     pplx-space-a into a crate in l30_storage, l20_domain or l10_foundation, \
+                     which crates in crates/l30_storage may dev-depend on. See \
+                     crates/tools/archcheck/README.md#layers."
+                ),
+            )],
+        ),
+        (
+            "on tools",
+            &TEST_FIXTURES,
+            &[(SF, "dependencies", "pplx-space-bench")],
+            "",
+            vec![],
+            vec![(
+                "layers.test_only",
+                at(S_TEST_FIXTURES),
+                format!(
+                    "{S_TEST_FIXTURES}: pplx-space-s-test-fixtures depends on pplx-space-bench, a \
+                     tools crate,"
+                ),
+            )],
+        ),
+        (
+            "at another path in its directory",
+            &[("crates/l30_storage/s/fixtures", SF)],
+            &[],
+            "",
+            vec![],
+            vec![(
+                "layers.layout",
+                "crates/l30_storage/s/fixtures/Cargo.toml:2".to_owned(),
+                "crates/l30_storage/s/fixtures/Cargo.toml: pplx-space-s-test-fixtures is at \
+                 crates/l30_storage/s/fixtures, but below crates/l30_storage a crate's directory \
+                 is its package name without `pplx-space-`, split on `-`: \
+                 crates/l30_storage/s/test/fixtures,"
+                    .to_owned(),
+            )],
+        ),
+        (
+            "named *-test-fixtures in test_support: what its directory says",
+            &[("crates/test_support/x/test/fixtures", XF)],
+            &[
+                ("pplx-space-a", "dependencies", XF),
+                (XF, "dependencies", "pplx-space-p"),
+            ],
+            "",
+            vec![],
+            vec![(
+                "layers.test_only",
+                at(A),
+                format!(
+                    "{A}: pplx-space-a (l40_api) depends on pplx-space-x-test-fixtures, a \
+                     test_support crate, a normal dependency, but test support is reachable only \
+                     through [dev-dependencies]."
+                ),
+            )],
+        ),
+        (
+            "named *-test-fixtures in tools: what its directory says",
+            &[("crates/tools/x/test/fixtures", XF)],
+            &[("pplx-space-fixtures", "dependencies", XF)],
+            "",
+            vec![],
+            vec![(
+                "layers.test_only",
+                at("crates/test_support/fixtures/Cargo.toml"),
+                "crates/test_support/fixtures/Cargo.toml: pplx-space-fixtures depends on \
+                 pplx-space-x-test-fixtures, a tools crate,"
+                    .to_owned(),
+            )],
+        ),
+        (
+            "named *-fixtures alone in l30_storage: a store",
+            &[("crates/l30_storage/s/fixtures", "pplx-space-s-fixtures")],
+            &[("pplx-space-a", "dependencies", "pplx-space-s-fixtures")],
+            "",
+            vec![],
+            vec![(
+                "layers.store_edges",
+                at(A),
+                format!(
+                    "{A}: pplx-space-a (l40_api) depends on the store pplx-space-s-fixtures, a \
+                     normal dependency, but pplx-space-s-fixtures does not list it in \
+                     [rules.layers] store_users in ARCHITECTURE.toml."
+                ),
+            )],
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, extra, dependencies, tables, files, expected) in cases {
+            scope.spawn(move || {
+                let ws = Layered {
+                    extra,
+                    dependencies,
+                    tables,
+                    files: files.clone(),
+                }
+                .build();
+                let expected: Vec<(&str, &str, &str)> = expected
+                    .iter()
+                    .map(|(code, at, message)| (*code, message.as_str(), at.as_str()))
+                    .collect();
+                assert_layer_findings(name, &layer_findings(&load(ws.path(), None)), &expected);
+            });
+        }
+    });
+}
+
+/// A test-fixtures crate builds only a library: one with a binary, from
+/// `[[bin]]`, `src/main.rs` or `src/bin/*.rs`, or a library whose
+/// `crate-type` makes a loadable library, gets a `test_only` finding on its
+/// `name =` line, in any stack directory, which names each such artifact but
+/// not an `rlib`. Its build script, tests and examples build nothing a
+/// deployment runs.
+#[test]
+fn layers_test_fixtures_crates_build_only_a_library() {
+    const R: &str = "crates/l50_app/r/test/fixtures";
+    const RF: &str = "pplx-space-r-test-fixtures";
+    const R_MANIFEST: &str = "crates/l50_app/r/test/fixtures/Cargo.toml";
+    const S: &str = "crates/l30_storage/s/test/fixtures";
+    const SF: &str = "pplx-space-s-test-fixtures";
+    const S_MANIFEST: &str = "crates/l30_storage/s/test/fixtures/Cargo.toml";
+    type Case<'a> = (
+        &'a str,
+        (&'a str, &'a str),
+        Vec<(&'a str, String)>,
+        Option<(&'a str, String)>,
+    );
+    // Its manifest with `body` and, as [`Layered`] writes it, the normal
+    // dependency on test support.
+    let with = |name: &str, body: &str| {
+        format!(
+            "{}{body}[dependencies]\npplx-space-fixtures = {{ path = \
+             \"../../../../../crates/test_support/fixtures\" }}\n",
+            package(name)
+        )
+    };
+    let binary = |name: &str| with(name, "[[bin]]\nname = \"seed\"\npath = \"seed.rs\"\n");
+    let main = "fn main() {}\n".to_owned();
+    let found = |manifest: &str, name: &str, layer: &str, builds: &str, fix: &str| {
+        format!(
+            "{manifest}: {name} is a test-fixtures crate (named *-test-fixtures in \
+             crates/{layer}), which may use test support as a normal dependency, so it builds \
+             only a library that tests link, but it builds {builds}. Fix: {fix}. See \
+             crates/tools/archcheck/README.md#layers."
+        )
+    };
+    let move_binary = "move each binary into a crate of its own, in crates/l50_app if a \
+                       deployment runs it or in crates/tools if only development or CI does";
+    let cases: Vec<Case> = vec![
+        (
+            "an explicit [[bin]] in l50_app",
+            (R, RF),
+            vec![
+                (R_MANIFEST, binary(RF)),
+                ("crates/l50_app/r/test/fixtures/seed.rs", main.clone()),
+            ],
+            Some((
+                R_MANIFEST,
+                found(R_MANIFEST, RF, "l50_app", "the binary seed", move_binary),
+            )),
+        ),
+        (
+            "an automatic src/main.rs in l50_app",
+            (R, RF),
+            vec![("crates/l50_app/r/test/fixtures/src/main.rs", main.clone())],
+            Some((
+                R_MANIFEST,
+                found(
+                    R_MANIFEST,
+                    RF,
+                    "l50_app",
+                    "the binary pplx-space-r-test-fixtures",
+                    move_binary,
+                ),
+            )),
+        ),
+        (
+            "a cdylib library in l50_app",
+            (R, RF),
+            vec![(R_MANIFEST, with(RF, "crate-type = [\"cdylib\"]\n"))],
+            Some((
+                R_MANIFEST,
+                found(
+                    R_MANIFEST,
+                    RF,
+                    "l50_app",
+                    "its library pplx_space_r_test_fixtures as a cdylib",
+                    "remove the crate-type, or build that library from a crate in its layer \
+                     that isn't named *-test-fixtures",
+                ),
+            )),
+        ),
+        (
+            "a src/bin binary and a library built as a staticlib, a dylib and an rlib",
+            (R, RF),
+            vec![
+                (
+                    R_MANIFEST,
+                    with(RF, "crate-type = [\"staticlib\", \"dylib\", \"rlib\"]\n"),
+                ),
+                (
+                    "crates/l50_app/r/test/fixtures/src/bin/seed.rs",
+                    main.clone(),
+                ),
+            ],
+            Some((
+                R_MANIFEST,
+                found(
+                    R_MANIFEST,
+                    RF,
+                    "l50_app",
+                    "its library pplx_space_r_test_fixtures as a staticlib, its library \
+                     pplx_space_r_test_fixtures as a dylib and the binary seed",
+                    &format!(
+                        "{move_binary}; and remove the crate-type, or build that library from \
+                         a crate in its layer that isn't named *-test-fixtures"
+                    ),
+                ),
+            )),
+        ),
+        (
+            "an explicit [[bin]] in l30_storage",
+            (S, SF),
+            vec![
+                (S_MANIFEST, binary(SF)),
+                ("crates/l30_storage/s/test/fixtures/seed.rs", main.clone()),
+            ],
+            Some((
+                S_MANIFEST,
+                found(
+                    S_MANIFEST,
+                    SF,
+                    "l30_storage",
+                    "the binary seed",
+                    move_binary,
+                ),
+            )),
+        ),
+        (
+            "a library with a build script, tests and an example",
+            (R, RF),
+            vec![
+                ("crates/l50_app/r/test/fixtures/build.rs", main.clone()),
+                (
+                    "crates/l50_app/r/test/fixtures/tests/seeds.rs",
+                    String::new(),
+                ),
+                (
+                    "crates/l50_app/r/test/fixtures/examples/seed.rs",
+                    main.clone(),
+                ),
+            ],
+            None,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, member, files, expected) in &cases {
+            scope.spawn(move || {
+                // It uses test support as a normal dependency, which a
+                // test-fixtures crate may.
+                let dependencies = [(member.1, "dependencies", "pplx-space-fixtures")];
+                let ws = Layered {
+                    extra: std::slice::from_ref(member),
+                    dependencies: &dependencies,
+                    tables: "",
+                    files: files.clone(),
+                }
+                .build();
+                let at = expected
+                    .as_ref()
+                    .map(|(manifest, _)| format!("{manifest}:2"));
+                let expected: Vec<(&str, &str, &str)> = expected
+                    .iter()
+                    .zip(&at)
+                    .map(|((_, message), at)| ("layers.test_only", message.as_str(), at.as_str()))
+                    .collect();
+                assert_layer_findings(name, &layer_findings(&load(ws.path(), None)), &expected);
+            });
+        }
+    });
+}
+
 /// Two coordinators beside [`LAYERED`]'s members.
 const COORDINATORS: [(&str, &str); 2] = [
     (
@@ -6304,6 +6914,17 @@ fn layers_stale_config_entries() {
              storage handle crate is an l30_storage crate, and its layer is l20_domain. Remove it.",
         ),
         (
+            "a storage handle crate that is a test-fixtures crate",
+            "storage_handles = ",
+            "[rules.layers]\nstorage_handles = [\"pplx-space-s-test-fixtures\"]\n",
+            &[],
+            &TEST_FIXTURES,
+            "pplx-space-s-test-fixtures: is in [rules.layers] storage_handles in \
+             ARCHITECTURE.toml, but a storage handle crate is an l30_storage crate, and it is a \
+             test-fixtures crate (named *-test-fixtures in crates/l30_storage), which is test \
+             support. Remove it.",
+        ),
+        (
             "a storage handle crate that is a coordinator",
             "storage_handles = ",
             "[rules.layers]\nstorage_handles = [\"pplx-space-c-coordinator\"]\n",
@@ -6347,6 +6968,16 @@ fn layers_stale_config_entries() {
              a store: its layer is l20_domain, not l30_storage.",
         ),
         (
+            "a store that is a test-fixtures crate",
+            "pplx-space-s-test-fixtures = ",
+            "[rules.layers.store_users]\npplx-space-s-test-fixtures = [\"pplx-space-a\"]\n",
+            &[],
+            &TEST_FIXTURES,
+            "pplx-space-s-test-fixtures: is in [rules.layers] store_users in ARCHITECTURE.toml, \
+             but it is not a store: it is a test-fixtures crate (named *-test-fixtures in \
+             crates/l30_storage), which users lists don't apply to. Remove the entry.",
+        ),
+        (
             "a user that is no member",
             "\"pplx-space-nobody\",",
             "[rules.layers.store_users]\npplx-space-s-store = [\n  \"pplx-space-a\",\n  \
@@ -6366,6 +6997,22 @@ fn layers_stale_config_entries() {
             "pplx-space-s-store: lists pplx-space-p in [rules.layers] store_users in \
              ARCHITECTURE.toml, but only l40_api and l30_storage crates use stores by their \
              users lists, and its layer is l50_app,",
+        ),
+        (
+            "a user that is a test-fixtures crate",
+            "[\"pplx-space-s-test-fixtures\"]",
+            "[rules.layers.store_users]\npplx-space-s-store = [\"pplx-space-s-test-fixtures\"]\n",
+            &[(
+                "pplx-space-s-test-fixtures",
+                "dependencies",
+                "pplx-space-s-store",
+            )],
+            &TEST_FIXTURES,
+            "pplx-space-s-store: lists pplx-space-s-test-fixtures in [rules.layers] store_users \
+             in ARCHITECTURE.toml, but only l40_api and l30_storage crates use stores by their \
+             users lists, and it is a test-fixtures crate (named *-test-fixtures in \
+             crates/l30_storage), which users lists don't apply to, so the entry allows nothing. \
+             Remove it from the list.",
         ),
         (
             "a user that is a client",
@@ -9705,6 +10352,57 @@ fn layers_domain_stale_entries() {
     assert_eq!(found, expected);
 }
 
+/// A Domain checks' baseline entry from a test-fixtures crate in l20_domain
+/// is stale: the Domain checks leave it out, as test support.
+#[test]
+fn layers_domain_stale_entry_from_a_test_fixtures_crate() {
+    const DF: &str = "pplx-space-d-test-fixtures";
+    let baseline = domain_baseline(&[(DF, "tokio")], &[(DF, "pplx-space-d")]);
+    let ws = Layered {
+        extra: &[("crates/l20_domain/d/test/fixtures", DF)],
+        dependencies: &[(DF, "dependencies", "pplx-space-d")],
+        tables: DOMAIN_TABLES,
+        files: vec![("architecture-baseline.toml", baseline.clone())],
+    }
+    .build();
+    let entry = |table: &str| {
+        let line = baseline
+            .lines()
+            .skip_while(|line| *line != format!("[layers.{table}]"))
+            .position(|line| line.starts_with(&format!("{DF:?} = ")))
+            .expect("the entry is in the baseline");
+        let header = line_with(&baseline, &format!("[layers.{table}]"));
+        format!("architecture-baseline.toml:{}", header + line)
+    };
+    let stale = |table: &str| {
+        (
+            format!("layers.{table}.stale_entries"),
+            format!(
+                "{DF} -> {}: is in [layers.{table}] in architecture-baseline.toml, but the Domain \
+                 checks leave {DF} out: it is a test-fixtures crate (named *-test-fixtures in \
+                 crates/l20_domain), which is test support. Remove the entry (cargo arch \
+                 --write-baseline=layers.{table}).",
+                if table == "model_protocol" {
+                    "pplx-space-d"
+                } else {
+                    "tokio"
+                }
+            ),
+            entry(table),
+        )
+    };
+    let found: Vec<_> = domain_findings(&load(ws.path(), None))
+        .into_iter()
+        .filter(|(code, _, _)| code.ends_with(".stale_entries"))
+        .collect();
+    let expected = [stale("domain_dependencies"), stale("model_protocol")];
+    let expected: Vec<(&str, &str, &str)> = expected
+        .iter()
+        .map(|(code, message, at)| (code.as_str(), message.as_str(), at.as_str()))
+        .collect();
+    assert_layer_findings("stale", &found, &expected);
+}
+
 /// An l10_foundation crate with a required dependency on a fenced package
 /// is fenced under its family, to a fixpoint, and the
 /// finding names the dependency; one with an optional dependency only is
@@ -10015,6 +10713,11 @@ fn stated_manifest(name: &str, state: &str) -> String {
 /// `pplx-space-t-store` `sqlite.svc.items`, the other two live tables are in
 /// `[layers.unowned]`, and `files` are written over that.
 fn stated(files: Vec<(&str, String)>) -> TempDir {
+    stated_with(&[], files)
+}
+
+/// [`stated`], with `extra` members as `(member, package)`.
+fn stated_with<'a>(extra: &'a [(&'a str, &'a str)], files: Vec<(&'a str, String)>) -> TempDir {
     let mut all = vec![
         ("ARCHITECTURE.toml", layers_config(STATE, "required")),
         (
@@ -10037,6 +10740,7 @@ fn stated(files: Vec<(&str, String)>) -> TempDir {
     );
     all.extend(files);
     Layered {
+        extra,
         files: all,
         ..Layered::default()
     }
@@ -10092,7 +10796,11 @@ fn layers_state_declarations_and_owners() {
                 (
                     declarations,
                     "crates/l30_storage/s/store/Cargo.toml: pplx-space-s-store is a store \
-                     (l30_storage), but its Cargo.toml has no [package.metadata.space.state].",
+                     (l30_storage), but its Cargo.toml has no [package.metadata.space.state]. \
+                     Add one naming each database the store reaches and the tables it owns \
+                     there, as `postgres = [\"<table>\"]` or `sqlite.<database> = \
+                     [\"<table>\"]`: an empty list for a database whose tables it doesn't own, \
+                     or an empty table for a store without a database. See",
                     "crates/l30_storage/s/store/Cargo.toml:2",
                 ),
                 (
@@ -10256,6 +10964,103 @@ fn layers_state_declarations_and_owners() {
             .filter(|finding| finding.behaviour == "pending")
             .all(|finding| !finding.mode.is_required());
         assert!(pending, "{name}: pending is advisory");
+    }
+}
+
+/// A test-fixtures crate in l30_storage is no store: it declares no state,
+/// and the state checks don't read its SQL, as for a crate in
+/// `test_support`. Another crate there, whatever its name, is a store, one
+/// named `*-fixtures` alone included.
+#[test]
+fn layers_state_and_test_fixtures_crates() {
+    let writes = "fn f() {\n    q(\"UPDATE a SET x = 1\");\n    q(\"DELETE FROM items\");\n}\n";
+    type Case<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        Vec<(&'a str, String)>,
+        Vec<(&'a str, &'a str, &'a str)>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "a test-fixtures crate that writes stores' tables, without a state table",
+            &[(
+                "crates/l30_storage/s/test/fixtures",
+                "pplx-space-s-test-fixtures",
+            )],
+            vec![(
+                "crates/l30_storage/s/test/fixtures/src/lib.rs",
+                writes.to_owned(),
+            )],
+            vec![],
+        ),
+        (
+            "a test-fixtures crate with a state table",
+            &[(
+                "crates/l30_storage/s/test/fixtures",
+                "pplx-space-s-test-fixtures",
+            )],
+            vec![(
+                "crates/l30_storage/s/test/fixtures/Cargo.toml",
+                stated_manifest("pplx-space-s-test-fixtures", "postgres = []\n"),
+            )],
+            vec![(
+                "layers.state.declarations",
+                "crates/l30_storage/s/test/fixtures/Cargo.toml: pplx-space-s-test-fixtures has a \
+                 [package.metadata.space.state], but it is a test-fixtures crate (named \
+                 *-test-fixtures in crates/l30_storage), which declares no state. Remove it. \
+                 See crates/tools/archcheck/README.md#layers.",
+                "crates/l30_storage/s/test/fixtures/Cargo.toml:5",
+            )],
+        ),
+        (
+            "a crate there named *-fixtures alone, without a state table",
+            &[("crates/l30_storage/s/fixtures", "pplx-space-s-fixtures")],
+            vec![],
+            vec![(
+                "layers.state.declarations",
+                "crates/l30_storage/s/fixtures/Cargo.toml: pplx-space-s-fixtures is a store \
+                 (l30_storage), but its Cargo.toml has no [package.metadata.space.state]. Add one \
+                 naming each database the store reaches and the tables it owns there, as \
+                 `postgres = [\"<table>\"]` or `sqlite.<database> = [\"<table>\"]`: an empty list \
+                 for a database whose tables it doesn't own, or an empty table for a store \
+                 without a database. If it holds only test fixtures, rename it \
+                 pplx-space-<area>-test-fixtures, at <area>/test/fixtures, and archcheck checks it \
+                 as test support. See",
+                "crates/l30_storage/s/fixtures/Cargo.toml:2",
+            )],
+        ),
+        (
+            "a crate there named *-fixtures alone, writing a store's table",
+            &[("crates/l30_storage/s/fixtures", "pplx-space-s-fixtures")],
+            vec![
+                (
+                    "crates/l30_storage/s/fixtures/Cargo.toml",
+                    stated_manifest("pplx-space-s-fixtures", "postgres = []\n"),
+                ),
+                (
+                    "crates/l30_storage/s/fixtures/src/lib.rs",
+                    writes.to_owned(),
+                ),
+            ],
+            vec![
+                (
+                    "layers.state.writes",
+                    "crates/l30_storage/s/fixtures/src/lib.rs: pplx-space-s-fixtures writes \
+                     postgres.a here (UPDATE a), but pplx-space-s-store owns that table,",
+                    "crates/l30_storage/s/fixtures/src/lib.rs:2",
+                ),
+                (
+                    "layers.state.writes",
+                    "crates/l30_storage/s/fixtures/src/lib.rs: pplx-space-s-fixtures writes \
+                     sqlite.svc.items here (DELETE FROM items), a table pplx-space-t-store owns",
+                    "crates/l30_storage/s/fixtures/src/lib.rs:3",
+                ),
+            ],
+        ),
+    ];
+    for (name, extra, files, expected) in cases {
+        let ws = stated_with(extra, files);
+        assert_layer_findings(name, &state_findings(&load(ws.path(), None)), &expected);
     }
 }
 

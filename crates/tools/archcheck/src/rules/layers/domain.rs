@@ -293,6 +293,12 @@ impl Domain {
         let Some(member) = graph.member(from) else {
             return format!("no workspace member is named {from}");
         };
+        if member.is_test_fixtures() {
+            return format!(
+                "the Domain checks leave {from} out: {}",
+                member.layer_text("which is test support", "")
+            );
+        }
         if member.layer != Some(Layer::Domain) {
             return format!("{from} is not in l20_domain");
         }
@@ -342,17 +348,20 @@ pub(super) fn stale_entries(
     let policy = &ctx.layers_policy;
     let mut findings = Vec::new();
     for package in config.protocols.iter() {
-        let reason = match graph.member(package).map(|member| member.layer) {
+        let reason = match graph.member(package) {
             None => "no workspace member has this name".to_owned(),
             // Its placement finding covers a crate without a layer.
-            Some(None) => continue,
-            Some(Some(Layer::Domain)) => match protocol_suffix(package) {
-                Some(suffix) => format!("its name ends in {suffix}, which makes it a protocol"),
+            Some(member) if member.layer.is_none() => continue,
+            Some(member) if member.layer == Some(Layer::Domain) => match protocol_suffix(package) {
+                Some(suffix) => {
+                    format!("its name ends in {suffix}, which makes it a protocol")
+                }
                 None => continue,
             },
-            Some(Some(layer)) => {
-                format!("a protocol is an l20_domain crate, and its layer is {layer}")
-            }
+            Some(member) => format!(
+                "a protocol is an l20_domain crate, and {}",
+                member.layer_text("which is test support", "")
+            ),
         };
         findings.push(config_finding(
             "stale_entries",

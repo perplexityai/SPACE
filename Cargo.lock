@@ -5508,7 +5508,6 @@ dependencies = [
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-runtime-upgrade-campaign-store",
- "pplx-space-sandbox-fixtures",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-pod",
  "pplx-space-sandbox-portability",
@@ -5516,6 +5515,7 @@ dependencies = [
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-retention",
@@ -8118,24 +8118,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-sandbox-fixtures"
-version = "0.8.2"
-dependencies = [
- "pplx-space-accounts",
- "pplx-space-db-test-fixtures",
- "pplx-space-node-model",
- "pplx-space-postgres-pool",
- "pplx-space-sandbox-model",
- "pplx-space-sandbox-store",
- "pplx-space-sql-locator",
- "pplx-space-test-env",
- "sqlx",
- "time",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "pplx-space-sandbox-grpc"
 version = "0.8.2"
 dependencies = [
@@ -8300,6 +8282,24 @@ dependencies = [
  "pplx-space-test-env",
  "serde",
  "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
  "sqlx",
  "time",
  "tokio",
