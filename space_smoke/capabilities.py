@@ -6,7 +6,10 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, BinaryIO, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Generic, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from space_smoke.stale_state_seed import StaleStateSeed
 
 
 @dataclass(frozen=True)
@@ -2396,6 +2399,55 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
         as it ended."""
         ...
 
+
+class DrainV2StaleStateControl(DrainV2Control, Protocol):
+    """Kind-only operations for the drain v2 stale-state scenarios: the one
+    seeding helper (`space_smoke.stale_state_seed`), the node-local delete
+    that leaves a real pin, the restore watch that fails a restore for real,
+    the restore-source hard pin, a pod watch, and an admin force-delete."""
+
+    def stale_state_seed(self) -> StaleStateSeed:
+        """The seeding helper, on the isolated local Kind bench only."""
+        ...
+
+    def node_sandbox_delete(
+        self, node_name: str, sandbox_id: str, *, discard_reason: str | None
+    ) -> Any:
+        """`space-sbxmgr delete --blocking` on the node; the command result
+        (`returncode`, `detail()`)."""
+        ...
+
+    def block_node_traffic_when_restoring(
+        self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
+    ) -> None:
+        """Cut `path` on the node (`block_node_traffic`'s rules) the moment
+        its sandbox-manager row of the sandbox reaches `restoring` in restore
+        `phase`; `unblock_node_traffic` removes them."""
+        ...
+
+    def restore_watch(self, node_name: str, sandbox_id: str) -> str | None:
+        """What that watch did: `watching`, `fired <time>` or `expired`."""
+        ...
+
+    def restore_source_hard_pin(self) -> dict[str, dict[str, Any]]:
+        """The restore-source hard-pin env as each process that renders
+        sandbox pods runs it: per Deployment, its template's literal and each
+        running pod's."""
+        ...
+
+    def set_restore_source_hard_pin(self, value: str | None) -> None:
+        """Set it (None unsets) on all of them together, under the caller's
+        live controller and public-API mutation Leases, and await every
+        rollout."""
+        ...
+
+    def watch_sandbox_pods(self, sandbox_id: str) -> SandboxPodWatch:
+        """Start recording every version of the sandbox's pods the apiserver delivers."""
+        ...
+
+    def admin_force_delete_answer(self, sandbox_id: str) -> CallAnswer:
+        """One admin `:force-delete` of the sandbox, answered as it came."""
+        ...
 
 @dataclass(frozen=True)
 class StoppedResidency:

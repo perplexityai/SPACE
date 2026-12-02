@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 from space_smoke.capabilities import (
     DrainV2Control,
+    DrainV2StaleStateControl,
     ConcurrentRestoreControl,
     ConsoleControl,
     NodeDrainControl,
@@ -109,6 +110,7 @@ from space_smoke.adapters import (
     template_received_uuid,
 )
 from space_smoke.drain_v2 import DrainV2Assertions
+from space_smoke.drain_v2_stale_state import StaleState
 from space_smoke.concurrent_restore import ConcurrentRestoreAssertions
 from space_smoke.node_drain import NodeDrainAssertions
 from space_smoke.node_groups import NodeGroupAssertions
@@ -1099,6 +1101,16 @@ class CommandSandboxFixture(ScenarioFixture):
             yield sandbox_id
         finally:
             cleanup.release()
+
+    @property
+    def drain_v2_stale(self) -> StaleState:
+        """A v2 drain of the sandbox's worker carrying stale state
+        (`space_smoke.drain_v2_stale_state`), its drain assertions included.
+        Each access builds fresh ones, so a scenario takes it once."""
+
+        control = cast(DrainV2StaleStateControl, self._drain_v2_control)
+        drain = self.drain_v2
+        return StaleState(self, drain, control, control.stale_state_seed(), self._context.scope)
 
     def delete_sandbox(self, sandbox: CommandSandbox | None = None) -> int:
         """Delete a run-owned sandbox through the selected API adapter."""

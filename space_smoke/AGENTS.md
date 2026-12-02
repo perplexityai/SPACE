@@ -81,6 +81,19 @@ Postgres rows:
   tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
   restarted Kind worker's Node returns under a tombstoned row, and no API
   clears a tombstone.
+- For the drain v2 stale-state scenarios, through `StaleStateSeed`
+  (`stale_state_seed`):
+  - run-tagged clones of a real suspended `sandboxes` row with no
+    snapshot, pinned to a worker, owned by a synthetic `organizations` and
+    `users` row: a pin with no copy anywhere that its worker doesn't list.
+    No API pins a sandbox to a node that holds nothing of it.
+  - a real durable pin's marker and placement clock cleared: the
+    markerless pin a long-lived worker carries. No API clears a marker.
+  - for one real suspended sandbox, `active_node_id` set back to the worker
+    its pin already names, and an active `sandbox_k8s_executions` row put
+    back after pod tracking retired its last one: the active record a
+    worker keeps after it lost the sandbox. No API re-activates a retired
+    execution.
 
 Node database files:
 
