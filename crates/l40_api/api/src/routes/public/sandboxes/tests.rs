@@ -1577,7 +1577,8 @@ async fn list_pages_suspended_sandboxes_by_suspension_stamp() -> TestDbResult<()
         let app = axum::Router::new()
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
             .with_state(state);
-        let mut path = "/v1/sandboxes?limit=1&idle_before=1970-01-02T00:00:00Z".to_owned();
+        let base_path = "/v1/sandboxes?limit=1&idle_before=1970-01-02T00:00:00Z";
+        let mut path = base_path.to_owned();
         for (expected, has_next) in [(&ids[2], true), (&ids[1], true), (&ids[0], false)] {
             let request = axum::http::Request::get(&path)
                 .header("authorization", format!("Bearer {KEY}"))
@@ -1586,7 +1587,7 @@ async fn list_pages_suspended_sandboxes_by_suspension_stamp() -> TestDbResult<()
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
             let body: serde_json::Value = serde_json::from_slice(&body)?;
-            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
             assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
             assert_eq!(body["data"][0]["id"], expected.as_str(), "{body}");
             assert_eq!(
@@ -1596,8 +1597,7 @@ async fn list_pages_suspended_sandboxes_by_suspension_stamp() -> TestDbResult<()
             let cursor = body["next_cursor"].as_str();
             assert_eq!(cursor.is_some(), has_next, "{body}");
             if let Some(cursor) = cursor {
-                path.push_str("&cursor=");
-                path.push_str(cursor);
+                path = format!("{base_path}&cursor={cursor}");
             }
         }
         Ok(())
