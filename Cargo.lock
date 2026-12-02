@@ -6240,6 +6240,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-env-map"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-env-vars"
 version = "0.8.2"
 
@@ -6507,9 +6516,9 @@ name = "pplx-space-guest-process"
 version = "0.8.2"
 dependencies = [
  "pplx-space-durations",
+ "pplx-space-env-map",
  "pplx-space-guest-status",
  "serde",
- "serde_json",
  "thiserror 2.0.20",
  "uuid",
 ]

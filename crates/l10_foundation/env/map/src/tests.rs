@@ -71,11 +71,11 @@ fn env_map_converts_from_raw_proto_map() {
     let env = EnvMap::try_from(raw).unwrap();
     assert_eq!(env.as_map().len(), 1);
 
-    let raw = HashMap::from([("SANDBOX_TYPE".to_string(), "example-workload".to_string())]);
+    let raw = HashMap::from([("WORKLOAD_TYPE".to_string(), "example-workload".to_string())]);
     let env = EnvMap::try_from(raw).unwrap();
     let raw = HashMap::<String, String>::from(env);
     assert_eq!(
-        raw.get("SANDBOX_TYPE").map(String::as_str),
+        raw.get("WORKLOAD_TYPE").map(String::as_str),
         Some("example-workload")
     );
 

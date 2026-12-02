@@ -145,6 +145,7 @@ members = [
     "crates/l10_foundation/sparse/file",
     "crates/l10_foundation/reflink",
     "crates/l10_foundation/nofollow/fs",
+    "crates/l10_foundation/env/map",
     "crates/l10_foundation/root/command",
     "crates/l10_foundation/common/jobs",
     "crates/l10_foundation/lru/reaper",
@@ -462,6 +463,7 @@ pplx-space-aes-gcm-stream = { path = "crates/l10_foundation/aes/gcm/stream" }
 pplx-space-sparse-file = { path = "crates/l10_foundation/sparse/file" }
 pplx-space-reflink = { path = "crates/l10_foundation/reflink" }
 pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
+pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }
 pplx-space-lru-reaper = { path = "crates/l10_foundation/lru/reaper" }

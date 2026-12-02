@@ -3,11 +3,11 @@
 //! These newtypes describe what a sandbox guest runs and where: process IDs,
 //! commands, signals, guest user names and idempotency keys ([`process`]),
 //! guest paths and watch roots ([`path`]), environment keys, values and maps with their size
-//! contract shared with the Go shim ([`env`]), the positive durations that
+//! contract shared with the Go shim ([`mod@env`]), the positive durations that
 //! time sandbox readiness, retries, uptime and snapshots ([`time`]), and the
 //! spaced guest socket paths ([`linux::paths`]).
 
-pub mod env;
+pub use pplx_space_env_map as env;
 pub mod linux;
 pub mod path;
 pub mod process;

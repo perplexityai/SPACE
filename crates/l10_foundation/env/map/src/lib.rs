@@ -18,7 +18,7 @@ pub use contract::{MAX_ENV_ENTRIES, MAX_ENV_KEY_BYTES, MAX_ENV_TOTAL_BYTES, MAX_
 /// # Examples
 ///
 /// ```rust
-/// # use pplx_space_guest_process::*;
+/// # use pplx_space_env_map::*;
 /// assert!(EnvKey::parse("1BAD").is_err());
 /// ```
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
@@ -56,7 +56,7 @@ pub enum EnvSanitizationIssue {
 /// # Examples
 ///
 /// ```rust
-/// # use pplx_space_guest_process::*;
+/// # use pplx_space_env_map::*;
 /// let key = EnvKey::parse("EXAMPLE_KEY").unwrap();
 /// assert_eq!(key.as_str(), "EXAMPLE_KEY");
 /// ```
@@ -71,7 +71,7 @@ impl EnvKey {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// assert!(EnvKey::parse("_OK1").is_ok());
     /// assert!(EnvKey::parse("BAD-NAME").is_err());
     /// ```
@@ -86,7 +86,7 @@ impl EnvKey {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let key = EnvKey::parse("PATH").unwrap();
     /// assert_eq!(key.as_str(), "PATH");
     /// ```
@@ -140,7 +140,7 @@ impl From<EnvKey> for String {
 /// # Examples
 ///
 /// ```rust
-/// # use pplx_space_guest_process::*;
+/// # use pplx_space_env_map::*;
 /// let value = EnvValue::parse("token").unwrap();
 /// assert_eq!(format!("{value:?}"), "EnvValue(<redacted>)");
 /// ```
@@ -153,7 +153,7 @@ impl EnvValue {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let value = EnvValue::parse("/usr/bin").unwrap();
     /// assert_eq!(value.expose(), "/usr/bin");
     /// ```
@@ -168,7 +168,7 @@ impl EnvValue {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let value = EnvValue::parse("secret").unwrap();
     /// assert_eq!(value.expose(), "secret");
     /// ```
@@ -210,14 +210,14 @@ impl TryFrom<&str> for EnvValue {
 
 /// Validated environment map with count and aggregate byte limits.
 ///
-/// Use this before handing environment variables to a guest process or service
+/// Use this before handing environment variables to a process or service
 /// boundary.
 ///
 /// # Examples
 ///
 /// ```rust
 /// # use std::collections::BTreeMap;
-/// # use pplx_space_guest_process::*;
+/// # use pplx_space_env_map::*;
 /// let mut values = BTreeMap::new();
 /// values.insert(EnvKey::parse("PATH").unwrap(), EnvValue::parse("/bin").unwrap());
 /// let env = EnvMap::new(values).unwrap();
@@ -232,7 +232,7 @@ impl EnvMap {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let env = EnvMap::empty();
     /// assert!(env.as_map().is_empty());
     /// ```
@@ -246,7 +246,7 @@ impl EnvMap {
     ///
     /// ```rust
     /// # use std::collections::BTreeMap;
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let values = BTreeMap::new();
     /// let env = EnvMap::new(values).unwrap();
     /// assert!(env.as_map().is_empty());
@@ -345,7 +345,7 @@ impl EnvMap {
     /// # Examples
     ///
     /// ```rust
-    /// # use pplx_space_guest_process::*;
+    /// # use pplx_space_env_map::*;
     /// let env = EnvMap::default();
     /// assert_eq!(env.as_map().len(), 0);
     /// ```
