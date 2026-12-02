@@ -125,7 +125,8 @@ test-group = "state-render"
 #
 # Root halves of split tests, whose unprivileged halves run outside the group:
 # encrypted_volumes reads the published copy as uid 65534; permission_tree
-# rewrites ownership between distinct uids and covers the private shelter.
+# rewrites ownership between distinct uids and covers the private shelter;
+# netns enters its own network namespace, which only root may.
 # gateway_isolation and the net-gateway-client test (which mounts a private
 # root over the node's fixed paths) skip when not root, and fail instead when
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
@@ -191,6 +192,7 @@ or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::test
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_delivery_applies_to_every_eligible_namespace))
 or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::reads_real_tables_and_leaves_drift_alone))
 or (package(pplx-space-node-mgr) and test(=net::tests::external_address_is_the_shim_redirect_address))
+or (package(pplx-space-netns) and test(=tests::entering_its_own_namespace_as_root_succeeds))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_start_s_first_guest_traffic_meets_the_accepted_assignment))
 or (package(pplx-space-sbx-mgr) and test(=transfer_directory::tests::distinct_service_uids_can_exchange_downloads))
 or (package(pplx-space-sbx-mgr) and test(=snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group))

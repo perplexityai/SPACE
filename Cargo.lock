@@ -7045,6 +7045,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-netns"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-host-command",
+ "pplx-space-test-env",
+ "rtnetlink",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-network-roles"
 version = "0.8.2"
 dependencies = [
@@ -7462,6 +7477,7 @@ dependencies = [
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
+ "pplx-space-netns",
  "pplx-space-node-ctl-client",
  "pplx-space-node-ctl-server",
  "pplx-space-node-disk-admission",
@@ -7490,7 +7506,6 @@ dependencies = [
  "pplx-space-unix-socket-bind",
  "reqwest 0.13.5",
  "rstest",
- "rtnetlink",
  "rusqlite",
  "rustix",
  "serde",

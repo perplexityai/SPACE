@@ -5,29 +5,14 @@ use std::process::{ExitStatus, Output};
 use std::sync::OnceLock;
 
 pub use native::NAMESPACE_ICMP_RATEMASK;
+pub(crate) use pplx_space_netns::is_namespace_missing_io_error;
+use pplx_space_netns::is_transient_io_error;
+pub use pplx_space_netns::{
+    DefaultIfaceError, NetnsEnterError, NetworkErrorPersistence, NetworkOpError, NetworkProbeError,
+};
 
 pub const DEFAULT_MAX_SLOTS: u32 = 300;
 pub const SANDBOX_UID_RANGE_START: u32 = pplx_space_host_layout::gateway::SANDBOX_UID_BASE;
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum NetworkProbeError {
-    #[error("failed to query link {name}: {detail}")]
-    LinkQuery { name: String, detail: String },
-    #[error("failed to dump routes: {detail}")]
-    RouteDump { detail: String },
-    #[error("failed to inspect root default route: {detail}")]
-    RootDefaultRoute { detail: String },
-    #[error("failed to read sysctl {key}: {detail}")]
-    Sysctl { key: String, detail: String },
-    #[error("failed to inspect nft rules: {detail}")]
-    Nft { detail: String },
-    #[error("failed to inspect network namespace {ns}: {detail}")]
-    Namespace { ns: String, detail: String },
-    /// The namespace's /run/netns entry was gone, or no longer named a
-    /// namespace, when the probe entered it.
-    #[error("failed to inspect network namespace {ns}: {detail}")]
-    NamespaceMissing { ns: String, detail: String },
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkTeardownError {
@@ -66,159 +51,6 @@ fn try_namespace_exists(ns: &str) -> Result<bool, NetworkProbeError> {
             ns: ns.to_owned(),
             detail: error.to_string(),
         })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkErrorPersistence {
-    Transient,
-    Permanent,
-}
-
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{detail}")]
-pub struct NetworkOpError {
-    detail: String,
-    persistence: NetworkErrorPersistence,
-}
-
-impl NetworkOpError {
-    pub fn transient(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-            persistence: NetworkErrorPersistence::Transient,
-        }
-    }
-
-    pub fn permanent(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-            persistence: NetworkErrorPersistence::Permanent,
-        }
-    }
-
-    pub fn is_transient(&self) -> bool {
-        self.persistence == NetworkErrorPersistence::Transient
-    }
-
-    pub fn detail(&self) -> &str {
-        &self.detail
-    }
-
-    pub fn from_io_error(error: io::Error) -> Self {
-        if is_transient_io_error(&error) {
-            Self::transient(error.to_string())
-        } else {
-            Self::permanent(error.to_string())
-        }
-    }
-}
-
-impl From<String> for NetworkOpError {
-    fn from(detail: String) -> Self {
-        Self::transient(detail)
-    }
-}
-
-/// Failure to enter a network namespace before running an operation inside
-/// it. Kept typed (instead of a formatted string) so callers can distinguish
-/// "the namespace's /run/netns entry no longer exists" — which is terminal
-/// until something recreates the namespace — from transient entry failures.
-#[derive(Debug, thiserror::Error)]
-pub enum NetnsEnterError {
-    #[error("failed to open current network namespace: {source}")]
-    OpenCurrent {
-        #[source]
-        source: io::Error,
-    },
-    #[error("failed to open network namespace {path}: {source}")]
-    OpenTarget {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    /// The /run/netns entry exists but no longer names a namespace.
-    #[error("network namespace {path} is unmounted")]
-    TargetUnmounted { path: String },
-    #[error("{detail}")]
-    SetNs { detail: String },
-    #[error("network namespace thread panicked for {ns}")]
-    ThreadPanicked { ns: String },
-}
-
-impl NetnsEnterError {
-    /// The target's /run/netns entry no longer exists or no longer names a
-    /// namespace. Every other entry failure, including a namespace that
-    /// exists but cannot be entered, is not.
-    pub fn is_target_missing(&self) -> bool {
-        match self {
-            Self::OpenTarget { source, .. } => source.kind() == io::ErrorKind::NotFound,
-            Self::TargetUnmounted { .. } => true,
-            Self::OpenCurrent { .. } | Self::SetNs { .. } | Self::ThreadPanicked { .. } => false,
-        }
-    }
-}
-
-/// Whether a command run in a namespace failed because that namespace's
-/// /run/netns entry was gone or unmounted. Commands that never entered a
-/// namespace never match.
-pub(crate) fn is_namespace_missing_io_error(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<NetnsEnterError>())
-        .is_some_and(NetnsEnterError::is_target_missing)
-}
-
-impl From<NetnsEnterError> for String {
-    fn from(error: NetnsEnterError) -> Self {
-        error.to_string()
-    }
-}
-
-impl From<NetnsEnterError> for NetworkOpError {
-    /// Namespace-entry failures on the setup/teardown paths were historically
-    /// formatted into strings and classified transient (retry with cap);
-    /// preserve that disposition.
-    fn from(error: NetnsEnterError) -> Self {
-        Self::transient(error.to_string())
-    }
-}
-
-impl From<NetnsEnterError> for io::Error {
-    fn from(error: NetnsEnterError) -> Self {
-        // Namespace entry/restore failures retain the setup retry policy;
-        // command errors keep their original kind and errno independently.
-        Self::new(io::ErrorKind::Interrupted, error)
-    }
-}
-
-/// Failure to resolve the default interface of a namespace (or the root
-/// namespace when `None`).
-#[derive(Debug, thiserror::Error)]
-pub enum DefaultIfaceError {
-    /// The namespace's /run/netns entry is gone (e.g. CNI tore down the pod
-    /// while a node-manager allocation still references it). Terminal for
-    /// the caller: retrying cannot succeed until the namespace is recreated.
-    #[error("network namespace {path} is missing: {source}")]
-    NetnsMissing {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error("{0}")]
-    Other(String),
-}
-
-impl From<NetnsEnterError> for DefaultIfaceError {
-    fn from(error: NetnsEnterError) -> Self {
-        match error {
-            NetnsEnterError::OpenTarget { path, source }
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                Self::NetnsMissing { path, source }
-            }
-            other => Self::Other(other.to_string()),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,16 +121,6 @@ impl NetworkSetupError {
     pub fn is_transient(&self) -> bool {
         self.disposition() == NetworkSetupDisposition::RetryWithCap
     }
-}
-
-fn is_transient_io_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) || matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EMFILE || code == libc::ENFILE || code == libc::ENOMEM
-    )
 }
 
 fn is_transient_firewall_stderr(stderr: &str) -> bool {

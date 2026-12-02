@@ -316,7 +316,7 @@ spec:
             # regions exceeds largest possible file offset").
             {{- include "space-node-service.mount.cache" (dict "propagation" "Bidirectional") | nindent 12 }}
             # Bidirectional: node-manager bind-mounts each sandbox network
-            # namespace at /run/netns/<ns> (crates/l40_api/node/mgr/server/src/net/linux.rs);
+            # namespace at /run/netns/<ns> (crates/l10_foundation/netns/src/linux.rs);
             # the host jailer (`--netns`) and the supervisor's sidecar launcher
             # (setns) open those paths on the node. Kubelet's CNI namespaces
             # for sandbox pods arrive the other way.
