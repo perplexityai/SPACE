@@ -1143,6 +1143,7 @@ fn sandbox_list_limit_defaults_and_caps() {
         ListSandboxesQuery {
             cursor: None,
             limit: None,
+            idle_before: None,
         }
         .limit(),
         DEFAULT_SANDBOX_LIST_LIMIT
@@ -1151,6 +1152,7 @@ fn sandbox_list_limit_defaults_and_caps() {
         ListSandboxesQuery {
             cursor: None,
             limit: Some(MAX_SANDBOX_LIST_LIMIT + 1),
+            idle_before: None,
         }
         .limit(),
         MAX_SANDBOX_LIST_LIMIT
@@ -1497,6 +1499,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         None,
         1,
         MAX_SANDBOX_LIST_PAGE_BYTES,
+        None,
     )
     .await?;
     assert_eq!(
@@ -1521,6 +1524,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         Some(visible[0]),
         1,
         MAX_SANDBOX_LIST_PAGE_BYTES,
+        None,
     )
     .await?;
     assert_eq!(
@@ -1528,6 +1532,77 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
         vec![visible[1].1, visible[2].1]
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn list_pages_suspended_sandboxes_by_observed_idle_clock() -> TestDbResult<()> {
+    Box::pin(async {
+        const KEY: &str = "idle-list-test-key";
+        let db = pg_test_db().await?;
+        insert_creatorless_api_key(&db.pool, "idle-list-test", KEY).await?;
+        let seed = SandboxSeed::new("space");
+        let old = OffsetDateTime::UNIX_EPOCH;
+        let used = old + time::Duration::hours(1);
+        let cutoff = old + time::Duration::days(1);
+        let mut ids = Vec::new();
+        for (lifecycle, changed, last_used) in [
+            ("suspended", old, None),
+            ("suspended", old, Some(used)),
+            ("suspended", old, Some(cutoff)),
+            ("suspended", cutoff, Some(old)),
+            ("stopped", old, None),
+        ] {
+            let id = seed.insert(&db.pool).await?;
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"
+            ))
+            .bind(id)
+            .bind(lifecycle)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "UPDATE sandboxes SET lifecycle_changed_at = $2, last_used_at = $3,
+                     created_at = $4 WHERE id = $1"
+            ))
+            .bind(id)
+            .bind(changed)
+            .bind(last_used)
+            .bind(old + time::Duration::seconds(i64::try_from(ids.len())?))
+            .execute(&db.pool)
+            .await?;
+            ids.push(PublicSandboxId::from(id).to_string());
+        }
+
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let app = axum::Router::new()
+            .nest("/v1", crate::routes::public::v1_router(state.clone()))
+            .with_state(state);
+        let mut path = "/v1/sandboxes?limit=1&idle_before=1970-01-02T00:00:00Z".to_owned();
+        for (expected, clock, has_next) in [
+            (&ids[1], "1970-01-01T01:00:00Z", true),
+            (&ids[0], "1970-01-01T00:00:00Z", false),
+        ] {
+            let request = axum::http::Request::get(&path)
+                .header("authorization", format!("Bearer {KEY}"))
+                .body(axum::body::Body::empty())?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let body: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
+            assert_eq!(body["data"][0]["id"], expected.as_str(), "{body}");
+            assert_eq!(body["data"][0]["idle_since"], clock, "{body}");
+            let cursor = body["next_cursor"].as_str();
+            assert_eq!(cursor.is_some(), has_next, "{body}");
+            if let Some(cursor) = cursor {
+                path.push_str("&cursor=");
+                path.push_str(cursor);
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// The native list and read carry no owner identity, the owner's email
@@ -1814,6 +1889,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
         None,
         100,
         MAX_SANDBOX_LIST_PAGE_BYTES,
+        None,
     )
     .await?;
     assert_eq!(listed.len(), 1);
@@ -1827,7 +1903,8 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
             None,
             None,
             100,
-            MAX_SANDBOX_LIST_PAGE_BYTES
+            MAX_SANDBOX_LIST_PAGE_BYTES,
+            None,
         )
         .await?
         .is_empty()
@@ -1839,7 +1916,8 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
             None,
             Some(cursor),
             100,
-            MAX_SANDBOX_LIST_PAGE_BYTES
+            MAX_SANDBOX_LIST_PAGE_BYTES,
+            None,
         )
         .await?
         .is_empty()
@@ -2236,6 +2314,7 @@ fn public_sandbox_row(created_at: OffsetDateTime, id: SandboxId) -> PublicSandbo
         auto_lifecycle: AutoLifecyclePolicy::disabled(),
         created_at,
         updated_at: created_at,
+        idle_since: created_at,
         has_next: false,
     }
 }
@@ -2921,6 +3000,7 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
             cursor,
             MAX_SANDBOX_LIST_LIMIT,
             BUDGET,
+            None,
         )
         .await?;
         let metadata_bytes = rows
@@ -2958,6 +3038,7 @@ async fn sandbox_list_query_bounds_the_bytes_it_returns() -> TestDbResult<()> {
         after_oversized,
         2,
         BUDGET,
+        None,
     )
     .await?;
     assert_eq!(
@@ -2993,6 +3074,7 @@ async fn sandbox_list_budget_ignores_env() -> TestDbResult<()> {
         None,
         MAX_SANDBOX_LIST_LIMIT,
         TEST_SANDBOX_LIST_PAGE_BYTES,
+        None,
     )
     .await?;
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);

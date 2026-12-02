@@ -703,6 +703,7 @@ pub async fn list_sandboxes(
         cursor,
         limit,
         state.sandbox_controller.list_page_max_bytes,
+        query.idle_before,
     )
     .await
     .map_err(database_error)?;
@@ -980,6 +981,8 @@ pub async fn delete_sandbox(
 pub struct ListSandboxesQuery {
     cursor: Option<String>,
     limit: Option<u16>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    idle_before: Option<OffsetDateTime>,
 }
 
 impl ListSandboxesQuery {
@@ -1246,6 +1249,7 @@ async fn fetch_sandboxes_page(
     cursor: Option<(OffsetDateTime, SandboxId)>,
     limit: u16,
     max_bytes: i64,
+    idle_before: Option<OffsetDateTime>,
 ) -> Result<Vec<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
     sandbox_listing::public::page(
         db,
@@ -1257,6 +1261,7 @@ async fn fetch_sandboxes_page(
             max_bytes,
             row_overhead_bytes: SANDBOX_LIST_ROW_OVERHEAD_BYTES,
         },
+        idle_before,
     )
     .await
 }
@@ -1475,6 +1480,7 @@ fn public_sandbox_from_row(sandbox: PublicSandboxRow) -> Result<PublicSandbox, P
         expires_at,
         idle_timeout,
         idle_action,
+        idle_since: Some(sandbox.idle_since),
         created_at: sandbox.created_at,
         updated_at: sandbox.updated_at,
     })

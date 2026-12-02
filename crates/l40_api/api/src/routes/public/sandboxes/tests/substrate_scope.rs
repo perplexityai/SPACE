@@ -122,6 +122,7 @@ async fn current_failure_reads_the_execution_record_of_the_sandbox_substrate() -
         None,
         100,
         MAX_SANDBOX_LIST_PAGE_BYTES,
+        None,
     )
     .await?
     .into_iter()

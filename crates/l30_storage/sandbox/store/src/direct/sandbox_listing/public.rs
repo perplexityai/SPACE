@@ -16,6 +16,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_portability::sandbox_idle_since;
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY,
@@ -53,6 +54,7 @@ pub struct PublicSandboxRow {
     pub auto_lifecycle: AutoLifecyclePolicy,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+    pub idle_since: OffsetDateTime,
     /// A page row is followed by another sandbox in list order, whether or
     /// not the page's byte budget let it in. Always false for [`by_id`].
     pub has_next: bool,
@@ -137,8 +139,9 @@ fn bind_failure_terms<'q>(
 
 /// The sandbox $8 of org $9, unless it is a `deleted` tombstone.
 static BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
+    let idle_since = sandbox_idle_since("s");
     sql!(format!(
-        "{PUBLIC_SANDBOX_SELECT}, FALSE AS has_next
+        "{PUBLIC_SANDBOX_SELECT}, {idle_since} AS idle_since, FALSE AS has_next
              FROM sandboxes s
              {PUBLIC_SANDBOX_JOINS}
              WHERE s.id = $8 AND s.org_id = $9
@@ -166,8 +169,10 @@ pub async fn by_id(
 
 /// The org's ($8) live sandboxes, owned by subject $12 or, without one, by a
 /// local user, after the cursor ($9, $10), walked to at most $11 rows within
-/// the byte budget $13 with $14 bytes a row. The public sandbox has no env.
+/// the byte budget $13 with $14 bytes a row. A cutoff ($15) restricts the
+/// candidates to suspended sandboxes idle strictly before it.
 static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    let idle_since = sandbox_idle_since("s");
     sql!(format!(
         "WITH RECURSIVE page_candidates AS MATERIALIZED (
              SELECT array_agg(candidate.id ORDER BY candidate.created_at DESC, candidate.id DESC)
@@ -176,6 +181,11 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                    FROM sandboxes s
                    WHERE s.org_id = $8
                      AND s.lifecycle NOT IN ('deleted')
+                     -- A sandbox's lifecycle clock starts at creation, so an idle
+                     -- sandbox predates the cutoff; clock skew defers it to a later sweep.
+                     AND s.created_at < COALESCE($15::TIMESTAMPTZ, 'infinity')
+                     AND ($15::TIMESTAMPTZ IS NULL OR
+                          (s.lifecycle = 'suspended' AND {idle_since} < $15))
                      AND (($12::UUID IS NOT NULL AND s.user_id = $12)
                        OR ($12::UUID IS NULL AND EXISTS (
                            SELECT 1 FROM users owner WHERE owner.id = s.user_id
@@ -208,7 +218,7 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
              WHERE walk.position >= 1
                AND (walk.through_bytes <= $13::BIGINT OR walk.position = 1)
          )
-         {PUBLIC_SANDBOX_SELECT}, page.has_next
+         {PUBLIC_SANDBOX_SELECT}, {idle_since} AS idle_since, page.has_next
          FROM page_rows page
          JOIN sandboxes s ON s.id = page.id
          {PUBLIC_SANDBOX_JOINS}
@@ -225,6 +235,7 @@ pub async fn page(
     org_id: OrgId,
     subject_id: Option<UserId>,
     walk: &PageWalk,
+    idle_before: Option<OffsetDateTime>,
 ) -> Result<Vec<PublicSandboxRow>, DbError> {
     Ok(
         bind_failure_terms(sqlx::query_as::<_, PublicSandboxRow>(sqlx::AssertSqlSafe(
@@ -237,6 +248,7 @@ pub async fn page(
         .bind(subject_id)
         .bind(walk.max_bytes)
         .bind(walk.row_overhead_bytes)
+        .bind(idle_before)
         .fetch_all(executor.into_sqlx())
         .await?,
     )

@@ -213,6 +213,13 @@ pub(super) fn insert_sandbox_operation_paths(
                     "required": false,
                     "description": "Maximum number of sandboxes. Omitted or zero uses the server default of 100; values above 1000 are capped at 1000. A page also ends early once its sandboxes reach 8 MiB of JSON; follow `next_cursor` until it is null.",
                     "schema": { "type": "integer", "minimum": 0, "maximum": 65535 }
+                },
+                {
+                    "name": "idle_before",
+                    "in": "query",
+                    "required": false,
+                    "description": "List only suspended sandboxes whose observed idle_since is strictly before this timestamp. Keep the same cutoff on subsequent pages.",
+                    "schema": { "type": "string", "format": "date-time" }
                 }
             ],
             "responses": {
@@ -224,7 +231,7 @@ pub(super) fn insert_sandbox_operation_paths(
                         }
                     }
                 },
-                "400": { "description": "Invalid sandbox cursor" },
+                "400": { "description": "Invalid sandbox list parameters" },
                 "401": { "description": "Authentication required" },
                 "500": { "description": "Sandbox listing failed internally" }
             }

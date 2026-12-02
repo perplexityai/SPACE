@@ -387,6 +387,7 @@ fn public_sandbox_failure_code_has_an_exact_nullable_wire_shape() {
         expires_at: None,
         idle_timeout: None,
         idle_action: None,
+        idle_since: None,
         created_at: timestamp,
         updated_at: timestamp,
     };

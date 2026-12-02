@@ -1435,6 +1435,21 @@ pub struct PublicSandbox {
         schemars(schema_with = "schema::optional_incubating_idle_action")
     )]
     pub idle_action: Option<SandboxIdleAction>,
+    /// SPACE's observed idle clock: the later of last use and the last
+    /// lifecycle change. If no use was recorded, this is the lifecycle change.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_date_time")
+    )]
+    pub idle_since: Option<time::OffsetDateTime>,
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema::date_time"))]
     pub created_at: time::OffsetDateTime,
