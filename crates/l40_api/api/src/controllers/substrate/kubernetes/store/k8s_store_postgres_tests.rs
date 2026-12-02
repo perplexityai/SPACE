@@ -7733,12 +7733,17 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
             id: LocalArtifactId::new(),
             kind: ArtifactKind::Full,
         };
-        seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
+        // A pooled wake's stamp starts the sandbox on `node` as its active
+        // node and records no target node, so only a check against the
+        // active node accepts this suspend's snapshot.
+        seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
+        if !action_stamp::stamp_pooled_post_wake(&fixture.pool, sandbox_id, Some(node)).await? {
+            return Err(format!("{case}: the sandbox was not started on its node").into());
+        }
         let execution = fixture
             .store
             .ensure_active_execution_row(sandbox_id)
             .await?;
-        place_on_node(fixture, sandbox_id, node, "suspend-node", "10.0.0.30").await?;
         let generation = ExecutionGeneration::new(execution.generation)?;
         let pod_uid = PodUid::parse("suspend-pod-uid")?;
         fixture
@@ -8060,10 +8065,10 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
         .ensure_active_execution_row(sandbox_id)
         .await?;
     place_on_node(fixture, sandbox_id, node_id, "portable-node", "10.90.0.10").await?;
-    let prior_placement = stored_sandbox(&fixture.pool, sandbox_id)
-        .await?
-        .placement_changed_at
-        .ok_or("the pod node placement stamps the placement clock")?;
+    // Time passes since the placement, so a finalization that refreshed or
+    // clamped an old placement clock would show.
+    let prior_placement = aged_clock()?;
+    age_placement_changed_at(&fixture.pool, sandbox_id, prior_placement).await?;
 
     // The suspend's backup is registered before the suspend finalizes, for
     // the artifact the suspend then commits.
@@ -8192,7 +8197,7 @@ async fn restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump(
     // The snapshot is registered before the restore claim and the restore's
     // placement after it, each stamped with the database clock.
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-    register_snapshot(
+    let snapshot_id = register_snapshot(
         &fixture.pool,
         sandbox_id,
         pplx_space_snapshot_model::SnapshotKind::Full,
@@ -8202,6 +8207,18 @@ async fn restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump(
         None,
     )
     .await?;
+    // A second passes before the restore places the sandbox, so the snapshot
+    // predates the bumped placement clock by more than the statements' gap.
+    let aged = sqlx::query(sql!(
+        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '1 second' WHERE id = $1"
+    ))
+    .bind(snapshot_id)
+    .execute(&fixture.pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the snapshot is missing".into());
+    }
     user_fresh_restore_token(
         fixture
             .store
@@ -8378,6 +8395,20 @@ async fn restoring_retry_refuses_prior_placement_snapshot_after_late_branch_arti
         ArtifactKind::Full,
     )
     .await?;
+    // The placement came half an hour before the restore claim, so the prior
+    // snapshot an hour before the claim predates it by half an hour.
+    let aged = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement_changed_at = lifecycle_changed_at - INTERVAL '30 minutes'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -8691,8 +8722,9 @@ async fn forget_pod_tracking_clears_stale_marker_for_newest_current_suspend_back
 async fn forget_pod_tracking_keeps_started_when_suspend_backup_is_unsafe(
     fixture: &PostgresStore,
 ) -> TestResult {
-    // Activity the node published two minutes after the suspend snapshot, so
-    // the snapshot no longer covers the sandbox's last access or command.
+    // Activity the node published exactly a minute after the suspend
+    // snapshot, so the snapshot no longer covers the sandbox's last access or
+    // command, by the publisher's one-minute throttle and no more.
     let stale_activity = SandboxId::new();
     seed_sandbox(&fixture.pool, stale_activity, SandboxLifecycle::Started).await?;
     let stale_activity_generation = fixture
@@ -8733,23 +8765,35 @@ async fn forget_pod_tracking_keeps_started_when_suspend_backup_is_unsafe(
         )),
     )
     .await?;
-    let activity_at = pplx_space_snapshot_store::get(&fixture.pool, stale_snapshot)
+    let stale_snapshot_timestamp = pplx_space_snapshot_store::get(&fixture.pool, stale_snapshot)
         .await?
         .ok_or("the suspend snapshot is missing")?
-        .timestamp()
-        .checked_add(jiff::SignedDuration::from_mins(2))?
-        .to_string();
+        .timestamp();
+    let activity_at =
+        OffsetDateTime::from_unix_timestamp_nanos(stale_snapshot_timestamp.as_nanosecond())?
+            + Duration::from_secs(60);
     pplx_space_sandbox_store::ingest::advance_published_activity(
         &fixture.pool,
         stale_activity_node,
         serde_json::json!([{
-            "sandbox_id": stale_activity.to_string(),
+            "sandbox_id": stale_activity,
             "last_used_at": activity_at,
             "last_access_at": activity_at,
             "last_command_at": activity_at,
         }]),
     )
     .await?;
+    // The publisher throttles small moves, so check that it stored both
+    // clocks: the gap the cleanup sees is the one published.
+    let published =
+        pplx_space_sandbox_store::direct::sandbox_listing::by_id(&fixture.pool, stale_activity)
+            .await?
+            .ok_or("the sandboxes row is missing")?;
+    assert_eq!(
+        (published.last_access_at, published.last_command_at),
+        (Some(activity_at), Some(activity_at)),
+        "the publisher must store both activity clocks a minute after the snapshot"
+    );
 
     // A full `stop` snapshot registered after the suspend snapshot, so the
     // suspend snapshot is no longer the newest one a restore would select.
@@ -8853,10 +8897,10 @@ async fn forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable(
     if failed_from != [SandboxLifecycle::Started.as_str()] {
         return Err("the drain give-up did not fail the started sandbox".into());
     }
-    let prior_placement = stored_sandbox(&fixture.pool, sandbox_id)
-        .await?
-        .placement_changed_at
-        .ok_or("the pod node placement stamped no placement clock")?;
+    // Time passes since the placement, so a retire that refreshed or clamped
+    // an old placement clock would show.
+    let prior_placement = aged_clock()?;
+    age_placement_changed_at(&fixture.pool, sandbox_id, prior_placement).await?;
 
     // Markerless on purpose: nothing above sets `current_local_artifact_id`,
     // so portability falls to the legacy
@@ -10046,23 +10090,43 @@ async fn set_drain_state(
     {
         return Err("the nodes row is missing".into());
     }
+    let drain_started_at = aged_clock()?;
+    age_drain_started_at(pool, node_id, drain_started_at).await?;
     let stored = node_drain_columns(pool, node_id).await?;
     assert_eq!(
         (
             stored.drain_phase.as_deref(),
             stored.drain_mode.as_deref(),
-            stored.drain_started_at.is_some(),
+            stored.drain_started_at,
             stored.drain_last_error.as_deref(),
         ),
         (
             Some(phase.as_str()),
             Some(NODE_DRAIN_MODE_GENTLE),
-            true,
+            Some(drain_started_at),
             Some("pre-existing operator note"),
         ),
         "every drain column must hold its seeded value before the upsert"
     );
     Ok(stored)
+}
+
+/// Age the node's `drain_started_at` to `at`, as it reads once the drain has
+/// been running that long; the drain reconciler compares it with its
+/// timeouts.
+async fn age_drain_started_at(pool: &PgPool, node_id: NodeId, at: OffsetDateTime) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE nodes SET drain_started_at = $2 WHERE id = $1 AND drain_started_at IS NOT NULL"
+    ))
+    .bind(node_id)
+    .bind(at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the node has no drain in progress".into());
+    }
+    Ok(())
 }
 
 async fn node_drain_columns(pool: &PgPool, node_id: NodeId) -> TestResult<NodeDrainColumns> {
@@ -10091,6 +10155,23 @@ async fn node_k8s_updated_at(pool: &PgPool, node_id: NodeId) -> TestResult<Offse
         .find(|node| node.id == node_id)
         .ok_or("the node is missing from the Kubernetes node inventory")?
         .updated_at)
+}
+
+/// Age the node's `node_k8s.updated_at` to `at`, as it reads once time has
+/// passed since its registration last changed.
+async fn age_node_k8s_updated_at(pool: &PgPool, node_id: NodeId, at: OffsetDateTime) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE node_k8s SET updated_at = $2 WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .bind(at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aged != 1 {
+        return Err("the node_k8s row is missing".into());
+    }
+    Ok(())
 }
 
 /// When the inventory reflector observes a same-name kube Node with
@@ -10134,8 +10215,13 @@ async fn upsert_clears_drain_state_when_k8s_node_uid_changes(
         }
         set_drain_state(&fixture.pool, node_id, phase).await?;
         let control_drain = set_drain_state(&fixture.pool, control_id, phase).await?;
-        let replaced_before = node_k8s_updated_at(&fixture.pool, node_id).await?;
-        let control_before = node_k8s_updated_at(&fixture.pool, control_id).await?;
+        // Time passes since both registrations last changed: absence
+        // demotion compares this clock with its grace, so the replacement
+        // must not refresh the control's however old it is.
+        let registered_at = aged_clock()?;
+        for id in [node_id, control_id] {
+            age_node_k8s_updated_at(&fixture.pool, id, registered_at).await?;
+        }
 
         // The replacement node arrives: same name, new UID. This call
         // is the inventory reflector's normal upsert path.
@@ -10172,12 +10258,12 @@ async fn upsert_clears_drain_state_when_k8s_node_uid_changes(
 
         let updated_at = |id: NodeId| node_k8s_updated_at(&fixture.pool, id);
         assert!(
-            updated_at(node_id).await? > replaced_before,
+            updated_at(node_id).await? > registered_at,
             "{phase:?}: the replaced node's node_k8s.updated_at must move"
         );
         assert_eq!(
             updated_at(control_id).await?,
-            control_before,
+            registered_at,
             "{phase:?}: the control's node_k8s.updated_at must not move"
         );
     }
@@ -10259,10 +10345,12 @@ async fn upsert_preserves_drain_state_when_k8s_node_uid_unchanged(
     if !drain_write::update_drain_columns(&fixture.pool, node_id, update).await? {
         return Err("the nodes row is missing".into());
     }
+    let drain_started_at = aged_clock()?;
+    age_drain_started_at(&fixture.pool, node_id, drain_started_at).await?;
     let seeded = node_drain_columns(&fixture.pool, node_id).await?;
     assert!(
         seeded.drain_phase.as_deref() == Some(NodeDrainPhase::Terminating.as_str())
-            && seeded.drain_started_at.is_some()
+            && seeded.drain_started_at == Some(drain_started_at)
             && seeded.drain_mode.is_none()
             && seeded.drain_last_error.is_none(),
         "only drain_phase and drain_started_at must be set before the upsert: {seeded:?}"
@@ -10329,17 +10417,7 @@ async fn persist_k8s_node_inventory_repairs_missing_and_stale_address(
     // compares this clock with its grace, so an unchanged replay must not
     // refresh it however old it is.
     let stable_updated_at = aged_clock()?;
-    let aged = sqlx::query(sql!(
-        "UPDATE node_k8s SET updated_at = $2 WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .bind(stable_updated_at)
-    .execute(&fixture.pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the node_k8s row is missing".into());
-    }
+    age_node_k8s_updated_at(&fixture.pool, node_id, stable_updated_at).await?;
 
     let changed = fixture
         .store
