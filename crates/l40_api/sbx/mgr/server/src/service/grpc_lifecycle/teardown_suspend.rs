@@ -1276,7 +1276,7 @@ impl SandboxManagerService {
         // the ordinary upload path responsible for durability.
         if persisted_job.as_ref().is_none_or(|job| job.is_terminal())
             && matches!(
-                self.existing_ready_artifact_backup_response(backup.artifact)
+                self.existing_ready_artifact_backup_response(backup.artifact, false)
                     .await,
                 Ok(Some(_))
             )

@@ -27,6 +27,7 @@
 
 use super::cache_cleanup::{CacheMountIdentity, sandboxes_without_files};
 use super::cleanup_support::CleanupLockTryResult;
+use super::cluster_questions::ClusterQuestionError;
 use super::drain::StateWriterLease;
 use super::*;
 use crate::metrics::sandbox::worker::{
@@ -209,7 +210,11 @@ impl SandboxManagerService {
             let answer = self
                 .cluster_questions
                 .check_node_cleanup_disposition(request)
-                .await;
+                .await
+                .map_err(|error| match error {
+                    ClusterQuestionError::Rpc(status) => status,
+                    ClusterQuestionError::Connect(error) => Status::unavailable(error.to_string()),
+                });
             verdicts.extend(cleanup_verdicts(&ids, answer));
         }
         verdicts

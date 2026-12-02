@@ -3953,6 +3953,187 @@ async fn an_unpinned_suspended_sandbox_keeps_the_drain_from_done() {
     service.drain_actions.wait_idle().await;
 }
 
+/// A control plane that answers the placement-scoped location lookup and,
+/// for a readiness query, `readiness`; it keeps every location request.
+struct BackupLocations {
+    readiness: Box<
+        dyn Fn() -> Result<
+                pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse,
+                Status,
+            > + Send
+            + Sync,
+    >,
+    asked:
+        std::sync::Mutex<Vec<pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest>>,
+}
+
+#[async_trait::async_trait]
+impl crate::service::cluster_questions::ClusterQuestions for BackupLocations {
+    async fn check_node_cleanup_disposition(
+        &self,
+        _: pplx_space_node_api_client::proto::CheckNodeCleanupDispositionRequest,
+    ) -> Result<
+        pplx_space_node_api_client::proto::CheckNodeCleanupDispositionResponse,
+        crate::service::cluster_questions::ClusterQuestionError,
+    > {
+        Err(Status::unimplemented("not asked by the drain").into())
+    }
+
+    async fn get_artifact_backup_location(
+        &self,
+        request: pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest,
+    ) -> Result<
+        pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse,
+        crate::service::cluster_questions::ClusterQuestionError,
+    > {
+        let readiness = request.readiness.is_some();
+        self.asked.lock().unwrap().push(request);
+        if readiness {
+            Ok((self.readiness)()?)
+        } else {
+            // The sandbox is no longer placed on this node.
+            Err(Status::not_found("no ready backup placed on this node").into())
+        }
+    }
+}
+
+/// A suspended sandbox whose pinned capture the node can't upload, because
+/// the sandbox is no longer placed here, stops holding the drain once the
+/// control plane's readiness answer for these exact bytes is `ready: true`:
+/// the drain's enqueue stamps the backup and the next pass reports it
+/// evacuated. `ready: false`, an old control plane that ignores the query
+/// (no `ready`), and one that rejects it stamp nothing and keep it pending.
+/// A caller other than the drain never asks.
+#[tokio::test]
+async fn a_drain_stops_holding_a_capture_the_catalog_holds_ready_wherever_it_is_placed() {
+    // The enqueue's precondition reads the wiring; nothing dials it.
+    if !crate::service::tests::enter_route_test_process(&[
+        (
+            "SPACE_INTERNAL_API_ENDPOINT",
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9")),
+        ),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("drain-readiness-test")),
+        ),
+    ]) {
+        return;
+    }
+    use pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse as Location;
+    type Readiness = Box<dyn Fn() -> Result<Location, Status> + Send + Sync>;
+    let cases: Vec<(&str, Readiness, bool)> = vec![
+        (
+            "ready",
+            Box::new(|| {
+                Ok(Location {
+                    ready: Some(true),
+                    ..Default::default()
+                })
+            }),
+            true,
+        ),
+        (
+            "not ready",
+            Box::new(|| {
+                Ok(Location {
+                    ready: Some(false),
+                    ..Default::default()
+                })
+            }),
+            false,
+        ),
+        (
+            "an old control plane ignores the query",
+            Box::new(|| Ok(Location::default())),
+            false,
+        ),
+        (
+            "an old control plane rejects the query",
+            Box::new(|| Err(Status::invalid_argument("local_artifact_id is empty"))),
+            false,
+        ),
+    ];
+    for (case, readiness, evacuated) in cases {
+        let conn = crate::db::test_conn();
+        let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+        insert_suspended_row(&conn, &id, FULL_ARTIFACT, false);
+        let locations = Arc::new(BackupLocations {
+            readiness,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                cluster_questions: Some(Arc::clone(&locations)
+                    as Arc<dyn crate::service::cluster_questions::ClusterQuestions>),
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let first = service.begin_drain(7, EVACUATE).unwrap();
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        assert_eq!(
+            kinds(&report.pending),
+            [kind(&id, WireWait::Moving, false)],
+            "{case}"
+        );
+        service.drain_actions.wait_idle().await;
+
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        if evacuated {
+            assert!(finished(&report), "{case}: {report:?}");
+            assert_eq!(
+                report.evacuated,
+                [DrainEvacuated {
+                    sandbox_id: id.clone(),
+                    artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                    artifact_id: FULL_ARTIFACT.into(),
+                }],
+                "{case}"
+            );
+        } else {
+            assert_eq!(
+                kinds(&report.pending),
+                [kind(&id, WireWait::Moving, false)],
+                "{case}"
+            );
+            assert!(report.evacuated.is_empty(), "{case}: {report:?}");
+        }
+        service.drain_actions.wait_idle().await;
+        assert!(
+            locations
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.readiness.is_some()),
+            "{case}: the drain asked about the exact bytes"
+        );
+
+        // Another caller's lookup asks only the placement-scoped question.
+        let artifact = service
+            .local_artifacts()
+            .get(FULL_ARTIFACT.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        locations.asked.lock().unwrap().clear();
+        let looked_up = service
+            .existing_ready_artifact_backup_response(&artifact, false)
+            .await
+            .unwrap();
+        assert_eq!(looked_up, None, "{case}");
+        assert!(
+            locations
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.readiness.is_none()),
+            "{case}"
+        );
+        service.drain_actions.wait_idle().await;
+    }
+}
+
 /// An inventory busy with another caller is asked again within the
 /// deadline: the call that met it still finishes.
 #[tokio::test]

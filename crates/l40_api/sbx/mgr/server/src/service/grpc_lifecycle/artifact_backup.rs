@@ -2,6 +2,7 @@
 //! by eviction, with their artifact-format and precondition helpers.
 
 use super::*;
+use crate::service::cluster_questions::ClusterQuestionError;
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter, Producer};
 
 /// Precondition for durable artifact backup: the node must
@@ -563,13 +564,34 @@ impl SandboxManagerService {
         Ok(current_id)
     }
 
-    pub(super) async fn existing_ready_artifact_backup_response(
+    /// A ready backup of `artifact` the control plane reports, which stamps
+    /// its local backup-completed marker. The placement-scoped location
+    /// lookup answers only while the sandbox is placed on this node. With
+    /// `readiness_fallback`, a `NOT_FOUND` there asks the
+    /// placement-independent readiness query for these exact bytes
+    /// ([`Self::exact_artifact_backup_ready`]), so a node the sandbox has
+    /// moved off still learns that its copy is durable. That answer names no
+    /// attempt, so only a caller that needs none (the drain) asks it.
+    pub(in crate::service) async fn existing_ready_artifact_backup_response(
         &self,
         artifact: &crate::db::LocalArtifactRow,
+        readiness_fallback: bool,
     ) -> Result<Option<EnqueueArtifactBackupResponse>, Status> {
-        let mut client = match pplx_space_node_api_client::cluster::connect_from_env().await {
-            Ok(client) => client,
-            Err(error) => {
+        let artifact_kind = crate::proto::ArtifactKind::from(artifact.artifact_kind) as i32;
+        let request = pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest {
+            sandbox_id: artifact.sandbox_id.clone(),
+            local_artifact_id: artifact.local_artifact_id.to_string(),
+            artifact_kind,
+            readiness: None,
+        };
+
+        let response = match self
+            .cluster_questions
+            .get_artifact_backup_location(request)
+            .await
+        {
+            Ok(response) => response,
+            Err(ClusterQuestionError::Connect(error)) => {
                 tracing::warn!(
                     sandbox_id = %artifact.sandbox_id,
                     local_artifact_id = %artifact.local_artifact_id,
@@ -580,51 +602,102 @@ impl SandboxManagerService {
                     "cannot check existing artifact backup: {error}"
                 )));
             }
-        };
-        let request = pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest {
-            sandbox_id: artifact.sandbox_id.clone(),
-            local_artifact_id: artifact.local_artifact_id.to_string(),
-            artifact_kind: match artifact.artifact_kind {
-                pplx_space_snapshot_model::ArtifactKind::Disk => {
-                    crate::proto::ArtifactKind::Disk as i32
+            Err(ClusterQuestionError::Rpc(status)) if status.code() == tonic::Code::NotFound => {
+                if !readiness_fallback || !self.exact_artifact_backup_ready(artifact).await {
+                    return Ok(None);
                 }
-                pplx_space_snapshot_model::ArtifactKind::Full => {
-                    crate::proto::ArtifactKind::Full as i32
-                }
-            },
-            readiness: None,
-        };
-
-        match client.get_artifact_backup_location(request).await {
-            Ok(response) => {
-                if let Err(error) = self
-                    .local_artifacts
-                    .mark_backup_completed(artifact.local_artifact_id)
-                {
-                    tracing::warn!(
-                        sandbox_id = %artifact.sandbox_id,
-                        local_artifact_id = %artifact.local_artifact_id,
-                        %error,
-                        "failed to stamp local artifact backup-completed marker after cluster proof"
-                    );
-                }
-                let response = response.into_inner();
-                Ok(Some(EnqueueArtifactBackupResponse {
+                self.stamp_backup_completed(artifact);
+                return Ok(Some(EnqueueArtifactBackupResponse {
                     local_artifact_id: artifact.local_artifact_id.to_string(),
-                    artifact_kind: response.artifact_kind,
-                    backup_attempt_id: response.backup_attempt_id,
-                }))
+                    artifact_kind,
+                    backup_attempt_id: String::new(),
+                }));
             }
-            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
-            Err(status) => {
+            Err(ClusterQuestionError::Rpc(status)) => {
                 tracing::warn!(
                     sandbox_id = %artifact.sandbox_id,
                     local_artifact_id = %artifact.local_artifact_id,
                     %status,
                     "failed to check existing artifact backup"
                 );
-                Err(status)
+                return Err(status);
             }
+        };
+        self.stamp_backup_completed(artifact);
+        Ok(Some(EnqueueArtifactBackupResponse {
+            local_artifact_id: artifact.local_artifact_id.to_string(),
+            artifact_kind: response.artifact_kind,
+            backup_attempt_id: response.backup_attempt_id,
+        }))
+    }
+
+    /// Whether the control plane holds a ready, non-orphaned backup of
+    /// exactly `artifact`'s bytes, wherever the sandbox is placed: the
+    /// readiness query `GetArtifactBackupLocation` answers with a bare
+    /// `ready`. Only `ready: true` with nothing else set is proof. An absent
+    /// `ready` (a server that ignores the query), `false`, any location
+    /// payload, and any error are not, and the upload goes on.
+    async fn exact_artifact_backup_ready(&self, artifact: &crate::db::LocalArtifactRow) -> bool {
+        use pplx_space_node_api_client::proto::{
+            BackupReadinessQuery, GetArtifactBackupLocationRequest,
+            GetArtifactBackupLocationResponse, LocalArtifactBackupIdentity,
+            backup_readiness_query::Artifact,
+        };
+        let request = GetArtifactBackupLocationRequest {
+            sandbox_id: artifact.sandbox_id.clone(),
+            readiness: Some(BackupReadinessQuery {
+                artifact: Some(Artifact::LocalArtifact(LocalArtifactBackupIdentity {
+                    local_artifact_id: artifact.local_artifact_id.to_string(),
+                    artifact_kind: crate::proto::ArtifactKind::from(artifact.artifact_kind) as i32,
+                })),
+            }),
+            ..Default::default()
+        };
+        match self
+            .cluster_questions
+            .get_artifact_backup_location(request)
+            .await
+        {
+            Ok(response) => {
+                let bare = GetArtifactBackupLocationResponse {
+                    ready: response.ready,
+                    ..Default::default()
+                };
+                if response.ready.is_some() && response != bare {
+                    tracing::warn!(
+                        sandbox_id = %artifact.sandbox_id,
+                        local_artifact_id = %artifact.local_artifact_id,
+                        "artifact backup readiness reply is not a bare answer; not trusted"
+                    );
+                    return false;
+                }
+                response.ready == Some(true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id = %artifact.sandbox_id,
+                    local_artifact_id = %artifact.local_artifact_id,
+                    %error,
+                    "artifact backup readiness query failed; uploading as before"
+                );
+                false
+            }
+        }
+    }
+
+    /// Stamp `artifact`'s local backup-completed marker after the control
+    /// plane's proof, best effort.
+    fn stamp_backup_completed(&self, artifact: &crate::db::LocalArtifactRow) {
+        if let Err(error) = self
+            .local_artifacts
+            .mark_backup_completed(artifact.local_artifact_id)
+        {
+            tracing::warn!(
+                sandbox_id = %artifact.sandbox_id,
+                local_artifact_id = %artifact.local_artifact_id,
+                %error,
+                "failed to stamp local artifact backup-completed marker after cluster proof"
+            );
         }
     }
 
@@ -953,8 +1026,11 @@ impl SandboxManagerService {
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
-            self.existing_ready_artifact_backup_response(&artifact)
-                .await?
+            self.existing_ready_artifact_backup_response(
+                &artifact,
+                caller == BackupCaller::NodeDrain,
+            )
+            .await?
         };
         if let Some(response) = existing_ready_backup {
             tracing::info!(

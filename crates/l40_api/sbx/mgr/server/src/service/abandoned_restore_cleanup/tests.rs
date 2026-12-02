@@ -61,12 +61,22 @@ impl ClusterQuestions for Answers {
     async fn check_node_cleanup_disposition(
         &self,
         request: CheckNodeCleanupDispositionRequest,
-    ) -> Result<CheckNodeCleanupDispositionResponse, Status> {
+    ) -> Result<CheckNodeCleanupDispositionResponse, ClusterQuestionError> {
         self.asked.lock().unwrap().push(request.clone());
         if let Some(db) = self.db.get() {
             (self.during)(db);
         }
-        (self.answer)(&request)
+        Ok((self.answer)(&request)?)
+    }
+
+    async fn get_artifact_backup_location(
+        &self,
+        _: pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest,
+    ) -> Result<
+        pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse,
+        ClusterQuestionError,
+    > {
+        Err(Status::unimplemented("not asked by the cleanup").into())
     }
 }
 

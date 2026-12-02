@@ -3,16 +3,29 @@
 
 use std::time::Duration;
 
+use pplx_space_node_api_client::cluster::ConnectClusterApiError;
 use pplx_space_node_api_client::proto::{
     CheckNodeCleanupDispositionRequest, CheckNodeCleanupDispositionResponse,
+    GetArtifactBackupLocationRequest, GetArtifactBackupLocationResponse,
 };
 use tonic::Status;
 
-/// How long one question may take before it counts as unanswered.
-const QUESTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one cleanup question may take before it counts as unanswered.
+const CLEANUP_QUESTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The control plane's answers to the node's questions. Every error means
-/// unanswered: a caller acts only on an answer it got.
+/// Why a question went unanswered.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ClusterQuestionError {
+    /// The node couldn't connect to cluster-api.
+    #[error(transparent)]
+    Connect(#[from] ConnectClusterApiError),
+    /// Cluster-api answered with an error, or didn't answer in time.
+    #[error(transparent)]
+    Rpc(#[from] Status),
+}
+
+/// The control plane's answers to the node's questions. A caller acts only
+/// on an answer it got.
 #[async_trait::async_trait]
 pub(crate) trait ClusterQuestions: Send + Sync {
     /// `ClusterApi.CheckNodeCleanupDisposition`: whether this node may remove
@@ -20,7 +33,14 @@ pub(crate) trait ClusterQuestions: Send + Sync {
     async fn check_node_cleanup_disposition(
         &self,
         request: CheckNodeCleanupDispositionRequest,
-    ) -> Result<CheckNodeCleanupDispositionResponse, Status>;
+    ) -> Result<CheckNodeCleanupDispositionResponse, ClusterQuestionError>;
+
+    /// `ClusterApi.GetArtifactBackupLocation`: a ready backup of an exact
+    /// local artifact, or, for a readiness query, whether there is one.
+    async fn get_artifact_backup_location(
+        &self,
+        request: GetArtifactBackupLocationRequest,
+    ) -> Result<GetArtifactBackupLocationResponse, ClusterQuestionError>;
 }
 
 /// The node's own ClusterApi client, connected from its environment
@@ -33,16 +53,25 @@ impl ClusterQuestions for ClusterApiQuestions {
     async fn check_node_cleanup_disposition(
         &self,
         request: CheckNodeCleanupDispositionRequest,
-    ) -> Result<CheckNodeCleanupDispositionResponse, Status> {
-        let mut client = pplx_space_node_api_client::cluster::connect_from_env()
-            .await
-            .map_err(|error| Status::unavailable(format!("can't reach cluster-api: {error}")))?;
-        tokio::time::timeout(
-            QUESTION_TIMEOUT,
+    ) -> Result<CheckNodeCleanupDispositionResponse, ClusterQuestionError> {
+        let mut client = pplx_space_node_api_client::cluster::connect_from_env().await?;
+        Ok(tokio::time::timeout(
+            CLEANUP_QUESTION_TIMEOUT,
             client.check_node_cleanup_disposition(request),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("CheckNodeCleanupDisposition timed out"))?
-        .map(tonic::Response::into_inner)
+        .map_err(|_| Status::deadline_exceeded("CheckNodeCleanupDisposition timed out"))??
+        .into_inner())
+    }
+
+    async fn get_artifact_backup_location(
+        &self,
+        request: GetArtifactBackupLocationRequest,
+    ) -> Result<GetArtifactBackupLocationResponse, ClusterQuestionError> {
+        let mut client = pplx_space_node_api_client::cluster::connect_from_env().await?;
+        Ok(client
+            .get_artifact_backup_location(request)
+            .await?
+            .into_inner())
     }
 }

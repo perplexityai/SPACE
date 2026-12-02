@@ -150,7 +150,7 @@ async fn teardown_reuses_ready_backup_but_waits_for_active_local_upload() {
                     result.is_ok(),
                     "{result:?}; lookup: {:?}",
                     service
-                        .existing_ready_artifact_backup_response(&artifact)
+                        .existing_ready_artifact_backup_response(&artifact, false)
                         .await
                 );
             }
