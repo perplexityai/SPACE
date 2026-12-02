@@ -1435,8 +1435,8 @@ pub struct PublicSandbox {
         schemars(schema_with = "schema::optional_incubating_idle_action")
     )]
     pub idle_action: Option<SandboxIdleAction>,
-    /// SPACE's observed idle clock: the later of last use and the last
-    /// lifecycle change. If no use was recorded, this is the lifecycle change.
+    /// The sandbox's last lifecycle change. For a suspended sandbox, this
+    /// marks the start of the current suspension, independent of last use.
     #[cfg_attr(
         feature = "serde",
         serde(

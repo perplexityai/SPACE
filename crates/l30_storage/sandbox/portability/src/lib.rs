@@ -111,10 +111,10 @@
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_snapshot_model::ArtifactOrigin;
 
-/// The sandbox's last use or lifecycle change, whichever is later. PostgreSQL
-/// ignores a NULL last use; the lifecycle clock is always present.
+/// The sandbox's lifecycle stamp. For a suspended row this is the start of
+/// the current suspension, independent of last use.
 pub fn sandbox_idle_since(sandbox_alias: &str) -> String {
-    format!("GREATEST({sandbox_alias}.last_used_at, {sandbox_alias}.lifecycle_changed_at)")
+    format!("{sandbox_alias}.lifecycle_changed_at")
 }
 
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff

@@ -1535,7 +1535,7 @@ async fn sandbox_reads_exclude_deleted_tombstones_before_pagination() -> TestDbR
 }
 
 #[tokio::test]
-async fn list_pages_suspended_sandboxes_by_observed_idle_clock() -> TestDbResult<()> {
+async fn list_pages_suspended_sandboxes_by_suspension_stamp() -> TestDbResult<()> {
     Box::pin(async {
         const KEY: &str = "idle-list-test-key";
         let db = pg_test_db().await?;
@@ -1578,10 +1578,7 @@ async fn list_pages_suspended_sandboxes_by_observed_idle_clock() -> TestDbResult
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
             .with_state(state);
         let mut path = "/v1/sandboxes?limit=1&idle_before=1970-01-02T00:00:00Z".to_owned();
-        for (expected, clock, has_next) in [
-            (&ids[1], "1970-01-01T01:00:00Z", true),
-            (&ids[0], "1970-01-01T00:00:00Z", false),
-        ] {
+        for (expected, has_next) in [(&ids[2], true), (&ids[1], true), (&ids[0], false)] {
             let request = axum::http::Request::get(&path)
                 .header("authorization", format!("Bearer {KEY}"))
                 .body(axum::body::Body::empty())?;
@@ -1592,7 +1589,10 @@ async fn list_pages_suspended_sandboxes_by_observed_idle_clock() -> TestDbResult
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
             assert_eq!(body["data"][0]["id"], expected.as_str(), "{body}");
-            assert_eq!(body["data"][0]["idle_since"], clock, "{body}");
+            assert_eq!(
+                body["data"][0]["idle_since"], "1970-01-01T00:00:00Z",
+                "{body}"
+            );
             let cursor = body["next_cursor"].as_str();
             assert_eq!(cursor.is_some(), has_next, "{body}");
             if let Some(cursor) = cursor {
