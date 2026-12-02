@@ -43,6 +43,12 @@ impl TemplateFileReader {
     }
 }
 
+impl pplx_space_zstd_file_codec::FileReader for TemplateFileReader {
+    fn file(&self) -> &File {
+        TemplateFileReader::file(self)
+    }
+}
+
 impl Read for TemplateFileReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {

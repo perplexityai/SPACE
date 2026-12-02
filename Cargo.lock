@@ -9531,7 +9531,6 @@ dependencies = [
  "pplx-space-snapshot-model",
  "pplx-space-sparse-file",
  "pplx-space-state-reconciliation",
- "pplx-space-stopwatch",
  "pplx-space-subject-model",
  "pplx-space-template-cache-permissions",
  "pplx-space-template-manifest",
@@ -9543,6 +9542,7 @@ dependencies = [
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
+ "pplx-space-zstd-file-codec",
  "prost",
  "prost-types",
  "rand 0.10.2",
@@ -10011,6 +10011,25 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pplx-space-zstd-file-codec"
+version = "0.8.2"
+dependencies = [
+ "blake3",
+ "hex",
+ "pplx-space-content-digest",
+ "pplx-space-content-hasher",
+ "pplx-space-page-cache",
+ "pplx-space-sparse-file",
+ "pplx-space-stopwatch",
+ "rstest",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "zstd",
 ]
 
 [[package]]
