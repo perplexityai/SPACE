@@ -1444,6 +1444,10 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert_eq!(body["verdict"], "unknown");
     assert_eq!(body["reasons"][0]["code"], "unsupported_version");
+    assert_eq!(body["node_id"], empty.to_string(), "{body}");
+    for key in ["evacuated", "pending", "blocked"] {
+        assert_eq!(body[key], serde_json::json!([]), "{key}: {body}");
+    }
 
     for name in [
         "missing-coverage",
