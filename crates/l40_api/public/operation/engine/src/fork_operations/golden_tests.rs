@@ -4,13 +4,7 @@
 //! `fork-v1-phases.json` and `fork-federated.json` hold the payloads this
 //! release writes, and the older forms it still reads, in the `jsonb` column
 //! `public_operations.payload_json`; old and new binaries read each other's
-//! rows during a deploy or rollback.
-//! V2 is the envelope this release decodes for a fork with an explicit
-//! storage class. No release writes it yet: only tests set a class
-//! (`ForkRequest::with_disk_storage_class` is compiled only for tests and for
-//! the `test-support` feature, which only `[dev-dependencies]` enable), so
-//! `fork-v2-phases.json` pins what a later writer must produce, in each
-//! phase a classed fork can reach. The expected values are built field by
+//! rows during a deploy or rollback. The expected values are built field by
 //! field here, not through the payload's own transitions.
 //!
 //! Payloads compare as JSON values, because `jsonb` keeps no key order. A
@@ -48,7 +42,6 @@ fn base_payload() -> TestResult<ForkSandboxPayloadV1> {
         target_sandbox_id: TARGET,
         workflow: ForkWorkflowState::AwaitingSource,
         client_id: Some(ClientId::parse("example-client")?),
-        disk_storage_class: None,
     })
 }
 
@@ -314,7 +307,7 @@ fn assert_fork_fixture(
         let payload = decode_fork_payload(value.clone())?;
         assert_eq!(&payload, want, "{name}: {case}");
         assert_eq!(
-            &serde_json::to_value(ForkSandboxPayload::from_payload(payload.clone()))?,
+            &serde_json::to_value(ForkSandboxPayload::v1(payload.clone()))?,
             value,
             "{name}: {case}: re-encoded value"
         );
@@ -339,82 +332,6 @@ fn v1_fork_payload_fixture_decodes_and_re_encodes_in_every_phase() -> TestResult
     Ok(())
 }
 
-/// The executor refuses a classed fork unless its source is suspended, so a
-/// V2 payload never carries a live capture, a refreeze, or a started or
-/// paused source.
-#[test]
-fn v2_fork_payload_fixture_decodes_and_re_encodes_for_a_suspended_source() -> TestResult {
-    let base = base_payload()?;
-    let restoring = || -> TestResult<ForkRestoringTarget> {
-        Ok(ForkRestoringTarget {
-            source: frozen(ForkSourceLifecycle::Suspended)?,
-            fork_snapshot_id: FORK_SNAPSHOT,
-            fork_snapshot_storage_location_id: FORK_SNAPSHOT_LOCATION,
-        })
-    };
-    let classed = |workflow| ForkSandboxPayloadV1 {
-        disk_storage_class: Some(ForkDiskStorageClass::Cold),
-        workflow,
-        ..base.clone()
-    };
-    let expected = [
-        (
-            "awaiting_source",
-            ForkSandboxPayloadV1 {
-                disk_storage_class: Some(ForkDiskStorageClass::Hot),
-                ..base.clone()
-            },
-        ),
-        (
-            "materializing_artifact, suspended source",
-            ForkSandboxPayloadV1 {
-                disk_storage_class: Some(ForkDiskStorageClass::Cold),
-                workflow: ForkWorkflowState::MaterializingArtifact(ForkMaterializingArtifact {
-                    source: frozen(ForkSourceLifecycle::Suspended)?,
-                    capture_id: CAPTURE,
-                    progress: ForkArtifactProgress::Suspended(ForkSuspendedArtifact {
-                        source_snapshot_id: SOURCE_SNAPSHOT,
-                        source_snapshot_storage_location_id: SOURCE_SNAPSHOT_LOCATION,
-                    }),
-                }),
-                ..base.clone()
-            },
-        ),
-        (
-            "restoring_target, suspended source",
-            classed(ForkWorkflowState::RestoringTarget(restoring()?)),
-        ),
-        (
-            "target_completed, succeeded",
-            classed(ForkWorkflowState::TargetCompleted(ForkCompletedTarget {
-                restore: restoring()?,
-                result: ForkTargetOutcome::Succeeded {
-                    sandbox_id: TARGET,
-                    template_id: "tpl-seed".to_string(),
-                    ecw_host_domain: Some("e2b.example.test".to_string()),
-                    credential_epoch: EcwCredentialEpoch::new(3)?,
-                },
-            })),
-        ),
-        (
-            "target_completed, failed",
-            classed(ForkWorkflowState::TargetCompleted(ForkCompletedTarget {
-                restore: restoring()?,
-                result: ForkTargetOutcome::Failed {
-                    code: 500,
-                    message: "restore failed".to_string(),
-                },
-            })),
-        ),
-    ];
-    assert_fork_fixture(
-        "fork-v2-phases.json",
-        include_str!("fixtures/fork-v2-phases.json"),
-        &expected,
-    )?;
-    Ok(())
-}
-
 #[test]
 fn federated_fork_payload_fixture_decodes_re_encodes_and_scrubs() -> TestResult {
     const FIXTURE: &str = include_str!("fixtures/fork-federated.json");
@@ -433,7 +350,7 @@ fn federated_fork_payload_fixture_decodes_re_encodes_and_scrubs() -> TestResult 
     let mut scrubbed = decoded[0].clone();
     assert!(scrubbed.scrub_federated_service_grant());
     assert_eq!(
-        serde_json::to_value(ForkSandboxPayload::from_payload(scrubbed))?,
+        serde_json::to_value(ForkSandboxPayload::v1(scrubbed))?,
         stored[2]
     );
     Ok(())
@@ -441,9 +358,7 @@ fn federated_fork_payload_fixture_decodes_re_encodes_and_scrubs() -> TestResult 
 
 /// The digest is the SHA-256 of the compact preimage, computed outside this
 /// crate. Optional members are omitted when unset, so a request that sets
-/// none of them keeps the digest it had before they existed. No release sets
-/// a storage class yet, so the `HOT` and `COLD` cases pin what a later writer
-/// must produce.
+/// none of them keeps the digest it had before they existed.
 #[test]
 fn fork_request_fingerprints_keep_their_digests() -> TestResult {
     let plain = ForkRequest::from_wire(Some(300), Some(1))?;
@@ -471,20 +386,6 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
             &additions,
             r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"federated_subject_id":"upstream-user","egress_profile_additions":["alpha","sensor"]}"#,
             "f36ced04e1699cd21f45491e4ab033f12197970ca86a58426783e78d8b65f29f",
-        ),
-        (
-            plain.with_disk_storage_class(ForkDiskStorageClass::Hot),
-            None,
-            &none,
-            r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"disk_storage_class":"HOT"}"#,
-            "ce6b168210307f6db001fbade7dad20ee924a4d5318a0b0517377fba1e662295",
-        ),
-        (
-            plain.with_disk_storage_class(ForkDiskStorageClass::Cold),
-            Some(&subject),
-            &additions,
-            r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"federated_subject_id":"upstream-user","egress_profile_additions":["alpha","sensor"],"disk_storage_class":"COLD"}"#,
-            "afa8a5950b99fe292f0969600463a071426a3a7b7bda41373f2143586194752c",
         ),
     ];
     for (request, subject, additions, preimage, digest) in cases {

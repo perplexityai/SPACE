@@ -75,37 +75,27 @@ fn require_node_drain_authority<T>(request: &Request<T>, rpc: &str) -> Result<()
     })
 }
 
-// Durable-artifact copies require control-plane authority.
-// Classed copies require explicit control-plane authority, even when node-api
-// authentication is disabled. Unclassed copies refuse a caller node-api denied
-// that authority and, like the policy RPCs, forward when no authentication layer
+// Durable-artifact copies refuse a caller node-api denied control-plane
+// authority and, like the policy RPCs, forward when no authentication layer
 // runs. Snapshots of the current sandbox do not require this grant.
 fn check_snapshot_source_authority(
     request: &pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest,
     authority: Option<NetworkPolicyMutationAuthority>,
 ) -> Result<(), Status> {
     use pplx_space_sbx_mgr_client::proto::create_snapshot_source::Source;
-    match request
-        .source
-        .as_ref()
-        .and_then(|source| source.source.as_ref())
-    {
-        Some(Source::ClassedDurableArtifact(_))
-            if authority != Some(NetworkPolicyMutationAuthority::Granted) =>
-        {
-            Err(Status::permission_denied(
-                "classed fork copy requires control-plane authority",
-            ))
-        }
+    if matches!(
+        request
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
         Some(Source::DurableArtifact(_))
-            if authority == Some(NetworkPolicyMutationAuthority::Denied) =>
-        {
-            Err(Status::permission_denied(
-                "durable artifact copy requires control-plane authority",
-            ))
-        }
-        _ => Ok(()),
+    ) && authority == Some(NetworkPolicyMutationAuthority::Denied)
+    {
+        return Err(Status::permission_denied(
+            "durable artifact copy requires control-plane authority",
+        ));
     }
+    Ok(())
 }
 
 fn classify_wait_ready_caller<T>(request: &Request<T>) -> SpaceApiBridgeCallerPolicy {

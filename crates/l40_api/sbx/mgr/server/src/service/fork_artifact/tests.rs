@@ -32,7 +32,6 @@ async fn fork_copy_transfer_deadline_bounds_a_stalled_rpc() {
         std::future::pending::<Result<(), Status>>(),
         Duration::from_millis(10),
         "pull",
-        None,
     )
     .await;
 
