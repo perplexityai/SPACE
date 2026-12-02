@@ -39,7 +39,7 @@ use crate::metrics::operations::{InlineAdmissionPath, InlineAdmissionReason};
 use pplx_space_accounts::OrgId;
 use pplx_space_feature_flags::{FeatureFlagClient, SPACE_NATIVE_INLINE_OPERATIONS_FLAG};
 use pplx_space_public_api::{OperationId, OperationKind};
-use pplx_space_service_lifecycle::DrainSignal;
+use pplx_space_service_lifecycle::{DrainSignal, run_heartbeat};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -404,7 +404,7 @@ impl InlineOperations {
     ) -> impl Future<Output = ()> + Send + 'static {
         let inner = Arc::clone(&self.inner);
         let capacity = self.capacity();
-        crate::limiter_liveness::run_heartbeat(SLOT_REPORT_INTERVAL, shutdown_token, move || {
+        run_heartbeat(SLOT_REPORT_INTERVAL, shutdown_token, move || {
             crate::metrics::operations::inline_slots(
                 inner.in_flight.load(Ordering::Acquire),
                 capacity,
