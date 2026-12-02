@@ -12,11 +12,21 @@ workspace = true
 
 [features]
 default = []
-serde = ["dep:hex", "dep:serde", "dep:serde_json", "dep:sha2", "uuid/serde"]
+serde = [
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "pplx-space-domain-name/serde",
+    "pplx-space-ip-cidr/serde",
+    "uuid/serde",
+]
 
 [dependencies]
 http = { workspace = true }
 hex = { workspace = true, optional = true }
+pplx-space-domain-name = { workspace = true }
+pplx-space-ip-cidr = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }

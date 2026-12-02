@@ -291,12 +291,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-domain-name"
+version = "0.8.2"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "pplx-space-ip-cidr"
+version = "0.8.2"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "pplx-space-net-common"
 version = "0.8.2"
 dependencies = [
  "anyhow",
  "http",
  "pplx-space-common-proto-build",
+ "pplx-space-domain-name",
+ "pplx-space-ip-cidr",
  "prost",
  "thiserror",
  "tonic-prost-build",

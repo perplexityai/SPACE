@@ -6246,6 +6246,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-domain-name"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-durations"
 version = "0.8.2"
 dependencies = [
@@ -6753,6 +6761,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-ip-cidr"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-job-id"
 version = "0.8.2"
 dependencies = [
@@ -6938,6 +6954,8 @@ dependencies = [
  "hex",
  "http 1.5.0",
  "pplx-space-common-proto-build",
+ "pplx-space-domain-name",
+ "pplx-space-ip-cidr",
  "prost",
  "rstest",
  "serde",

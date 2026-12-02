@@ -368,42 +368,7 @@ fn ipv4_rules_match_ipv4_mapped_ipv6_inputs() {
 }
 
 #[test]
-fn ipv4_mapped_ipv6_cidr_normalizes_to_ipv4_cidr() {
-    let cidr = "::ffff:1.2.3.0/120".parse::<IpCidr>().unwrap();
-
-    assert_eq!(cidr.to_string(), "1.2.3.0/24");
-    assert!(cidr.contains("1.2.3.4".parse().unwrap()));
-    assert!(cidr.contains("::ffff:1.2.3.4".parse().unwrap()));
-    assert!(!cidr.contains("1.2.4.4".parse().unwrap()));
-}
-
-#[test]
-fn ipv4_mapped_ipv6_host_cidr_normalizes_to_ipv4_host() {
-    let cidr = "::ffff:1.2.3.4/128".parse::<IpCidr>().unwrap();
-
-    assert_eq!(cidr.to_string(), "1.2.3.4/32");
-    assert!(cidr.contains("1.2.3.4".parse().unwrap()));
-    assert!(!cidr.contains("1.2.3.5".parse().unwrap()));
-}
-
-#[test]
-fn ip_cidr_without_leaves_exactly_the_addresses_outside_the_exclusion() {
-    let probes: Vec<IpAddr> = (u32::from(Ipv4Addr::new(192, 0, 1, 0))
-        ..=u32::from(Ipv4Addr::new(192, 0, 3, 255)))
-        .map(|ip| IpAddr::V4(Ipv4Addr::from(ip)))
-        .chain(
-            [
-                "2001:db8::1",
-                "2001:db8:0:1::1",
-                "2001:db8:0:1:ffff:ffff:ffff:ffff",
-                "2001:db8:ffff::1",
-                "2001:db9::1",
-                "::fffd:0:1",
-                "::fffe:102:304",
-            ]
-            .map(|ip| ip.parse().unwrap()),
-        )
-        .collect();
+fn ip_cidr_without_remainder_survives_a_policy_protobuf_round_trip() {
     for (network, excluded) in [
         ("192.0.2.0/24", "192.0.2.64/26"),
         ("192.0.2.0/24", "192.0.2.77/32"),
@@ -417,13 +382,6 @@ fn ip_cidr_without_leaves_exactly_the_addresses_outside_the_exclusion() {
         let network = network.parse::<IpCidr>().unwrap();
         let excluded = excluded.parse::<IpCidr>().unwrap();
         let remaining = network.without(excluded);
-        for &ip in &probes {
-            assert_eq!(
-                remaining.iter().any(|cidr| cidr.contains(ip)),
-                network.contains(ip) && !excluded.contains(ip),
-                "{network} without {excluded} at {ip}"
-            );
-        }
         // The remainder ships in a policy protobuf, which carries CIDRs as text.
         let mut policy = NetworkPolicyV1::allow_all();
         policy.egress.deny = remaining
@@ -439,21 +397,20 @@ fn ip_cidr_without_leaves_exactly_the_addresses_outside_the_exclusion() {
 }
 
 #[test]
-fn ipv4_mapped_ipv6_cidr_rejects_prefix_before_mapped_space() {
-    assert!(matches!(
-        "::ffff:1.2.3.4/95".parse::<IpCidr>(),
-        Err(NetworkPolicyValidationError::InvalidPrefixLength { .. })
-    ));
-}
-
-#[test]
-fn wildcard_domain_matches_normalized_subdomains_only() {
-    let wildcard = "*.example.com".parse::<WildcardDomainName>().unwrap();
-    assert!(wildcard.matches("api.example.com"));
-    assert!(wildcard.matches("API.EXAMPLE.COM."));
-    assert!(!wildcard.matches("example.com"));
-    assert!(!wildcard.matches("foo..example.com"));
-    assert!(!wildcard.matches("bad*.example.com"));
+fn value_type_parse_errors_convert_to_identical_policy_validation_errors() {
+    fn check(error: impl std::error::Error + Into<NetworkPolicyValidationError>) {
+        let text = error.to_string();
+        let converted: NetworkPolicyValidationError = error.into();
+        assert_eq!(converted.to_string(), text);
+        assert!(std::error::Error::source(&converted).is_none(), "{text}");
+    }
+    for input in ["10.0.0.0", "10.0.0.0/33", "::ffff:1.2.3.4/95"] {
+        check(input.parse::<IpCidr>().unwrap_err());
+    }
+    check("localhost".parse::<DomainName>().unwrap_err());
+    for input in ["example.com", "*.bad*.com"] {
+        check(input.parse::<WildcardDomainName>().unwrap_err());
+    }
 }
 
 #[test]

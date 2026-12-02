@@ -153,7 +153,7 @@ pub(crate) fn log_known_egress_configuration() {
 /// and dropping empty members is what lets `"a.test, b.test"` and a trailing
 /// comma through, where `[""]` would fail as an assignment. Trimming is not
 /// the difference — `normalize_domain` trims either way
-/// (`pplx-space-net-common`), so `[" a.test "]` is accepted as an assignment
+/// (`pplx-space-domain-name`), so `[" a.test "]` is accepted as an assignment
 /// too.
 fn local_known_egress_domains(raw: Option<&str>) -> Result<Vec<DomainName>, KnownEgressLocalError> {
     let domains = raw
@@ -166,7 +166,7 @@ fn local_known_egress_domains(raw: Option<&str>) -> Result<Vec<DomainName>, Know
                 .parse::<DomainName>()
                 .map_err(|source| KnownEgressLocalError::InvalidDomain {
                     entry: entry.to_string(),
-                    source,
+                    source: source.into(),
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
