@@ -26,25 +26,17 @@ datasources:
   {{- end }}
   {{- end }}
 {{- end }}
-{{- define "grafana.dashboards" -}}
-apiVersion: 1
-providers:
-  - name: space-oss
-    folder: SPACE
-    type: file
-    allowUiUpdates: false
-    options:
-      path: /etc/grafana/dashboards
-  {{- range $index, $entry := .Values.dashboards.extraConfigMaps }}
-  {{- if and (kindIs "map" $entry) $entry.folder (ne $entry.folder "SPACE") }}
-  - name: extra-{{ $index }}
+{{- define "grafana.extraDashboardProviders" -}}
+{{- range $entry := .Values.dashboards.extraConfigMaps }}
+{{- if and (kindIs "map" $entry) $entry.folder (ne $entry.folder "SPACE") }}
+  - name: {{ printf "extra-%s" $entry.name | quote }}
     folder: {{ $entry.folder | quote }}
     type: file
     allowUiUpdates: false
     options:
-      path: /etc/grafana/extra-dashboards/extra-{{ $index }}
-  {{- end }}
-  {{- end }}
+      path: {{ printf "/etc/grafana/extra-dashboards/%s" $entry.name | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if include "common.otlpSelected" . }}
 apiVersion: v1
@@ -55,8 +47,12 @@ data:
 {{ (.Files.Glob "config/*").AsConfig | indent 2 }}
   datasources.yaml: |
 {{ include "grafana.datasources" . | indent 4 }}
-  dashboards.yaml: |
-{{ include "grafana.dashboards" . | indent 4 }}
+{{- with include "grafana.extraDashboardProviders" . }}
+  extra-dashboards.yaml: |
+    apiVersion: 1
+    providers:
+{{ . | trimPrefix "\n" | indent 4 }}
+{{- end }}
 ---
 {{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
 {{ include "common.pvc" (dict "name" "grafana-data" "storage" .Values.persistence) }}
@@ -86,7 +82,12 @@ spec:
       labels:
 {{ include "common.podLabels" (dict "app" "grafana" "profile" .Values.profile "owner" "grafana") | indent 8 }}
       annotations:
-        checksum/config: {{ printf "%s%s%s" ((.Files.Glob "config/*").AsConfig) (include "grafana.datasources" .) (include "grafana.dashboards" .) | sha256sum }}
+        {{- $extraProviders := include "grafana.extraDashboardProviders" . }}
+        {{- if $extraProviders }}
+        checksum/config: {{ printf "%s%s%s" ((.Files.Glob "config/*").AsConfig) (include "grafana.datasources" .) $extraProviders | sha256sum }}
+        {{- else }}
+        checksum/config: {{ printf "%s%s" ((.Files.Glob "config/*").AsConfig) (include "grafana.datasources" .) | sha256sum }}
+        {{- end }}
     spec:
 {{- include "common.scheduling" .Values.scheduling | nindent 6 }}
       automountServiceAccountToken: false
@@ -150,6 +151,9 @@ spec:
             - {name: data, mountPath: /var/lib/grafana}
             - {name: config, mountPath: /etc/grafana/provisioning/datasources/local.yaml, subPath: datasources.yaml, readOnly: true}
             - {name: config, mountPath: /etc/grafana/provisioning/dashboards/local.yaml, subPath: dashboards.yaml, readOnly: true}
+            {{- if include "grafana.extraDashboardProviders" . }}
+            - {name: config, mountPath: /etc/grafana/provisioning/dashboards/extra.yaml, subPath: extra-dashboards.yaml, readOnly: true}
+            {{- end }}
             {{- if .Values.datasources.prometheus.enabled }}
             - {name: config, mountPath: /etc/grafana/dashboards/main-health.json, subPath: main-health.json, readOnly: true}
             {{- end }}
@@ -164,7 +168,7 @@ spec:
             {{- $customFolder := and (kindIs "map" $entry) $entry.folder (ne $entry.folder "SPACE") }}
             {{- $mountPath := printf "/etc/grafana/dashboards/extra-%d" $index }}
             {{- if $customFolder }}
-            {{- $mountPath = printf "/etc/grafana/extra-dashboards/extra-%d" $index }}
+            {{- $mountPath = printf "/etc/grafana/extra-dashboards/%s" $entry.name }}
             {{- end }}
             - {name: dashboard-extra-{{ $index }}, mountPath: {{ $mountPath }}, readOnly: true}
             {{- end }}
