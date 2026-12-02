@@ -16,12 +16,11 @@ use crate::models::Sandbox;
 use crate::public_operations::OperationPathTemplate;
 use crate::routes::AppState;
 use crate::routes::admin::audit::AdminAuditTarget;
-use crate::routes::public::error::{PublicApiError, database_error};
-use crate::routes::public::sessions::{
-    RouteIdempotency, create_command_session, create_terminal_session_for_sandbox,
-    idempotency_key as session_idempotency_key,
+use crate::routes::mirror::{
+    ListSnapshotsQuery, RouteIdempotency, create_command_session,
+    create_terminal_session_for_sandbox, idempotency_key as session_idempotency_key, snapshot_page,
 };
-use crate::routes::public::snapshots::{ListSnapshotsQuery, snapshot_page};
+use crate::routes::public::error::{PublicApiError, database_error};
 
 /// The idempotency scope of the admin terminal route, distinct from the public
 /// route's so a request with the same key and body on the other route never

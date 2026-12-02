@@ -5,6 +5,7 @@ pub mod e2b;
 mod ecw_credential_epoch;
 pub(crate) mod hidden_operations;
 mod metrics;
+pub(crate) mod mirror;
 pub(crate) mod public;
 mod public_docs;
 mod session_auth;

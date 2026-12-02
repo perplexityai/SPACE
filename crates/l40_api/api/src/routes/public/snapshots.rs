@@ -10,23 +10,17 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
-use pplx_space_public_api::{
-    PageCursor, PublicPage, PublicSandboxId, PublicSnapshot, PublicSnapshotId, PublicSnapshotState,
-    PublicSnapshotType, SandboxResources,
-};
-use serde::Deserialize;
-use time::OffsetDateTime;
+use pplx_space_public_api::{PublicPage, PublicSandboxId, PublicSnapshot, PublicSnapshotId};
 
-use crate::{middleware::auth::AuthOrg, routes::AppState};
-
-use super::{
-    cursors::{CursorKind, decode_cursor, encode_cursor},
-    error::PublicApiError,
-    sandboxes::parse_public_sandbox_id,
+use crate::{
+    middleware::auth::AuthOrg,
+    routes::{
+        AppState,
+        mirror::{ListSnapshotsQuery, public_snapshot_from_row, snapshot_page},
+    },
 };
 
-const DEFAULT_SNAPSHOT_LIST_LIMIT: u16 = 100;
-const MAX_SNAPSHOT_LIST_LIMIT: u16 = 1000;
+use super::{error::PublicApiError, sandboxes::parse_public_sandbox_id};
 
 pub async fn list_snapshots(
     State(state): State<AppState>,
@@ -38,28 +32,6 @@ pub async fn list_snapshots(
     snapshot_page(&Db::from(state.pool.clone()), org.id, sandbox_id, &query)
         .await
         .map(Json)
-}
-
-/// One page of the snapshots of a sandbox `org_id` owns. Shared with the
-/// admin route, which resolves the owning organization itself.
-pub(crate) async fn snapshot_page(
-    db: &Db,
-    org_id: OrgId,
-    sandbox_id: PublicSandboxId,
-    query: &ListSnapshotsQuery,
-) -> Result<PublicPage<PublicSnapshot>, PublicApiError> {
-    let limit = query.limit();
-    let cursor = query.cursor_parts()?;
-    let rows = fetch_snapshot_rows(db, org_id, sandbox_id, cursor, limit)
-        .await
-        .map_err(database_error)?;
-    let (rows, next_cursor) = snapshot_page_rows(rows, limit)?;
-    let data = rows
-        .into_iter()
-        .map(public_snapshot_from_row)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(PublicPage { data, next_cursor })
 }
 
 pub async fn get_snapshot(
@@ -84,47 +56,6 @@ pub async fn get_snapshot(
     Ok(Json(public_snapshot_from_row(row)?))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListSnapshotsQuery {
-    cursor: Option<String>,
-    limit: Option<u16>,
-}
-
-impl ListSnapshotsQuery {
-    fn cursor_parts(&self) -> Result<Option<(OffsetDateTime, SnapshotId)>, PublicApiError> {
-        let Some(cursor) = self.cursor.as_deref() else {
-            return Ok(None);
-        };
-        let cursor = decode_cursor(CursorKind::Snapshot, cursor)?;
-        parse_snapshot_cursor(&cursor).map(Some)
-    }
-
-    const fn limit(&self) -> u16 {
-        match self.limit {
-            Some(0) | None => DEFAULT_SNAPSHOT_LIST_LIMIT,
-            Some(limit) if limit > MAX_SNAPSHOT_LIST_LIMIT => MAX_SNAPSHOT_LIST_LIMIT,
-            Some(limit) => limit,
-        }
-    }
-}
-
-async fn fetch_snapshot_rows(
-    db: &Db,
-    org_id: OrgId,
-    sandbox_id: PublicSandboxId,
-    cursor: Option<(OffsetDateTime, SnapshotId)>,
-    limit: u16,
-) -> Result<Vec<SnapshotRow>, pplx_space_postgres_pool::DbError> {
-    pplx_space_snapshot_store::public::page(
-        db,
-        org_id,
-        sandbox_id.into(),
-        cursor,
-        i64::from(limit) + 1,
-    )
-    .await
-}
-
 async fn fetch_snapshot_row(
     db: &Db,
     org_id: OrgId,
@@ -134,95 +65,7 @@ async fn fetch_snapshot_row(
     pplx_space_snapshot_store::public::get(db, org_id, sandbox_id.into(), snapshot_id).await
 }
 
-fn public_snapshot_from_row(row: SnapshotRow) -> Result<PublicSnapshot, PublicApiError> {
-    let snapshot_type = row
-        .snapshot_type
-        .parse::<PublicSnapshotType>()
-        .map_err(|_| PublicApiError::internal())?;
-    let state = row
-        .state
-        .parse::<PublicSnapshotState>()
-        .map_err(|_| PublicApiError::internal())?;
-    Ok(PublicSnapshot {
-        id: PublicSnapshotId::from(row.id),
-        sandbox_id: PublicSandboxId::from(row.sandbox_id),
-        snapshot_type,
-        state,
-        label: row.label,
-        retention_tier: row.retention_tier,
-        size_bytes: non_negative_u64(row.size_bytes),
-        resources: SandboxResources {
-            vcpu: positive_u32(row.vcpu),
-            memory_mib: positive_u32(row.memory_mib),
-            disk_mib: None,
-        },
-        template: row.template_id,
-        template_digest: row.content_hash,
-        failure_reason: row.failure_reason,
-        created_at: row.created_at,
-    })
-}
-
-fn snapshot_page_rows(
-    mut rows: Vec<SnapshotRow>,
-    limit: u16,
-) -> Result<(Vec<SnapshotRow>, Option<PageCursor>), PublicApiError> {
-    let has_more = rows.len() > usize::from(limit);
-    if has_more {
-        rows.truncate(usize::from(limit));
-    }
-    let next_cursor = if has_more {
-        rows.last()
-            .map(|snapshot| snapshot_cursor(snapshot.created_at, snapshot.id))
-            .transpose()?
-    } else {
-        None
-    };
-
-    Ok((rows, next_cursor))
-}
-
-fn snapshot_cursor(
-    created_at: OffsetDateTime,
-    snapshot_id: SnapshotId,
-) -> Result<PageCursor, PublicApiError> {
-    encode_cursor(
-        CursorKind::Snapshot,
-        format!("{}:{snapshot_id}", created_at.unix_timestamp_nanos()),
-    )
-}
-
-fn parse_snapshot_cursor(value: &str) -> Result<(OffsetDateTime, SnapshotId), PublicApiError> {
-    let Some((created_at, snapshot_id)) = value.split_once(':') else {
-        return Err(PublicApiError::bad_request("invalid cursor"));
-    };
-    let created_at = created_at
-        .parse::<i128>()
-        .map_err(|_| PublicApiError::bad_request("invalid cursor"))
-        .and_then(|created_at| {
-            OffsetDateTime::from_unix_timestamp_nanos(created_at)
-                .map_err(|_| PublicApiError::bad_request("invalid cursor"))
-        })?;
-    let snapshot_id = snapshot_id
-        .parse::<SnapshotId>()
-        .map_err(|_| PublicApiError::bad_request("invalid cursor"))?;
-    Ok((created_at, snapshot_id))
-}
-
 fn parse_public_snapshot_id(value: &str) -> Result<PublicSnapshotId, PublicApiError> {
     PublicSnapshotId::from_str(value)
         .map_err(|_| PublicApiError::bad_request("invalid snapshot id"))
 }
-
-fn non_negative_u64(value: Option<i64>) -> Option<u64> {
-    value.and_then(|value| u64::try_from(value).ok())
-}
-
-fn positive_u32(value: Option<i32>) -> Option<u32> {
-    value
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-}
-
-#[cfg(test)]
-mod tests;

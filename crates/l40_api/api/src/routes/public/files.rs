@@ -41,8 +41,9 @@ use crate::{
 use super::{
     error::PublicApiError,
     owner_scope::{AuthorizedSandbox, authorized_sandbox},
-    sandboxes::{idempotency_key, parse_public_sandbox_id},
+    sandboxes::parse_public_sandbox_id,
 };
+use crate::routes::mirror::idempotency_key;
 
 pub(crate) use pplx_space_native_files::limits::{
     MAX_FILE_WRITE_BATCH_BYTES, WRITE_FILE_BATCH_BODY_LIMIT_BYTES, WRITE_FILE_BODY_LIMIT_BYTES,

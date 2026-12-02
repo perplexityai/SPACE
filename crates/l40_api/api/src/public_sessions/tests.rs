@@ -950,13 +950,13 @@ async fn command_session_persists_the_requested_guest_user() -> TestResult {
         (Some("root".to_string()), "guest-user-root"),
         (None, "guest-user-default"),
     ] {
-        let command = crate::routes::public::sessions::create_command_session(
+        let command = crate::routes::mirror::create_command_session(
             &store,
             OrgId::from_uuid(org),
             UserId::from_uuid(user),
             public_sandbox_id,
             request(guest_user.clone()),
-            crate::routes::public::sessions::RouteIdempotency {
+            crate::routes::mirror::RouteIdempotency {
                 key: IdempotencyKey::parse(key)?,
                 path_template: OperationPathTemplate::new(
                     pplx_space_public_api::routes::CREATE_COMMAND.path(),
@@ -1031,13 +1031,13 @@ async fn command_session_runs_under_sandbox_org_for_cross_org_caller() -> TestRe
     };
     let key = IdempotencyKey::parse("admin-command-cross-org")?;
 
-    let command = crate::routes::public::sessions::create_command_session(
+    let command = crate::routes::mirror::create_command_session(
         &store,
         OrgId::from_uuid(owner_org),
         UserId::from_uuid(managing_admin),
         public_sandbox_id,
         request,
-        crate::routes::public::sessions::RouteIdempotency {
+        crate::routes::mirror::RouteIdempotency {
             key,
             path_template: OperationPathTemplate::new(
                 pplx_space_public_api::routes::CREATE_COMMAND.path(),
