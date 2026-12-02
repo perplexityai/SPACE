@@ -18,13 +18,12 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 comfy-table = { workspace = true }
-hyper-util = { workspace = true }
 jiff = { workspace = true }
+pplx-space-common-grpc = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-durations = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tonic = { workspace = true }
-tower = { workspace = true }

@@ -7285,8 +7285,8 @@ dependencies = [
  "anyhow",
  "clap",
  "comfy-table",
- "hyper-util",
  "jiff",
+ "pplx-space-common-grpc",
  "pplx-space-durations",
  "pplx-space-host-layout",
  "pplx-space-node-api-client",
@@ -7294,7 +7294,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tonic",
- "tower",
 ]
 
 [[package]]
@@ -7302,7 +7301,6 @@ name = "pplx-space-node-ctl-client"
 version = "0.8.2"
 dependencies = [
  "anyhow",
- "hyper-util",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
  "pplx-space-host-layout",
@@ -7311,7 +7309,6 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
 ]
 
 [[package]]
@@ -7755,7 +7752,6 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
  "tracing",
  "zeroize",
  "zstd",
@@ -7834,7 +7830,6 @@ name = "pplx-space-node-runtime-manager-client"
 version = "0.8.2"
 dependencies = [
  "anyhow",
- "hyper-util",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
@@ -7844,11 +7839,9 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
- "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
 ]
 
 [[package]]

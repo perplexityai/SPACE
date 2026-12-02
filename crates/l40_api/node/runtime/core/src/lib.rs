@@ -60,12 +60,11 @@ fn endpoint() -> Result<Endpoint, tonic::transport::Error> {
 
 pub async fn connect_runtime_supervisor_channel() -> Result<Channel, RuntimeSupervisorConnectError>
 {
-    Ok(endpoint()?
-        .connect_with_connector(tower::service_fn(|_| async {
-            let stream = tokio::net::UnixStream::connect(RUNTIME_SUPERVISOR_SOCKET).await?;
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-        }))
-        .await?)
+    Ok(pplx_space_common_grpc::connect_uds_endpoint(
+        std::path::Path::new(RUNTIME_SUPERVISOR_SOCKET),
+        endpoint()?,
+    )
+    .await?)
 }
 
 pub fn runtime_supervisor_client(channel: Channel) -> RuntimeSupervisorGrpcClient {

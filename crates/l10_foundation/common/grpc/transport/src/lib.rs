@@ -78,7 +78,7 @@ pub use connect::{
     connect_tcp_channel_with_retrying_redials, connect_uds_channel, connect_uds_channel_lazy,
     connect_uds_channel_with_endpoint, connect_uds_channel_with_endpoint_with_retry,
     connect_uds_channel_with_retry, connect_uds_channel_with_retrying_redials,
-    retrying_redial_bound,
+    connect_uds_endpoint, retrying_redial_bound,
 };
 pub use context::GrpcRetryContext;
 #[doc(hidden)]
