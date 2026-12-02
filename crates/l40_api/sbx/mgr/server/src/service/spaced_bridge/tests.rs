@@ -461,6 +461,72 @@ fn process_event_to_spaced_keeps_the_connected_output_cursor() {
     );
 }
 
+/// A stat reply without file info fails the call instead of reaching the
+/// caller as an answer with nothing in it.
+#[test]
+fn stat_to_file_info_rejects_a_reply_without_file_info() {
+    let error = stat_to_file_info(host_proto::StatResponse { info: None })
+        .expect_err("a stat reply without file info must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "spaced host omitted stat file info");
+}
+
+/// A file event must say what happened; an unspecified kind fails the call
+/// or the stream that carries it.
+#[test]
+fn file_event_to_spaced_rejects_an_unspecified_kind() {
+    let error = file_event_to_spaced(host_proto::FileEvent {
+        path: "/workspace/a.txt".to_string(),
+        kind: SpacedFileEventKind::Unspecified as i32,
+        observed_at: None,
+    })
+    .expect_err("an unspecified file event kind must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error.message(),
+        "spaced host returned unspecified file event kind"
+    );
+}
+
+/// A process event without a payload fails the stream.
+#[test]
+fn process_event_to_spaced_rejects_an_event_without_payload() {
+    let error = process_event_to_spaced(host_proto::ProcessEvent {
+        process_id: "proc-1".to_string(),
+        pid: Some(123),
+        event: None,
+    })
+    .expect_err("a process event without payload must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error.message(),
+        "spaced host returned process event without payload"
+    );
+}
+
+/// Unlike a listed process, a stream's exit event without an outcome fails
+/// the stream.
+#[test]
+fn process_event_to_spaced_rejects_an_exit_without_outcome() {
+    let error = process_event_to_spaced(host_proto::ProcessEvent {
+        process_id: "proc-1".to_string(),
+        pid: Some(123),
+        event: Some(host_proto::process_event::Event::Exit(
+            host_proto::ProcessExit { outcome: None },
+        )),
+    })
+    .expect_err("an exit event without outcome must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error.message(),
+        "spaced host returned exit event without outcome"
+    );
+}
+
 #[tokio::test]
 async fn identity_fence_aborts_an_idle_stream() {
     let fence = RouteStreamFence::new();
