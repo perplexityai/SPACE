@@ -1,6 +1,6 @@
 //! Admin OpenAPI entries for `/firewall-rules` and `/firewall-rollouts`.
 
-use pplx_space_firewall_rules_store::REASON_MAX_CHARS;
+use pplx_space_firewall_rules_store::{REASON_MAX_CHARS, REPORT_MAX_AGE};
 use serde_json::{Map, Value, json};
 
 pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
@@ -26,7 +26,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
         json!({
             "get": {
                 "summary": "Get a firewall rules rollout's progress",
-                "description": format!("{rollout}. The ETag response header is the quoted generation, which a phase change takes as If-Match. Reading starts no work."),
+                "description": format!("{rollout}. A phase change takes generation as If-Match. No ETag is sent: leasing a target changes the counts, not the generation. Reading starts no work."),
                 "parameters": [rollout_id.clone()],
                 "responses": {
                     "200": { "description": "The rollout" },
@@ -42,7 +42,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
         json!({
             "get": {
                 "summary": "List a firewall rules rollout's targets",
-                "description": "At most 100 of the rollout's items in node_id order. Each is an object with node_id, phase (pending, in_flight, done or failed), attempts, last_error, issued ({assignment_generation, issued_at}, null until issued), next_check_at, lease_expires_at, updated_at, current_assignment ({assignment_generation, revision_id} the node has now, or null), assignment_changed_since_issue (true when a later assignment moved the node since this item issued one; null unless both are known) and evidence. evidence is the round of the node's latest accepted report, whatever assignment it answered: {accepted_round, round_issued_at, age_seconds, within_report_window}, or null when the node never reported. It shows the evidence's age, not proof: a round issued before the item's issued_at can't prove the item. age_seconds counts from when that round was first issued, on the database clock, rounded down; within_report_window is age under 300 seconds, the store's report window, not the controller's proof bound. A done item stays done however old its evidence or if its node moved. Use next_after as the after cursor; null means the last page.",
+                "description": format!("At most 100 of the rollout's items in node_id order. Each is an object with node_id, phase (pending, in_flight, done or failed), attempts, last_error, issued ({{assignment_generation, issued_at}}, null until issued), next_check_at, lease_expires_at, updated_at, current_assignment ({{assignment_generation, revision_id}} the node has now, or null), assignment_changed_since_issue (true when a later assignment moved the node since this item issued one; null unless both are known) and evidence. evidence is the round of the node's latest accepted report, whatever assignment it answered: {{accepted_round, round_issued_at, age_seconds, within_report_window}}, or null when the node never reported. It shows the evidence's age, not proof: a round issued before the item's issued_at can't prove the item. age_seconds counts from when that round was first issued, on the database clock, rounded down; within_report_window is age under {} seconds, the store's report window, not the controller's proof bound. A done item stays done however old its evidence or if its node moved. Use next_after as the after cursor; null means the last page.", REPORT_MAX_AGE.as_secs()),
                 "parameters": [
                     rollout_id,
                     { "name": "phase", "in": "query", "schema": { "type": "string", "enum": ["pending", "in_flight", "done", "failed"] } },

@@ -100,8 +100,7 @@ pub(crate) fn pending_round(
         (None, None, None) => Ok(None),
         (Some(round), Some(issued_at), Some(generation)) => Ok(Some(PendingRound {
             round: non_negative(round)?,
-            issued_at: Timestamp::from_nanosecond(issued_at.unix_timestamp_nanos())
-                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+            issued_at: timestamp(issued_at)?,
             assignment_generation: non_negative(generation)?,
         })),
         _ => Err(sqlx::Error::Decode(
@@ -114,4 +113,10 @@ pub(crate) fn pending_round(
 /// than guess.
 pub(crate) fn non_negative(value: i64) -> Result<u64, sqlx::Error> {
     u64::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+/// A stored time, from SQLx's `time` into jiff.
+pub(crate) fn timestamp(value: OffsetDateTime) -> Result<Timestamp, sqlx::Error> {
+    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }

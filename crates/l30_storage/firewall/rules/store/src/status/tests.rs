@@ -10,6 +10,10 @@ use super::*;
 use crate::Unproven;
 use crate::tests::{rollout, save_targets, set_phase, wait_for_lock_waiters};
 
+fn limit(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).expect("a page holds at least one")
+}
+
 /// Put `node`'s item in `phase`, issued at `generation` an hour ago when
 /// given, leased when in flight.
 async fn set_item(
@@ -42,7 +46,7 @@ async fn set_item(
 
 /// Every item of `rollout` in node order, in one page.
 async fn items(executor: impl Executor<'_>, rollout: RolloutId) -> TestResult<Vec<RolloutItem>> {
-    let page = list_rollout_items(executor, rollout, None, None, 100)
+    let page = list_rollout_items(executor, rollout, None, None, limit(100))
         .await?
         .ok_or("no rollout")?;
     assert_eq!(page.next_after, None);
@@ -114,7 +118,7 @@ async fn progress_counts_the_frozen_targets_by_state() -> TestResult {
         (gone, ItemPhase::Pending, None, None),
     ];
     assert_eq!(listed, expected);
-    list_rollouts(&mut tx, false, None, 10).await?;
+    list_rollouts(&mut tx, false, None, limit(10)).await?;
     crate::read_revision_by_id(&mut tx, status.to_revision_id)
         .await?
         .ok_or("no revision")?;
@@ -124,8 +128,8 @@ async fn progress_counts_the_frozen_targets_by_state() -> TestResult {
     set_item(pool, rollout, unissued, "skipped", None, None).await?;
     let unknown = [
         read_rollout(pool, rollout).await.map(drop),
-        list_rollouts(pool, false, None, 10).await.map(drop),
-        list_rollout_items(pool, rollout, None, None, 10)
+        list_rollouts(pool, false, None, limit(10)).await.map(drop),
+        list_rollout_items(pool, rollout, None, None, limit(10))
             .await
             .map(drop),
     ];
@@ -171,7 +175,7 @@ async fn pages_cover_each_target_and_rollout_once() -> TestResult {
     ] {
         let mut after = None;
         for (index, expected) in pages.iter().enumerate() {
-            let page = list_rollout_items(pool, canary, phase, after, 3)
+            let page = list_rollout_items(pool, canary, phase, after, limit(3))
                 .await?
                 .ok_or("no rollout")?;
             let listed: Vec<_> = page.items.iter().map(|item| item.node_id).collect();
@@ -182,7 +186,7 @@ async fn pages_cover_each_target_and_rollout_once() -> TestResult {
         }
     }
     assert_eq!(
-        list_rollout_items(pool, canary, None, Some(nodes[5]), 3).await?,
+        list_rollout_items(pool, canary, None, Some(nodes[5]), limit(3)).await?,
         Some(ItemPage {
             items: Vec::new(),
             next_after: None,
@@ -190,14 +194,14 @@ async fn pages_cover_each_target_and_rollout_once() -> TestResult {
     );
     let unknown = RolloutId(Uuid::now_v7());
     assert_eq!(
-        list_rollout_items(pool, unknown, None, None, 3).await?,
+        list_rollout_items(pool, unknown, None, None, limit(3)).await?,
         None
     );
 
     let mut newest_first = [completed, aborted, canary];
     newest_first.sort_by_key(|id| std::cmp::Reverse(id.0));
-    let first = list_rollouts(pool, false, None, 2).await?;
-    let second = list_rollouts(pool, false, first.next_after, 2).await?;
+    let first = list_rollouts(pool, false, None, limit(2)).await?;
+    let second = list_rollouts(pool, false, first.next_after, limit(2)).await?;
     let ids = |page: &RolloutPage| page.rollouts.iter().map(|r| r.id).collect::<Vec<_>>();
     assert_eq!(
         (ids(&first), first.next_after),

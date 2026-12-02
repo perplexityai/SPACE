@@ -10,6 +10,7 @@ use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
 use crate::RevisionId;
+use crate::fetch::timestamp;
 
 #[cfg(test)]
 mod tests;
@@ -86,7 +87,6 @@ async fn stored_revision(
     };
     let revision = decode_revision(&document)
         .map_err(|source| StoredStateError::StoredRevision { id, source })?;
-    let created_at = Timestamp::from_nanosecond(created_at.unix_timestamp_nanos())
-        .map_err(|error| DbError::from(sqlx::Error::Decode(Box::new(error))))?;
+    let created_at = timestamp(created_at).map_err(DbError::from)?;
     Ok(Some((revision, created_at)))
 }

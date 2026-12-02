@@ -7,13 +7,15 @@
 //! evidence age and a later assignment are reported beside it, never
 //! folded into it.
 
+use std::num::NonZeroU32;
+
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
-use crate::fetch::non_negative;
+use crate::fetch::{non_negative, timestamp};
 use crate::read::StoredStateError;
 use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
 
@@ -128,7 +130,7 @@ pub struct Evidence {
 impl Evidence {
     /// Whether the round is younger than [`REPORT_MAX_AGE`], the only bound
     /// the store owns. Age only: not proof, and not the controller's own
-    /// proof bound, which may be tighter.
+    /// proof bound, which is wider.
     pub fn within_report_window(&self) -> bool {
         // Whole seconds against a whole-second bound: rounding down is exact.
         i128::from(self.age_seconds) < i128::from(REPORT_MAX_AGE.as_secs())
@@ -198,11 +200,15 @@ impl StatusRow {
             phase: header_phase(&self.phase)?,
             reason: self.reason,
             generation: non_negative(self.generation).map_err(DbError::from)?,
-            created_at: timestamp(self.created_at)?,
+            created_at: timestamp(self.created_at).map_err(DbError::from)?,
             created_by_user_id: self.created_by_user_id,
-            updated_at: timestamp(self.updated_at)?,
+            updated_at: timestamp(self.updated_at).map_err(DbError::from)?,
             updated_by_user_id: self.updated_by_user_id,
-            finished_at: self.finished_at.map(timestamp).transpose()?,
+            finished_at: self
+                .finished_at
+                .map(timestamp)
+                .transpose()
+                .map_err(DbError::from)?,
             items,
             adopted: self.adopted,
         })
@@ -252,12 +258,11 @@ pub async fn read_rollout(
 /// Up to `limit` rollouts, newest first, past `after` in that order; only
 /// canary, rolling and paused ones when `unfinished_only`. Ids are UUIDv7,
 /// so id order is creation order to the millisecond and a stable cursor.
-/// `limit` must be at least 1: an empty page reads as the last.
 pub async fn list_rollouts(
     executor: impl Executor<'_>,
     unfinished_only: bool,
     after: Option<RolloutId>,
-    limit: u32,
+    limit: NonZeroU32,
 ) -> Result<RolloutPage, StoredStateError> {
     // One more than a page, to tell whether another follows.
     let rows = sqlx::query_as::<_, StatusRow>(sql!(
@@ -289,7 +294,7 @@ pub async fn list_rollouts(
     ))
     .bind(unfinished_only)
     .bind(after)
-    .bind(i64::from(limit) + 1)
+    .bind(i64::from(limit.get()) + 1)
     .bind(ItemPhase::Pending.as_str())
     .bind(ItemPhase::InFlight.as_str())
     .bind(ItemPhase::Done.as_str())
@@ -384,14 +389,13 @@ impl ItemRow {
 
 /// Up to `limit` of rollout `id`'s items in node order, past `after`, in
 /// `phase` if given; `None` when there's no such rollout. A target whose node
-/// is gone is still listed. `limit` must be at least 1, as for
-/// [`list_rollouts`].
+/// is gone is still listed.
 pub async fn list_rollout_items(
     executor: impl Executor<'_>,
     id: RolloutId,
     phase: Option<ItemPhase>,
     after: Option<NodeId>,
-    limit: u32,
+    limit: NonZeroU32,
 ) -> Result<Option<ItemPage>, StoredStateError> {
     // Anchored on the header: no row means no rollout, and one row with no
     // node means none of its items is on this page.
@@ -425,7 +429,7 @@ pub async fn list_rollout_items(
     .bind(id)
     .bind(phase.map(ItemPhase::as_str))
     .bind(after)
-    .bind(i64::from(limit) + 1)
+    .bind(i64::from(limit.get()) + 1)
     .fetch_all(executor.into_sqlx())
     .await
     .map_err(DbError::from)?;
@@ -448,8 +452,8 @@ pub async fn list_rollout_items(
 
 /// The first `limit` of `rows`, fetched one past a page, and the key of the
 /// last one returned when more follow.
-fn page<T, K>(mut rows: Vec<T>, limit: u32, key: impl Fn(&T) -> K) -> (Vec<T>, Option<K>) {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+fn page<T, K>(mut rows: Vec<T>, limit: NonZeroU32, key: impl Fn(&T) -> K) -> (Vec<T>, Option<K>) {
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     if rows.len() <= limit {
         return (rows, None);
     }
@@ -470,9 +474,4 @@ fn item_phase(stored: &str) -> Result<ItemPhase, DbError> {
             )
             .into()
         })
-}
-
-fn timestamp(value: OffsetDateTime) -> Result<Timestamp, DbError> {
-    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
-        .map_err(|error| sqlx::Error::Decode(Box::new(error)).into())
 }

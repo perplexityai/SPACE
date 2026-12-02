@@ -9,7 +9,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::*;
-use crate::routes::admin::support::parse_if_match_generation;
 use crate::routes::admin::test_fixtures::{
     AdminRouterHarness, TestResult, admin_router_harness, assert_error_contains,
 };
@@ -96,11 +95,10 @@ async fn get(h: &AdminRouterHarness, path: String) -> serde_json::Value {
     body
 }
 
-/// Catches a field dropped or renamed in a view, an `ETag` that isn't the
-/// body's generation as `If-Match` reads it, awaiting promotion outside a
-/// canary with a done target, adoption not read from the control row or read
-/// as "anything adopted", the unfinished filter or an item filter or cursor
-/// not passed through, and two count fields swapped.
+/// Catches a field dropped or renamed in a view, awaiting promotion outside
+/// a canary with a done target, adoption not read from the control row or
+/// read as "anything adopted", the unfinished filter or an item filter or
+/// cursor not passed through, and two count fields swapped.
 #[tokio::test(flavor = "current_thread")]
 async fn each_view_answers_the_stored_progress() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -136,17 +134,6 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
     let status = store::read_rollout(pool, canary)
         .await?
         .ok_or("no rollout")?;
-    let view = rollout_view(&status);
-    let etag = view.headers().clone();
-    let bytes = axum::body::to_bytes(view.into_body(), usize::MAX).await?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let mut if_match = axum::http::HeaderMap::new();
-    if_match.insert(header::IF_MATCH, etag[header::ETAG].clone());
-    assert_eq!(etag[header::ETAG], format!("\"{}\"", status.generation));
-    assert_eq!(
-        parse_if_match_generation(&if_match),
-        Ok(Some(status.generation))
-    );
     let expected = json!({
         "id": canary.0,
         "to_revision_id": status.to_revision_id.0,
@@ -163,7 +150,6 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
         "adopted": false,
         "awaiting_promotion": false,
     });
-    assert_eq!(body, expected);
     assert_eq!(get(&h, path.clone()).await, expected);
 
     sqlx::query(sql!(
@@ -230,15 +216,27 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
     .bind(status.to_revision_id)
     .execute(pool)
     .await?;
-    let item = store::list_rollout_items(pool, canary, Some(ItemPhase::Done), None, 1)
-        .await?
-        .ok_or("no rollout")?
-        .items
-        .remove(0);
+    let done_item = async || -> TestResult<RolloutItem> {
+        let page = store::list_rollout_items(pool, canary, Some(ItemPhase::Done), None, PAGE_SIZE)
+            .await?
+            .ok_or("no rollout")?;
+        Ok(page.items.into_iter().next().ok_or("no done item")?)
+    };
+    let item = done_item().await?;
+    let mut served = get(&h, format!("{path}/items?phase=done")).await;
+    let later = done_item().await?;
+    // Each read floors the age at its own statement time, so the served age
+    // is bounded by the reads around it, not necessarily equal to either.
+    let ages = [&item, &later].map(|item| item.evidence.map(|evidence| evidence.age_seconds));
+    let age = served["items"][0]["evidence"]
+        .as_object_mut()
+        .and_then(|evidence| evidence.remove("age_seconds"))
+        .and_then(|age| age.as_i64());
+    assert!(ages[0] <= age && age <= ages[1], "{age:?} outside {ages:?}");
     let issued_at = item.issued.ok_or("not issued")?.issued_at.to_string();
     let evidence = item.evidence.ok_or("no evidence")?;
     assert_eq!(
-        get(&h, format!("{path}/items?phase=done")).await,
+        served,
         json!({
             "items": [{
                 "node_id": node,
@@ -257,7 +255,6 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
                 "evidence": {
                     "accepted_round": 7,
                     "round_issued_at": evidence.round_issued_at.to_string(),
-                    "age_seconds": evidence.age_seconds,
                     "within_report_window": true,
                 },
             }],
