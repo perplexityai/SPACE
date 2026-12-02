@@ -1,4 +1,4 @@
-//! Sparse file I/O for zero-heavy artifacts.
+//! Sparse file I/O for zero-heavy files.
 //!
 //! The writer preserves the logical byte stream while replacing complete
 //! all-zero blocks with filesystem holes. Callers choose the classification
@@ -17,6 +17,8 @@ use pplx_space_stopwatch::Stopwatch;
 
 pub(crate) mod extent;
 mod reader;
+#[cfg(all(unix, feature = "extent"))]
+pub use extent::{Extent, next_extent};
 pub use reader::SparseFileReader;
 
 const DATA_BUFFER_BYTES: usize = 4 * 1024 * 1024;

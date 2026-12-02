@@ -138,7 +138,9 @@ members = [
     "crates/l10_foundation/connection/admission",
     "crates/l10_foundation/common/grpc/transport",
     "crates/l10_foundation/grpc/lb",
-    "crates/l10_foundation/file/io",
+    "crates/l10_foundation/aes/gcm/stream",
+    "crates/l10_foundation/sparse/file",
+    "crates/l10_foundation/reflink",
     "crates/l10_foundation/nofollow/fs",
     "crates/l10_foundation/root/command",
     "crates/l10_foundation/common/jobs",
@@ -450,7 +452,9 @@ pplx-space-common-cli = { path = "crates/l10_foundation/common/cli" }
 pplx-space-connection-admission = { path = "crates/l10_foundation/connection/admission" }
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }
 pplx-space-grpc-lb = { path = "crates/l10_foundation/grpc/lb" }
-pplx-space-file-io = { path = "crates/l10_foundation/file/io" }
+pplx-space-aes-gcm-stream = { path = "crates/l10_foundation/aes/gcm/stream" }
+pplx-space-sparse-file = { path = "crates/l10_foundation/sparse/file" }
+pplx-space-reflink = { path = "crates/l10_foundation/reflink" }
 pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }

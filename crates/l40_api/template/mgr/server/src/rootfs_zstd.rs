@@ -10,8 +10,8 @@ use pplx_space_artifact_model::{
     TEMPLATE_ROOTFS_FILE, TEMPLATE_ROOTFS_ZSTD_FILE, TEMPLATE_ROOTFS_ZSTD_LEVEL,
 };
 use pplx_space_content_digest::{Digest, DigestParseError, HashAlg};
-use pplx_space_file_io::sparse::SparseFileWriter;
 use pplx_space_page_cache as page_cache;
+use pplx_space_sparse_file::SparseFileWriter;
 use sha2::{Digest as _, Sha256};
 
 use crate::content_hash::ContentHasher;

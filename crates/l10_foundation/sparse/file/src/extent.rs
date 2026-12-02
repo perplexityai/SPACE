@@ -3,8 +3,10 @@
 use std::fs::File;
 use std::io;
 
+/// The extent at a probed offset: `Data` and `Hole` carry its end offset;
+/// `Unsupported` means the filesystem cannot report extents.
 #[derive(Debug)]
-pub(crate) enum Extent {
+pub enum Extent {
     Data(u64),
     Hole(u64),
     Unsupported,
@@ -18,8 +20,8 @@ pub(super) enum Boundary {
 
 /// Probe one extent within an immutable file's logical length. Probing may
 /// move the descriptor cursor, so consumers must use positional data reads.
-#[cfg(all(unix, feature = "reflink"))]
-pub(crate) fn next_extent(file: &File, offset: u64, length: u64) -> io::Result<Extent> {
+#[cfg(all(unix, feature = "extent"))]
+pub fn next_extent(file: &File, offset: u64, length: u64) -> io::Result<Extent> {
     next_extent_with(file, offset, length, &mut seek_boundary)
 }
 

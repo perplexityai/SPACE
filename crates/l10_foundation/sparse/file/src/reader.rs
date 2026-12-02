@@ -7,7 +7,7 @@ use super::extent::{Boundary, Extent, next_extent_with, seek_boundary};
 ///
 /// Unsupported hole seeking falls back to ordinary reads at the current logical
 /// offset. Extent queries require the `sparse-read` feature (also enabled by
-/// `reflink`); without it, reads use the ordinary path. Other I/O errors propagate.
+/// `extent`); without it, reads use the ordinary path. Other I/O errors propagate.
 /// The reader starts at the file cursor but subsequent reads are independent of
 /// it. It uses only the caller's buffer, without collecting an extent map.
 /// Callers must keep the file unchanged for the duration of the read, just as

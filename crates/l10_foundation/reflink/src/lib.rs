@@ -1,12 +1,15 @@
-//! Preserve btrfs NoCoW when preparing an ordinary file copy. This is source
-//! inheritance, not a policy for converting populated or published images.
+//! Reflink copies that preserve btrfs NoCoW and holes, with a sparse byte-copy
+//! fallback. NoCoW is inherited from the source; this is not a policy for
+//! converting populated or published images.
+
+#![cfg(unix)]
 
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::sparse::extent::{Extent, next_extent};
+use pplx_space_sparse_file::{Extent, next_extent};
 
 /// Reject a filesystem that cannot honor an explicit NoCoW request. Callers
 /// may pass a directory descriptor to validate their cache before accepting work.
@@ -82,7 +85,7 @@ pub fn copy_file(source: &Path, destination: &Path) -> io::Result<bool> {
 }
 
 /// Atomically publish only a real reflink. Unsupported cloning is an error;
-/// no byte-copy fallback is allowed on latency-sensitive shadow paths.
+/// no byte-copy fallback is allowed on latency-sensitive paths.
 pub fn reflink_file(source: &Path, destination: &Path) -> io::Result<()> {
     copy_path(source, destination, true).map(|_| ())
 }
