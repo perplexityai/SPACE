@@ -12,9 +12,6 @@ workspace = true
 
 [features]
 default = []
-# The kept (cached, watched) worker connections a Kubernetes pod-channel cache
-# hands out, and the report a slow call on one makes.
-kept-connections = []
 kubernetes = ["dep:pplx-space-grpc-lb", "pplx-space-grpc-lb/k8s"]
 
 [dependencies]

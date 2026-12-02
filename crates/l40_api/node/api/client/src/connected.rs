@@ -1,5 +1,4 @@
-//! Connected clients for a node's node-api (worker, runtime, builder) and the
-//! RPC budgets they share.
+//! Connected clients for a node's node-api (worker, runtime, builder).
 
 use std::time::Duration;
 
@@ -49,13 +48,11 @@ pub struct RuntimeClient {
     /// Set when `channel` is a cached channel that other callers share.
     pub(super) kept: Option<pplx_space_common_grpc::ConnectionWatch>,
     /// Set for a Native data-plane request's client; see [`KeptCallReport`].
-    #[cfg(feature = "kept-connections")]
     pub report: Option<std::sync::Arc<KeptCallReport>>,
 }
 
 /// How long a Native data-plane request may hold its worker client before
 /// [`KeptCallReport`] describes the connection it used.
-#[cfg(feature = "kept-connections")]
 pub const SLOW_KEPT_CALL: Duration = Duration::from_millis(2500);
 
 /// Describes, once the last clone of a Native request's worker client is
@@ -65,7 +62,6 @@ pub const SLOW_KEPT_CALL: Duration = Duration::from_millis(2500);
 /// a connection whose peer went silent ends with it closed (its keepalive
 /// timed out); one that waited on a live connection, behind loss or flow
 /// control, ends with neither.
-#[cfg(feature = "kept-connections")]
 #[derive(Debug)]
 pub struct KeptCallReport {
     pub handed_out: std::time::Instant,
@@ -76,7 +72,6 @@ pub struct KeptCallReport {
     pub watch: pplx_space_common_grpc::ConnectionWatch,
 }
 
-#[cfg(feature = "kept-connections")]
 impl KeptCallReport {
     /// What [`Drop`] reports, if anything: the fields of its event.
     pub fn slow_call(&self) -> Option<SlowKeptCall> {
@@ -95,7 +90,6 @@ impl KeptCallReport {
     }
 }
 
-#[cfg(feature = "kept-connections")]
 #[derive(Debug, PartialEq, Eq)]
 pub struct SlowKeptCall {
     pub(super) held: Duration,
@@ -106,7 +100,6 @@ pub struct SlowKeptCall {
     pub connection_closed: bool,
 }
 
-#[cfg(feature = "kept-connections")]
 impl Drop for KeptCallReport {
     fn drop(&mut self) {
         if let Some(slow) = self.slow_call() {
@@ -132,13 +125,11 @@ impl RuntimeClient {
             channel,
             endpoint: endpoint.into(),
             kept: None,
-            #[cfg(feature = "kept-connections")]
             report: None,
         }
     }
 
     /// A client on a channel a cache keeps while `watch` is open.
-    #[cfg(feature = "kept-connections")]
     pub fn kept(
         channel: Channel,
         endpoint: std::sync::Arc<str>,
@@ -151,7 +142,6 @@ impl RuntimeClient {
     }
 
     /// This kept client, reporting its use as [`KeptCallReport`] describes.
-    #[cfg(feature = "kept-connections")]
     pub fn with_report(mut self, kept: bool, connection_age: Duration, idle: Duration) -> Self {
         if let Some(watch) = &self.kept {
             self.report = Some(std::sync::Arc::new(KeptCallReport {
@@ -220,64 +210,9 @@ pub type RuntimeInternalClient =
 pub type BuilderClient =
     BuilderApiClient<GrpcClientTrace<InterceptedService<Channel, SpaceBearerInterceptor>>>;
 
-/// Per-request node-RPC channel timeout (the tonic `Endpoint::timeout` on
-/// worker/guest channels). This — NOT the ALB — is the binding internal cut
-/// behind the create/restore latency cliff: a slow-but-not-stuck node RPC that
-/// rides up to it is severed by tonic as `Code::Cancelled`, which surfaces as
-/// an opaque HTTP 408 with no sandbox id and no retry semantics. Every API-side
-/// blocking wait must finish, *and* a structured retryable response must flush,
-/// below it. (The ECW ALB idle timeout is far higher — see
-/// [`ALB_IDLE_TIMEOUT_SECS`] — so the ALB is not the binding constraint.)
-///
-/// The 150s timeout leaves a 135s blocking budget after reserving 15s for
-/// completing the response.
-///
-/// The value comes from `rpc-contracts`'s `restore_ownership` module, which
-/// compile-asserts that the restore execution-ownership window outlives it.
-/// The Direct and Kubernetes restore lease claims pass this timeout as their
-/// lease TTL, and other crates derive their own timeouts and windows from the
-/// module, so a future timeout bump reaches every use of it and fails the
-/// build if it would reach the ownership window.
-pub const NODE_RPC_TIMEOUT: Duration =
-    pplx_space_rpc_contracts::restore_ownership::NODE_RPC_TIMEOUT;
-
-pub const NODE_RPC_TIMEOUT_SECS: u64 = NODE_RPC_TIMEOUT.as_secs();
-
 pub(super) const NODE_API_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) const NODE_API_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Headroom below [`NODE_RPC_TIMEOUT`] for the API poll loop / wait wrapper to
-/// detect exhaustion and return a structured, retryable response (carrying the
-/// sandbox id + `Retry-After`) before tonic severs the channel with a bare
-/// `Cancelled` 408.
-pub const BLOCKING_WAIT_MARGIN_SECS: u64 = 15;
-
-/// API-side blocking-wait budget for create/restore/wake/access, held below
-/// [`NODE_RPC_TIMEOUT`] so a slow wait surfaces as a structured retryable
-/// `SubstrateError::Timeout` before the per-request channel timeout fires. The
-/// single budget every blocking lifecycle wait is sized against.
-///
-/// `pub` (not `pub(crate)`) so out-of-crate callers that pass a
-/// `ready_timeout` — e.g. the cluster-controller's node-drain restore —
-/// can report the effective (clamped) per-attempt wait instead of
-/// hand-copying this value into comments and logs.
-pub const NODE_RPC_BLOCKING_BUDGET: Duration =
-    Duration::from_secs(NODE_RPC_TIMEOUT_SECS - BLOCKING_WAIT_MARGIN_SECS);
-
-/// The ECW ALB idle timeout (`idle_timeout.timeout_seconds`), set via the AWS
-/// LB controller annotation on the deployment's Ingress. It is the OUTER
-/// ceiling, far above the node-RPC
-/// timeout — documented here so the hierarchy is explicit and version-checked;
-/// keep it in sync with the Helm values. The static assert pins
-/// `NODE_RPC_TIMEOUT < ALB idle`, so the binding cut can never silently exceed
-/// the gateway.
-pub const ALB_IDLE_TIMEOUT_SECS: u64 = 1800;
-
-const _: () = assert!(
-    NODE_RPC_TIMEOUT_SECS < ALB_IDLE_TIMEOUT_SECS,
-    "node-RPC channel timeout must stay below the ALB idle timeout",
-);
 
 pub fn node_api_endpoint(
     addr: &str,
@@ -392,7 +327,6 @@ pub async fn connect_worker(endpoint: Endpoint) -> Result<RuntimeClient, NodeApi
 
 /// [`connect_worker`] for a channel a cache keeps: the same dial, plus the
 /// watch that closes once the connection it was dialed with ends.
-#[cfg(feature = "kept-connections")]
 pub async fn connect_worker_watched(
     endpoint: Endpoint,
 ) -> Result<(Channel, pplx_space_common_grpc::ConnectionWatch), NodeApiCallError> {
@@ -405,7 +339,6 @@ pub async fn connect_worker_watched(
 
 /// [`connect_worker_watched`] with its first dial retried under
 /// `retry_policy`.
-#[cfg(feature = "kept-connections")]
 pub async fn connect_worker_watched_with(
     endpoint: Endpoint,
     retry_policy: pplx_space_common_grpc::GrpcRetryPolicy,

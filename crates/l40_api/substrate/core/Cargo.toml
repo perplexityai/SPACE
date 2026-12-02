@@ -14,7 +14,7 @@ workspace = true
 default = []
 # The Kubernetes substrate's items: `node_group_placement`, the Kubernetes-only
 # substrate helpers and `wake_trace`'s restore-waiter timing.
-kubernetes = ["dep:k8s-openapi", "dep:pplx-space-node-group-store", "dep:pplx-space-sandbox-pod", "pplx-space-node-api-client/kept-connections"]
+kubernetes = ["dep:k8s-openapi", "dep:pplx-space-node-group-store", "dep:pplx-space-sandbox-pod"]
 # Test-only constructors other crates' tests use, through a dev-dependency.
 test-support = []
 

@@ -5,11 +5,10 @@ use pplx_space_common_grpc::internal_transport::TransportError;
 
 use super::*;
 
-/// The node-api clients' own errors answer with the status, message and
-/// transport source the substrate's errors carried before the clients moved
-/// to `pplx-space-node-api-client`.
+/// A node-api client error answers as a 503 with its message and transport
+/// source; an invalid endpoint as a 500 `SubstrateError::Failed`.
 #[test]
-fn node_api_client_errors_answer_as_the_substrate_errors_did() {
+fn node_api_client_errors_keep_status_message_and_source() {
     let unavailable = ControllerError::from(NodeApiCallError::Unavailable(
         "node-api not reachable: connection refused".to_owned(),
     ));

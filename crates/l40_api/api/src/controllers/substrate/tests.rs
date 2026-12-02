@@ -94,6 +94,24 @@ fn suspend_rpc_aborted_maps_to_conflict_others_to_failed() {
     );
 }
 
+#[test]
+fn blocking_budget_sits_below_node_rpc_timeout_which_sits_below_alb_idle() {
+    // The timeout hierarchy the whole change rests on:
+    //   blocking budget  <  node-RPC channel timeout  <  ALB idle timeout
+    // The budget must finish (and a structured response flush) before tonic
+    // severs the channel; the channel timeout must stay well below the ALB.
+    const { assert!(BLOCKING_WAIT_MARGIN_SECS > 0, "margin must leave headroom") };
+    assert!(
+        NODE_RPC_BLOCKING_BUDGET < NODE_RPC_TIMEOUT,
+        "blocking budget {NODE_RPC_BLOCKING_BUDGET:?} must be below the node-RPC timeout {NODE_RPC_TIMEOUT:?}",
+    );
+    assert_eq!(
+        NODE_RPC_BLOCKING_BUDGET,
+        Duration::from_secs(NODE_RPC_TIMEOUT_SECS - BLOCKING_WAIT_MARGIN_SECS),
+    );
+    const { assert!(NODE_RPC_TIMEOUT_SECS < ALB_IDLE_TIMEOUT_SECS) };
+}
+
 async fn start_local_worker_server()
 -> Result<(SimWorkerHarness, String), Box<dyn std::error::Error + Send + Sync>> {
     // No bearer-token env option requested: the raw client built by

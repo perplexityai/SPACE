@@ -1,28 +1,8 @@
-#[cfg(feature = "kept-connections")]
 use std::time::Instant;
 
-#[cfg(feature = "kept-connections")]
 use pplx_space_common_grpc::ConnectionWatch;
 
 use super::*;
-
-#[test]
-fn blocking_budget_sits_below_node_rpc_timeout_which_sits_below_alb_idle() {
-    // The timeout hierarchy the whole change rests on:
-    //   blocking budget  <  node-RPC channel timeout  <  ALB idle timeout
-    // The budget must finish (and a structured response flush) before tonic
-    // severs the channel; the channel timeout must stay well below the ALB.
-    const { assert!(BLOCKING_WAIT_MARGIN_SECS > 0, "margin must leave headroom") };
-    assert!(
-        NODE_RPC_BLOCKING_BUDGET < NODE_RPC_TIMEOUT,
-        "blocking budget {NODE_RPC_BLOCKING_BUDGET:?} must be below the node-RPC timeout {NODE_RPC_TIMEOUT:?}",
-    );
-    assert_eq!(
-        NODE_RPC_BLOCKING_BUDGET,
-        Duration::from_secs(NODE_RPC_TIMEOUT_SECS - BLOCKING_WAIT_MARGIN_SECS),
-    );
-    const { assert!(NODE_RPC_TIMEOUT_SECS < ALB_IDLE_TIMEOUT_SECS) };
-}
 
 #[test]
 fn node_api_endpoint_is_scheme_aware() {
@@ -51,7 +31,6 @@ fn node_api_endpoint_is_scheme_aware() {
     assert_eq!(https.uri().scheme_str(), Some("https"));
 }
 
-#[cfg(feature = "kept-connections")]
 #[test]
 fn a_native_client_describes_its_connection_only_after_a_long_hold() {
     let watch = ConnectionWatch::default();
