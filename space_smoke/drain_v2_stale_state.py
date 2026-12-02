@@ -8,6 +8,9 @@ decision, and judge that decision:
   pinned sandbox has no copy anywhere, which holds it until the sandbox is
   deleted; and the terminate, the drained phase, the node-record delete and
   the admin holds read don't read more rows as there are more of them;
+- a finished sandbox the catalog doesn't hold as ready and live, under the
+  node's own artifact id, holds it, and so does a capture newer than the
+  control plane's marker;
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at
@@ -28,22 +31,36 @@ from __future__ import annotations
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import DrainV2StaleStateControl
 from space_smoke.drain_v2 import (
+    STALL_ERROR_PREFIX,
     STATUS_DISPATCHED_FIELD,
+    STATUS_FENCE_FIELD,
     TICK_SECONDS,
     DrainV2Assertions,
 )
-from space_smoke.runtime import ResourceScope
+from space_smoke.runtime import Compensation, InconclusiveSmoke, ResourceScope
 from space_smoke.stale_state_seed import MEASURED_TABLES, SeedOwner, StaleStateSeed
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import CommandSandboxFixture
 
+# Kind evicts a worker's copy of a suspended sandbox two minutes after it was
+# last used once a ready remote copy exists (`sandboxEviction.minIdleSecs` in
+# the sandbox-manager chart), sealed or not. A scenario whose seeded shape is
+# the worker's own copy lengthens that floor for itself (`eviction_held`),
+# or the drain would finish because the copy went, not by its rule.
+EVICTION_MIN_IDLE_ENV = "SPACE_SBX_EVICT_MIN_IDLE_SECS"
+EVICTION_HELD_SECONDS = "86400"
+SANDBOX_MANAGER_ENV_VALUES: dict[str, re.Pattern[str]] = {
+    EVICTION_MIN_IDLE_ENV: re.compile(r"[1-9][0-9]{1,5}"),
+}
+SANDBOX_MANAGER_ENV_KEYS: tuple[str, ...] = tuple(SANDBOX_MANAGER_ENV_VALUES)
 # What the control plane's row of a sandbox the terminated worker pinned
 # records once the node's row is gone, before anything wakes it. `cleared`
 # is main's: the terminate's release takes every durable suspended row off
@@ -68,6 +85,14 @@ TERMINATE_REFUSED_PREFIX = "terminate refused"
 # dispatch, with margin. A fence transaction that reads every pin row by
 # row is what this bounds at scale, so it is not stretched for one.
 TERMINATE_DECISION_SECONDS = 180
+# A hold is watched for at least this long: several controller ticks.
+HOLD_WATCH_SECONDS = 12 * TICK_SECONDS
+# A hold must survive at least this many `:terminate` attempts.
+HOLD_TERMINATE_ATTEMPTS = 2
+# The stall bound a run that watches a hold scopes to the controller
+# (`v2_controller(stall_bound=...)`): a held drain evacuates nothing, and
+# past Kind's 180 s the stall mark would end the watch inconclusive.
+HOLD_STALL_BOUND_SECONDS = 900
 # How long an idle window lasts, and how long the drained phase is watched
 # per seeded size: six controller ticks.
 MEASURE_WINDOW_SECONDS = 6 * TICK_SECONDS
@@ -86,6 +111,22 @@ READS_SHARE_OF_SEEDED = 0.05
 
 
 _UUID_IN_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def reason_category(reason: str) -> str:
+    """A pending entry's reason, as a category: its wording is display text,
+    so only what it is about is read, never how it says it."""
+
+    text = reason.lower()
+    for category, words in (
+        ("upload", ("upload", "remote", "backup")),
+        ("publication", ("publish", "publication", "adopt")),
+        ("restore", ("restor",)),
+        ("transition", ("suspending", "settle", "transition")),
+    ):
+        if any(word in text for word in words):
+            return category
+    return "other" if text else "none"
 
 
 @dataclass(frozen=True)
@@ -432,6 +473,165 @@ class StaleState:
 
     # --- holds ----------------------------------------------------------------------
 
+    def _named(self, sandbox_id: str, artifact_id: str | None) -> dict[str, Any]:
+        """Where the stored report, the node's full one, names the sandbox:
+        evacuated with its artifact, among the evacuations not recorded, or
+        pending, with the pending entry's wait and whether its reason says
+        anything. `drain_last_error` lists only the first few sandboxes, so
+        it is never read for the name."""
+
+        bare = self._drain.bare_id(sandbox_id)
+        stored = self._drain.stored_report()
+        evacuated = [
+            entry for entry in stored.get("evacuated") or []
+            if isinstance(entry, Mapping) and str(entry.get("sandbox_id")) == bare
+        ]
+        pending = [
+            entry for entry in stored.get("pending") or []
+            if isinstance(entry, Mapping) and str(entry.get("sandbox_id")) == bare
+        ]
+        return {
+            "evacuated_with_artifact": any(
+                artifact_id is None or str(entry.get("artifact_id")) == artifact_id for entry in evacuated
+            ) and bool(evacuated),
+            "unrecorded": any(
+                isinstance(entry, Mapping) and str(entry.get("sandbox_id")) == bare
+                for entry in stored.get("unrecorded") or []
+            ),
+            "pending": bool(pending),
+            "pending_wait": [str(entry.get("wait")) for entry in pending],
+            "pending_reason_given": all(str(entry.get("reason") or "").strip() for entry in pending),
+        }
+
+    def expect_holds(
+        self,
+        sandbox_id: str,
+        *,
+        artifact_id: str | None,
+        listed: str,
+        shape: Callable[[], str | None],
+        others: Sequence[str] = (),
+        watch_seconds: float = HOLD_WATCH_SECONDS,
+        attempts: int = HOLD_TERMINATE_ATTEMPTS,
+        pending_wait: str | None = None,
+        observe: Callable[[], Mapping[str, Any]] | None = None,
+        allow_stall: bool = False,
+    ) -> dict[str, Any]:
+        """The drain holds the node for the seeded sandbox: across
+        `watch_seconds` and at least `attempts` `:terminate`s, nothing fences
+        or dispatches a termination and the node's row stays. Each read must
+        show the hold for the stated reason in the stored report, the node's
+        full one: it lists the sandbox `listed` (`evacuated`, with
+        `artifact_id`, among the evacuations not recorded; or `pending`, its
+        reason given, and with `pending_wait` its wait, the category of what
+        it waits on). Once a `:terminate` was accepted and the node is back in
+        `drained`, `drain_last_error` must be non-empty and start with the
+        terminate's refusal; its wording, and which sandboxes it lists, are
+        not read. With `allow_stall`, a watch longer than any stall bound a
+        run can scope records when the drain was marked stalled, which
+        changes nothing else, instead of ending inconclusive. `shape` re-reads the
+        seeded state and says how it changed, if it did; a repaired shape, a
+        stall, a node-wide blocker or a pending sandbox outside `others` ends
+        the run inconclusive. Returns what was seen."""
+
+        drain = self._drain
+        bare = drain.bare_id(sandbox_id)
+        allowed = {bare, *(drain.bare_id(other) for other in others)}
+        until = time.monotonic() + watch_seconds
+        answers: list[dict[str, Any]] = []
+        reads = 0
+        last_attempt = 0.0
+        accepted = False
+        stalled_at: int | None = None
+        samples: list[dict[str, Any]] = []
+        while True:
+            status = drain.status()
+            phase = drain.drain_phase()
+            error = drain.last_error() or ""
+            self._fixture.verify(
+                status.get(STATUS_FENCE_FIELD) is None
+                and status.get(STATUS_DISPATCHED_FIELD) is None
+                and self._control.node_row_exists(drain.node_id),
+                "the drain fenced or terminated a node that still holds the seeded sandbox's state",
+                sandbox_id=bare,
+                drain_phase=phase,
+                drain_last_error=error,
+                fence=status.get(STATUS_FENCE_FIELD),
+                dispatched_at=status.get(STATUS_DISPATCHED_FIELD),
+            )
+            changed = shape()
+            if changed is not None:
+                raise InconclusiveSmoke(f"the seeded shape changed before the decision: {changed}")
+            stored = drain.stored_report()
+            if error.startswith(STALL_ERROR_PREFIX):
+                if not allow_stall:
+                    raise InconclusiveSmoke(f"the drain stalled while it was watched holding: {error}")
+                stalled_at = stalled_at if stalled_at is not None else round(time.monotonic() - (until - watch_seconds))
+            if stored.get("blocked"):
+                raise InconclusiveSmoke(
+                    f"a node-wide blocker held the drain, not the seeded sandbox: {stored['blocked']}"
+                )
+            strangers = sorted(
+                str(entry.get("sandbox_id")) for entry in stored.get("pending") or []
+                if isinstance(entry, Mapping) and str(entry.get("sandbox_id")) not in allowed
+            )
+            if strangers:
+                raise InconclusiveSmoke(f"sandboxes outside the run are pending on the node: {strangers}")
+            named = self._named(bare, artifact_id)
+            by_report = (
+                named["evacuated_with_artifact"] and named["unrecorded"]
+                if listed == "evacuated"
+                else named["pending"]
+                and named["pending_reason_given"]
+                and (pending_wait is None or set(named["pending_wait"]) == {pending_wait})
+            )
+            self._fixture.verify(
+                by_report,
+                "the drain holds the node, but its report doesn't name the seeded sandbox for it",
+                sandbox_id=bare,
+                artifact_id=artifact_id,
+                listed=listed,
+                pending_wait=pending_wait,
+                named=named,
+                drain_phase=phase,
+                drain_last_error=error,
+                stored_report=stored,
+            )
+            if accepted and phase == "drained":
+                self._fixture.verify(
+                    error.startswith(TERMINATE_REFUSED_PREFIX),
+                    "a :terminate the drain refused left no refusal in drain_last_error",
+                    sandbox_id=bare,
+                    drain_last_error=error,
+                    terminate_answers=answers,
+                )
+            reads += 1
+            pending_entry = next(
+                (entry for entry in stored.get("pending") or [] if str(entry.get("sandbox_id")) == bare), None
+            )
+            samples.append({
+                "at": round(time.monotonic() - (until - watch_seconds)),
+                "drain_phase": phase,
+                "wait": pending_entry and pending_entry.get("wait"),
+                "reason_category": reason_category(str((pending_entry or {}).get("reason") or "")),
+                **(dict(observe()) if observe is not None else {}),
+            })
+            now = time.monotonic()
+            if now - last_attempt >= 2 * TICK_SECONDS and len(answers) < attempts + 2:
+                code = drain.terminate_status()
+                answers.append({"status": code, "phase": phase, "at": round(now - (until - watch_seconds))})
+                accepted = accepted or code in (200, 202)
+                last_attempt = now
+            if now >= until and len(answers) >= attempts:
+                break
+            self._fixture.wait(TICK_SECONDS)
+        seen = {
+            "reads": reads, "terminate_answers": answers, "last_error": drain.last_error(), "samples": samples,
+            "stalled_at": stalled_at,
+        }
+        self._fixture.record(f"held_{bare}", seen)
+        return seen
+
     # --- checks judged together -------------------------------------------------
 
     def check(self, name: str, passed: bool, failure: str, **evidence: Any) -> bool:
@@ -466,11 +666,91 @@ class StaleState:
 
     # --- one sandbox's catalog and the fence ------------------------------------
 
+    def defer_catalog_restore(self, sandbox_id: str, saved: Mapping[str, Any]) -> Compensation:
+        """Arm the put-back of what `StaleStateSeed.save_catalog` saved,
+        unless the sandbox's row is gone by then."""
+
+        bare = self._drain.bare_id(sandbox_id)
+
+        def restore() -> None:
+            # A sandbox the run deleted has no rows left to put back.
+            if bare in self._drain.placements([bare]):
+                self._seed.restore_catalog(bare, saved)
+
+        return self._scope.defer(f"put the catalog rows of {bare} back", restore, critical=True)
+
+    def fenced(self) -> bool:
+        """Whether the drain fenced the worker's instance for termination."""
+
+        return self._drain.status().get(STATUS_FENCE_FIELD) is not None
+
     # --- a failed restore's remnant ----------------------------------------------
+
+    @contextmanager
+    def sandbox_manager_env(self, overrides: Mapping[str, str | None]) -> Iterator[None]:
+        """Run the body with `overrides` (a `None` unsets) on the worker
+        sandbox-manager DaemonSet, under its mutation Lease; its rollout
+        restarts sandbox-manager, so a scenario scopes it before seeding
+        anything. The standing values go back after."""
+
+        release = self._control.acquire_sandbox_manager_mutation()
+        lease = self._scope.defer("release the sandbox-manager mutation lease", release)
+        standing = self._control.sandbox_manager_env(list(overrides))
+        self._fixture.record("standing_sandbox_manager_env", standing)
+        restore = self._scope.defer(
+            "put the standing sandbox-manager env back",
+            lambda: self._control.set_sandbox_manager_env(standing),
+            critical=True,
+        )
+        try:
+            self._control.set_sandbox_manager_env(overrides)
+            read = self._control.sandbox_manager_env(list(overrides))
+            pods = self._control.sandbox_manager_pod_env(list(overrides))
+            self._fixture.record("sandbox_manager_env_in_effect", {"daemonset": read, "pods": pods})
+            self._fixture.verify(
+                read == dict(overrides)
+                and bool(pods)
+                and all(values == dict(overrides) for values in pods.values()),
+                "the sandbox-manager DaemonSet or its running pods don't have the overrides",
+                read=read,
+                pods=pods,
+                overrides=dict(overrides),
+            )
+            yield
+        finally:
+            restore.release()
+            lease.release()
+
+    def eviction_held(self) -> AbstractContextManager[None]:
+        """Kind's eviction of idle backed-up copies held off for the body."""
+
+        return self.sandbox_manager_env({EVICTION_MIN_IDLE_ENV: EVICTION_HELD_SECONDS})
 
     # --- abandoned-restore retirement -----------------------------------------------
 
     # --- the node's artifact bookkeeping -------------------------------------------
+
+    def durable_capture_kept(self, resident: Any) -> tuple[str, str]:
+        """Suspend a resident of the drained worker until durable; the worker
+        keeps its row `suspended`, pinning the capture, and its artifact
+        row. Its bare id and the capture's artifact id."""
+
+        drain = self._drain
+        bare = drain.bare_id(resident.sandbox_id)
+        resident.suspend()
+        drain.expect_durable(bare, timeout=180)
+        artifact = drain.ready_snapshots(bare)[-1].artifact_id
+        pin = self._seed.node_pin(drain.node_name, bare)
+        kept = self._seed.node_artifact_row(drain.node_name, artifact)
+        self._fixture.record(
+            f"capture_{bare}", {"artifact": artifact, "node_pin": pin and pin.__dict__, "kept": kept and kept.values}
+        )
+        self._fixture.verify(
+            pin is not None and pin.state == "suspended" and pin.artifact_id == artifact and kept is not None,
+            "the worker does not keep the suspended resident pinning its capture with its artifact row",
+            node_pin=pin and pin.__dict__,
+        )
+        return bare, artifact
 
     # --- local-only captures --------------------------------------------------------
 

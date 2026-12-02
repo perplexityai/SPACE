@@ -3295,6 +3295,18 @@ class DrainV2Assertions:
         self._fixture.verify(status in (200, 202), ":terminate of a drained v2 node was refused", status=status)
         return labels, provider_id, replacement
 
+    def finish_fenced_terminate(self, *, timeout: float = 600) -> None:
+        """A drain that fenced the worker when a run said it must not: play
+        the cloud's part to the end (`finish_terminate`), so the worker comes
+        back as a same-name replacement and the bench is whole again. Judges
+        nothing; the run's own check already failed."""
+
+        labels = self._control.kind_node_labels(self.node_name)
+        provider_id, replacement = fake_provider_id()
+        started = time.monotonic()
+        self.wait_for_dispatch()
+        self.finish_terminate(labels, provider_id, replacement, started=started, timeout=timeout)
+
     def finish_terminate(
         self,
         labels: Mapping[str, str],

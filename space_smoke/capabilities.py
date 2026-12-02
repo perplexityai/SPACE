@@ -2441,6 +2441,26 @@ class DrainV2StaleStateControl(DrainV2Control, Protocol):
         """One admin `:force-delete` of the sandbox, answered as it came."""
         ...
 
+    def acquire_sandbox_manager_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible worker sandbox-manager DaemonSet Lease; returns its release."""
+        ...
+
+    def sandbox_manager_env(self, keys: Sequence[str]) -> dict[str, str | None]:
+        """The literal value of each key on the worker sandbox-manager
+        DaemonSet, None if unset."""
+        ...
+
+    def sandbox_manager_pod_env(self, keys: Sequence[str]) -> dict[str, dict[str, str | None]]:
+        """Each key as each running worker sandbox-manager pod has it, by pod."""
+        ...
+
+    def set_sandbox_manager_env(self, overrides: Mapping[str, str | None]) -> None:
+        """Set (None: unset) each key on the worker sandbox-manager DaemonSet
+        under the caller's Lease and await its rollout; refuses keys off the
+        scenarios' list."""
+        ...
+
+
 @dataclass(frozen=True)
 class StoppedResidency:
     """The `sandboxes` columns a stopped-resident evacuation moves.

@@ -46,10 +46,12 @@ The drain v2 stale-state smokes' stale records are one more, and only
 `stale_state_seed()` behind `_require_isolated_kind`, writes them. In Postgres:
 a synthetic `organizations` and `users` row; run-tagged clones of a real
 `sandboxes` row with their `snapshots`, `snapshot_storage_locations` (a URI
-nothing serves) and `sandbox_k8s_executions` (a pod name no pod has) rows; and
-an active execution put back after pod tracking retired a real sandbox's last
-one. In a worker's sandbox-manager SQLite database: one `sandboxes` row
-deleted with its bytes kept.
+nothing serves) and `sandbox_k8s_executions` (a pod name no pod has) rows; and,
+for one named sandbox, its own `snapshots` and storage-location rows and its
+pin and placement columns, saved first and put back, or an active execution put
+back after pod tracking retired its last one. In a worker's
+sandbox-manager SQLite database: one `sandboxes` row deleted with its bytes
+kept.
 
 ## Harness invariants
 

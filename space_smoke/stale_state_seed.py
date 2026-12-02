@@ -21,6 +21,9 @@ it writes, and nothing else:
   clone of its active `sandbox_k8s_executions` row under a pod name no pod
   has; and an active execution put back on a real sandbox whose last one
   pod tracking retired.
+- Postgres: for one named sandbox, its snapshot rows, its storage location's
+  `orphaned_at`, and its pin and placement columns, saved first and put
+  back after.
 - A worker's sandbox-manager SQLite database: one `sandboxes` row deleted,
   its bytes, artifact rows and jobs kept.
 
@@ -34,7 +37,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -301,6 +304,83 @@ SELECT relname, COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0)
   FROM pg_stat_user_tables WHERE relname IN ({tables});
 """
 
+# One sandbox's catalog rows, whole, so a break can be put back exactly.
+_SAVE_CATALOG_SQL = """\
+SELECT jsonb_build_object(
+  'sandbox', (SELECT to_jsonb(s) FROM sandboxes s WHERE s.id = '{sandbox_id}'),
+  'snapshots', COALESCE((SELECT jsonb_agg(to_jsonb(sn)) FROM snapshots sn
+                          WHERE sn.sandbox_id = '{sandbox_id}'), '[]'::jsonb),
+  'locations', COALESCE((SELECT jsonb_agg(to_jsonb(l)) FROM snapshot_storage_locations l
+                          JOIN snapshots sn ON sn.id = l.snapshot_id
+                         WHERE sn.sandbox_id = '{sandbox_id}'), '[]'::jsonb)
+)::text;
+"""
+
+# Put back what `_SAVE_CATALOG_SQL` saved: every snapshot and location row
+# of the sandbox as saved, and its pin and placement columns.
+_RESTORE_CATALOG_SQL = """\
+BEGIN;
+DELETE FROM snapshot_storage_locations l USING snapshots sn
+ WHERE l.snapshot_id = sn.id AND sn.sandbox_id = '{sandbox_id}';
+DELETE FROM snapshots WHERE sandbox_id = '{sandbox_id}';
+INSERT INTO snapshots SELECT * FROM jsonb_populate_recordset(NULL::snapshots, $seed${snapshots}$seed$::jsonb);
+INSERT INTO snapshot_storage_locations
+SELECT * FROM jsonb_populate_recordset(NULL::snapshot_storage_locations, $seed${locations}$seed$::jsonb);
+UPDATE sandboxes s SET
+  current_local_artifact_id = r.current_local_artifact_id,
+  current_local_artifact_kind = r.current_local_artifact_kind,
+  current_local_artifact_origin = r.current_local_artifact_origin,
+  active_node_id = r.active_node_id, target_node_id = r.target_node_id,
+  placement = r.placement, placement_changed_at = r.placement_changed_at
+  FROM jsonb_populate_record(NULL::sandboxes, $seed${sandbox}$seed$::jsonb) r
+ WHERE s.id = '{sandbox_id}';
+COMMIT;
+"""
+
+# The catalog breaks a state 3 round applies to the snapshot of artifact
+# `{artifact}`, one at a time.
+CATALOG_BREAKS: dict[str, str] = {
+    # (a) The catalog holds no row of the artifact.
+    "no_row": """\
+DELETE FROM snapshot_storage_locations l USING snapshots sn
+ WHERE l.snapshot_id = sn.id AND sn.sandbox_id = '{sandbox_id}' AND sn.local_artifact_id = '{artifact}';
+DELETE FROM snapshots WHERE sandbox_id = '{sandbox_id}' AND local_artifact_id = '{artifact}';
+""",
+    # (b) Its row is `failed`.
+    "failed_row": """\
+UPDATE snapshots SET state = 'failed'
+ WHERE sandbox_id = '{sandbox_id}' AND local_artifact_id = '{artifact}';
+""",
+    # (c1) The ready row is of another artifact; the sandbox row still pins
+    # the node's.
+    "other_artifact": """\
+UPDATE snapshots SET local_artifact_id = '{other}'
+ WHERE sandbox_id = '{sandbox_id}' AND local_artifact_id = '{artifact}';
+""",
+    # (c2) The ready row is of another artifact, and the sandbox row pins
+    # that one: the control plane knows an older capture than the node's.
+    "other_artifact_pinned": """\
+UPDATE snapshots SET local_artifact_id = '{other}'
+ WHERE sandbox_id = '{sandbox_id}' AND local_artifact_id = '{artifact}';
+UPDATE sandboxes SET current_local_artifact_id = '{other}' WHERE id = '{sandbox_id}';
+""",
+    # (d) The ready row is intact; its storage location is orphaned.
+    "orphaned_location": """\
+UPDATE snapshot_storage_locations l SET orphaned_at = now() FROM snapshots sn
+ WHERE l.snapshot_id = sn.id AND sn.sandbox_id = '{sandbox_id}' AND sn.local_artifact_id = '{artifact}';
+""",
+}
+
+# The control-plane row of a sandbox that moved while its marker lags:
+# placed on `{node_id}`, its marker back on `{artifact}`, its lifecycle kept.
+_LAGGING_MARKER_SQL = """\
+UPDATE sandboxes
+   SET active_node_id = '{node_id}', target_node_id = '{node_id}',
+       current_local_artifact_id = '{artifact}', current_local_artifact_kind = 'full',
+       current_local_artifact_origin = 'suspend'
+ WHERE id = '{sandbox_id}';
+"""
+
 # The control-plane row's placement as `control_row` reads it.
 _CONTROL_ROW_SQL = """\
 SELECT lifecycle, COALESCE(active_node_id::text, ''), COALESCE(target_node_id::text, ''),
@@ -345,6 +425,15 @@ finally:
 print(json.dumps({'rows': rows, 'changed': changed}))
 """
 
+_NODE_ARTIFACT_ROW_SQL = (
+    "SELECT local_artifact_id, sandbox_id, artifact_kind, artifact_origin, local_path,"
+    " created_at, last_touched_at, backup_completed_at, state, snapshot_name"
+    " FROM local_artifacts WHERE local_artifact_id = ?"
+)
+_NODE_ARTIFACT_COLUMNS = (
+    "local_artifact_id", "sandbox_id", "artifact_kind", "artifact_origin", "local_path",
+    "created_at", "last_touched_at", "backup_completed_at", "state", "snapshot_name",
+)
 _NODE_PIN_SQL = (
     "SELECT state, current_local_artifact_id, current_local_artifact_kind,"
     " current_local_artifact_origin FROM sandboxes WHERE id = ?"
@@ -354,6 +443,29 @@ _NODE_ROW_SQL = (
     " FROM sandboxes WHERE id = ?"
 )
 _NODE_DELETE_SANDBOX_ROW_SQL = "DELETE FROM sandboxes WHERE id = ?"
+@dataclass(frozen=True)
+class NodeArtifactRow:
+    """One `local_artifacts` row of a worker's sandbox-manager, as saved."""
+
+    values: tuple[Any, ...]
+
+    @property
+    def local_path(self) -> str:
+        return str(self.values[_NODE_ARTIFACT_COLUMNS.index("local_path")])
+
+    @property
+    def artifact_id(self) -> str:
+        return str(self.values[_NODE_ARTIFACT_COLUMNS.index("local_artifact_id")])
+
+    @property
+    def state(self) -> str:
+        return str(self.values[_NODE_ARTIFACT_COLUMNS.index("state")])
+
+    @property
+    def backup_completed(self) -> bool:
+        return self.values[_NODE_ARTIFACT_COLUMNS.index("backup_completed_at")] is not None
+
+
 @dataclass(frozen=True)
 class NodePin:
     """A worker's sandbox row's lifecycle and pin."""
@@ -604,6 +716,59 @@ class StaleStateSeed:
 
     # --- one sandbox's catalog --------------------------------------------------
 
+    def save_catalog(self, sandbox_id: str) -> dict[str, Any]:
+        out = self._psql(
+            _SAVE_CATALOG_SQL.format(sandbox_id=_uuid(sandbox_id)), "save a sandbox's catalog rows"
+        )
+        saved = json.loads(_last_row(out)[0])
+        if not isinstance(saved, dict) or saved.get("sandbox") is None:
+            raise RuntimeError(f"sandbox {sandbox_id} has no row to save")
+        return saved
+
+    def restore_catalog(self, sandbox_id: str, saved: Mapping[str, Any]) -> None:
+        self._psql(self._restore_sql(sandbox_id, saved), "put a sandbox's catalog rows back")
+
+    @staticmethod
+    def _restore_sql(sandbox_id: str, saved: Mapping[str, Any]) -> str:
+        payload = {key: json.dumps(saved[key]) for key in ("sandbox", "snapshots", "locations")}
+        if any("$seed$" in value for value in payload.values()):
+            raise ValueError("refusing a saved catalog that holds the quoting marker")
+        return _RESTORE_CATALOG_SQL.format(sandbox_id=_uuid(sandbox_id), **payload)
+
+    def break_catalog(
+        self,
+        sandbox_id: str,
+        artifact_id: str,
+        variant: str,
+        *,
+        restore_first: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Apply one `CATALOG_BREAKS` variant to the snapshot of `artifact_id`;
+        the other artifact id it wrote, if any. With `restore_first`, what
+        `save_catalog` saved goes back in the same transaction, so a reader
+        never sees the catalog whole between one break and the next."""
+
+        template = CATALOG_BREAKS[variant]
+        other = str(uuid.uuid4())
+        statement = template.format(
+            sandbox_id=_uuid(sandbox_id), artifact=_uuid(artifact_id), other=other
+        )
+        if restore_first is not None:
+            restore = self._restore_sql(sandbox_id, restore_first)
+            statement = restore.removesuffix("COMMIT;\n") + statement + "COMMIT;\n"
+        self._psql(statement, f"break the catalog ({variant})")
+        return other if "{other}" in template else None
+
+    def set_lagging_marker(self, sandbox_id: str, node_id: str, artifact_id: str) -> None:
+        """The sandbox's row pinned to `node_id` with its marker on `artifact_id`."""
+
+        self._psql(
+            _LAGGING_MARKER_SQL.format(
+                sandbox_id=_uuid(sandbox_id), node_id=_uuid(node_id), artifact=_uuid(artifact_id)
+            ),
+            "set a lagging marker",
+        )
+
     def control_row(self, sandbox_id: str) -> dict[str, str | None]:
         """The control-plane row's lifecycle, `active_node_id`,
         `target_node_id`, marker (`current_local_artifact_id`),
@@ -647,6 +812,10 @@ class StaleStateSeed:
         )
         return json.loads(out.strip().splitlines()[-1])
 
+    def node_artifact_row(self, node_name: str, artifact_id: str) -> NodeArtifactRow | None:
+        rows = self._node_sql(node_name, "read", _NODE_ARTIFACT_ROW_SQL, [_uuid(artifact_id)])["rows"]
+        return NodeArtifactRow(tuple(rows[0])) if rows else None
+
     def node_pin(self, node_name: str, sandbox_id: str) -> NodePin | None:
         rows = self._node_sql(node_name, "read", _NODE_PIN_SQL, [_uuid(sandbox_id)])["rows"]
         return NodePin(*rows[0]) if rows else None
@@ -674,6 +843,13 @@ class StaleStateSeed:
         if changed < 1:
             raise RuntimeError(f"deleting {node_name}'s row of {sandbox_id} changed {changed} rows")
         return saved
+
+    def node_path_exists(self, node_name: str, path: str) -> bool:
+        out = self._executor.node_python(
+            node_name, "import os, sys; print(os.path.exists(sys.argv[1]))", path
+        )
+        return out.strip().endswith("True")
+
 
 def _last_row(out: str) -> list[str]:
     lines = [line for line in out.splitlines() if line.strip()]

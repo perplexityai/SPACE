@@ -122,6 +122,7 @@ from space_smoke.capabilities import (
     WarmPoolSelection,
 )
 from space_smoke.credmgr_socket import exchange_token, relay_argv
+from space_smoke.drain_v2_stale_state import SANDBOX_MANAGER_ENV_KEYS, SANDBOX_MANAGER_ENV_VALUES
 from space_smoke.stale_state_seed import StaleStateSeed
 from space_smoke.drain_v2 import (
     DRAIN_HOLD_FIELD,
@@ -1027,6 +1028,7 @@ NODE_API = "node-api"
 # unanswered-template scenario may set on it, read once at start
 # (`unanswered_template_evict_after` in node-ctl's facets/unanswered_templates.rs).
 WORKER_NODE_CTL_DAEMONSET = f"space-{NODE_CTL}"
+WORKER_SANDBOX_MANAGER_DAEMONSET = f"space-{NODE_SANDBOX_MANAGER}"
 UNANSWERED_TEMPLATE_EVICT_AFTER_ENV = "SPACE_NODECTL_UNANSWERED_TEMPLATE_EVICT_AFTER_SECS"
 UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
 # The node-manager DaemonSets (worker and builder), on which the
@@ -1765,6 +1767,12 @@ class AdminReapIncomplete(SmokeConfigurationError):
         self.pending = list(pending)
 
 
+def _validate_sandbox_manager_keys(keys: Sequence[str]) -> None:
+    unknown = sorted(set(keys) - set(SANDBOX_MANAGER_ENV_KEYS))
+    if unknown:
+        raise ValueError(f"refusing sandbox-manager env keys {unknown}")
+
+
 class _KindSeedExecutor:
     """What `StaleStateSeed` writes through: the stack's Postgres and the
     Kind node container's `python3`, which has stdlib `sqlite3` and shares
@@ -1803,6 +1811,7 @@ class KindHarness:
         self._redis_fault_clear_ready: bool = False
         self._drain_gate_lease_ownership: _LeaseOwnership | None = None
         self._node_ctl_lease_ownership: _LeaseOwnership | None = None
+        self._sandbox_manager_lease_ownership: _LeaseOwnership | None = None
         self._node_manager_lease_ownership: _LeaseOwnership | None = None
         # The public API autoscaler's bounds before `scale_public_api` pinned
         # them: (name, uid, minReplicas, maxReplicas).
@@ -7493,6 +7502,77 @@ ON CONFLICT (key_hash) DO NOTHING;
         if not isinstance(holds, dict):
             raise RuntimeError("the admin holds response was not an object")
         return holds
+
+    def acquire_sandbox_manager_mutation(self) -> Callable[[], None]:
+        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        ownership = self._acquire_named_mutation_lease(
+            f"space-smoke-sandbox-manager-{context_hash}", "worker sandbox-manager DaemonSet mutation"
+        )
+        self._sandbox_manager_lease_ownership = ownership
+
+        def release() -> None:
+            self._release_lease(ownership)
+            if self._sandbox_manager_lease_ownership is ownership:
+                self._sandbox_manager_lease_ownership = None
+
+        return release
+
+    def sandbox_manager_env(self, keys: Sequence[str]) -> dict[str, str | None]:
+        _validate_sandbox_manager_keys(keys)
+        return {
+            key: self._daemonset_env_literal(WORKER_SANDBOX_MANAGER_DAEMONSET, NODE_SANDBOX_MANAGER, key)
+            for key in keys
+        }
+
+    def sandbox_manager_pod_env(self, keys: Sequence[str]) -> dict[str, dict[str, str | None]]:
+        _validate_sandbox_manager_keys(keys)
+        selector = json.loads(
+            _require_ok(
+                self.kubectl(
+                    "get", "daemonset", WORKER_SANDBOX_MANAGER_DAEMONSET,
+                    "-o", "jsonpath={.spec.selector.matchLabels}", timeout=15,
+                ),
+                "read the worker sandbox-manager selector",
+            )
+            or "{}"
+        )
+        labels = ",".join(f"{k}={v}" for k, v in selector.items())
+        pods = json.loads(
+            _require_ok(
+                self.kubectl("get", "pods", "-l", labels, "-o", "json", timeout=15),
+                "list the worker sandbox-manager pods",
+            )
+            or "{}"
+        ).get("items", [])
+        owned = [
+            pod for pod in pods
+            if any(ref.get("name") == WORKER_SANDBOX_MANAGER_DAEMONSET for ref in (pod.get("metadata") or {}).get("ownerReferences") or [])
+            and (pod.get("status") or {}).get("phase") == "Running"
+            and not (pod.get("metadata") or {}).get("deletionTimestamp")
+        ]
+        out: dict[str, dict[str, str | None]] = {}
+        for pod in owned:
+            container = next(
+                (c for c in (pod.get("spec") or {}).get("containers") or [] if c.get("name") == NODE_SANDBOX_MANAGER),
+                {},
+            )
+            env = {entry.get("name"): entry.get("value") for entry in container.get("env") or []}
+            out[str(pod["metadata"]["name"])] = {key: env.get(key) for key in keys}
+        return out
+
+    def set_sandbox_manager_env(self, overrides: Mapping[str, str | None]) -> None:
+        _validate_sandbox_manager_keys(list(overrides))
+        for key, value in overrides.items():
+            if value is not None and SANDBOX_MANAGER_ENV_VALUES[key].fullmatch(value) is None:
+                raise ValueError(f"refusing {key}={value!r}")
+        for key, value in overrides.items():
+            self._set_daemonset_env(
+                {WORKER_SANDBOX_MANAGER_DAEMONSET: value},
+                NODE_SANDBOX_MANAGER,
+                key,
+                ownership=self._sandbox_manager_lease_ownership,
+                what="worker sandbox-manager",
+            )
 
     def node_tombstoned(self, node_id: str) -> bool:
         out = self._psql(

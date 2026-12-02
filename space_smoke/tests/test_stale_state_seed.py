@@ -60,6 +60,14 @@ def test_a_clone_count_out_of_range_never_reaches_sql(count: Any) -> None:
     assert executor.statements == []
 
 
+def test_a_saved_catalog_holding_the_quoting_marker_is_refused() -> None:
+    executor = RecordingExecutor()
+    saved = {"sandbox": {"metadata": {"x": "$seed$"}}, "snapshots": [], "locations": []}
+    with pytest.raises(ValueError):
+        StaleStateSeed(executor).restore_catalog(SANDBOX, saved)
+    assert executor.statements == []
+
+
 def _owner() -> Any:
     from space_smoke.stale_state_seed import SeedOwner
 

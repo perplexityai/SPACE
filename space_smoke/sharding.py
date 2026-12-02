@@ -150,6 +150,8 @@ _DURATION_SECONDS = {
         # from its phases where no run went end to end; replace them with
         # medians once they have them.
         "native.v2_drain_evacuates_every_resident": 75,
+        "native.v2_drain_holds_for_a_capture_newer_than_the_marker": 400,
+        "native.v2_drain_holds_for_an_artifact_the_catalog_lacks": 560,
         "native.v2_drain_holds_running_until_its_deadline": 122,
         "native.v2_drain_keeps_a_live_node_with_a_stale_instance": 289,
         "native.v2_drain_meets_user_calls": 145,
