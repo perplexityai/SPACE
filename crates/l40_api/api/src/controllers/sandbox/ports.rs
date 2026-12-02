@@ -7,6 +7,13 @@ use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, S
 use pplx_space_sandbox_model::{MAX_SANDBOX_PORT_EXPOSURES, SandboxId};
 use pplx_space_state_reconciliation::ReconcileReason;
 
+pub(super) const SANDBOX_PORT_APPLY_APPLIED: &str = "applied";
+pub(super) const SANDBOX_PORT_DESIRED_OPEN: &str = "open";
+const SANDBOX_PORT_BRIDGE_DIRECT: &str = "direct";
+const SANDBOX_PORT_BRIDGE_LOOPBACK_FORWARDED: &str = "loopback_forwarded";
+const SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS: i64 = 60;
+const SANDBOX_PORT_PROXY_FAILURE_BRIDGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl SandboxController {
     pub async fn list_sandbox_port_exposures(
         &self,
@@ -916,4 +923,150 @@ fn loopback_bridge_request<T>(
         )?;
     }
     Ok(request)
+}
+
+fn normalize_sandbox_port_protocol(protocol: Option<SandboxPortProtocol>) -> &'static str {
+    protocol.unwrap_or_default().as_str()
+}
+
+fn normalize_sandbox_port_visibility(visibility: Option<SandboxPortVisibility>) -> &'static str {
+    visibility.unwrap_or_default().as_str()
+}
+
+fn validate_sandbox_port(port: u16) -> Result<u16, ControllerError> {
+    if port == 0 {
+        return Err(ControllerError::bad_request("port must be 1-65535"));
+    }
+    Ok(port)
+}
+
+async fn load_tcp_sandbox_port_exposure(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+) -> Result<Option<SandboxPortExposure>, ControllerError> {
+    pplx_space_sandbox_store::port_exposures::get_tcp(db, sandbox_id, port as i32)
+        .await
+        .map(|exposure| exposure.map(SandboxPortExposure::from))
+        .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))
+}
+
+async fn mark_sandbox_port_exposure_applied(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+    active_node_id: NodeId,
+    observation: &SandboxPortExposureApplyObservation,
+) -> Result<SandboxPortExposure, ControllerError> {
+    pplx_space_sandbox_store::port_exposures::mark_applied(
+        db,
+        sandbox_id,
+        port as i32,
+        active_node_id,
+        observation.as_bridge_observation(),
+    )
+    .await
+    .map_err(|err| db_contention_error("failed to mark sandbox port exposure applied", &err))?
+    .map(SandboxPortExposure::from)
+    .ok_or_else(|| ControllerError::conflict("sandbox port exposure is no longer open"))
+}
+
+async fn mark_sandbox_port_exposure_failed(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+    active_node_id: NodeId,
+    error: &ControllerError,
+    observation: Option<&SandboxPortExposureApplyObservation>,
+) {
+    let error_message = error.to_string();
+    if let Err(update_error) = pplx_space_sandbox_store::port_exposures::mark_failed(
+        db,
+        sandbox_id,
+        port as i32,
+        active_node_id,
+        &error_message,
+        observation.map(SandboxPortExposureApplyObservation::as_bridge_observation),
+        SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS,
+    )
+    .await
+    {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            port,
+            error = %update_error,
+            "failed to mark sandbox port exposure failed"
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SandboxPortExposureApplyObservation {
+    bridge_status: &'static str,
+    service_generation: Option<String>,
+}
+
+impl SandboxPortExposureApplyObservation {
+    fn as_bridge_observation(
+        &self,
+    ) -> pplx_space_sandbox_store::port_exposures::BridgeObservation<'_> {
+        pplx_space_sandbox_store::port_exposures::BridgeObservation {
+            bridge_status: self.bridge_status,
+            service_generation: self.service_generation.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SandboxPortExposureApplyError {
+    // Boxed: with the observation beside it, an inline `ControllerError`
+    // makes this the large `Err` that `clippy::result_large_err` refuses.
+    error: Box<ControllerError>,
+    observation: Option<SandboxPortExposureApplyObservation>,
+}
+
+impl SandboxPortExposureApplyError {
+    fn new(
+        error: ControllerError,
+        observation: Option<SandboxPortExposureApplyObservation>,
+    ) -> Self {
+        Self {
+            error: Box::new(error),
+            observation,
+        }
+    }
+}
+
+impl From<ControllerError> for SandboxPortExposureApplyError {
+    fn from(error: ControllerError) -> Self {
+        Self::new(error, None)
+    }
+}
+
+impl From<tonic::Status> for SandboxPortExposureApplyError {
+    fn from(status: tonic::Status) -> Self {
+        ControllerError::from(status).into()
+    }
+}
+
+pub(super) fn sandbox_port_exposure_ready_on_node(
+    exposure: &SandboxPortExposure,
+    node_id: Option<NodeId>,
+) -> bool {
+    node_id.is_some()
+        && exposure.apply_state == SANDBOX_PORT_APPLY_APPLIED
+        && exposure.last_applied_node_id == node_id
+        && matches!(
+            exposure.last_bridge_status.as_deref(),
+            Some(SANDBOX_PORT_BRIDGE_DIRECT | SANDBOX_PORT_BRIDGE_LOOPBACK_FORWARDED)
+        )
+        && exposure
+            .last_observed_at
+            .is_some_and(sandbox_port_observation_is_fresh)
+}
+
+fn sandbox_port_observation_is_fresh(observed_at: time::OffsetDateTime) -> bool {
+    observed_at
+        >= time::OffsetDateTime::now_utc()
+            - time::Duration::seconds(SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS)
 }

@@ -17,6 +17,11 @@ use tonic::Code;
 const RUNTIME_OPERATION_TIMEOUT_EVENT: &str = "sandbox_runtime_operation_timed_out";
 const PROCESS_STREAM_OPEN_TIMEOUT_EVENT: &str = "sandbox_runtime_process_stream_open_timed_out";
 
+pub type SpacedFileInfoStream = tonic::Streaming<SpacedFileInfo>;
+pub type SpacedFileChunkStream = tonic::Streaming<SpacedFileChunk>;
+pub type SpacedFileEventStream = tonic::Streaming<SpacedFileEvent>;
+pub type SpacedProcessEventStream = tonic::Streaming<SpacedProcessEvent>;
+
 pub struct SpacedListOptions {
     pub path: String,
     pub depth: Option<u32>,
