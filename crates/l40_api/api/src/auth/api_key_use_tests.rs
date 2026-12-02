@@ -1,6 +1,7 @@
 //! What a successful API key lookup records.
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{ApiKeyId, OrgId, UserId};
+use pplx_space_accounts_store::{ApiKeyRevocation, api_keys};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -10,7 +11,6 @@ use uuid::Uuid;
 
 use crate::api_surface::ApiSurface;
 use crate::auth::{API_KEY_LAST_USED_GRANULARITY, get_api_key_org, hash_token, record_api_key_use};
-use crate::models::ApiKey;
 
 const SEED_ORG_ID: &str = "00000000-0000-0000-0000-000000000002";
 
@@ -35,13 +35,19 @@ async fn seed_key(
     Ok(id)
 }
 
-async fn last_used_at(pool: &PgPool, id: Uuid) -> TestResult<Option<OffsetDateTime>> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT last_used_at FROM api_keys WHERE id = $1"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+/// The key's `last_used_at`, read from its organization's listing, revoked
+/// keys included.
+async fn last_used_at(
+    pool: &PgPool,
+    org_id: OrgId,
+    id: Uuid,
+) -> TestResult<Option<OffsetDateTime>> {
+    let key = api_keys::list_organization_api_keys(pool, org_id, true)
+        .await?
+        .into_iter()
+        .find(|key| key.id.as_uuid() == id)
+        .ok_or("the key is listed")?;
+    Ok(key.last_used_at)
 }
 
 #[tokio::test]
@@ -49,14 +55,9 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let raw_key = "key_last_used";
-    let id = seed_key(
-        pool,
-        OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?),
-        None,
-        raw_key,
-    )
-    .await?;
-    assert_eq!(last_used_at(pool, id).await?, None);
+    let org_id = OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?);
+    let id = seed_key(pool, org_id, None, raw_key).await?;
+    assert_eq!(last_used_at(pool, org_id, id).await?, None);
 
     get_api_key_org(
         &pplx_space_postgres_pool::Db::from(pool.clone()),
@@ -65,7 +66,7 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
     )
     .await?
     .expect("key resolves");
-    let first = last_used_at(pool, id)
+    let first = last_used_at(pool, org_id, id)
         .await?
         .expect("the first use is recorded");
 
@@ -77,7 +78,7 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
     .await?
     .expect("key resolves");
     assert_eq!(
-        last_used_at(pool, id).await?,
+        last_used_at(pool, org_id, id).await?,
         Some(first),
         "a use inside the window writes nothing"
     );
@@ -95,7 +96,9 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
     )
     .await?
     .expect("key resolves");
-    let advanced = last_used_at(pool, id).await?.expect("still recorded");
+    let advanced = last_used_at(pool, org_id, id)
+        .await?
+        .expect("still recorded");
     assert!(advanced > stale, "a use after the window advances the time");
 
     assert!(
@@ -116,35 +119,26 @@ async fn a_use_records_last_used_at_once_per_window() -> TestResult {
 async fn a_key_revoked_after_its_lookup_keeps_its_last_used_at() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
-    let id = seed_key(
-        pool,
-        OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?),
-        None,
-        "key_revoked_after_lookup",
-    )
-    .await?;
+    let raw_key = "key_revoked_after_lookup";
+    let org_id = OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?);
+    let id = seed_key(pool, org_id, None, raw_key).await?;
     // The key as its lookup read it: never used, so a use would be recorded.
-    let looked_up = sqlx::query_as::<_, ApiKey>(sql!("SELECT * FROM api_keys WHERE id = $1"))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-    // Revoked as `api_keys::revoke_organization_api_key` revokes, before the use is recorded.
-    sqlx::query(sql!(
-        "UPDATE api_keys
-            SET revoked_at = NOW(),
-                updated_at = NOW(),
-                key_hash = 'revoked:' || id::text
-          WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
+    let looked_up = api_keys::api_key_auth_by_hash(pool, &hash_token(raw_key), ApiSurface::Native)
+        .await?
+        .ok_or("the key resolves")?
+        .api_key;
+    // Revoked before the use is recorded.
+    let revocation =
+        api_keys::revoke_organization_api_key(pool, org_id, ApiKeyId::from_uuid(id)).await?;
+    if revocation != ApiKeyRevocation::Revoked {
+        return Err(format!("the key was not revoked: {revocation:?}").into());
+    }
 
     record_api_key_use(
         &pplx_space_postgres_pool::Db::from(pool.clone()),
         &looked_up,
     )
     .await;
-    assert_eq!(last_used_at(pool, id).await?, None);
+    assert_eq!(last_used_at(pool, org_id, id).await?, None);
     Ok(())
 }

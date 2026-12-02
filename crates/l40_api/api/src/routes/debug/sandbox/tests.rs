@@ -140,7 +140,17 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     use axum::extract::{Path, State};
     use pplx_space_accounts::NodeId;
+    use pplx_space_artifact_model::ExactStorageUri;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node};
+    use pplx_space_sandbox_model::{
+        SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
+        SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    };
+    use pplx_space_sandbox_teardown::direct::observed_publication::DegradedObservedState;
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
     use pplx_space_sql_locator::sql;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -181,58 +191,71 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
         .await?;
     }
     let quarantine_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_quarantine_state
-             (sandbox_id, quarantine_id, source, reason_code, next_action)
-         VALUES ($1, $2, 'sbx_manager', 'pause_failed', 'requires_operator_attention')"
-    ))
-    .bind(quarantined)
-    .bind(quarantine_id)
-    .execute(&db.pool)
+    let evidence = serde_json::json!({});
+    let quarantine = pplx_space_sandbox_quarantine_store::orphan_quarantine::OrphanQuarantine {
+        sandbox_id: quarantined,
+        quarantine_id,
+        source: SandboxQuarantineSource::SbxManager,
+        reason_code: SandboxQuarantineReasonCode::PauseFailed,
+        reason_message: "",
+        next_action: SandboxQuarantineNextAction::RequiresOperatorAttention,
+        evidence: &evidence,
+    };
+    pplx_space_sandbox_quarantine_store::orphan_quarantine::upsert_state(
+        &db.pool,
+        &quarantine,
+        SandboxLifecycle::Started,
+        None,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_quarantine_history
-             (id, quarantine_id, sandbox_id, source, action, reason_code)
-         VALUES ($1, $2, $3, 'sbx_manager', 'entered_quarantine', 'pause_failed')"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(quarantine_id)
-    .bind(quarantined)
-    .execute(&db.pool)
+    pplx_space_sandbox_quarantine_store::orphan_quarantine::insert_history(
+        &db.pool,
+        &quarantine,
+        uuid::Uuid::now_v7(),
+        SandboxQuarantineHistoryAction::EnteredQuarantine,
+    )
     .await?;
-    let snapshot_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, org_id, local_artifact_id,
-                                artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', $3, $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(quarantined)
-    .bind(SEED_ORG_ID)
-    .bind(artifact)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://synthetic-bucket/snapshots/x', $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id) VALUES ($1, $2)"
-    ))
-    .bind(quarantined)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_snapshot_inventory (sandbox_id, snapshot_id, type, state)
-         VALUES ($1, 'f-synthetic', 'full', 'ready')"
-    ))
-    .bind(quarantined)
-    .execute(&db.pool)
+    // A ready snapshot and its object store location, written by the store's insert verb.
+    let snapshot = NewSnapshot::new(
+        SnapshotId::new(),
+        quarantined,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse("s3://synthetic-bucket/snapshots/x?region=us-east-1")?,
+    )
+    .with_artifact(SnapshotArtifact::new(
+        Some(LocalArtifactId::from_uuid(artifact)),
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+        None,
+    )?);
+    let mut tx = db.pool.begin().await?;
+    pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
+    let observed =
+        pplx_space_sandbox_teardown::direct::observed_publication::write_degraded_observed_states(
+            &db.pool,
+            node_id,
+            &[DegradedObservedState {
+                sandbox_id: quarantined,
+                status: None,
+            }],
+        )
+        .await?;
+    if observed != [quarantined] {
+        return Err(format!("the node's observation was not recorded: {observed:?}").into());
+    }
+    pplx_space_sandbox_store::snapshot_inventory::upsert_published(
+        &db.pool,
+        &[quarantined],
+        serde_json::json!([{
+            "sandbox_id": quarantined.as_uuid(),
+            "snapshot_id": "f-synthetic",
+            "type": "full",
+            "state": "ready",
+        }]),
+    )
     .await?;
 
     let read = |sandbox_id: SandboxId| {

@@ -1,5 +1,6 @@
 use super::*;
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
+use pplx_space_accounts_store::{organizations, users};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -63,10 +64,9 @@ async fn resolution_materializes_a_missing_subject_in_an_existing_organization()
     let owner = owner("example-issuer", "tenant", "subject")?;
     let first =
         materialize_owner(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
-    sqlx::query(sql!("DELETE FROM users WHERE id = $1"))
-        .bind(first.user_id)
-        .execute(&db.pool)
-        .await?;
+    if !users::delete_user(&db.pool, first.user_id).await? {
+        return Err("the materialized user was not deleted".into());
+    }
     let (user, org) =
         resolve_principal(&pplx_space_postgres_pool::Db::from(db.pool.clone()), &owner).await?;
     assert_eq!(org.id, first.org_id);
@@ -100,13 +100,14 @@ async fn failed_subject_insert_rolls_back_the_new_organization() -> TestResult {
         .await
         .expect_err("the injected subject failure must abort materialization");
     assert!(matches!(error, MaterializeOwnerError::User(_)));
-    let count: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM organizations WHERE upstream_issuer = $1 AND upstream_org_id = $2"
-    ))
-    .bind(owner.issuer.as_str())
-    .bind(owner.org_id.as_str())
-    .fetch_one(&db.pool)
+    // An upstream mapping implies a federated owner (the owner-identity shape
+    // check), so this is every organization with that mapping.
+    let org = organizations::federated_organization_id(
+        &db.pool,
+        owner.issuer.as_str(),
+        owner.org_id.as_str(),
+    )
     .await?;
-    assert_eq!(count, 0);
+    assert_eq!(org, None);
     Ok(())
 }
