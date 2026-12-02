@@ -6537,6 +6537,7 @@ dependencies = [
  "pplx-space-durations",
  "pplx-space-env-map",
  "pplx-space-guest-status",
+ "pplx-space-idempotency-key",
  "serde",
  "thiserror 2.0.20",
  "uuid",
@@ -6598,6 +6599,15 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-idempotency-key"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]

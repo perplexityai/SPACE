@@ -39,7 +39,7 @@ pub use worker::{
     write_batch_request,
 };
 
-use pplx_space_guest_process::{GuestUserName, IdempotencyKey, ProcessParseError};
+use pplx_space_guest_process::{GuestUserName, IdempotencyKey, IdempotencyKeyParseError};
 use pplx_space_public_api::{PublicApiParseError, RequestFingerprint, routes::NativeOperation};
 use sha2::{Digest as _, Sha256};
 
@@ -51,7 +51,7 @@ pub enum FingerprintError {
     #[error("request digest is not a request fingerprint: {0}")]
     Fingerprint(#[source] PublicApiParseError),
     #[error("derived guest key is not an idempotency key: {0}")]
-    GuestKey(#[source] ProcessParseError),
+    GuestKey(#[source] IdempotencyKeyParseError),
 }
 
 /// The key the sandbox sees for a request bound to `key`. The sandbox
