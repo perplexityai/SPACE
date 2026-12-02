@@ -158,11 +158,17 @@ so, keeps Create disabled and sends no create. It creates nothing, so
 recorded and aborted before it reaches the API, so a console that submits
 without an owner shows up as a failed check, not as a sandbox.
 
-Two `nodes` `flows` steps preview a v2 drain, which changes nothing on a node:
-`node-drain-preview` runs Preview v2 drain on the node page of the worker
-with the most sandboxes and checks the panel against the API's answer, and
-`nodes-drain-preview-all` runs Preview v2 drain on all workers and checks that
-every listed worker gets a row, with at most four previews in flight. Both
+Two `nodes` `flows` steps check v2 drain readiness without changing a node:
+`node-drain-preview` runs Check v2 drain readiness on the node page of the
+worker with the most sandboxes and checks the badge against the API's answer.
+It expects a 200 and checks the panel's counts against its receipt; it accepts
+only the refusals `ACCEPTED_PREVIEW_REFUSALS` in [`src/nodes.ts`](src/nodes.ts)
+names (a recorded drain's 409, a worker too old for a receipt's 501, and the
+409 for a sandbox between lifecycle states, which a freshly seeded stack can
+answer for about five minutes), each by its exact status and reason, and
+checks the failure the panel shows for it.
+`nodes-drain-preview-all` runs Check all listed workers and checks the badge
+for each worker across the node table, with at most four checks in flight. Both
 fail on any admin write the page sends while they run and check that each
 worker keeps its drain phase. They create nothing, so `--no-mutate` keeps
 them.
@@ -467,9 +473,9 @@ rewritten.
 
 `--click LABEL` clicks the button LABEL names on each route that has one and
 records what it shows, for an action whose result is the point, such as
-`--click 'Preview v2 drain'` on a node page. LABEL is the button's visible
-text, or its whole accessible name, which an icon's label leads ("eye Preview
-v2 drain"); either must match exactly, so a label never picks a longer button.
+`--click 'Check v2 drain readiness'` on a node page. LABEL is the button's visible
+text, or its whole accessible name, which an icon's label leads ("eye Check
+v2 drain readiness"); either must match exactly, so a label never picks a longer button.
 A LABEL that more than one button on a page matches stops the capture with
 the buttons it matched.
 

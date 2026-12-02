@@ -2,25 +2,27 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   PREVIEW_ALL_CONCURRENCY,
-  firstReasons,
+  failedReadiness,
   isWait,
   pendingCounts,
   previewFailure,
   previewPath,
   previewRow,
-  previewVerdict,
+  previewReadiness,
+  readinessSummary,
   refusalsText,
   runBounded,
-  verdictText,
 } from './drain-preview.ts';
 
 const NODE = '0b4f5c1e-7d2a-4c9b-9f31-2a6e8d0c5b17';
+const COVERAGE = { gateway_run_dirs: 'enumerated', root_forward_chain: 'absent' };
 
 const preview = (over = {}) => ({
   node_id: NODE,
   evacuated: [],
   pending: [],
   blocked: [],
+  orphan_inventory_coverage: COVERAGE,
   ...over,
 });
 
@@ -38,40 +40,47 @@ test('only what a drain does not move is a wait', () => {
   for (const wait of ['external', 'unspecified', 'something_newer']) assert.equal(isWait(wait), true, wait);
 });
 
-test('one wait makes a drain wait, beside any amount of what moves', () => {
-  for (const wait of ['external', 'unspecified', 'something_newer']) {
-    const waiting = preview({
-      pending: [pending('a', 'moving', true), pending('b', 'hold', true), pending('w', wait)],
-    });
-    assert.equal(previewVerdict(waiting), 'wait', wait);
-    assert.equal(
-      verdictText(waiting),
-      "A drain would wait on one sandbox it doesn't move itself; a stopped one among them makes :drain {engine: v2} refuse up front",
-      wait,
-    );
+const CHECKED = '2026-01-01T00:00:00Z';
+
+test('legacy successes and malformed verdicts never render as CLEAN', () => {
+  for (const data of [
+    preview(),
+    preview({ verdict: 'clean' }),
+    preview({ verdict: 'clean', checked_at: 'yesterday', reasons: [] }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [{}] }),
+    preview({ verdict: 'future', checked_at: CHECKED, reasons: [] }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: undefined }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: { ...COVERAGE, root_forward_chain: 'unrecognized' } }),
+  ]) {
+    assert.equal(previewReadiness(data).verdict, 'unknown');
   }
-  const two = preview({ pending: [pending('a', 'external'), pending('b', 'unspecified')] });
-  assert.equal(
-    verdictText(two),
-    "A drain would wait on 2 sandboxes it doesn't move itself; a stopped one among them makes :drain {engine: v2} refuse up front",
-  );
-  const blocked = preview({ pending: [pending('a', 'external')], blocked: [{ reason: 'a node-wide problem' }] });
-  assert.equal(previewVerdict(blocked), 'block', 'a blocker outranks a wait');
 });
 
-test('any blocker blocks; otherwise a drain would finish, at once only with nothing pending', () => {
-  const blocked = preview({ blocked: [{ reason: 'one' }] });
-  assert.equal(previewVerdict(blocked), 'block');
-  assert.equal(verdictText(blocked), 'A drain would block: 1 blocker');
-  const both = preview({ pending: [pending('a', 'moving')], blocked: [{ reason: 'one' }, { reason: 'two' }] });
-  assert.equal(verdictText(both), 'A drain would block: 2 blockers');
+test('ordinary planned work does not override the complete server verdict', () => {
+  const value = preview({
+    verdict: 'clean', checked_at: CHECKED, reasons: [],
+    pending: [pending('a', 'moving', true), pending('b', 'external', true)],
+  });
+  assert.deepEqual(previewReadiness(value), {
+    verdict: 'clean', checkedAt: CHECKED, reasons: [], orphanInventoryCoverage: COVERAGE,
+  });
+});
 
-  const moving = preview({ pending: [pending('a', 'moving', true), pending('b', 'moving'), pending('c', 'hold', true)] });
-  assert.equal(previewVerdict(moving), 'finish');
-  assert.equal(verdictText(moving), 'A drain would finish once it has made 3 sandboxes durable');
-  assert.equal(verdictText(preview({ pending: [pending('a', 'moving')] })), 'A drain would finish once it has made one sandbox durable');
-  assert.equal(previewVerdict(preview()), 'finish');
-  assert.equal(verdictText(preview()), 'A drain would finish at once');
+test('the readiness badge counts a reason once across sources', () => {
+  const stopped = { code: 'stopped', sandbox_id: 'a', source: 'node' };
+  const result = previewReadiness(preview({
+    verdict: 'not_clean', checked_at: CHECKED,
+    reasons: [stopped, { ...stopped, source: 'postgres' }, { code: 'quarantined', source: 'node', sandbox_id: 'b' }],
+  }));
+  assert.equal(readinessSummary(result), '1 stopped, 1 quarantined');
+  assert.equal(result.reasons.length, 3, 'details still show both sources');
+});
+
+test('unidentified orphans are separate findings', () => {
+  const orphan = { code: 'orphan_process', source: 'node' };
+  assert.equal(readinessSummary({
+    verdict: 'not_clean', checkedAt: CHECKED, reasons: [orphan, orphan],
+  }), '2 orphan process');
 });
 
 test('the pending sandboxes are counted by wait, most common first', () => {
@@ -82,11 +91,6 @@ test('the pending sandboxes are counted by wait, most common first', () => {
   assert.deepEqual(pendingCounts([]), []);
 });
 
-test('the first reasons are the blockers the node gave', () => {
-  const blocked = [{ reason: 'first' }, { reason: 'second' }, { reason: 'third' }];
-  assert.deepEqual(firstReasons(blocked), ['first', 'second']);
-  assert.equal(firstReasons(blocked, 3).length, 3);
-});
 
 const apiError = (status, body, message = 'failed') => Object.assign(new Error(message), { status, body });
 
@@ -139,47 +143,36 @@ test("a failed preview keeps every refusal the API reports, whatever the node's 
   );
 });
 
-test('a results row carries the verdict, the blocker count and the first reasons', () => {
-  const blocked = previewRow(
-    { id: NODE, name: 'worker-a' },
-    {
-      ok: true,
-      value: preview({
-        blocked: [
-          { reason: 'first' },
-          { reason: 'second' },
-          { reason: 'third' },
-        ],
-        pending: [pending('b', 'moving', true)],
-      }),
-    },
+test('failed checks preserve typed details but never take a green verdict', () => {
+  const reason = { code: 'lifecycle_settling', source: 'node', sandbox_id: 'a' };
+  const error = apiError(409, { verdict: 'unknown', checked_at: CHECKED, reasons: [reason] });
+  const result = failedReadiness(error);
+  assert.deepEqual(result, { verdict: 'unknown', checkedAt: CHECKED, reasons: [reason] });
+  assert.equal(readinessSummary(result), 'Activity in flight; recheck');
+  for (const code of ['postgres_read_failed', 'drain_in_progress']) {
+    assert.equal(readinessSummary({
+      ...result,
+      reasons: [...result.reasons, { code, source: 'postgres' }],
+    }), 'Could not verify readiness');
+  }
+  assert.equal(failedReadiness(apiError(502, { verdict: 'clean', checked_at: CHECKED, reasons: [] })).verdict, 'unknown');
+  assert.equal(previewRow({ id: NODE }, { ok: false, error: new Error('connection reset') }).readiness.verdict, 'unknown');
+});
+
+test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave', () => {
+  const reason = { code: 'node_unreachable', source: 'node' };
+  const error = apiError(
+    502,
+    { reason: 'node_unreachable', refusals: REFUSALS, verdict: 'unknown', checked_at: CHECKED, reasons: [reason] },
+    'node unreachable: connection refused',
   );
-  assert.deepEqual(blocked, {
+  assert.deepEqual(previewRow({ id: NODE }, { ok: false, error }), {
     nodeId: NODE,
-    name: 'worker-a',
-    verdict: 'block',
-    blockers: 3,
-    reasons: ['first', 'second'],
-    pending: 1,
-    failure: null,
+    readiness: { verdict: 'unknown', checkedAt: CHECKED, reasons: [reason] },
+    failure: { kind: 'unreachable', message: 'node unreachable: connection refused', refusals: REFUSALS },
   });
-  const finish = previewRow({ id: NODE, name: null }, { ok: true, value: preview() });
-  assert.equal(finish.name, NODE);
-  assert.equal(finish.verdict, 'finish');
-  const wait = previewRow(
-    { id: NODE, name: 'worker-a' },
-    { ok: true, value: preview({ pending: [pending('a', 'external')] }) },
-  );
-  assert.equal(wait.verdict, 'wait');
-  const failed = previewRow({ id: NODE, name: 'worker-a' }, { ok: false, error: apiError(502, { reason: 'node_unreachable' }, 'node unreachable: x') });
-  assert.equal(failed.verdict, 'error');
-  assert.equal(failed.failure.kind, 'unreachable');
-  assert.deepEqual(failed.reasons, ['node unreachable: x']);
-  const refused = previewRow(
-    { id: NODE, name: 'worker-a' },
-    { ok: false, error: apiError(502, { reason: 'node_unreachable', refusals: REFUSALS }, 'node unreachable: x') },
-  );
-  assert.deepEqual(refused.reasons, ['node unreachable: x', refusalsText(REFUSALS)]);
+  const value = preview({ verdict: 'clean', checked_at: CHECKED, reasons: [] });
+  assert.equal(previewRow({ id: NODE }, { ok: true, value }).failure, null);
 });
 
 test('at most the bound run at once, items settle as they finish, and results keep their order', async () => {

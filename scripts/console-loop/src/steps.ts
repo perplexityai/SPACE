@@ -18,7 +18,7 @@ import { SYNTHETIC_HEADER } from './recorder.ts';
 import { orgDisplayName, recordCreated } from './seed.ts';
 import {
   CONSOLE_PREVIEW_CONCURRENCY, DRAIN_KEEP_ANNOTATION, HOLD_WAIT, KindNodes, bareSandboxId, drainCandidate, drainCountsOf, drainFinished, everyPage,
-  panelMismatches, previewAllWaitMs, previewResultsMismatches, previewVerdictIn, previewWaitMs, reportedUnder, rowMismatches,
+  acceptedPreviewRefusal, panelMismatches, previewAllWaitMs, previewResultsMismatches, previewWaitMs, reportedUnder, resultVerdictIn, rowMismatches,
   type AdminNode, type ApiDrain, type PanelRead, type ResultVerdict,
 } from './nodes.ts';
 import { DRAIN_V2_SWITCH, KindV2Control, V2_CONTROLLER_ENV, V2_CONTROLLER_KEYS, drainV2Enabled, v1DrainSkip, type Lease } from './drain-v2.ts';
@@ -2059,12 +2059,13 @@ const previewedNode = (url: string): string | null => {
   return match ? decodeURIComponent(match[1]) : null;
 };
 
-// The console's own verdict for a preview (`previewVerdict` in
+// The console's own verdict for a preview (`previewReadiness` in
 // `ui/src/lib/drain-preview.ts`). Loaded at run time: `ui/` is not a module
 // package, so the typecheck can't follow a static import of it.
 async function consolePreviewVerdict(): Promise<(preview: unknown) => ResultVerdict> {
   const consoleModule = '../../../ui/src/lib/drain-preview.ts';
-  return (await import(consoleModule)).previewVerdict;
+  const { previewReadiness } = await import(consoleModule);
+  return (preview) => previewReadiness(preview).verdict;
 }
 
 // The verdict each node's preview answered while the page ran, as the
@@ -2076,18 +2077,18 @@ function watchPreviewAnswers(page: Page, verdictOf: (preview: unknown) => Result
     const node = previewedNode(res.url());
     if (node === null) return;
     const verdict = async (): Promise<ResultVerdict> => {
-      if (!res.ok()) return 'error';
+      if (!res.ok()) return 'unknown';
       try {
         return verdictOf(await res.json());
       } catch {
-        return 'error';
+        return 'unknown';
       }
     };
     answers.set(node, verdict());
   };
   const onFailed = (req: Request) => {
     const node = previewedNode(req.url());
-    if (node !== null) answers.set(node, Promise.resolve('error'));
+    if (node !== null) answers.set(node, Promise.resolve('unknown'));
   };
   page.on('response', onResponse);
   page.on('requestfailed', onFailed);
@@ -2101,41 +2102,49 @@ function watchPreviewAnswers(page: Page, verdictOf: (preview: unknown) => Result
     },
   };
 }
-const CHANGES_NOTHING = /A preview changes nothing on the node/;
+const READ_ONLY_READINESS = /A readiness check is read-only/;
 
 step('node-drain-preview', ['nodes', 'flows'], async (c) => {
   const workers = (await adminNodes(c)).filter((n) => n.role === 'worker');
   if (!workers.length) return c.rec.check(false, 'a worker node exists');
   const node = workers.sort((a, b) => (b.sandboxes_active ?? 0) - (a.sandboxes_active ?? 0))[0];
   await visit(c, `/dashboard/nodes/${node.id}`, 3000);
-  const button = content(c.page).getByRole('button', { name: 'Preview v2 drain' });
-  if (!(await button.count())) return c.rec.check(false, 'the node page offers Preview v2 drain');
+  const button = content(c.page).getByRole('button', { name: 'Check v2 drain readiness' });
+  if (!(await button.count())) return c.rec.check(false, 'the node page offers Check v2 drain readiness');
   await button.hover();
-  c.rec.check(CHANGES_NOTHING.test(await c.page.locator('.ant-tooltip:visible').innerText().catch(() => '')), 'the action says a preview changes nothing on the node');
+  c.rec.check(READ_ONLY_READINESS.test(await c.page.locator('.ant-tooltip:visible').innerText().catch(() => '')), 'the action says the check is read-only');
   const watch = watchAdminRequests(c.page);
   const answered = c.page.waitForResponse((res) => new URL(res.url()).pathname.endsWith(`/nodes/${node.id}/drain-v2-preview`), { timeout: previewWaitMs() }).catch(() => null);
   await button.click();
   const answer = await answered;
-  c.rec.check(answer?.request().method() === 'GET' && answer.status() === 200, `the preview is a GET the API answers 200 (${answer?.request().method()} ${answer?.status()})`);
+  const method = answer?.request().method();
+  const status = answer?.status();
+  const body = answer ? await answer.json().catch(() => null) : null;
+  // A 200 carries the full receipt; a non-200 passes only as one of the
+  // refusals the API sends on purpose, with its exact status and reason.
+  const refusal = status === 200 ? null : acceptedPreviewRefusal(node, status, body);
+  c.rec.check(
+    method === 'GET' && (status === 200 || refusal !== null),
+    `the readiness request is a GET the API answers 200, or a refusal the step accepts (${method} ${status}${status === 200 ? '' : ` ${body?.reason}`})`,
+  );
+  c.rec.note(`readiness check of ${node.name ?? node.id}: ${status} ${body?.verdict ?? ''}${status === 200 ? '' : ` ${body?.reason}`}`);
   await previewCard(c.page).locator('[data-testid="drain-preview-verdict"]').waitFor({ timeout: 15_000 }).catch(() => {});
   const t = (await previewCard(c.page).innerText().catch(() => '')).replace(/\s+/g, ' ');
-  const body = await jsonOf(answer);
-  const verdict = previewVerdictIn(await previewCard(c.page).locator('[data-testid="drain-preview-verdict"]').innerText().catch(() => ''));
-  const tag = previewVerdictIn(await previewCard(c.page).locator('[data-testid="drain-preview-verdict-tag"]').innerText().catch(() => ''));
-  c.rec.check(CHANGES_NOTHING.test(t), 'the panel says a preview changes nothing on the node');
-  c.rec.check(verdict !== null, `the panel says whether a drain would finish, wait or block (${verdict})`);
-  c.rec.check(tag !== null && tag === verdict, `the verdict is tagged with the same verdict (${tag})`);
-  c.rec.check(/Blockers \(\d+\)/.test(t) && /What a drain would do \(\d+\)/.test(t), 'the panel lists the blockers and what a drain would do');
-  if (body) {
-    c.rec.check(t.includes(`Blockers (${body.blocked.length})`), `the panel counts the ${body.blocked.length} blockers the API reported`);
-    c.rec.check(t.includes(`What a drain would do (${body.pending.length})`), `the panel counts the ${body.pending.length} items the API reported`);
-    for (const blocked of body.blocked.slice(0, 5)) {
-      c.rec.check(t.includes(blocked.reason), `the panel shows the blocker "${blocked.reason.slice(0, 80)}"`);
-    }
-    c.rec.check(new RegExp(`Already evacuated\\s*${body.evacuated.length}(?!\\d)`).test(t), `the panel counts the ${body.evacuated.length} sandboxes the API reported already evacuated`);
-    const running = body.pending.filter((p: { running: boolean }) => p.running).length;
+  const tag = resultVerdictIn(await previewCard(c.page).locator('[data-testid="drain-preview-verdict-tag"]').innerText().catch(() => ''));
+  const expected = status === 200 ? (await consolePreviewVerdict())(body) : 'unknown';
+  c.rec.check(READ_ONLY_READINESS.test(t), 'the panel says the check is read-only');
+  c.rec.check(tag === expected, `the badge matches the API verdict (${tag}, expected ${expected})`);
+  if (status === 200) {
+    const pending = Array.isArray(body?.pending) ? body.pending : null;
+    const evacuated = Array.isArray(body?.evacuated) ? body.evacuated : null;
+    c.rec.check(pending !== null && evacuated !== null, 'the 200 answer lists what is pending and what is already evacuated');
+    c.rec.check(t.includes(`Planned evacuation and waits (${pending?.length})`), `the panel counts the ${pending?.length} planned entries`);
+    c.rec.check(new RegExp(`Already evacuated\\s*${evacuated?.length}(?!\\d)`).test(t), `the panel counts the ${evacuated?.length} sandboxes the API reported already evacuated`);
+    const running = (pending ?? []).filter((p: { running: boolean }) => p.running).length;
     c.rec.check(new RegExp(`Running\\s*${running}(?!\\d)`).test(t), `the panel counts the ${running} pending sandboxes the API reported running`);
-    c.rec.note(`preview of ${node.name ?? node.id}: ${body.evacuated.length} evacuated, ${body.blocked.length} blocked, ${body.pending.length} pending (${body.pending.map((p: { wait: string }) => p.wait).join(', ') || 'none'})`);
+  } else if (refusal !== null) {
+    const shown = `Could not check this node (${refusal.label})`;
+    c.rec.check(t.includes(shown), `the panel says "${shown}" for ${refusal.status} ${refusal.reason}`);
   }
   await previewCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
   await shot(c, 'panel');
@@ -2145,37 +2154,36 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
 });
 
 step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
-  const workers = (await adminNodes(c)).filter((n) => n.role === 'worker');
+  const nodes = await adminNodes(c);
+  const workers = nodes.filter((n) => n.role === 'worker');
   await visit(c, '/dashboard/nodes', 4000);
-  const button = content(c.page).getByRole('button', { name: 'Preview v2 drain on all workers' });
-  if (!(await button.count())) return c.rec.check(false, 'the nodes list offers Preview v2 drain on all workers');
+  const button = content(c.page).getByRole('button', { name: 'Check all listed workers' });
+  if (!(await button.count())) return c.rec.check(false, 'the nodes list offers Check all listed workers');
   const watch = watchAdminRequests(c.page);
   const answers = watchPreviewAnswers(c.page, await consolePreviewVerdict());
   await button.click();
-  const card = c.page.locator('#drain-preview-all');
-  c.rec.check(await card.waitFor({ timeout: 10_000 }).then(() => true, () => false), 'the results card appears');
-  c.rec.check(CHANGES_NOTHING.test(await card.innerText().catch(() => '')), 'the card says a preview changes nothing on the node');
   const total = workers.length;
-  const progress = card.locator('[data-testid="drain-preview-progress"]');
+  const progress = content(c.page).locator('[data-testid="drain-preview-progress"]');
   const deadline = Date.now() + previewAllWaitMs(total);
   let shown = '';
   while (Date.now() < deadline) {
     shown = await progress.innerText().catch(() => '');
-    if (shown === `${total} of ${total} previewed`) break;
+    if (shown === `${total} of ${total} workers checked`) break;
     await c.page.waitForTimeout(500);
   }
-  c.rec.check(shown === `${total} of ${total} previewed`, `progress reaches every listed worker (${shown})`);
+  c.rec.check(shown === `${total} of ${total} workers checked`, `progress reaches every listed worker (${shown})`);
   await settle(c.page, 800);
   const answered = await answers.stop();
   const expected = new Map(workers.map((w) => [w.id, answered.get(w.id) ?? null] as const));
-  // The table pages its rows, so every page is read: each row's node, from
-  // its link, and its verdict cell.
-  const nextPage = card.locator('.ant-pagination-next');
-  const activePage = card.locator('.ant-pagination-item-active');
+  // The table pages its rows, so every page is read: each worker's node,
+  // from its readiness cell, and the cell's badge, or its text without one.
+  const table = content(c.page).locator('.ant-table-wrapper').filter({ has: c.page.getByRole('columnheader', { name: 'V2 drain readiness' }) });
+  const nextPage = table.locator('.ant-pagination-next');
+  const activePage = table.locator('.ant-pagination-item-active');
   let stuck = false;
-  const read = () => card.locator('.ant-table-tbody tr.ant-table-row').evaluateAll((trs) => trs.map((tr) => ({
-    nodeId: tr.querySelector('a[href^="/dashboard/nodes/"]')?.getAttribute('href')?.slice('/dashboard/nodes/'.length) ?? null,
-    verdict: ((tr.querySelectorAll('td')[1] as HTMLElement | undefined)?.innerText ?? '').replace(/\s+/g, ' ').trim(),
+  const read = () => table.locator('[data-readiness-node]').evaluateAll((cells) => cells.map((cell) => ({
+    nodeId: cell.getAttribute('data-readiness-node'),
+    verdict: (cell.querySelector('[data-testid="drain-preview-verdict-tag"]') ?? cell).textContent?.trim() ?? '',
   })));
   const turn = async () => {
     if (!(await nextPage.count()) || /\bant-pagination-disabled\b/.test((await nextPage.getAttribute('class')) ?? '')) return false;
@@ -2187,9 +2195,9 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
     stuck = (await activePage.innerText().catch(() => before)) === before;
     return !stuck;
   };
-  // Every page holds a row, so a table of `total` rows has at most `total`
-  // pages; one more is read to see a table with too many.
-  const { rows, pages, complete } = await everyPage(read, turn, total + 1);
+  // Non-worker rows also take up space, even though they have no verdict.
+  // The row count bounds the pages without assuming a page size.
+  const { rows, pages, complete } = await everyPage(read, turn, nodes.length + 1);
   c.rec.check(complete && !stuck, `every page of the table could be read (${pages} read${stuck ? ', the next page never showed' : ''})`);
   const mismatches = previewResultsMismatches(expected, rows);
   c.rec.check(
@@ -2202,7 +2210,6 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
   const after = await adminNodes(c);
   c.rec.check(workers.every((w) => after.find((n) => n.id === w.id)?.drain_phase === w.drain_phase), 'every worker keeps its drain phase');
   await shot(c, 'results');
-  await card.getByRole('button', { name: 'Close' }).click().catch(() => {});
 });
 
 // ------------------------------------------------------------- v2 drains
@@ -2781,8 +2788,8 @@ step('node-v2-hold-shorten-undrain', V2_TAGS, async (c) => {
       };
       await c.page.route(previewUrl, passOn);
       try {
-        await content(c.page).getByRole('button', { name: 'Preview v2 drain' }).click();
-        const refused = previewCard(c.page).locator('.ant-alert', { hasText: 'Could not preview this node (v2 drain in progress)' });
+        await content(c.page).getByRole('button', { name: 'Check v2 drain readiness' }).click();
+        const refused = previewCard(c.page).locator('.ant-alert', { hasText: 'Could not check this node (v2 drain in progress)' });
         c.rec.check(await refused.waitFor({ timeout: previewWaitMs() }).then(() => true, () => false), 'the preview panel says a v2 drain holds the node');
         const got = previewed as { status: number; body: any } | null;
         c.rec.check(got?.status === 409 && got.body?.reason === 'drain_v2_in_progress', `the API answers the preview of a node a v2 drain holds with 409 drain_v2_in_progress (${got?.status} ${got?.body?.reason})`);

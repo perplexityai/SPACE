@@ -6,7 +6,7 @@ import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
 import { confirmationPhrase, formatDuration, heartbeat as nodeHeartbeat, terminateRefusal } from '@/lib/node-drain';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
-import { DrainPreviewAll } from '@/components/drain-preview';
+import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
 import {
   DRAIN_CHANGED,
   compactDrainCell,
@@ -447,7 +447,7 @@ export default function NodesPage() {
   // A forced drain or terminate waiting on its typed confirmation.
   const [typedAction, setTypedAction] = useState<{ node: NodeView; item: NodeAction } | null>(null);
   const [nodeAgeReferenceMs, setNodeAgeReferenceMs] = useState(() => Date.now());
-  // The last "Preview v2 drain on all workers": its rows in the order of the
+  // The last readiness check: its rows in the order of the
   // nodes it previewed, filled in as each answers.
   const [previewAll, setPreviewAll] = useState<{ total: number; rows: (PreviewRow | undefined)[]; running: boolean } | null>(null);
   const previewAllAbort = useRef<AbortController | null>(null);
@@ -789,7 +789,7 @@ export default function NodesPage() {
       (index, result) => {
         if (abort.signal.aborted) return;
         setPreviewAll((current) => {
-          if (!current) return current;
+          if (!current || previewAllAbort.current !== abort || abort.signal.aborted) return current;
           const rows = [...current.rows];
           rows[index] = previewRow(targets[index], result);
           return { ...current, rows };
@@ -808,6 +808,8 @@ export default function NodesPage() {
     setPreviewAll((current) => (current ? { ...current, running: false } : current));
   };
 
+  const readinessRows = previewAll?.rows.filter((row): row is PreviewRow => row !== undefined) ?? [];
+  const readinessByNode = new Map(readinessRows.map((row) => [row.nodeId, row]));
   const nodeColumns: ColumnsType<NodeView> = [
     {
       title: 'Name',
@@ -869,6 +871,16 @@ export default function NodesPage() {
             {lines.map((line) => <Text key={line} style={{ fontSize: 12 }}>{line}</Text>)}
           </Space>
         );
+      },
+    },
+    {
+      title: 'V2 drain readiness',
+      key: 'drain-readiness',
+      width: 160,
+      render: (_, node) => {
+        if (node.role !== 'worker') return null;
+        const row = readinessByNode.get(node.id);
+        return <div data-readiness-node={node.id}><ReadinessBadge result={row?.readiness} failure={row?.failure} /></div>;
       },
     },
     {
@@ -1164,7 +1176,7 @@ export default function NodesPage() {
         <Space>
           <Tooltip title={PREVIEW_TOOLTIP}>
             <Button icon={<EyeOutlined />} loading={previewAll?.running} onClick={startPreviewAll}>
-              Preview v2 drain on all workers
+              Check all listed workers
             </Button>
           </Tooltip>
           <Button
@@ -1220,10 +1232,9 @@ export default function NodesPage() {
       {previewAll ? (
         <DrainPreviewAll
           total={previewAll.total}
-          rows={previewAll.rows.filter((row): row is PreviewRow => row !== undefined)}
+          checked={readinessRows.length}
           running={previewAll.running}
           onCancel={stopPreviewAll}
-          onClose={() => setPreviewAll(null)}
         />
       ) : null}
       <Space style={{ marginBottom: 12 }}>

@@ -31,6 +31,9 @@ use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::snapshot_durable_for_source_release;
+use pplx_space_sandbox_residency::{
+    active_node_reference, k8s_execution_reference, target_node_reference,
+};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -96,30 +99,33 @@ pub async fn node_references(
     k8s_node_name: Option<&str>,
     limit: u32,
 ) -> Result<NodeReferences, DbError> {
-    let rows: Vec<(String, SandboxId)> = sqlx::query_as(sql!(
-        "(SELECT 'active', id FROM sandboxes
-           WHERE active_node_id = $1
-             AND lifecycle NOT IN ('failed', 'deleted')
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let active = active_node_reference("s", "$1");
+        let target = target_node_reference("s", "$1");
+        let execution = k8s_execution_reference("e", "$2");
+        sql!(format!(
+            "(SELECT 'active', id FROM sandboxes s
+           WHERE {active}
            ORDER BY id
            LIMIT $3)
          UNION ALL
-         (SELECT 'target', id FROM sandboxes
-           WHERE target_node_id = $1
-             AND lifecycle NOT IN ('failed', 'deleted')
+         (SELECT 'target', id FROM sandboxes s
+           WHERE {target}
            ORDER BY id
            LIMIT $3)
          UNION ALL
-         (SELECT 'execution', sandbox_id FROM sandbox_k8s_executions
-           WHERE active
-             AND k8s_node_name = $2
+         (SELECT 'execution', sandbox_id FROM sandbox_k8s_executions e
+           WHERE {execution}
            ORDER BY sandbox_id
            LIMIT $3)"
-    ))
-    .bind(node_id)
-    .bind(k8s_node_name)
-    .bind(i64::from(limit))
-    .fetch_all(executor.into_sqlx())
-    .await?;
+        ))
+    });
+    let rows: Vec<(String, SandboxId)> = sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(node_id)
+        .bind(k8s_node_name)
+        .bind(i64::from(limit))
+        .fetch_all(executor.into_sqlx())
+        .await?;
     let mut references = NodeReferences::default();
     for (guard, sandbox_id) in rows {
         match guard.as_str() {
@@ -129,6 +135,159 @@ pub async fn node_references(
         }
     }
     Ok(references)
+}
+
+/// Evidence for one sandbox in the terminate fence's union of references.
+/// Execution-only holders survive even when there is no sandbox row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewNodeReference {
+    pub sandbox_id: SandboxId,
+    pub lifecycle: Option<
+        Result<crate::StoredSandboxLifecycle, pplx_space_sandbox_model::SandboxLifecycleParseError>,
+    >,
+    pub active_node_id: Option<NodeId>,
+    pub target_node_id: Option<NodeId>,
+    pub holds_active: bool,
+    pub holds_target: bool,
+    /// Counts include every active execution, including unnamed executions.
+    pub active_executions: i64,
+    pub executions_on_node: i64,
+    /// Zero when the caller supplies no recorded Kubernetes node name.
+    pub executions_on_other_named_nodes: i64,
+    pub executions_without_node: i64,
+    pub restore_in_flight: bool,
+    pub activation_in_flight: bool,
+    /// The live release would clear this row's active and target placement.
+    /// False for execution-only holders, even if their snapshot is durable.
+    pub releases_placement: bool,
+    /// Only this execution would be retired, and only if `releases_placement`.
+    pub source_execution_id: Option<Uuid>,
+}
+
+/// A bounded prefix by sandbox ID. Overflow means this is incomplete evidence,
+/// never a readiness verdict. A zero limit still probes for overflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewNodeReferences {
+    pub rows: Vec<PreviewNodeReference>,
+    pub overflow: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct PreviewRow {
+    sandbox_id: SandboxId,
+    lifecycle: Option<String>,
+    active_node_id: Option<NodeId>,
+    target_node_id: Option<NodeId>,
+    holds_active: bool,
+    holds_target: bool,
+    active_executions: i64,
+    executions_on_node: i64,
+    executions_on_other_named_nodes: i64,
+    executions_without_node: i64,
+    restore_in_flight: bool,
+    activation_in_flight: bool,
+    releases_placement: bool,
+    source_execution_id: Option<Uuid>,
+}
+
+/// Read at most `limit` distinct holders and probe one more for overflow.
+/// Uses the exact three guards of [`node_references`]; differential PG tests
+/// pin their equivalence. No writes or row locks. The API should pass the
+/// registered node ID and recorded Kubernetes name, read in the same short
+/// read-only snapshot as this evidence and its pool/evacuation reads. A name
+/// mismatch is not resolved here; `None` matches no named executions.
+/// This evidence is advisory: termination must still run its mutating fence.
+pub async fn preview_node_references(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    k8s_node_name: Option<&str>,
+    execution_ownership_ttl_secs: i64,
+    limit: u32,
+) -> Result<PreviewNodeReferences, DbError> {
+    static PREVIEW: LazyLock<String> = LazyLock::new(|| {
+        let releasable = source_releasable("executions.restoring", "executions.activating");
+        let restore_owner = restore_owner("$3");
+        let activation_owner = activation_owner();
+        let active = active_node_reference("s", "$1");
+        let target = target_node_reference("s", "$1");
+        let execution = k8s_execution_reference("e", "$2");
+        let source_execution = source_execution_query("refs.id", "$2");
+        // Bound the union before joining evidence; execution-only IDs must
+        // not disappear through an inner join to sandboxes.
+        sql!(format!(
+            "SELECT refs.id AS sandbox_id, s.lifecycle, s.active_node_id, s.target_node_id,
+                    COALESCE({active}, FALSE) AS holds_active,
+                    COALESCE({target}, FALSE) AS holds_target,
+                    executions.total AS active_executions,
+                    executions.here AS executions_on_node,
+                    executions.elsewhere AS executions_on_other_named_nodes,
+                    executions.unnamed AS executions_without_node,
+                    executions.restoring AS restore_in_flight,
+                    executions.activating AS activation_in_flight,
+                    COALESCE((s.active_node_id = $1 OR s.target_node_id = $1) AND {releasable}, FALSE) AS releases_placement,
+                    ({source_execution}) AS source_execution_id
+               FROM (
+                   SELECT id FROM sandboxes s WHERE {active}
+                   UNION
+                   SELECT id FROM sandboxes s WHERE {target}
+                   UNION
+                   SELECT sandbox_id FROM sandbox_k8s_executions e WHERE {execution}
+                   ORDER BY id LIMIT $4
+               ) refs
+               LEFT JOIN sandboxes s ON s.id = refs.id
+               CROSS JOIN LATERAL (
+                   SELECT COUNT(*) AS total,
+                          COUNT(*) FILTER (WHERE {execution}) AS here,
+                          COUNT(*) FILTER (WHERE e.k8s_node_name <> $2) AS elsewhere,
+                          COUNT(*) FILTER (WHERE e.k8s_node_name IS NULL) AS unnamed,
+                          COALESCE(BOOL_OR({restore_owner}), FALSE) AS restoring,
+                          COALESCE(BOOL_OR({activation_owner}), FALSE) AS activating
+                     FROM sandbox_k8s_executions e
+                    WHERE e.sandbox_id = refs.id AND e.active
+               ) executions
+              ORDER BY refs.id"
+        ))
+    });
+    let mut rows: Vec<PreviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(PREVIEW.as_str()))
+        .bind(node_id)
+        .bind(k8s_node_name)
+        .bind(execution_ownership_ttl_secs)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(executor.into_sqlx())
+        .await?;
+    let overflow = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    Ok(PreviewNodeReferences {
+        overflow,
+        rows: rows
+            .into_iter()
+            .map(|row| PreviewNodeReference {
+                sandbox_id: row.sandbox_id,
+                lifecycle: row.lifecycle.map(|value| value.parse()),
+                active_node_id: row.active_node_id,
+                target_node_id: row.target_node_id,
+                holds_active: row.holds_active,
+                holds_target: row.holds_target,
+                active_executions: row.active_executions,
+                executions_on_node: row.executions_on_node,
+                executions_on_other_named_nodes: row.executions_on_other_named_nodes,
+                executions_without_node: row.executions_without_node,
+                restore_in_flight: row.restore_in_flight,
+                activation_in_flight: row.activation_in_flight,
+                releases_placement: row.releases_placement,
+                source_execution_id: row.source_execution_id,
+            })
+            .collect(),
+    })
+}
+
+fn source_execution_query(sandbox: &str, name: &str) -> String {
+    let execution = k8s_execution_reference("e", name);
+    format!(
+        "SELECT e.id FROM sandbox_k8s_executions e
+          WHERE e.sandbox_id = {sandbox} AND {execution}
+          ORDER BY e.generation DESC LIMIT 1"
+    )
 }
 
 /// Retire `execution_id`, the row's source execution, as `forgotten`, the
@@ -163,33 +322,17 @@ where
     Ok(retired == 1)
 }
 
-/// Boolean SQL fragment over the row aliased `s`: a restore of it may be in
-/// flight: an active execution in `creating`, `created`, `recovering` or
-/// `running` updated within `ttl_param` seconds, the window a restore's
-/// execution owns the row for.
-fn restore_in_flight(ttl_param: &str) -> String {
+/// Ownership predicates over active executions (alias `e`); the preview
+/// aggregates them by holder ID, while the release uses EXISTS.
+fn restore_owner(ttl_param: &str) -> String {
     format!(
-        "EXISTS (
-             SELECT 1
-               FROM sandbox_k8s_executions e
-              WHERE e.sandbox_id = s.id
-                AND e.active
-                AND e.state IN ('creating', 'created', 'recovering', 'running')
-                AND e.updated_at > NOW() - make_interval(secs => {ttl_param})
-         )"
+        "e.state IN ('creating', 'created', 'recovering', 'running')
+         AND e.updated_at > NOW() - make_interval(secs => {ttl_param})"
     )
 }
 
-/// Boolean SQL fragment over the row aliased `s`: an activation of it is in
-/// flight: an active execution whose activation attempt hasn't expired.
-fn activation_in_flight() -> &'static str {
-    "EXISTS (
-         SELECT 1
-           FROM sandbox_k8s_executions e
-          WHERE e.sandbox_id = s.id
-            AND e.active
-            AND e.activation_attempt_expires_at > NOW()
-     )"
+fn activation_owner() -> &'static str {
+    "e.activation_attempt_expires_at > NOW()"
 }
 
 /// Boolean SQL fragment over the row aliased `s`: the terminate's release
@@ -201,9 +344,20 @@ fn activation_in_flight() -> &'static str {
 /// release's candidate read, its guarded update and the drained tick's count
 /// all ask it, so the count never counts a row the release skips.
 fn releasable_suspended(ttl_param: &str) -> String {
+    let ownership = |predicate: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM sandbox_k8s_executions e
+                  WHERE e.sandbox_id = s.id AND e.active AND {predicate})"
+        )
+    };
+    source_releasable(
+        &ownership(&restore_owner(ttl_param)),
+        &ownership(activation_owner()),
+    )
+}
+
+fn source_releasable(in_flight: &str, activating: &str) -> String {
     let durable = snapshot_durable_for_source_release("s");
-    let in_flight = restore_in_flight(ttl_param);
-    let activating = activation_in_flight();
     format!(
         "(s.lifecycle = 'suspended'
           AND {durable}
@@ -264,16 +418,13 @@ where
             .bind(sandbox_id)
             .execute((&mut *tx).into_sqlx())
             .await?;
-        let source: Option<Uuid> = sqlx::query_scalar(sql!(
-            "SELECT id FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND active AND k8s_node_name = $2
-              ORDER BY generation DESC
-              LIMIT 1"
-        ))
-        .bind(sandbox_id)
-        .bind(k8s_node_name)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await?;
+        static SOURCE: LazyLock<String> =
+            LazyLock::new(|| sql!(source_execution_query("$1", "$2")));
+        let source: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(SOURCE.as_str()))
+            .bind(sandbox_id)
+            .bind(k8s_node_name)
+            .fetch_optional((&mut *tx).into_sqlx())
+            .await?;
         let changed = sqlx::query(sqlx::AssertSqlSafe(RELEASE.as_str()))
             .bind(sandbox_id)
             .bind(node_id)

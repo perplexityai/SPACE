@@ -5528,3 +5528,60 @@ async fn a_slot_on_a_v2_draining_node_is_never_claimed_by(by_release: bool) -> T
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn drain_preview_reservations_keep_unnamed_and_claimed_evidence() -> TestResult {
+    use crate::drain_preview::reservation_evidence;
+    use pplx_space_sql_locator::sql;
+    let fixture = postgres_fixture().await?;
+    let template = TemplateName::parse("seed")?;
+    let (release, config, hash) = seed_pool_config(&fixture.pool, 0x62).await?;
+    let (vcpu, memory) = default_shape()?;
+    let mut slots = Vec::new();
+    for (index, state) in ALL_SLOT_STATES.into_iter().enumerate() {
+        let slot = fixture
+            .store
+            .insert_warming_slot(new_slot(
+                config,
+                release,
+                &template,
+                hash,
+                vcpu,
+                memory,
+                &format!("preview-slot-{index}"),
+            ))
+            .await?;
+        let claim =
+            matches!(state, PoolSlotState::Claimed | PoolSlotState::Bound).then(Uuid::now_v7);
+        let name = (state != PoolSlotState::Warming).then_some("preview-worker");
+        sqlx::query(sql!("UPDATE kubernetes_pool_slots SET state = $2, claim_id = $3, k8s_node_name = $4 WHERE id = $1"))
+            .bind(slot.id).bind(state.as_str()).bind(claim).bind(name).execute(&fixture.pool).await?;
+        slots.push((slot, state, claim, name));
+    }
+    let mut ids: Vec<_> = slots
+        .iter()
+        .map(|(slot, ..)| slot.reserved_sandbox_id)
+        .collect();
+    ids.extend([SandboxId::new(), ids[0]]);
+    let mut tx = fixture.pool.begin().await?;
+    sqlx::query(sql!(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let rows = reservation_evidence(&mut *tx, &ids).await?;
+    assert_eq!(rows.len(), slots.len());
+    for (slot, state, claim, name) in slots {
+        let row = rows
+            .iter()
+            .find(|row| row.reserved_sandbox_id == slot.reserved_sandbox_id)
+            .unwrap();
+        assert_eq!(row.slot_id, slot.id);
+        assert_eq!(row.state, state);
+        assert_eq!(row.claim_id, claim);
+        assert_eq!(row.k8s_node_name.as_deref(), name);
+    }
+    assert!(reservation_evidence(&mut *tx, &[]).await?.is_empty());
+    tx.rollback().await?;
+    Ok(())
+}

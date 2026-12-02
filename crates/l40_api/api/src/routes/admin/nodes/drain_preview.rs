@@ -1,9 +1,6 @@
-//! `GET /v1/nodes/{node_id}/drain-v2-preview`: what an evacuating v2 drain
-//! would find on one unsealed node now, asked of the node and changing
-//! nothing there. Before its deadline a drain holds each running sandbox it
-//! could suspend, `pending` with the wait `hold`, whatever this preview lists
-//! for it. The node skips node-manager's orphan inventory for a preview, so
-//! a drain may find more node-wide blockers than a preview does.
+//! A dated, read-only readiness observation for starting a v2 drain, not
+//! permission to terminate. Requires a complete node receipt and a short
+//! Postgres snapshot after the RPC.
 
 use axum::{
     Extension, Json,
@@ -12,13 +9,16 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_accounts::NodeId;
-use pplx_space_node_drain::NodeDrainEngine;
-use pplx_space_node_model::NodeRole;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_node_registration_store::drain_v2::{
-    StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending, StoredV2Wait,
+    PreviewNodeIdentity, StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending,
+    StoredV2Wait, preview_node,
 };
 use pplx_space_postgres_pool::{DbError, DbErrorKind};
-use pplx_space_rpc_contracts::drain_node_signals::DRAIN_CALL_IN_PROGRESS_MARKER;
+use pplx_space_rpc_contracts::drain_node_signals::{
+    DRAIN_CALL_IN_PROGRESS_MARKER, PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_NODE_READ_FAILED,
+    PREVIEW_ORPHAN_INVENTORY_INCOMPLETE, PREVIEW_RECHECK_REQUIRED,
+};
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind, DrainReport, DrainWait};
 
 use crate::middleware::auth::AuthUser;
@@ -27,6 +27,8 @@ use crate::routes::admin::node_store;
 use crate::routes::admin::support::{
     ApiError, api_error, read_db_failure, require_managing_org_admin,
 };
+
+use super::drain_readiness::{self, Code, Readiness, Source};
 
 /// The longest a drain preview takes once its caller is authorized: reading
 /// the node's rows, then finding its node-api, connecting to it, and the call
@@ -82,12 +84,6 @@ impl DrainPreviewError {
     /// node's marker for it: without one, it is a failure of the node's too.
     pub(super) fn from_status(status: tonic::Status) -> Self {
         match status.code() {
-            tonic::Code::Unimplemented => Self::Unsupported(format!(
-                "the node's sandbox-manager or node-api doesn't support drain previews: {status}"
-            )),
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
-                Self::Unreachable(format!("the node didn't answer: {status}"))
-            }
             tonic::Code::Aborted if status.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER) => {
                 Self::Busy(format!(
                     "another drain preview is in progress on the node; retry shortly: {status}"
@@ -95,6 +91,23 @@ impl DrainPreviewError {
             }
             _ if crate::controllers::is_activation_sealed(&status) => {
                 Self::Sealed(status.message().to_owned())
+            }
+            _ if matches!(
+                preview_evidence_error(&status),
+                Some(
+                    PREVIEW_ORPHAN_INVENTORY_INCOMPLETE
+                        | PREVIEW_NODE_READ_FAILED
+                        | PREVIEW_RECHECK_REQUIRED
+                )
+            ) =>
+            {
+                Self::Failed(status)
+            }
+            tonic::Code::Unimplemented => Self::Unsupported(format!(
+                "the node's sandbox-manager or node-api doesn't support drain previews: {status}"
+            )),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+                Self::Unreachable(format!("the node didn't answer: {status}"))
             }
             _ if timed_out(&status) => {
                 Self::Unreachable(format!("the node didn't answer in time: {status}"))
@@ -191,22 +204,6 @@ fn timed_out(status: &tonic::Status) -> bool {
     false
 }
 
-/// `report` with what the admin API itself would refuse a v2 drain of the
-/// node for ([`super::drain_v2_node_refusals`]) ahead of its blockers, each a
-/// node-level one. A drain the API refuses never starts, so a drain of a
-/// node with one would never finish.
-fn with_api_refusals(mut report: DrainReport, refusals: &[&str]) -> DrainReport {
-    report.blocked.splice(
-        0..0,
-        refusals
-            .iter()
-            .map(|reason| pplx_space_sbx_mgr_client::proto::DrainBlocked {
-                reason: (*reason).to_owned(),
-            }),
-    );
-    report
-}
-
 /// The preview as the admin API returns it: the node's report, each entry
 /// under the keys of the stored v2 report (`StoredV2Report`), a wait or an
 /// artifact kind this build doesn't know read as `unspecified` and
@@ -292,15 +289,16 @@ pub(in crate::routes::admin) async fn preview_node_drain(
 ///
 /// A node with a v2 drain recorded, its cancel included, is sealed or about
 /// to be: the preview answers 409 ([`DRAIN_IN_PROGRESS_REASON`]) without
-/// asking it. A node that refuses as sealed while no v2 drain of it is
-/// recorded has an orphaned seal: the preview answers 409
+/// asking it. Other recorded drains also get 409 but do not establish a v2
+/// seal. A node that refuses as sealed with no drain recorded has an
+/// orphaned seal: the preview answers 409
 /// ([`ORPHANED_SEAL_REASON`]), warns and counts it
 /// (`node_drain.v2.orphaned_seal_refusals`); when the re-read that tells
 /// the two apart fails, the read's own error answers, with what the node
 /// said and the refusals. A node busy with another preview answers 503 with
 /// `Retry-After`. A node that answers without a report answers 502
-/// (`node_report_missing`): only a report the node sent, empty or not, is a
-/// preview.
+/// (`node_report_missing`). A legacy report with no full evidence receipt
+/// answers 501: its lists are preserved, but cannot prove readiness.
 async fn preview_within(
     state: &AppState,
     node_id: NodeId,
@@ -335,44 +333,97 @@ async fn preview_within(
         )
         .into_response();
     }
-    let columns = match read_node_rows(
+    let initial = match read_node_rows(
         node_id,
-        "the node's drain columns",
+        "the node's readiness identity",
         until,
         &ran_out,
-        async {
-            pplx_space_node_registration_store::drain_v2::drain_v2_columns(&state.pool, node_id)
-                .await
-        },
+        preview_node(&state.pool, node_id),
     )
     .await
     {
-        Ok(Some(columns)) => columns,
+        Ok(Some(initial)) => initial,
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
         Err(answer) => return answer.into_response(),
     };
-    if columns.engine == NodeDrainEngine::V2 {
-        return drain_in_progress().into_response();
+    let fingerprint = initial.identity;
+    if fingerprint.has_drain() {
+        return drain_in_progress(&fingerprint);
     }
-    let recorded_instance = columns.recorded_instance;
+    if target.managed_by != fingerprint.managed_by
+        || target.role != fingerprint.role
+        || (fingerprint.managed_by == NodeManagedBy::Kubernetes
+            && target.substrate_node_id != fingerprint.k8s_node_name)
+    {
+        let mut readiness = Readiness::default();
+        readiness.push(Code::NodeIdentityChanged, Source::Postgres, None, None);
+        return finish(readiness, serde_json::json!({ "node_id": node_id }));
+    }
+    let recorded_instance = recorded_instance(&fingerprint);
     let refusals = super::drain_v2_node_refusals(target.managed_by, target.role, recorded_instance);
-    let answer = tokio::time::timeout_at(until, state.v2_drain_probe.preview(state, &target))
-        .await
-        .unwrap_or_else(|_| {
-            Err(DrainPreviewError::Unreachable(ran_out(
-                "the node didn't answer the call",
-            )))
-        });
+    let answer = tokio::time::timeout_at(
+        until,
+        state.v2_drain_probe.preview_readiness(state, &target),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(DrainPreviewError::Unreachable(ran_out(
+            "the node didn't answer the call",
+        )))
+    });
     match answer {
-        Ok(response) => match response.report {
-            Some(report) => {
-                Json(preview_body(node_id, &with_api_refusals(report, &refusals))).into_response()
-            }
-            None => {
+        Ok(response) => {
+            let Some(report) = response.report else {
                 tracing::warn!(%node_id, "drain preview failed: the node sent no report");
-                failure_with_refusals(&DrainPreviewError::NoReport, &refusals)
+                return failure_with_refusals(&DrainPreviewError::NoReport, &refusals);
+            };
+            let mut body = preview_body(node_id, &report);
+            let mut readiness = Readiness::default();
+            let Some(evidence) = response.full_evidence else {
+                readiness.push(Code::UnsupportedVersion, Source::Node, None, None);
+                let fields = body.as_object_mut().expect("preview body is an object");
+                fields.insert(
+                    "error".into(),
+                    serde_json::json!("the node did not return a full preview receipt"),
+                );
+                fields.insert(
+                    "reason".into(),
+                    serde_json::json!("node_version_unsupported"),
+                );
+                fields.insert("refusals".into(), serde_json::json!(refusals));
+                return finish(readiness, body);
+            };
+            let rows = drain_readiness::read_node_evidence(&evidence, &report, &mut readiness);
+            if readiness.local_evidence_invalid() {
+                return finish(readiness, body);
             }
-        },
+            if let Err((status, Json(error))) = read_node_rows(
+                node_id,
+                "the final readiness snapshot",
+                until,
+                &ran_out,
+                drain_readiness::read_postgres(
+                    &state.pool,
+                    node_id,
+                    &fingerprint,
+                    &rows,
+                    &report,
+                    &mut readiness,
+                ),
+            )
+            .await
+            {
+                // Keep already-read node evidence and the database error.
+                readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
+                copy_fields(&mut body, error);
+                let status = [status, readiness.status()]
+                    .into_iter()
+                    .max_by_key(StatusCode::as_u16)
+                    .unwrap_or(status);
+                return (status, Json(readiness.body(body, status))).into_response();
+            }
+            finish(readiness, body)
+        }
         Err(DrainPreviewError::Sealed(message)) => {
             // A drain started since the columns were read seals the node
             // legitimately; only a seal no drain records is orphaned. The
@@ -380,26 +431,18 @@ async fn preview_within(
             // reads.
             match read_node_rows(
                 node_id,
-                "the node's drain columns",
+                "the node's readiness identity",
                 until,
                 &ran_out,
-                async {
-                    pplx_space_node_registration_store::drain_v2::drain_v2_columns(
-                        &state.pool,
-                        node_id,
-                    )
-                    .await
-                },
+                preview_node(&state.pool, node_id),
             )
             .await
             {
-                Ok(Some(columns)) if columns.engine == NodeDrainEngine::V2 => {
-                    drain_in_progress().into_response()
-                }
+                Ok(Some(node)) if node.identity.has_drain() => drain_in_progress(&node.identity),
                 // The node's row went while the node answered: it is gone,
                 // not orphaned.
                 Ok(None) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
-                Ok(Some(_)) => {
+                Ok(Some(node)) if node.identity == fingerprint => {
                     tracing::warn!(
                         %node_id,
                         node_said = %message,
@@ -408,6 +451,18 @@ async fn preview_within(
                     );
                     crate::metrics::node_drain::v2_orphaned_seal_refusal(&node_id.to_string());
                     failure_with_refusals(&DrainPreviewError::Sealed(message), &refusals)
+                }
+                Ok(Some(_)) => {
+                    let mut readiness = Readiness::default();
+                    readiness.push(Code::NodeIdentityChanged, Source::Postgres, None, None);
+                    finish(
+                        readiness,
+                        serde_json::json!({
+                            "error": "the node identity changed during the preview",
+                            "node_said": message,
+                            "refusals": refusals,
+                        }),
+                    )
                 }
                 // The re-read failed, so whether the seal is orphaned is
                 // unknown: the read's own answer, with what the node said
@@ -428,16 +483,50 @@ async fn preview_within(
     }
 }
 
-/// The 409 a preview of a node with a v2 drain recorded gets.
-fn drain_in_progress() -> (StatusCode, Json<serde_json::Value>) {
+/// Preview does not run on a node with a recorded drain, under any engine.
+fn drain_in_progress(identity: &PreviewNodeIdentity) -> axum::response::Response {
+    let code = Code::recorded_drain(identity);
+    let (reason, error) = if code == Code::DrainInProgress {
+        (
+            DRAIN_IN_PROGRESS_REASON,
+            "a v2 drain of the node is recorded, so the node is sealed or about to \
+             be; a preview previews only a node no drain holds",
+        )
+    } else {
+        (
+            "non_v2_drain_in_progress",
+            "the node has a recorded drain but no v2 engine; \
+             a preview previews only a node no drain holds",
+        )
+    };
+    let mut readiness = Readiness::default();
+    readiness.push(code, Source::Postgres, None, None);
     (
         StatusCode::CONFLICT,
-        Json(serde_json::json!({
-            "error": "a v2 drain of the node is recorded, so the node is sealed or about to \
-                      be; a preview previews only a node no drain holds",
-            "reason": DRAIN_IN_PROGRESS_REASON,
-        })),
+        Json(readiness.body(
+            serde_json::json!({ "error": error, "reason": reason }),
+            StatusCode::CONFLICT,
+        )),
     )
+        .into_response()
+}
+
+fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Response {
+    let status = readiness.status();
+    (status, Json(readiness.body(body, status))).into_response()
+}
+
+fn copy_fields(to: &mut serde_json::Value, from: serde_json::Value) {
+    if let (Some(to), serde_json::Value::Object(from)) = (to.as_object_mut(), from) {
+        to.extend(from);
+    }
+}
+
+pub(super) fn recorded_instance(identity: &PreviewNodeIdentity) -> bool {
+    identity
+        .instance_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
 }
 
 /// One of the preview's reads of the node's rows, `read` naming it, by
@@ -461,14 +550,20 @@ async fn read_node_rows<T>(
             Some(why) => DrainPreviewError::DatabaseTimeout(format!(
                 "the preview's read of {read} from the database timed out: {why}"
             )),
-            None => return Err(read_db_failure(err)),
+            None => return Err(unknown_db(read_db_failure(err))),
         },
         Err(_) => DrainPreviewError::DatabaseTimeout(ran_out(&format!(
             "it was reading {read} from the database"
         ))),
     };
     tracing::warn!(%node_id, %error, "drain preview timed out");
-    Err(error.response())
+    Err(unknown_db(error.response()))
+}
+
+fn unknown_db((status, Json(body)): ApiError) -> ApiError {
+    let mut readiness = Readiness::default();
+    readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
+    (status, Json(readiness.body(body, status)))
 }
 
 /// Why `err` is a read the database's own bounds ended, or `None` when it is
@@ -494,11 +589,38 @@ fn read_timed_out(err: &DbError) -> Option<&'static str> {
 /// the node didn't answer, but the admin API's own refusals stand. A
 /// refusal to retry carries `Retry-After`.
 fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::response::Response {
-    let (status, Json(mut body)) = error.response();
+    let (mut status, Json(mut body)) = error.response();
     if let Some(fields) = body.as_object_mut() {
         fields.insert("refusals".to_owned(), serde_json::json!(refusals));
     }
-    let mut response = (status, Json(body)).into_response();
+    let reason = match error {
+        DrainPreviewError::DatabaseTimeout(_) => Code::PostgresReadFailed,
+        DrainPreviewError::Unreachable(_) => Code::NodeUnreachable,
+        DrainPreviewError::Unsupported(_) => Code::UnsupportedVersion,
+        DrainPreviewError::Busy(_) => Code::NodeBusy,
+        DrainPreviewError::Sealed(_) => Code::OrphanedSeal,
+        DrainPreviewError::NoReport => Code::MissingReport,
+        DrainPreviewError::Failed(node_status) => {
+            match preview_evidence_error(node_status) {
+                Some(PREVIEW_ORPHAN_INVENTORY_INCOMPLETE) => Code::OrphanInventoryIncomplete,
+                Some(PREVIEW_RECHECK_REQUIRED) => {
+                    status = StatusCode::CONFLICT;
+                    Code::RecheckRequired
+                }
+                // Both the typed node_read_failed signal and an otherwise
+                // unclassified node failure are incomplete evidence.
+                _ => Code::NodeReadFailed,
+            }
+        }
+    };
+    let mut readiness = Readiness::default();
+    let source = if reason == Code::PostgresReadFailed {
+        Source::Postgres
+    } else {
+        Source::Node
+    };
+    readiness.push(reason, source, None, None);
+    let mut response = (status, Json(readiness.body(body, status))).into_response();
     if let Some(value) = error
         .retry_after()
         .and_then(crate::controllers::retry_after_header_value)
@@ -508,6 +630,13 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
             .insert(axum::http::header::RETRY_AFTER, value);
     }
     response
+}
+
+fn preview_evidence_error(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+        .and_then(|value| value.to_str().ok())
 }
 
 #[cfg(test)]

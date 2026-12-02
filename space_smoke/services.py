@@ -62,6 +62,7 @@ from space_smoke.fixtures import (
     KindAdmin,
     KindEcw,
     KindNetworkEcw,
+    create_owned_ecw_sandbox,
     retry_sandbox_delete,
 )
 from space_smoke.native import NativeConfig, NativeSandboxFactory
@@ -647,6 +648,27 @@ class SmokeServices:
                 returned.set()
                 known.set()
 
+        def create_ecw_pool_claim(
+            template: str, metadata: Mapping[str, str]
+        ) -> tuple[str, Compensation]:
+            if not isinstance(kind, KindHarness):
+                raise SmokeConfigurationError("ECW pool claims require the local Kind backend")
+            api_key = secrets.token_hex(32)
+            context.scope.defer(
+                "delete run-scoped ECW credential",
+                lambda: kind.delete_api_key(api_key),
+                critical=True,
+            )
+            kind.seed_api_key(api_key)
+            creator = EcwSdk(
+                EcwConfig(
+                    api_key=api_key,
+                    api_url=kind.config.api_url,
+                    api_host=kind.environment.get("ECW_API_HOST", "api.local.e2b.test"),
+                )
+            )
+            return create_owned_ecw_sandbox(context.scope, creator, template, metadata)
+
         return CommandSandboxFixture(
             context,
             sandboxes[0],
@@ -669,6 +691,7 @@ class SmokeServices:
             _drain_v2_control=(cast(DrainV2Control, kind) if kind is not None else None),
             _create_sandbox=create_owned_sandbox,
             _processes=cast(ProcessSandbox, sandboxes[0]),
+            _create_ecw_pool_claim=create_ecw_pool_claim if kind is not None else None,
         )
 
     @classmethod

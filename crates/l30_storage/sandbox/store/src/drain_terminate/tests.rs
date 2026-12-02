@@ -184,6 +184,33 @@ async fn the_release_takes_only_durable_suspended_rows_with_no_restore_in_flight
 
     let mut expected = vec![by_target, by_active, stale_execution];
     expected.sort();
+    let preview = preview_node_references(pool, node, Some(NODE_NAME), TTL_SECS, 100).await?;
+    assert!(!preview.overflow);
+    assert_eq!(
+        preview
+            .rows
+            .iter()
+            .filter(|row| row.releases_placement)
+            .map(|row| row.sandbox_id)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let restore = preview
+        .rows
+        .iter()
+        .find(|row| row.sandbox_id == restoring)
+        .unwrap();
+    assert!(restore.restore_in_flight);
+    assert!(!restore.releases_placement);
+    assert_eq!(
+        preview
+            .rows
+            .iter()
+            .find(|row| row.sandbox_id == by_active)
+            .unwrap()
+            .source_execution_id,
+        Some(retired)
+    );
     assert_eq!(counted(pool, node).await?, expected);
     assert_eq!(release(pool, node).await?, expected);
     for id in &expected {
@@ -256,6 +283,10 @@ async fn the_release_skips_a_row_with_an_activation_in_flight() -> TestResult {
     };
 
     attempt(60).await?;
+    let preview = preview_node_references(pool, node, Some(NODE_NAME), TTL_SECS, 10).await?;
+    assert!(preview.rows[0].activation_in_flight);
+    assert!(!preview.rows[0].restore_in_flight);
+    assert!(!preview.rows[0].releases_placement);
     assert!(counted(pool, node).await?.is_empty(), "counted in flight");
     assert!(release(pool, node).await?.is_empty());
     assert_eq!(
@@ -366,5 +397,125 @@ async fn the_retire_takes_only_the_named_active_execution() -> TestResult {
     assert!(!retire_source_execution(&mut *tx, id, active).await?);
     tx.commit().await?;
     assert!(!execution_active(pool, active).await?);
+    Ok(())
+}
+
+/// Preview holds exactly the terminate union, including PG-only stopped
+/// rows and execution-only durable rows; its prefix cannot claim completeness.
+#[tokio::test(flavor = "current_thread")]
+async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool).await?;
+    let other = insert_node(pool).await?;
+    let stopped = insert_sandbox(pool, "stopped", Some(node), None).await?;
+    let target = insert_sandbox(pool, "suspended", Some(other), Some(node)).await?;
+    durable_snapshot(pool, target, 60).await?;
+    let execution_only = insert_sandbox(pool, "suspended", None, Some(other)).await?;
+    durable_snapshot(pool, execution_only, 60).await?;
+    let source = insert_execution(pool, execution_only, "suspended", 0).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                activation_attempt_target_state = 'running'
+          WHERE id = $1"
+    ))
+    .bind(source)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    let terminal = insert_sandbox(pool, "deleted", None, None).await?;
+    insert_execution(pool, terminal, "running", 0).await?;
+    let other_execution = insert_execution(pool, target, "suspended", 0).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET k8s_node_name = 'other-worker' WHERE id = $1"
+    ))
+    .bind(other_execution)
+    .execute(pool)
+    .await?;
+    let unnamed = insert_execution(pool, stopped, "suspended", 0).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL WHERE id = $1"
+    ))
+    .bind(unnamed)
+    .execute(pool)
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    for name in [Some(NODE_NAME), Some("mismatched-worker"), None] {
+        let preview = preview_node_references(&mut *tx, node, name, TTL_SECS, 100).await?;
+        let refs = node_references(&mut *tx, node, name, 100).await?;
+        let mut expected = vec![stopped, target];
+        if name == Some(NODE_NAME) {
+            expected.extend([terminal, execution_only]);
+        }
+        expected.sort();
+        let mut terminate_ids = refs.active;
+        terminate_ids.extend(refs.target);
+        terminate_ids.extend(refs.executions);
+        terminate_ids.sort();
+        terminate_ids.dedup();
+        assert_eq!(terminate_ids, expected);
+        assert_eq!(
+            preview
+                .rows
+                .iter()
+                .map(|row| row.sandbox_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!preview.overflow);
+        for limit in [0, 1, expected.len() as u32] {
+            let bounded = preview_node_references(&mut *tx, node, name, TTL_SECS, limit).await?;
+            assert_eq!(bounded.rows, preview.rows[..limit as usize]);
+            assert_eq!(bounded.overflow, (limit as usize) < expected.len());
+        }
+        let stopped_row = preview
+            .rows
+            .iter()
+            .find(|row| row.sandbox_id == stopped)
+            .unwrap();
+        assert!(!stopped_row.releases_placement);
+        assert_eq!(stopped_row.executions_without_node, 1);
+        let target_row = preview
+            .rows
+            .iter()
+            .find(|row| row.sandbox_id == target)
+            .unwrap();
+        assert!(target_row.releases_placement);
+        assert_eq!(target_row.source_execution_id, None);
+        assert_eq!(target_row.active_executions, 1);
+        assert_eq!(
+            target_row.executions_on_other_named_nodes,
+            i64::from(name.is_some())
+        );
+        if name == Some(NODE_NAME) {
+            let row = preview
+                .rows
+                .iter()
+                .find(|row| row.sandbox_id == execution_only)
+                .unwrap();
+            assert!(!row.holds_active && !row.holds_target && !row.releases_placement);
+            assert_eq!(row.source_execution_id, Some(source));
+            assert_eq!(row.executions_on_node, 1);
+            assert!(
+                row.activation_in_flight,
+                "an execution-only holder can be activating"
+            );
+        }
+    }
+    tx.rollback().await?;
+    assert_eq!(release(pool, node).await?, [target]);
+    assert!(execution_active(pool, source).await?);
+    assert!(execution_active(pool, other_execution).await?);
+    assert_eq!(placement(pool, stopped).await?.2, Some(node));
     Ok(())
 }

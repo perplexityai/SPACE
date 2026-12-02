@@ -88,20 +88,24 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from space_smoke.capabilities import (
     CallAnswer,
     CommandSandbox,
+    DrainPreviewRefused,
     DrainV2Control,
     DrainV2Status,
     DurableLifecycleSandbox,
+    KindWarmPoolConfig,
     KindWorkerControl,
     RawCallSandbox,
     ResidentLifecycleSandbox,
     SandboxRowState,
     SnapshotRecord,
+    WarmPoolCandidate,
+    WarmPoolSelection,
 )
 from space_smoke.runtime import (
     Compensation,
@@ -1231,7 +1235,7 @@ class DrainV2Assertions:
         self.expect_lifecycles(lifecycles)
         return sandboxes, lifecycles, digests
 
-    def run_on(self, sandbox: DurableLifecycleSandbox, command: str, *, timeout: float = COMMAND_SECONDS) -> Any:
+    def run_on(self, sandbox: CommandSandbox, command: str, *, timeout: float = COMMAND_SECONDS) -> Any:
         """Run `command` in a run-owned sandbox, retrying while its data plane comes up."""
 
         deadline = time.monotonic() + timeout
@@ -1549,6 +1553,76 @@ class DrainV2Assertions:
         """The pinned worker's v2 drain preview, through the admin API."""
 
         return self._control.drain_v2_preview(self.node_id)
+
+    def settled_preview(self, *, timeout: float) -> dict[str, Any]:
+        """`preview` once it answers 200, waiting out only a 409
+        `lifecycle_settling`: a just-stopped sandbox's execution row counts as
+        a restore in flight until the restore-ownership TTL ages it out.
+        Records how long the wait took."""
+
+        started = time.monotonic()
+        while True:
+            try:
+                report = self.preview()
+                break
+            except DrainPreviewRefused as refusal:
+                self._fixture.verify(
+                    refusal.status == 409
+                    and refusal.reason == "lifecycle_settling"
+                    and time.monotonic() - started < timeout,
+                    "the preview answered something other than a settling sandbox, or never settled",
+                    refusal=str(refusal)[:2000],
+                )
+                self._fixture.wait(10)
+        self._fixture.record("preview_settled_after_seconds", round(time.monotonic() - started))
+        return report
+
+    @contextmanager
+    def readiness_warm_slot(
+        self, shape: KindWarmPoolConfig
+    ) -> Iterator[tuple[WarmPoolSelection, WarmPoolCandidate]]:
+        """One real, receipt-owned Kind pool slot on the pinned worker."""
+        release = self._control.acquire_cold_create_setup()
+        lease = self._scope.defer("release the warm-pool setup lease", release, critical=True)
+        try:
+            selection = self._control.prepare_warm_pool("seed", shape)
+            restore = self._scope.defer(
+                "restore the readiness test's warm-pool configuration",
+                selection.restore,
+                critical=True,
+            )
+            try:
+                candidate = self.warm_slot(selection.config_id)
+                self._fixture.verify(
+                    candidate.node_name == self.node_name and candidate.state == "started",
+                    "the ready pool slot is not a running VM on the pinned worker",
+                    candidate=asdict(candidate),
+                )
+                yield selection, candidate
+            finally:
+                restore.release()
+        finally:
+            lease.release()
+
+    def warm_slot(self, config_id: str) -> WarmPoolCandidate:
+        return self._control.warm_pool_candidate(config_id)
+
+    def expect_slot_claim(
+        self, sandbox_id: str, candidate: WarmPoolCandidate
+    ) -> None:
+        claimed = self._control.warm_pool_claim_pod(self.bare_id(sandbox_id))
+        self._fixture.verify(
+            candidate.sandbox_id == self.bare_id(sandbox_id) == claimed.sandbox_id
+            and candidate.pod_name == claimed.pod_name
+            and candidate.pod_uid == claimed.pod_uid
+            and candidate.slot_id == claimed.slot_id
+            and candidate.config_id == claimed.config_id
+            and candidate.node_name == claimed.node_name
+            and claimed.state == "started",
+            "the create did not adopt the ready VM",
+            candidate=asdict(candidate),
+            claimed=asdict(claimed),
+        )
 
     def plant_quarantined_sandbox(self, *, timeout: float = 300) -> tuple[str, Compensation]:
         """A sandbox the pinned worker quarantines: a cache directory named

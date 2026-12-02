@@ -7,7 +7,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_drain::NodeDrainEngine;
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,57 @@ pub async fn drain_v2_columns(
         })
     })
     .transpose()
+}
+
+/// The identity bound to a readiness probe, not a lock or a grant to
+/// terminate. Heartbeat freshness is read alongside, but is not identity:
+/// a normal heartbeat between the two reads must not invalidate a preview.
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct PreviewNodeIdentity {
+    pub managed_by: NodeManagedBy,
+    pub role: NodeRole,
+    pub k8s_node_name: Option<String>,
+    pub k8s_node_uid: Option<String>,
+    pub instance_id: Option<String>,
+    pub drain_engine: Option<String>,
+    pub drain_phase: Option<String>,
+    pub drain_status: Option<serde_json::Value>,
+}
+
+impl PreviewNodeIdentity {
+    pub fn has_drain(&self) -> bool {
+        self.drain_engine.is_some() || self.drain_phase.is_some() || self.drain_status.is_some()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PreviewNode {
+    #[sqlx(flatten)]
+    pub identity: PreviewNodeIdentity,
+    pub heartbeat_fresh: bool,
+}
+
+/// Read the target fingerprint and the same heartbeat test as v2 start,
+/// without taking the evacuation lock or inspecting the cluster cap.
+pub async fn preview_node(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+) -> Result<Option<PreviewNode>, DbError> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let fresh = pplx_space_sandbox_residency::node_heartbeat_fresh("$1");
+        sql!(format!(
+            "SELECT n.managed_by, n.role, k.k8s_node_name, k.k8s_node_uid,
+                    k.instance_id, n.drain_engine, n.drain_phase, n.drain_status,
+                    {fresh} AS heartbeat_fresh
+               FROM nodes n
+               LEFT JOIN node_k8s k ON k.node_id = n.id
+              WHERE n.id = $1"
+        ))
+    });
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql!(QUERY.as_str())))
+        .bind(node_id)
+        .fetch_optional(executor.into_sqlx())
+        .await?)
 }
 
 /// Start a v2 drain on a node `update_drain_phase` has just moved to

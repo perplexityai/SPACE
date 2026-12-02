@@ -118,15 +118,6 @@ export class KindNodes {
   }
 }
 
-// The verdict a v2 drain preview's text or tag names, as the console shows
-// it (`previewVerdict` in `ui/src/lib/drain-preview.ts`): "would finish",
-// "would wait" or "would block"; null for text that names none, or more
-// than one.
-export function previewVerdictIn(text: string): 'finish' | 'wait' | 'block' | null {
-  const named = [...new Set([...text.matchAll(/\bwould (finish|wait|block)\b/g)].map((m) => m[1]))];
-  return named.length === 1 ? (named[0] as 'finish' | 'wait' | 'block') : null;
-}
-
 // The console's wait for one preview and its bound on the previews the nodes
 // list runs at once (`DRAIN_PREVIEW_TIMEOUT_MS` and `PREVIEW_ALL_CONCURRENCY`
 // in `ui/src/lib/drain-preview.ts`, which a unit test holds these to).
@@ -149,14 +140,68 @@ export function previewAllWaitMs(workers: number): number {
   return Math.ceil(workers / CONSOLE_PREVIEW_CONCURRENCY) * CONSOLE_PREVIEW_TIMEOUT_MS + PREVIEW_WAIT_MARGIN_MS;
 }
 
-// A row of the nodes list's preview results as its verdict cell reads: a
-// preview's verdict, or "error" for a preview that failed.
-export type ResultVerdict = 'finish' | 'wait' | 'block' | 'error';
+export type ResultVerdict = 'clean' | 'not_clean' | 'unknown';
 
-// The verdict a results row's verdict cell shows (`verdictTag` in
-// `ui/src/components/drain-preview.tsx`), or null for a cell that shows none.
+// Read just the badge text, never a reason or the timestamp below it.
 export function resultVerdictIn(text: string): ResultVerdict | null {
-  return previewVerdictIn(text) ?? (/^error\b/.test(text.trim()) ? 'error' : null);
+  switch (text.trim()) {
+    case 'CLEAN': return 'clean';
+    case 'NOT CLEAN': return 'not_clean';
+    case 'UNKNOWN': return 'unknown';
+    default: return null;
+  }
+}
+
+// What a readiness cell shows for a worker the nodes list has not checked
+// (`ReadinessBadge` in `ui/src/components/drain-preview.tsx`).
+export const NOT_CHECKED_TEXT = 'Not checked';
+
+// A non-200 the admin API answers a readiness check of one worker with on
+// purpose (`preview_within` in
+// `crates/l40_api/api/src/routes/admin/nodes/drain_preview.rs`), and the
+// label the node page's panel names it by: "Could not check this node
+// (<label>)" (`failureLabel` in `ui/src/lib/drain-preview.ts`). `holds` is
+// what the admin node read before the check must show for the step to
+// accept it.
+export interface PreviewRefusal {
+  status: number;
+  reason: string;
+  label: string;
+  holds: (node: Pick<AdminNode, 'drain_phase' | 'drain_engine'>) => boolean;
+}
+
+// The refusals `node-drain-preview` accepts. It checks the worker with the
+// most sandboxes, whatever drain holds it, on a stack whose workers can be
+// older than its API; any other non-200 fails the step.
+export const ACCEPTED_PREVIEW_REFUSALS: readonly PreviewRefusal[] = [
+  // 409 drain_v2_in_progress: a v2 drain of the node is recorded, its cancel
+  // included, so the API answers without asking the node. The step meets it
+  // when a v2 drain step, or an operator, left that worker held.
+  { status: 409, reason: 'drain_v2_in_progress', label: 'v2 drain in progress', holds: (n) => n.drain_engine === 'v2' },
+  // 409 non_v2_drain_in_progress: the same for a recorded drain of another
+  // engine, which a v1 drain step can leave on that worker. The console
+  // shows it as a plain error.
+  { status: 409, reason: 'non_v2_drain_in_progress', label: 'error', holds: (n) => !!n.drain_phase && n.drain_engine !== 'v2' },
+  // 501 node_version_unsupported: the worker's sandbox-manager or node-api
+  // predates the full readiness receipt, or drain previews altogether. The
+  // step meets it on a stack whose workers run an older build than its API.
+  { status: 501, reason: 'node_version_unsupported', label: 'version too old', holds: () => true },
+  // 409 lifecycle_settling: a sandbox on the worker is between lifecycle
+  // states, such as a just-stopped one whose execution row still counts as
+  // a restore in flight until the ownership TTL (300 s) ages it out. The step
+  // meets it right after seeding. It can't read execution rows, so it accepts
+  // this on any worker; the console shows it as a plain error.
+  { status: 409, reason: 'lifecycle_settling', label: 'error', holds: () => true },
+];
+
+// The accepted refusal a non-200 readiness answer is, or null for any other.
+export function acceptedPreviewRefusal(
+  node: Pick<AdminNode, 'drain_phase' | 'drain_engine'>,
+  status: number | undefined,
+  body: unknown,
+): PreviewRefusal | null {
+  const reason = body && typeof body === 'object' ? (body as { reason?: unknown }).reason : undefined;
+  return ACCEPTED_PREVIEW_REFUSALS.find((r) => r.status === status && r.reason === reason && r.holds(node)) ?? null;
 }
 
 // Every row of a paginated table: `read` gives the rows of the page shown,
@@ -178,8 +223,8 @@ export async function everyPage<T>(
 // What the nodes list's results, read from every page, get wrong against
 // `expected`: each listed worker's verdict from the answer to the preview
 // the page asked of it, or null for a worker it asked nothing. Empty when
-// every worker has exactly one row, showing that verdict, and no other node
-// has one.
+// every worker has exactly one row, showing that verdict, or for a worker
+// asked nothing `NOT_CHECKED_TEXT` or no text, and no other node has one.
 export function previewResultsMismatches(
   expected: ReadonlyMap<string, ResultVerdict | null>,
   shown: readonly { nodeId: string | null; verdict: string }[],
@@ -198,8 +243,10 @@ export function previewResultsMismatches(
     }
     const want = expected.get(row.nodeId) ?? null;
     const got = resultVerdictIn(row.verdict);
-    if (want === null) mismatches.push(`${row.nodeId} has a row but the page asked no preview of it`);
-    else if (got !== want) mismatches.push(`${row.nodeId} shows ${got ?? `"${row.verdict}"`}, but its preview answered ${want}`);
+    if (want === null) {
+      if (got !== null) mismatches.push(`${row.nodeId} has a verdict but the page asked no preview of it`);
+      else if (row.verdict !== '' && row.verdict !== NOT_CHECKED_TEXT) mismatches.push(`${row.nodeId} shows "${row.verdict}", but the page asked no preview of it`);
+    } else if (got !== want) mismatches.push(`${row.nodeId} shows ${got ?? `"${row.verdict}"`}, but its preview answered ${want}`);
   }
   for (const [nodeId, rows] of seen) {
     if (rows > 1) mismatches.push(`${nodeId} has ${rows} rows`);

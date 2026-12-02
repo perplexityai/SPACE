@@ -62,10 +62,12 @@ import {
 import {
   DRAIN_PREVIEW_TIMEOUT_MS,
   PREVIEW_TOOLTIP,
+  failedReadiness,
   previewFailure,
   previewPath,
   type DrainPreview,
   type PreviewFailure,
+  type Readiness,
 } from '@/lib/drain-preview';
 import { serialReads, withTimeout, type SerialReads } from '@/lib/serial-reads';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
@@ -187,7 +189,7 @@ export default function NodeDetailPage() {
   const [preview, setPreview] = useState<DrainPreview | null>(null);
   const [previewError, setPreviewError] = useState<PreviewFailure | null>(null);
   const [previewing, setPreviewing] = useState(false);
-  const [previewedAt, setPreviewedAt] = useState<number | null>(null);
+  const [failedResult, setFailedResult] = useState<Readiness | null>(null);
   const previewRequest = useRef(0);
 
   // A poll tick skips while a read of the same kind is pending; any other
@@ -370,7 +372,7 @@ export default function NodeDetailPage() {
     setPreview(null);
     setPreviewError(null);
     setPreviewing(false);
-    setPreviewedAt(null);
+    setFailedResult(null);
     void loadNode();
     void loadCounts();
     void loadEvents();
@@ -481,15 +483,18 @@ export default function NodeDetailPage() {
   const runPreview = () => {
     const request = ++previewRequest.current;
     setPreviewing(true);
+    setPreview(null);
     setPreviewError(null);
+    setFailedResult(null);
     withTimeout(DRAIN_PREVIEW_TIMEOUT_MS, (signal) => adminApi.get<DrainPreview>(previewPath(id), { signal }))
       .then((loaded) => {
         if (request !== previewRequest.current) return;
         setPreview(loaded);
-        setPreviewedAt(Date.now());
       })
       .catch((err: unknown) => {
-        if (request === previewRequest.current) setPreviewError(previewFailure(err));
+        if (request !== previewRequest.current) return;
+        setPreviewError(previewFailure(err));
+        setFailedResult(failedReadiness(err));
       })
       .finally(() => {
         if (request === previewRequest.current) setPreviewing(false);
@@ -628,7 +633,7 @@ export default function NodeDetailPage() {
           ))}
           {previewable ? (
             <Tooltip title={PREVIEW_TOOLTIP}>
-              <Button icon={<EyeOutlined />} loading={previewing} onClick={runPreview}>Preview v2 drain</Button>
+              <Button icon={<EyeOutlined />} loading={previewing} onClick={runPreview}>Check v2 drain readiness</Button>
             </Tooltip>
           ) : null}
           <Button icon={<ReloadOutlined />} onClick={refreshAll} disabled={!!busy}>Refresh</Button>
@@ -850,7 +855,7 @@ export default function NodeDetailPage() {
       {v2Drain ? (drain ? <DrainProgressPanel drain={drain} nowMs={nowMs} /> : <DrainProgressUnreadable />) : null}
 
       {previewable && (preview || previewError || previewing) ? (
-        <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} previewedAt={previewedAt} />
+        <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} failureReadiness={failedResult} />
       ) : null}
 
       <Card size="small" title="Node">

@@ -35,6 +35,7 @@ from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, url
 
 from space_smoke.capabilities import (
     CallAnswer,
+    DrainPreviewRefused,
     DrainV2Status,
     NodeCliOutcome,
     ControllerLease,
@@ -7503,7 +7504,11 @@ class KindHarness:
             if retry_after is not None and time.monotonic() + retry_after < give_up_at:
                 time.sleep(retry_after)
                 continue
-            raise RuntimeError(f"admin drain preview returned HTTP {status}: {detail}")
+            try:
+                reason = json.loads(raw or b"null").get("reason")
+            except (ValueError, AttributeError):
+                reason = None
+            raise DrainPreviewRefused(status, reason if isinstance(reason, str) else None, detail)
 
     def plant_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> str:
         path = f"{SANDBOX_CACHE_ROOT}/{uuid.UUID(sandbox_id)}"

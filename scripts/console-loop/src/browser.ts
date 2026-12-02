@@ -40,7 +40,7 @@ export async function showLoopbackHostsOnly(context: BrowserContext): Promise<vo
 
 // A button on the page: its visible text, whitespace collapsed, and its
 // accessible name. An icon inside a button lends the name its label, so the
-// name of a button showing "Preview v2 drain" is "eye Preview v2 drain".
+// name of a button showing "Check v2 drain readiness" is "eye Check v2 drain readiness".
 export interface ButtonCandidate {
   text: string;
   name: string;

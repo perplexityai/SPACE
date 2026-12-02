@@ -216,7 +216,8 @@ fn suspended(facts: &EvacuationFacts, homed_elsewhere: bool) -> EvacuationVerdic
 /// The row as [`read_facts`] decodes it.
 #[derive(sqlx::FromRow)]
 struct FactsRow {
-    lifecycle: String,
+    reported: Uuid,
+    lifecycle: Option<String>,
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
     current_local_artifact_id: Option<Uuid>,
@@ -226,23 +227,21 @@ struct FactsRow {
     durable_for_source_release: bool,
 }
 
-/// The facts [`decide`] needs of `sandbox_id`, for an evacuation of
-/// `reported` (a full snapshot's artifact) that `node_id` reported; `None`
-/// when the row is gone. One read: it takes no lock and writes nothing.
+/// The facts for each reported evacuation, in input order; `None` when
+/// the row is gone. One statement, shared by singleton and batch callers.
 async fn read_facts(
     executor: impl Executor<'_>,
     node_id: NodeId,
-    sandbox_id: SandboxId,
-    reported: Uuid,
-) -> Result<Option<EvacuationFacts>, DbError> {
-    /// `$1` = sandbox id, `$2` = node id, `$3` = the reported artifact,
+    evacuations: &[(SandboxId, Uuid)],
+) -> Result<Vec<Option<EvacuationFacts>>, DbError> {
+    /// `$1` = sandbox ids, `$2` = node id, `$3` = reported artifacts,
     /// `$4` = the full artifact kind.
     static FACTS: LazyLock<String> = LazyLock::new(|| {
-        let reported = artifact_has_durable_copy("s.id", "$3", "$4");
+        let reported = artifact_has_durable_copy("s.id", "input.reported", "$4");
         let pinned = artifact_has_durable_copy("s.id", "s.current_local_artifact_id", "$4");
         let source_release = snapshot_durable_for_source_release("s");
         sql!(format!(
-            "SELECT s.lifecycle, s.active_node_id, s.target_node_id,
+            "SELECT input.reported, s.lifecycle, s.active_node_id, s.target_node_id,
                     s.current_local_artifact_id,
                     EXISTS (
                       SELECT 1 FROM sandbox_k8s_executions e
@@ -255,32 +254,39 @@ async fn read_facts(
                     {reported} AS reported_artifact_durable,
                     (s.current_local_artifact_id IS NOT NULL AND {pinned})
                         AS pinned_artifact_durable,
-                    {source_release} AS durable_for_source_release
-               FROM sandboxes s
-              WHERE s.id = $1"
+                    COALESCE({source_release}, FALSE) AS durable_for_source_release
+               FROM unnest($1::UUID[], $3::UUID[]) WITH ORDINALITY AS input(id, reported, ordinal)
+               LEFT JOIN sandboxes s ON s.id = input.id
+              ORDER BY input.ordinal"
         ))
     });
-    let row: Option<FactsRow> = sqlx::query_as(sqlx::AssertSqlSafe(FACTS.as_str()))
-        .bind(sandbox_id)
+    let (ids, reports): (Vec<_>, Vec<_>) = evacuations.iter().copied().unzip();
+    let rows: Vec<FactsRow> = sqlx::query_as(sqlx::AssertSqlSafe(FACTS.as_str()))
+        .bind(ids)
         .bind(node_id)
-        .bind(reported)
+        .bind(reports)
         .bind(ArtifactKind::Full.as_str())
-        .fetch_optional(executor.into_sqlx())
+        .fetch_all(executor.into_sqlx())
         .await?;
-    Ok(row.map(|row| EvacuationFacts {
-        lifecycle: row.lifecycle.parse(),
-        active_node_id: row.active_node_id,
-        target_node_id: row.target_node_id,
-        pin: match row.current_local_artifact_id {
-            None => Pin::None,
-            Some(pin) if pin == reported => Pin::Reported,
-            Some(_) => Pin::Other,
-        },
-        runs_on_named_other_node: row.runs_on_named_other_node,
-        reported_artifact_durable: row.reported_artifact_durable,
-        pinned_artifact_durable: row.pinned_artifact_durable,
-        durable_for_source_release: row.durable_for_source_release,
-    }))
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            row.lifecycle.map(|lifecycle| EvacuationFacts {
+                lifecycle: lifecycle.parse(),
+                active_node_id: row.active_node_id,
+                target_node_id: row.target_node_id,
+                pin: match row.current_local_artifact_id {
+                    None => Pin::None,
+                    Some(pin) if pin == row.reported => Pin::Reported,
+                    Some(_) => Pin::Other,
+                },
+                runs_on_named_other_node: row.runs_on_named_other_node,
+                reported_artifact_durable: row.reported_artifact_durable,
+                pinned_artifact_durable: row.pinned_artifact_durable,
+                durable_for_source_release: row.durable_for_source_release,
+            })
+        })
+        .collect())
 }
 
 /// Whether `sandbox_id` still needs `node_id`, for the evacuation of the
@@ -292,8 +298,25 @@ pub async fn evacuation_verdict(
     sandbox_id: SandboxId,
     reported: Uuid,
 ) -> Result<EvacuationVerdict, DbError> {
-    let facts = read_facts(executor, node_id, sandbox_id, reported).await?;
-    Ok(decide(node_id, facts.as_ref()))
+    let facts = read_facts(executor, node_id, &[(sandbox_id, reported)]).await?;
+    Ok(decide(node_id, facts.first().and_then(Option::as_ref)))
+}
+
+/// Batch the same facts and classifier as [`evacuation_verdict`] in one
+/// statement, including missing rows and mismatched reported artifacts.
+/// Results follow input order, including duplicates. The caller bounds the
+/// reported evacuation list and may pass its short read-only snapshot.
+/// No writes, locks, or per-sandbox database round trips.
+pub async fn evacuation_verdicts(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    evacuations: &[(SandboxId, Uuid)],
+) -> Result<Vec<EvacuationVerdict>, DbError> {
+    Ok(read_facts(executor, node_id, evacuations)
+        .await?
+        .iter()
+        .map(|facts| decide(node_id, facts.as_ref()))
+        .collect())
 }
 
 #[cfg(test)]

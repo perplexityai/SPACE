@@ -2252,6 +2252,16 @@ class NodeCliOutcome:
     stderr: str
 
 
+class DrainPreviewRefused(RuntimeError):
+    """A drain preview the API answered with an error status: the status,
+    and the body's `reason` (None when it has none)."""
+
+    def __init__(self, status: int, reason: str | None, detail: str) -> None:
+        super().__init__(f"admin drain preview returned HTTP {status}: {detail}")
+        self.status = status
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class DrainV2Status:
     """`nodes.drain_engine` and `nodes.drain_status` of one node; `status` is the JSON object."""
@@ -2260,7 +2270,7 @@ class DrainV2Status:
     status: dict[str, Any] | None
 
 
-class DrainV2Control(KindWorkerControl, Protocol):
+class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     """Kind-only operations for the drain v2 scenarios, with the controller's
     drain env and the Kind worker's instance, stop and replacement."""
 
@@ -2300,8 +2310,15 @@ class DrainV2Control(KindWorkerControl, Protocol):
 
     def drain_v2_preview(self, node_id: str) -> dict[str, Any]:
         """`GET /nodes/{node_id}/drain-v2-preview`: what a v2 drain would find
-        on the node, which the node answers without changing anything."""
+        on the node, which the node answers without changing anything. An
+        error status raises `DrainPreviewRefused`."""
         ...
+
+    def acquire_cold_create_setup(self) -> Callable[[], None]: ...
+
+    def prepare_warm_pool(
+        self, template: str, config: KindWarmPoolConfig
+    ) -> WarmPoolSelection: ...
 
     def plant_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> str:
         """Make an empty sandbox cache directory named `sandbox_id` on the
