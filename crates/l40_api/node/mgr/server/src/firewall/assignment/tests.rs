@@ -238,7 +238,8 @@ fn failed_write_publishes_nothing_and_lost_reply_replays() {
 }
 
 /// Catches a store that stays authoritative after a replacement it can't
-/// prove durable, or that acknowledges a retry by reading that replacement back.
+/// prove durable, that acknowledges a retry by reading that replacement back,
+/// or that a reopen doesn't make available again.
 #[test]
 fn unsynced_replace_is_unavailable_until_reopened() {
     let (_dir, path) = record_path();
@@ -263,10 +264,10 @@ fn unsynced_replace_is_unavailable_until_reopened() {
     );
     store.current().unwrap_err();
 
-    let reopened = open(&path);
-    assert_eq!(current(&reopened), Some(accepted(13, 2, &thirteen)));
+    store.reopen().unwrap();
+    assert_eq!(current(&store), Some(accepted(13, 2, &thirteen)));
     assert_eq!(
-        reopened.accept(NODE, incoming(13, 2, &thirteen)).unwrap(),
+        store.accept(NODE, incoming(13, 2, &thirteen)).unwrap(),
         Acceptance::Replayed
     );
 }

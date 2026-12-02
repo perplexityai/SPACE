@@ -31,6 +31,8 @@ pub struct SlotFirewallRequest {
     pub slot_id: u32,
     /// When set, a slot or namespace that isn't this target is `Changed`.
     pub expected: Option<SlotTarget>,
+    /// Reads the table first, and submits only if that isn't a match.
+    pub skip_matching: bool,
 }
 
 /// The occupant of a slot, as discovered or as an attempt reached it.
@@ -128,8 +130,9 @@ pub struct SlotFirewallAttempt {
     pub slot_generation: u64,
     pub sandbox_id: Option<String>,
     pub namespace: NamespaceIdentity,
-    /// Diagnostic only; `readback` is the evidence.
-    pub submitted: InstallOutcome,
+    /// Diagnostic only; `readback` is the evidence. Unset when the table
+    /// already matched, so nothing was submitted.
+    pub submitted: Option<InstallOutcome>,
     pub readback: Verification,
     pub current: Result<(), Stale>,
 }
@@ -140,14 +143,6 @@ impl SlotFirewallAttempt {
     /// check. It admits no traffic; a later reader revalidates.
     pub fn verified(&self) -> bool {
         self.readback == Verification::Match && self.current.is_ok()
-    }
-
-    pub fn target(&self) -> SlotTarget {
-        SlotTarget {
-            slot_generation: self.slot_generation,
-            sandbox_id: self.sandbox_id.clone(),
-            namespace: Some(self.namespace),
-        }
     }
 }
 
@@ -331,8 +326,16 @@ fn apply_blocking(
     if expected.is_some_and(|target| target.namespace.is_some_and(|pinned| pinned != namespace)) {
         return SlotFirewallReport::NotRun(NotRun::Changed);
     }
-    let submitted = install_with(&render(&desired.revision), &netns, nft);
-    let readback = verify_with(&desired.revision, &netns, nft);
+    let before = request
+        .skip_matching
+        .then(|| verify_with(&desired.revision, &netns, nft));
+    let (submitted, readback) = match before {
+        Some(Verification::Match) => (None, Verification::Match),
+        _ => {
+            let submitted = install_with(&render(&desired.revision), &netns, nft);
+            (Some(submitted), verify_with(&desired.revision, &netns, nft))
+        }
+    };
     let current = still_current(pool, assignments, &desired, &owned.record, &path, namespace);
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {
         node_id: desired.node_id,

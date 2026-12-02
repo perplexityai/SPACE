@@ -479,15 +479,16 @@ enum FirewallSlotDispatchOutcome {
   FIREWALL_SLOT_DISPATCH_OUTCOME_SUPERSEDED = 2;
   // Nothing reached nft.
   FIREWALL_SLOT_DISPATCH_OUTCOME_NOT_RUN = 3;
-  // Submitted once, and the slot's readback listed exactly this revision.
+  // Submitted at most once, and the slot's readback listed exactly this
+  // revision; a table already listing it is not submitted.
   // A point-in-time observation of one slot, not node-wide verification.
   FIREWALL_SLOT_DISPATCH_OUTCOME_MATCHED = 4;
   // Submitted once; the readback listed something else.
   FIREWALL_SLOT_DISPATCH_OUTCOME_MISMATCHED = 5;
   // Submitted once; the readback could not tell.
   FIREWALL_SLOT_DISPATCH_OUTCOME_INCONCLUSIVE = 6;
-  // Submitted once, but the assignment, slot or namespace changed, or could no
-  // longer be confirmed, before the final check.
+  // Read or submitted, but the assignment, slot or namespace changed, or
+  // could no longer be confirmed, before the final check.
   FIREWALL_SLOT_DISPATCH_OUTCOME_STALE = 7;
   // The slot apply's job ended without a result, so nft may have run.
   FIREWALL_SLOT_DISPATCH_OUTCOME_UNKNOWN = 8;

@@ -3,7 +3,7 @@
 //! the bound slot, so an apply there would show. `linux` repeats one delivery
 //! against nftables.
 
-use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pplx_space_host_layout::identities::users;
 use pplx_space_uds_peer_auth::{LocalRole, PeerIdentity, UdsPeerAccount, UdsPeerAuthorizer};
@@ -12,17 +12,15 @@ use tokio::sync::oneshot;
 use tonic::{Code, Request, Response};
 
 use super::*;
-use crate::firewall::assignment::Unavailable;
 use crate::firewall::rules::install::InstallOutcome;
-use crate::proto::FirewallRulesAssignment;
+use crate::proto::{FirewallRulesAssignment, FirewallRulesCensus, FirewallRulesSlotOutcome};
 use crate::service::tests::service_tests::service_for_unit_tests;
 use crate::slot_pool::firewall_rules::tests::{
     BOUND, FakeHost, Fault, Hook, NODE, bounded, busy, document, fake_nft, heal, hook, installed,
     poison, set_slot,
 };
 use crate::slot_pool::{
-    NamespaceIdentity, NetworkPoolConfig, NotRunnable, SlotFirewallAttempt, SlotHealth, SlotState,
-    SlotStoreError,
+    NamespaceIdentity, NetworkPoolConfig, SlotFirewallAttempt, SlotState, SlotStoreError,
 };
 
 mod delivery;
@@ -427,16 +425,15 @@ fn attempted(readback: Verification, current: Result<(), Stale>) -> SlotFirewall
             device: 1,
             inode: 1,
         },
-        submitted: InstallOutcome::Committed,
+        submitted: Some(InstallOutcome::Committed),
         readback,
         current,
     }))
 }
 
-// Catches an outcome misreported, a changed target or an uncertain result
-// taken for the other, or anything else that ends, in either mode.
+// Catches an outcome misreported.
 #[tokio::test]
-async fn each_report_is_one_outcome_and_ends_only_drift_or_uncertainty() {
+async fn each_report_is_one_outcome() {
     let cancelled = tokio::spawn(std::future::pending::<()>());
     cancelled.abort();
     let unknown = cancelled.await.unwrap_err();
@@ -444,117 +441,37 @@ async fn each_report_is_one_outcome_and_ends_only_drift_or_uncertainty() {
     let attempt = |readback, current| Ok(attempted(readback, current));
     let current = |readback| attempt(readback, Ok(()));
     let stale = |stale| attempt(Verification::Match, Err(stale));
-    let ineligible = NotRun::Ineligible {
-        state: SlotState::Dirty,
-        health: SlotHealth::Healthy,
-    };
-    let gone = || io::ErrorKind::NotFound.into();
     let mismatch = || Verification::Mismatch(String::new());
     let inconclusive = || Verification::Inconclusive(String::new());
-    let assignment = || Stale::Assignment(NotRunnable::NoAssignment);
-    let poisoned = || SlotStoreError::LockPoisoned;
-    let replaced = || {
-        Ok(NamespaceIdentity {
-            device: 1,
-            inode: 2,
-        })
-    };
-    // Whether each ends an `All` binding and a `One` binding.
-    let (neither, one, both) = ((false, false), (false, true), (true, true));
     let rows = [
-        (Outcome::Unknown, both, vec![Err(unknown)]),
+        (Outcome::Unknown, vec![Err(unknown)]),
         (
             Outcome::NotRun,
-            neither,
-            vec![
-                not_run(NotRun::Busy),
-                not_run(NotRun::ShuttingDown),
-                not_run(NotRunnable::NoAssignment.into()),
-                not_run(poisoned().into()),
-            ],
+            vec![not_run(NotRun::Busy), not_run(NotRun::Changed)],
         ),
-        (
-            Outcome::NotRun,
-            one,
-            vec![
-                not_run(NotRun::NoSlot),
-                not_run(ineligible),
-                not_run(NotRun::Changed),
-                not_run(NotRun::Namespace(gone())),
-            ],
-        ),
-        (
-            Outcome::Matched,
-            neither,
-            vec![current(Verification::Match)],
-        ),
-        (Outcome::Mismatched, neither, vec![current(mismatch())]),
+        (Outcome::Matched, vec![current(Verification::Match)]),
+        (Outcome::Mismatched, vec![current(mismatch())]),
         (
             Outcome::Inconclusive,
-            both,
             vec![
                 current(inconclusive()),
-                attempt(inconclusive(), Err(assignment())),
                 attempt(inconclusive(), Err(Stale::Slot)),
             ],
         ),
-        (Outcome::Stale, neither, vec![stale(assignment())]),
         (
             Outcome::Stale,
-            one,
             vec![
                 stale(Stale::Slot),
-                stale(Stale::Namespace(Err(gone()))),
-                stale(Stale::Namespace(replaced())),
+                stale(Stale::SlotStore(SlotStoreError::LockPoisoned)),
                 attempt(mismatch(), Err(Stale::Slot)),
             ],
         ),
-        (
-            Outcome::Stale,
-            both,
-            vec![
-                stale(Stale::SlotStore(poisoned())),
-                stale(Stale::Assignment(NotRunnable::Unavailable(Unavailable))),
-            ],
-        ),
     ];
-    for (outcome, (all, one), reports) in rows {
+    for (outcome, reports) in rows {
         for report in reports {
-            let (done, ends) = dispatch(&report);
-            let ended = (
-                ends.binding(BoundSlots::All),
-                ends.binding(BoundSlots::One(SLOT)),
-            );
-            assert_eq!((done.outcome(), ended), (outcome, (all, one)), "{report:?}");
+            assert_eq!(dispatch(&report).outcome(), outcome, "{report:?}");
         }
     }
-}
-
-// Catches a mismatched generation submitted again, work run against a
-// namespace replaced between attempts, a binding-ending result not reaching the
-// reply, or a later sequential delivery admitted, written or applied.
-#[tokio::test]
-async fn a_target_replaced_between_attempts_ends_the_binding() {
-    let bound = bind(Some(Fault::Drops), None, WAIT).await;
-    let committed = FirewallAssignmentAcceptance::Committed;
-    let first = reply(sync(&bound.service, delivery(12)).await);
-    assert_eq!(first, (12, committed, Outcome::Mismatched));
-    let again = reply(sync(&bound.service, delivery(12)).await);
-    let replayed = FirewallAssignmentAcceptance::Replayed;
-    assert_eq!(again, (12, replayed, Outcome::Mismatched));
-    bound.host.name(SLOT, "ipc");
-    let replaced = reply(sync(&bound.service, delivery(13)).await);
-    assert_eq!(replaced, (13, committed, Outcome::NotRun));
-    let record = std::fs::read(&bound.path).unwrap();
-    for generation in [13, 14] {
-        let refused = sync(&bound.service, delivery(generation))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code(), Code::FailedPrecondition);
-        assert_eq!(refused.message(), "the firewall rule sync binding ended");
-    }
-    assert_eq!(std::fs::read(&bound.path).unwrap(), record);
-    assert_eq!(bound.host.installs(), [bound.namespace()]);
 }
 
 // Catches older work run or reported after a newer generation is accepted.
@@ -588,35 +505,6 @@ async fn a_newer_generation_supersedes_older_work() {
     assert_eq!(bound.host.installs(), [bound.namespace(); 2]);
     let tables = bound.host.tables.lock().unwrap();
     assert_eq!(tables[&bound.namespace()], installed(13));
-}
-
-// Catches work queued behind an attempt that ends the binding run, or reported
-// as anything but not run.
-#[tokio::test]
-async fn work_queued_when_the_binding_ends_never_runs() {
-    let bound = bind(Some(Fault::Unlistable), None, WAIT).await;
-    let (entered, release) = gate(&bound.host.installed);
-    let deliver = |generation| {
-        let service = bound.service.clone();
-        tokio::spawn(async move { sync(&service, delivery(generation)).await.unwrap() })
-    };
-    let ending = deliver(11);
-    bounded(entered).await.unwrap();
-    let queued = deliver(12);
-    armed(&bound.service, 12).await;
-    release.send(()).unwrap();
-
-    let ending = bounded(ending).await.unwrap().dispatch.unwrap();
-    assert_eq!(ending.outcome(), Outcome::Superseded);
-    let queued = bounded(queued).await.unwrap().dispatch.unwrap();
-    assert_eq!(
-        (queued.outcome(), queued.detail.as_str()),
-        (Outcome::NotRun, "the binding ended")
-    );
-    // Only the worker is left on the tracker, so this waits for it to exit.
-    bound.service.device_op_tasks.close();
-    bounded(bound.service.device_op_tasks.wait()).await;
-    assert_eq!(bound.host.installs(), [bound.namespace()]);
 }
 
 /// Each listed slot and its outcome once `generation`'s pass settles or the
@@ -655,21 +543,23 @@ async fn sync_all(service: &NodeManagerService, generation: u64) -> FirewallAssi
     reply.acceptance()
 }
 
-// Catches a duplicate delivery that starts a second pass, a may-have-submitted
-// slot submitted again, a busy slot not retried, or one slot's result lost to
-// another's.
+// Catches a duplicate delivery that starts a second pass, an inconclusive slot
+// that ends or stops the pass, a redelivery that doesn't reapply a slot left
+// unproved or rewrites a matching one, or a census taken before that pass.
 #[tokio::test]
-async fn a_pass_keeps_each_slot_and_retries_only_what_never_reached_nft() {
+async fn a_redelivery_reapplies_every_slot_without_a_conclusive_match() {
     use SlotState::{Leased, Ready};
-    let bound = bind_slots(BoundSlots::All, None, None, WAIT, &[Leased, Leased, Ready]).await;
+    let states = [Leased, Leased, Ready];
+    let bound = bind_slots(BoundSlots::All, None, None, WAIT, &states).await;
     let [first, held, ready] = bound.namespaces[..] else {
         unreachable!()
     };
-    // Slot 0 then lists another revision, so its readback mismatches.
+    // Slot 0 then lists what nft can't be read as, so its readback is inconclusive.
     let (fake, (enter, entered)) = (bound.host.clone(), oneshot::channel());
     let (release, released) = std::sync::mpsc::channel::<()>();
     hook(&bound.host.installed, move || {
-        fake.tables.lock().unwrap().insert(first, installed(11));
+        let unreadable = vec![serde_json::json!({"table": {}, "chain": {}})];
+        fake.tables.lock().unwrap().insert(first, unreadable);
         let _ = enter.send(());
         let _ = released.recv_timeout(BOUND);
     });
@@ -680,33 +570,66 @@ async fn a_pass_keeps_each_slot_and_retries_only_what_never_reached_nft() {
     bounded(entered).await.unwrap();
     assert_eq!(sync_all(&bound.service, 12).await, replayed);
     release.send(()).unwrap();
-    let not_run = (1, Some(Outcome::NotRun));
     let first_pass = [
-        (0, Some(Outcome::Mismatched)),
-        not_run,
+        (0, Some(Outcome::Inconclusive)),
+        (1, Some(Outcome::NotRun)),
         (2, Some(Outcome::Matched)),
     ];
     assert_eq!(passed(&bound.service, 12).await.unwrap(), first_pass);
     assert_eq!(bound.host.installs(), [first, ready]);
 
+    // Held on slot 0's lookup: the round waits for the pass it armed.
     drop(busy);
-    assert_eq!(sync_all(&bound.service, 12).await, replayed);
-    let retried = [first_pass[0], (1, Some(Outcome::Matched)), first_pass[2]];
-    assert_eq!(passed(&bound.service, 12).await.unwrap(), retried);
-    assert_eq!(bound.host.installs(), [first, ready, held]);
+    let (entered, release) = gate(&bound.host.looked_up);
+    let observed = Arc::new(AtomicBool::new(false));
+    let seen = observed.clone();
+    hook(&bound.host.observed, move || {
+        seen.store(true, Ordering::SeqCst)
+    });
+    let binding = bound.service.firewall_sync.clone().unwrap();
+    let waiters = binding.wanted.receiver_count();
+    let service = bound.service.clone();
+    let asked = tokio::spawn(async move {
+        let request = SyncFirewallRulesRequest {
+            question: ask(7, 12),
+            ..delivery(12)
+        };
+        sync(&service, request).await
+    });
+    bounded(entered).await.unwrap();
+    bounded(async {
+        while binding.wanted.receiver_count() == waiters && !observed.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!observed.load(Ordering::SeqCst), "observed during the pass");
+    release.send(()).unwrap();
+    let reply = bounded(asked).await.unwrap().unwrap();
+    assert_eq!(reply.acceptance(), replayed);
+    let observation = reply.observation.unwrap();
+    assert_eq!(observation.census(), FirewallRulesCensus::Complete);
+    let outcomes: Vec<_> = observation
+        .slots
+        .iter()
+        .map(|slot| slot.outcome())
+        .collect();
+    assert_eq!(outcomes, [FirewallRulesSlotOutcome::Verified; 3]);
+    assert_eq!(bound.host.installs(), [first, ready, first, held]);
 }
 
-// Catches a ready slot left out, an ineligible one listed, a replaced occupant
-// written, a slot changed before or while nft ran that ends the pass or is
-// submitted again, or a result nothing can confirm that doesn't end it.
+// Catches a pass that writes an occupant it didn't list, a redelivery that
+// doesn't list again, so a slot changed before or while nft ran stays on its
+// old ruleset, or a store failure while nft ran that ends the binding.
 #[tokio::test]
-async fn a_replaced_slot_ends_only_its_work_and_an_unconfirmed_result_ends_the_binding() {
+async fn a_redelivery_lists_again_and_repairs_changed_slots() {
     use SlotState::{Dirty, Leased, Ready};
     let states = [Leased, Dirty, Leased, Ready];
     let bound = bind_slots(BoundSlots::All, None, None, WAIT, &states).await;
     let [first, _, _, ready] = bound.namespaces[..] else {
         unreachable!()
     };
+    let matched = Some(Outcome::Matched);
     // On slot 0's lookup, after listing and before slot 2's.
     let (pool, fake) = (bound.service.pool.clone(), bound.host.clone());
     let (named, replacement) = oneshot::channel();
@@ -715,18 +638,18 @@ async fn a_replaced_slot_ends_only_its_work_and_an_unconfirmed_result_ends_the_b
         let _ = named.send(fake.name(2, "mnt"));
     });
     sync_all(&bound.service, 12).await;
-    let matched = Some(Outcome::Matched);
     let outcomes = [(0, matched), (2, Some(Outcome::NotRun)), (3, matched)];
-    assert_eq!(passed(&bound.service, 12).await.unwrap(), outcomes);
-    // A redelivery never writes slot 2's new occupant.
-    sync_all(&bound.service, 12).await;
     assert_eq!(passed(&bound.service, 12).await.unwrap(), outcomes);
     assert_eq!(bound.host.installs(), [first, ready]);
     let replacement = replacement.await.unwrap();
+    sync_all(&bound.service, 12).await;
+    let outcomes = [(0, matched), (2, matched), (3, matched)];
+    assert_eq!(passed(&bound.service, 12).await.unwrap(), outcomes);
+    let mut installs = vec![first, ready, replacement];
+    assert_eq!(bound.host.installs(), installs);
 
     // In 13, slot 0's sandbox is deleted while its nft runs, then slot 2's
-    // namespace is replaced while its own runs. The pass goes on past both, and
-    // since both reached nft, a redelivery runs neither again.
+    // namespace is replaced while its own runs.
     let (pool, fake) = (bound.service.pool.clone(), bound.host.clone());
     let (named, moved) = oneshot::channel();
     hook(&bound.host.installed, move || {
@@ -740,22 +663,27 @@ async fn a_replaced_slot_ends_only_its_work_and_an_unconfirmed_result_ends_the_b
     let stale = Some(Outcome::Stale);
     let outcomes = [(0, stale), (2, stale), (3, matched)];
     assert_eq!(passed(&bound.service, 13).await.unwrap(), outcomes);
-    let replayed = FirewallAssignmentAcceptance::Replayed;
-    assert_eq!(sync_all(&bound.service, 13).await, replayed);
-    assert_eq!(passed(&bound.service, 13).await.unwrap(), outcomes);
-    let installs = [first, ready, first, replacement, ready];
-    assert_eq!(bound.host.installs(), installs);
+    installs.extend([first, replacement, ready]);
     let moved = moved.await.unwrap();
+    sync_all(&bound.service, 13).await;
+    let outcomes = [(2, matched), (3, matched)];
+    assert_eq!(passed(&bound.service, 13).await.unwrap(), outcomes);
+    installs.push(moved);
+    assert_eq!(bound.host.installs(), installs);
 
-    // 14's store fails while slot 2's nft runs, so nothing confirms its result.
+    // 14's store fails while slot 2's nft runs, so nothing confirms it, and
+    // slot 3 can't be read; once the store reads again, so does the binding.
     let pool = bound.service.pool.clone();
     hook(&bound.host.installed, move || poison(&pool));
     sync_all(&bound.service, 14).await;
-    let outcomes = [(2, stale), (3, None)];
+    let outcomes = [(2, stale), (3, Some(Outcome::NotRun))];
     assert_eq!(passed(&bound.service, 14).await.unwrap(), outcomes);
-    let refused = sync(&bound.service, delivery(15)).await.unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition);
-    assert_eq!(bound.host.installs(), [&installs[..], &[moved]].concat());
+    heal(&bound.service.pool);
+    sync_all(&bound.service, 14).await;
+    let outcomes = [(2, matched), (3, matched)];
+    assert_eq!(passed(&bound.service, 14).await.unwrap(), outcomes);
+    installs.extend([moved, ready]);
+    assert_eq!(bound.host.installs(), installs);
 }
 
 // Catches an older pass that installs its revision after a newer generation is
@@ -790,10 +718,10 @@ async fn a_newer_generation_refuses_an_older_pass_and_lists_again() {
     );
 }
 
-// Catches an unreadable inventory reported as an empty, finished pass, or one
-// not retried on redelivery.
+// Catches an unreadable inventory reported as an empty, finished pass, or an
+// unreadable or empty one not listed again on redelivery.
 #[tokio::test]
-async fn an_unreadable_inventory_is_an_incomplete_pass() {
+async fn an_unreadable_or_empty_inventory_is_listed_again() {
     let bound = bind_slots(BoundSlots::All, None, None, WAIT, &[SlotState::Leased]).await;
     poison(&bound.service.pool);
     sync_all(&bound.service, 12).await;
@@ -806,6 +734,10 @@ async fn an_unreadable_inventory_is_an_incomplete_pass() {
     assert_eq!(bound.host.calls(), []);
 
     heal(&bound.service.pool);
+    set_slot(&bound.service.pool, 0, SlotState::Dirty, 1);
+    sync_all(&bound.service, 12).await;
+    assert_eq!(passed(&bound.service, 12).await.unwrap(), []);
+    set_slot(&bound.service.pool, 0, SlotState::Leased, 1);
     sync_all(&bound.service, 12).await;
     let matched = [(0, Some(Outcome::Matched))];
     assert_eq!(passed(&bound.service, 12).await.unwrap(), matched);

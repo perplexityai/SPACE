@@ -51,6 +51,7 @@ fn applies_the_accepted_revision_only_to_the_slot_namespace() {
         generation: 12,
         slot_id: 0,
         expected: None,
+        skip_matching: false,
     };
     // A blocking thread the runtime starts inherits this contained namespace.
     let report = contained(|| {
