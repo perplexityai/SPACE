@@ -68,9 +68,22 @@
 //! `pending`, for a later call. It starts at most one action per sandbox:
 //! its suspend or publication, then its pin's upload, then the upload of
 //! another of its artifacts, which takes no slot. An upload whose job is
-//! still queued or running is left to it. The call reads the drain's own
-//! work first, then the cache disk, then the rows, so work that ends
-//! between those reads is never missed: the cache disk may count a
+//! still queued or running is left to it. Work of one kind that failed waits
+//! out a retry backoff before it is eligible to start again for that
+//! sandbox (an upload's, for its own artifact): no wait after a single
+//! failure, so the next call retries it, then five seconds from the end of
+//! the second failure in a row under the generation, doubling with each
+//! further one, up to five minutes ([`actions::DRAIN_RETRY_BACKOFF_CAP`]).
+//! One upload failure is kept per sandbox, so two of its artifacts that keep
+//! failing replace each other's and are retried as often as before.
+//! Eligible work still goes through the window, the disk and the hold.
+//! Meanwhile it is pending, moving, with its last failure and when it is
+//! eligible again, and the backoff reserves it no window slot. A success
+//! clears the count, as a new generation and a restart do, all of it kept in
+//! memory.
+//! The call reads the drain's own work first, then the cache disk, then the
+//! rows, so work that ends between those reads is never missed: the cache
+//! disk may count a
 //! suspend's snapshot twice, by its reservation and on the disk, while a
 //! sandbox holds one window slot whether the pass finds its action running
 //! or the pin upload it left.

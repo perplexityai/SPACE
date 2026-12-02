@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
 use super::actions::DEFAULT_DRAIN_NODE_WINDOW;
 use crate::service::*;
@@ -112,6 +113,12 @@ pub(super) struct DrainFailure {
     pub(super) reason: String,
     /// The artifact a failed upload was uploading.
     pub(super) artifact: Option<String>,
+    /// How many times in a row this kind of work on the sandbox has failed
+    /// under the generation.
+    pub(super) attempts: u32,
+    /// When the drain may start it again
+    /// ([`super::actions::retry_backoff`]).
+    pub(super) retry_at: Instant,
 }
 
 /// The last failure of each kind of the drain's work on each sandbox.
@@ -394,6 +401,8 @@ pub(super) struct PlanInputs {
     pub(super) active_uploads: BTreeSet<String>,
     /// The drain holds: keep every sandbox in `started` running.
     pub(super) hold_running: bool,
+    /// The pass's time, against which a failed action's retry backoff runs.
+    pub(super) now: Instant,
 }
 
 impl Default for PlanInputs {
@@ -407,6 +416,7 @@ impl Default for PlanInputs {
             disk_headroom: None,
             active_uploads: BTreeSet::new(),
             hold_running: false,
+            now: Instant::now(),
         }
     }
 }
@@ -427,6 +437,41 @@ impl PlanInputs {
             .get(&(sandbox_id.to_owned(), action))
             .filter(|last| action != DrainAction::Upload || last.artifact.as_deref() == artifact)
             .map(|last| format!("the last {} failed: {}", action.noun(), last.reason))
+    }
+
+    /// How long until `action` is eligible again, while it waits out the
+    /// retry backoff after its kind's last failure on its sandbox under this
+    /// generation (for an upload, the last failure of its own artifact).
+    /// Until then it isn't started, and the backoff reserves it no window
+    /// slot; a pin upload whose job is still active holds its own.
+    fn backoff_left(&self, action: &PlannedAction) -> Option<Duration> {
+        let (sandbox_id, kind) = action.target();
+        self.failures
+            .get(&(sandbox_id.to_owned(), kind))
+            .filter(|last| {
+                kind != DrainAction::Upload || last.artifact.as_deref() == action.artifact()
+            })
+            .map(|last| last.retry_at.saturating_duration_since(self.now))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Whether `action` waits out its retry backoff ([`Self::backoff_left`]).
+    fn backing_off(&self, action: &PlannedAction) -> bool {
+        self.backoff_left(action).is_some()
+    }
+
+    /// The reason of a wait the backoff holds `action` back for: its last
+    /// failure, then when it is eligible again.
+    fn held_back_reason(&self, action: &PlannedAction) -> Option<String> {
+        let left = self.backoff_left(action)?;
+        let note = format!(
+            "next attempt eligible in {}s",
+            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        );
+        Some(match self.last_failure_of(action) {
+            Some(failed) => format!("{failed}; {note}"),
+            None => note,
+        })
     }
 
     /// Why `action`'s last attempt failed under this generation, as a
@@ -848,10 +893,21 @@ impl Stage {
             }
             _ => self
                 .other_artifacts(inputs, row)
-                .map(|(artifact, _)| {
+                .map(|(artifact, kind)| {
+                    let upload = PlannedAction::Upload {
+                        sandbox_id: id.clone(),
+                        artifact_id: artifact.clone(),
+                        kind: *kind,
+                    };
+                    // An upload whose job is active isn't held back: it runs.
+                    let held_back = (!inputs.active_uploads.contains(artifact))
+                        .then(|| inputs.held_back_reason(&upload))
+                        .flatten();
                     (
                         Wait::Work(DrainAction::Upload),
-                        inputs.last_failure(id, DrainAction::Upload, Some(artifact)),
+                        held_back.or_else(|| {
+                            inputs.last_failure(id, DrainAction::Upload, Some(artifact))
+                        }),
                     )
                 })
                 .collect(),
@@ -873,12 +929,13 @@ impl Stage {
             return None;
         }
         self.other_artifacts(inputs, row)
-            .find(|(artifact_id, _)| !inputs.active_uploads.contains(artifact_id))
+            .filter(|(artifact_id, _)| !inputs.active_uploads.contains(artifact_id))
             .map(|(artifact_id, kind)| PlannedAction::Upload {
                 sandbox_id: row.sandbox_id.clone(),
                 artifact_id: artifact_id.clone(),
                 kind: *kind,
             })
+            .find(|action| !inputs.backing_off(action))
     }
 
     /// The sandbox's artifacts without a durable copy but its pin, when the
@@ -929,7 +986,10 @@ struct Windowed {
 /// generation comes after work with no recorded failure, then each by
 /// sandbox id. Work that fails fast (a suspend refused at once, an upload
 /// whose enqueue fails) holds no slot by the next pass, and would otherwise
-/// take the free one again on every pass ahead of the rest of its tier.
+/// take the free one again on every pass ahead of the rest of its tier. Work
+/// still waiting out the retry backoff after its last failures isn't started
+/// at all, and the backoff reserves it no slot (a pin upload whose job is
+/// still active holds its own): the window's slots go to the rest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum WindowOrder {
     PausedVm,
@@ -1002,6 +1062,24 @@ impl DrainPlan {
     ) -> Option<Windowed> {
         let (id, kind) = windowed.action.target();
         let id = id.to_owned();
+        if inputs.backing_off(&windowed.action) {
+            if windowed.reported {
+                self.wait(
+                    &id,
+                    Wait::Work(kind),
+                    inputs.held_back_reason(&windowed.action),
+                );
+            }
+            // While holding, a paused VM whose suspend is held back has its
+            // pin uploaded meanwhile, as one whose suspend waits for disk does.
+            return windowed.instead.map(|action| Windowed {
+                order: WindowOrder::Artifact,
+                action,
+                reported: false,
+                holds_slot: windowed.holds_slot,
+                instead: None,
+            });
+        }
         if *in_flight >= inputs.window {
             if windowed.reported {
                 self.wait(

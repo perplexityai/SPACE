@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use super::planner::*;
 use crate::proto::EnqueueArtifactBackupRequest;
@@ -39,6 +40,38 @@ pub(super) const DRAIN_NODE_WINDOW_ENV: &str = "SPACE_DRAIN_NODE_WINDOW";
 /// answers `DeadlineExceeded` and frees the node for the next call: under
 /// the control plane's own timeout for the call, so the node answers first.
 pub(super) const DRAIN_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long one kind of the drain's work on a sandbox waits, after its
+/// second failure in a row under the generation, before it is eligible to
+/// start again. A single failure waits nothing, so the next call retries it;
+/// each failure after the second doubles the wait ([`retry_backoff`]).
+pub(super) const DRAIN_RETRY_BACKOFF_BASE: Duration = Duration::from_secs(5);
+
+/// The longest wait [`retry_backoff`] gives: work that keeps failing, such as
+/// the suspend of a VM whose capture the control plane keeps refusing, is
+/// eligible again every five minutes, plus how long each attempt takes,
+/// until the generation ends. Eligible work still goes through the pass's
+/// ordinary admission (the window, the cache disk, the hold, an upload job
+/// still active), so the cap bounds when work may start, not when it does.
+/// The drain keeps one upload failure per sandbox, so the bound holds for an
+/// upload only while it is the one artifact of its sandbox that keeps
+/// failing: two that keep failing replace each other's failure and restart
+/// its count, and one of their uploads can start on every call.
+pub(super) const DRAIN_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
+
+/// How long, from the end of its `attempts`-th failure in a row, work waits
+/// before it is eligible to start again: nothing after the first,
+/// [`DRAIN_RETRY_BACKOFF_BASE`] after the second, doubled for each failure
+/// after that, at most [`DRAIN_RETRY_BACKOFF_CAP`].
+pub(super) fn retry_backoff(attempts: u32) -> Duration {
+    let Some(doublings) = attempts.checked_sub(2) else {
+        return Duration::ZERO;
+    };
+    // Seven doublings of the base are past the cap already.
+    DRAIN_RETRY_BACKOFF_BASE
+        .saturating_mul(1 << doublings.min(7))
+        .min(DRAIN_RETRY_BACKOFF_CAP)
+}
 
 /// [`DEFAULT_DRAIN_NODE_WINDOW`], or the positive number
 /// [`DRAIN_NODE_WINDOW_ENV`] sets, at most [`MAX_DRAIN_NODE_WINDOW`].
@@ -116,6 +149,9 @@ pub(in crate::service) struct DrainActions {
     /// The failures under the generation they happened under; a pass under
     /// another generation starts from none.
     failures: Mutex<(Option<u64>, DrainFailures)>,
+    /// How far a test has moved the drain's clock ([`Self::now`]) ahead.
+    #[cfg(test)]
+    clock_offset: Mutex<Duration>,
 }
 
 impl Default for DrainActions {
@@ -134,7 +170,24 @@ impl DrainActions {
             evacuating: Mutex::default(),
             running: Mutex::default(),
             failures: Mutex::default(),
+            #[cfg(test)]
+            clock_offset: Mutex::default(),
         }
+    }
+
+    /// The time the drain's retry backoff runs on: when an action failed and
+    /// the pass that plans it again.
+    pub(super) fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + *lock(&self.clock_offset);
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// Move the drain's clock ahead by `by`.
+    #[cfg(test)]
+    pub(super) fn advance(&self, by: Duration) {
+        *lock(&self.clock_offset) += by;
     }
 
     /// Take the call slot for one `DrainNode` call until the guard drops,
@@ -194,19 +247,52 @@ impl DrainActions {
     /// failed and the failures are still that generation's. The failure is
     /// recorded before the action leaves `running`: a pass reads `running`
     /// before `failures`, so the next pass under that generation that no
-    /// longer sees the action running sees its failure.
+    /// longer sees the action running sees its failure. A failure counts one
+    /// more in a row for its kind of work on the sandbox, which is then
+    /// eligible to start again [`retry_backoff`] after now, the action's end;
+    /// a success clears its kind's count. An upload's count is its artifact's:
+    /// a failure of another artifact starts it again from one, and only a
+    /// success of the same artifact clears it. An upload fails or succeeds
+    /// when the drain's action ends, its read of the job and its enqueue, not
+    /// when the job it enqueued later fails or completes: the worker's job
+    /// doesn't call this, so a job that completes leaves the count until the
+    /// drain no longer works on the sandbox ([`Self::keep_failures_of`]).
     pub(super) fn finish(&self, generation: u64, sandbox_id: &str, failure: Option<String>) {
-        if let Some(reason) = failure {
-            let target = lock(&self.running)
-                .get(sandbox_id)
-                .map(|action| (action.kind(), action.artifact().map(str::to_owned)));
-            if let Some((kind, artifact)) = target {
-                let mut failures = lock(&self.failures);
-                if failures.0 == Some(generation) {
-                    failures.1.insert(
-                        (sandbox_id.to_owned(), kind),
-                        DrainFailure { reason, artifact },
-                    );
+        let target = lock(&self.running)
+            .get(sandbox_id)
+            .map(|action| (action.kind(), action.artifact().map(str::to_owned)));
+        if let Some((kind, artifact)) = target {
+            let mut failures = lock(&self.failures);
+            if failures.0 == Some(generation) {
+                let key = (sandbox_id.to_owned(), kind);
+                match failure {
+                    Some(reason) => {
+                        let attempts = failures
+                            .1
+                            .get(&key)
+                            .filter(|last| last.artifact == artifact)
+                            .map_or(0, |last| last.attempts)
+                            + 1;
+                        let retry_at = self.now() + retry_backoff(attempts);
+                        failures.1.insert(
+                            key,
+                            DrainFailure {
+                                reason,
+                                artifact,
+                                attempts,
+                                retry_at,
+                            },
+                        );
+                    }
+                    None => {
+                        if failures
+                            .1
+                            .get(&key)
+                            .is_some_and(|last| last.artifact == artifact)
+                        {
+                            failures.1.remove(&key);
+                        }
+                    }
                 }
             }
         }
@@ -305,7 +391,7 @@ impl SandboxManagerService {
                         sandbox_id = %task_sandbox_id,
                         action = kind.as_str(),
                         error = %status,
-                        "node drain action failed; the next drain call plans it again"
+                        "node drain action failed; planned again once its retry backoff has passed"
                     );
                 }
                 service.drain_actions.finish(
