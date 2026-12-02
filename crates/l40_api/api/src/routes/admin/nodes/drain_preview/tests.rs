@@ -105,7 +105,8 @@ fn the_preview_body_keeps_every_item_the_node_reported() {
 /// What each answer of the node means to a caller: an older node-api or
 /// sandbox-manager, a node that didn't answer, one busy with another preview
 /// (retryable, with `Retry-After`), a sealed node, or another failure, each
-/// with its own status and `reason`. A refused argument is the node's
+/// with its own status and `reason`. A node that gave no usable evidence is
+/// a 503 without `Retry-After`, never a 502. A refused argument is the node's
 /// failure: a preview carries none an older node could refuse. Busy and
 /// sealed take the node's marker as well as the code: an `Aborted` or
 /// `FailedPrecondition` without it is a failure of the node's.
@@ -124,31 +125,31 @@ fn each_failure_of_the_node_answers_its_own_status_and_reason() {
         (
             Code::InvalidArgument,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
             Code::Unavailable,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_unreachable",
         ),
         (
             Code::DeadlineExceeded,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_unreachable",
         ),
         (
             Code::PermissionDenied,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
             Code::Internal,
             "activation seal unreadable: from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
@@ -160,7 +161,7 @@ fn each_failure_of_the_node_answers_its_own_status_and_reason() {
         (
             Code::Aborted,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
@@ -172,19 +173,19 @@ fn each_failure_of_the_node_answers_its_own_status_and_reason() {
         (
             Code::FailedPrecondition,
             "from the node",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
             Code::Aborted,
             sealed.as_str(),
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
         (
             Code::FailedPrecondition,
             busy.as_str(),
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             "node_preview_failed",
         ),
     ] {
@@ -413,7 +414,7 @@ async fn an_operator_previews_a_node_and_nothing_is_written() -> TestResult {
             "worker",
             "k8s",
             "preview-unreachable",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             Some("node_unreachable"),
         ),
         (
@@ -584,9 +585,11 @@ async fn the_preview_reports_what_drain_would_refuse_the_node_for() -> TestResul
             .await;
         assert_eq!(
             (status, body["reason"].as_str()),
-            (StatusCode::BAD_GATEWAY, Some("node_unreachable")),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("node_unreachable")),
             "{name}: {body}"
         );
+        assert_eq!(body["verdict"], "unknown", "{name}: {body}");
+        assert_eq!(reasons(&body), [("node_unreachable", "node")], "{name}");
         assert_eq!(body["refusals"], serde_json::json!(refusals), "{name}");
     }
     Ok(())
@@ -884,7 +887,7 @@ async fn the_deadline_bounds_the_reads_and_the_node_call_together() -> TestResul
     release.await.expect("release task")?;
     assert_eq!(
         (status, body["reason"].as_str()),
-        (StatusCode::BAD_GATEWAY, Some("node_unreachable")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("node_unreachable")),
         "{body}"
     );
     assert!(
@@ -1314,6 +1317,52 @@ async fn a_node_gone_by_the_sealed_answers_re_read_is_not_found() -> TestResult 
     Ok(())
 }
 
+/// A full receipt with one row in `lifecycle` and one row whose sandbox id
+/// doesn't parse.
+fn with_an_invalid_row(
+    lifecycle: pplx_space_sbx_mgr_client::proto::SandboxLifecycleState,
+) -> PreviewDrainNodeResponse {
+    let mut response = full_empty();
+    let evidence = response.full_evidence.as_mut().unwrap();
+    for (sandbox_id, lifecycle) in [
+        (
+            pplx_space_sandbox_model::SandboxId::new().to_string(),
+            lifecycle,
+        ),
+        (
+            "not-a-sandbox-id".to_owned(),
+            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started,
+        ),
+    ] {
+        evidence
+            .rows
+            .push(pplx_space_sbx_mgr_client::proto::DrainPreviewRow {
+                sandbox_id,
+                lifecycle: lifecycle.into(),
+                ..Default::default()
+            });
+    }
+    response
+}
+
+/// The `code` and `source` of each of `body`'s readiness reasons, in order.
+fn reasons(body: &serde_json::Value) -> Vec<(&str, &str)> {
+    body["reasons"]
+        .as_array()
+        .map(|reasons| {
+            reasons
+                .iter()
+                .map(|r| {
+                    (
+                        r["code"].as_str().unwrap_or_default(),
+                        r["source"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `body` lists one refusal, the unrecorded EC2 instance of a Kubernetes
 /// node inserted without one.
 fn assert_no_instance_refusal(body: &serde_json::Value) {
@@ -1328,11 +1377,13 @@ fn assert_no_instance_refusal(body: &serde_json::Value) {
 }
 
 /// A node that answers without a report has said nothing about what a drain
-/// would find: 502 `node_report_missing`, with the admin API's refusals, and
+/// would find: 503 `node_report_missing`, with the admin API's refusals, and
 /// never an empty preview. An empty legacy report without the receipt is
-/// not evidence. A node's `Aborted` or
+/// not evidence. A receipt the admin API rejects (no orphan inventory
+/// coverage, more than the evidence limit, an invalid row) is an answer:
+/// 200 `unknown` naming why, never `not_clean`. A node's `Aborted` or
 /// `FailedPrecondition` without its busy or sealed marker is a failed
-/// preview: 502 `node_preview_failed`, not a busy node or an orphaned seal.
+/// preview: 503 `node_preview_failed`, not a busy node or an orphaned seal.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     let incomplete = |code, reason: &'static str| {
@@ -1400,6 +1451,44 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             }),
         ),
         (
+            "over-limit".to_owned(),
+            Ok({
+                let mut response = full_empty();
+                let evidence = response.full_evidence.as_mut().unwrap();
+                evidence.rows = vec![
+                    pplx_space_sbx_mgr_client::proto::DrainPreviewRow::default();
+                    drain_readiness::EVIDENCE_LIMIT + 1
+                ];
+                response
+            }),
+        ),
+        (
+            "invalid-row".to_owned(),
+            Ok({
+                let mut response = full_empty();
+                let evidence = response.full_evidence.as_mut().unwrap();
+                evidence
+                    .rows
+                    .push(pplx_space_sbx_mgr_client::proto::DrainPreviewRow {
+                        sandbox_id: "not-a-sandbox-id".into(),
+                        ..Default::default()
+                    });
+                response
+            }),
+        ),
+        (
+            "stopped-and-invalid".to_owned(),
+            Ok(with_an_invalid_row(
+                pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Stopped,
+            )),
+        ),
+        (
+            "settling-and-invalid".to_owned(),
+            Ok(with_an_invalid_row(
+                pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Creating,
+            )),
+        ),
+        (
             "unmarked-abort".to_owned(),
             Err(DrainPreviewError::from_status(tonic::Status::aborted(
                 "the transaction was aborted",
@@ -1431,12 +1520,12 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     let (status, body) = get(missing).await;
     assert_eq!(
         (status, body["reason"].as_str()),
-        (StatusCode::BAD_GATEWAY, Some("node_report_missing")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("node_report_missing")),
         "{body}"
     );
     assert_eq!(body.get("pending"), None, "{body}");
     assert_eq!(body["verdict"], "unknown");
-    assert_eq!(body["reasons"][0]["code"], "missing_report");
+    assert_eq!(reasons(&body), [("missing_report", "node")]);
     assert_no_instance_refusal(&body);
 
     let empty = insert_node(pool, "worker", "k8s", "empty-report").await?;
@@ -1449,45 +1538,85 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
         assert_eq!(body[key], serde_json::json!([]), "{key}: {body}");
     }
 
-    for name in [
-        "missing-coverage",
-        "unrecognized-coverage",
-        "unspecified-coverage",
+    for (name, code) in [
+        ("missing-coverage", "orphan_inventory_incomplete"),
+        ("unrecognized-coverage", "orphan_inventory_incomplete"),
+        ("unspecified-coverage", "orphan_inventory_incomplete"),
+        ("over-limit", "evidence_limit"),
+        ("invalid-row", "invalid_evidence"),
     ] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         let (status, body) = get(node).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}: {body}");
-        assert_eq!(body["verdict"], "unknown");
-        assert_eq!(body["reasons"][0]["code"], "orphan_inventory_incomplete");
-        assert_eq!(body.get("orphan_inventory_coverage"), None);
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (StatusCode::OK, Some(code)),
+            "{name}: {body}"
+        );
+        assert_eq!(body["verdict"], "unknown", "{name}: {body}");
+        assert_eq!(reasons(&body), [(code, "node")], "{name}");
+        assert!(body["error"].is_string(), "{name}: {body}");
+        // The node's own lists, not the legacy projection of blockers.
+        assert_eq!(body["blocked"], serde_json::json!([]), "{name}: {body}");
         assert_eq!(body.get("warm_pool_evictions"), None);
+        if code == "orphan_inventory_incomplete" {
+            assert_eq!(body.get("orphan_inventory_coverage"), None);
+        }
+    }
+    // Rejected evidence decides the answer over a blocker and a settling
+    // sandbox the same receipt names: 200 `unknown`, naming the rejection.
+    for (name, first) in [
+        ("stopped-and-invalid", "stopped"),
+        ("settling-and-invalid", "lifecycle_settling"),
+    ] {
+        let node = insert_node(pool, "worker", "k8s", name).await?;
+        let (status, body) = get(node).await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (StatusCode::OK, Some("invalid_evidence")),
+            "{name}: {body}"
+        );
+        assert_eq!(body["verdict"], "unknown", "{name}: {body}");
+        assert_eq!(
+            reasons(&body),
+            [(first, "node"), ("invalid_evidence", "node")],
+            "{name}"
+        );
     }
     for name in ["unmarked-abort", "unmarked-precondition"] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         let (status, body) = get(node).await;
         assert_eq!(
             (status, body["reason"].as_str()),
-            (StatusCode::BAD_GATEWAY, Some("node_preview_failed")),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("node_preview_failed")),
             "{name}: {body}"
         );
+        assert_eq!(body["verdict"], "unknown", "{name}: {body}");
+        assert_eq!(reasons(&body), [("node_read_failed", "node")], "{name}");
+        assert_eq!(body["refusals"], serde_json::json!([]), "{name}: {body}");
     }
-    for (name, expected_status, code) in [
+    for (name, expected_status, reason, code) in [
         (
             "scan-incomplete",
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_preview_failed",
             "orphan_inventory_incomplete",
         ),
         (
             "unstable-evidence",
             StatusCode::CONFLICT,
+            "node_preview_failed",
             "recheck_required",
         ),
     ] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         let (status, body) = get(node).await;
-        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (expected_status, Some(reason)),
+            "{body}"
+        );
         assert_eq!(body["verdict"], "unknown");
-        assert_eq!(body["reasons"][0]["code"], code);
+        assert_eq!(reasons(&body), [(code, "node")], "{name}");
     }
     Ok(())
 }
@@ -1629,4 +1758,101 @@ async fn a_replaced_identity_cannot_use_a_successful_receipt() -> TestResult {
     assert_eq!(body["verdict"], "unknown");
     assert_eq!(body["reasons"][0]["code"], "node_identity_changed");
     Ok(())
+}
+
+/// Every readiness code by its verdict class and the status it answers when
+/// it decides the check: complete blockers are `not_clean`, everything else
+/// `unknown`. Evidence the admin API rejects, the node's receipt or the
+/// control-plane snapshot, is a 200,
+/// and no code answers 502 or 504, which an edge proxy in front of the
+/// console can replace with its own page. Each code alone, once both
+/// sources are cross-checked, answers that status and verdict, and an
+/// `unknown` one names itself as the `reason`.
+#[test]
+fn every_readiness_code_has_a_verdict_class_and_no_gateway_status() {
+    use drain_readiness::Verdict::{NotClean, Unknown};
+    // One arm per code, checked exhaustively: a new code doesn't build
+    // until it is classed here.
+    macro_rules! classes {
+        ($($code:ident => $verdict:ident, $status:ident;)*) => {{
+            fn _every_code_is_classed(code: Code) {
+                match code {
+                    $(Code::$code => {})*
+                }
+            }
+            [$((Code::$code, $verdict, StatusCode::$status)),*]
+        }};
+    }
+    let classes = classes! {
+        Stopped => NotClean, OK;
+        Quarantined => NotClean, OK;
+        CleanupFailed => NotClean, OK;
+        ExternalWait => NotClean, OK;
+        SuspendRefused => NotClean, OK;
+        DiskSpace => NotClean, OK;
+        RowlessArtifact => NotClean, OK;
+        OrphanProcess => NotClean, OK;
+        OrphanCacheDir => NotClean, OK;
+        OrphanRunDir => NotClean, OK;
+        PhantomReference => NotClean, OK;
+        PlacementMismatch => NotClean, OK;
+        UnreleasableReference => NotClean, OK;
+        EvacuationUnrecorded => NotClean, OK;
+        UnsupportedSubstrate => NotClean, OK;
+        MissingInstance => NotClean, OK;
+        StaleHeartbeat => NotClean, OK;
+        InvalidEvidence => Unknown, OK;
+        OrphanInventoryIncomplete => Unknown, OK;
+        EvidenceLimit => Unknown, OK;
+        NodeIdentityChanged => Unknown, CONFLICT;
+        DrainInProgress => Unknown, CONFLICT;
+        NonV2DrainInProgress => Unknown, CONFLICT;
+        OrphanedSeal => Unknown, CONFLICT;
+        ActivationInFlight => Unknown, CONFLICT;
+        ArtifactInFlight => Unknown, CONFLICT;
+        RecheckRequired => Unknown, CONFLICT;
+        LifecycleSettling => Unknown, CONFLICT;
+        PoolClaimInFlight => Unknown, CONFLICT;
+        PostgresReadFailed => Unknown, INTERNAL_SERVER_ERROR;
+        UnsupportedVersion => Unknown, NOT_IMPLEMENTED;
+        MissingReport => Unknown, SERVICE_UNAVAILABLE;
+        NodeUnreachable => Unknown, SERVICE_UNAVAILABLE;
+        NodeReadFailed => Unknown, SERVICE_UNAVAILABLE;
+        NodeBusy => Unknown, SERVICE_UNAVAILABLE;
+    };
+    for (code, verdict, status) in classes {
+        assert_eq!(
+            (code.verdict(), code.status()),
+            (verdict, status),
+            "{code:?}"
+        );
+        assert!(
+            ![StatusCode::BAD_GATEWAY, StatusCode::GATEWAY_TIMEOUT].contains(&code.status()),
+            "{code:?}"
+        );
+        let mut readiness = Readiness::default();
+        readiness.push(code, Source::Node, None, None);
+        drain_readiness::cross_check(
+            NodeId::new(),
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            &mut readiness,
+        );
+        assert_eq!(readiness.status(), status, "{code:?}");
+        let body = readiness.body(serde_json::json!({}));
+        assert_eq!(body["verdict"], serde_json::json!(verdict), "{code:?}");
+        let named = if code == Code::DrainInProgress {
+            serde_json::json!(DRAIN_IN_PROGRESS_REASON)
+        } else {
+            serde_json::json!(code)
+        };
+        assert_eq!(
+            body.get("reason"),
+            (verdict == Unknown).then_some(&named),
+            "{code:?}: {body}"
+        );
+    }
 }

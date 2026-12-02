@@ -189,6 +189,11 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
         removal.release()
         report = drain.preview()
         test.verify(
+            report.get("verdict") != "unknown",
+            "the preview could not establish readiness after the removal",
+            report=report,
+        )
+        test.verify(
             orphan not in drain.pending_entries(report)
             and all(entry.get("sandbox_id") != orphan for entry in report.get("blocked", [])),
             "the preview still names the removed sandbox",

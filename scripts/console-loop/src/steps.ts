@@ -2070,6 +2070,14 @@ async function consolePreviewVerdict(): Promise<(preview: unknown) => ResultVerd
   return (preview) => previewReadiness(preview).verdict;
 }
 
+// The console's own label for a failed preview's answer (`failureLabel` and
+// `previewFailure` in `ui/src/lib/drain-preview.ts`), loaded as above.
+async function consoleFailureLabel(): Promise<(body: unknown) => string> {
+  const consoleModule = '../../../ui/src/lib/drain-preview.ts';
+  const { failureLabel, previewFailure } = await import(consoleModule);
+  return (body) => failureLabel(previewFailure({ body, message: 'refused' }).kind);
+}
+
 // The verdict each node's preview answered while the page ran, as the
 // console reads it: its verdict, or `error` for a preview that failed, the
 // console's own timeout among them. Keyed by node id until `stop()`.
@@ -2106,6 +2114,25 @@ function watchPreviewAnswers(page: Page, verdictOf: (preview: unknown) => Result
 }
 const READ_ONLY_READINESS = /A readiness check is read-only/;
 
+// Turns an antd table to its next page: `turn` answers false on the last
+// page, or when the next page never showed, which `stuck` then reports.
+function tablePager(page: Page, table: Locator) {
+  const nextPage = table.locator('.ant-pagination-next');
+  const activePage = table.locator('.ant-pagination-item-active');
+  let stuck = false;
+  const turn = async () => {
+    if (!(await nextPage.count()) || /\bant-pagination-disabled\b/.test((await nextPage.getAttribute('class')) ?? '')) return false;
+    const before = await activePage.innerText().catch(() => '');
+    await nextPage.click();
+    for (let tries = 0; tries < 40 && (await activePage.innerText().catch(() => before)) === before; tries += 1) {
+      await page.waitForTimeout(250);
+    }
+    stuck = (await activePage.innerText().catch(() => before)) === before;
+    return !stuck;
+  };
+  return { turn, stuck: () => stuck };
+}
+
 step('node-drain-preview', ['nodes', 'flows'], async (c) => {
   const workers = (await adminNodes(c)).filter((n) => n.role === 'worker');
   if (!workers.length) return c.rec.check(false, 'a worker node exists');
@@ -2122,8 +2149,9 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
   const method = answer?.request().method();
   const status = answer?.status();
   const body = answer ? await answer.json().catch(() => null) : null;
-  // A 200 carries the full receipt; a non-200 passes only as one of the
-  // refusals the API sends on purpose, with its exact status and reason.
+  // A 200 is an answer, its verdict `unknown` when the API rejected the
+  // node's evidence or its own snapshot's; a non-200 passes only as one of
+  // the refusals the API sends on purpose, with its exact status and reason.
   const refusal = status === 200 ? null : acceptedPreviewRefusal(node, status, body);
   c.rec.check(
     method === 'GET' && (status === 200 || refusal !== null),
@@ -2144,9 +2172,26 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
     c.rec.check(new RegExp(`Already evacuated\\s*${evacuated?.length}(?!\\d)`).test(t), `the panel counts the ${evacuated?.length} sandboxes the API reported already evacuated`);
     const running = (pending ?? []).filter((p: { running: boolean }) => p.running).length;
     c.rec.check(new RegExp(`Running\\s*${running}(?!\\d)`).test(t), `the panel counts the ${running} pending sandboxes the API reported running`);
-  } else if (refusal !== null) {
-    const shown = `Could not check this node (${refusal.label})`;
-    c.rec.check(t.includes(shown), `the panel says "${shown}" for ${refusal.status} ${refusal.reason}`);
+    const errorBoxes = await previewCard(c.page).locator('.ant-alert', { hasText: 'Could not check this node' }).count();
+    c.rec.check(errorBoxes === 0, 'a 200 answer shows no "Could not check this node" box');
+    if (body?.verdict === 'unknown') {
+      // Evidence the API rejected: the panel's Reasons table, read on every
+      // page (it shows 20 rows to a page), lists every reason in order.
+      const codes: string[] = (Array.isArray(body?.reasons) ? body.reasons : []).map((r: { code: string }) => String(r.code).replaceAll('_', ' '));
+      const table = previewCard(c.page).locator('[data-testid="drain-preview-reasons"] .ant-table-wrapper');
+      const pager = tablePager(c.page, table);
+      const read = async () => (await table.locator('tbody tr.ant-table-row td:first-child').allInnerTexts()).map((code) => code.trim());
+      const { rows: shown, pages, complete } = await everyPage(read, pager.turn, Math.ceil(codes.length / 20) + 1);
+      const listed = complete && !pager.stuck() && shown.length === codes.length && shown.every((code, i) => code === codes[i]);
+      const named = codes.length > 5 ? `${codes.slice(0, 5).join(', ')} and ${codes.length - 5} more` : codes.join(', ') || 'none';
+      c.rec.check(codes.length > 0 && listed, `the panel lists every reason the API gave for UNKNOWN, ${shown.length} of ${codes.length} across ${pages} page(s) (${named})`);
+    }
+  } else if (body && typeof body === 'object') {
+    // An accepted refusal, or another answer the API gave with its reason,
+    // such as a 503 node_unreachable: either way the panel names it.
+    const label = refusal?.label ?? (await consoleFailureLabel())(body);
+    const shown = `Could not check this node (${label})`;
+    c.rec.check(t.includes(shown), `the panel says "${shown}" for ${status} ${body?.reason}`);
   }
   await previewCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
   await shot(c, 'panel');
@@ -2180,26 +2225,15 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
   // The table pages its rows, so every page is read: each worker's node,
   // from its readiness cell, and the cell's badge, or its text without one.
   const table = content(c.page).locator('.ant-table-wrapper').filter({ has: c.page.getByRole('columnheader', { name: 'V2 drain readiness' }) });
-  const nextPage = table.locator('.ant-pagination-next');
-  const activePage = table.locator('.ant-pagination-item-active');
-  let stuck = false;
+  const pager = tablePager(c.page, table);
   const read = () => table.locator('[data-readiness-node]').evaluateAll((cells) => cells.map((cell) => ({
     nodeId: cell.getAttribute('data-readiness-node'),
     verdict: (cell.querySelector('[data-testid="drain-preview-verdict-tag"]') ?? cell).textContent?.trim() ?? '',
   })));
-  const turn = async () => {
-    if (!(await nextPage.count()) || /\bant-pagination-disabled\b/.test((await nextPage.getAttribute('class')) ?? '')) return false;
-    const before = await activePage.innerText().catch(() => '');
-    await nextPage.click();
-    for (let tries = 0; tries < 40 && (await activePage.innerText().catch(() => before)) === before; tries += 1) {
-      await c.page.waitForTimeout(250);
-    }
-    stuck = (await activePage.innerText().catch(() => before)) === before;
-    return !stuck;
-  };
   // Non-worker rows also take up space, even though they have no verdict.
   // The row count bounds the pages without assuming a page size.
-  const { rows, pages, complete } = await everyPage(read, turn, nodes.length + 1);
+  const { rows, pages, complete } = await everyPage(read, pager.turn, nodes.length + 1);
+  const stuck = pager.stuck();
   c.rec.check(complete && !stuck, `every page of the table could be read (${pages} read${stuck ? ', the next page never showed' : ''})`);
   const mismatches = previewResultsMismatches(expected, rows);
   c.rec.check(
@@ -2288,6 +2322,10 @@ async function v2Refusals(c: Ctx, nodeId: string): Promise<string[] | null> {
   // contention: no answer yet.
   if (res.status === 503 && res.json?.reason === 'node_busy') return null;
   if (res.status !== 200) return Array.isArray(res.json?.refusals) ? res.json.refusals : null;
+  // Evidence the API rejected (200 `unknown`), from the node or its own
+  // snapshot: its `blocked` is the node's own list, not the API's refusals.
+  // No answer yet.
+  if (res.json?.verdict === 'unknown') return null;
   // Every blocker is node-wide; the API's own refusals come first among them.
   return (res.json?.blocked ?? []).map((b: { reason: string }) => b.reason);
 }

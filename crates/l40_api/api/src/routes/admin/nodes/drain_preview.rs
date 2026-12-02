@@ -126,7 +126,9 @@ impl DrainPreviewError {
     }
 
     /// The answer the admin API gives for it: the `error` message, and a
-    /// `reason` a caller can tell the cases apart by.
+    /// `reason` a caller can tell the cases apart by. A node that gave no
+    /// usable evidence (unreachable, no report, a failed preview) is a 503,
+    /// never a 502 or 504 (see [`preview_within`]).
     pub(super) fn response(&self) -> (StatusCode, Json<serde_json::Value>) {
         let (status, reason, error) = match self {
             Self::DatabaseTimeout(message) => (
@@ -135,7 +137,7 @@ impl DrainPreviewError {
                 message.clone(),
             ),
             Self::Unreachable(message) => (
-                StatusCode::BAD_GATEWAY,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "node_unreachable",
                 format!("node unreachable: {message}"),
             ),
@@ -162,12 +164,12 @@ impl DrainPreviewError {
                 ),
             ),
             Self::NoReport => (
-                StatusCode::BAD_GATEWAY,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "node_report_missing",
                 format!("{self}: what a drain would find on it is unknown"),
             ),
             Self::Failed(status) => (
-                StatusCode::BAD_GATEWAY,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "node_preview_failed",
                 format!("drain preview failed: {status}"),
             ),
@@ -296,9 +298,25 @@ pub(in crate::routes::admin) async fn preview_node_drain(
 /// (`node_drain.v2.orphaned_seal_refusals`); when the re-read that tells
 /// the two apart fails, the read's own error answers, with what the node
 /// said and the refusals. A node busy with another preview answers 503 with
-/// `Retry-After`. A node that answers without a report answers 502
-/// (`node_report_missing`). A legacy report with no full evidence receipt
-/// answers 501: its lists are preserved, but cannot prove readiness.
+/// `Retry-After`. A node that gave no usable evidence answers 503 without
+/// one: unreachable (`node_unreachable`), without a report
+/// (`node_report_missing`), or failing the preview (`node_preview_failed`),
+/// except a failure carrying the node's `recheck_required` signal, which
+/// answers 409 with the same `reason`. A legacy report with no full evidence
+/// receipt answers 501: its lists are preserved, but cannot prove
+/// readiness. Evidence the admin API rejects answers 200 with the verdict
+/// `unknown`, the typed reasons, and `reason` naming the first rejected
+/// code, unless the final database read then fails, which answers that
+/// read's 500 or 503. It comes from the node's receipt (over
+/// [`drain_readiness::EVIDENCE_LIMIT`], invalid, or without orphan inventory
+/// coverage) or from the control-plane snapshot (over the limit, an invalid
+/// row, or the node's Kubernetes name or UID not recorded). The admin API
+/// logs one warn line for each side whose evidence it rejected
+/// (`source=node` or `source=postgres`).
+///
+/// The preview never answers 502 or 504: an edge proxy in front of the
+/// console can replace those with its own page, and the console would show
+/// neither the verdict nor the reasons.
 async fn preview_within(
     state: &AppState,
     node_id: NodeId,
@@ -396,6 +414,7 @@ async fn preview_within(
             };
             let rows = drain_readiness::read_node_evidence(&evidence, &report, &mut readiness);
             if readiness.local_evidence_invalid() {
+                warn_rejected_evidence(node_id, &readiness, &evidence, &report);
                 return finish(readiness, body);
             }
             if let Err((status, Json(error))) = read_node_rows(
@@ -414,15 +433,16 @@ async fn preview_within(
             )
             .await
             {
-                // Keep already-read node evidence and the database error.
+                // Keep already-read node evidence and the database error,
+                // whose status (500, or 503 for a read that ran out of time
+                // or lost a lock race)
+                // outranks any the readiness read so far would answer.
                 readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
                 copy_fields(&mut body, error);
-                let status = [status, readiness.status()]
-                    .into_iter()
-                    .max_by_key(StatusCode::as_u16)
-                    .unwrap_or(status);
-                return (status, Json(readiness.body(body, status))).into_response();
+                warn_rejected_evidence(node_id, &readiness, &evidence, &report);
+                return (status, Json(readiness.body(body))).into_response();
             }
+            warn_rejected_evidence(node_id, &readiness, &evidence, &report);
             finish(readiness, body)
         }
         Err(DrainPreviewError::Sealed(message)) => {
@@ -504,17 +524,72 @@ fn drain_in_progress(identity: &PreviewNodeIdentity) -> axum::response::Response
     readiness.push(code, Source::Postgres, None, None);
     (
         StatusCode::CONFLICT,
-        Json(readiness.body(
-            serde_json::json!({ "error": error, "reason": reason }),
-            StatusCode::CONFLICT,
-        )),
+        Json(readiness.body(serde_json::json!({ "error": error, "reason": reason }))),
     )
         .into_response()
 }
 
 fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Response {
     let status = readiness.status();
-    (status, Json(readiness.body(body, status))).into_response()
+    (status, Json(readiness.body(body))).into_response()
+}
+
+/// Warns, once for each side, about the evidence of `node_id` the admin API
+/// rejected, which makes the preview read `unknown`. The node's receipt is
+/// logged with its sizes against the per-node limit; the control-plane
+/// snapshot with what tripped each rejection. Nothing rejected, nothing
+/// logged.
+fn warn_rejected_evidence(
+    node_id: NodeId,
+    readiness: &Readiness,
+    evidence: &pplx_space_sbx_mgr_client::proto::DrainPreviewEvidence,
+    report: &DrainReport,
+) {
+    let rejected = readiness.rejected_evidence();
+    let (node, snapshot): (Vec<_>, Vec<_>) = rejected
+        .into_iter()
+        .partition(|reason| reason.source == Source::Node);
+    if !node.is_empty() {
+        tracing::warn!(
+            %node_id,
+            source = "node",
+            codes = ?node.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+            rows = evidence.rows.len(),
+            findings = evidence.findings.len(),
+            pending = report.pending.len(),
+            evacuated = report.evacuated.len(),
+            blocked = report.blocked.len(),
+            limit = drain_readiness::EVIDENCE_LIMIT,
+            "drain preview: the admin API rejected the node's evidence, so readiness reads unknown"
+        );
+    }
+    if !snapshot.is_empty() {
+        let tripped: Vec<String> = snapshot
+            .iter()
+            .map(|reason| {
+                let what = match (&reason.detail, reason.code) {
+                    (Some(detail), _) => detail.clone(),
+                    (None, Code::EvidenceLimit) => format!(
+                        "more than {} control-plane references to the node",
+                        drain_readiness::EVIDENCE_LIMIT
+                    ),
+                    (None, code) => format!("{code:?}"),
+                };
+                match reason.sandbox_id {
+                    Some(id) => format!("{id}: {what}"),
+                    None => what,
+                }
+            })
+            .collect();
+        tracing::warn!(
+            %node_id,
+            source = "postgres",
+            codes = ?snapshot.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+            tripped = ?tripped,
+            "drain preview: the control-plane snapshot can't establish readiness, so readiness \
+             reads unknown"
+        );
+    }
 }
 
 fn copy_fields(to: &mut serde_json::Value, from: serde_json::Value) {
@@ -564,7 +639,7 @@ async fn read_node_rows<T>(
 fn unknown_db((status, Json(body)): ApiError) -> ApiError {
     let mut readiness = Readiness::default();
     readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
-    (status, Json(readiness.body(body, status)))
+    (status, Json(readiness.body(body)))
 }
 
 /// Why `err` is a read the database's own bounds ended, or `None` when it is
@@ -594,6 +669,11 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
     if let Some(fields) = body.as_object_mut() {
         fields.insert("refusals".to_owned(), serde_json::json!(refusals));
     }
+    // The status is the error's, not the code's class: a failed preview
+    // carrying the node's `orphan_inventory_incomplete` signal answers 503
+    // `node_preview_failed`, though the same code answers 200 when the admin
+    // API rejects a receipt without coverage, and one carrying
+    // `recheck_required` answers 409.
     let reason = match error {
         DrainPreviewError::DatabaseTimeout(_) => Code::PostgresReadFailed,
         DrainPreviewError::Unreachable(_) => Code::NodeUnreachable,
@@ -621,7 +701,7 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
         Source::Node
     };
     readiness.push(reason, source, None, None);
-    let mut response = (status, Json(readiness.body(body, status))).into_response();
+    let mut response = (status, Json(readiness.body(body))).into_response();
     if let Some(value) = error
         .retry_after()
         .and_then(crate::controllers::retry_after_header_value)

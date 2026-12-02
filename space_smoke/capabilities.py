@@ -2310,8 +2310,10 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
 
     def drain_v2_preview(self, node_id: str) -> dict[str, Any]:
         """`GET /nodes/{node_id}/drain-v2-preview`: what a v2 drain would find
-        on the node, which the node answers without changing anything. An
-        error status raises `DrainPreviewRefused`."""
+        on the node, which the node answers without changing anything; its
+        `verdict` is `unknown` when the evidence, the node's receipt or the
+        control-plane snapshot, can't establish readiness. An error status
+        raises `DrainPreviewRefused`."""
         ...
 
     def acquire_cold_create_setup(self) -> Callable[[], None]: ...
