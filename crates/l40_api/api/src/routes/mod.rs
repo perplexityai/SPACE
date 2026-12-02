@@ -3,6 +3,7 @@ pub(crate) mod authz;
 mod debug;
 pub mod e2b;
 mod ecw_credential_epoch;
+pub(crate) mod hidden_operations;
 mod metrics;
 pub(crate) mod public;
 mod public_docs;
@@ -73,8 +74,8 @@ pub struct AppState {
     pub command_stream: Option<crate::command_stream::CommandStreamProxy>,
     pub feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     /// Orgs the environment enables for hidden native operations; see
-    /// [`public::hidden_operations`].
-    pub native_hidden_operations: public::hidden_operations::HiddenOperationsGate,
+    /// [`hidden_operations`].
+    pub native_hidden_operations: hidden_operations::HiddenOperationsGate,
     pub ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
     /// Campaign kinds the admin API starts runtime upgrade campaigns for:
     /// those a cluster-controller driver moves. See
@@ -113,7 +114,7 @@ pub enum AppStateError {
     #[error(transparent)]
     CommandStream(#[from] crate::command_stream::CommandStreamConfigError),
     #[error(transparent)]
-    NativeHiddenOperations(#[from] public::hidden_operations::HiddenOperationsConfigError),
+    NativeHiddenOperations(#[from] hidden_operations::HiddenOperationsConfigError),
     #[error("{0}")]
     DrainV2MaxEvacuatingNodes(String),
 }
@@ -211,7 +212,7 @@ impl AppState {
         )?;
         let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
         let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
-        let native_hidden_operations = public::hidden_operations::HiddenOperationsGate::from_env()?;
+        let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;
         // Cloned into the substrate, which consumes both, so the limiter

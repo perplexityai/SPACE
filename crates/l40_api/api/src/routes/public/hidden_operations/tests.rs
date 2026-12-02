@@ -1,16 +1,20 @@
 use super::*;
+use crate::routes::hidden_operations::{EnabledOrgs, HiddenOperationsGate};
 use axum::{
     Router,
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
 };
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
-use pplx_space_feature_flags::{AttributeValue, FeatureFlagProvider, ProviderState, Unresolved};
+use pplx_space_feature_flags::{
+    AttributeValue, Attributes, FeatureFlagClient, FeatureFlagProvider, ProviderState,
+    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, Unresolved,
+};
 use pplx_space_public_api::{PublicSandboxId, routes::NATIVE_V1_OPERATIONS};
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::env::VarError;
+use std::collections::{BTreeMap, BTreeSet};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -29,128 +33,6 @@ const ROOTS: [&str; 3] = [
     crate::routes::PUBLIC_API_SHARED_ROOT,
     "/elsewhere/v1",
 ];
-
-fn listing(orgs: EnabledOrgs) -> HiddenOperationsGate {
-    HiddenOperationsGate {
-        orgs,
-        ..HiddenOperationsGate::default()
-    }
-}
-
-#[test]
-fn the_env_override_names_every_org_or_a_list_of_them() {
-    let org = OrgId::from_uuid(SEED_ORG_ID);
-    let other = OrgId::from_uuid(Uuid::from_u128(2));
-    for (raw, expected) in [
-        (None, Ok(EnabledOrgs::None)),
-        (Some(""), Ok(EnabledOrgs::None)),
-        (Some(" "), Ok(EnabledOrgs::None)),
-        (Some("*"), Ok(EnabledOrgs::All)),
-        (
-            Some(&format!("{org}, {other}")),
-            Ok(EnabledOrgs::Listed(BTreeSet::from([org, other]))),
-        ),
-        (
-            Some(&format!("{org},*")),
-            Err("SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS: `*` must stand alone, not in a list of org ids".to_owned()),
-        ),
-        (
-            Some(&format!("{org},")),
-            Err(r#"SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS must be `*` or comma-separated org ids; "" is not an org id"#.to_owned()),
-        ),
-        (
-            Some("not-an-org"),
-            Err(r#"SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS must be `*` or comma-separated org ids; "not-an-org" is not an org id"#.to_owned()),
-        ),
-    ] {
-        let orgs = raw.map_or(Err(VarError::NotPresent), |raw| Ok(raw.to_owned()));
-        let parsed = HiddenOperationsGate::from_vars(orgs, Err(VarError::NotPresent))
-            .map(|gate| gate.orgs)
-            .map_err(|error| error.to_string());
-        assert_eq!(parsed, expected, "{raw:?}");
-    }
-}
-
-#[test]
-fn the_flag_master_is_on_unless_set_off_and_refuses_anything_else() {
-    for (raw, expected) in [
-        (None, Some(true)),
-        (Some(""), Some(true)),
-        (Some("true"), Some(true)),
-        (Some("1"), Some(true)),
-        (Some("on"), Some(true)),
-        (Some("enabled"), Some(true)),
-        (Some("FALSE"), Some(false)),
-        (Some(" 0 "), Some(false)),
-        (Some("off"), Some(false)),
-        (Some("Off"), Some(false)),
-        (Some("no"), Some(false)),
-        (Some("disabled"), Some(false)),
-        (Some("off-ish"), None),
-    ] {
-        let master = raw.map_or(Err(VarError::NotPresent), |raw| Ok(raw.to_owned()));
-        let parsed = HiddenOperationsGate::from_vars(Err(VarError::NotPresent), master)
-            .ok()
-            .map(|gate| gate.flag_enabled);
-        assert_eq!(parsed, expected, "{raw:?}");
-    }
-}
-
-#[test]
-fn a_value_that_is_not_unicode_fails_startup_rather_than_reading_as_unset() {
-    use std::os::unix::ffi::OsStringExt;
-    let not_unicode = || {
-        Err(VarError::NotUnicode(std::ffi::OsString::from_vec(vec![
-            0xff,
-        ])))
-    };
-    for (orgs, master, name) in [
-        (
-            not_unicode(),
-            Err(VarError::NotPresent),
-            HIDDEN_OPERATIONS_ORGS_ENV,
-        ),
-        (
-            Err(VarError::NotPresent),
-            not_unicode(),
-            HIDDEN_OPERATIONS_FLAG_ENV,
-        ),
-    ] {
-        assert!(
-            matches!(
-                HiddenOperationsGate::from_vars(orgs, master),
-                Err(HiddenOperationsConfigError::NotUnicode(failed)) if failed == name
-            ),
-            "{name}"
-        );
-    }
-}
-
-/// With its env master off the flag opens nothing, even for an org it
-/// targets; the env list still opens the orgs it names.
-#[test]
-fn the_flag_master_closes_every_org_the_flag_opened_and_none_the_list_did() {
-    let listed = OrgId::from_uuid(SEED_ORG_ID);
-    let flagged = OrgId::from_uuid(Uuid::from_u128(2));
-    let flags = FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]);
-    let gate = |flag_enabled| HiddenOperationsGate {
-        orgs: EnabledOrgs::Listed(BTreeSet::from([listed])),
-        flag_enabled,
-    };
-    for (flag_enabled, case, org, expected) in [
-        (true, "flagged org", flagged, true),
-        (false, "flagged org", flagged, false),
-        (true, "listed org", listed, true),
-        (false, "listed org", listed, true),
-    ] {
-        assert_eq!(
-            gate(flag_enabled).allows(&flags, org, native::LIST_SNAPSHOTS),
-            expected,
-            "master {flag_enabled}, {case}"
-        );
-        assert!(gate(flag_enabled).allows(&flags, org, native::LIST_PROCESSES));
-    }
-}
 
 /// Each hidden operation is enforced by exactly one of the two checks: it owns
 /// its mount and gets the route gate, or it is a sandbox action, which
@@ -499,26 +381,26 @@ type Enabled = fn(Caller, NativeOperation) -> bool;
 )]
 #[case::an_unrelated_org_listed(
     "an unrelated org listed",
-    Box::new(|_| listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(Uuid::from_u128(2))])))),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(Uuid::from_u128(2))])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |_, _| false
 )]
 // The key's own org owns only the key's local data, not its end users'.
 #[case::the_integration_keys_org_listed(
     "the integration key's org listed",
-    Box::new(|_| listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(SEED_ORG_ID)])))),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(SEED_ORG_ID)])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |caller, _| caller == Caller::Local
 )]
 #[case::the_federated_owners_org_listed(
     "the federated owner's org listed",
-    Box::new(|federated: OrgId| listing(EnabledOrgs::Listed(BTreeSet::from([federated])))),
+    Box::new(|federated: OrgId| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([federated])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |caller, _| caller == Caller::Federated
 )]
 #[case::every_org(
     "every org",
-    Box::new(|_| listing(EnabledOrgs::All)),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::All)),
     Box::new(|_| FeatureFlagClient::disabled()),
     |_, _| true
 )]

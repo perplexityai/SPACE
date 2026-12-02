@@ -1052,7 +1052,7 @@ mod cross_org_routes {
     use crate::routes::admin::test_fixtures::{
         AdminRouterHarness, admin_router_harness, admin_router_harness_with,
     };
-    use crate::routes::public::hidden_operations::HiddenOperationsGate;
+    use crate::routes::hidden_operations::HiddenOperationsGate;
 
     async fn tenant_sandbox(harness: &AdminRouterHarness) -> TestResult<PublicSandboxId> {
         let id = seed_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
