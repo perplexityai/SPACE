@@ -28,6 +28,19 @@
 //! running on the caller itself contradicts the node's own record of a failed
 //! restore, so it answers `KEEP` whatever else holds. `ALREADY_UPLOADED` is
 //! never an answer for this kind.
+//!
+//! `failed` is not final. When the retire a transient-lifecycle sweeper fail
+//! was meant to enable is refused, the sweeper puts the row back, bound to
+//! the failing write's own token: `undo_reap_command_ready_pending_query`
+//! returns a reaped row to `started`, and `undo_fail_aged_candidate_query`
+//! returns an aged-out row to the lifecycle it failed from (in
+//! `pplx_space_sandbox_store::sweeper`). A `DROP` answered from arm 1 in that
+//! window can therefore outlive the `failed` it was answered from. That is
+//! safe here only because an abandoned remote restore's bytes were loaded
+//! from a remote snapshot and are never the sandbox's only copy: removing the
+//! node's row loses nothing a returning sandbox needs. A new candidate kind
+//! whose leftover can be the only copy must not take arm 1 as it stands; it
+//! needs a terminal state that no compensation reverses, such as `deleted`.
 
 use std::collections::HashMap;
 use std::str::FromStr;
