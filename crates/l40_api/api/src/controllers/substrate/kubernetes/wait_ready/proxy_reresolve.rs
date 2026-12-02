@@ -14,12 +14,22 @@ fn pod_rv(pod: &SandboxPodView) -> Option<u64> {
     pod.resource_version()?.parse().ok()
 }
 
+pub(in crate::controllers::substrate::kubernetes) type TermKey = (Option<String>, Option<String>);
+
+pub(in crate::controllers::substrate::kubernetes) fn pod_term_key(p: &SandboxPodView) -> TermKey {
+    (
+        p.uid().map(str::to_owned),
+        p.resource_version().map(str::to_owned),
+    )
+}
+
 #[derive(Default)]
 pub(in crate::controllers::substrate::kubernetes) struct PreIpHandoff {
     unseen_get_done: AtomicBool,
     from_live_get: AtomicBool,
     has_live_rv: AtomicBool,
     live_rv: AtomicU64,
+    checked_term: std::sync::Mutex<Option<TermKey>>,
 }
 
 impl PreIpHandoff {
@@ -29,6 +39,17 @@ impl PreIpHandoff {
 
     pub(super) fn unseen_get_done(&self) -> bool {
         self.unseen_get_done.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) fn set_checked_term(&self, key: TermKey) {
+        *self.checked_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+    }
+
+    pub(super) fn checked_term(&self) -> Option<TermKey> {
+        self.checked_term
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(in crate::controllers::substrate::kubernetes) fn record_live_get(&self, rv: Option<u64>) {
@@ -159,7 +180,7 @@ impl KubernetesSubstrate {
             return Ok(());
         };
         let next = (pub_ip, PodIpSource::Published);
-        if !settled || state.candidate == Some(next) {
+        if !self.pod_reflector_watch_healthy() || state.candidate == Some(next) {
             return Ok(());
         }
         let (ip_str, cid) = (pub_ip.to_string(), pod.client_id());

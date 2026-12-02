@@ -27,6 +27,7 @@ struct ReadinessResolveObs {
     cleanup_failed: bool,
     fallback_since: Option<Instant>,
     resource_version: Option<u64>,
+    checked_term: Option<super::wait_ready::TermKey>,
 }
 
 #[derive(Clone, Copy)]
@@ -645,16 +646,46 @@ impl KubernetesSubstrate {
         if Instant::now() >= deadline {
             return Ok(PodGet::TimedOut);
         }
+        let mut settled = None;
+        let mut check_unheld = || {
+            let ResolutionGetKind::CoalescedFallback { expected_uid, .. } = kind else {
+                return false;
+            };
+            let nr = matches!(mode, ReadinessLookupMode::CachedPrecheck { .. })
+                && expected_uid.is_some()
+                && self.pod_reflector_watch_healthy();
+            settled = mode
+                .held_permit()
+                .is_none()
+                .then(|| self.lookup_sandbox_pod(pod_name))
+                .flatten()
+                .filter(|p| target.is_some_and(|t| t.names(p)))
+                .filter(|p| pod_status_is_settled(p) || (nr && p.uid() == expected_uid));
+            settled.is_some()
+        };
         let _owned_permit;
         if mode.held_permit().is_none() {
-            let Some(permit) = self.readiness_fallback_gate.acquire_until(deadline).await else {
-                return Ok(PodGet::TimedOut);
-            };
-            _owned_permit = permit;
+            let (mut rx, mut closed) = (self.pod_events.subscribe(), self.pod_events.is_closed());
+            if check_unheld() {
+                return Ok(PodGet::Observed(settled));
+            }
+            match self
+                .acquire_readiness_fallback_permit(pod_name, deadline, &mut rx, &mut closed, |_| {
+                    check_unheld()
+                })
+                .await
+            {
+                Ok(Some(permit)) => _owned_permit = permit,
+                Ok(None) => return Ok(PodGet::TimedOut),
+                Err(()) => return Ok(PodGet::Observed(settled)),
+            }
         }
         let Some(now) = self
             .readiness_fallback_gate
             .pace_until(deadline, |now| {
+                if check_unheld() {
+                    return false;
+                }
                 if let Some(target) = target
                     && let Some(o) = obs.as_deref_mut().filter(|o| !o.dispatched_get)
                 {
@@ -694,7 +725,7 @@ impl KubernetesSubstrate {
             })
             .await
         else {
-            return Ok(PodGet::TimedOut);
+            return Ok(settled.map_or(PodGet::TimedOut, |p| PodGet::Observed(Some(p))));
         };
         if let Some(o) = obs.as_deref_mut() {
             o.dispatched_get = true;
@@ -933,6 +964,9 @@ impl KubernetesSubstrate {
         if let Some(h) = handoff {
             if obs.dispatched_healthy_unseen {
                 h.mark_unseen_get_done();
+            }
+            if let Some(k) = obs.checked_term {
+                h.set_checked_term(k);
             }
             if let Ok(Some((_, PodIpSource::Published))) = res
                 && obs.dispatched_get
@@ -1319,6 +1353,7 @@ impl KubernetesSubstrate {
                 }
                 return Ok(None);
             }
+            let term_key = super::wait_ready::pod_term_key(&pod);
             let PodGet::Observed(authoritative_pod) = self
                 .get_pod_for_mode(
                     &row.pod_name,
@@ -1396,6 +1431,9 @@ impl KubernetesSubstrate {
                 cached_pod_ip = ?row.pod_ip,
                 "cached Kubernetes sandbox pod was terminal but uncached pod is still active; keeping tracking"
             );
+            if let Some(o) = obs.as_deref_mut() {
+                o.checked_term = Some(term_key);
+            }
             authoritative_pod.expect("non-terminal verification result requires an existing pod")
         } else {
             pod

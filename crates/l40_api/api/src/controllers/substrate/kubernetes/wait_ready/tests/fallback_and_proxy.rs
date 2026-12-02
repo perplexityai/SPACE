@@ -78,6 +78,7 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
 #[case::queued_unseen_respects_grace_after_watch_fault(4u8)]
 #[case::row_lookup_watch_fault_respects_grace(5u8)]
 #[case::pacing_reflector_ip_skips_get(6u8)]
+#[case::unpinned_cached_terminal_pending_replacement_polls_once(7u8)]
 #[tokio::test(flavor = "current_thread")]
 async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     #[case] mode: u8,
@@ -107,21 +108,24 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     });
 
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
-    sub.budgets.readiness_quiet_reflector =
-        Duration::from_millis(if mode >= 4 { 240 } else { 120 });
-    sub.budgets.readiness_unseen_pod_fallback =
-        Duration::from_millis(if mode >= 4 { 30 } else { 60 });
-    let mut held = None;
+    let gated = matches!(mode, 4..=6);
+    sub.budgets.readiness_quiet_reflector = Duration::from_millis(if gated { 240 } else { 120 });
+    sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(if gated { 30 } else { 60 });
+    let (mut held, mut pace_hold) = (None, None);
     let far = Instant::now() + Duration::from_secs(5);
     if mode == 6 {
-        sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::from_millis(200));
-        let _ = sub.readiness_fallback_gate.pace_until(far, |_| true).await;
-    } else if mode >= 4 {
+        sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::ZERO);
+        pace_hold = Some(sub.readiness_fallback_gate.hold_pacing().await);
+    } else if gated {
         sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::ZERO);
         held = sub.readiness_fallback_gate.acquire_until(far).await;
     }
     if mode == 3 {
         sub.budgets.readiness_pod_get = Duration::from_millis(35);
+    }
+    if mode == 7 {
+        let old = sandbox_pod(name, "old-uid", id, 1, "Failed", None);
+        apply_pod(&writer, &tx, name, old);
     }
     let sub = Arc::new(sub);
 
@@ -153,8 +157,12 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
             } else if mode == 6 {
-                must!(until gate.is_pacing(), "waiter did not enter pacing");
-            } else if mode >= 4 {
+                must!(gate.wait_pacing(true), "waiter did not enter pacing");
+                apply_pod(&writer, &tx, name, ready);
+                drop(pace_hold.take());
+                must!(gate.wait_pacing(false), "waiter did not leave pacing");
+                return;
+            } else if gated {
                 must!(gate.wait_queued(true), "waiter did not enter admission");
                 if mode == 5 {
                     use sqlx::Connection as _;
@@ -183,7 +191,8 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
             } else {
                 must!(notify.notified(), "expected first fallback GET");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = tx.send(PodEventSignal::Pod(name.into()));
+                tokio::time::sleep(Duration::from_millis(160)).await;
                 assert_eq!(hits.load(Ordering::SeqCst), 1);
             }
             if mode != 1 {
@@ -192,7 +201,12 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
         }
     });
 
-    let res = wait_create_ip(&sub, id, &tgt(name, uid), Duration::from_secs(2)).await;
+    let wait_t = PodProxyWaitTarget {
+        generation: 1,
+        pod_name: name,
+        pod_uid: (mode != 7).then_some(uid),
+    };
+    let res = wait_create_ip(&sub, id, &wait_t, Duration::from_secs(2)).await;
     if !matches!(res, Ok(Some(_))) {
         driver.abort();
     } else {
@@ -415,6 +429,17 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     }
     let blocked = precheck!(Instant::now() + Duration::from_millis(40), &handoff);
     assert_eq!((blocked, gets()), (None, 0));
+    {
+        let mut pfut =
+            Box::pin(sub.resolve_cached_pod_ip_for_readiness(id, &target, far, Some(&handoff)));
+        tokio::select! { r = &mut pfut => panic!("early: {r:?}"), () = gate.wait_queued(true) => {} }
+        apply!(Some("10.0.4.3"), "200", false);
+        let got = tokio::time::timeout(Duration::from_millis(200), &mut pfut).await??;
+        assert_eq!((got, gets()), (Some((ip3, PodIpSource::Published)), 0));
+        let mut g = writer.lock().unwrap();
+        g.apply_watcher_event(&Event::Init);
+        g.apply_watcher_event(&Event::InitDone);
+    }
     held.pop();
     assert_eq!(
         precheck!(far, &nr_h),
@@ -491,11 +516,36 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
         .await;
     assert!(matches!(unsched, Err(SubstrateError::Unschedulable { .. })));
 
-    // Unhealthy cache keeps NodeReported; X -> Y -> X reflector catch-up works; terminal cleanup failure propagates; retired row clears.
+    // Unhealthy cache keeps NodeReported (including watch fault during placement await); X -> Y -> X reflector catch-up works; terminal cleanup failure propagates; retired row clears.
+    writer.lock().unwrap().apply_watcher_event(&Event::Init);
+    writer.lock().unwrap().apply_watcher_event(&Event::InitDone);
     let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     apply!(Some("10.0.4.1"), "10", false);
-    writer.lock().unwrap().mark_watch_error();
-    step!(far, Instant::now(), state);
+    {
+        use sqlx::Connection as _;
+        let mut c = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
+        let mut ltx = c.begin().await?;
+        let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(lock_q).execute(&mut *ltx).await?;
+        let mut sfut =
+            sub.reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut state);
+        let wait_q = sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+        );
+        let blocked = async {
+            while !sqlx::query_scalar::<_, bool>(wait_q)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! { r = &mut sfut => panic!("early: {r:?}"), () = blocked => {} }
+        writer.lock().unwrap().mark_watch_error();
+        ltx.rollback().await?;
+        sfut.await?;
+    }
     assert_eq!(state.candidate, Some((ip1, PodIpSource::NodeReported)));
     apply!(Some("10.0.4.1"), "10", false);
     step!(far, Instant::now(), state);

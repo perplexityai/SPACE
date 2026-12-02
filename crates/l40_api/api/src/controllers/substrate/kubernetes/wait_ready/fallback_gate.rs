@@ -18,6 +18,8 @@ pub(in crate::controllers::substrate::kubernetes) struct ReadinessFallbackGate {
     last_dispatched_at: Arc<Mutex<Option<Instant>>>,
     #[cfg(test)]
     queued: tokio::sync::watch::Sender<usize>,
+    #[cfg(test)]
+    pacing: tokio::sync::watch::Sender<usize>,
 }
 
 pub(in crate::controllers::substrate::kubernetes) struct ReadinessFallbackPermit {
@@ -45,6 +47,8 @@ impl ReadinessFallbackGate {
             last_dispatched_at: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             queued: tokio::sync::watch::channel(0).0,
+            #[cfg(test)]
+            pacing: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -54,13 +58,20 @@ impl ReadinessFallbackGate {
     }
 
     #[cfg(test)]
+    pub(in crate::controllers::substrate::kubernetes) async fn wait_pacing(&self, want: bool) {
+        let _ = self.pacing.subscribe().wait_for(|&n| (n > 0) == want).await;
+    }
+
+    #[cfg(test)]
     pub(in crate::controllers::substrate::kubernetes) fn available_permits(&self) -> usize {
         self.in_flight.available_permits()
     }
 
     #[cfg(test)]
-    pub(in crate::controllers::substrate::kubernetes) fn is_pacing(&self) -> bool {
-        self.last_dispatched_at.try_lock().is_err()
+    pub(in crate::controllers::substrate::kubernetes) async fn hold_pacing(
+        &self,
+    ) -> tokio::sync::OwnedMutexGuard<Option<Instant>> {
+        self.last_dispatched_at.clone().lock_owned().await
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn acquire_until(
@@ -85,6 +96,11 @@ impl ReadinessFallbackGate {
         deadline: Instant,
         allow: impl FnOnce(Instant) -> bool,
     ) -> Option<Instant> {
+        #[cfg(test)]
+        let _pacing = {
+            self.pacing.send_modify(|n| *n += 1);
+            QueuedGuard(&self.pacing)
+        };
         let mut last = tokio::time::timeout_at(deadline, self.last_dispatched_at.lock())
             .await
             .ok()?;

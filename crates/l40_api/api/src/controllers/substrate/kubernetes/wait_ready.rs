@@ -16,7 +16,9 @@ use super::store::PlacementRetryDisposition;
 use super::support::*;
 use super::*;
 use proxy_reresolve::PostIpProxyState;
-pub(in crate::controllers::substrate::kubernetes) use proxy_reresolve::PreIpHandoff;
+pub(in crate::controllers::substrate::kubernetes) use proxy_reresolve::{
+    PreIpHandoff, TermKey, pod_term_key,
+};
 
 const LOG_TARGET: &str = module_path!();
 
@@ -178,6 +180,9 @@ impl KubernetesSubstrate {
         let unseen_fallback_at = started_at + self.budgets.readiness_unseen_pod_fallback;
         let mut seen_in_store = false;
         let mut verified_terminal_or_absent = false;
+        let mut checked_terminal = handoff.and_then(PreIpHandoff::checked_term);
+        let same_term =
+            |t: &Option<TermKey>, p: &SandboxPodView| t.as_ref() == Some(&pod_term_key(p));
         let (mut missing_checked_alive, mut unseen_done) =
             (false, handoff.is_some_and(PreIpHandoff::unseen_get_done));
         let mut terminal_retry_at: Option<Instant> = None;
@@ -199,9 +204,11 @@ impl KubernetesSubstrate {
                         });
                     }
                     if terminal_pod_phase(&pod).is_some() {
-                        unverified_terminal_or_absent = !verified_terminal_or_absent;
+                        unverified_terminal_or_absent =
+                            !verified_terminal_or_absent && !same_term(&checked_terminal, &pod);
                     } else {
                         verified_terminal_or_absent = false;
+                        checked_terminal = None;
                         terminal_retry_at = None;
                         let pod_ip = assigned_pod_ip(&pod)?;
                         let node_name = assigned_pod_node_name(&pod);
@@ -252,6 +259,7 @@ impl KubernetesSubstrate {
                 }
                 Some(_) => {}
                 None if seen_in_store => {
+                    checked_terminal = None;
                     unverified_terminal_or_absent =
                         !verified_terminal_or_absent && !missing_checked_alive;
                 }
@@ -312,15 +320,17 @@ impl KubernetesSubstrate {
             let healthy_now = deg_at.is_none();
             if cached.as_deref().is_some_and(|pod| {
                 cached_settles_pre_ip(pod, healthy_now)
-                    || (terminal_pod_phase(pod).is_some() && verified_terminal_or_absent)
+                    || (terminal_pod_phase(pod).is_some()
+                        && (verified_terminal_or_absent
+                            || (healthy_now && same_term(&checked_terminal, pod))))
             }) {
                 next_fallback_at = None;
                 continue;
             }
             let is_term = unverified_terminal_or_absent
-                || cached
-                    .as_deref()
-                    .is_some_and(|pod| terminal_pod_phase(pod).is_some());
+                || cached.as_deref().is_some_and(|pod| {
+                    terminal_pod_phase(pod).is_some() && !same_term(&checked_terminal, pod)
+                });
             if !is_term
                 && let Some(deg_due) = deg_at
                 && now < deg_due
@@ -383,8 +393,15 @@ impl KubernetesSubstrate {
                     return Ok(Some((resolved, "fallback_get")));
                 }
                 ReadinessFallback::PendingAlive => {
-                    if is_term && self.lookup_sandbox_pod(pod_name).is_none() {
-                        missing_checked_alive = true;
+                    if is_term {
+                        if let Some(tp) = cached
+                            .as_deref()
+                            .filter(|p| terminal_pod_phase(p).is_some())
+                        {
+                            checked_terminal = Some(pod_term_key(tp));
+                        } else if self.lookup_sandbox_pod(pod_name).is_none() {
+                            missing_checked_alive = true;
+                        }
                     }
                     verified_terminal_or_absent = false;
                     terminal_retry_at = None;
@@ -491,6 +508,8 @@ impl KubernetesSubstrate {
             pod_uid,
             generation,
         } = *target;
+        let default_handoff = PreIpHandoff::default();
+        let handoff = Some(handoff.unwrap_or(&default_handoff));
         let started_at = Instant::now();
         let recorded_refusal = || refusal.and_then(|(wait, fail_fast)| wait.recorded(*fail_fast));
         let has_cached_pod_ip = || {
