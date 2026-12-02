@@ -13,6 +13,13 @@
 //! that stops early leaves the rest to the next step's own discovery. The
 //! pass ends only when a discovery past the cursor came back under its cap
 //! and the step went through every id it returned.
+//!
+//! A discovery that returns after shutdown began, or past the step's budget,
+//! is dropped before anything reads it: the step starts no batch on it and
+//! never ends the pass on it, and the next step reads again from the same
+//! cursor. A discovery must so fit inside one step's budget for the active
+//! phase to move: one that always outlasts it holds the pass, and the node,
+//! where they are, its log saying so each step.
 
 use super::*;
 
@@ -22,8 +29,9 @@ use super::*;
 /// any lock. A longer budget repairs a node with many pins in fewer ticks;
 /// a shorter one returns sooner to the tick's other nodes (it runs
 /// [`NODE_CONCURRENCY`] steps at once) and to shutdown, whose grace
-/// (`SHUTDOWN_DRAIN_TIMEOUT`, 10 s) a step must fit inside. A batch already
-/// running when the budget ends finishes first.
+/// (`SHUTDOWN_DRAIN_TIMEOUT`, 10 s) a step must fit inside. A batch or an
+/// active-only discovery already running when the budget ends finishes
+/// first; what a discovery read past the budget is dropped unread.
 pub(super) const PIN_REPAIR_STEP_BUDGET: Duration = Duration::from_secs(3);
 
 /// How many held rows a pass keeps, to name them when the fence refuses.
@@ -180,10 +188,26 @@ pub(super) async fn repair_pins<S: DrainV2Sink>(
                     Some(step) => step,
                     None => {
                         let started = Instant::now();
-                        match sink
+                        let read = sink
                             .discover_active_pins(node.id, pass.after_active, ACTIVE_DISCOVERY_CAP)
-                            .await
-                        {
+                            .await;
+                        // The read took time: shutdown may have begun, or the
+                        // budget run out, while it ran. Either way, nothing it
+                        // returned starts a batch or ends the pass.
+                        if shutdown.is_cancelled() || Instant::now() >= deadline {
+                            tracing::info!(
+                                node_id = %node.id,
+                                generation,
+                                after = ?pass.after_active,
+                                shutdown = shutdown.is_cancelled(),
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                "node_drain v2: pin repair active-only discovery returned past \
+                                 the step; the next tick reads again"
+                            );
+                            repairs.save(node.id, pass);
+                            return Repaired::Paused { contended: false };
+                        }
+                        match read {
                             Ok(found) => {
                                 tracing::info!(
                                     node_id = %node.id,

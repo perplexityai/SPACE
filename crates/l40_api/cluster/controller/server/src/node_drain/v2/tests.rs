@@ -31,6 +31,15 @@ enum Work {
 /// cursor and the cap.
 type Discovered = (NodeId, Option<SandboxId>, u32);
 
+/// What happens while the fake sink's first active-only discovery reads,
+/// before it answers.
+enum DuringRead {
+    /// Shutdown begins.
+    Cancel(CancellationToken),
+    /// The clock moves on this far.
+    Advance(Duration),
+}
+
 #[derive(Default)]
 struct FakeSink {
     nodes: Vec<V2Node>,
@@ -110,6 +119,8 @@ struct FakeSink {
     discoveries: Mutex<std::collections::VecDeque<Result<ActivePins, String>>>,
     /// Every active-only discovery asked, in order.
     discovered: Mutex<Vec<Discovered>>,
+    /// What happens while the first active-only discovery reads.
+    during_read: Mutex<Option<DuringRead>>,
     /// What each fence was handed as the repair's held rows, in order.
     fence_held: Mutex<Vec<Vec<(SandboxId, String)>>>,
     /// When set, each `DrainNode` call reports its arrival on the sender,
@@ -352,6 +363,12 @@ impl DrainV2Sink for FakeSink {
         cap: u32,
     ) -> Result<ActivePins, String> {
         self.discovered.lock().unwrap().push((node_id, after, cap));
+        let during = self.during_read.lock().unwrap().take();
+        match during {
+            Some(DuringRead::Cancel(shutdown)) => shutdown.cancel(),
+            Some(DuringRead::Advance(by)) => tokio::time::advance(by).await,
+            None => {}
+        }
         self.discoveries
             .lock()
             .unwrap()
@@ -4258,4 +4275,89 @@ async fn a_step_after_shutdown_runs_no_batch_or_discovery() {
     assert_eq!(repaired, repair::Repaired::Paused { contended: false });
     assert!(sink.repaired.lock().unwrap().is_empty());
     assert!(sink.discovered.lock().unwrap().is_empty());
+}
+
+/// A discovery that returns after shutdown began, or past the step's
+/// budget, while it read, is dropped before anything reads it: an empty one
+/// doesn't end the pass, so the terminating node isn't fenced, and one with
+/// ids starts no batch. The pass keeps its phase and cursor: the next step,
+/// past neither, starts no target batch again, reads again from the same
+/// cursor, hands its ids to a batch, and ends the pass, so the fence follows.
+/// The clock is the test runtime's paused one, moved inside the read.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_discovery_that_returns_past_shutdown_or_the_budget_is_dropped() {
+    for (during, count) in [
+        ("shutdown", 0),
+        ("shutdown", 2),
+        ("budget", 0),
+        ("budget", 2),
+    ] {
+        let case = format!("{during} during a read of {count} ids");
+        let terminating = node(Some("terminating"), Some(5));
+        let ids = sorted_ids(count);
+        let found = || {
+            Ok(ActivePins {
+                ids: ids.clone(),
+                overflow: false,
+            })
+        };
+        let shutdown = CancellationToken::new();
+        let during_read = match during {
+            "shutdown" => DuringRead::Cancel(shutdown.clone()),
+            _ => DuringRead::Advance(repair::PIN_REPAIR_STEP_BUDGET),
+        };
+        let sink = FakeSink {
+            nodes: vec![terminating.clone()],
+            responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
+            discoveries: Mutex::new([found(), found()].into()),
+            during_read: Mutex::new(Some(during_read)),
+            ..FakeSink::default()
+        };
+        let state = V2LoopState::with_shutdown(V2LoopConfig::default(), shutdown.clone());
+        let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+        assert!(report.fenced.is_empty(), "{case}: {report:?}");
+        assert!(!called(&sink, "fence", &terminating), "{case}");
+        assert!(sink.fence_held.lock().unwrap().is_empty(), "{case}");
+        let cap = repair::ACTIVE_DISCOVERY_CAP;
+        assert_eq!(
+            *sink.discovered.lock().unwrap(),
+            [(terminating.id, None, cap)],
+            "{case}: the read ran"
+        );
+        let asked = |sink: &FakeSink| -> Vec<Work> {
+            sink.repaired
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, _, work)| work.clone())
+                .collect()
+        };
+        assert_eq!(
+            asked(&sink),
+            [Work::Target(None)],
+            "{case}: no batch on what the read returned"
+        );
+
+        // The next step, past neither.
+        let repaired = repair::repair_pins(
+            &sink,
+            &terminating,
+            5,
+            &sink.stored(),
+            &state.repairs,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(repaired, repair::Repaired::Done(Vec::new()), "{case}");
+        assert_eq!(
+            sink.discovered.lock().unwrap()[1..],
+            [(terminating.id, None, cap)],
+            "{case}: read again from the same cursor"
+        );
+        let mut expected = vec![Work::Target(None)];
+        if !ids.is_empty() {
+            expected.push(Work::Ids(ids.clone()));
+        }
+        assert_eq!(asked(&sink), expected, "{case}");
+    }
 }
