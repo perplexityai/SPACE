@@ -4,6 +4,59 @@ use pplx_space_node_api_sim::SimWorkerHarness;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto as sbx_proto;
 
+#[tokio::test]
+async fn archive_durable_copy_does_not_retry_an_ambiguous_worker_reply()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
+    use pplx_space_node_api_sim::{SimState, SimWorkerApiService};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let state = SimState::new(
+        temp.path().join("snapshots"),
+        temp.path().join("sandboxes"),
+        "worker".into(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(WorkerApiServer::with_interceptor(
+                SimWorkerApiService::new(state),
+                move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Err(tonic::Status::unavailable(
+                        "worker accepted the request; reply is ambiguous",
+                    ))
+                },
+            ))
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    let sandbox = SandboxId::new();
+    Substrate::copy_durable_artifact_at(
+        &endpoint,
+        CopyDurableArtifact {
+            operation_id: OperationId::new(),
+            source_sandbox_id: sandbox,
+            target_sandbox_id: sandbox,
+            source_storage_uri: "s3://example-snapshots/hot".into(),
+            destination_storage_uri: "s3://example-snapshots/cold".into(),
+            disk_storage_class: Some(sbx_proto::ForkDiskStorageClass::Cold),
+        },
+        DurableArtifactCopyMode::Archive,
+    )
+    .await
+    .expect_err("an ambiguous response must fail the one-shot copy");
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
 #[test]
 fn unknown_lifecycle_cannot_become_dead_or_missing_probe_evidence() {
     let id = Uuid::now_v7();

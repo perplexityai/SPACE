@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use pplx_space_api::archive_operation_executor::ArchiveOperationExecutor;
 use pplx_space_api::cluster_admission::{ClusterSandboxAdmission, ClusterSandboxAdmissionConfig};
 use pplx_space_api::controllers::sandbox::SandboxController;
 use pplx_space_api::controllers::substrate::Substrate;
@@ -240,6 +241,7 @@ pub struct NativePublicOperationExecutor {
     sandbox_lifecycle: SandboxLifecycleOperationExecutor,
     delete_template: DeleteTemplateOperationExecutor,
     fork_sandbox: ForkSandboxOperationExecutor,
+    archive_sandbox: ArchiveOperationExecutor,
 }
 
 impl NativePublicOperationExecutor {
@@ -297,6 +299,7 @@ impl NativePublicOperationExecutor {
                 controller.clone(),
             ),
             delete_template: DeleteTemplateOperationExecutor::new(pool.clone()),
+            archive_sandbox: ArchiveOperationExecutor::new(pool.clone(), substrate.clone()),
             fork_sandbox: ForkSandboxOperationExecutor::new(pool, substrate, controller),
         }
     }
@@ -328,6 +331,7 @@ const NATIVE_PUBLIC_OPERATION_KINDS: &[OperationKind] = &[
     OperationKind::RollbackSandbox,
     OperationKind::DeleteTemplate,
     OperationKind::ForkSandbox,
+    OperationKind::ArchiveSandbox,
 ];
 
 #[async_trait]
@@ -345,6 +349,9 @@ impl PublicOperationExecutor for NativePublicOperationExecutor {
             OperationKind::CreateSandbox => self.create_sandbox.execute(&operation).await.into(),
             OperationKind::UpdateSandbox => self.update_sandbox.execute(&operation).await.into(),
             OperationKind::DeleteTemplate => self.delete_template.execute(&operation).await.into(),
+            OperationKind::ArchiveSandbox => {
+                self.archive_sandbox.execute(claim_token, &operation).await
+            }
             OperationKind::ForkSandbox => self
                 .fork_sandbox
                 .execute(claim_token, &operation)

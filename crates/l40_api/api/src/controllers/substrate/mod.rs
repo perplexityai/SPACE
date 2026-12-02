@@ -44,7 +44,7 @@ use pplx_space_api_route::wait_ready_lifecycle_request;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_bearer_token::SpaceBearerToken;
 use pplx_space_common_grpc::{
-    GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
+    GrpcClientTrace, GrpcRetryPolicy, trace_grpc_client_transport as wrap_grpc_client_channel,
 };
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
 use pplx_space_net_common::NetworkPolicyV1;
@@ -570,7 +570,7 @@ impl OwnedNodeApiTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublishedDurableSnapshot {
     pub storage_uri: String,
     pub bytes_published: u64,
@@ -584,6 +584,14 @@ pub(crate) struct CopyDurableArtifact {
     pub destination_storage_uri: String,
     pub disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DurableArtifactCopyMode {
+    Fork,
+    Archive,
+}
+
+pub(crate) const DURABLE_COPY_RPC_BUDGET: Duration = Duration::from_secs(600);
 
 /// Substrate-synthesized inventory row. The direct substrate never produces
 /// this (the database is the source of truth); substrates that own their own
@@ -2005,15 +2013,33 @@ impl Substrate {
         target: &NodeApiTarget<'_>,
         copy: CopyDurableArtifact,
     ) -> Result<PublishedDurableSnapshot, DurableSnapshotError> {
+        let endpoint = self.resolve_node_api_endpoint(target).await?;
+        Self::copy_durable_artifact_at(&endpoint, copy, DurableArtifactCopyMode::Fork).await
+    }
+
+    pub(crate) async fn archive_copy_worker(&self) -> Result<String, SubstrateError> {
+        let target = self.select_ready_worker_node_api_target().await?;
+        self.resolve_node_api_endpoint(&target.as_target()).await
+    }
+
+    pub(crate) async fn copy_durable_artifact_at(
+        endpoint: &str,
+        copy: CopyDurableArtifact,
+        mode: DurableArtifactCopyMode,
+    ) -> Result<PublishedDurableSnapshot, DurableSnapshotError> {
         use pplx_space_sbx_mgr_client::proto::{
             ArtifactOrigin, ClassedDurableArtifactSnapshotSource, DurableArtifactSnapshotSource,
-            create_snapshot_source::Source,
+            SnapshotType, create_snapshot_source::Source,
+        };
+        let (snapshot_type, origin) = match mode {
+            DurableArtifactCopyMode::Fork => (SnapshotType::Disk, ArtifactOrigin::Fork),
+            DurableArtifactCopyMode::Archive => (SnapshotType::Full, ArtifactOrigin::Suspend),
         };
         let artifact = DurableArtifactSnapshotSource {
             source_storage_uri: copy.source_storage_uri,
             destination_storage_uri: copy.destination_storage_uri,
             destination_sandbox_id: copy.target_sandbox_id.to_string(),
-            destination_origin: ArtifactOrigin::Fork as i32,
+            destination_origin: origin as i32,
         };
         let source = match copy.disk_storage_class {
             Some(class) => Source::ClassedDurableArtifact(ClassedDurableArtifactSnapshotSource {
@@ -2022,14 +2048,21 @@ impl Substrate {
             }),
             None => Source::DurableArtifact(artifact),
         };
-        let endpoint_addr = self.resolve_node_api_endpoint(target).await?;
-        let mut node_api = retrying_worker_node_api(&endpoint_addr, Duration::from_secs(30))?;
+        let attempt_timeout = match mode {
+            DurableArtifactCopyMode::Fork => Duration::from_secs(30),
+            DurableArtifactCopyMode::Archive => DURABLE_COPY_RPC_BUDGET,
+        };
+        let mut node_api = retrying_worker_node_api(endpoint, attempt_timeout)?;
+        if mode == DurableArtifactCopyMode::Archive {
+            // An ambiguous reply consumes the archive's single dispatch.
+            node_api = node_api.with_retry_policy(GrpcRetryPolicy::none());
+        }
         let mut client = RetryingWorkerApiClient::new(&mut node_api);
         let response = client
             .create_sandbox_snapshot(
                 pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest {
                     sandbox_id: copy.source_sandbox_id.to_string(),
-                    r#type: pplx_space_sbx_mgr_client::proto::SnapshotType::Disk as i32,
+                    r#type: snapshot_type as i32,
                     label: None,
                     creation_identity: Some(
                         pplx_space_sbx_mgr_client::proto::SnapshotCreationIdentity {
@@ -2040,11 +2073,17 @@ impl Substrate {
                         source: Some(source),
                     }),
                 },
-                Duration::from_secs(600),
+                DURABLE_COPY_RPC_BUDGET,
             )
             .await
             .map_err(durable_snapshot_rpc_error)?
             .into_inner();
+        if mode == DurableArtifactCopyMode::Archive && response.r#type != snapshot_type as i32 {
+            return Err(SubstrateError::Failed {
+                message: "worker did not return a Full snapshot receipt".into(),
+            }
+            .into());
+        }
         let published =
             response
                 .published_durable_artifact

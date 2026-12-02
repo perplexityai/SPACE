@@ -11,6 +11,7 @@
 //! The dispatcher's claim of due operations is [`crate::claim_queue`]'s.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -1097,6 +1098,60 @@ pub async fn set_claimed_payload(
     Ok(changed == 1)
 }
 
+/// Freeze an archive's single dispatch and deadline using the database clock.
+pub async fn mark_archive_copy_issued(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    claim_generation: i64,
+    worker: &str,
+    budget: Duration,
+) -> Result<bool, DbError> {
+    let updated = sqlx::query(sql!(
+        "UPDATE public_operations
+            SET payload_json = jsonb_set(payload_json, '{copy_issued}', jsonb_build_object(
+                'worker', $4::text, 'issued_at', NOW(), 'not_after', NOW() + make_interval(secs => $5)
+            )), updated_at = NOW()
+          WHERE operation_id = $1 AND claim_token = $2 AND claim_generation = $3
+            AND kind = 'archive_sandbox' AND state = 'running'
+            AND payload_json ? 'destination_uri' AND NOT (payload_json ? 'copy_issued')"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(claim_token)
+    .bind(claim_generation)
+    .bind(worker)
+    .bind(budget.as_secs_f64())
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Record the receipt without altering the frozen destination or deadline.
+pub async fn set_archive_copy_receipt(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    claim_generation: i64,
+    receipt: serde_json::Value,
+) -> Result<bool, DbError> {
+    let updated = sqlx::query(sql!(
+        "UPDATE public_operations
+            SET payload_json = jsonb_set(payload_json, '{receipt}', $4), updated_at = NOW()
+          WHERE operation_id = $1 AND claim_token = $2 AND claim_generation = $3
+            AND kind = 'archive_sandbox' AND state = 'running'
+            AND payload_json ? 'copy_issued' AND NOT (payload_json ? 'receipt')"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(claim_token)
+    .bind(claim_generation)
+    .bind(Json(receipt))
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
 /// Remove the payload's `json_path` from `operation_id` while it is running
 /// under `claim_token` at `claim_generation`. `false` means the claim was
 /// lost, and nothing changed.
@@ -1637,6 +1692,8 @@ pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<U
          FROM public_operations
          WHERE state IN ($2, $3, $4, $5)
            AND gc_after <= NOW()
+           AND NOT (kind = 'archive_sandbox' AND state <> $2
+                    AND payload_json ? 'copy_issued' AND payload_json ? 'destination_uri')
          ORDER BY gc_after ASC, operation_id ASC
          LIMIT $1"
     ))

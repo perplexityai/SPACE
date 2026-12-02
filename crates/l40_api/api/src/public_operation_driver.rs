@@ -38,6 +38,7 @@ pub const DEFAULT_M1_MAX_AGE: Duration = Duration::from_secs(1_800);
 /// starts, because expiring it would leave running a sandbox its owner asked
 /// to remove.
 pub const NATIVE_M1_EXPIRING_KINDS: &[OperationKind] = &[
+    OperationKind::ArchiveSandbox,
     OperationKind::CreateSandbox,
     OperationKind::PauseSandbox,
     OperationKind::SuspendSandbox,
@@ -442,14 +443,17 @@ where
     // The outcome this claim recorded, or `None` if the claim was lost first.
     let recorded = match result.state {
         OperationState::Succeeded => {
-            let updated = store
-                .complete_claimed_operation(CompleteClaimedPublicOperation {
-                    claim_token,
-                    operation_id,
-                    progress_message: result.progress_message,
-                    result_json: result.result_json.unwrap_or_else(|| serde_json::json!({})),
-                })
-                .await?;
+            // Archive success is returned only after the executor commits it
+            // with the replacement, not as a request to complete it here.
+            let updated = kind == OperationKind::ArchiveSandbox
+                || store
+                    .complete_claimed_operation(CompleteClaimedPublicOperation {
+                        claim_token,
+                        operation_id,
+                        progress_message: result.progress_message,
+                        result_json: result.result_json.unwrap_or_else(|| serde_json::json!({})),
+                    })
+                    .await?;
             if updated {
                 report.succeeded += 1;
                 crate::metrics::operations::completed_by(

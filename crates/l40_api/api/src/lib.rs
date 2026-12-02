@@ -8,6 +8,7 @@
 //! this library without copying any of the service.
 
 pub(crate) mod api_surface;
+pub mod archive_operation_executor;
 pub mod auth;
 pub mod client_classification;
 pub mod client_concurrency;

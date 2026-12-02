@@ -2331,6 +2331,29 @@ where
         .await
 }
 
+/// Order an archive's final commit against enqueued user work. Call after
+/// acquiring the sandbox lifecycle locks, before terminalizing the archive.
+pub(crate) async fn archive_user_work_is_active<C>(
+    tx: &mut C,
+    org_id: OrgId,
+    sandbox_id: SandboxId,
+    operation_id: OperationId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
+    lock_sandbox_queue(tx, org_id, &target_id).await?;
+    operation_store::operations::other_active_on_sandbox(
+        tx,
+        org_id,
+        &target_id,
+        OUTSIDE_SANDBOX_QUEUE_KINDS,
+        operation_id,
+    )
+    .await
+}
+
 /// The queued or running `kind` operation on a sandbox that a new request
 /// joins, under [`lock_active_sandbox_operation`]. Only one that nothing else
 /// in the sandbox's queue is queued behind, in the dispatcher's order (a fork
@@ -2498,8 +2521,20 @@ async fn complete_claimed_operation(
     input: CompleteClaimedPublicOperation,
 ) -> Result<bool, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
+    let updated = complete_claimed_operation_tx(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub(crate) async fn complete_claimed_operation_tx<C>(
+    tx: &mut C,
+    input: CompleteClaimedPublicOperation,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let updated = operation_store::operations::complete_claimed(
-        &mut tx,
+        &mut *tx,
         input.operation_id,
         &input.claim_token,
         &input.progress_message,
@@ -2509,7 +2544,7 @@ async fn complete_claimed_operation(
 
     if updated {
         operation_store::events::append(
-            &mut tx,
+            &mut *tx,
             input.operation_id,
             PublicOperationEventType::Completed,
             serde_json::json!({
@@ -2519,7 +2554,6 @@ async fn complete_claimed_operation(
         )
         .await?;
     }
-    tx.commit().await?;
     Ok(updated)
 }
 

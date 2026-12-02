@@ -5014,6 +5014,7 @@ dependencies = [
  "pplx-space-semver",
  "pplx-space-service-lifecycle",
  "pplx-space-snapshot-model",
+ "pplx-space-snapshot-retention",
  "pplx-space-snapshot-store",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
