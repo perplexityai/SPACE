@@ -75,6 +75,9 @@ crates/l40_api/sbx/mgr/server/src/activation_seal.rs
 crates/l40_api/sbx/mgr/server/src/activation_seal/**
 crates/l40_api/sbx/mgr/server/src/service/write_gate.rs
 crates/l40_api/sbx/mgr/server/src/service/write_gate/**
+# The atomic file replace the pull's write_file_atomic writes the
+# release's manifest and metadata through.
+crates/l10_foundation/atomic/file/**
 # Emit the template pull metrics that the Kind restore scenarios assert
 # on, and choose the selector and pull path behind them.
 crates/l40_api/template/mgr/server/src/volume.rs

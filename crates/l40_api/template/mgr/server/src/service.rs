@@ -756,30 +756,31 @@ fn write_template_manifest_atomic(
             manifest_path.display()
         ))
     })?;
-    let tmp_path = parent.join(format!(
+    let tmp_name = std::ffi::OsString::from(format!(
         "{}.tmp.{}",
         file_name.to_string_lossy(),
         Uuid::now_v7()
     ));
+    let tmp_path = parent.join(&tmp_name);
 
-    if let Err(error) = std::fs::write(&tmp_path, contents) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Status::internal(format!(
+    // A fresh v7 UUID per call keeps this fixed name to one writer.
+    match crate::volume::replace_file_unsynced(
+        parent,
+        file_name,
+        pplx_space_atomic_file::WriteOptions::fixed(&tmp_name),
+        contents.as_ref(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(crate::volume::ReplaceFileError::Write(error)) => Err(Status::internal(format!(
             "write manifest temp {}: {error}",
             tmp_path.display()
-        )));
-    }
-
-    if let Err(error) = std::fs::rename(&tmp_path, manifest_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Status::internal(format!(
+        ))),
+        Err(crate::volume::ReplaceFileError::Rename(error)) => Err(Status::internal(format!(
             "rename manifest temp {} -> {}: {error}",
             tmp_path.display(),
             manifest_path.display()
-        )));
+        ))),
     }
-
-    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]

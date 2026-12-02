@@ -1767,3 +1767,25 @@ async fn a_required_pull_retries_after_joining_another_partition_s_fast_path(
     assert_eq!(result.outcome.is_materialized(), takes_owner_answer);
     assert_eq!(result.path, path);
 }
+
+#[tokio::test]
+async fn write_file_atomic_replaces_contents_with_the_mode_a_plain_write_gives() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manifest.json");
+    std::fs::write(&path, b"old").unwrap();
+
+    write_file_atomic(&path, b"new").await.unwrap();
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    let reference = dir.path().join("reference");
+    std::fs::write(&reference, b"").unwrap();
+    assert_eq!(mode(&path), mode(&reference));
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["manifest.json", "reference"]);
+}

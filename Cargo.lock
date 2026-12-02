@@ -9643,6 +9643,7 @@ dependencies = [
  "nix 0.31.3",
  "pplx-space-accounts",
  "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
  "pplx-space-auto-lifecycle",
  "pplx-space-btrfs",
  "pplx-space-common-grpc",
