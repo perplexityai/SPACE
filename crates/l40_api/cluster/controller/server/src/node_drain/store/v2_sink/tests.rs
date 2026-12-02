@@ -3145,3 +3145,105 @@ async fn a_row_behind_the_cursor_holds_the_fence_until_the_next_pass() -> TestRe
     assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()));
     Ok(())
 }
+
+/// The listed older-copy release, end to end in the sink. Seeded, per case:
+/// a `terminating` drain of A whose stored report is fresh and clean, and on
+/// another worker B a `suspended` row (both pointers on B, `on_node`) with
+/// its generation-1 execution on B's name inactive, the reported X ready and
+/// Y ready after it, marked, which both wake selectors load. The node
+/// reports X: the record ([`record_v2_evacuations`]) accepts it and writes
+/// nothing. With no reference to A, the terminate transaction
+/// ([`fence_v2_node`]) fences, the row, its executions and its snapshots as
+/// they were. After the record, a user wake claims the row
+/// (`claim_user_restore`, the real claim) and its pod is placed on A (the
+/// real `record_pod_node_placement`; its generation-2 execution on A's name
+/// is seeded, as the claim's execution insert would write it): the fence's
+/// unchanged reference check refuses A and names the row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listed_older_capture_is_recorded_and_the_fence_still_checks_references() -> TestResult {
+    use pplx_space_sbx_mgr_client::proto::ArtifactKind as Kind;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for case in ["no reference to A", "a wake placed on A after the record"] {
+        let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+        let name = identity(pool, node_id, Some(INSTANCE)).await?;
+        let other = worker(pool).await?;
+        let other_name = identity(pool, other, Some("i-0000000000000b0b0")).await?;
+        let id = suspended(pool, other).await?;
+        let x = Uuid::now_v7();
+        let y = Uuid::now_v7();
+        catalog(pool, id, x, "full", "ready").await?;
+        catalog(pool, id, y, "full", "ready").await?;
+        pin_full(pool, id, y).await?;
+        let pod = format!("space-sbx-listed-{}", id.as_uuid().simple());
+        first_generation(pool, id, &pod, "sandboxes", &other_name).await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended'
+              WHERE sandbox_id = $1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await?;
+        let before = holds_fingerprint(pool, &[id]).await?;
+
+        let records = record_v2_evacuations(pool, node_id, &[evacuated(id, Kind::Full, x)]).await?;
+        assert_eq!(records, [EvacuationRecord::Recorded], "{case}");
+        assert_eq!(
+            holds_fingerprint(pool, &[id]).await?,
+            before,
+            "{case}: recorded, unwritten"
+        );
+        assert_eq!(homes(pool, id).await?, (Some(other), Some(other)), "{case}");
+
+        if case == "a wake placed on A after the record" {
+            let mut tx = pool.begin().await?;
+            let claimed = sandbox_store::restore_lease::claim_user_restore(
+                &mut *tx,
+                id,
+                300,
+                Uuid::now_v7(),
+                120,
+                None,
+            )
+            .await?;
+            assert!(claimed.is_some(), "{case}: the user claim");
+            tx.commit().await?;
+            sqlx::query(sql!(
+                "INSERT INTO sandbox_k8s_executions
+                    (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+                 VALUES ($1, 2, $2, 'sandboxes', $3, 'creating', TRUE)"
+            ))
+            .bind(id)
+            .bind(format!("{pod}-g2"))
+            .bind(&name)
+            .execute(pool)
+            .await?;
+            seed::place_pod(pool, id, node_id).await?;
+        }
+
+        let node = listed(pool, node_id).await?;
+        let fence = fence_v2_node(pool, &node, generation, finished().reported_at, &[]).await?;
+        match case {
+            "no reference to A" => {
+                assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
+                assert_eq!(holds_fingerprint(pool, &[id]).await?, before, "{case}");
+            }
+            _ => {
+                let Fence::Held(text) = fence else {
+                    panic!("{case}: {fence:?}");
+                };
+                assert!(
+                    text.contains(&format!("target_node_id held by {id}")),
+                    "{case}: {text}"
+                );
+                assert_eq!(
+                    columns(pool, node_id).await?.3.as_deref(),
+                    Some(text.as_str())
+                );
+            }
+        }
+    }
+    Ok(())
+}

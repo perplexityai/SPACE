@@ -652,8 +652,10 @@ fn reported_full_artifact(
 /// the whole report
 /// ([`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`]):
 /// a suspended sandbox is recorded only once a user wake would restore
-/// exactly the reported artifact from the catalog, and any other only once
-/// it is gone or terminal or runs on a named other node. One read driven by
+/// exactly the reported artifact from the catalog, or another full capture
+/// with the reported one durable too while the row lives on a concrete other
+/// node with nothing active, and any other only once it is gone or terminal
+/// or runs on a named other node. One read driven by
 /// the reported ids; it writes nothing. An entry that doesn't parse is
 /// never recorded, and says why. One answer per entry, in order.
 pub(crate) async fn record_v2_evacuations(
