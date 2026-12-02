@@ -9,10 +9,12 @@
 
 use std::time::Duration;
 
+use jiff::Timestamp;
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::{RevisionId, roll_back_db};
 
@@ -247,6 +249,72 @@ impl From<SlotEvidence> for SlotV1 {
     }
 }
 
+/// How many orphans that can carry traffic a node's latest-started complete
+/// orphan scan found, and when that scan started on the node's clock. It
+/// counts entries (untracked runtime processes, unknown `sns-` namespaces and
+/// nft rules for missing links), not sandboxes. Information only: it is
+/// stored beside the accepted report, never in its document, so it decides
+/// no acceptance and no verdict reads it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Orphans {
+    count: u64,
+    scan_started_at: Timestamp,
+}
+
+/// Why an orphan count can't be stored.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InvalidOrphans {
+    #[error("orphan count {0} is larger than the largest stored integer")]
+    CountOutOfRange(u64),
+    #[error("orphan scan start {0} ms isn't a time after the Unix epoch")]
+    ScanStartOutOfRange(i64),
+}
+
+impl Orphans {
+    /// Only a start after the Unix epoch: no scan began earlier, so such a
+    /// time is a zeroed or broken clock. That also keeps it inside the stored
+    /// time's range.
+    pub fn new(count: u64, scan_started_at_unix_ms: i64) -> Result<Self, InvalidOrphans> {
+        if i64::try_from(count).is_err() {
+            return Err(InvalidOrphans::CountOutOfRange(count));
+        }
+        let scan_started_at = Timestamp::from_millisecond(scan_started_at_unix_ms)
+            .ok()
+            .filter(|at| *at > Timestamp::UNIX_EPOCH)
+            .ok_or(InvalidOrphans::ScanStartOutOfRange(scan_started_at_unix_ms))?;
+        Ok(Self {
+            count,
+            scan_started_at,
+        })
+    }
+
+    /// A stored count, which the schema keeps whole and non-negative.
+    pub(crate) fn stored(count: u64, scan_started_at: Timestamp) -> Self {
+        Self {
+            count,
+            scan_started_at,
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn scan_started_at(&self) -> Timestamp {
+        self.scan_started_at
+    }
+
+    fn bound(&self) -> (i64, OffsetDateTime) {
+        let at = OffsetDateTime::from_unix_timestamp_nanos(self.scan_started_at.as_nanosecond());
+        // `new` admits only counts that fit and times after the epoch, both
+        // well inside these types' ranges.
+        match (i64::try_from(self.count), at) {
+            (Ok(count), Ok(at)) => (count, at),
+            _ => unreachable!("orphan count {self:?} isn't storable"),
+        }
+    }
+}
+
 /// A well-formed answer to one round, with its canonical document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
@@ -392,6 +460,11 @@ pub enum ReportRefusal {
 /// Accept `report` as `node`'s answer to its pending round. Commits only when
 /// it returns [`Acceptance::Accepted`].
 ///
+/// An accepted report stores `orphans` beside it, replacing the node's
+/// previous count, `None` as unknown. The count is no part of the report: it
+/// is never compared, so a report that differs only in its count is a
+/// duplicate, and nothing else is written with a duplicate or a refusal.
+///
 /// Accepted under the locks: the observations' manager epoch, pending round
 /// and the generation it asks about all match the report, and the node is
 /// still assigned the reported generation and revision. The round must have
@@ -403,9 +476,14 @@ pub enum ReportRefusal {
 /// or `SERIALIZABLE` its snapshot can predate the locks, so a read after a
 /// lock wait would fail rather than see what the lock's previous holder
 /// committed: a racing acceptance or supersede.
-pub async fn accept_report(db: &Db, node: NodeId, report: &Report) -> Result<Acceptance, DbError> {
+pub async fn accept_report(
+    db: &Db,
+    node: NodeId,
+    report: &Report,
+    orphans: Option<Orphans>,
+) -> Result<Acceptance, DbError> {
     let mut tx = db.begin().await?;
-    match accept(&mut tx, node, report).await {
+    match accept(&mut tx, node, report, orphans).await {
         Ok(Acceptance::Accepted) => {
             tx.commit().await?;
             Ok(Acceptance::Accepted)
@@ -417,7 +495,12 @@ pub async fn accept_report(db: &Db, node: NodeId, report: &Report) -> Result<Acc
     }
 }
 
-async fn accept(tx: &mut Tx<'_>, node: NodeId, report: &Report) -> Result<Acceptance, DbError> {
+async fn accept(
+    tx: &mut Tx<'_>,
+    node: NodeId,
+    report: &Report,
+    orphans: Option<Orphans>,
+) -> Result<Acceptance, DbError> {
     // Shared, as the opener takes it: no supersede commits while this waits.
     let current = sqlx::query_scalar::<_, bool>(sql!(
         "SELECT assignment_generation = $2 AND revision_id = $3
@@ -465,6 +548,7 @@ async fn accept(tx: &mut Tx<'_>, node: NodeId, report: &Report) -> Result<Accept
     if let Some(refusal) = refusal {
         return Ok(Acceptance::Refused(refusal));
     }
+    let (orphan_count, orphan_scan_started_at) = orphans.map(|orphans| orphans.bound()).unzip();
     // clock_timestamp(), not now(): now() is from before the lock waits.
     let written = sqlx::query(sql!(
         "UPDATE firewall_rules_node_observations
@@ -473,13 +557,17 @@ async fn accept(tx: &mut Tx<'_>, node: NodeId, report: &Report) -> Result<Accept
              accepted_report = $2::jsonb,
              pending_round = NULL,
              pending_round_issued_at = NULL,
-             pending_assignment_generation = NULL
+             pending_assignment_generation = NULL,
+             orphan_count = $4,
+             orphan_scan_started_at = $5
          WHERE node_id = $1
            AND clock_timestamp() < pending_round_issued_at + make_interval(secs => $3)"
     ))
     .bind(node)
     .bind(&report.document)
     .bind(REPORT_MAX_AGE.as_secs_f64())
+    .bind(orphan_count)
+    .bind(orphan_scan_started_at)
     .execute((&mut *tx).into_sqlx())
     .await?;
     Ok(if written.rows_affected() == 1 {

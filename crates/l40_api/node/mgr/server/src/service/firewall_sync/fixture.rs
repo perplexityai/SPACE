@@ -200,10 +200,13 @@ impl FirewallSync {
                 Err(not_runnable) => Err(not_runnable.to_string()),
                 // No server-side bound: the sweep's budget or the round's eviction ends it,
                 // and a dropped call leaves the round to finish in the cache.
-                Ok(_) => match self.observe(&service.pool, generation, round) {
-                    Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
-                    Err(refused) => Err(refused.to_string()),
-                },
+                Ok(_) => {
+                    match self.observe(&service.pool, &service.orphan_inventory, generation, round)
+                    {
+                        Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
+                        Err(refused) => Err(refused.to_string()),
+                    }
+                }
             },
         };
         match answer {

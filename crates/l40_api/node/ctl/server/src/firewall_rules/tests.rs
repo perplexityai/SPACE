@@ -5,7 +5,7 @@ use pplx_space_node_api_client::proto::{
 };
 use pplx_space_node_mgr_client::proto::{
     FirewallRulesCensus as Census, FirewallRulesCensusGap, FirewallRulesCensusGapKind as Gap,
-    FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot,
+    FirewallRulesOrphans, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot,
     FirewallRulesSlotReason as SlotReason,
 };
 use pplx_space_uds_peer_auth::PeerIdentity;
@@ -244,9 +244,17 @@ fn asking(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRequest
     }
 }
 
+/// Two orphans, counted by a scan that started at a fixed time.
+fn orphans() -> Option<FirewallRulesOrphans> {
+    Some(FirewallRulesOrphans {
+        count: Some(2),
+        scan_started_at_unix_ms: Some(1_700_000_000_000),
+    })
+}
+
 /// An unfavorable, incomplete answer to `round` about `generation`: slot 3
-/// enforces other rules, slot 9 is unread, and three managed namespaces are
-/// no slot's.
+/// enforces other rules, slot 9 is unread, three managed namespaces are no
+/// slot's, and two orphans were counted.
 fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesResponse {
     let slot =
         |slot_id, slot_generation, outcome: Slot, reason: SlotReason| FirewallRulesSlotEvidence {
@@ -271,6 +279,7 @@ fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRespo
             slot(9, 2, Slot::Unknown, SlotReason::Unconfirmed),
         ],
         extra_namespaces: Some(3),
+        orphans: orphans(),
     };
     node_manager::SyncFirewallRulesResponse {
         observation: Some(observation),
@@ -291,6 +300,7 @@ fn reported(round: u64, generation: u64) -> ReportFirewallRulesRequest {
         census_gaps: observation.census_gaps,
         slots: observation.slots,
         extra_namespaces: Some(3),
+        orphans: orphans(),
     }
 }
 
@@ -457,8 +467,9 @@ async fn a_failed_fetch_is_retried_until_one_is_answered() {
 }
 
 // Catches a pending round left for a later wake, a question inferred for an
-// older peer's round, a generation rewritten, or a report of a refusal, of an
-// answer to another round, node or generation, or of a failed Sync.
+// older peer's round, a generation rewritten, a report of a refusal, of an
+// answer to another round, node or generation, or of a failed Sync, or an
+// orphan count dropped or invented on the way.
 #[tokio::test(start_paused = true)]
 async fn only_an_answer_to_the_fetched_question_is_reported() {
     use FirewallRulesReportOutcome::Accepted;
@@ -523,6 +534,23 @@ async fn only_an_answer_to_the_fetched_question_is_reported() {
     reply.send(Ok(answered(9, 12))).unwrap();
     let (report, reply) = node.report().await;
     assert_eq!(report, reported(9, 12));
+    reply.send(outcome(Accepted)).unwrap();
+
+    // An older node-manager counts no orphans, and the Report doesn't either.
+    let mut uncounted = answered(10, 12);
+    uncounted.observation.as_mut().unwrap().orphans = None;
+    node.fetched(asked(round(10, 12, age))).await;
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, asking(10, 12));
+    reply.send(Ok(uncounted)).unwrap();
+    let (report, reply) = node.report().await;
+    assert_eq!(
+        report,
+        ReportFirewallRulesRequest {
+            orphans: None,
+            ..reported(10, 12)
+        }
+    );
     reply.send(outcome(Accepted)).unwrap();
     node.quiet().await;
 }

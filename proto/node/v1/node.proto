@@ -516,10 +516,11 @@ message SyncFirewallRulesResponse {
 }
 
 // What every slot enforced when node-manager observed a round, in the fields
-// of ReportFirewallRulesRequest. Every scalar is set. node-ctl copies it into
-// that request field by field, so add a field to both and have
-// ReportFirewallRules require it: an older node-ctl that drops it then fails
-// closed instead of sending a more favorable report.
+// of ReportFirewallRulesRequest. Every scalar is set, except in `orphans`.
+// node-ctl copies it into that request field by field, so add a field to both
+// and have ReportFirewallRules require it: an older node-ctl that drops it
+// then fails closed instead of sending a more favorable report. `orphans` is
+// the exception: it isn't proof, so dropping it only makes it unknown.
 message FirewallRulesObservation {
   string node_id = 1;
   // The round the observation answers.
@@ -533,10 +534,25 @@ message FirewallRulesObservation {
   repeated FirewallRulesCensusGap census_gaps = 7;
   repeated FirewallRulesSlotEvidence slots = 8;
   optional uint64 extra_namespaces = 9;
+  // Unset until node-manager completes an orphan scan, and from an older one.
+  FirewallRulesOrphans orphans = 10;
 }
 
 // The firewall evidence vocabulary below is shared by node-manager's
 // observation and ClusterApi's ReportFirewallRules, so neither reinterprets it.
+
+// What node-manager's latest-started complete orphan scan found that can carry
+// traffic. Information only: it is no part of the census, the report's
+// evidence or any verdict. Either field unset means unknown, never 0.
+message FirewallRulesOrphans {
+  // Entries, not sandboxes: untracked runtime processes, unknown sns-
+  // namespaces and root forward chain rules for missing links, each once. One
+  // orphaned sandbox can leave several.
+  optional uint64 count = 1;
+  // When that scan started, on the node's clock; every entry it counted
+  // existed then or later.
+  optional int64 scan_started_at_unix_ms = 2;
+}
 
 // Whether the worker accounted for every managed namespace. INCOMPLETE with
 // every slot VERIFIED differs from COMPLETE with one slot FAILED.

@@ -242,7 +242,8 @@ async fn observe(pool: &PgPool, node: NodeId, round: Option<i64>, secs_ago: f64)
 
 /// Catches Done recomputed from evidence age or a moved assignment, an old
 /// round shown as within the report window (or the boundary second as within
-/// it), evidence read from a pending round, and a moved node not flagged.
+/// it), evidence read from a pending round, a moved node not flagged, and an
+/// orphan count lost, or shown for a node that reported none.
 #[tokio::test(flavor = "current_thread")]
 async fn evidence_and_moves_are_reported_beside_done() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -268,6 +269,16 @@ async fn evidence_and_moves_are_reported_beside_done() -> TestResult {
     .await?;
     observe(pool, proved, Some(7), 10.0).await?;
     observe(pool, asked, None, 0.0).await?;
+    let at = 1_700_000_000_123;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_node_observations
+         SET orphan_count = 2, orphan_scan_started_at = to_timestamp($2 / 1000.0)
+         WHERE node_id = $1"
+    ))
+    .bind(proved)
+    .bind(at)
+    .execute(pool)
+    .await?;
 
     let [first, never, pending] = &items(pool, rollout).await?[..] else {
         unreachable!()
@@ -278,6 +289,7 @@ async fn evidence_and_moves_are_reported_beside_done() -> TestResult {
     assert!((10..=11).contains(&evidence.age_seconds), "{evidence:?}");
     assert!(evidence.within_report_window());
     assert_eq!(first.assignment_changed_since_issue(), Some(false));
+    assert_eq!(first.orphans, Some(Orphans::new(2, at)?));
     let aged = |age_seconds| Evidence {
         age_seconds,
         ..evidence
@@ -289,9 +301,10 @@ async fn evidence_and_moves_are_reported_beside_done() -> TestResult {
             (
                 item.evidence,
                 item.current_assignment,
-                item.assignment_changed_since_issue()
+                item.assignment_changed_since_issue(),
+                item.orphans
             ),
-            (None, None, None)
+            (None, None, None, None)
         );
     }
 

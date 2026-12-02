@@ -4,11 +4,11 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_store::{
-    Acceptance, Census, CensusGap, Failure, InvalidReport, Report, ReportRefusal, RevisionId,
-    SlotEvidence, SlotOutcome, UnknownReason, accept_report,
+    Acceptance, Census, CensusGap, Failure, InvalidReport, Orphans, Report, ReportRefusal,
+    RevisionId, SlotEvidence, SlotOutcome, UnknownReason, accept_report,
 };
 use pplx_space_node_mgr_client::proto::{
-    FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind,
+    FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind, FirewallRulesOrphans,
     FirewallRulesSlotEvidence, FirewallRulesSlotOutcome, FirewallRulesSlotReason,
 };
 use pplx_space_rpc_auth::{FirewallRulesReportAuthority, NodeApiAuthenticatedCaller};
@@ -28,9 +28,12 @@ fn required<T>(value: Option<T>, field: &str) -> Result<T, Status> {
     value.ok_or_else(|| malformed(format_args!("{field} is unset")))
 }
 
-/// The node `request` names and its report. Unset fields, unknown enum
-/// values and every [`InvalidReport`] are malformed.
-fn decode(request: ReportFirewallRulesRequest) -> Result<(NodeId, Report), Status> {
+/// The node `request` names, its report and its orphan count. Unset fields,
+/// unknown enum values and every [`InvalidReport`] are malformed; the orphan
+/// count is never required.
+fn decode(
+    request: ReportFirewallRulesRequest,
+) -> Result<(NodeId, Report, Option<Orphans>), Status> {
     let named = request
         .node_id
         .parse::<NodeId>()
@@ -77,7 +80,23 @@ fn decode(request: ReportFirewallRulesRequest) -> Result<(NodeId, Report), Statu
         slots,
     )
     .map_err(|error: InvalidReport| malformed(error))?;
-    Ok((named, report))
+    Ok((named, report, orphans(request.orphans)))
+}
+
+/// The orphan count, if whole and storable. It is information only, so one
+/// that isn't reads as unknown rather than refusing the report and holding
+/// up the rollout.
+fn orphans(wire: Option<FirewallRulesOrphans>) -> Option<Orphans> {
+    let wire = wire?;
+    let orphans = match (wire.count, wire.scan_started_at_unix_ms) {
+        (Some(count), Some(at)) => Orphans::new(count, at).map_err(|error| error.to_string()),
+        _ => Err("partly set".to_owned()),
+    };
+    orphans
+        .inspect_err(|error| {
+            tracing::warn!(?wire, %error, "storing an unusable firewall rules orphan count as unknown");
+        })
+        .ok()
 }
 
 fn gap(gap: &FirewallRulesCensusGap) -> Result<CensusGap, Status> {
@@ -155,7 +174,7 @@ impl ClusterApiService {
             return Err(call.denied("no_report_authority"));
         }
         let identity = reviewed_node(caller, call)?.clone();
-        let (named, report) = decode(request.into_inner())?;
+        let (named, report, orphans) = decode(request.into_inner())?;
         // Not locked: the write is still fenced by the node's own round,
         // generation and epoch, as a fetch's binding is by its snapshot alone.
         let node = resolve_worker(&self.db, &identity, call).await?;
@@ -163,7 +182,7 @@ impl ClusterApiService {
             return Err(call.denied("other_node"));
         }
         admit(self.firewall_enrollment, node, call)?;
-        let acceptance = accept_report(&self.db, node, &report)
+        let acceptance = accept_report(&self.db, node, &report, orphans)
             .await
             .map_err(|error| Status::internal(format!("accept firewall rules report: {error}")))?;
         Ok(Response::new(ReportFirewallRulesResponse {

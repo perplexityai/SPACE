@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::ReadDir;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pplx_space_sandbox_model::SandboxId;
@@ -26,7 +26,24 @@ const MAX_SCANS: usize = 4;
 const MAX_WARNINGS: usize = 8;
 
 #[derive(Clone, Default)]
-pub(super) struct OrphanInventory(Arc<Mutex<HashMap<Uuid, Scan>>>);
+pub(super) struct OrphanInventory {
+    scans: Arc<Mutex<HashMap<Uuid, Scan>>>,
+    // Apart from `scans`, whose lock refuses when busy rather than wait.
+    last: Arc<Mutex<Option<(Instant, OrphanCount)>>>,
+}
+
+/// How many entries that can carry traffic the latest-started complete scan
+/// found: untracked runtime processes, unknown `sns-` namespaces and root
+/// forward chain rules for missing links. One orphaned sandbox can leave
+/// several. Cgroups, run and cache directories carry no traffic, so they
+/// don't count. Information only, never proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OrphanCount {
+    pub(crate) count: u64,
+    /// When that scan started, on this node's clock: every entry it counted
+    /// existed then or later.
+    pub(crate) scan_started_at_unix_ms: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -70,8 +87,10 @@ struct Scan {
     diagnostic: bool,
     sequence: u64,
     touched: Instant,
+    started: Instant,
     started_at: i64,
     failed: bool,
+    traffic: u64,
     coverage: OrphanInventoryCoverage,
     source: Source,
     entries: Option<ReadDir>,
@@ -84,8 +103,10 @@ impl Scan {
             diagnostic: false,
             sequence: 0,
             touched: Instant::now(),
+            started: Instant::now(),
             started_at: jiff::Timestamp::now().as_millisecond(),
             failed: false,
+            traffic: 0,
             coverage: OrphanInventoryCoverage::default(),
             source: Source::Namespaces,
             entries: None,
@@ -210,6 +231,14 @@ impl Scan {
         }
         self.touched = Instant::now();
         self.sequence += 1;
+        self.traffic += [
+            &page.orphaned_processes,
+            &page.orphaned_namespaces,
+            &page.orphaned_nft_rules,
+        ]
+        .into_iter()
+        .map(|found| found.len() as u64)
+        .sum::<u64>();
         page.complete = self.source == Source::Done && !self.failed;
         if page.complete {
             page.orphan_inventory_coverage = Some(self.coverage);
@@ -374,7 +403,7 @@ impl OrphanInventory {
         roots: &[PathBuf; 6],
         nft: impl FnOnce() -> Result<NftInventory, Status>,
     ) -> Result<ListOrphanCandidatesResponse, Status> {
-        let mut scans = self.0.try_lock().map_err(|_| {
+        let mut scans = self.scans.try_lock().map_err(|_| {
             Status::resource_exhausted(
                 pplx_space_node_mgr_client::proto::ORPHAN_INVENTORY_BUSY_REFUSAL,
             )
@@ -435,6 +464,13 @@ impl OrphanInventory {
             .get_mut(&id)
             .expect("cursor inserted or checked above");
         let mut page = scan.page(&Evidence::from_records(records), roots, nft);
+        if page.complete {
+            let count = OrphanCount {
+                count: scan.traffic,
+                scan_started_at_unix_ms: scan.started_at,
+            };
+            self.record(scan.started, count);
+        }
         let finished = scan.source == Source::Done;
         if !finished {
             page.next_page_token = format!("{id}:{}", scan.sequence);
@@ -443,6 +479,32 @@ impl OrphanInventory {
             scans.remove(&id);
         }
         Ok(page)
+    }
+
+    /// Keeps `count` unless a complete scan that started later is kept:
+    /// overlapping scans can finish out of order. Ordered on the monotonic
+    /// clock, which the wall clock the count reports can step against.
+    pub(super) fn record(&self, started: Instant, count: OrphanCount) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|(kept, _)| kept <= started) {
+            *last = Some((started, count));
+        }
+    }
+
+    /// The latest-started complete scan's count; `None`, unknown, until this
+    /// process completes one.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read only by the firewall rules sync binding, which only a test fixture provides"
+        )
+    )]
+    pub(super) fn last_count(&self) -> Option<OrphanCount> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|(_, count)| count)
     }
 }
 

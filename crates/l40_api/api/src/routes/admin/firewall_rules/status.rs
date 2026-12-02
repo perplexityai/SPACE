@@ -188,6 +188,8 @@ struct ItemResponse {
     current_assignment: Option<AssignmentResponse>,
     assignment_changed_since_issue: Option<bool>,
     evidence: Option<EvidenceResponse>,
+    /// `null` when unknown; never part of `phase`.
+    orphans: Option<OrphansResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,6 +210,13 @@ struct EvidenceResponse {
     round_issued_at: String,
     age_seconds: i64,
     within_report_window: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct OrphansResponse {
+    count: u64,
+    /// On the node's clock, unlike the other times.
+    scan_started_at: String,
 }
 
 fn item_response(item: &RolloutItem) -> ItemResponse {
@@ -233,6 +242,10 @@ fn item_response(item: &RolloutItem) -> ItemResponse {
             round_issued_at: evidence.round_issued_at.to_string(),
             age_seconds: evidence.age_seconds,
             within_report_window: evidence.within_report_window(),
+        }),
+        orphans: item.orphans.map(|orphans| OrphansResponse {
+            count: orphans.count(),
+            scan_started_at: orphans.scan_started_at().to_string(),
         }),
     }
 }

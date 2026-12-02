@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 
 use crate::fetch::{non_negative, timestamp};
 use crate::read::StoredStateError;
-use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
+use crate::{HeaderPhase, ItemPhase, Orphans, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
 
 #[cfg(test)]
 mod tests;
@@ -93,6 +93,10 @@ pub struct RolloutItem {
     /// it answered: its age, not proof. A round issued before this item's
     /// issuance can't prove it.
     pub evidence: Option<Evidence>,
+    /// The orphan count the node's latest accepted report carried, with its
+    /// own time; `None` when unknown. Information only: it never touches
+    /// `phase`.
+    pub orphans: Option<Orphans>,
 }
 
 impl RolloutItem {
@@ -330,6 +334,8 @@ struct ItemRow {
     accepted_round: Option<i64>,
     accepted_round_issued_at: Option<OffsetDateTime>,
     age_seconds: Option<i64>,
+    orphan_count: Option<i64>,
+    orphan_scan_started_at: Option<OffsetDateTime>,
 }
 
 impl ItemRow {
@@ -372,6 +378,11 @@ impl ItemRow {
             }),
             _ => return Err(invalid("a partial accepted round")),
         };
+        let orphans = match (self.orphan_count, self.orphan_scan_started_at) {
+            (None, None) => None,
+            (Some(count), Some(at)) => Some(Orphans::stored(non_negative(count)?, timestamp(at)?)),
+            _ => return Err(invalid("a partial orphan count")),
+        };
         Ok(RolloutItem {
             node_id,
             phase: item_phase(&phase)?,
@@ -383,6 +394,7 @@ impl ItemRow {
             updated_at: timestamp(updated_at)?,
             current_assignment,
             evidence,
+            orphans,
         })
     }
 }
@@ -404,7 +416,7 @@ pub async fn list_rollout_items(
                 page.issued_assignment_generation, page.issued_at, page.next_check_at,
                 page.lease_expires_at, page.updated_at, page.assignment_generation,
                 page.revision_id, page.accepted_round, page.accepted_round_issued_at,
-                page.age_seconds
+                page.age_seconds, page.orphan_count, page.orphan_scan_started_at
          FROM firewall_rules_rollouts r
          LEFT JOIN LATERAL (
              SELECT i.node_id, i.phase, i.attempts, i.last_error,
@@ -413,7 +425,8 @@ pub async fn list_rollout_items(
                     a.assignment_generation, a.revision_id,
                     o.accepted_round, o.accepted_round_issued_at,
                     floor(extract(epoch FROM statement_timestamp() - o.accepted_round_issued_at))
-                        ::bigint AS age_seconds
+                        ::bigint AS age_seconds,
+                    o.orphan_count, o.orphan_scan_started_at
              FROM firewall_rules_rollout_items i
              LEFT JOIN firewall_rules_node_assignments a ON a.node_id = i.node_id
              LEFT JOIN firewall_rules_node_observations o ON o.node_id = i.node_id

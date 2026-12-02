@@ -180,7 +180,7 @@ async fn answer(
         }],
     )?;
     assert_eq!(
-        accept_report(&Db::from(pool.clone()), node, &report).await?,
+        accept_report(&Db::from(pool.clone()), node, &report, None).await?,
         Acceptance::Accepted
     );
     Ok(())

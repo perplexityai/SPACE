@@ -1556,11 +1556,12 @@ message FirewallRulesPendingRound {
   optional uint64 assignment_generation = 3;
 }
 
-// A worker's observation, answering one round. Every field is required: an
-// unset field is malformed, never 0. Integers above 2^63-1 are malformed.
-// node-ctl copies these from space.node.v1.FirewallRulesObservation field by
-// field, so add a field to both and require it here: an older node-ctl that
-// drops it then fails closed instead of sending a more favorable report.
+// A worker's observation, answering one round. Every field but `orphans` is
+// required: an unset field is malformed, never 0. Integers above 2^63-1 are
+// malformed. node-ctl copies these from space.node.v1.FirewallRulesObservation
+// field by field, so add a field to both and require it here: an older
+// node-ctl that drops it then fails closed instead of sending a more favorable
+// report.
 message ReportFirewallRulesRequest {
   // The canonical node ID FetchFirewallRules returned.
   string node_id = 1;
@@ -1582,6 +1583,12 @@ message ReportFirewallRulesRequest {
   repeated space.node.v1.FirewallRulesSlotEvidence slots = 8;
   // How many managed namespaces no slot accounts for, at most 1048576.
   optional uint64 extra_namespaces = 9;
+  // Optional, unlike every other field: it isn't proof, so an older node-ctl
+  // or node-manager that leaves it unset sends no more favorable a report.
+  // Unset, partly set or out of range reads as unknown and never refuses the
+  // report. Stored beside the accepted report, not in it, as the count of the
+  // node's latest accepted report; it never changes the outcome.
+  space.node.v1.FirewallRulesOrphans orphans = 10;
 }
 
 message ReportFirewallRulesResponse {

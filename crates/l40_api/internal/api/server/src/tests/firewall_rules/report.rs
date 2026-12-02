@@ -8,7 +8,8 @@ use pplx_space_firewall_rules_store::test_support::wait_for_lock_waiters;
 use pplx_space_firewall_rules_store::{REPORT_MAX_AGE, fetch_instructions};
 use pplx_space_node_mgr_client::proto::{
     FirewallRulesCensus as Census, FirewallRulesCensusGap, FirewallRulesCensusGapKind as Gap,
-    FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot, FirewallRulesSlotReason as Reason,
+    FirewallRulesOrphans, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot,
+    FirewallRulesSlotReason as Reason,
 };
 
 use super::*;
@@ -73,7 +74,7 @@ fn incomplete(mut request: ReportFirewallRulesRequest) -> ReportFirewallRulesReq
 }
 
 /// A complete census in which leased slot 3 matched and idle slot 9 had the
-/// wrong rules.
+/// wrong rules, counting no orphans, as an older node-ctl reports it.
 fn answer(
     node: NodeId,
     round: u64,
@@ -93,6 +94,7 @@ fn answer(
             slot(3, 5, Slot::Verified, Reason::Unspecified),
         ],
         extra_namespaces: Some(0),
+        orphans: None,
     }
 }
 
@@ -103,6 +105,18 @@ async fn row(conn: impl sqlx::PgExecutor<'_>, node: NodeId) -> TestResult<Option
     ))
     .bind(node)
     .fetch_optional(conn)
+    .await?)
+}
+
+/// `node`'s stored orphan count and its scan start in Unix milliseconds.
+async fn orphans(pool: &sqlx::PgPool, node: NodeId) -> TestResult<(Option<i64>, Option<i64>)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT orphan_count,
+                (extract(epoch FROM orphan_scan_started_at) * 1000)::bigint
+         FROM firewall_rules_node_observations WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_one(pool)
     .await?)
 }
 
@@ -423,6 +437,39 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let after = fetch(client, Some(&token)).await?.expect("A fetches");
     assert_eq!(after.pending_round, None);
     assert_eq!(after.assignment, Some(assignment));
+    Ok(())
+}
+
+/// Catches a handler that drops a report's orphan count on its way to the
+/// store, or that refuses or keeps a count for a report without one.
+#[tokio::test(flavor = "current_thread")]
+async fn an_orphan_count_is_stored_and_one_left_out_reads_unknown() -> TestResult {
+    let Some(mut r) = reporter(2).await? else {
+        return Ok(());
+    };
+    let (pool, client) = (&r.pool, &mut r.harness.client);
+    let at = 1_700_000_000_123;
+    let round = ask(pool, &r.issued, 1).await?;
+    let counted = ReportFirewallRulesRequest {
+        orphans: Some(FirewallRulesOrphans {
+            count: Some(4),
+            scan_started_at_unix_ms: Some(at),
+        }),
+        ..answer(r.node, round, r.issued.assigned, 1)
+    };
+    assert_eq!(
+        report(client, &r.token, counted).await?,
+        Ok(Outcome::Accepted)
+    );
+    assert_eq!(orphans(pool, r.node).await?, (Some(4), Some(at)));
+
+    let round = ask(pool, &r.issued, 1).await?;
+    let uncounted = answer(r.node, round, r.issued.assigned, 1);
+    assert_eq!(
+        report(client, &r.token, uncounted).await?,
+        Ok(Outcome::Accepted)
+    );
+    assert_eq!(orphans(pool, r.node).await?, (None, None));
     Ok(())
 }
 

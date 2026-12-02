@@ -125,6 +125,68 @@ async fn a_fresh_match_is_done_once() -> TestResult {
     Ok(())
 }
 
+/// `node`'s stored orphan count and its scan start in Unix milliseconds.
+async fn orphans_of(pool: &PgPool, node: NodeId) -> TestResult<(Option<i64>, Option<i64>)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT orphan_count,
+                (extract(epoch FROM orphan_scan_started_at) * 1000)::bigint
+         FROM firewall_rules_node_observations WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Catches an orphan count that an accepted answer doesn't store, or keeps
+/// from an earlier answer that had one; one compared with the accepted
+/// document, so a report differing only in it isn't a duplicate; and one
+/// that holds a match back from done.
+#[tokio::test(flavor = "current_thread")]
+async fn an_orphan_count_is_stored_beside_a_match_and_never_judged() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (rollout, target, _) = issued_target(&db.pool, "canary").await?;
+    let node = target.node_id;
+    let released = Requeue::Retry {
+        next_check_in: Duration::ZERO,
+        error: None,
+    };
+    assert!(requeue(&db.pool, &target, &released).await?);
+    let target = due(&db.pool, rollout).await?;
+    let accept = async |question, orphans: Option<(u64, i64)>| -> TestResult<Acceptance> {
+        let answer = report(&db.pool, rollout, question, Census::Complete, &PROOF).await?;
+        let orphans = orphans
+            .map(|(count, at)| Orphans::new(count, at))
+            .transpose()?;
+        Ok(accept_report(&Db::from(db.pool.clone()), node, &answer, orphans).await?)
+    };
+    let at = 1_700_000_000_123;
+
+    let first = opened(&db.pool, &target).await?;
+    assert_eq!(accept(first, Some((3, at))).await?, Acceptance::Accepted);
+    assert_eq!(orphans_of(&db.pool, node).await?, (Some(3), Some(at)));
+    let uncounted = opened(&db.pool, &target).await?;
+    assert_eq!(accept(uncounted, None).await?, Acceptance::Accepted);
+    assert_eq!(orphans_of(&db.pool, node).await?, (None, None));
+    let question = opened(&db.pool, &target).await?;
+    assert_eq!(accept(question, Some((5, at))).await?, Acceptance::Accepted);
+    assert_eq!(
+        accept(question, Some((7, at + 1))).await?,
+        Acceptance::Duplicate
+    );
+    assert_eq!(orphans_of(&db.pool, node).await?, (Some(5), Some(at)));
+
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Done {
+            round: question.round,
+            attempts: target.attempts
+        }
+    );
+    Ok(())
+}
+
 /// Catches a mismatch retried without a new round, refunded, restamped or left
 /// unscheduled, and a wait, or an expired successor before the deadline, that
 /// charges again.

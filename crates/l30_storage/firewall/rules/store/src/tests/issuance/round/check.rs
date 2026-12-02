@@ -168,7 +168,7 @@ async fn report(
 
 async fn accepted(pool: &PgPool, node: NodeId, report: &Report) -> TestResult {
     assert_eq!(
-        accept_report(&Db::from(pool.clone()), node, report).await?,
+        accept_report(&Db::from(pool.clone()), node, report, None).await?,
         Acceptance::Accepted
     );
     Ok(())
@@ -690,7 +690,7 @@ async fn a_report_that_reaches_the_observation_first_is_the_answer() -> TestResu
     .await?;
     let pool = db.pool.clone();
     let reporting =
-        tokio::spawn(async move { accept_report(&Db::from(pool), node, &mismatch).await });
+        tokio::spawn(async move { accept_report(&Db::from(pool), node, &mismatch, None).await });
     wait_for_lock_waiters(&db.pool, 1).await?;
     let checking = spawn_check(&db.pool, &target);
     wait_for_lock_waiters(&db.pool, 2).await?;

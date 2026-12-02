@@ -31,7 +31,8 @@
 //!
 //! [`open_round`] asks an issued target's node to verify that assignment,
 //! with its wakeup. [`fetch_instructions`] reads one node's assignment and
-//! pending round. [`accept_report`] records the node's answer to that round.
+//! pending round. [`accept_report`] records the node's answer to that round,
+//! with its [`Orphans`] count beside it as information only.
 //! [`check_target`] judges a leased due check: it asks, waits, or writes the
 //! item's outcome (done, a retry or failed).
 //!
@@ -74,8 +75,8 @@ pub use operator::{
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted, read_revision_by_id};
 pub use report::{
-    Acceptance, Census, CensusGap, Failure, InvalidReport, REPORT_MAX_AGE, Report, ReportRefusal,
-    SlotEvidence, SlotOutcome, UnknownReason, accept_report,
+    Acceptance, Census, CensusGap, Failure, InvalidOrphans, InvalidReport, Orphans, REPORT_MAX_AGE,
+    Report, ReportRefusal, SlotEvidence, SlotOutcome, UnknownReason, accept_report,
 };
 pub use round::{OpenRefusal, Opening, open_round};
 pub use start::{

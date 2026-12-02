@@ -1,12 +1,15 @@
 //! Verification rounds through the binding, against the slot apply's fake nft.
 
+use std::time::Instant;
+
 use super::super::rounds::{Observed, RoundRefused};
 use super::*;
 use crate::proto::{
     FirewallRulesCensus as Census, FirewallRulesCensusGap, FirewallRulesCensusGapKind as Gap,
-    FirewallRulesObservation, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot,
-    FirewallRulesSlotReason as Reason,
+    FirewallRulesObservation, FirewallRulesOrphans, FirewallRulesSlotEvidence,
+    FirewallRulesSlotOutcome as Slot, FirewallRulesSlotReason as Reason,
 };
+use crate::service::orphan_inventory::OrphanCount;
 use crate::slot_pool::firewall_rules::observe::{
     self, CensusGap, Failure, Refusal, SlotEvidence, Unknown,
 };
@@ -42,7 +45,21 @@ fn complete(round: u64, generation: u64, slots: &[(Slot, Reason)]) -> FirewallRu
         census_gaps: Vec::new(),
         slots: (0..).zip(slots).map(slot).collect(),
         extra_namespaces: Some(0),
+        orphans: None,
     }
+}
+
+/// Three orphans, counted by a scan that started at `at`, in both forms.
+fn orphans(at: i64) -> (OrphanCount, FirewallRulesOrphans) {
+    let count = OrphanCount {
+        count: 3,
+        scan_started_at_unix_ms: at,
+    };
+    let wire = FirewallRulesOrphans {
+        count: Some(3),
+        scan_started_at_unix_ms: Some(at),
+    };
+    (count, wire)
 }
 
 fn outcomes(observed: &Observed) -> Vec<SlotOutcome> {
@@ -60,17 +77,18 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let bound = bind_slots(BoundSlots::All, None, None, WAIT, &[Leased, Ready]).await;
     sync_all(&bound.service, 12).await;
     passed(&bound.service, 12).await.unwrap();
-    let (sync, pool) = (
+    let (sync, pool, orphans) = (
         bound.service.firewall_sync.clone().unwrap(),
         &bound.service.pool,
+        &bound.service.orphan_inventory,
     );
     let calls = || bound.host.calls().len();
     let before = calls();
 
     let (entered, release) = gate(&bound.host.observed);
-    let first = sync.observe(pool, 12, 7).unwrap();
+    let first = sync.observe(pool, orphans, 12, 7).unwrap();
     bounded(entered).await.unwrap();
-    let joined = sync.observe(pool, 12, 7).unwrap();
+    let joined = sync.observe(pool, orphans, 12, 7).unwrap();
     release.send(()).unwrap();
     let (round_7, joined) = (bounded(first).await, bounded(joined).await);
     assert!(Arc::ptr_eq(&round_7, &joined));
@@ -88,16 +106,16 @@ async fn a_round_is_observed_once_and_never_recreated() {
         .lock()
         .unwrap()
         .insert(idle, installed(11));
-    let retried = bounded(sync.observe(pool, 12, 7).unwrap()).await;
+    let retried = bounded(sync.observe(pool, orphans, 12, 7).unwrap()).await;
     assert!(Arc::ptr_eq(&round_7, &retried));
     assert_eq!(calls(), swept);
-    let refused = |generation, round| sync.observe(pool, generation, round).err();
+    let refused = |generation, round| sync.observe(pool, orphans, generation, round).err();
     assert_eq!(
         refused(13, 7),
         Some(RoundRefused::Conflict { generation: 12 })
     );
 
-    let round_8 = bounded(sync.observe(pool, 12, 8).unwrap()).await;
+    let round_8 = bounded(sync.observe(pool, orphans, 12, 8).unwrap()).await;
     let mismatch = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(outcomes(&round_8), [SlotOutcome::Verified, mismatch]);
     assert_eq!(round_8.round, 8);
@@ -107,10 +125,10 @@ async fn a_round_is_observed_once_and_never_recreated() {
 
     // 10 queues behind 9's sweep, and 11 to 18 evict both before it runs.
     let (entered, release) = gate(&bound.host.observed);
-    let round_9 = sync.observe(pool, 12, 9).unwrap();
+    let round_9 = sync.observe(pool, orphans, 12, 9).unwrap();
     bounded(entered).await.unwrap();
     let queued: Vec<_> = (10..=18)
-        .map(|round| sync.observe(pool, 12, round).unwrap())
+        .map(|round| sync.observe(pool, orphans, 12, round).unwrap())
         .collect();
     // Evicted while its sweep runs, so it isn't recreated.
     assert_eq!(refused(12, 9), Some(RoundRefused::Stale));
@@ -126,18 +144,18 @@ async fn a_round_is_observed_once_and_never_recreated() {
     let evicted = calls();
     assert_eq!(evicted - through_8, 9 * 2);
     assert_eq!(refused(12, 10), Some(RoundRefused::Stale));
-    let kept = bounded(sync.observe(pool, 12, 11).unwrap()).await;
+    let kept = bounded(sync.observe(pool, orphans, 12, 11).unwrap()).await;
     assert!(Arc::ptr_eq(&kept, &queued[1]));
     assert_eq!(calls(), evicted);
     assert_eq!(bound.host.installs().len(), 2);
 
     // 30's sweep is refused, so 19 is still answered.
-    let unobserved = bounded(sync.observe(pool, 13, 30).unwrap()).await;
+    let unobserved = bounded(sync.observe(pool, orphans, 13, 30).unwrap()).await;
     assert!(
         matches!(unobserved.answer, Err(Refusal::Assignment(_))),
         "{unobserved:?}"
     );
-    let round_19 = bounded(sync.observe(pool, 12, 19).unwrap()).await;
+    let round_19 = bounded(sync.observe(pool, orphans, 12, 19).unwrap()).await;
     assert!(round_19.answer.is_ok(), "{round_19:?}");
 }
 
@@ -149,9 +167,10 @@ async fn only_pending_apply_work_is_applying() {
     // No wait, so a round reads the pass as it stands.
     let wait = Duration::ZERO;
     let bound = bind_slots(BoundSlots::All, None, None, wait, &[Leased, Leased]).await;
-    let (sync, pool) = (
+    let (sync, pool, orphans) = (
         bound.service.firewall_sync.clone().unwrap(),
         &bound.service.pool,
+        &bound.service.orphan_inventory,
     );
     let target = |slot_generation| SlotTarget {
         slot_generation,
@@ -179,7 +198,7 @@ async fn only_pending_apply_work_is_applying() {
         .lock()
         .unwrap()
         .insert(matching, installed(12));
-    let pending = bounded(sync.observe(pool, 12, 1).unwrap()).await;
+    let pending = bounded(sync.observe(pool, orphans, 12, 1).unwrap()).await;
     assert_eq!(
         outcomes(&pending),
         [SlotOutcome::Applying, SlotOutcome::Verified]
@@ -188,8 +207,9 @@ async fn only_pending_apply_work_is_applying() {
 }
 
 // Catches a question alone that installs or arms, a retried round answered
-// afresh, a new round served from the cache, a refusal returned as evidence,
-// or an unaccepted generation's question reserving its round.
+// afresh, a new round served from the cache or without the orphan count, a
+// refusal returned as evidence, or an unaccepted generation's question
+// reserving its round.
 #[tokio::test]
 async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     use SlotState::{Leased, Ready};
@@ -208,12 +228,17 @@ async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     };
     assert_eq!(round_7, answered);
     install(1, 11);
+    let (count, wire) = orphans(1_700_000_000_000);
+    bound.service.orphan_inventory.record(Instant::now(), count);
     let retried = sync(&bound.service, asking(7, 12)).await.unwrap();
     assert_eq!(retried, round_7);
     let round_8 = sync(&bound.service, asking(8, 12)).await.unwrap();
     assert_eq!(
         round_8.observation,
-        Some(complete(8, 12, &[VERIFIED, MISMATCHED]))
+        Some(FirewallRulesObservation {
+            orphans: Some(wire),
+            ..complete(8, 12, &[VERIFIED, MISMATCHED])
+        })
     );
 
     let unaccepted = sync(&bound.service, asking(9, 13)).await.unwrap();
@@ -288,8 +313,8 @@ async fn a_question_about_another_generation_delivers_only_the_assignment() {
 }
 
 // Catches a dropped or swapped gap, an extra or truncated namespace left
-// uncounted, a lost slot generation, outcome or reason, or a census judged by
-// its slots.
+// uncounted, a lost slot generation, outcome or reason, a census judged by
+// its slots, or a lost or invented orphan count.
 #[test]
 fn evidence_is_the_observation_in_the_reports_terms() {
     let unknown = SlotOutcome::Unknown;
@@ -376,6 +401,7 @@ fn evidence_is_the_observation_in_the_reports_terms() {
             census: observe::Census { gaps },
             slots,
         }),
+        orphans: None,
     };
 
     // Complete, though slots failed.
@@ -401,4 +427,15 @@ fn evidence_is_the_observation_in_the_reports_terms() {
     expected.slots = wire;
     let gaps = gaps.into_iter().map(|(gap, _)| gap).collect();
     assert_eq!(observed(8, gaps, domain).evidence(EPOCH), Ok(expected));
+
+    let (count, wire) = orphans(1_700_000_000_000);
+    let counted = Observed {
+        orphans: Some(count),
+        ..observed(7, Vec::new(), Vec::new())
+    };
+    let expected = FirewallRulesObservation {
+        orphans: Some(wire),
+        ..complete(7, 12, &[])
+    };
+    assert_eq!(counted.evidence(EPOCH), Ok(expected));
 }

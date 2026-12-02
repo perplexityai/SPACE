@@ -16,9 +16,10 @@ use tokio::sync::oneshot;
 use super::{BoundSlots, FirewallSync};
 use crate::proto::{
     FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind,
-    FirewallRulesObservation, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome,
-    FirewallRulesSlotReason,
+    FirewallRulesObservation, FirewallRulesOrphans, FirewallRulesSlotEvidence,
+    FirewallRulesSlotOutcome, FirewallRulesSlotReason,
 };
+use crate::service::orphan_inventory::{OrphanCount, OrphanInventory};
 use crate::slot_pool::firewall_rules::observe::{
     CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
 };
@@ -32,6 +33,9 @@ const RETAINED: usize = 8;
 pub(crate) struct Observed {
     pub round: u64,
     pub answer: Result<FirewallObservation, Refusal>,
+    /// The orphan count when the observation was taken, so a replay carries
+    /// the same one.
+    pub orphans: Option<OrphanCount>,
 }
 
 impl Observed {
@@ -54,6 +58,10 @@ impl Observed {
             census_gaps,
             slots: observation.slots.iter().map(slot).collect(),
             extra_namespaces: Some(extra_namespaces),
+            orphans: self.orphans.map(|orphans| FirewallRulesOrphans {
+                count: Some(orphans.count),
+                scan_started_at_unix_ms: Some(orphans.scan_started_at_unix_ms),
+            }),
         })
     }
 }
@@ -169,6 +177,7 @@ impl FirewallSync {
     pub(crate) fn observe(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
+        orphans: &OrphanInventory,
         generation: u64,
         round: u64,
     ) -> Result<Answer, RoundRefused> {
@@ -199,7 +208,7 @@ impl FirewallSync {
             }
             (send, observed)
         };
-        self.sweep(pool, generation, round, send);
+        self.sweep(pool, orphans.clone(), generation, round, send);
         Ok(observed)
     }
 
@@ -210,6 +219,7 @@ impl FirewallSync {
     fn sweep(
         self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
+        orphans: OrphanInventory,
         generation: u64,
         round: u64,
         send: oneshot::Sender<Arc<Observed>>,
@@ -251,7 +261,13 @@ impl FirewallSync {
             // Released before the answer, so its callers see the watermark it leaves.
             sweeping.observed = answer.is_ok();
             drop(sweeping);
-            if send.send(Arc::new(Observed { round, answer })).is_err() {
+            let orphans = orphans.last_count();
+            let observed = Observed {
+                round,
+                answer,
+                orphans,
+            };
+            if send.send(Arc::new(observed)).is_err() {
                 tracing::debug!(round, "firewall observation round was evicted while it ran");
             }
         });
@@ -292,7 +308,11 @@ fn answer(round: u64, receive: oneshot::Receiver<Arc<Observed>>) -> Answer {
         receive.await.unwrap_or_else(|_| {
             tracing::debug!(round, "firewall observation round did not finish");
             let answer = Err(Refusal::Unfinished);
-            Arc::new(Observed { round, answer })
+            Arc::new(Observed {
+                round,
+                answer,
+                orphans: None,
+            })
         })
     };
     observed.boxed().shared()

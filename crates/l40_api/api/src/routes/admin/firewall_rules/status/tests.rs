@@ -208,9 +208,10 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
              INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
              VALUES ($1, 1, $2))
          INSERT INTO firewall_rules_node_observations (
-             node_id, manager_epoch, accepted_round, accepted_round_issued_at, accepted_report
+             node_id, manager_epoch, accepted_round, accepted_round_issued_at, accepted_report,
+             orphan_count, orphan_scan_started_at
          )
-         VALUES ($1, 1, 7, now(), '{}')"
+         VALUES ($1, 1, 7, now(), '{}', 2, '2023-11-14 22:13:20.123+00')"
     ))
     .bind(node)
     .bind(status.to_revision_id)
@@ -257,6 +258,7 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
                     "round_issued_at": evidence.round_issued_at.to_string(),
                     "within_report_window": true,
                 },
+                "orphans": {"count": 2, "scan_started_at": "2023-11-14T22:13:20.123Z"},
             }],
             "next_after": null,
         })

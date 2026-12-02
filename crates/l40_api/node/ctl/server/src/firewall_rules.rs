@@ -317,6 +317,7 @@ impl Question {
             census_gaps,
             slots,
             extra_namespaces,
+            orphans,
         } = observation;
         let answers = observed == node_id
             && round == Some(self.round)
@@ -331,6 +332,7 @@ impl Question {
             census_gaps,
             slots,
             extra_namespaces,
+            orphans,
         })
     }
 }

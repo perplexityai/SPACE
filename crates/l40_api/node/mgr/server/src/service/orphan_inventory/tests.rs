@@ -75,7 +75,7 @@ fn paged_walk_is_complete_bounded_and_never_claims_failed_evidence_is_empty() {
     assert_eq!(seen, expected);
     assert_eq!(seen_cache, [cache.join(orphan).display().to_string()]);
     assert_eq!(seen_runs, expected_runs);
-    assert!(registry.0.lock().unwrap().is_empty());
+    assert!(registry.scans.lock().unwrap().is_empty());
 
     let mut missing_roots = roots.clone();
     *missing_roots.first_mut().unwrap() = dir.path().join("missing-netns");
@@ -128,23 +128,23 @@ fn cursor_limits_expiry_and_replay_fail_closed() {
         .0
         .parse()
         .unwrap();
-    registry.0.lock().unwrap().get_mut(&id).unwrap().touched =
+    registry.scans.lock().unwrap().get_mut(&id).unwrap().touched =
         Instant::now() - Duration::from_secs(1);
     let replacement = read(String::new()).unwrap();
     assert!(!replacement.next_page_token.is_empty());
-    assert_eq!(registry.0.lock().unwrap().len(), MAX_SCANS);
+    assert_eq!(registry.scans.lock().unwrap().len(), MAX_SCANS);
     assert_eq!(
         read(second.next_page_token).unwrap_err().code(),
         tonic::Code::Aborted
     );
-    for scan in registry.0.lock().unwrap().values_mut() {
+    for scan in registry.scans.lock().unwrap().values_mut() {
         scan.touched = Instant::now() - CURSOR_IDLE_TTL;
     }
     assert_eq!(
         read(replacement.next_page_token).unwrap_err().code(),
         tonic::Code::Aborted
     );
-    assert!(registry.0.lock().unwrap().is_empty());
+    assert!(registry.scans.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -530,4 +530,149 @@ fn iterator_failures_remain_incomplete_after_continuation() {
         assert!(!terminal.complete);
         assert!(terminal.orphan_inventory_coverage.is_none());
     }
+}
+
+/// Every page of the walk `token` starts or continues, through its last.
+fn walk(
+    registry: &OrphanInventory,
+    roots: &[PathBuf; 6],
+    nft: &[&str],
+    mut token: String,
+) -> Vec<ListOrphanCandidatesResponse> {
+    let mut pages = Vec::new();
+    loop {
+        let page = registry
+            .page_with(
+                ListOrphanCandidatesRequest { page_token: token },
+                &[],
+                roots,
+                || {
+                    Ok(NftInventory::Enumerated(
+                        nft.iter().map(|n| n.to_string()).collect(),
+                    ))
+                },
+            )
+            .unwrap();
+        token = page.next_page_token.clone();
+        pages.push(page);
+        if token.is_empty() {
+            return pages;
+        }
+    }
+}
+
+/// Catches counting cgroups, run or cache directories, or leaving out a
+/// process, a namespace or an nft rule, or counting one in another's place.
+#[test]
+fn only_orphans_that_can_carry_traffic_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = roots(dir.path());
+    let [netns, cgroup, run, cache, proc, gateway] = &roots;
+    std::fs::write(netns.join("sns-000001"), []).unwrap();
+    let orphan = SandboxId::new().to_string();
+    std::fs::create_dir(cgroup.join(format!("sbx-{orphan}"))).unwrap();
+    for root in [run, cache, gateway] {
+        std::fs::create_dir(root.join(&orphan)).unwrap();
+    }
+    // Two processes, so counting another kind in place of one is seen.
+    for pid in ["201", "202"] {
+        let process = proc.join(pid);
+        std::fs::create_dir(&process).unwrap();
+        std::fs::write(process.join("comm"), "firecracker\n").unwrap();
+        let cgroup = format!("0::/space/sbx-{orphan}/vm\n");
+        std::fs::write(process.join("cgroup"), cgroup).unwrap();
+    }
+    let registry = OrphanInventory::default();
+
+    let pages = walk(&registry, &roots, &["sveth-gone01"], String::new());
+
+    let last = pages.last().unwrap();
+    assert!(last.complete, "{:?}", last.warnings);
+    let found = |kind: fn(&ListOrphanCandidatesResponse) -> usize| -> usize {
+        pages.iter().map(kind).sum()
+    };
+    assert_eq!(found(|page| page.orphaned_cgroups.len()), 1);
+    assert_eq!(found(|page| page.orphaned_run_dirs.len()), 2);
+    assert_eq!(found(|page| page.orphaned_cache_dirs.len()), 1);
+    assert_eq!(found(|page| page.orphaned_nft_rules.len()), 1);
+    assert_eq!(
+        registry.last_count(),
+        Some(OrphanCount {
+            count: 4,
+            scan_started_at_unix_ms: last.scan_started_at_unix_ms,
+        })
+    );
+}
+
+/// Catches a count kept from a walk that failed or hasn't finished, and an
+/// earlier-started walk that finishes later replacing a later one's.
+#[test]
+fn only_a_later_started_complete_walk_replaces_the_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = roots(dir.path());
+    std::fs::write(roots[0].join("sns-000001"), []).unwrap();
+    let registry = OrphanInventory::default();
+    assert_eq!(registry.last_count(), None);
+    let pages = walk(&registry, &roots, &[], String::new());
+    let kept = registry.last_count();
+    assert_eq!(
+        kept,
+        Some(OrphanCount {
+            count: 1,
+            scan_started_at_unix_ms: pages[0].scan_started_at_unix_ms,
+        })
+    );
+
+    for n in 2..=600 {
+        std::fs::write(roots[0].join(format!("sns-{n:06}")), []).unwrap();
+    }
+    // The namespaces are walked first, so a failure later in the walk has
+    // already counted them.
+    let mut failing = roots.clone();
+    failing[4] = dir.path().join("missing-proc");
+    let failed = walk(&registry, &failing, &[], String::new());
+    assert!(!failed.last().unwrap().complete);
+    let first = registry
+        .page_with(
+            ListOrphanCandidatesRequest {
+                page_token: String::new(),
+            },
+            &[],
+            &roots,
+            || Ok(NftInventory::Enumerated(vec![])),
+        )
+        .unwrap();
+    assert!(!first.orphaned_namespaces.is_empty());
+    assert_eq!(registry.last_count(), kept);
+
+    // The unfinished walk started first; another starts and completes.
+    let earlier: Uuid = first
+        .next_page_token
+        .split_once(':')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    // Both clocks, so the two counts differ even when both walks began in
+    // the same millisecond.
+    if let Some(scan) = registry.scans.lock().unwrap().get_mut(&earlier) {
+        scan.started -= Duration::from_millis(1);
+        scan.started_at -= 1;
+    }
+    let later = walk(&registry, &roots, &[], String::new());
+    let replaced = registry.last_count();
+    assert_eq!(
+        replaced,
+        Some(OrphanCount {
+            count: 600,
+            scan_started_at_unix_ms: later[0].scan_started_at_unix_ms,
+        })
+    );
+    assert!(
+        walk(&registry, &roots, &[], first.next_page_token)
+            .last()
+            .unwrap()
+            .complete
+    );
+    assert_eq!(registry.last_count(), replaced);
 }
