@@ -3,7 +3,6 @@ mod cache_ownership;
 mod clone_cleanup;
 mod clone_tree;
 mod config;
-mod contained_copy;
 mod device_backing;
 pub mod disk_admission;
 pub mod disk_io_reservation;
@@ -30,6 +29,9 @@ pub use run::{DEFAULT_NODE_CONFIG_PATH, NodeMgrRunConfig, RunNodeMgrError, SERVI
 use pplx_space_host_command as host_command;
 pub use pplx_space_node_mgr_client::{SOCKET_PATH, connect, proto};
 pub use pplx_space_node_runtime_core::{cgroup, fc_api, gateway_launch, launch, reflink_copy};
+// Root copies into sandbox cache dirs, whose contents the unprivileged
+// sandbox-manager can write, and into sandbox jails.
+use pplx_space_nofollow_fs::contained_copy;
 
 #[cfg(all(test, target_os = "linux"))]
 mod netns_tests;

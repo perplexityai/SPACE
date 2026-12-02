@@ -1,34 +1,33 @@
 //! Symlink-rejecting, descriptor-relative, atomic file staging beneath a
-//! sandbox root.
+//! root directory.
 //!
-//! The BYOK delegation RPCs let the unprivileged sandbox-manager hand
-//! node-manager (root) paths to copy — restore sources staged by the snapshot
-//! pull, the suspend publication staging dir. The RPC layer's lexical
-//! containment check cannot stop a compromised caller from planting a symlink,
-//! hard link, or FIFO *below* the sandbox dir (it can write the sandbox cache
-//! dir and rename entries such as `instance/`), turning a root-privileged copy
-//! into an arbitrary host read, an arbitrary host write, or an indefinite
+//! An unprivileged caller may hand a privileged (root) copier paths to copy —
+//! sources the caller staged, a staging dir it publishes from. A lexical
+//! containment check on those paths cannot stop a compromised caller from
+//! planting a symlink, hard link, or FIFO *below* the root (it can write the
+//! tree beneath the root and rename entries in it), turning a root-privileged
+//! copy into an arbitrary host read, an arbitrary host write, or an indefinite
 //! blocking open.
 //!
 //! [`stage_file_contained`] closes those holes:
 //!
 //! - **Parents resolved descriptor-relative, symlinks rejected.** Both
 //!   endpoints' parent directories are walked component-by-component from a
-//!   descriptor on the sandbox root, every step opened with `O_NOFOLLOW` (the
+//!   descriptor on the root, every step opened with `O_NOFOLLOW` (the
 //!   userspace equivalent of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
-//!   portable to the macOS dev build). A swapped `instance/` (or any) directory
-//!   entry that became a symlink is refused.
+//!   portable to the macOS dev build). Any swapped directory entry that became
+//!   a symlink is refused.
 //! - **Source pinned and checked.** The source is opened `O_NOFOLLOW`
 //!   (rejects a symlinked final component) with `O_NONBLOCK` (a planted FIFO
 //!   fails the regular-file check instead of blocking root's open forever),
 //!   must be a regular file, and must not have multiple hard links (a hard
-//!   link to a host file outside the sandbox is refused). A pinned, unlinked
+//!   link to a host file outside the root is refused). A pinned, unlinked
 //!   inode is safe: no remaining directory entry aliases it.
 //! - **Destination written atomically, never opened by its caller-named
 //!   path.** The copy lands in a freshly `O_CREAT | O_EXCL` temp file created
 //!   in the resolved destination directory and is `renameat`-swapped into
 //!   place. So an interrupted copy never leaves a partial file at the
-//!   canonical path (a poisoned backing a later restore would open), a FIFO or
+//!   canonical path (a poisoned file a later reader would open), a FIFO or
 //!   symlink sitting at the destination name cannot wedge or redirect the
 //!   write (that name is never opened for writing; rename replaces it), and a
 //!   `src == dst` request degrades to a content-preserving rewrite instead of
@@ -36,8 +35,8 @@
 //!
 //! Data moves via `FICLONE` (instant, sparse-preserving reflink on btrfs) with
 //! a hole-preserving `SEEK_DATA`/`SEEK_HOLE` byte copy as the non-CoW-filesystem
-//! fallback — the backing files are sparse LUKS2 containers, so a hole-blind
-//! copy would materialize gigabytes of zeros.
+//! fallback — staged files can be large sparse images, so a hole-blind copy
+//! would materialize gigabytes of zeros.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -99,7 +98,7 @@ impl ContainedCopyError {
 /// and is renamed into place, so a partial copy never appears at `dst` and a
 /// special file planted at the `dst` name cannot redirect or wedge it. A fresh
 /// destination inherits the source's permission bits (masked to `0o666`,
-/// further reduced by the umask), matching what the previous `cp` produced.
+/// further reduced by the umask).
 /// Return the copied inode's descriptor for caller-owned publication permissions.
 /// Blocking — call from `spawn_blocking`.
 pub fn stage_file_contained(
@@ -150,9 +149,9 @@ fn stage_contained(
             "source is not a regular file",
         ));
     }
-    // A hard link the caller planted inside the sandbox can point at an inode
+    // A hard link the caller planted inside the root can point at an inode
     // whose other name lives outside — the symlink walk can't see that, so
-    // refuse any multiply-linked source. Sealed LUKS artifacts are single-link.
+    // refuse any multiply-linked source. Legitimate staged files are single-link.
     if src_meta.nlink() > 1 {
         return Err(ContainedCopyError::escape(
             root,
@@ -179,11 +178,12 @@ fn stage_contained(
 /// name is replaced, never opened for writing; retries therefore cannot
 /// truncate an existing output or follow a destination link. Return the copied
 /// inode's descriptor so subsequent ownership changes cannot race a lookup.
-pub(crate) fn stage_open_file(
-    src_file: &File,
-    dst_dir: &File,
-    dst_name: &OsStr,
-) -> io::Result<File> {
+/// A source that is not a regular file, or has more than one link, is refused,
+/// and `dst_name` must be one file name. The new file takes the source's
+/// permission bits masked to `0o666`, less the umask.
+/// The descriptor is write-only. The file's data is synced but the rename is
+/// not: sync `dst_dir` to make the new name durable.
+pub fn stage_open_file(src_file: &File, dst_dir: &File, dst_name: &OsStr) -> io::Result<File> {
     let mut components = Path::new(dst_name).components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
         return Err(io::Error::new(
@@ -192,8 +192,8 @@ pub(crate) fn stage_open_file(
         ));
     }
     let src_meta = src_file.metadata()?;
-    // The pinned source may have been unlinked (e.g. restore memory held by a
-    // jail bind). Reject aliases, not an inode with no remaining names.
+    // The pinned source may have been unlinked (e.g. a file held only by a
+    // bind mount). Reject aliases, not an inode with no remaining names.
     if !src_meta.is_file() || src_meta.nlink() > 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -238,9 +238,10 @@ fn temp_name() -> OsString {
 /// Resolve `path` (absolute, beneath `root`) to `(parent_dir_fd, final_name)`,
 /// walking every parent component from a descriptor on `root` with
 /// `O_NOFOLLOW`. Symlinks anywhere in the parent chain — including
-/// node-derived segments like `instance/`, whose directory *entry* the caller
-/// can rename — are rejected. Symlinks *above* `root` (e.g. the `/space` bind
-/// on dev hosts) are fine: `root` itself is service-derived, not caller input.
+/// copier-derived segments, whose directory *entry* the caller can still
+/// rename — are rejected. Symlinks *above* `root` (e.g. a symlinked ancestor on
+/// a development host) are fine: `root` itself comes from the copier, not
+/// caller input.
 /// The final component is returned unopened, for the caller to open
 /// `O_NOFOLLOW` (source) or write via a temp + rename (destination).
 fn resolve_parent(root: &Path, path: &Path) -> Result<(OwnedFd, OsString), ContainedCopyError> {
@@ -322,7 +323,7 @@ fn unlinkat(dir: &File, name: &OsStr) -> io::Result<()> {
 /// Copy `len` bytes between two pinned descriptors: whole-file reflink where
 /// the filesystem supports it, hole-preserving byte copy otherwise. The
 /// destination is a freshly created empty temp file.
-pub(crate) fn copy_on_descriptors(src: &File, dst: &File, len: u64) -> io::Result<()> {
+fn copy_on_descriptors(src: &File, dst: &File, len: u64) -> io::Result<()> {
     pplx_space_file_io::reflink::copy_on_descriptors(src, dst, len).map(|_| ())
 }
 
