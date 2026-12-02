@@ -63,11 +63,11 @@ filter = "package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::exec
 setup = "bare-postgres"
 
 [[profile.default.scripts]]
-# Publishes SPACE_TEST_REDIS_URL, which client_concurrency's and
-# cluster_admission's Redis-backed tests already prefer over starting their
-# own per-test container (see try_redis_url in both modules). Scoped to the
-# api package only; nothing else in the workspace reads that env var.
-filter = "package(pplx-space-api)"
+# Publishes SPACE_TEST_REDIS_URL, which the Redis-backed tests prefer over
+# starting their own per-test container (see try_redis_url in api's
+# client_concurrency and cluster_admission, and in pplx-space-redis-limiter).
+# Scoped to the packages whose tests read that env var.
+filter = "package(pplx-space-api) or package(pplx-space-redis-limiter)"
 setup = "redis"
 
 [[profile.default.overrides]]

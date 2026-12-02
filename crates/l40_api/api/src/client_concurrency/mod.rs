@@ -16,7 +16,7 @@
 //! client bucket is a ZSET of in-flight slots (member = per-request id, score =
 //! an absolute deadline); a crashed or timed-out holder's slot is reclaimed once
 //! its deadline (the `max_hold` TTL) passes, so a lost release never leaks a slot
-//! forever. See [`redis_limiter`].
+//! forever. See [`ConcurrencySlots`].
 //!
 //! # Composition with the cluster activation limiter
 //!
@@ -96,11 +96,12 @@ use pplx_space_k8s_ids::LabelValue;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod redis_limiter;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use redis_limiter::RedisConcurrencyStore;
+use pplx_space_sandbox_admission_store::{
+    ConcurrencyBucket, ConcurrencySlots, SlotKey, SlotOutcome, slot_key,
+};
 
 const MODE_ENV: &str = "SPACE_API_CLIENT_CONCURRENCY_MODE";
 const MAX_PER_CLIENT_ENV: &str = "SPACE_API_CLIENT_CONCURRENCY_MAX_PER_CLIENT";
@@ -108,14 +109,6 @@ const KNOWN_CLIENTS_ENV: &str = "SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS";
 /// The shared counter store, injected from the same `api.redis` secret contract
 /// as the cluster activation limiter (rendered once for the process).
 const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
-
-/// Redis key prefix for the per-client concurrency ZSETs. Namespaced (and
-/// versioned) so it never collides with other SPACE keys in a shared Redis and
-/// a future encoding change can bump `v1`. Identified clients live under a
-/// `:client:` sub-namespace and the anonymous bucket under a sibling
-/// `:unspecified` leaf, so no client-supplied `X-Client-ID` value (not even the
-/// literal `unspecified`) can collide with the anonymous bucket.
-const KEY_PREFIX: &str = "space:api:client_concurrency:v1";
 
 const DEFAULT_MODE: Mode = Mode::Observe;
 /// Per-client cap for an *allowlisted* client. Kept well below what would let one
@@ -648,14 +641,13 @@ impl ClientKey {
         }
     }
 
-    /// The namespaced Redis ZSET key for this bucket. Allowlisted clients are
-    /// keyed under `:client:<id>` and the shared bucket under `:unspecified`,
-    /// so the two namespaces are disjoint no matter what `<id>` is.
-    fn redis_key(&self) -> String {
-        match self {
-            Self::Client(id) => format!("{KEY_PREFIX}:client:{id}"),
-            Self::Unspecified => format!("{KEY_PREFIX}:unspecified"),
-        }
+    /// The Redis ZSET key for this bucket: allowlisted clients get their own,
+    /// and everything else shares one (see [`slot_key`]).
+    fn redis_key(&self) -> SlotKey {
+        slot_key(match self {
+            Self::Client(id) => ConcurrencyBucket::Client(id),
+            Self::Unspecified => ConcurrencyBucket::Unspecified,
+        })
     }
 }
 
@@ -699,7 +691,7 @@ struct Inner {
     flag_attributes: Attributes,
     /// The shared ZSET store. `None` when no usable `SPACE_REDIS_URL` is
     /// configured — the limiter then fails open (`misconfigured`).
-    store: Option<RedisConcurrencyStore>,
+    store: Option<ConcurrencySlots>,
 }
 
 impl ClientConcurrencyLimiter {
@@ -888,7 +880,7 @@ impl ClientConcurrencyLimiter {
             .acquire(&redis_key, cap, max_hold, key_ttl, &member, force)
             .await
         {
-            Ok(outcome) if !outcome.added => {
+            Ok(SlotOutcome::Refused) => {
                 // Only the enforce-over-cap path leaves the slot unadded.
                 client_limit::decision(
                     operation,
@@ -901,14 +893,14 @@ impl ClientConcurrencyLimiter {
                     client_id: client_tag,
                 }
             }
-            Ok(outcome) => {
-                let (decision, reason) = if outcome.over_cap {
+            Ok(SlotOutcome::Held { over_cap, count }) => {
+                let (decision, reason) = if over_cap {
                     (Decision::WouldReject, Reason::ConcurrencyFull)
                 } else {
                     (Decision::Admitted, Reason::None)
                 };
                 client_limit::decision(operation, decision, reason, client_tag);
-                client_limit::in_flight(outcome.count as usize);
+                client_limit::in_flight(count as usize);
                 ClientConcurrencyDecision::Admitted(ClientConcurrencyGuard {
                     slot: Some(Slot {
                         store: store.clone(),
@@ -934,9 +926,9 @@ impl ClientConcurrencyLimiter {
 
 /// Build the shared store from the configured URL, or `None` (fail-open
 /// `misconfigured`) when the URL is absent or the pool can't be built.
-fn build_store(url: Option<&str>) -> Option<RedisConcurrencyStore> {
+fn build_store(url: Option<&str>) -> Option<ConcurrencySlots> {
     let url = url.map(str::trim).filter(|url| !url.is_empty())?;
-    match RedisConcurrencyStore::from_url(url) {
+    match ConcurrencySlots::from_url(url) {
         Ok(store) => Some(store),
         Err(error) => {
             tracing::error!(
@@ -960,8 +952,8 @@ fn admit_untracked(
 }
 
 struct Slot {
-    store: RedisConcurrencyStore,
-    redis_key: String,
+    store: ConcurrencySlots,
+    redis_key: SlotKey,
     member: String,
 }
 

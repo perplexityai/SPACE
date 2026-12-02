@@ -5,24 +5,27 @@ use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use redis::Script;
 use tracing::Instrument as _;
 
-use crate::redis_otel::{RedisEndpoint, record_redis_result, redis_client_span};
+use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
+
+#[cfg(test)]
+mod tests;
 
 /// Hard wall-clock bound on a single consume (pool checkout + `EVALSHA`). A
 /// Redis that accepts connections but stalls — or an exhausted pool behind
-/// stalled commands — would otherwise hang the create/start/restore path
-/// indefinitely instead of taking the fail-open `store_unavailable` path.
-/// Redis token-bucket ops are sub-millisecond in-region, so this is generous.
+/// stalled commands — would otherwise hang the caller indefinitely instead of
+/// returning an error it can fail open on. Redis token-bucket ops are
+/// sub-millisecond in-region, so this is generous.
 const CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Outcome of a single atomic token-bucket consume against Redis.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum ConsumeOutcome {
+pub enum ConsumeOutcome {
     Admitted { remaining: f64 },
     RateLimited { remaining: f64 },
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum BucketError {
+pub enum BucketError {
     #[error("redis pool build failed: {0}")]
     Build(#[from] deadpool_redis::CreatePoolError),
     #[error("redis pool checkout failed: {0}")]
@@ -40,13 +43,12 @@ pub(super) enum BucketError {
 /// A shared, cluster-wide token bucket backed by a single Redis key.
 ///
 /// One atomic `EVALSHA` per admission performs refill + consume + TTL using the
-/// Redis server clock, so every API and cluster-controller replica shares one
-/// rate with no client-clock skew, no `SELECT … FOR UPDATE`, and no
-/// transaction. The connection pool is lazy, so constructing this never blocks
+/// Redis server clock, so every client replica shares one rate with no
+/// client-clock skew, no `SELECT … FOR UPDATE`, and no transaction. The connection pool is lazy, so constructing this never blocks
 /// on Redis reachability; connection failures surface at consume time and the
 /// caller fails open.
 #[derive(Clone)]
-pub(super) struct RedisTokenBucket {
+pub struct RedisTokenBucket {
     pool: Pool,
     endpoint: RedisEndpoint,
 }
@@ -58,7 +60,7 @@ pub(super) struct RedisTokenBucket {
 const TOKEN_BUCKET_LUA: &str = include_str!("token_bucket.lua");
 
 /// Built once so `invoke_async` reuses the precomputed SHA1 for `EVALSHA`
-/// instead of re-hashing the script on every activation.
+/// instead of re-hashing the script on every call.
 static TOKEN_BUCKET_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(TOKEN_BUCKET_LUA));
 
 impl RedisTokenBucket {
@@ -67,7 +69,7 @@ impl RedisTokenBucket {
     /// webpki root store, which covers the Amazon CA chain ElastiCache/Valkey
     /// present. Connections are created on first use, so this does not fail
     /// when Redis is unreachable.
-    pub(super) fn from_url(url: &str) -> Result<Self, BucketError> {
+    pub fn from_url(url: &str) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
         let pool = RedisPoolConfig::from_url(url).create_pool(Some(Runtime::Tokio1))?;
         Ok(Self { pool, endpoint })
@@ -77,8 +79,8 @@ impl RedisTokenBucket {
     /// production bucket key is fixed (not test-namespaced), so on a shared
     /// test Redis a nextest retry of the same test would otherwise observe
     /// the previous attempt's consumed tokens.
-    #[cfg(test)]
-    pub(super) async fn clear(&self, key: &str) -> Result<(), BucketError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn clear(&self, key: &str) -> Result<(), BucketError> {
         let mut conn = self.pool.get().await?;
         deadpool_redis::redis::cmd("DEL")
             .arg(key)
@@ -89,7 +91,12 @@ impl RedisTokenBucket {
 
     /// Atomically refill and consume `requested` tokens from `key`. Returns the
     /// admit/reject outcome and the remaining token count after the operation.
-    pub(super) async fn consume(
+    ///
+    /// `refill_rps` and `burst` must be positive: the script sets the key's
+    /// TTL to `ceil(burst / refill_rps) + 10` seconds. The whole call, pool
+    /// checkout included, is bounded by 500 ms and returns
+    /// [`BucketError::Timeout`] past it.
+    pub async fn consume(
         &self,
         key: &str,
         refill_rps: f64,
@@ -100,7 +107,7 @@ impl RedisTokenBucket {
         async move {
             // Bound the whole operation so a stalled Redis / exhausted pool
             // surfaces as an error the caller fails open on, rather than
-            // hanging the create path.
+            // hanging the caller.
             let result = tokio::time::timeout(
                 CONSUME_TIMEOUT,
                 self.consume_inner(key, refill_rps, burst, requested),

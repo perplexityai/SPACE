@@ -5002,6 +5002,7 @@ dependencies = [
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-runtime-upgrade-campaign-store",
  "pplx-space-rustls-provider",
+ "pplx-space-sandbox-admission-store",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",
@@ -8097,6 +8098,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-redis-limiter"
+version = "0.8.2"
+dependencies = [
+ "deadpool-redis",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-observability",
+ "pplx-space-test-env",
+ "redis",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-request-id"
 version = "0.8.2"
 dependencies = [
@@ -8236,6 +8255,14 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-sandbox-admission-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-redis-limiter",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

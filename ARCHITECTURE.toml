@@ -550,6 +550,9 @@ pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
 ]
+pplx-space-sandbox-admission-store = [
+  "pplx-space-api",
+]
 pplx-space-sandbox-portability = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
@@ -679,6 +682,7 @@ helpers = [
   "pplx-space-migration-checksums",
   "pplx-space-object-store",
   "pplx-space-postgres-contention",
+  "pplx-space-redis-limiter",
   # The HTTP connector and per-operation tracing that plug into an
   # aws-sdk-s3 client's configuration, without depending on aws-sdk-s3: the
   # one helper derivation can't see.
