@@ -87,7 +87,10 @@
 //!    (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict`): a
 //!    suspended sandbox is recorded only once a user wake would restore
 //!    exactly the artifact the node reported from the catalog (a ready copy
-//!    of another artifact never stands in), and any other only once it is
+//!    of another artifact never stands in), or, when both wake selectors
+//!    load one other full capture, once the reported artifact is durable in
+//!    the catalog too and the row lives on a concrete other node with
+//!    nothing active; and any other only once it is
 //!    gone or terminal, or runs on an execution bound to a named other node.
 //!    No row the node doesn't list is read. A v2 drain doesn't move a stopped
 //!    sandbox: the node reports one pending, and a stopped disk reported
