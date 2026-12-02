@@ -374,6 +374,7 @@ impl SandboxManagerService {
             DrainScans {
                 blocked: orphans.blocked,
                 orphan_dirs: orphans.dirs,
+                cache: CacheScan::NotRead,
             },
             &seal,
         );
@@ -390,6 +391,24 @@ impl SandboxManagerService {
         DrainScans {
             blocked: orphans.blocked,
             orphan_dirs: orphans.dirs,
+            cache: self.read_drain_cache(),
+        }
+    }
+
+    /// The call's own listing of the cache directory, read after the seal and
+    /// before the rows, as node-manager's inventory is: the sandbox-named
+    /// directories in it, when one btrfs mount held it throughout the listing
+    /// ([`crate::service::cache_cleanup::with_cache_entries`]).
+    fn read_drain_cache(&self) -> CacheScan {
+        match crate::service::cache_cleanup::with_cache_entries(self.inventory_paths(), |names| {
+            names
+                .iter()
+                .filter(|name| name.parse::<pplx_space_sandbox_model::SandboxId>().is_ok())
+                .cloned()
+                .collect()
+        }) {
+            Some((sandboxes, _)) => CacheScan::Listed(sandboxes),
+            None => CacheScan::Unverified,
         }
     }
 
@@ -1075,8 +1094,29 @@ pub(super) fn fold_scans(
         .into_iter()
         .filter(|(sandbox_id, _)| !rows.contains(sandbox_id))
         .map(|(_, reason)| reason);
-    plan.blocked
-        .splice(0..0, scans.blocked.into_iter().chain(orphan_dirs));
+    let unverified_cache =
+        matches!(scans.cache, CacheScan::Unverified).then(|| CACHE_UNVERIFIED_REASON.to_owned());
+    plan.blocked.splice(
+        0..0,
+        unverified_cache
+            .into_iter()
+            .chain(scans.blocked)
+            .chain(orphan_dirs),
+    );
+    // A cache directory named for a sandbox with no row holds local bytes
+    // the drain can't make durable, whatever slot node-manager keeps for it.
+    let rowless = match scans.cache {
+        CacheScan::Listed(sandboxes) => sandboxes
+            .into_iter()
+            .filter(|sandbox_id| !rows.contains(sandbox_id))
+            .map(|sandbox_id| DrainWait {
+                sandbox_id,
+                wait: Wait::RowlessCache,
+                reason: None,
+            })
+            .collect(),
+        CacheScan::NotRead | CacheScan::Unverified => Vec::new(),
+    };
     // An activation admitted before the seal can still launch or resume a
     // VM until it settles.
     let activations = first.in_flight.iter().map(|sandbox_id| DrainWait {
@@ -1092,7 +1132,8 @@ pub(super) fn fold_scans(
             wait: Wait::Snapshot,
             reason: None,
         });
-    plan.pending.splice(0..0, activations.chain(producers));
+    plan.pending
+        .splice(0..0, activations.chain(producers).chain(rowless));
 }
 
 /// The report of `plan`: each pending entry is `running` when its row was a

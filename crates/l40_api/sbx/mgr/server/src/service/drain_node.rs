@@ -90,6 +90,16 @@
 //! suspend's snapshot twice, by its reservation and on the disk, while a
 //! sandbox holds one window slot whether the pass finds its action running
 //! or the pin upload it left.
+//! A drain call also lists the cache directory itself, after the seal and
+//! before the rows, through the btrfs mount-identity check
+//! ([`crate::service::cache_cleanup::with_cache_entries`]). A cache it can't
+//! verify as one btrfs mount throughout the listing blocks the call
+//! ([`planner::CACHE_UNVERIFIED_REASON`]), so no answer is finished against
+//! an unmounted or wrong cache; a sandbox-named directory there with no row
+//! is pending ([`planner::Wait::RowlessCache`]), whether or not node-manager
+//! names it, until inventory reconciliation adopts or removes it. A preview
+//! doesn't list it.
+//!
 //! [`planner::DrainPlan`] is the pass's decision. Beside it, the report blocks unless every scan that can reveal
 //! a resident or an artifact succeeded and the seal held, under the call's
 //! generation, from before the walk to its end, and lists the activations

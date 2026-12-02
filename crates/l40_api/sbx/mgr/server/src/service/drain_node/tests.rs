@@ -2677,6 +2677,170 @@ fn cancelled(response: Response<DrainNodeResponse>) -> u64 {
     response.generation
 }
 
+/// A sandbox-named cache directory with no row holds the whole call, whether
+/// or not node-manager names it: a row lost while its slot survives leaves
+/// the directory out of node-manager's orphan inventory, and the call's own
+/// listing still finds it, pending, external, naming the sandbox. Once
+/// inventory reconciliation, run under the seal, adopts the directory into a
+/// row, the next call reports that row as its own state says, and the hold
+/// for the directory is gone.
+#[tokio::test]
+async fn drain_node_holds_on_a_cache_directory_with_no_row_until_inventory_adopts_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    // The slot survives, so node-manager names no orphan directory.
+    let slotted = orphan_inventory(Default::default());
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: slotted.connector(),
+            ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    let lost = pplx_space_sandbox_model::SandboxId::new();
+    std::fs::create_dir_all(service.cache_root().join(lost.to_string())).unwrap();
+
+    let held = drained(
+        service
+            .drain_node(drain_request(7, EVACUATE))
+            .await
+            .unwrap(),
+        7,
+    );
+    assert!(!finished(&held), "{held:?}");
+    let [entry] = held.pending.as_slice() else {
+        panic!("one pending entry: {held:?}");
+    };
+    assert_eq!(entry.sandbox_id, lost.to_string());
+    assert_eq!(entry.wait(), WireWait::External);
+    assert!(entry.reason.contains(ROWLESS_CACHE_REASON), "{entry:?}");
+
+    let report = crate::service::cache_cleanup::reconcile_sandbox_inventory_ids(
+        &service.db,
+        service.inventory_paths(),
+        crate::service::cache_cleanup::list_sandbox_dirs_in(service.cache_root()),
+        Vec::new(),
+        Vec::new(),
+        crate::service::cache_cleanup::ReconcileSource::Test,
+        crate::service::cache_cleanup::InventoryOwnershipGuards::new(
+            crate::service::cache_cleanup::inventory_cleanup_guard_for_test,
+            |_: pplx_space_sandbox_model::SandboxId| Some(()),
+            &crate::service::cache_cleanup::inventory_execution_for_test,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        report.changed_ids(),
+        vec![lost],
+        "inventory adopts the directory"
+    );
+    assert_eq!(service.activation_seal.status().sealed_generation, Some(7));
+
+    let adopted = drained(
+        service
+            .drain_node(drain_request(7, EVACUATE))
+            .await
+            .unwrap(),
+        7,
+    );
+    let entries: Vec<_> = adopted
+        .pending
+        .iter()
+        .filter(|entry| entry.sandbox_id == lost.to_string())
+        .collect();
+    assert_eq!(entries.len(), 1, "{adopted:?}");
+    assert!(
+        !entries[0].reason.contains(ROWLESS_CACHE_REASON),
+        "{adopted:?}"
+    );
+    assert_ne!(
+        entries[0].reason_code(),
+        crate::proto::DrainPendingReason::LifecycleSettling,
+        "the row's own entry: {adopted:?}"
+    );
+}
+
+/// A call never answers finished from a cache it can't verify: an
+/// unmounted cache (an empty directory where the mount would be), a cache
+/// directory on a filesystem that isn't btrfs, and a cache whose mount
+/// changes while the call lists it each block the call, naming why.
+#[tokio::test]
+async fn drain_node_blocks_on_a_cache_it_cannot_verify() {
+    for (case, table) in [
+        (
+            "unmounted",
+            Box::new(|_: &std::path::Path| {
+                Arc::new(|| Some(crate::service::cache_cleanup::UNMOUNTED_CACHE_TABLE.to_owned()))
+                    as crate::service::TestMountTable
+            }) as Box<dyn Fn(&std::path::Path) -> crate::service::TestMountTable>,
+        ),
+        (
+            "not btrfs",
+            Box::new(|cache: &std::path::Path| {
+                let table = crate::service::cache_cleanup::btrfs_mount_table(cache, 41)
+                    .replace(" - btrfs ", " - ext4 ");
+                Arc::new(move || Some(table.clone())) as crate::service::TestMountTable
+            }),
+        ),
+        (
+            "remounted mid-listing",
+            Box::new(|cache: &std::path::Path| {
+                crate::service::cache_cleanup::changing_mount_table(
+                    crate::service::cache_cleanup::btrfs_mount_table(cache, 41),
+                    crate::service::cache_cleanup::btrfs_mount_table(cache, 42),
+                )
+            }),
+        ),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let clean = orphan_inventory(Default::default());
+        let mut service = SandboxManagerService::new_with_options(
+            crate::db::test_conn(),
+            crate::service::SandboxManagerServiceOptions {
+                node_manager: clean.connector(),
+                ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        service.cache_mount_table = Some(table(service.cache_root()));
+
+        let report = drained(
+            service
+                .drain_node(drain_request(7, EVACUATE))
+                .await
+                .unwrap(),
+            7,
+        );
+        assert!(!finished(&report), "{case}: {report:?}");
+        assert!(
+            report
+                .blocked
+                .iter()
+                .any(|blocked| blocked.reason == CACHE_UNVERIFIED_REASON),
+            "{case}: {report:?}"
+        );
+    }
+
+    // The same node on a verified btrfs cache is finished.
+    let scratch = tempfile::tempdir().unwrap();
+    let clean = orphan_inventory(Default::default());
+    let mut service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: clean.connector(),
+            ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    let table = crate::service::cache_cleanup::btrfs_mount_table(service.cache_root(), 41);
+    service.cache_mount_table = Some(Arc::new(move || Some(table.clone())));
+    let report = drained(
+        service
+            .drain_node(drain_request(7, EVACUATE))
+            .await
+            .unwrap(),
+        7,
+    );
+    assert!(finished(&report), "{report:?}");
+}
+
 /// The whole call carries its ask: `report_abandoned_restores_separately`
 /// lists a verified abandoned remote restore apart, and a call without it
 /// gets the row pending, as a node that predates the field reports it.
@@ -5158,6 +5322,7 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
     let scans = DrainScans {
         blocked: vec![scan_failure.into()],
         orphan_dirs: vec![(orphan.clone(), format!("orphan cache directory {orphan}"))],
+        ..DrainScans::default()
     };
     expected.sort();
     let service = SandboxManagerService::for_test(conn);

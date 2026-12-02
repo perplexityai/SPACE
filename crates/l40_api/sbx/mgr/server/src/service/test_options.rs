@@ -27,8 +27,9 @@ pub(crate) fn test_node_id() -> NodeId {
 }
 
 impl SandboxManagerServiceOptions {
-    /// [`Self::for_test_in`] under a fresh directory that nothing creates, so
-    /// no runtime is ever live and no socket path names a live service.
+    /// [`Self::for_test_in`] under a fresh directory that holds nothing but
+    /// its empty cache root, so no runtime is ever live and no socket path
+    /// names a live service.
     pub(crate) fn for_test() -> Self {
         Self::for_test_in(
             &std::env::temp_dir().join(format!("space-sbx-mgr-test-{}", uuid::Uuid::now_v7())),
@@ -58,6 +59,8 @@ impl SandboxManagerServiceOptions {
     ///   dialed lookup fails to connect and a shared-channel lookup is
     ///   `Unavailable`.
     pub(crate) fn for_test_in(scratch: &Path) -> Self {
+        // The cache root exists, empty, as on a node with no sandboxes.
+        std::fs::create_dir_all(scratch.join("cache")).expect("create the test cache root");
         let run_dir = scratch.to_owned();
         Self {
             automatic_guest_updates: false,

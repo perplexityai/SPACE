@@ -240,6 +240,10 @@ pub(super) enum Wait {
     Settle(SandboxStatus),
     /// A stopped sandbox, which the drain doesn't move ([`STOPPED_REASON`]).
     Stopped,
+    /// A sandbox-named directory in the cache with no row: local bytes the
+    /// drain can't make durable, which inventory reconciliation adopts or
+    /// removes ([`ROWLESS_CACHE_REASON`]).
+    RowlessCache,
     /// A started sandbox the drain keeps running while it holds.
     Hold,
 }
@@ -257,6 +261,9 @@ impl Wait {
             Self::Snapshot => R::ArtifactInFlight,
             Self::WarmPoolEviction => R::WarmPoolEviction,
             Self::Stopped => R::Stopped,
+            // It waits for reconciliation, which the drain doesn't drive, as
+            // a lifecycle that hasn't settled does.
+            Self::RowlessCache => R::LifecycleSettling,
             Self::Hold => R::Hold,
             Self::Settle(SandboxStatus::Owned {
                 cleanup: CleanupState::Failed,
@@ -281,7 +288,8 @@ impl Wait {
             | Self::Snapshot
             | Self::WarmPoolEviction
             | Self::Settle(_)
-            | Self::Stopped => crate::proto::DrainWait::External,
+            | Self::Stopped
+            | Self::RowlessCache => crate::proto::DrainWait::External,
         }
     }
 
@@ -304,6 +312,7 @@ impl Wait {
                 format!("{}, which the drain doesn't drive", status.legacy_label())
             }
             Self::Stopped => STOPPED_REASON.to_owned(),
+            Self::RowlessCache => ROWLESS_CACHE_REASON.to_owned(),
             Self::Hold => HOLD_REASON.to_owned(),
         }
     }
@@ -322,6 +331,7 @@ impl Wait {
             Self::WarmPoolEviction => "warm_pool_eviction".to_owned(),
             Self::Settle(status) => format!("settle:{}", status.legacy_label()),
             Self::Stopped => "stopped".to_owned(),
+            Self::RowlessCache => "rowless_cache".to_owned(),
             Self::Hold => "hold".to_owned(),
         }
     }
@@ -1211,7 +1221,36 @@ pub(super) struct DrainScans {
     /// named for. node-manager knows only its slots: a directory whose
     /// sandbox has a row here is the row's, and the plan accounts for it.
     pub(super) orphan_dirs: Vec<(String, String)>,
+    /// The node's own listing of its cache directory.
+    pub(super) cache: CacheScan,
 }
+
+/// What a drain call's own listing of the cache directory found
+/// ([`crate::service::cache_cleanup::with_cache_entries`]): the cache on one
+/// verified btrfs mount, before and after the listing, and the directories
+/// in it named for a sandbox. node-manager's inventory leaves out a
+/// directory whose sandbox still has a slot of its; this one doesn't.
+#[derive(Clone, Debug, Default)]
+pub(super) enum CacheScan {
+    /// Not read: a preview, or a pass a test plans from rows alone.
+    #[default]
+    NotRead,
+    /// The cache isn't, or wasn't throughout the listing, one verified btrfs
+    /// mount: its listing proves nothing, and the node blocks
+    /// ([`CACHE_UNVERIFIED_REASON`]).
+    Unverified,
+    /// The names of the directories under the cache directory that parse as
+    /// a sandbox id. One whose sandbox has no row is pending
+    /// ([`Wait::RowlessCache`]).
+    Listed(BTreeSet<String>),
+}
+
+/// Why a drain blocks when its listing of the cache can't be trusted.
+pub(super) const CACHE_UNVERIFIED_REASON: &str = "cache mount identity could not be verified: the cache directory isn't one btrfs mount \
+     throughout its listing, so nothing it lists or leaves out proves what the node holds";
+
+/// Why a sandbox-named cache directory with no row is pending.
+pub(super) const ROWLESS_CACHE_REASON: &str = "local cache bytes without a sandbox row";
 
 /// node-manager's orphan inventory, read as the drain needs it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
