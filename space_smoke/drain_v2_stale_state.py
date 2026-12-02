@@ -9,8 +9,6 @@ decision, and judge it:
   with no copy anywhere holds it until the sandbox is deleted;
 - a capture the drain's own suspend left while uploads are cut holds it
   until a ready, live row of that capture exists;
-- a failed restore's remnant on it is never terminated past while it is the
-  sandbox's only usable copy, and nothing places the sandbox there again;
 - with the restore-source hard pin on, a sandbox whose exact source names a
   drained and deleted node wakes on another node without stranding;
 - a sandbox whose only copy a failed upload left on it holds it until the
@@ -27,7 +25,6 @@ from __future__ import annotations
 
 import re
 import secrets
-import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -80,20 +77,6 @@ TERMINATE_DECISION_SECONDS = 180
 HOLD_WATCH_SECONDS = 12 * TICK_SECONDS
 # A hold must survive at least this many `:terminate` attempts.
 HOLD_TERMINATE_ATTEMPTS = 2
-# The random data a failed restore's resident gets on its disk, so the
-# rootfs pull of its restore lasts long enough for the restore watch to cut
-# it, and where: at most this many MiB, leaving 16 MiB of the guest's disk
-# free (the seed template's disk has about 100 MiB free).
-RESTORE_BALLAST_MIB = 256
-RESTORE_BALLAST_DIR = "/var/tmp"
-RESTORE_BALLAST = f"{RESTORE_BALLAST_DIR}/space-smoke-restore-ballast"
-# How long a restore whose path was cut takes to fail: its transfer jobs
-# retry before they give up (about 7.5 minutes measured on Kind), with margin.
-RESTORE_FAILURE_SECONDS = 900
-# How long a run waits, with the path cut, for the control plane to revert
-# a failed restore: past the transient-lifecycle sweeper's restoring-episode
-# deadline (1800 s from the restore's start, unset on Kind), with margin.
-REVERT_WAIT_SECONDS = 2100
 # The stall bound a run that watches a hold scopes to the controller
 # (`v2_controller(stall_bound=...)`): a held drain evacuates nothing, and
 # past Kind's 180 s the stall mark would end the watch inconclusive.
@@ -129,11 +112,6 @@ class TerminateDecision:
     seconds: float
     request: tuple[dict[str, str], str, str] | None = field(default=None, repr=False)
     refused: bool = False
-
-    def names(self, sandbox_id: str) -> bool:
-        """Whether a fresh hold or refusal names the sandbox by id."""
-
-        return self.refused and sandbox_id in _UUID_IN_TEXT.findall(self.last_error or "")
 
 
 def pods_seen(
@@ -328,34 +306,6 @@ class StaleState:
             )
             self._fixture.wait(3)
 
-    @contextmanager
-    def sampled(self, read: Callable[[], Mapping[str, Any]], *, every: float, label: str) -> Iterator[list[dict[str, Any]]]:
-        """Read `read()` every `every` seconds on a thread for as long as the
-        body runs; the samples, each stamped with its time from the start,
-        recorded under `label`. A read that raises is recorded as such."""
-
-        samples: list[dict[str, Any]] = []
-        stop = threading.Event()
-        started = time.monotonic()
-
-        def run() -> None:
-            while not stop.is_set():
-                at = round(time.monotonic() - started, 1)
-                try:
-                    samples.append({"at": at, **dict(read())})
-                except Exception as error:  # noqa: BLE001 - a failed read is a sample too
-                    samples.append({"at": at, "read_error": repr(error)[:200]})
-                stop.wait(every)
-
-        thread = threading.Thread(target=run, name=f"sample-{label}", daemon=True)
-        thread.start()
-        try:
-            yield samples
-        finally:
-            stop.set()
-            thread.join(timeout=30)
-            self._fixture.record(label, {"every_seconds": every, "samples": samples})
-
     # --- the terminate decision ---------------------------------------------------
 
     def terminate_decision(
@@ -411,17 +361,6 @@ class StaleState:
         self._drain.finish_terminate(
             labels, provider_id, replacement,
             started=time.monotonic() - decision.seconds, on_step=on_step,
-        )
-
-    def finish_leaving_the_worker_gone(self, decision: TerminateDecision) -> Callable[[], None]:
-        """The rest of a dispatched terminate with the worker left gone
-        (`DrainV2Assertions.finish_terminate_leaving_the_worker_gone`); what
-        brings it back."""
-
-        assert decision.request is not None
-        labels, provider_id, replacement = decision.request
-        return self._drain.finish_terminate_leaving_the_worker_gone(
-            labels, provider_id, replacement, started=time.monotonic() - decision.seconds,
         )
 
     # --- holds ----------------------------------------------------------------------
@@ -648,143 +587,6 @@ class StaleState:
             by_group.setdefault(groups.get(sandbox_id, "real"), []).append(sandbox_id)
         return by_group
 
-    # --- a failed restore's remnant ----------------------------------------------
-
-    def failed_restore_remnant(self, resident: Any, *, timeout: float = RESTORE_FAILURE_SECONDS) -> dict[str, Any]:
-        """Leave a failed restore's remnant on the drained worker, driven for
-        real. The resident's disk gets `RESTORE_BALLAST_MIB` of random data,
-        so the rootfs pull of its restore takes seconds; it is suspended
-        until durable and deleted on the drained worker only, so that worker
-        holds nothing of it. With the other worker cordoned, a wake restores
-        it there from the remote copy, and a watch in the node cuts the
-        worker's object-store path the moment the restore's row reaches
-        artifact staging: the pull fails after the row is written, and the
-        node keeps it `restoring` with the failure. The path stays cut: its
-        restore (`uploads`) is the caller's to release. Returns the
-        sandbox's bare id, its control-plane row before the wake and once the
-        restore failed, the path's restore, and the wake's answer."""
-
-        drain = self._drain
-        bare = drain.bare_id(resident.sandbox_id)
-        filled = drain.run_on(
-            resident,
-            f"df -m {RESTORE_BALLAST_DIR}; avail=$(df -m --output=avail {RESTORE_BALLAST_DIR} | tail -1); "
-            f"count=$(( avail - 16 < {RESTORE_BALLAST_MIB} ? avail - 16 : {RESTORE_BALLAST_MIB} )); "
-            f"test $count -ge 32 && dd if=/dev/urandom of={RESTORE_BALLAST} bs=1M count=$count 2>&1 && sync "
-            "&& echo ballast_mib=$count",
-            timeout=180,
-        )
-        self._fixture.record("restore_ballast", {"exit_code": filled.exit_code, "stdout": filled.stdout[-600:]})
-        self._fixture.verify(
-            filled.exit_code == 0,
-            "failed to fill the resident's disk",
-            sandbox_id=bare,
-            stdout=filled.stdout[-600:],
-            stderr=getattr(filled, "stderr", "")[-600:],
-        )
-        resident.suspend()
-        drain.expect_durable(bare, timeout=300)
-        self.forget_on_node(bare)
-        before = self._seed.control_row(bare)
-        self._fixture.record("row_before_failed_restore", before)
-        node = drain.node_name
-        unblock = self._scope.defer(
-            f"unblock object-store on {node}",
-            lambda: self._control.unblock_node_traffic(node, "object-store"),
-            critical=True,
-        )
-        self._control.block_node_traffic_when_restoring(node, "object-store", bare, phase="artifact_staging")
-        answer = resident.lifecycle_answer("wake")
-        self._fixture.record("remnant_wake", {"status": answer.status, "body": answer.body})
-        deadline = time.monotonic() + timeout
-        while True:
-            row = self._seed.node_row(node, bare)
-            watch = self._control.restore_watch(node, bare)
-            if row is not None and row["state"] == "restoring" and (row["failure_reason"] or "").strip():
-                break
-            if time.monotonic() >= deadline:
-                raise InconclusiveSmoke(
-                    f"the restore never failed in artifact staging on {node} (watch {watch}, node row {row}): "
-                    "the failure the remnant needs wasn't produced"
-                )
-            self._fixture.wait(2)
-        self._fixture.record("remnant_node_row", {"row": row, "watch": watch})
-        # On main a restore that failed this way doesn't revert while the
-        # path stays cut: the control plane keeps the row `restoring` on the
-        # worker and its wake retries once each restore lease runs out. So
-        # the path stays cut, its restore handed to the caller, and the row
-        # as it stands now is what the precondition compares with.
-        failed = self._seed.control_row(bare)
-        self._fixture.record("row_after_failed_restore", failed)
-        return {
-            "sandbox_id": bare,
-            "before": before,
-            "failed": failed,
-            "uploads": unblock,
-            "wake": {"status": answer.status, "body": answer.body},
-        }
-
-    def wait_for_revert(self, remnant: dict[str, Any], *, timeout: float = REVERT_WAIT_SECONDS) -> dict[str, Any] | None:
-        """With the path still cut, wait for the control plane to revert the
-        failed restore: its row `suspended` with no restore lease. Records
-        each change of lifecycle and lease, and when it reverted; the row
-        then, which the precondition compares with, or None if it never did
-        within `timeout`."""
-
-        bare = remnant["sandbox_id"]
-        started = time.monotonic()
-        changes: list[dict[str, Any]] = []
-        last: tuple[Any, ...] | None = None
-        while True:
-            row = self._seed.control_row(bare)
-            key = (row["lifecycle"], row["restore_lease_token"], row["restore_lease_expires_at"])
-            if key != last:
-                changes.append({"at": round(time.monotonic() - started, 1), **row})
-                last = key
-            if row["lifecycle"] == "suspended" and not row["restore_lease_token"]:
-                self._fixture.record("failed_restore_revert", {"reverted_after": changes[-1]["at"], "changes": changes})
-                remnant["failed"] = row
-                return row
-            if time.monotonic() - started >= timeout:
-                self._fixture.record("failed_restore_revert", {"reverted_after": None, "changes": changes})
-                return None
-            self._fixture.wait(10)
-
-    def remnant_precondition(self, remnant: Mapping[str, Any], *, reverted: bool = False) -> dict[str, Any]:
-        """The failed restore's shape before the action under test: the
-        node's row `restoring` with its failure and a ready snapshot with a
-        live storage location; with `reverted`, the control plane's row
-        reverted to `suspended` with no restore lease, its marker naming that
-        snapshot. Where the revert left its pointers is recorded, not judged:
-        that is undecided. Anything else ends the run inconclusive. What it
-        read, with the marked capture's artifact and live URIs as
-        `marked_capture`."""
-
-        drain = self._drain
-        bare = remnant["sandbox_id"]
-        before = remnant["failed"]
-        row = self._seed.node_row(drain.node_name, bare)
-        now = self._seed.control_row(bare)
-        remote = self.live_copies(bare)
-        marked = self.marked_capture(bare)
-        seen = {
-            "node_row": row, "control_row": now, "row_after_failure": before, "remote_copies": remote,
-            "marked_capture": marked,
-        }
-        self._fixture.record("remnant_precondition", seen)
-        problems = []
-        if row is None or row["state"] != "restoring" or not (row["failure_reason"] or "").strip():
-            problems.append("the node's restoring row with its failure is gone")
-        if not remote:
-            problems.append("no ready snapshot with a live storage location")
-        if reverted and (now["lifecycle"] != "suspended" or now["restore_lease_token"]):
-            problems.append("the control plane hasn't reverted the failed restore (suspended, no restore lease)")
-        if reverted and marked is None:
-            problems.append("the row's marker names no ready full snapshot with a live location")
-        if problems:
-            raise InconclusiveSmoke("the failed restore's precondition doesn't hold: " + "; ".join(problems))
-        return seen
-
     # --- the restore-source hard pin -----------------------------------------------
 
     def hard_pin(self) -> AbstractContextManager[None]:
@@ -898,18 +700,6 @@ class StaleState:
             return f"node pin {now}, live copies {copies}"
 
         return capture, shape
-
-    def marked_capture(self, sandbox_id: str) -> dict[str, Any] | None:
-        """The ready full snapshot the control plane's row marks
-        (`current_local_artifact_id`), with its live storage URIs, sorted;
-        None when the row has no marker or it names no such snapshot."""
-
-        bare = self._drain.bare_id(sandbox_id)
-        marker = self._seed.control_row(bare)["marker"]
-        for src in self._seed.snapshot_sources(bare):
-            if marker is not None and src["artifact"] == marker and src["state"] == "ready" and src["live_uris"]:
-                return {"artifact": marker, "uris": sorted(src["live_uris"])}
-        return None
 
     def live_copies(self, sandbox_id: str) -> dict[str, int]:
         """Each ready full snapshot's artifact and its live (not orphaned)

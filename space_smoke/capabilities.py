@@ -2403,8 +2403,8 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
 class DrainV2StaleStateControl(DrainV2Control, Protocol):
     """Kind-only operations for the drain v2 stale-state scenarios: the one
     seeding helper (`space_smoke.stale_state_seed`), the node-local delete
-    that leaves a real pin, the restore watch that fails a restore for real,
-    the restore-source hard pin, a pod watch, and an admin force-delete."""
+    that leaves a real pin, the restore-source hard pin, a pod watch, and an
+    admin force-delete."""
 
     def stale_state_seed(self) -> StaleStateSeed:
         """The seeding helper, on the isolated local Kind bench only."""
@@ -2420,18 +2420,6 @@ class DrainV2StaleStateControl(DrainV2Control, Protocol):
     def suspend_without_waiting(self, sandbox_id: str) -> str:
         """Native `:suspend`; returns its operation id without waiting, so a
         suspend whose upload can't land is left in flight."""
-        ...
-
-    def block_node_traffic_when_restoring(
-        self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
-    ) -> None:
-        """Cut `path` on the node (`block_node_traffic`'s rules) the moment
-        its sandbox-manager row of the sandbox reaches `restoring` in restore
-        `phase`; `unblock_node_traffic` removes them."""
-        ...
-
-    def restore_watch(self, node_name: str, sandbox_id: str) -> str | None:
-        """What that watch did: `watching`, `fired <time>` or `expired`."""
         ...
 
     def restore_source_hard_pin(self) -> dict[str, dict[str, Any]]:

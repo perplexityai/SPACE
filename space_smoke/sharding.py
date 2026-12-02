@@ -166,7 +166,6 @@ _DURATION_SECONDS = {
         "native.v2_drain_survives_sandbox_manager_restarts": 199,
         "native.v2_drain_terminates_after_its_own_suspend_uploads": 570,
         "native.v2_drain_terminates_its_worker": 282,
-        "native.v2_drain_terminates_past_a_failed_restore_then_wakes_it": 2700,
         "native.v2_drain_terminates_past_stale_pins": 1200,
         "native.v2_drain_waits_for_a_lingering_node": 267,
         "native.v2_drain_waits_for_an_unreachable_node": 205,

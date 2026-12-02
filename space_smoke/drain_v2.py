@@ -3461,29 +3461,6 @@ class DrainV2Assertions:
             {"node_row_deleted_without_tombstone": True, "replacement_instance": replacement},
         )
 
-    def finish_terminate_leaving_the_worker_gone(
-        self,
-        labels: Mapping[str, str],
-        provider_id: str,
-        replacement: str,
-        *,
-        started: float,
-        timeout: float = 600,
-    ) -> Callable[[], None]:
-        """`finish_terminate`, but the worker stays gone once the drain has
-        deleted its node row, as `terminate_leaving_the_worker_gone` leaves
-        it: a replaced machine is absent, its Kubernetes Node deleted and
-        nothing of it registering again. Returns what brings it back as a
-        same-name replacement; cleanup does if nothing calls it."""
-
-        steps = {"dispatched": round(time.monotonic() - started, 1)}
-        restart = self._stop_then_arm_replacement(labels, provider_id)
-        steps["worker_stopped"] = round(time.monotonic() - started, 1)
-        self._expect_row_deleted_without_tombstone(timeout=timeout)
-        steps["row_deleted"] = round(time.monotonic() - started, 1)
-        self._fixture.record("terminate_seconds", steps)
-        return lambda: self._come_back(restart, replacement, timeout=timeout)
-
     def terminate_replaced_while_shutting_down(self, *, timeout: float = 600) -> None:
         """`:terminate`, holding the fenced instance `shutting-down` (run
         inside `fake_ec2_delay` with a delay longer than the run), and the

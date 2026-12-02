@@ -1454,37 +1454,6 @@ ON CONFLICT (template_release_id, storage_connection_string) DO UPDATE
 # sandbox-manager's per-sandbox cache root (`SANDBOX_CACHE_DIR` in
 # host-layout's paths); cold eviction removes `<root>/<sandbox uuid>`.
 SANDBOX_CACHE_ROOT = "/space/cache/firecracker/sandboxes"
-# sandbox-manager's database on a Kind worker, as the node container sees it.
-SANDBOX_MANAGER_DB_PATH = "/space/run/sandbox-manager/sbx-manager.db"
-# The restore watch (`block_node_traffic_when_restoring`): it polls the
-# node's row of one sandbox every 20 ms and, once it reads `restoring` in the
-# watched phase, inserts the precomputed rules; its marker file says what it
-# did. Read-only on the database.
-RESTORE_WATCH_MARKER_PREFIX = "/run/space-smoke-restore-watch-"
-RESTORE_WATCH_SCRIPT = """\
-import json, sqlite3, subprocess, sys, time
-db, sid, phase, rules, budget = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), float(sys.argv[5])
-marker = '/run/space-smoke-restore-watch-' + sid
-def mark(text):
-    with open(marker, 'w') as out:
-        out.write(text)
-mark('watching')
-deadline = time.time() + budget
-while time.time() < deadline:
-    try:
-        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=1.0)
-        row = conn.execute('SELECT state, restore_phase FROM sandboxes WHERE id = ?', (sid,)).fetchone()
-        conn.close()
-    except sqlite3.Error:
-        row = None
-    if row is not None and row[0] == 'restoring' and row[1] == phase:
-        for rule in rules:
-            subprocess.run(['iptables', '-I', *rule], check=True)
-        mark('fired %f' % time.time())
-        sys.exit(0)
-    time.sleep(0.02)
-mark('expired')
-"""
 _COLD_EVICTION_DEFAULT_ENGAGE = 0.75
 _COLD_EVICTION_DEFAULT_TARGET = 0.70
 _COLD_EVICTION_DEFAULT_MIN_IDLE_SECONDS = 25 * 60 * 60
@@ -5465,40 +5434,6 @@ class KindHarness:
                     self._docker_exec(node_name, "iptables", "-D", *rule),
                     f"unblock {path} on {node_name}",
                 )
-
-    def block_node_traffic_when_restoring(
-        self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
-    ) -> None:
-        """Cut `path` on the node the moment its sandbox-manager row of
-        `sandbox_id` reaches `restoring` in restore `phase`: a watcher in the
-        Kind node container polls the row and inserts `block_node_traffic`'s
-        own rules, so `unblock_node_traffic` removes them. It exits once it
-        has, or after `timeout`; `restore_watch` says which."""
-
-        self._require_isolated_kind("node traffic faults")
-        if phase not in ("metadata_staging", "artifact_staging", "activation"):
-            raise ValueError(f"refusing restore phase {phase!r}")
-        rules = [list(rule) for rule in self._node_traffic_rules(node_name, path)]
-        _require_ok(
-            self.executor.run(
-                [
-                    "docker", "exec", "-d", self._kind_node_container(node_name),
-                    "python3", "-c", RESTORE_WATCH_SCRIPT, SANDBOX_MANAGER_DB_PATH, _sql_uuid(sandbox_id),
-                    phase, json.dumps(rules), str(int(timeout)),
-                ],
-                timeout=30,
-            ),
-            f"start the restore watch on {node_name}",
-        )
-
-    def restore_watch(self, node_name: str, sandbox_id: str) -> str | None:
-        """What the restore watch for `sandbox_id` on the node did: `watching`,
-        `fired <unix time>` or `expired`; None when none ran."""
-
-        result = self._docker_exec(
-            node_name, "cat", f"{RESTORE_WATCH_MARKER_PREFIX}{_sql_uuid(sandbox_id)}", timeout=15
-        )
-        return result.stdout.strip() or None if result.returncode == 0 else None
 
     def _node_traffic_rules(self, node_name: str, path: str) -> list[tuple[str, ...]]:
         tag = ("-m", "comment", "--comment", f"space-smoke-{path}")
