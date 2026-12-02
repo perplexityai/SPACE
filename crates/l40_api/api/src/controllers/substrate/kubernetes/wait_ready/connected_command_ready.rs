@@ -495,7 +495,7 @@ impl KubernetesSubstrate {
     ) -> Result<RuntimeClient, ControllerError> {
         let endpoint = Self::endpoint_for_pod_ip(pod_ip, self.k8s.sandbox_proxy_port)
             .map_err(ControllerError::from)?;
-        connect_worker(endpoint).await
+        Ok(connect_worker(endpoint).await?)
     }
 
     /// [`Self::worker_client_for_pod_ip`] on the channel kept for `pod`'s
@@ -516,7 +516,7 @@ impl KubernetesSubstrate {
             .client(key, async move {
                 let endpoint =
                     Self::endpoint_for_pod_ip(pod_ip, port).map_err(ControllerError::from)?;
-                crate::controllers::substrate::connect_worker_watched(endpoint).await
+                Ok(crate::controllers::substrate::connect_worker_watched(endpoint).await?)
             })
             .await
     }
@@ -599,7 +599,9 @@ impl KubernetesSubstrate {
                 let endpoint =
                     Self::endpoint_for_pod_ip(pod_ip, port).map_err(ControllerError::from)?;
                 let Some(bound) = first_dial else {
-                    return crate::controllers::substrate::connect_worker_watched(endpoint).await;
+                    return crate::controllers::substrate::connect_worker_watched(endpoint)
+                        .await
+                        .map_err(ControllerError::from);
                 };
                 // Bounding the attempt from outside, rather than through the
                 // endpoint's connect timeout, leaves the kept channel's own
@@ -612,6 +614,7 @@ impl KubernetesSubstrate {
                     ),
                 )
                 .await
+                .map(|dial| dial.map_err(ControllerError::from))
                 .unwrap_or_else(|_| {
                     Err(ControllerError::service_unavailable(format!(
                         "node-api not reachable: no connection within {bound:?}"

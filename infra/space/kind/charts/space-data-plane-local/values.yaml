@@ -98,7 +98,7 @@ nativeFiles:
   uploadSeconds: 25
   # Then up to 135 s for its sandbox to wake (the API's blocking wait budget,
   # NODE_RPC_BLOCKING_BUDGET in
-  # crates/l40_api/substrate/core/src/node_api_client.rs).
+  # crates/l40_api/node/api/client/src/connected.rs).
   #
   # Then how long it may still take once its sandbox is awake: the largest
   # write's or read's transfer.

@@ -136,7 +136,7 @@ impl SbxManagerWarmSlotReadyProbe {
                     ProbeStepOutcome::Error,
                     connect_started_at,
                 );
-                return Err(WarmSlotProbeError::RuntimeNotReachable(err));
+                return Err(WarmSlotProbeError::RuntimeNotReachable(err.into()));
             }
         };
 

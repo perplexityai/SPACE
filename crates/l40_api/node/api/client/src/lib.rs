@@ -1,5 +1,6 @@
 pub mod activation;
 pub mod cluster;
+pub mod connected;
 pub mod node_status_freshness;
 
 pub mod proto {

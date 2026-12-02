@@ -159,7 +159,7 @@ impl KubernetesSubstrate {
                         error = %err,
                         "invalid node-api endpoint for Kubernetes sandbox suspend"
                     );
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             let mut client = match tokio::time::timeout_at(

@@ -27,7 +27,10 @@ impl From<RuntimeRpcError> for ControllerError {
     }
 }
 
-impl RuntimeClient {
+/// A runtime RPC on a [`RuntimeClient`] that re-resolves its worker through
+/// the substrate when the first attempt was never sent.
+#[allow(async_fn_in_trait)]
+pub trait RuntimeCall: Sized {
     /// Retry once only if the local transport proves the RPC was never sent.
     /// Resolution and both attempts share `deadline`. A fresh probe may change
     /// the endpoint, so mutations must retain their execution-generation fence.
@@ -35,7 +38,23 @@ impl RuntimeClient {
     /// Each replay decision counts once in `grpc.client.replay`, with the
     /// proof the first failure carried and what became of the replay; a call
     /// its caller abandons midway counts nothing.
-    pub async fn call<A, Req, T, F, Fut>(
+    async fn call<A, Req, T, F, Fut>(
+        &mut self,
+        substrate: &A,
+        sandbox_id: SandboxId,
+        deadline: Instant,
+        request: tonic::Request<Req>,
+        operation: F,
+    ) -> Result<T, RuntimeRpcError>
+    where
+        A: SubstrateAdapter + ?Sized,
+        Req: Clone,
+        F: FnMut(Self, tonic::Request<Req>) -> Fut,
+        Fut: Future<Output = Result<T, tonic::Status>>;
+}
+
+impl RuntimeCall for RuntimeClient {
+    async fn call<A, Req, T, F, Fut>(
         &mut self,
         substrate: &A,
         sandbox_id: SandboxId,
