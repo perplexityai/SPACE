@@ -143,3 +143,5 @@ impl YieldBarrier {
         }
     }
 }
+
+mod owned;
