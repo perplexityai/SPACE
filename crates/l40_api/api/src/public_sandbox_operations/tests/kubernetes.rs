@@ -2,7 +2,7 @@
 //! substrate, run against the Kubernetes substrate under the same names.
 
 use super::*;
-use crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client;
+use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
 use crate::test_support::kubernetes::{kubernetes, pod_creates, unavailable_apiserver};
 
 /// Same outcome as on direct, from a different failure. Direct finds no
@@ -125,7 +125,7 @@ async fn insert_reserved_pool_slot(
 /// progress instead of reporting the row as created.
 #[tokio::test]
 async fn admitted_create_re_execution_after_success_does_not_create_again() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db().await?;
     let org_id = seed_org(&db.pool).await?;

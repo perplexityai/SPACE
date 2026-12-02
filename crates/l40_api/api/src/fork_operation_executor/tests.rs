@@ -85,7 +85,9 @@ async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_
         panic!("new fork must own its claim");
     };
     let substrate = Substrate::from_kubernetes(
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+            db.pool.clone(),
+        ),
     );
     let executor = ForkSandboxOperationExecutor::new(
         db.pool.clone(),
@@ -235,7 +237,9 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
             .await?;
         operation.payload = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
         let substrate = Substrate::from_kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                db.pool.clone(),
+            ),
         );
         let executor = ForkSandboxOperationExecutor::new(
             db.pool.clone(),

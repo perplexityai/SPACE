@@ -8,6 +8,7 @@
 //! are seeded once, warm, and are never fed afterwards.
 
 use kube::runtime::{reflector, watcher::Event};
+use pplx_space_postgres_pool::Db;
 
 use super::execution::RecoveryJoinBackoffPolicy;
 use super::*;
@@ -74,8 +75,8 @@ impl KubernetesSubstrate {
 
 /// A substrate over `pool` and `client` whose caches hold every pod in `pods`
 /// and every node in `nodes`, warm, with [`assemble_substrate`]'s budgets.
-pub(super) fn seeded_substrate(
-    pool: PgPool,
+pub(crate) fn seeded_substrate(
+    pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
     pods: Vec<Pod>,
@@ -113,13 +114,14 @@ pub(super) fn seeded_substrate(
 /// blocking-delete budget, reflector-event wait and restore-follower poll
 /// interval are shortened, as their constants say.
 pub(super) fn assemble_substrate(
-    pool: PgPool,
+    pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
     sandbox_pod_config: SandboxPodConfigValues,
     caches: Arc<K8sCaches>,
     (pod_store, pod_indexes): (Store<SandboxPodView>, SandboxPodIndexes),
 ) -> KubernetesSubstrate {
+    let pool: Db = pool.into();
     let shutdown_token = CancellationToken::new();
     let task_tracker = TaskTracker::new();
     KubernetesSubstrate {

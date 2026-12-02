@@ -4092,7 +4092,7 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
         }),
     };
     let kubernetes = || {
-        crate::controllers::substrate::kubernetes::tests::substrate_with_inventory_caches_and_pool(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
             vec![pod.clone()],
             Vec::new(),
             fixture.db.pool.clone(),

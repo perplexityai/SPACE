@@ -3,15 +3,15 @@
 use axum::http::{Method, StatusCode};
 use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorkerConfig, start_scripted_worker};
 
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::{
     KubeLog, KubeReply, kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
 };
-use super::super::tests::{
-    insert_test_sandbox_row, node_with_network_slots, sandbox_pod_on_node,
-    substrate_with_inventory_caches_and_pool, substrate_with_store_and_client,
-    substrate_with_store_client_proxy_port_and_pod,
+use super::super::test_fixtures::{
+    node_with_network_slots, sandbox_pod_on_node, substrate_with_inventory_caches_and_pool,
+    substrate_with_store_and_client, substrate_with_store_client_proxy_port_and_pod,
     substrate_with_store_client_proxy_port_and_pods,
 };
+use super::super::tests::insert_test_sandbox_row;
 use super::*;
 use crate::controllers::substrate::{PodIdentityFence, RecordedExecution};
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};

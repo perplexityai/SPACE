@@ -1300,7 +1300,7 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox() -> TestResult {
     use crate::controllers::substrate::Substrate;
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db().await?;
     let pool = &db.pool;

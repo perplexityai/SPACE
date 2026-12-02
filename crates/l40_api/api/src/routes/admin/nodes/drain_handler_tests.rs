@@ -56,7 +56,7 @@ use super::tests::{
 use super::{DrainAction, DrainPreviewError, V2DrainPreview, V2DrainProbe, apply_drain_action};
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::Substrate;
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     node_api_pod_on_node, substrate_with_store_and_client,
     substrate_with_store_client_proxy_port_and_pods,
 };

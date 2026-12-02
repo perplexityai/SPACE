@@ -13,58 +13,24 @@ use pplx_space_sbx_mgr_client::proto as sbx;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
 use super::super::pod_ops::ExecutionHydrationOutcome;
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::{
     KubeReply, KubeRequest, kube_status, pod_path, pod_reply, requests_matching,
     scripted_kube_client, scripted_kube_client_async,
 };
-use super::super::tests::{
-    deleted_pod_kubernetes_client, insert_test_sandbox_row, node_api_pod_on_node,
-    substrate_with_store_and_client, substrate_with_store_client_proxy_port_and_pod,
+use super::super::test_fixtures::{
+    deleted_pod_kubernetes_client, node_api_pod_on_node, substrate_with_store_and_client,
+    substrate_with_store_client_proxy_port_and_pod,
 };
+use super::super::tests::insert_test_sandbox_row;
 use super::*;
-use crate::controllers::substrate::{ExecutionRoutabilityCheck, PublishedLocalArtifact, Substrate};
+use crate::controllers::substrate::kubernetes::test_fixtures::hydration_and_suspend::*;
+use crate::controllers::substrate::{PublishedLocalArtifact, Substrate};
 
 /// Long enough that a correct suspend retirement never misses it on a slow
 /// runner; the doubles answer the DELETE and the absence check immediately.
 const BLOCKING_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
 
 // ── hydrate_restored_execution ──────────────────────────────────────────────
-
-const HYDRATE_POD: &str = "space-sbx-hydrate-g2";
-
-#[derive(Debug, Clone, Copy)]
-enum HydrationPod {
-    /// The apiserver has no pod at the execution's name.
-    Absent,
-    /// A Running pod with an IP whose annotations name this execution.
-    Matching,
-    /// A Running pod with an IP whose generation annotation is a predecessor's.
-    PriorGeneration,
-    /// The apiserver rejects the read.
-    Forbidden,
-}
-
-/// A substrate whose reflector already holds a stale, settled pod at the
-/// execution's name, so only an authoritative read sees the apiserver's pod.
-fn substrate_with_stale_cached_pod(
-    pool: &PgPool,
-    client: Client,
-    sandbox_id: SandboxId,
-) -> KubernetesSubstrate {
-    substrate_with_store_client_proxy_port_and_pod(
-        pool.clone(),
-        client,
-        DEFAULT_SANDBOX_PROXY_PORT,
-        Some(sandbox_pod(
-            HYDRATE_POD,
-            "stale-cached-uid",
-            sandbox_id,
-            2,
-            "Running",
-            Some("192.0.2.50"),
-        )),
-    )
-}
 
 /// Each row: the execution state before hydration, what the apiserver holds,
 /// the outcome (`None` for an error), and the execution row afterwards as
@@ -295,74 +261,6 @@ async fn hydrate_restored_execution_does_not_hydrate_an_execution_retired_mid_re
 }
 
 // ── ensure_routable_execution ───────────────────────────────────────────────
-
-/// The routability check the wake-completion redrive and the
-/// transient-lifecycle sweeper ask through `Substrate` answers with this
-/// substrate's hydration verdict. Each row: the execution's state and pod IP
-/// before the check, what the apiserver holds, and the answer (`None` for an
-/// error).
-#[rstest::rstest]
-#[case::matching_pod_hydrates(
-    ("creating", None),
-    HydrationPod::Matching,
-    Some(ExecutionRoutabilityCheck::Hydrated)
-)]
-#[case::routable_row_needs_no_apiserver(
-    ("running", Some(UNDIALED_POD_IP)),
-    HydrationPod::Forbidden,
-    Some(ExecutionRoutabilityCheck::AlreadyRoutable)
-)]
-#[case::absent_pod_is_not_routable(
-    ("creating", None),
-    HydrationPod::Absent,
-    Some(ExecutionRoutabilityCheck::NotRoutable)
-)]
-#[case::apiserver_error_is_an_error(("creating", None), HydrationPod::Forbidden, None)]
-#[tokio::test(flavor = "current_thread")]
-async fn routability_check_answers_with_the_hydration_verdict(
-    #[case] (initial_state, initial_pod_ip): (&str, Option<&str>),
-    #[case] apiserver: HydrationPod,
-    #[case] expected: Option<ExecutionRoutabilityCheck>,
-) -> TestResult {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
-    insert_execution(
-        &db.pool,
-        sandbox_id,
-        ExecutionSeed {
-            generation: 2,
-            pod_uid: None,
-            pod_ip: initial_pod_ip,
-            state: initial_state,
-            ..ExecutionSeed::running(HYDRATE_POD, "unused")
-        },
-    )
-    .await?;
-    let (client, _log) = scripted_kube_client(move |_request| match apiserver {
-        HydrationPod::Absent => kube_status(StatusCode::NOT_FOUND, "NotFound"),
-        HydrationPod::Matching => pod_reply(&sandbox_pod(
-            HYDRATE_POD,
-            "hydrate-uid",
-            sandbox_id,
-            2,
-            "Running",
-            Some("192.0.2.9"),
-        )),
-        HydrationPod::Forbidden => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
-        HydrationPod::PriorGeneration => unreachable!("no case scripts a predecessor's pod"),
-    });
-    let substrate = Substrate::from_kubernetes(substrate_with_stale_cached_pod(
-        &db.pool, client, sandbox_id,
-    ));
-
-    let check = substrate
-        .ensure_routable_execution(sandbox_id, Duration::from_secs(5))
-        .await;
-
-    assert_eq!(check.as_ref().ok().copied(), expected, "{check:?}");
-    Ok(())
-}
 
 // ── suspend_execution ───────────────────────────────────────────────────────
 

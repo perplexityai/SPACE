@@ -841,14 +841,15 @@ async fn unscheduled_pod_backlog_refuses_before_spending_redis_bucket_token() ->
     let labels = pplx_space_sandbox_pod::SandboxPodConfigValues::default()
         .base_node_selector()
         .into_labels();
-    let ready_node = crate::controllers::substrate::kubernetes::tests::node_with_network_slots(
-        "ready-node",
-        labels,
-        Some(8),
-        None,
-        true,
-        false,
-    );
+    let ready_node =
+        crate::controllers::substrate::kubernetes::test_fixtures::node_with_network_slots(
+            "ready-node",
+            labels,
+            Some(8),
+            None,
+            true,
+            false,
+        );
     let pending: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
         "metadata": { "name": "pending-sbx", "namespace": "space" },
         "spec": { "containers": [] },
@@ -856,7 +857,7 @@ async fn unscheduled_pod_backlog_refuses_before_spending_redis_bucket_token() ->
     }))
     .expect("valid pod");
     let substrate = crate::test_support::kubernetes::kubernetes(
-        crate::controllers::substrate::kubernetes::tests::substrate_with_inventory_caches_and_pool(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
             vec![pending],
             vec![(*ready_node).clone()],
             pool,

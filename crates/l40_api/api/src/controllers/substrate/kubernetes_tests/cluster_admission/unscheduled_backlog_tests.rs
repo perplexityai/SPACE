@@ -12,51 +12,25 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::{Node, Pod};
-use kube::runtime::reflector;
-use sqlx::postgres::PgPoolOptions;
+use pplx_space_sandbox_pod::{DEFAULT_SANDBOX_PROXY_PORT, SandboxPodConfigValues};
 use tokio::time::Instant;
 
-use super::super::scripted_test_doubles::{KubeReply, query_field_selectors, scripted_kube_client};
 use super::*;
 use crate::cluster_admission::{
     ClusterActivationClass, ClusterSandboxAdmission, ClusterSandboxAdmissionConfig,
 };
 use crate::controllers::ControllerError;
-use crate::controllers::substrate::kubernetes::test_substrate::seeded_substrate;
+use crate::controllers::substrate::kubernetes::test_fixtures::seeded_substrate;
+use crate::controllers::substrate::kubernetes::test_fixtures::unscheduled_backlog::{
+    lazy_pool, substrate_with_caches,
+};
+use crate::controllers::substrate::kubernetes::test_fixtures::{
+    KubeReply, query_field_selectors, scripted_kube_client,
+};
 use crate::controllers::substrate::{
     ActivationAdmission, ActivationAdmissionClass, ActivationRejectionKind, Substrate,
     UnscheduledPodBacklog, UnscheduledPodBacklogUnknown,
 };
-
-fn lazy_pool() -> sqlx::PgPool {
-    PgPoolOptions::new()
-        .connect_lazy("postgres://unused@localhost/unused")
-        .expect("lazy pool builds without connecting")
-}
-
-fn substrate_with_caches(
-    nodes: &[Arc<Node>],
-    pods: &[Pod],
-    nodes_ready: bool,
-    pods_ready: bool,
-) -> KubernetesSubstrate {
-    let mut substrate = seeded_substrate(
-        lazy_pool(),
-        inert_kubernetes_client(),
-        DEFAULT_SANDBOX_PROXY_PORT,
-        pods.to_vec(),
-        nodes.iter().map(|node| (**node).clone()).collect(),
-    );
-    if !nodes_ready {
-        let (node_api_pods, _) = reflector::store::<Pod>();
-        let (nodes, _) = reflector::store::<Node>();
-        substrate.k8s.caches = Arc::new(K8sCaches::for_test(node_api_pods, nodes, false));
-    }
-    if !pods_ready {
-        substrate.pod_reflector_ready = ReflectorReady::new();
-    }
-    substrate
-}
 
 fn worker(name: &str, slots: Option<u64>) -> Arc<Node> {
     let labels = SandboxPodConfigValues::default()

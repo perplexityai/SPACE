@@ -7,10 +7,10 @@
 use axum::http::{Method, StatusCode};
 use pplx_space_node_api_sim::{ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker};
 
-use super::super::scripted_test_doubles::{KubeLog, kube_status, scripted_kube_client};
+use super::super::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
+use super::super::test_fixtures::{KubeLog, kube_status, scripted_kube_client};
 use super::super::tests::{
     insert_ready_full_snapshot_relative_to_lifecycle, insert_test_sandbox_row,
-    substrate_with_store_client_proxy_port_and_pod,
 };
 use super::*;
 use crate::controllers::ControllerRetryAfterCause;

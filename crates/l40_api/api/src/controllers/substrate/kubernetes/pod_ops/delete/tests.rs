@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tower::service_fn;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::tests::substrate_with_store_client_proxy_port_and_pod;
+use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
 
 fn pod_with_uid(name: &str, uid: &str) -> Pod {
     serde_json::from_value(serde_json::json!({

@@ -23,7 +23,7 @@ async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestRes
 /// retry loop, and its exhausted budget is a retryable contention 503.
 #[tokio::test(flavor = "current_thread")]
 async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
@@ -89,7 +89,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
 /// finalize deletes the row.
 #[tokio::test(flavor = "current_thread")]
 async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
@@ -237,7 +237,9 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         .expect_err("the fixture's cluster is full");
     let controller = SandboxController::with_cluster_admission(
         kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(pool.clone()),
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                pool.clone(),
+            ),
         ),
         crate::test_support::kubernetes::full_cluster_slot_check_admission(&pool),
     );
@@ -256,9 +258,10 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         }
     }
     for lifecycle in ["created", "stopped", "suspended"] {
-        let sandbox = crate::controllers::substrate::kubernetes::tests::test_sandbox_with_lifecycle(
-            lifecycle,
-        );
+        let sandbox =
+            crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
+                lifecycle,
+            );
         super::charge_implicit_activation(Some(&admission), &sandbox)
             .await
             .unwrap_or_else(|error| panic!("implicit wake from {lifecycle}: {error:?}"));
@@ -276,7 +279,9 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
     );
     let backlog_controller = SandboxController::with_cluster_admission(
         kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(pool.clone()),
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                pool.clone(),
+            ),
         ),
         crate::test_support::kubernetes::unscheduled_backlog_admission(&pool),
     );
@@ -294,9 +299,10 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         }
     }
     for lifecycle in ["created", "stopped", "suspended"] {
-        let sandbox = crate::controllers::substrate::kubernetes::tests::test_sandbox_with_lifecycle(
-            lifecycle,
-        );
+        let sandbox =
+            crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
+                lifecycle,
+            );
         super::charge_implicit_activation(Some(&backlog_admission), &sandbox)
             .await
             .unwrap_or_else(|error| panic!("backlog implicit wake from {lifecycle}: {error:?}"));
@@ -309,7 +315,7 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
 /// holding the slot until its pending member lapses.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         inert_kubernetes_client, substrate_with_store,
     };
     let Some((_node, redis_url)) = crate::client_concurrency::tests::try_redis_url().await? else {
@@ -432,7 +438,9 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
         .await?
         .expect("sandbox row exists");
     let controller = SandboxController::new(kubernetes(
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store(db.pool.clone()),
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+            db.pool.clone(),
+        ),
     ));
     let pool_db = Db::from(db.pool.clone());
     let act = |action: SandboxAction| {

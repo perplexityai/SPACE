@@ -970,7 +970,7 @@ mod stopped_restore_plan_tests {
 
     use super::*;
     use crate::controllers::sandbox::fetch_sandbox;
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         mock_kubernetes_client, substrate_with_store_and_client,
     };
     use pplx_space_db_test_fixtures::{insert_ready_worker_node, publish_ready_disk_artifact};
@@ -995,7 +995,7 @@ mod stopped_restore_plan_tests {
     /// every retry defers without minting an execution.
     #[tokio::test(flavor = "current_thread")]
     async fn stopped_start_deferred_on_a_lingering_pod_mints_no_execution() -> TestResult {
-        use crate::controllers::substrate::kubernetes::tests::{
+        use crate::controllers::substrate::kubernetes::test_fixtures::{
             running_pod_kubernetes_client_with_create_barrier,
             substrate_with_store_client_proxy_port_and_pod,
         };

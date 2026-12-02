@@ -720,7 +720,7 @@ async fn node_drain_capability_matches_set_node_schedulability() {
     ))];
     #[cfg(feature = "kubernetes")]
     substrates.push(Substrate::from_kubernetes(
-        kubernetes::tests::substrate_with_store(pool),
+        kubernetes::test_fixtures::substrate_with_store(pool),
     ));
 
     for substrate in substrates {
@@ -765,13 +765,13 @@ async fn node_addressing_names_the_field_endpoint_resolution_reads() {
     #[cfg(feature = "kubernetes")]
     {
         let mut node_api_pod =
-            kubernetes::tests::node_api_pod_on_node("space-worker-node-a", k8s_node_name);
+            kubernetes::test_fixtures::node_api_pod_on_node("space-worker-node-a", k8s_node_name);
         node_api_pod
             .status
             .as_mut()
             .expect("fixture pod has a status")
             .pod_ip = Some("192.0.2.20".to_string());
-        let substrate = kubernetes::tests::substrate_with_inventory_caches_and_pool(
+        let substrate = kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
             vec![node_api_pod],
             Vec::new(),
             pool,

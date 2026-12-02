@@ -2,7 +2,7 @@
 //! run against the Kubernetes substrate.
 
 use super::*;
-use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
 /// Twin of `postgres_failed_pooled_create_finalizes_after_claim_cleanup`,
 /// renamed because the outcome differs. On direct the claim cleanup finds no

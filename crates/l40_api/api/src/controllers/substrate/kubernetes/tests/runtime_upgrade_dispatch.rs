@@ -8,7 +8,7 @@ use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::{Pod, PodIP, PodStatus};
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     kube_status, pod_reply, scripted_kube_client,
 };
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;

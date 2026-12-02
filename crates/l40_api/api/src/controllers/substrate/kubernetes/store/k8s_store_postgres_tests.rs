@@ -20,6 +20,7 @@ use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 
 use super::*;
+use crate::controllers::substrate::kubernetes::test_fixtures::k8s_store_postgres_tests::*;
 use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
@@ -370,79 +371,6 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     ))
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-const SEED_USER_ID: Uuid = Uuid::from_u128(0x10);
-const SEED_ORG_ID: Uuid = Uuid::from_u128(0x1);
-
-/// Create `sandbox_id` unplaced as the create path does (`creating`), then
-/// move it to `lifecycle` with a post-action stamp that admits `creating`
-/// (`Resume` for `started`, `Pause`, `Stop`, and `Suspend` for `suspended`
-/// and `restoring`), which writes only the lifecycle. On Kubernetes a
-/// `started` row comes from the create's finalize and a `suspended` one
-/// from the suspend's finalize instead; production writes the `Suspend`
-/// stamp only for a Direct suspend. For `restoring`, a user restore is then
-/// claimed from `suspended` and its lease released, as a clean failure
-/// leaves it. Other lifecycles need an execution or a node, so their tests
-/// reach them on their own.
-async fn seed_sandbox(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    lifecycle: SandboxLifecycle,
-) -> TestResult {
-    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
-    pplx_space_sandbox_store::insert_unplaced(
-        pool,
-        &pplx_space_sandbox_store::SandboxCreate {
-            id: sandbox_id,
-            name: None,
-            user_id: UserId::from_uuid(SEED_USER_ID),
-            org_id: pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
-            managed_by: "k8s",
-            template: "base",
-            content_hash: "sha256:base",
-            vcpu: None,
-            memory_mib: None,
-            disk_mib: None,
-            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
-            env: &std::collections::BTreeMap::new(),
-            metadata: &std::collections::BTreeMap::new(),
-            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
-            network_policy_override_json: Some(&network_policy),
-            egress_profiles: &[],
-            activating_client_id: None,
-        },
-        false,
-        None,
-        0,
-    )
-    .await?;
-    let stamp = match lifecycle {
-        SandboxLifecycle::Creating => None,
-        SandboxLifecycle::Started => Some(ActionStamp::Resume),
-        SandboxLifecycle::Paused => Some(ActionStamp::Pause),
-        SandboxLifecycle::Stopped => Some(ActionStamp::Stop),
-        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => Some(ActionStamp::Suspend),
-        other => return Err(format!("seed_sandbox does not reach {other}").into()),
-    };
-    if let Some(stamp) = stamp
-        && !action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp).await?
-    {
-        return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
-    }
-    if lifecycle == SandboxLifecycle::Restoring {
-        let token = Uuid::now_v7();
-        pplx_space_sandbox_store::restore_lease::claim_user_restore(
-            pool, sandbox_id, 60, token, 60, None,
-        )
-        .await?
-        .ok_or("the user restore claim matched nothing")?;
-        pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-            pool, sandbox_id, token,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -10586,79 +10514,6 @@ async fn a_contended_execution_guard_answers_retryable_not_failed() -> TestResul
         .claim_started_recovery(typed)
         .await
         .expect("the same claim succeeds once the row lock is released");
-    Ok(())
-}
-
-/// A contended post-wake update must NOT be retryable, even though every rule
-/// in this PR says to classify a contended `UPDATE`.
-///
-/// It is the documented exception: by the time this statement runs the warm
-/// slot is claimed, bound and prepared and the pod is running, and `create`
-/// mints a fresh `SandboxId` per request with no idempotency key — so a 503
-/// here has the caller claim a second slot and start a second sandbox while
-/// the first stays `started` under an id they never see.
-///
-/// Asserted because nothing else protects it. The exception is carried by a
-/// comment, and a comment is exactly what a later reader "fixes" when every
-/// sibling statement around it is classified — this is the arm whose own
-/// if/else twin was already documented and which got classified anyway.
-#[tokio::test]
-async fn a_contended_post_wake_update_is_not_retryable() -> TestResult {
-    use crate::controllers::sandbox::update_and_fetch_post_wake_sandbox;
-
-    let db = pg_test_db_with_max_connections(2).await?;
-    let sandbox_id = SandboxId::new();
-    // `paused`, the lifecycle the pooled claim inserts, so the update's guard
-    // admits the row and the update waits on the held lock. A refused
-    // lifecycle is skipped on its visible version without waiting, and the
-    // update returns the CAS-miss 500 without ever reaching the lock.
-    seed_sandbox(&db.pool, sandbox_id, SandboxLifecycle::Paused).await?;
-
-    // A bounded pool so the held row lock aborts rather than blocking.
-    let bounded = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET lock_timeout = '150ms'")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&db.database_url)
-        .await?;
-
-    let mut blocker = db.pool.begin().await?;
-    row_locks::lock_lifecycle(&mut *blocker, sandbox_id)
-        .await?
-        .ok_or("the sandboxes row is missing")?;
-
-    let error = update_and_fetch_post_wake_sandbox(
-        &pplx_space_postgres_pool::Db::from(bounded.clone()),
-        sandbox_id,
-        None,
-    )
-    .await
-    .expect_err("the held row lock must abort the post-wake update");
-    assert_eq!(
-        error.status(),
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        "a retryable 503 here provisions a second sandbox: {error}"
-    );
-    assert!(
-        !error.is_lock_contention(),
-        "the contention marking would reach the surface as a retryable 503"
-    );
-    // The lock abort's own message, not the CAS miss's: the update reached
-    // the held lock.
-    assert!(
-        error
-            .to_string()
-            .starts_with("pooled sandbox post-wake update failed"),
-        "the update must reach the held row lock: {error}"
-    );
-
-    blocker.rollback().await?;
     Ok(())
 }
 

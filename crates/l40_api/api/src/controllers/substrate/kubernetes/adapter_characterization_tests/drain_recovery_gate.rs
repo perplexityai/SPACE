@@ -25,12 +25,11 @@ use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
 };
 use pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate;
 
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::{
     KubeLog, kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
 };
-use super::super::tests::{
-    insert_test_sandbox_row, substrate_with_store, substrate_with_store_and_client,
-};
+use super::super::test_fixtures::{substrate_with_store, substrate_with_store_and_client};
+use super::super::tests::insert_test_sandbox_row;
 use super::*;
 
 /// A Kubernetes worker [`node_in_drain`] registered: its node id and the
