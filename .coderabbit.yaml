@@ -78,8 +78,14 @@ reviews:
           - "coderabbit.yml"
           - ".coderabbit.config.ts"
           # Workflows hold CI's secrets and permissions, the required checks,
-          # and the workflow that dismisses CodeRabbit's stale approvals.
+          # and the workflow that dismisses CodeRabbit's stale approvals. The
+          # Kind workflows are approved on their rating: most edits there are
+          # path lists that choose when the Kind lanes run, and the "Workflow
+          # privileges need a person" check fails one that changes a trigger,
+          # a permission, a secret, an action, or what a job publishes.
           - ".github/**"
+          - "!.github/workflows/kind-ci.yml"
+          - "!.github/workflows/kind-direct-ci.yml"
           # What workflows run with publishing, deployment, or notification
           # credentials, so a defect is published or applied before a revert:
           # the scripts that publish the CI image, mirrored images, bundles
@@ -167,6 +173,14 @@ reviews:
           - "infra/space/packer/**"
           - "LICENSE"
           - "SECURITY.md"
+          # Markdown in the directories above is documentation, approved on its
+          # rating. SECURITY.md (where vulnerability reports go),
+          # docs/versioning.md (the compatibility promise the rating reads),
+          # and the command and agent files under agent plugin and skill
+          # directories stay with a person.
+          - "!.github/**/*.md"
+          - "!infra/space/**/*.md"
+          - "!proto/**/*.md"
 
   merge_risk_instructions: |
     Minimal:
@@ -590,6 +604,27 @@ reviews:
           changes with them. Dependencies between workspace crates, crates.io
           version changes, and images built from this repository pass. Pass
           otherwise. When failing, list each item with its file and line.
+
+      - name: Workflow privileges need a person
+        mode: error
+        instructions: |
+          Fail if the diff changes any of these in a file under
+          .github/workflows/:
+          - a trigger under `on:`, or its event types, branches, or tags.
+            Changes to `paths` or `paths-ignore` filters pass;
+          - `permissions`, at the workflow or the job level;
+          - `secrets`, including `secrets: inherit`, or an `environment`;
+          - a `uses:` reference to an action or a reusable workflow, or its
+            version;
+          - a step that publishes, pushes, deletes, or prunes packages,
+            container images, caches, artifacts, or releases, or a change to
+            which ones it touches (names, tags, registries, retention);
+          - a step that newly receives `GITHUB_TOKEN`, `github.token`, or a
+            secret.
+          Other workflow edits pass: path filters, matrices, timeouts, job
+          and step names, and the arguments of steps that publish nothing.
+          Pass a pull request that changes no file under .github/workflows/.
+          When failing, list each item with its file and line.
 
       - name: Public-safe content
         mode: error
