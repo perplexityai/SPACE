@@ -344,10 +344,7 @@ pub(super) async fn require_managing_org_admin(
     db: &Db,
     actor: &User,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match is_managing_org_admin(db, actor)
-        .await
-        .map_err(DbError::from)
-    {
+    match is_managing_org_admin(db, actor).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(api_error(StatusCode::FORBIDDEN, "Insufficient permissions")),
         // The rationale for this arm. Two of the three remaining private
@@ -355,9 +352,9 @@ pub(super) async fn require_managing_org_admin(
         // `templates::require_template_admin` and
         // `debug::sandbox::require_managing_org_admin`, each kept because its
         // module returns a different error type. The third,
-        // `identity::require_managing_org_admin`, has no contention arm at all
-        // and still answers 500 for every SQLSTATE; classifying it belongs
-        // with the rest of that module's typed error enum.
+        // `identity::require_managing_org_admin`, needs no arm of its own: its
+        // `?` goes through `IdentityAdminError`'s `From<DbError>`, which
+        // applies the same `ReadOnly` disposition.
         //
         // A database error here is the authz preflight's, not the handler's.
         // Contention has to be classified at this gate too, or the handler's

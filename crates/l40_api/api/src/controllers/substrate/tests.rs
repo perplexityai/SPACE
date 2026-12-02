@@ -1,5 +1,4 @@
 use super::*;
-use crate::driver_db::DriverDbContext;
 use pplx_space_node_api_client::proto::worker_api_client::WorkerApiClient;
 use pplx_space_node_api_sim::SimWorkerHarness;
 use pplx_space_node_model::{NodeManagedBy, NodeRole};
@@ -439,8 +438,10 @@ fn committed_suspend_response_downgrades_unusable_artifact_identity() {
     );
 }
 
-/// A `DbError` classifies as the `sqlx::Error` it wraps, through both
-/// methods. That the conversion back is lossless is postgres-pool's
+/// Both `DbContext` methods classify a freshly raised `sqlstate` as
+/// `expected`, the caller's own `db_context` result, so `db_context_with`
+/// cannot drift from `db_context`. That a `DbError` displays as the driver's
+/// error it wraps, and converts back to it intact, is postgres-pool's
 /// `display_and_the_conversion_back_are_the_drivers`.
 async fn assert_db_error_classifies_alike(
     db: &pplx_space_db_test_fixtures::TestDb,
@@ -468,8 +469,8 @@ async fn assert_db_error_classifies_alike(
 }
 
 /// The producer half of the substrate's contention classification: what
-/// `db_context` turns each SQLSTATE into, raised as a `sqlx::Error` and as a
-/// `DbError` wrapping one.
+/// `db_context` turns each SQLSTATE into, raised through the driver and
+/// wrapped in a `DbError`.
 ///
 /// Every `sqlx` statement in the substrate reaches this one function, so its
 /// two dispositions are asserted here rather than at each call site. The
@@ -486,10 +487,11 @@ async fn db_context_separates_a_lost_lock_race_from_a_real_failure()
     };
 
     for sqlstate in ["55P03", "40001", "40P01"] {
-        let error =
-            Err::<(), _>(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await)
-                .db_context("failed to lock the sandbox row")
-                .expect_err("the statement failed");
+        let error = Err::<(), _>(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+        ))
+        .db_context("failed to lock the sandbox row")
+        .expect_err("the statement failed");
         assert!(
             matches!(error, SubstrateError::LockContention { .. }),
             "{sqlstate} must classify as contention, got {error:?}"
@@ -501,10 +503,11 @@ async fn db_context_separates_a_lost_lock_race_from_a_real_failure()
     // slow once and is likely to be too slow again, so it is not folded in.
     // `23505` is a real conflict — retrying repeats it.
     for sqlstate in ["57014", "23505"] {
-        let error =
-            Err::<(), _>(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await)
-                .db_context("failed to lock the sandbox row")
-                .expect_err("the statement failed");
+        let error = Err::<(), _>(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+        ))
+        .db_context("failed to lock the sandbox row")
+        .expect_err("the statement failed");
         assert!(
             matches!(error, SubstrateError::Failed { .. }),
             "{sqlstate} must stay a failure, got {error:?}"

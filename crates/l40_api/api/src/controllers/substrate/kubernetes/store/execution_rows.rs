@@ -339,7 +339,7 @@ impl K8sStore {
     ) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, SubstrateError> {
         pplx_space_sandbox_store::auto_lifecycle_policy(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
             .db_context("failed to reload claimed sandbox auto lifecycle policy")?
             .ok_or_else(|| SubstrateError::NotFound {
                 message: format!("sandbox not found: {sandbox_id}"),

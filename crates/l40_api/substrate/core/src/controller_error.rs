@@ -481,7 +481,7 @@ impl ControllerError {
 /// `sqlx::Error` converts it with `DbError::from` at the call, which changes
 /// no status, message or log line: `DbError` displays as the driver's error
 /// does and classifies the same failure the same way. A substrate result that
-/// carries one takes `pplx_space_api::driver_db::DriverDbContext`.
+/// carries one converts it the same way before classifying it.
 ///
 /// The `pplx_space_api::auth::AuthLookupError` impl delegates to the
 /// [`DbError`] it wraps and answers `false` for its `MissingOrganization`
@@ -536,7 +536,7 @@ impl DbErrorLike for pplx_space_postgres_pool::DbError {
 /// all — a `tonic::Status` from a node RPC, a malformed stored id, a failed
 /// parse, an out-of-range integer.
 ///
-/// The one remaining class of `sqlx` error that still takes a plain
+/// The one remaining class of database error that still takes a plain
 /// constructor is the post-side-effect exception described below, where
 /// reporting retryable would tell the caller to provision a second sandbox or
 /// replay a completed mutation. Those are deliberate, and each says so at its
@@ -545,8 +545,8 @@ impl DbErrorLike for pplx_space_postgres_pool::DbError {
 /// That is a claim about *this* error type, not about the crate: several
 /// `/admin` and `/debug` handlers carry their own error shapes and still answer
 /// a contention SQLSTATE with a 500. Reaching for a plain constructor on an
-/// unguarded `sqlx::Error` is a call site that will report a lost lock race as
-/// permanent.
+/// unguarded database error is a call site that will report a lost lock race
+/// as permanent.
 ///
 /// Two things make that easy to do by accident, both observed while converting:
 /// a message with no `{error}` interpolation doesn't look like an error mapper

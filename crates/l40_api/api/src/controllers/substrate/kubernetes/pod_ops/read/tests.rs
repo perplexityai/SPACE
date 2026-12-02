@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{Method, StatusCode};
 use rstest::rstest;
+use sqlx::PgPool;
 use tokio::sync::Notify;
 
 use super::*;

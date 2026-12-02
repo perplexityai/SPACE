@@ -115,10 +115,7 @@ struct TemplateBaseSnapshotPolicyResponse {
 /// `support::require_managing_org_admin` for why the contention arm classifies
 /// and why it is `ReadOnly`.
 async fn require_template_admin(db: &Db, actor: &User) -> Result<(), ApiErrorResponse> {
-    match authz::is_managing_org_admin(db, actor)
-        .await
-        .map_err(DbError::from)
-    {
+    match authz::is_managing_org_admin(db, actor).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(api_error(StatusCode::FORBIDDEN, "Insufficient permissions")),
         Err(error) => {
@@ -2126,9 +2123,7 @@ async fn query_template_releases(
     db: &Db,
     actor: &User,
 ) -> Result<Vec<TemplateReleaseResponse>, ReleaseReadError> {
-    let org_ids = authz::visible_org_ids(db, actor)
-        .await
-        .map_err(DbError::from)?;
+    let org_ids = authz::visible_org_ids(db, actor).await?;
     let rows =
         pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(db, &org_ids)
             .await?

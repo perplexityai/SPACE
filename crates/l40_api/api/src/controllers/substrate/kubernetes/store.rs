@@ -1,14 +1,12 @@
 //! Postgres access for the Kubernetes substrate.
 //!
-//! Every database error here is classified through `DbContext::db_context`,
-//! or `DriverDbContext::db_context` for a result that still carries the
-//! driver's error (`super::super::substrate_db_error` either way): a
-//! contention SQLSTATE becomes a `SubstrateError::LockContention` — a 503 the
-//! public and ECW translators keep attributed to this database — and
-//! everything else stays a `SubstrateError::Failed` 500. `db_context` is the
-//! only mapper any statement here should need; a bare
-//! `SubstrateError::Failed` on a database result is a call site that will
-//! report a lost lock race as permanent.
+//! Every database error here is classified through `DbContext::db_context`
+//! (`super::super::substrate_db_error`): a contention SQLSTATE becomes a
+//! `SubstrateError::LockContention` — a 503 the public and ECW translators
+//! keep attributed to this database — and everything else stays a
+//! `SubstrateError::Failed` 500. `db_context` is the only mapper any
+//! statement here should need; a bare `SubstrateError::Failed` on a database
+//! result is a call site that will report a lost lock race as permanent.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -40,7 +38,6 @@ use crate::{controllers::sandbox::fetch_sandbox as fetch_api_sandbox, models::Sa
 use crate::controllers::substrate::{
     DbContext, PublishedLocalArtifact, SubstrateError, reject_deleting_current_local_artifact,
 };
-use crate::driver_db::DriverDbContext;
 
 mod activation_fence;
 mod environment_placement;

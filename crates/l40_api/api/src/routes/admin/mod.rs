@@ -25,7 +25,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
-use pplx_space_postgres_pool::DbError;
 
 use super::{AppState, authz, debug};
 use crate::{
@@ -445,10 +444,7 @@ async fn require_admin_auth(
         }
     };
 
-    match authz::is_managing_org_admin(&state.pool, &user)
-        .await
-        .map_err(DbError::from)
-    {
+    match authz::is_managing_org_admin(&state.pool, &user).await {
         Ok(true) => {}
         Ok(false) => {
             return PublicApiError::forbidden("Caller is not a managing organization admin")

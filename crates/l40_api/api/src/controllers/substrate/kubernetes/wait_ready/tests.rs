@@ -9,6 +9,7 @@ use pplx_space_node_api_sim::{
     ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
 };
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use super::super::pod_reflector::{PodEventSignal, PodEvents};
 use super::super::sandbox_pod_view::{SandboxPodView, SandboxPodWriter, sandbox_pod_cache};

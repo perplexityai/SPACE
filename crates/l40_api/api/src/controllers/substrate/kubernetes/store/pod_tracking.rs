@@ -211,7 +211,7 @@ impl K8sStore {
         }
         let active_exists = pplx_space_sandbox_store::k8s_executions::exists(&mut tx, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
             .db_context("failed to re-check execution absence")?;
         if active_exists {
             return Ok(false);

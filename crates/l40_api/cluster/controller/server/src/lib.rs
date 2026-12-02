@@ -147,7 +147,7 @@ pub async fn run(
     // start. The substrate is read-only infrastructure (the API server already
     // runs one per replica), so multiple instances are safe.
     tracing::info!("{SERVICE_NAME} initializing substrate");
-    let substrate = Substrate::from_env(&pool)
+    let substrate = Substrate::from_env(&pplx_space_postgres_pool::Db::from(pool.clone()))
         .await
         .map_err(RunClusterControllerError::Substrate)?;
     // A drain v2 switch the node drain can't serve fails here too, in every

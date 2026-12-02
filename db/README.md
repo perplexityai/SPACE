@@ -991,9 +991,9 @@ Inside the substrate the classification is reached through an extension trait,
 partly ergonomics — one line per call site instead of a five-line closure — but
 mostly a type check: the trait is implemented only for results that carry
 postgres-pool's `DbError` or the warm-pool store's error, and a result that
-still carries the driver's `sqlx::Error` takes api's transitional
-`DriverDbContext`, whose methods have the same names. Neither is implemented
-for a `kube` or `tonic` result, so reaching for one there does not compile, and
+still carries the driver's `sqlx::Error` converts it with `DbError::from`
+first. The trait is not implemented for a `kube` or `tonic` result, so reaching
+for it there does not compile, and
 the compiler rather than review is what keeps the classification on database
 errors. A `SubstrateError::Failed` built directly from a `sqlx::Error` or a
 `DbError` is the regression to look for. `direct.rs` keeps one hand-written

@@ -822,11 +822,10 @@ pub fn substrate_db_error(
 /// `DbError` (which store verbs, `Db` and `Tx` return) and the warm-pool
 /// store's `PoolError` (which wraps a `DbError`), so reaching for it on a
 /// `kube` or `tonic` result does not compile. The type checker, not review, is
-/// what keeps the classification on database errors. A result that still
-/// carries the driver's `sqlx::Error` takes pplx-space-api's crate-private
-/// `DriverDbContext::db_context` instead, which converts the error to a
-/// `DbError` before classifying it here; one whose message interpolates
-/// converts with `DbError::from` first and uses [`DbContext::db_context_with`].
+/// what keeps the classification on database errors. A caller holding a
+/// driver error converts it with `DbError::from` first, then uses
+/// [`DbContext::db_context`] or, when its message interpolates,
+/// [`DbContext::db_context_with`].
 pub trait DbContext<T> {
     /// Classify, prefixing `what` onto the message. Phrase `what` as the
     /// existing messages are — `"failed to load the sandbox row"` — since the
