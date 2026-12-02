@@ -122,7 +122,7 @@ async fn insert_stopped_evacuation(
 }
 
 /// The columns a stopped evacuation's claim and its rollback can touch.
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct StoppedClaimRow {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
@@ -132,18 +132,26 @@ struct StoppedClaimRow {
 }
 
 async fn claim_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<StoppedClaimRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                evacuation_restore_target,
-                restore_lease_token,
-                restore_attempt_count,
-                next_restore_attempt_at IS NOT NULL AS backoff_scheduled
-           FROM sandboxes
-          WHERE id = $1"
+    let row = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the claimed sandbox row exists")?;
+    // No by-id read verb returns the count: `node_holds::list` reports it
+    // only for rows that hold a node, and a zero as absent. The drain's
+    // retry backoff and the evacuation-restore ordering read it in their own
+    // statements.
+    let restore_attempt_count: i32 = sqlx::query_scalar(sql!(
+        "SELECT restore_attempt_count FROM sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(StoppedClaimRow {
+        lifecycle: row.lifecycle,
+        evacuation_restore_target: row.evacuation_restore_target,
+        restore_lease_token: row.restore_lease_token,
+        restore_attempt_count,
+        backoff_scheduled: row.next_restore_attempt_at.is_some(),
+    })
 }
 
 /// The evacuation claim takes exactly one `stopped` shape — the stopped

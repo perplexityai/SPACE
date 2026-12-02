@@ -145,18 +145,35 @@ async fn missing_pod_cleanup_serializes_with_unattributed_pod_uid_backfill() -> 
     let sandbox_id = SandboxId::new();
     let attempt = SandboxActivationAttemptId::new();
     insert_sandbox(pool, sandbox_id, "started").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-            sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-            active, state, activation_attempt_id, activation_attempt_expires_at,
-            activation_attempt_target_state, route_activation_id
-         ) VALUES ($1, 1, 'sandbox-pod-g1', 'space', NULL, '10.0.0.42',
-                   TRUE, 'running', $2, NOW() + INTERVAL '5 minutes', 'started', $2)"
-    ))
-    .bind(sandbox_id)
-    .bind(attempt)
-    .execute(pool)
-    .await?;
+    // The activation claims generation 1 and fences it, publishing its route;
+    // the pod then reports its IP before its UID, which makes the execution
+    // `running` with no UID for the backfill to fill.
+    k8s_executions::claim::insert_creating_claim(pool, sandbox_id, 1, "sandbox-pod-g1", "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
+    let mut claim = pool.begin().await?;
+    k8s_executions::activation_fence::claim_attempt_initializing_route(
+        &mut *claim,
+        sandbox_id,
+        1,
+        attempt,
+        SandboxTransitionTargetState::Started.as_str(),
+        300,
+    )
+    .await?
+    .ok_or("the activation claims the creating execution")?;
+    claim.commit().await?;
+    if !k8s_executions::materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        1,
+        None,
+        Some("10.0.0.42"),
+    )
+    .await?
+    {
+        return Err("the pod IP wrote no execution".into());
+    }
 
     let observed_before_backfill = store.active_execution_status(sandbox_id).await?.unwrap();
     assert!(observed_before_backfill.pod_uid.is_none());
@@ -233,21 +250,28 @@ async fn missing_pod_cleanup_serializes_with_unattributed_pod_uid_backfill() -> 
         assert_eq!(out, PodTrackingCleanup::ExecutionChanged);
     }
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, \
-         activation_attempt_expires_at = NULL, activation_attempt_target_state = NULL \
-         WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    // The activation finishes and releases its fence; then a started
+    // recovery claims the execution and fails, keeping its pod.
+    let released =
+        k8s_executions::activation_fence::release_finished_attempt(pool, sandbox_id, 1, attempt)
+            .await?;
+    if released != 1 {
+        return Err(format!("the attempt release changed {released} executions").into());
+    }
     let running = store.active_execution_status(sandbox_id).await?.unwrap();
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET state = 'recovery_failed' WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    k8s_executions::started_recovery::claim(pool, sandbox_id, 1, false, 60)
+        .await?
+        .ok_or("the started recovery claims the running execution")?;
+    k8s_executions::started_recovery::fail(
+        pool,
+        sandbox_id,
+        1,
+        "recovery_failed",
+        "recovering",
+        None,
+    )
+    .await?
+    .ok_or("the started recovery fails its execution")?;
     let uid = Some("materialized-pod-uid");
     let out = store
         .forget_missing_pod_tracking_if_unchanged(sandbox_id, &running, uid)

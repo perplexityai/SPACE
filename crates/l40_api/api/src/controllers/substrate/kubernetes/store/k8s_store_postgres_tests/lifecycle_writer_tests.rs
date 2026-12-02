@@ -20,7 +20,7 @@ use super::*;
 
 /// The Postgres `sandboxes` columns both writes move, and the state of the
 /// execution they retire.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     placement: String,
@@ -36,20 +36,27 @@ struct Row {
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT s.lifecycle, s.placement, s.active_node_id, s.target_node_id,
-                s.placement_changed_at IS NOT NULL AS placement_changed,
-                s.command_ready_pending, s.current_local_artifact_id,
-                s.current_local_artifact_kind, s.current_local_artifact_origin,
-                e.state AS execution_state, e.active AS execution_active
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1 AND e.generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row exists")?;
+    let execution = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == generation)
+        .ok_or_else(|| format!("{sandbox_id} has no execution at generation {generation}"))?;
+    Ok(Row {
+        lifecycle: sandbox.lifecycle,
+        placement: sandbox.placement,
+        active_node_id: sandbox.active_node_id,
+        target_node_id: sandbox.target_node_id,
+        placement_changed: sandbox.placement_changed_at.is_some(),
+        command_ready_pending: sandbox.command_ready_pending,
+        current_local_artifact_id: sandbox.current_local_artifact_id,
+        current_local_artifact_kind: sandbox.current_local_artifact_kind,
+        current_local_artifact_origin: sandbox.current_local_artifact_origin,
+        execution_state: execution.state,
+        execution_active: execution.active,
+    })
 }
 
 async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
@@ -318,16 +325,20 @@ async fn insert_suspend_snapshot(
     .execute(pool)
     .await?;
     let location_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (id, snapshot_id, storage_connection_string, org_id)
-         VALUES ($2, $1, 's3://space-test/missing-suspend-pod?region=us-east-1',
-                 '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(snapshot_id)
-    .bind(location_id)
-    .execute(pool)
-    .await?;
+    // The snapshot stays raw for its dated timestamp; its location goes
+    // through the snapshot store's attach, which writes the same row for a
+    // new id.
+    if !pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
+        pool,
+        location_id,
+        snapshot_id,
+        "s3://space-test/missing-suspend-pod?region=us-east-1",
+        pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+    )
+    .await?
+    {
+        return Err(format!("{snapshot_id}: the location attached nothing").into());
+    }
     // The snapshot store's detach: it unlinks the location and stamps it
     // orphaned in one statement, as every orphaning writer does.
     if seed.detached
