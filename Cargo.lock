@@ -6816,7 +6816,6 @@ dependencies = [
  "jiff",
  "libc",
  "lru 0.18.4",
- "metrics",
  "nix 0.31.3",
  "parking_lot",
  "pplx-space-accounts",
@@ -6835,6 +6834,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
+ "pplx-space-net-gateway-reserved-dns",
  "pplx-space-network-roles",
  "pplx-space-node-model",
  "pplx-space-observability",
@@ -6930,6 +6930,27 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "pplx-space-net-gateway-reserved-dns"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "hickory-resolver",
+ "metrics",
+ "parking_lot",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-observability",
+ "pplx-space-transparent-proxy-socket",
+ "rcgen",
+ "rustls",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

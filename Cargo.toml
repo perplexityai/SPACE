@@ -108,6 +108,7 @@ members = [
     "crates/l40_api/net/gateway/client",
     "crates/l20_domain/net/gateway/protocol",
     "crates/l40_api/net/gateway/server",
+    "crates/l40_api/net/gateway/reserved/dns",
     "crates/l40_api/build/mgr/engine",
     "crates/l40_api/build/mgr/client",
     "crates/l40_api/build/mgr/server",
@@ -492,6 +493,7 @@ pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
 pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }
 pplx-space-net-gateway = { path = "crates/l40_api/net/gateway/server" }
+pplx-space-net-gateway-reserved-dns = { path = "crates/l40_api/net/gateway/reserved/dns" }
 pplx-space-net-gateway-client = { path = "crates/l40_api/net/gateway/client" }
 pplx-space-net-gateway-protocol = { path = "crates/l20_domain/net/gateway/protocol" }
 pplx-space-node-api-client = { path = "crates/l40_api/node/api/client" }

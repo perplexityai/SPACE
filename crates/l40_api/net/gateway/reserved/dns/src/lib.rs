@@ -27,16 +27,20 @@ mod metrics;
 mod recovery;
 mod upstream;
 
-use crate::egress::allows_dns_query as domain_is_allowed;
 use inflight::{InflightLookups, LookupRole};
 use recovery::RecoveringResolver;
 
-pub(crate) const MAX_DNS_MESSAGE_BYTES: usize = 4 * 1024;
+/// The largest DNS message the core decodes or encodes. A reply that would
+/// exceed it is returned empty.
+pub const MAX_DNS_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_INPUT_RECORDS: usize = 64;
 const MAX_RESPONSE_RECORDS: usize = 64;
 const MAX_CNAME_HOPS: usize = 8;
-const MAX_CONCURRENT_LOOKUPS: usize =
-    crate::resource_budget::MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER;
+/// Upstream lookups each reserved resolver runs at once. The gateway sizes its
+/// per-resolver reserved-DNS datagram admission, and the file-descriptor
+/// budget it checks at compile time, from this value
+/// (`resource_budget::MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER`).
+pub const MAX_CONCURRENT_LOOKUPS: usize = 64;
 const MAX_POSITIVE_TTL: u32 = 300;
 const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -60,7 +64,8 @@ pub enum ReservedResolver {
 }
 
 impl ReservedResolver {
-    pub(crate) fn as_str(self) -> &'static str {
+    /// The `resolver` metric tag value.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Cloudflare => "cloudflare",
             Self::Google => "google",
@@ -79,20 +84,21 @@ impl ReservedResolver {
 /// One admission semaphore per reserved resolver, so a stalled upstream can
 /// only exhaust its own slots and guests can still fall back to the other.
 #[derive(Clone, Debug)]
-pub(crate) struct ResolverSlots {
+pub struct ResolverSlots {
     cloudflare: Arc<Semaphore>,
     google: Arc<Semaphore>,
 }
 
 impl ResolverSlots {
-    pub(crate) fn new(capacity: usize) -> Self {
+    /// Each resolver gets its own `capacity` permits.
+    pub fn new(capacity: usize) -> Self {
         Self {
             cloudflare: Arc::new(Semaphore::new(capacity)),
             google: Arc::new(Semaphore::new(capacity)),
         }
     }
 
-    pub(crate) fn get(&self, resolver: ReservedResolver) -> &Arc<Semaphore> {
+    pub fn get(&self, resolver: ReservedResolver) -> &Arc<Semaphore> {
         match resolver {
             ReservedResolver::Cloudflare => &self.cloudflare,
             ReservedResolver::Google => &self.google,
@@ -113,6 +119,7 @@ pub struct ReservedDnsCore {
     lookup_slots: ResolverSlots,
     /// Concurrent identical questions share one upstream lookup.
     inflight: Arc<InflightLookups>,
+    domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
 }
 
 impl fmt::Debug for ReservedDnsCore {
@@ -122,21 +129,31 @@ impl fmt::Debug for ReservedDnsCore {
 }
 
 impl ReservedDnsCore {
-    pub fn new() -> Result<Self, BuildReservedDnsCoreError> {
+    /// `domain_is_allowed` decides whether the admitted policy lets a guest
+    /// query a domain. A query it refuses is answered REFUSED without a lookup.
+    pub fn new(
+        domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
+    ) -> Result<Self, BuildReservedDnsCoreError> {
         let lookup_slots = ResolverSlots::new(MAX_CONCURRENT_LOOKUPS);
         Ok(Self {
             resolver: Arc::new(HickoryResolverSet::new(&lookup_slots)?),
             lookup_slots,
             inflight: Arc::default(),
+            domain_is_allowed,
         })
     }
 
-    #[cfg(test)]
-    fn with_resolver(resolver: Arc<dyn ResolverBackend>, lookup_capacity: usize) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    fn with_resolver(
+        resolver: Arc<dyn ResolverBackend>,
+        lookup_capacity: usize,
+        domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
+    ) -> Self {
         Self {
             resolver,
             lookup_slots: ResolverSlots::new(lookup_capacity),
             inflight: Arc::default(),
+            domain_is_allowed,
         }
     }
 
@@ -218,7 +235,7 @@ impl ReservedDnsCore {
             let request = request
                 .as_ref()
                 .map_err(|failure| ResolutionFailure::InvalidRequest(failure.code))?;
-            if !domain_is_allowed(admitted_policy, &request.domain) {
+            if !(self.domain_is_allowed)(admitted_policy, &request.domain) {
                 return Err(ResolutionFailure::Refused);
             }
             match request.question.query_type {
@@ -578,7 +595,7 @@ impl GatewayRuntimeProvider {
     fn marked(lookup_slots: Arc<Semaphore>) -> Self {
         Self {
             handle: TokioHandle::default(),
-            outbound_mark: Some(pplx_space_net_gateway_client::OUTBOUND_MARK),
+            outbound_mark: Some(pplx_space_net_common::proxy::OUTBOUND_MARK),
             lookup_slots,
         }
     }
@@ -626,7 +643,7 @@ impl RuntimeProvider for GatewayRuntimeProvider {
         Box::pin(async move {
             let socket = UdpSocket::bind(local_addr).await?;
             if let Some(mark) = outbound_mark {
-                crate::orig_dst::set_so_mark(&socket, mark)?;
+                pplx_space_transparent_proxy_socket::set_so_mark(&socket, mark)?;
             }
             Ok(socket)
         })
@@ -639,7 +656,7 @@ fn tcp_socket(server_addr: SocketAddr, outbound_mark: Option<u32>) -> io::Result
         SocketAddr::V6(_) => TcpSocket::new_v6(),
     }?;
     apply_outbound_mark(socket, outbound_mark, |socket, mark| {
-        crate::orig_dst::set_so_mark(socket, mark)
+        pplx_space_transparent_proxy_socket::set_so_mark(socket, mark)
     })
 }
 
@@ -807,7 +824,8 @@ fn response_message(request: &GuestRequest, code: ResponseCode) -> Message {
 
 #[cfg(test)]
 mod recovery_tests;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

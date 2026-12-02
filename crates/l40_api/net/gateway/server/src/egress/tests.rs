@@ -98,3 +98,88 @@ fn v1_explicit_deny_precedes_an_overlapping_allow() {
         }
     );
 }
+
+// --- allows_dns_query: the reserved-DNS domain rule -------------------
+
+#[test]
+fn allows_dns_query_applies_domain_deny_then_domain_allow_then_default() {
+    use pplx_space_net_common::{EgressDefaultAction, EgressDestinationV1, EgressPolicyV1};
+
+    fn policy(
+        default_action: EgressDefaultAction,
+        allow: Vec<EgressDestinationV1>,
+        deny: Vec<EgressDestinationV1>,
+    ) -> NetworkPolicyV1 {
+        NetworkPolicyV1 {
+            version: Default::default(),
+            tls_interception: Default::default(),
+            tls_interception_exemptions: Vec::new(),
+            network_credential_rules: vec![],
+            egress: EgressPolicyV1::new(default_action, allow, deny).unwrap(),
+        }
+    }
+    fn domain(name: &str) -> EgressDestinationV1 {
+        EgressDestinationV1::Domain(name.parse().unwrap())
+    }
+    let allowed_and_resolver = policy(
+        EgressDefaultAction::Deny,
+        vec![
+            EgressDestinationV1::Ip("1.1.1.1".parse().unwrap()),
+            domain("allowed.example"),
+        ],
+        vec![],
+    );
+    let address_deny_only = policy(
+        EgressDefaultAction::Allow,
+        vec![],
+        vec![EgressDestinationV1::Cidr("192.0.2.0/24".parse().unwrap())],
+    );
+    let domain_deny = policy(
+        EgressDefaultAction::Allow,
+        vec![],
+        vec![domain("denied.example")],
+    );
+    let overlapping = policy(
+        EgressDefaultAction::Deny,
+        vec![domain("denied.example")],
+        vec![domain("denied.example")],
+    );
+
+    for (case, policy, name, expected) in [
+        ("default allow", &v1_allow_all(), "allowed.example", true),
+        ("default deny", &v1_deny_all(), "allowed.example", false),
+        (
+            "domain allow",
+            &allowed_and_resolver,
+            "allowed.example",
+            true,
+        ),
+        (
+            "no matching allow",
+            &allowed_and_resolver,
+            "denied.example",
+            false,
+        ),
+        (
+            "address deny only",
+            &address_deny_only,
+            "allowed.example",
+            true,
+        ),
+        (
+            "domain deny over default allow",
+            &domain_deny,
+            "denied.example",
+            false,
+        ),
+        (
+            "domain deny over domain allow",
+            &overlapping,
+            "denied.example",
+            false,
+        ),
+    ] {
+        let name = name.parse::<DomainName>().unwrap();
+        assert_eq!(allows_dns_query(policy, &name), expected, "{case}");
+    }
+}

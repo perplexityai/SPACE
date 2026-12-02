@@ -270,7 +270,8 @@ pub async fn run(
     );
 
     let stats = Arc::new(ProxyStats::new());
-    let reserved_dns = ReservedDnsCore::new().map_err(RunNetGatewayError::ReservedDns)?;
+    let reserved_dns = ReservedDnsCore::new(crate::egress::allows_dns_query)
+        .map_err(RunNetGatewayError::ReservedDns)?;
     let network_state = if config.initial_policy_state == InitialPolicyState::NoIdentity {
         in_startup(startup.as_ref(), || {
             emit_sandbox_event(
