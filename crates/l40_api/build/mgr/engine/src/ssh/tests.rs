@@ -5,7 +5,7 @@ use super::*;
 fn session() -> SshSession {
     SshSession {
         host: "192.0.2.1".to_string(),
-        ns: "sns-test".to_string(),
+        netns: "/var/run/netns/sns-test".to_string(),
         key_path: "/root/.ssh/sandbox_ed25519".to_string(),
     }
 }
@@ -141,7 +141,11 @@ fn copy_stream_preserves_links_without_reading_their_targets() {
         if let Ok(key_path) = std::env::var("SPACE_COPY_SSH_SMOKE_KEY") {
             let session = SshSession {
                 host: "127.0.0.1".into(),
-                ns: std::env::var("SPACE_COPY_SSH_SMOKE_NETNS").expect("isolated SSH namespace"),
+                netns: format!(
+                    "{}/{}",
+                    paths::HOST_NETNS_DIR,
+                    std::env::var("SPACE_COPY_SSH_SMOKE_NETNS").expect("isolated SSH namespace")
+                ),
                 key_path,
             };
             if source == &tree {
@@ -265,7 +269,11 @@ fn command_execution_preserves_shell_environment() {
         .ok()
         .map(|key_path| SshSession {
             host: "127.0.0.1".into(),
-            ns: std::env::var("SPACE_BUILD_SSH_SMOKE_NETNS").expect("isolated SSH namespace"),
+            netns: format!(
+                "{}/{}",
+                paths::HOST_NETNS_DIR,
+                std::env::var("SPACE_BUILD_SSH_SMOKE_NETNS").expect("isolated SSH namespace")
+            ),
             key_path,
         });
     let cases = [

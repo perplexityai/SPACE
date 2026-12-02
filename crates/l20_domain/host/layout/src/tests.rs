@@ -122,3 +122,20 @@ fn identities_are_generated_from_node_contract() {
         "space-nodeclients"
     );
 }
+
+// Catches build-manager or space-ssh entering a sandbox namespace anywhere but
+// where node-manager's setting keeps it.
+#[test]
+fn a_sandbox_netns_path_follows_the_setting() {
+    let path = |dir| paths::sandbox_netns_path(dir, "sns-000001");
+    for unset in [None, Some(""), Some(" ")] {
+        assert_eq!(path(unset).as_deref(), Some("/var/run/netns/sns-000001"));
+    }
+    assert_eq!(
+        path(Some("/run/space-netns")).as_deref(),
+        Some("/run/space-netns/sns-000001")
+    );
+    for refused in ["run/space-netns", "/run/space-netns/", "/run/./space-netns"] {
+        assert_eq!(path(Some(refused)), None, "{refused}");
+    }
+}

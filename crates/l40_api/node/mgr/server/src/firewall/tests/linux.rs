@@ -9,7 +9,7 @@ const VPEER_IP: &str = "10.12.0.1";
 
 fn sandbox_table(namespace: &TestNamespace) -> serde_json::Value {
     let output = nft_output(
-        Some(namespace.name()),
+        Some(crate::net::host_netns(namespace.name())),
         &["-j", "list", "table", "ip", SANDBOX_TABLE],
     )
     .unwrap();
@@ -30,21 +30,24 @@ fn reinstall_over_a_leftover_sandbox_table_fails_whole() {
         crate::net::GUEST_IP,
         super::packaged_pre_tproxy_guardrails_policy(),
     );
-    apply_nft_json(&rules, Some(ns)).unwrap();
+    apply_nft_json(&rules, Some(crate::net::host_netns(ns))).unwrap();
     let installed = sandbox_table(&namespace);
 
     // As after a teardown that failed to delete the table: appending would
     // duplicate every rule, so the transaction is refused and nothing changes.
-    let error = apply_nft_json(&rules, Some(ns)).unwrap_err();
+    let error = apply_nft_json(&rules, Some(crate::net::host_netns(ns))).unwrap_err();
     assert!(matches!(error, FirewallError::Apply { .. }), "{error}");
     assert_eq!(sandbox_table(&namespace), installed);
 }
 
 fn has_table(namespace: &TestNamespace, family: &str, name: &str) -> bool {
-    nft_output(Some(namespace.name()), &["list", "table", family, name])
-        .unwrap()
-        .status
-        .success()
+    nft_output(
+        Some(crate::net::host_netns(namespace.name())),
+        &["list", "table", family, name],
+    )
+    .unwrap()
+    .status
+    .success()
 }
 
 // The in-place slot reset removes the firewall-rules table with the other
@@ -57,7 +60,7 @@ fn scrub_removes_every_owned_table_including_firewall_rules() {
         return;
     }
     let namespace = TestNamespace::create();
-    let ns = Some(namespace.name());
+    let ns = Some(crate::net::host_netns(namespace.name()));
     apply_nft_json(
         &namespace_rules_json(
             VPEER,

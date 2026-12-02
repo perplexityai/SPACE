@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{FirewallError, FirewallResult, SPACE_TABLE, nft_output};
+use crate::net::host_netns;
 
 const CAPACITY: usize = 8;
 const MAX_RULE_BYTES: usize = 64 * 1024;
@@ -59,9 +60,12 @@ fn remember(entries: &mut Vec<Entry>, entry: Entry) {
 
 impl Evidence {
     pub(super) fn open(namespace: Option<&str>, interface: &str) -> FirewallResult<Self> {
-        let path = namespace
-            .map(|name| format!("/run/netns/{name}"))
-            .unwrap_or_else(|| "/proc/thread-self/ns/net".into());
+        let path = match namespace {
+            Some(name) => {
+                pplx_space_netns::netns_path(host_netns(name)).map_err(FirewallError::Exec)?
+            }
+            None => "/proc/thread-self/ns/net".into(),
+        };
         Ok(Self {
             file: File::open(&path).map_err(FirewallError::Exec)?,
             path,
@@ -93,7 +97,7 @@ impl Evidence {
             return Ok(false);
         };
         let actual = nft_output(
-            self.namespace.as_deref(),
+            self.namespace.as_deref().map(host_netns),
             &["list", "table", "inet", SPACE_TABLE],
         )
         .map_err(FirewallError::Exec)?;
@@ -111,7 +115,7 @@ impl Evidence {
 
     pub(super) fn remember(self) -> FirewallResult<()> {
         let output = nft_output(
-            self.namespace.as_deref(),
+            self.namespace.as_deref().map(host_netns),
             &["list", "table", "inet", SPACE_TABLE],
         )
         .map_err(FirewallError::Exec)?;

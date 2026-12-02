@@ -66,13 +66,12 @@ pub(super) fn contain_namespace(namespace: &str) -> Result<bool, PoolOpenError> 
     if !net::ns_exists(namespace) {
         return Ok(false);
     }
-    let tap_exists =
-        net::try_link_exists_in(net::TAP_DEVICE, Some(namespace)).map_err(|source| {
-            PoolOpenError::ExistingTapProbe {
-                namespace: namespace.into(),
-                source,
-            }
-        })?;
+    let tap_exists = net::try_ns_link_exists(namespace, net::TAP_DEVICE).map_err(|source| {
+        PoolOpenError::ExistingTapProbe {
+            namespace: namespace.into(),
+            source,
+        }
+    })?;
     if !tap_exists {
         return Ok(false);
     }

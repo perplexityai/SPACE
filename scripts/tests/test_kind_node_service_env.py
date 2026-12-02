@@ -9,7 +9,8 @@ the services that transfer objects, exchange their credentials by default).
 The volume-manager budget check covers numeric formatting: zero stays zero
 and YAML numbers must not become exponent notation. Node-manager's
 network-slot count is unset by default, so the binary's default is the only
-one, and renders exactly as set.
+one, and renders exactly as set. The sandbox network namespace directory
+reaches node-manager, build-manager and the debug shell only when set.
 """
 
 import subprocess
@@ -148,3 +149,43 @@ def test_node_manager_renders_a_set_network_slot_count_exactly(value):
         values = Path(directory) / "values.yaml"
         values.write_text(f"networkPoolMaxSlots: {value}\n")
         assert _node_manager_max_slots("-f", str(values)) == value
+
+
+SANDBOX_NETNS_DIR = "SPACE_NODEMGR_SANDBOX_NETNS_DIR"
+
+
+def _sandbox_netns(chart: str, *extra: str) -> list[tuple]:
+    """Per container naming the directory: its setting, mount propagation and hostPath."""
+    found = []
+    for document in render(KIND_DIR / f"charts/{chart}", "space", *extra):
+        spec = document.get("spec", {}).get("template", {}).get("spec", {})
+        volumes = {volume["name"]: volume for volume in spec.get("volumes", [])}
+        for container in spec.get("containers", []):
+            env = {entry["name"]: entry.get("value") for entry in container.get("env", [])}
+            mounts = [m for m in container.get("volumeMounts", []) if m["name"] == "sandbox-netns"]
+            if SANDBOX_NETNS_DIR not in env and not mounts:
+                continue
+            host = volumes.get("sandbox-netns", {}).get("hostPath", {})
+            for mount in mounts:
+                assert (mount["mountPath"], host.get("type")) == (host.get("path"), "DirectoryOrCreate")
+            propagation = [mount["mountPropagation"] for mount in mounts]
+            found.append((env.get(SANDBOX_NETNS_DIR), propagation, host.get("path")))
+    return found
+
+
+@pytest.mark.parametrize(
+    ("chart", "extra", "propagation"),
+    [
+        ("space-node-manager-local", [], "Bidirectional"),
+        ("space-build-manager-local", ["--set", "node.role=builder"], "HostToContainer"),
+        ("space-node-debug", [], "HostToContainer"),
+    ],
+)
+def test_the_sandbox_netns_dir_renders_only_when_set(chart, extra, propagation):
+    # Unset keeps every pod on /var/run/netns alone; set, node-manager's binds
+    # must reach the node and the others must see them.
+    assert _sandbox_netns(chart, *extra) == []
+    rendered = _sandbox_netns(chart, *extra, "--set", "sandboxNetnsDir=/run/space-netns")
+    assert rendered == [("/run/space-netns", [propagation], "/run/space-netns")]
+    with pytest.raises(subprocess.CalledProcessError):
+        render(KIND_DIR / f"charts/{chart}", "space", *extra, "--set", "sandboxNetnsDir=run/space-netns")

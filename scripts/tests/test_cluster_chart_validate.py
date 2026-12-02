@@ -161,6 +161,19 @@ def test_component_switch_change_is_refused(release: str, switch: str, value: bo
     _assert_refused(release, _with((switch, "enabled"), value), f"{switch}.enabled")
 
 
+@pytest.mark.parametrize(
+    ("release", "chart"),
+    [
+        ("space", "space-node-manager-local"),
+        ("space-builder", "space-node-manager-local"),
+        ("space-builder", "space-build-manager-local"),
+    ],
+)
+def test_sandbox_netns_dir_is_refused(release: str, chart: str) -> None:
+    # Kind-only for now: refused here as drain v2 is.
+    _assert_refused(release, _with((chart, "sandboxNetnsDir"), "/run/space-netns"), f"{chart}.sandboxNetnsDir")
+
+
 def test_mode_off_needs_no_telemetry_identity() -> None:
     values = copy.deepcopy(EXAMPLE)
     del values["global"]["observability"]["environment"]

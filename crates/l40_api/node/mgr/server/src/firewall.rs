@@ -19,7 +19,7 @@ pub mod rules;
 pub(crate) use tests::packaged_pre_tproxy_guardrails_policy as packaged_pre_tproxy_guardrails_policy_for_test;
 
 use crate::metrics::node_manager::GuestUdp443Action;
-use crate::net::{SANDBOX_SUBNET, SANDBOX_SUBNET_PREFIX_LEN};
+use crate::net::{Netns, SANDBOX_SUBNET, SANDBOX_SUBNET_PREFIX_LEN, host_netns, sandbox_netns};
 use pplx_space_net_common::PLATFORM_EGRESS_HARD_DENY_CIDRS;
 
 const SPACE_TABLE: &str = "space";
@@ -82,13 +82,18 @@ add rule netdev {SANDBOX_L2_TABLE} ingress meta protocol {{ 0x0800, 0x0806 }} me
 /// sandbox namespace. Flushing the owned chain prevents duplicate rules on
 /// node-manager restart and resets only this policy's kernel counters.
 pub fn ensure_guest_l2_ingress_policy(ns: &str) -> Result<(), FirewallValidationError> {
-    apply_nft_script(&guest_l2_ingress_policy_script(), Some(ns))?;
-    let chain =
-        nft_chain_json(Some(ns), "netdev", SANDBOX_L2_TABLE, "ingress")?.ok_or_else(|| {
-            FirewallValidationError::Missing(
-                "guest L2 ingress chain is missing after apply".to_string(),
-            )
-        })?;
+    apply_nft_script(&guest_l2_ingress_policy_script(), Some(sandbox_netns(ns)))?;
+    let chain = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "netdev",
+        SANDBOX_L2_TABLE,
+        "ingress",
+    )?
+    .ok_or_else(|| {
+        FirewallValidationError::Missing(
+            "guest L2 ingress chain is missing after apply".to_string(),
+        )
+    })?;
     validate_guest_l2_ingress_chain(&chain)?;
     validate_guest_l2_ingress_binding(ns)
 }
@@ -193,7 +198,7 @@ pub fn ensure_host_table(host_iface: &str, host_ns: Option<&str>) -> FirewallRes
     "type": "filter", "hook": "output", "prio": 0 }} }} }}
 ] }}"#
     );
-    apply_nft_json(&setup, host_ns)?;
+    apply_nft_json(&setup, host_ns.map(host_netns))?;
 
     // Step 2: Flush + re-add MASQUERADE + wildcard FORWARD rules (idempotent refresh)
     let host_guardrail_rules =
@@ -249,7 +254,7 @@ pub fn ensure_host_table(host_iface: &str, host_ns: Option<&str>) -> FirewallRes
     ] }} }} }}
 ] }}"#
     );
-    apply_nft_json(&rules, host_ns)?;
+    apply_nft_json(&rules, host_ns.map(host_netns))?;
     evidence.remember()
 }
 
@@ -267,10 +272,10 @@ pub fn setup_namespace_rules(
     let pre_tproxy_guardrail_rules = load_pre_tproxy_guardrail_rules()?;
     // Guest L2 filtering first, so the TAP drops VLAN frames before the
     // namespace's routing and NAT rules exist.
-    apply_nft_script(&guest_l2_ingress_policy_script(), Some(ns))?;
+    apply_nft_script(&guest_l2_ingress_policy_script(), Some(sandbox_netns(ns)))?;
     apply_nft_json(
         &namespace_rules_json(vpeer, vpeer_ip, guest_ip, &pre_tproxy_guardrail_rules),
-        Some(ns),
+        Some(sandbox_netns(ns)),
     )?;
     ensure_namespace_forward_drop_rules(ns, vpeer)
 }
@@ -350,14 +355,19 @@ fn namespace_rules_json(
 /// exception precedes source validation so a stale lease can receive a NAK.
 /// All other traffic retains the normal anti-spoofing policy.
 pub(crate) fn ensure_guest_dhcp_bootstrap(ns: &str) -> FirewallResult<()> {
-    let chain = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?;
+    let chain = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "ip",
+        SANDBOX_TABLE,
+        PRE_TPROXY_GUARDRAILS_CHAIN,
+    )?;
     let updates = guest_dhcp_bootstrap_updates(chain.as_ref())?;
     if updates.is_empty() {
         return Ok(());
     }
     apply_nft_json(
         &serde_json::json!({"nftables": updates}).to_string(),
-        Some(ns),
+        Some(sandbox_netns(ns)),
     )
 }
 
@@ -442,6 +452,11 @@ fn guest_dhcp_bootstrap_rule() -> serde_json::Value {
 }
 
 fn load_pre_tproxy_guardrail_rules() -> FirewallResult<String> {
+    // Tests install the repository's policy, never one a host happens to have.
+    if cfg!(test) {
+        #[cfg(test)]
+        return Ok(packaged_pre_tproxy_guardrails_policy_for_test().to_owned());
+    }
     let policy = fs::read_to_string(PRE_TPROXY_GUARDRAILS_POLICY_PATH).map_err(|source| {
         FirewallError::ReadPreTproxyPolicy {
             path: PRE_TPROXY_GUARDRAILS_POLICY_PATH,
@@ -500,17 +515,26 @@ fn platform_guardrail_drop_rules_json(
 
 /// Delete the per-namespace "sandbox" table.
 pub fn teardown_namespace_rules(ns: &str) {
-    if let Err(error) = nft_status(Some(ns), &["delete", "table", "ip", SANDBOX_TABLE]) {
+    if let Err(error) = nft_status(
+        Some(sandbox_netns(ns)),
+        &["delete", "table", "ip", SANDBOX_TABLE],
+    ) {
         tracing::debug!(ns, %error, "sandbox nft table cleanup failed");
     }
-    if let Err(error) = nft_status(Some(ns), &["delete", "table", "netdev", SANDBOX_L2_TABLE]) {
+    if let Err(error) = nft_status(
+        Some(sandbox_netns(ns)),
+        &["delete", "table", "netdev", SANDBOX_L2_TABLE],
+    ) {
         tracing::debug!(ns, %error, "sandbox L2 nft table cleanup failed");
     }
 }
 
 /// Delete the per-namespace net-gateway TPROXY table.
 pub fn teardown_proxy_rules(ns: &str) {
-    if let Err(error) = nft_status(Some(ns), &["delete", "table", "ip", PROXY_TABLE]) {
+    if let Err(error) = nft_status(
+        Some(sandbox_netns(ns)),
+        &["delete", "table", "ip", PROXY_TABLE],
+    ) {
         tracing::debug!(ns, %error, "proxy nft table cleanup failed");
     }
 }
@@ -530,7 +554,10 @@ pub fn scrub_namespace_tables(ns: &str) -> FirewallResult<()> {
 
 /// Check if the "space" table has wildcard forward rules — in a specific namespace, or root if None.
 pub fn has_forward_rule_in(pattern: &str, ns: Option<&str>) -> bool {
-    let output = nft_output(ns, &["list", "chain", "inet", SPACE_TABLE, "forward"]);
+    let output = nft_output(
+        ns.map(host_netns),
+        &["list", "chain", "inet", SPACE_TABLE, "forward"],
+    );
     output
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(pattern))
         .unwrap_or(false)
@@ -543,7 +570,7 @@ pub fn ns_has_snat(ns: &str) -> bool {
 
 pub fn try_ns_has_snat(ns: &str) -> Result<bool, FirewallError> {
     Ok(
-        nft_chain_output(Some(ns), "ip", SANDBOX_TABLE, "postrouting")?
+        nft_chain_output(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "postrouting")?
             .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("snat")),
     )
 }
@@ -555,7 +582,7 @@ pub fn ns_has_dnat(ns: &str) -> bool {
 
 pub fn try_ns_has_dnat(ns: &str) -> Result<bool, FirewallError> {
     Ok(
-        nft_chain_output(Some(ns), "ip", SANDBOX_TABLE, "prerouting")?
+        nft_chain_output(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "prerouting")?
             .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("dnat")),
     )
 }
@@ -591,7 +618,10 @@ pub fn setup_netgtw_tproxy_rules(
     dhcp: bool,
 ) -> FirewallResult<()> {
     ensure_namespace_forward_drop_rules(ns, vpeer)?;
-    apply_nft_json(&netgtw_tproxy_rules_json(uid, dhcp), Some(ns))
+    apply_nft_json(
+        &netgtw_tproxy_rules_json(uid, dhcp),
+        Some(sandbox_netns(ns)),
+    )
 }
 
 fn netgtw_tproxy_rules_json(uid: u32, dhcp: bool) -> String {
@@ -694,13 +724,23 @@ fn netgtw_tproxy_rules_json(uid: u32, dhcp: bool) -> String {
 }
 
 pub(crate) fn guest_udp443_packets(ns: &str) -> FirewallResult<Option<(u64, GuestUdp443Action)>> {
-    let chain = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?;
+    let chain = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "ip",
+        SANDBOX_TABLE,
+        PRE_TPROXY_GUARDRAILS_CHAIN,
+    )?;
     Ok(udp443_counter(chain.as_ref()))
 }
 
 pub(crate) fn guest_vlan_packets(ns: &str) -> FirewallResult<u64> {
-    let chain = nft_chain_json(Some(ns), "netdev", SANDBOX_L2_TABLE, "ingress")?
-        .ok_or(FirewallError::GuestL2IngressMissing)?;
+    let chain = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "netdev",
+        SANDBOX_L2_TABLE,
+        "ingress",
+    )?
+    .ok_or(FirewallError::GuestL2IngressMissing)?;
     Ok(guest_vlan_counter(Some(&chain)))
 }
 
@@ -736,7 +776,7 @@ fn udp443_counter(chain: Option<&serde_json::Value>) -> Option<(u64, GuestUdp443
 }
 
 fn nft_chain_json(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     family: &str,
     table: &str,
     chain: &str,
@@ -750,7 +790,7 @@ fn nft_chain_json(
 }
 
 fn nft_chain_output(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     family: &str,
     table: &str,
     chain: &str,
@@ -759,7 +799,7 @@ fn nft_chain_output(
 }
 
 fn nft_chain_output_with_args(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     family: &str,
     table: &str,
     chain: &str,
@@ -797,8 +837,8 @@ pub fn validate_namespace_firewall_config(
     vpeer: &str,
     guest_ip: &str,
 ) -> Result<(), FirewallValidationError> {
-    let sandbox_forward =
-        nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, "forward")?.ok_or_else(|| {
+    let sandbox_forward = nft_chain_json(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "forward")?
+        .ok_or_else(|| {
             FirewallValidationError::Missing(
                 "namespace sandbox forward chain is missing".to_string(),
             )
@@ -806,20 +846,26 @@ pub fn validate_namespace_firewall_config(
     validate_forward_drop_chain(&sandbox_forward, vpeer)
         .map_err(FirewallValidationError::Missing)?;
 
-    let pre_tproxy_guardrails =
-        nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?.ok_or_else(
-            || {
-                FirewallValidationError::Missing(
-                    "namespace pre-TPROXY guardrails chain is missing".to_string(),
-                )
-            },
-        )?;
-    let guest_l2_ingress = nft_chain_json(Some(ns), "netdev", SANDBOX_L2_TABLE, "ingress")?
-        .ok_or_else(|| {
-            FirewallValidationError::Missing(
-                "namespace guest L2 ingress chain is missing".to_string(),
-            )
-        })?;
+    let pre_tproxy_guardrails = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "ip",
+        SANDBOX_TABLE,
+        PRE_TPROXY_GUARDRAILS_CHAIN,
+    )?
+    .ok_or_else(|| {
+        FirewallValidationError::Missing(
+            "namespace pre-TPROXY guardrails chain is missing".to_string(),
+        )
+    })?;
+    let guest_l2_ingress = nft_chain_json(
+        Some(sandbox_netns(ns)),
+        "netdev",
+        SANDBOX_L2_TABLE,
+        "ingress",
+    )?
+    .ok_or_else(|| {
+        FirewallValidationError::Missing("namespace guest L2 ingress chain is missing".to_string())
+    })?;
     validate_guest_l2_ingress_chain(&guest_l2_ingress)?;
     validate_guest_l2_ingress_binding(ns)?;
     // A rollback must fence idle namespaces that still carry a newer verdict.
@@ -938,13 +984,18 @@ fn guest_l2_drop_rule_matches(rule: &serde_json::Value, left: serde_json::Value)
 }
 
 fn validate_guest_l2_ingress_binding(ns: &str) -> Result<(), FirewallValidationError> {
-    let output =
-        nft_chain_output_with_args(Some(ns), "netdev", SANDBOX_L2_TABLE, "ingress", &["-n"])?
-            .ok_or_else(|| {
-                FirewallValidationError::Missing(
-                    "guest L2 ingress chain is missing while checking its device".to_string(),
-                )
-            })?;
+    let output = nft_chain_output_with_args(
+        Some(sandbox_netns(ns)),
+        "netdev",
+        SANDBOX_L2_TABLE,
+        "ingress",
+        &["-n"],
+    )?
+    .ok_or_else(|| {
+        FirewallValidationError::Missing(
+            "guest L2 ingress chain is missing while checking its device".to_string(),
+        )
+    })?;
     validate_guest_l2_ingress_native_binding(&String::from_utf8_lossy(&output.stdout))
 }
 
@@ -1335,8 +1386,8 @@ fn local_service_reply_rule_updates(
 /// Remove direct forwarding replies while retaining only the local service
 /// ingress return path. All changes use one namespace-local nft transaction.
 pub fn constrain_direct_inbound_reply_path(ns: &str) -> FirewallResult<()> {
-    let forward = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, "forward")?;
-    let proxy = nft_chain_json(Some(ns), "ip", PROXY_TABLE, "prerouting")?;
+    let forward = nft_chain_json(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "forward")?;
+    let proxy = nft_chain_json(Some(sandbox_netns(ns)), "ip", PROXY_TABLE, "prerouting")?;
     let mut removals = inbound_reply_rule_removals(forward.as_ref())?;
     removals.extend(local_service_reply_rule_updates(proxy.as_ref())?);
     if removals.is_empty() {
@@ -1353,7 +1404,7 @@ pub fn constrain_direct_inbound_reply_path(ns: &str) -> FirewallResult<()> {
 {nftables}
 ] }}"#
         ),
-        Some(ns),
+        Some(sandbox_netns(ns)),
     )
 }
 
@@ -1384,7 +1435,7 @@ fn owned_rule_removals(
 }
 
 fn ensure_namespace_forward_drop_rules(ns: &str, vpeer: &str) -> FirewallResult<()> {
-    let existing = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, "forward")?;
+    let existing = nft_chain_json(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "forward")?;
     let chain_exists = existing.is_some();
     let has_egress_drop = existing
         .as_ref()
@@ -1433,7 +1484,7 @@ fn ensure_namespace_forward_drop_rules(ns: &str, vpeer: &str) -> FirewallResult<
 ] }}"#,
         nftables.join(",\n")
     );
-    apply_nft_json(&json, Some(ns))
+    apply_nft_json(&json, Some(sandbox_netns(ns)))
 }
 
 /// The forward chain and its two fail-closed drops, as one transaction
@@ -1470,7 +1521,7 @@ fn forward_install_commands_json(vpeer: &str) -> [String; 3] {
 /// Check if a namespace has net-gateway TPROXY rules.
 pub fn ns_has_tproxy(ns: &str) -> bool {
     nft_output(
-        Some(ns),
+        Some(sandbox_netns(ns)),
         &["list", "chain", "ip", PROXY_TABLE, "prerouting"],
     )
     .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("tproxy"))
@@ -1479,12 +1530,15 @@ pub fn ns_has_tproxy(ns: &str) -> bool {
 
 /// Check if a namespace has the forward DROP rule for tap0.
 pub fn ns_has_forward_drop(ns: &str) -> bool {
-    nft_output(Some(ns), &["list", "chain", "ip", SANDBOX_TABLE, "forward"])
-        .map(|o| {
-            let out = String::from_utf8_lossy(&o.stdout);
-            o.status.success() && out.contains("tap0") && out.contains("drop")
-        })
-        .unwrap_or(false)
+    nft_output(
+        Some(sandbox_netns(ns)),
+        &["list", "chain", "ip", SANDBOX_TABLE, "forward"],
+    )
+    .map(|o| {
+        let out = String::from_utf8_lossy(&o.stdout);
+        o.status.success() && out.contains("tap0") && out.contains("drop")
+    })
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,7 +1556,7 @@ pub fn ensure_ingress_table(ns: Option<&str>) -> FirewallResult<()> {
     "type": "nat", "hook": "prerouting", "prio": -100 }} }} }}
 ] }}"#
     );
-    apply_nft_json(&json, ns)
+    apply_nft_json(&json, ns.map(host_netns))
 }
 
 /// Add a per-port DNAT rule in the selected namespace's "ingress" table.
@@ -1530,7 +1584,7 @@ pub fn add_ingress_dnat_rule(
     ] }} }} }}
 ] }}"#
     );
-    apply_nft_json(&json, ns)
+    apply_nft_json(&json, ns.map(host_netns))
 }
 
 /// Remove ingress DNAT rules from the selected namespace.
@@ -1540,18 +1594,25 @@ pub fn remove_ingress_dnat_rules(
     protocol: &str,
     vpeer_ip: &str,
 ) -> FirewallResult<()> {
-    let output = match list_chain_with_handles(ns, "ip", INGRESS_TABLE, "prerouting") {
-        Ok(output) => output,
-        Err(FirewallError::ListFailed { stderr }) => {
-            if is_missing_ingress_chain_list_error(&stderr) {
-                return Ok(());
+    let output =
+        match list_chain_with_handles(ns.map(host_netns), "ip", INGRESS_TABLE, "prerouting") {
+            Ok(output) => output,
+            Err(FirewallError::ListFailed { stderr }) => {
+                if is_missing_ingress_chain_list_error(&stderr) {
+                    return Ok(());
+                }
+                return Err(FirewallError::ListFailed { stderr });
             }
-            return Err(FirewallError::ListFailed { stderr });
-        }
-        Err(error) => return Err(error),
-    };
+            Err(error) => return Err(error),
+        };
     let handles = extract_ingress_dnat_rule_handles_for_selector(&output, vpeer_ip, protocol, port);
-    delete_rules_by_handles(ns, "ip", INGRESS_TABLE, "prerouting", &handles)
+    delete_rules_by_handles(
+        ns.map(host_netns),
+        "ip",
+        INGRESS_TABLE,
+        "prerouting",
+        &handles,
+    )
 }
 
 /// Remove SPACE-owned service-port DNAT rules from the root namespace.
@@ -1582,7 +1643,7 @@ pub fn has_ingress_dnat(ns: Option<&str>, vpeer_ip: &str) -> bool {
     let Ok(vpeer_ip) = vpeer_ip.parse::<Ipv4Addr>() else {
         return false;
     };
-    list_chain_with_handles(ns, "ip", INGRESS_TABLE, "prerouting")
+    list_chain_with_handles(ns.map(host_netns), "ip", INGRESS_TABLE, "prerouting")
         .map(|output| {
             output.lines().any(|line| {
                 parse_ingress_dnat_comment_from_line(line)
@@ -1601,7 +1662,8 @@ pub fn find_ingress_dnat_target(
     protocol: &str,
     host_port: u16,
 ) -> Option<(String, u16)> {
-    let output = list_chain_with_handles(ns, "ip", INGRESS_TABLE, "prerouting").ok()?;
+    let output =
+        list_chain_with_handles(ns.map(host_netns), "ip", INGRESS_TABLE, "prerouting").ok()?;
     parse_ingress_dnat_target(&output, protocol, host_port)
 }
 
@@ -1627,12 +1689,12 @@ pub fn allow_guest_port(ns: &str, vpeer: &str, port: u16, protocol: &str) -> Fir
     ] }} }} }}
 ] }}"#
     );
-    apply_nft_json(&json, Some(ns))
+    apply_nft_json(&json, Some(sandbox_netns(ns)))
 }
 
 /// Remove guest port rules from the allowlist.
 pub fn deny_guest_port(ns: &str, port: PortSelector, protocol: &str) -> FirewallResult<()> {
-    let output = list_chain_with_handles(Some(ns), "ip", SANDBOX_TABLE, "forward")?;
+    let output = list_chain_with_handles(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "forward")?;
 
     let handles = match port {
         PortSelector::All => {
@@ -1647,19 +1709,25 @@ pub fn deny_guest_port(ns: &str, port: PortSelector, protocol: &str) -> Firewall
             extract_rule_handles(&output, &needle)
         }
     };
-    delete_rules_by_handles(Some(ns), "ip", SANDBOX_TABLE, "forward", &handles)
+    delete_rules_by_handles(
+        Some(sandbox_netns(ns)),
+        "ip",
+        SANDBOX_TABLE,
+        "forward",
+        &handles,
+    )
 }
 
 /// Check if a guest port is in the allowlist.
 pub fn has_guest_port_allowed(ns: &str, port: u16, protocol: &str) -> bool {
-    list_chain_with_handles(Some(ns), "ip", SANDBOX_TABLE, "forward")
+    list_chain_with_handles(Some(sandbox_netns(ns)), "ip", SANDBOX_TABLE, "forward")
         .map(|output| output.contains(&quoted_comment_needle(&format!("allow-{protocol}-{port}"))))
         .unwrap_or(false)
 }
 
 /// List rules in a chain with handle numbers (`nft -a list chain`).
 fn list_chain_with_handles(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     family: &str,
     table: &str,
     chain: &str,
@@ -1820,7 +1888,7 @@ fn is_missing_chain_list_error(stderr: &str, family: &str, table: &str, chain: &
 
 /// Delete multiple rules by handle number in one nft transaction.
 fn delete_rules_by_handles(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     family: &str,
     table: &str,
     chain: &str,
@@ -1843,7 +1911,7 @@ fn delete_rules_by_handles(
     apply_nft_json(&json, ns)
 }
 
-fn nft_output(ns: Option<&str>, args: &[&str]) -> std::io::Result<std::process::Output> {
+fn nft_output(ns: Option<Netns<'_>>, args: &[&str]) -> std::io::Result<std::process::Output> {
     if let Some(ns) = ns {
         crate::net::command_output_in_ns(ns, "nft", args)
     } else {
@@ -1855,7 +1923,7 @@ fn nft_output(ns: Option<&str>, args: &[&str]) -> std::io::Result<std::process::
     }
 }
 
-fn nft_status(ns: Option<&str>, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+fn nft_status(ns: Option<Netns<'_>>, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
     if let Some(ns) = ns {
         crate::net::command_status_in_ns(ns, "nft", args)
     } else {
@@ -1869,7 +1937,7 @@ fn nft_status(ns: Option<&str>, args: &[&str]) -> std::io::Result<std::process::
 }
 
 fn nft_output_with_stdin(
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
     args: &[&str],
     stdin: &[u8],
 ) -> std::io::Result<std::process::Output> {
@@ -1886,7 +1954,7 @@ fn nft_output_with_stdin(
 
 /// Apply nftables JSON ruleset via `nft -j -f -`.
 /// If `ns` is Some, run inside that network namespace.
-fn apply_nft_script(script: &str, ns: Option<&str>) -> FirewallResult<()> {
+fn apply_nft_script(script: &str, ns: Option<Netns<'_>>) -> FirewallResult<()> {
     let result = nft_output_with_stdin(ns, &["-f", "-"], script.as_bytes());
     match result {
         Ok(o) if !o.status.success() => Err(FirewallError::Apply {
@@ -1898,7 +1966,7 @@ fn apply_nft_script(script: &str, ns: Option<&str>) -> FirewallResult<()> {
     }
 }
 
-fn apply_nft_json(json: &str, ns: Option<&str>) -> FirewallResult<()> {
+fn apply_nft_json(json: &str, ns: Option<Netns<'_>>) -> FirewallResult<()> {
     let result = nft_output_with_stdin(ns, &["-j", "-f", "-"], json.as_bytes());
 
     match result {

@@ -1,7 +1,8 @@
 //! Reads what every slot's sandbox namespace enforces now against the accepted
 //! assignment, writing nothing to nft. The census pairs the pool's inventory
 //! with the directory the host declares only managed namespaces occupy; a host
-//! without one, as `/run/netns` is shared, reports that gap. A census carries
+//! without one, as when sandbox namespaces share `/run/netns`, reports that
+//! gap. A census carries
 //! at most [`MAX_CENSUS_GAPS`] gaps; beyond that it keeps the first ones in the
 //! order below and ends with one [`CensusGap::Truncated`], and is incomplete.
 //! A sweep starts no read past [`SWEEP_BUDGET`], and one read can take two nft
@@ -197,7 +198,8 @@ struct Reached {
 
 impl NetworkPool {
     /// Observes `generation` if it is still the accepted assignment for `node_id`.
-    /// On a live host the census is `Unowned` and no slot is `Applying`.
+    /// On a live host no slot is `Applying`, and the census is `Unowned`
+    /// unless a sandbox namespace directory is set.
     pub async fn observe_firewall_rules(
         self: &Arc<Self>,
         assignments: &Arc<FirewallAssignments>,

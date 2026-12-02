@@ -248,6 +248,13 @@ spec:
             - name: SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC
               value: {{ .Values.diskIoMaxOperationsPerSec | quote }}
             {{- end }}
+            {{- with .Values.sandboxNetnsDir }}
+            {{- if not (hasPrefix "/" .) }}
+            {{- fail "sandboxNetnsDir must be an absolute path or empty" }}
+            {{- end }}
+            - name: SPACE_NODEMGR_SANDBOX_NETNS_DIR
+              value: {{ . | quote }}
+            {{- end }}
             # The node image stages a protected copy of the developer-owned
             # vendor downloads on this hostPath before kubelet starts.
             - name: SPACE_FIRECRACKER_VENDOR_DIR
@@ -316,13 +323,19 @@ spec:
             # regions exceeds largest possible file offset").
             {{- include "space-node-service.mount.cache" (dict "propagation" "Bidirectional") | nindent 12 }}
             # Bidirectional: node-manager bind-mounts each sandbox network
-            # namespace at /run/netns/<ns> (crates/l10_foundation/netns/src/linux.rs);
-            # the host jailer (`--netns`) and the supervisor's sidecar launcher
-            # (setns) open those paths on the node. Kubelet's CNI namespaces
-            # for sandbox pods arrive the other way.
+            # namespace at /run/netns/<ns>, or in sandboxNetnsDir when set
+            # (crates/l10_foundation/netns/src/linux.rs); the host jailer
+            # (`--netns`) and the supervisor's sidecar launcher (setns) open
+            # those paths on the node. Kubelet's CNI namespaces for sandbox
+            # pods arrive the other way.
             - name: netns
               mountPath: /var/run/netns
               mountPropagation: Bidirectional
+            {{- with .Values.sandboxNetnsDir }}
+            - name: sandbox-netns
+              mountPath: {{ . | quote }}
+              mountPropagation: Bidirectional
+            {{- end }}
             # The sandbox cgroup parent's cpu/memory/io limits and per-sandbox
             # children (crates/l40_api/node/runtime/core/src/cgroup.rs).
             - name: cgroup
@@ -372,6 +385,12 @@ spec:
           hostPath:
             path: /var/run/netns
             type: DirectoryOrCreate
+        {{- with .Values.sandboxNetnsDir }}
+        - name: sandbox-netns
+          hostPath:
+            path: {{ . | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup

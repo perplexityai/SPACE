@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::{command_as_root, environment::StepEnvironment};
 use pplx_space_guest_process::DEFAULT_GUEST_USER;
+use pplx_space_host_layout::paths;
 
 const SSH_KEY_PATH: &str = "/root/.ssh/sandbox_ed25519";
 const SSH_CONNECT_TIMEOUT: u32 = 60;
@@ -37,6 +38,11 @@ pub enum SshError {
     CopyIo(#[source] std::io::Error),
     #[error("copy payload error: {0}")]
     CopyPayload(String),
+    #[error(
+        "{} must be an absolute path without `.`, `..`, or a repeated or trailing `/`, got {value:?}",
+        paths::SANDBOX_NETNS_DIR_ENV
+    )]
+    NetnsDir { value: String },
 }
 
 impl SshError {
@@ -47,6 +53,7 @@ impl SshError {
                 crate::TemplateBuildErrorKind::Timeout
             }
             Self::MissingKey { .. }
+            | Self::NetnsDir { .. }
             | Self::CommandStatus(_)
             | Self::CommandStart(_)
             | Self::CommandWait(_)
@@ -75,7 +82,7 @@ impl crate::BuildFailureKind for SshError {
 
 pub(crate) struct SshSession {
     host: String,
-    ns: String,
+    netns: String,
     key_path: String,
 }
 
@@ -107,7 +114,17 @@ impl SshSession {
         if !key_exists {
             return Err(SshError::MissingKey { path: key_path });
         }
-        Ok(SshSession { host, ns, key_path })
+        // node-manager's setting, which the chart gives both services.
+        let dir = std::env::var(paths::SANDBOX_NETNS_DIR_ENV).ok();
+        let netns =
+            paths::sandbox_netns_path(dir.as_deref(), &ns).ok_or_else(|| SshError::NetnsDir {
+                value: dir.unwrap_or_default(),
+            })?;
+        Ok(SshSession {
+            host,
+            netns,
+            key_path,
+        })
     }
 
     /// Poll SSH until the guest is reachable, or timeout.
@@ -197,7 +214,7 @@ impl SshSession {
     fn ssh_cmd(&self, user: &str, remote_cmd: &str) -> Command {
         let mut cmd = command_as_root("nsenter");
         cmd.args([
-            &format!("--net=/var/run/netns/{}", self.ns),
+            &format!("--net={}", self.netns),
             "ssh",
             "-F",
             "none",

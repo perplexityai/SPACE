@@ -238,7 +238,7 @@ impl NodeManagerService {
                         Status::invalid_argument(format!("invalid netns_path: {netns_path}"))
                     })?
                     .to_string();
-                if !net::ns_exists(&netns_name) {
+                if !net::pod_ns_exists(&netns_name) {
                     SandboxEvent::new(
                         typed_sandbox_id,
                         SandboxEventType::NetworkAllocationFailed,

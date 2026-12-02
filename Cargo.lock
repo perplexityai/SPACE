@@ -9549,6 +9549,7 @@ dependencies = [
  "pplx-space-common-cli",
  "pplx-space-execution-spec",
  "pplx-space-guest-process",
+ "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",

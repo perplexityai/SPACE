@@ -1868,6 +1868,37 @@ mod slot_pool_tests {
         );
     }
 
+    // Catches a node-manager that starts with a sandbox namespace directory
+    // while a slot's namespace is still where it lived without one.
+    #[test]
+    fn a_slot_namespace_left_in_the_old_directory_refuses_startup() {
+        let old = tempfile::tempdir().unwrap();
+        let records: Vec<_> = [0, 1]
+            .map(|slot| SlotRecord {
+                info: SlotInfo {
+                    sandbox_id: String::new(),
+                    slot,
+                    generation: 1,
+                    sandbox_uid: net::sandbox_uid_for_slot(slot),
+                    pid: None,
+                    pod_netns: None,
+                },
+                state: SlotState::Ready,
+                health: SlotHealth::Healthy,
+                lease_kind: LeaseKind::Pooled,
+                last_error: None,
+                memory_reservation_mib: None,
+            })
+            .into();
+        require_no_stranded_namespaces(&records, old.path()).unwrap();
+        std::fs::write(old.path().join(records[1].info.ns_name()), "").unwrap();
+        let refused = require_no_stranded_namespaces(&records, old.path()).unwrap_err();
+        assert!(
+            matches!(refused, PoolOpenError::StrandedNamespace { slot: 1, .. }),
+            "{refused:?}"
+        );
+    }
+
     #[test]
     fn reset_guard_preserves_a_live_vm_without_a_tracked_pid() {
         let info = SlotInfo {

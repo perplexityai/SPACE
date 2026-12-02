@@ -117,6 +117,14 @@ spec:
           securityContext:
             privileged: true
           env:
+            {{- with .Values.sandboxNetnsDir }}
+            {{- if not (hasPrefix "/" .) }}
+            {{- fail "sandboxNetnsDir must be an absolute path or empty" }}
+            {{- end }}
+            # node-manager's sandbox namespace directory, to enter a build VM's.
+            - name: SPACE_NODEMGR_SANDBOX_NETNS_DIR
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.ociGuestSeeds }}
             - name: SPACE_OCI_GUEST_SEEDS
               value: {{ . | toJson | quote }}
@@ -223,6 +231,12 @@ spec:
             - name: netns
               mountPath: /var/run/netns
               mountPropagation: HostToContainer
+            {{- with .Values.sandboxNetnsDir }}
+            # The same, where node-manager keeps them when sandboxNetnsDir is set.
+            - name: sandbox-netns
+              mountPath: {{ . | quote }}
+              mountPropagation: HostToContainer
+            {{- end }}
             # The node's containerd: image pulls and snapshot views for OCI
             # builds (crates/l40_api/oci/image/mount/src/lib.rs), and the
             # scratch-build container (crates/l40_api/build/mgr/engine/scripts/build-seed.sh).
@@ -250,6 +264,12 @@ spec:
           hostPath:
             path: /var/run/netns
             type: DirectoryOrCreate
+        {{- with .Values.sandboxNetnsDir }}
+        - name: sandbox-netns
+          hostPath:
+            path: {{ . | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
         - name: containerd-run
           hostPath:
             path: /run/containerd

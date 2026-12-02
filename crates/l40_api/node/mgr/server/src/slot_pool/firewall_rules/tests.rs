@@ -72,6 +72,23 @@ pub(crate) fn installed(generation: u64) -> Vec<Value> {
         .collect()
 }
 
+// Catches a host without the setting that declares a managed directory, so
+// its census would read complete, or that moves a sandbox namespace.
+#[test]
+fn unset_live_declares_no_directory_and_keeps_the_paths() {
+    let (pool, _jobs) = pool(1);
+    let info = pool.all_records().unwrap().remove(0).info;
+    assert_eq!(Live.namespace_dir(), None);
+    assert_eq!(
+        Live.namespace_path(&info),
+        Path::new("/var/run/netns/sns-000000")
+    );
+    assert_eq!(
+        crate::net::sandbox_netns(&info.ns_name()).dir(),
+        pplx_space_netns::RUN_NETNS
+    );
+}
+
 /// A pool whose reset wakeups are countable.
 pub(crate) fn pool(slots: u32) -> (Arc<NetworkPool>, mpsc::Receiver<()>) {
     let mut pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(slots));

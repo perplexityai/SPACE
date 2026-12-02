@@ -56,6 +56,15 @@ spec:
           # services admit for local operators.
           securityContext:
             privileged: true
+          {{- with .Values.sandboxNetnsDir }}
+          {{- if not (hasPrefix "/" .) }}
+          {{- fail "sandboxNetnsDir must be an absolute path or empty" }}
+          {{- end }}
+          # space-ssh enters a sandbox's namespace where node-manager keeps it.
+          env:
+            - name: SPACE_NODEMGR_SANDBOX_NETNS_DIR
+              value: {{ . | quote }}
+          {{- end }}
           volumeMounts:
             - name: run
               mountPath: /space/run
@@ -84,6 +93,13 @@ spec:
               mountPath: /var/run/netns
               mountPropagation: HostToContainer
               readOnly: true
+            {{- with .Values.sandboxNetnsDir }}
+            # node-manager's sandbox namespaces, when kept apart from CNI's.
+            - name: sandbox-netns
+              mountPath: {{ . | quote }}
+              mountPropagation: HostToContainer
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -113,3 +129,9 @@ spec:
           hostPath:
             path: /var/run/netns
             type: Directory
+        {{- with .Values.sandboxNetnsDir }}
+        - name: sandbox-netns
+          hostPath:
+            path: {{ . | quote }}
+            type: DirectoryOrCreate
+        {{- end }}

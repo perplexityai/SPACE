@@ -56,12 +56,12 @@ impl TableConstruction {
     }
 }
 
-/// Removes the owned table from the namespace named `ns`, where an absent
+/// Removes the owned table from the sandbox namespace `ns`, where an absent
 /// table is success. The add makes the delete valid, and one batch leaves
 /// no window between them.
 pub fn delete_in_namespace(ns: &str) -> super::FirewallResult<()> {
     let script = format!("add table {FAMILY} {TABLE}\ndelete table {FAMILY} {TABLE}\n");
-    super::apply_nft_script(&script, Some(ns))
+    super::apply_nft_script(&script, Some(crate::net::sandbox_netns(ns)))
 }
 
 /// Renders every rule once, in revision order, from its borrowed comparisons.

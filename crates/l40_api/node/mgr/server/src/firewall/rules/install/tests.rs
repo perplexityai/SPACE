@@ -29,7 +29,7 @@ fn udp_port(port: u16) -> TableConstruction {
 }
 
 fn list(namespace: &TestNamespace, args: &[&str]) -> Option<Value> {
-    let output = nft_output(Some(namespace.name()), args).unwrap();
+    let output = nft_output(Some(crate::net::host_netns(namespace.name())), args).unwrap();
     output
         .status
         .success()
@@ -79,12 +79,12 @@ fn install_creates_and_replaces_only_the_owned_table() {
     let other = TestNamespace::create();
     let netns = pinned(&target);
     let other_table = json!({"nftables": udp_port(99).commands()}).to_string();
-    apply_nft_json(&other_table, Some(other.name())).unwrap();
+    apply_nft_json(&other_table, Some(crate::net::host_netns(other.name()))).unwrap();
     apply_nft_json(
         r#"{"nftables":[{"add":{"table":{"family":"ip","name":"sandbox"}}},
             {"add":{"chain":{"family":"ip","table":"sandbox","name":"keep",
               "type":"filter","hook":"forward","prio":0}}}]}"#,
-        Some(target.name()),
+        Some(crate::net::host_netns(target.name())),
     )
     .unwrap();
     let other_before = ruleset(&other);

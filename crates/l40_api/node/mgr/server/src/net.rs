@@ -5,10 +5,12 @@ use std::process::{ExitStatus, Output};
 use std::sync::OnceLock;
 
 pub use native::NAMESPACE_ICMP_RATEMASK;
+use pplx_space_netns::RUN_NETNS;
 pub(crate) use pplx_space_netns::is_namespace_missing_io_error;
 use pplx_space_netns::is_transient_io_error;
 pub use pplx_space_netns::{
-    DefaultIfaceError, NetnsEnterError, NetworkErrorPersistence, NetworkOpError, NetworkProbeError,
+    DefaultIfaceError, Netns, NetnsEnterError, NetworkErrorPersistence, NetworkOpError,
+    NetworkProbeError,
 };
 
 pub const DEFAULT_MAX_SLOTS: u32 = 300;
@@ -44,13 +46,127 @@ fn require_network_absent(
     Ok(())
 }
 
-fn try_namespace_exists(ns: &str) -> Result<bool, NetworkProbeError> {
-    std::path::Path::new(&format!("/run/netns/{ns}"))
+fn try_namespace_exists(ns: Netns<'_>) -> Result<bool, NetworkProbeError> {
+    let error = |detail: String| NetworkProbeError::Namespace {
+        ns: ns.name().to_owned(),
+        detail,
+    };
+    let path = pplx_space_netns::netns_path(ns).map_err(|e| error(e.to_string()))?;
+    std::path::Path::new(&path)
         .try_exists()
-        .map_err(|error| NetworkProbeError::Namespace {
-            ns: ns.to_owned(),
-            detail: error.to_string(),
+        .map_err(|e| error(e.to_string()))
+}
+
+use pplx_space_host_layout::paths::SANDBOX_NETNS_DIR_ENV;
+
+static SANDBOX_NETNS_DIR: OnceLock<String> = OnceLock::new();
+
+#[derive(Debug, thiserror::Error)]
+#[error("{SANDBOX_NETNS_DIR_ENV}={value:?} {reason}")]
+pub struct InvalidSandboxNetnsDir {
+    value: String,
+    reason: &'static str,
+}
+
+/// Reads [`SANDBOX_NETNS_DIR_ENV`] once at startup, before any namespace work.
+/// Set, every sandbox namespace lives in that directory instead of
+/// /run/netns, and it is declared the directory only they occupy.
+pub(crate) fn configure_sandbox_netns_dir() -> Result<(), InvalidSandboxNetnsDir> {
+    let raw = std::env::var_os(SANDBOX_NETNS_DIR_ENV);
+    let value = raw.as_ref().map(|raw| {
+        raw.to_str().ok_or_else(|| InvalidSandboxNetnsDir {
+            value: raw.to_string_lossy().into_owned(),
+            reason: "is not UTF-8",
         })
+    });
+    let dir = parse_sandbox_netns_dir(
+        value.transpose()?,
+        std::path::Path::new(RUN_NETNS),
+        cfg!(target_os = "linux"),
+    )?;
+    tracing::info!(
+        setting = SANDBOX_NETNS_DIR_ENV,
+        raw = ?raw,
+        managed_dir = ?dir,
+        "resolved the sandbox network namespace directory; unset keeps sandbox namespaces in \
+         /run/netns and declares no managed directory"
+    );
+    if let Some(dir) = dir {
+        SANDBOX_NETNS_DIR
+            .set(dir)
+            .map_err(|value| InvalidSandboxNetnsDir {
+                value,
+                reason: "was already applied",
+            })?;
+    }
+    Ok(())
+}
+
+/// The directory `value` names, if set: an existing absolute directory,
+/// spelled without `.`, `..` or a repeated or trailing `/`, that neither is,
+/// contains nor lies in `host_dir`, where CNI keeps its namespaces.
+fn parse_sandbox_netns_dir(
+    value: Option<&str>,
+    host_dir: &std::path::Path,
+    linux: bool,
+) -> Result<Option<String>, InvalidSandboxNetnsDir> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = |reason| InvalidSandboxNetnsDir {
+        value: value.to_owned(),
+        reason,
+    };
+    if !linux {
+        return Err(invalid("is supported only on Linux"));
+    }
+    if !pplx_space_host_layout::paths::is_plain_absolute_path(value) {
+        return Err(invalid(
+            "must be an absolute path without `.`, `..`, or a repeated or trailing `/`",
+        ));
+    }
+    let dir = std::fs::canonicalize(value)
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| invalid("must name an existing directory"))?;
+    // /var/run is usually a link to /run, so compare where both resolve.
+    let host = std::fs::canonicalize(host_dir).unwrap_or_else(|_| host_dir.to_path_buf());
+    if dir.starts_with(&host) || host.starts_with(&dir) {
+        return Err(invalid(
+            "must not be, contain or lie in /run/netns, where CNI keeps its namespaces",
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+/// Sets the directory for this test process; nextest runs each test in its own.
+#[cfg(test)]
+pub(crate) fn set_sandbox_netns_dir_for_test(dir: &str) {
+    SANDBOX_NETNS_DIR
+        .set(dir.to_owned())
+        .expect("one directory per test process");
+}
+
+/// The directory only node-manager's sandbox namespaces occupy, if set.
+pub fn managed_netns_dir() -> Option<&'static str> {
+    SANDBOX_NETNS_DIR.get().map(String::as_str)
+}
+
+/// A sandbox namespace node-manager names and owns.
+pub fn sandbox_netns(name: &str) -> Netns<'_> {
+    Netns::new(managed_netns_dir().unwrap_or(RUN_NETNS), name)
+}
+
+/// A namespace CNI or the host owns, such as a pod's.
+pub fn host_netns(name: &str) -> Netns<'_> {
+    Netns::new(RUN_NETNS, name)
+}
+
+/// The path handed to the runtime and in Allocate replies; unset, spelled
+/// under /var/run/netns as before.
+fn sandbox_ns_path(name: &str) -> String {
+    let dir = managed_netns_dir().unwrap_or(pplx_space_host_layout::paths::HOST_NETNS_DIR);
+    format!("{dir}/{name}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +313,7 @@ impl SlotInfo {
 
     /// The sandbox namespace path.
     pub fn ns_path(&self) -> String {
-        format!("/var/run/netns/{}", self.ns_name())
+        sandbox_ns_path(&self.ns_name())
     }
 }
 
@@ -223,7 +339,7 @@ impl NetId {
         format!("sns-{}", self.label)
     }
     pub fn ns_path(&self) -> String {
-        format!("/var/run/netns/sns-{}", self.label)
+        sandbox_ns_path(&self.ns())
     }
     pub fn sveth(&self) -> String {
         format!("{SANDBOX_LINK_PREFIX}{}", self.label)
@@ -312,7 +428,7 @@ static ROOT_IP_FORWARD_ENABLED: OnceLock<()> = OnceLock::new();
 /// (CNI/K8s), the veth pair and host-side rules are created in the pod namespace
 /// instead of the root namespace. The inner namespace setup is identical in both cases.
 ///
-/// `ns` — the sandbox network namespace name (in `/var/run/netns/`).
+/// `ns` — the sandbox network namespace name.
 /// `pod_netns` — if Some, the pod namespace to bridge to (CNI); if None, root namespace.
 pub fn setup_network(
     ns: &str,
@@ -330,17 +446,17 @@ pub fn setup_network(
     })?;
 
     // Always create our own namespace
-    native::add_netns(ns).map_err(|source| NetworkSetupError::Namespace {
+    native::add_netns(sandbox_netns(ns)).map_err(|source| NetworkSetupError::Namespace {
         ns: ns.to_string(),
         source,
     })?;
 
     // Create veth pair — in pod namespace (CNI) or root namespace (local)
-    native::setup_host_veth(ns, net, pod_netns)
+    native::setup_host_veth(sandbox_netns(ns), net, pod_netns.map(host_netns))
         .map_err(|source| NetworkSetupError::HostVeth { source })?;
 
     // Inner namespace setup — identical regardless of pod_netns
-    native::setup_namespace_links(ns, net)
+    native::setup_namespace_links(sandbox_netns(ns), net)
         .map_err(|source| NetworkSetupError::NamespaceLinks { source })?;
 
     // Host-side rules — in pod namespace or root namespace
@@ -354,23 +470,25 @@ pub fn setup_network(
             source: classify_firewall_setup_error(error),
         })?;
     if let Some(pod_ns) = pod_netns {
-        native::write_sysctl(Some(pod_ns), "net.ipv4.ip_forward", "1").map_err(|detail| {
-            NetworkSetupError::Sysctl {
+        native::write_sysctl(Some(host_netns(pod_ns)), "net.ipv4.ip_forward", "1").map_err(
+            |detail| NetworkSetupError::Sysctl {
                 key: "net.ipv4.ip_forward",
                 source: NetworkOpError::permanent(detail),
-            }
-        })?;
+            },
+        )?;
     } else {
         ensure_root_ip_forward().map_err(|detail| NetworkSetupError::Sysctl {
             key: "net.ipv4.ip_forward",
             source: NetworkOpError::permanent(detail),
         })?;
     }
-    native::add_host_route(net, pod_netns)
+    native::add_host_route(net, pod_netns.map(host_netns))
         .map_err(|source| NetworkSetupError::HostRoute { source })?;
-    native::setup_namespace_sysctls(ns).map_err(|detail| NetworkSetupError::Sysctl {
-        key: "namespace",
-        source: detail,
+    native::setup_namespace_sysctls(sandbox_netns(ns)).map_err(|detail| {
+        NetworkSetupError::Sysctl {
+            key: "namespace",
+            source: detail,
+        }
     })?;
     Ok(())
 }
@@ -429,7 +547,7 @@ fn in_pod_namespace(
         // namespace, where an unmounted entry counts too
         // (finish_pod_namespace_step); every other probe error fails the
         // teardown.
-        Some(namespace) if !try_namespace_exists(namespace)? => Ok(()),
+        Some(namespace) if !try_namespace_exists(host_netns(namespace))? => Ok(()),
         Some(_) => finish_pod_namespace_step(step),
         None => step(),
     }
@@ -459,10 +577,13 @@ fn teardown_network_links(
         crate::firewall::teardown_namespace_rules(ns);
         log_cleanup_result(
             "delete sandbox tap link",
-            native::delete_link(TAP_DEVICE, Some(ns)),
+            native::delete_link(TAP_DEVICE, Some(sandbox_netns(ns))),
         );
         // Always delete the sandbox namespace (SPACE always owns it)
-        log_cleanup_result("delete sandbox netns", native::delete_netns(ns));
+        log_cleanup_result(
+            "delete sandbox netns",
+            native::delete_netns(sandbox_netns(ns)),
+        );
     }
 
     // Clean up sveth and host route — in pod namespace or root
@@ -470,11 +591,11 @@ fn teardown_network_links(
         // Delete sveth in pod namespace (also removes vpeer)
         log_cleanup_result(
             "delete pod namespace sveth",
-            native::delete_link(&net.sveth(), Some(pod_ns)),
+            native::delete_link(&net.sveth(), Some(host_netns(pod_ns))),
         );
         log_cleanup_result(
             "delete pod namespace host route",
-            native::delete_host_route(net, Some(pod_ns)),
+            native::delete_host_route(net, Some(host_netns(pod_ns))),
         );
     } else {
         if link_exists(&net.sveth()) {
@@ -516,7 +637,10 @@ fn teardown_network_links(
     // Best-effort deletion is not completion evidence. In particular, native
     // route deletion can race or fail after a successful dump. Do not publish
     // missing/ready (and reuse the UID/address) until absence is verified.
-    require_network_absent(format!("namespace {ns}"), try_namespace_exists(ns))?;
+    require_network_absent(
+        format!("namespace {ns}"),
+        try_namespace_exists(sandbox_netns(ns)),
+    )?;
     if removed_leaked_root_peer {
         require_network_absent(
             format!("leaked root tap {TAP_DEVICE}"),
@@ -572,16 +696,16 @@ pub fn reset_network_slot(ns: &str, net: &NetId, pod_netns: Option<&str>) -> Res
     crate::firewall::scrub_namespace_tables(ns).map_err(|e| e.to_string())?;
     clear_tproxy_policy_routing(ns);
     flush_namespace_transient_state(ns);
-    native::reset_namespace_links(ns, net)?;
+    native::reset_namespace_links(sandbox_netns(ns), net)?;
     crate::firewall::setup_namespace_rules(ns, &net.vpeer(), &net.vpeer_ip_bare(), GUEST_IP)
         .map_err(|e| e.to_string())?;
     if let Some(pod_ns) = pod_netns {
-        native::write_sysctl(Some(pod_ns), "net.ipv4.ip_forward", "1")?;
+        native::write_sysctl(Some(host_netns(pod_ns)), "net.ipv4.ip_forward", "1")?;
     } else {
         ensure_root_ip_forward()?;
     }
-    native::add_host_route(net, pod_netns).map_err(|error| error.to_string())?;
-    native::setup_namespace_sysctls(ns).map_err(|error| error.to_string())?;
+    native::add_host_route(net, pod_netns.map(host_netns)).map_err(|error| error.to_string())?;
+    native::setup_namespace_sysctls(sandbox_netns(ns)).map_err(|error| error.to_string())?;
 
     Ok(())
 }
@@ -595,11 +719,11 @@ pub fn setup_tproxy(ns: &str, uid: u32, vpeer: &str, dhcp: bool) -> Result<(), S
     // Use "replace" to be idempotent — the rule/route may already exist if
     // the namespace was reused (e.g., suspend → restore reuses the same ns).
     native::add_tproxy_rule_tolerant(
-        ns,
+        sandbox_netns(ns),
         crate::firewall::TPROXY_MARK,
         crate::firewall::TPROXY_RT_TABLE,
     );
-    native::replace_tproxy_route(ns, crate::firewall::TPROXY_RT_TABLE)?;
+    native::replace_tproxy_route(sandbox_netns(ns), crate::firewall::TPROXY_RT_TABLE)?;
     Ok(())
 }
 
@@ -607,7 +731,7 @@ fn clear_tproxy_policy_routing(ns: &str) {
     log_cleanup_result(
         "clear tproxy policy routing",
         native::clear_tproxy_policy_routing(
-            ns,
+            sandbox_netns(ns),
             crate::firewall::TPROXY_MARK,
             crate::firewall::TPROXY_RT_TABLE,
         ),
@@ -615,7 +739,10 @@ fn clear_tproxy_policy_routing(ns: &str) {
 }
 
 fn flush_namespace_transient_state(ns: &str) {
-    log_cleanup_result("flush namespace neighbours", native::flush_neighbours(ns));
+    log_cleanup_result(
+        "flush namespace neighbours",
+        native::flush_neighbours(sandbox_netns(ns)),
+    );
 }
 
 /// Get the default outgoing interface from the root namespace.
@@ -652,9 +779,9 @@ fn ensure_root_ip_forward() -> Result<(), String> {
     Ok(())
 }
 
-/// Get the default outgoing interface from inside a network namespace.
+/// Get the default outgoing interface from inside the pod namespace `ns`.
 fn get_default_iface_in_ns(ns: &str) -> Result<String, DefaultIfaceError> {
-    native::default_iface(Some(ns))
+    native::default_iface(Some(host_netns(ns)))
 }
 
 /// The address the containerd shim redirects to the node-api proxy in the
@@ -662,7 +789,7 @@ fn get_default_iface_in_ns(ns: &str) -> Result<String, DefaultIfaceError> {
 /// that is neither loopback nor link-local, on a non-loopback interface. It
 /// must match the shim's `podIPFromCurrentNetns`.
 pub fn external_ipv4(ns: &str) -> Result<std::net::Ipv4Addr, DefaultIfaceError> {
-    native::external_ipv4(ns)
+    native::external_ipv4(host_netns(ns))
 }
 
 /// Return the ingress interface to bind host-port DNAT rules to.
@@ -673,7 +800,7 @@ pub fn external_ipv4(ns: &str) -> Result<std::net::Ipv4Addr, DefaultIfaceError> 
 /// interface cached during networking setup.
 ///
 /// Returns [`DefaultIfaceError::NetnsMissing`] when the pod namespace's
-/// /run/netns entry is gone, so ExposePort can classify the failure as
+/// entry is gone, so ExposePort can classify the failure as
 /// terminal instead of retryable.
 pub fn ingress_iface_for_namespace(ns: Option<&str>) -> Result<String, DefaultIfaceError> {
     match ns {
@@ -682,38 +809,51 @@ pub fn ingress_iface_for_namespace(ns: Option<&str>) -> Result<String, DefaultIf
     }
 }
 
+/// Whether the sandbox namespace `name` exists.
 pub fn ns_exists(name: &str) -> bool {
-    native::ns_exists(name)
+    native::ns_exists(sandbox_netns(name))
+}
+
+/// Whether the pod namespace `name` exists.
+pub fn pod_ns_exists(name: &str) -> bool {
+    native::ns_exists(host_netns(name))
 }
 
 pub fn link_exists(name: &str) -> bool {
     native::link_exists(name, None)
 }
 
-/// Check if a link exists — in a specific namespace, or root if None.
+/// Check if a link exists — in a pod namespace, or root if None.
 pub fn link_exists_in(name: &str, ns: Option<&str>) -> bool {
-    native::link_exists(name, ns)
+    native::link_exists(name, ns.map(host_netns))
 }
 
+/// In a pod namespace, or root if None.
 pub fn try_link_exists_in(name: &str, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
-    native::try_link_exists(name, ns)
+    native::try_link_exists(name, ns.map(host_netns))
 }
 
+/// In the sandbox namespace `ns`.
 pub fn ns_link_exists(ns: &str, name: &str) -> bool {
-    native::link_exists(name, Some(ns))
+    native::link_exists(name, Some(sandbox_netns(ns)))
+}
+
+/// In the sandbox namespace `ns`.
+pub fn try_ns_link_exists(ns: &str, name: &str) -> Result<bool, NetworkProbeError> {
+    native::try_link_exists(name, Some(sandbox_netns(ns)))
 }
 
 pub fn host_route_exists(net: &NetId) -> bool {
     host_route_exists_in(net, None)
 }
 
-/// Check if the host route exists — in a specific namespace, or root if None.
+/// Check if the host route exists — in a pod namespace, or root if None.
 pub fn host_route_exists_in(net: &NetId, ns: Option<&str>) -> bool {
-    native::host_route_exists(net, ns)
+    native::host_route_exists(net, ns.map(host_netns))
 }
 
 pub fn try_host_route_exists_in(net: &NetId, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
-    native::try_host_route_exists(net, ns)
+    native::try_host_route_exists(net, ns.map(host_netns))
 }
 
 pub fn root_default_route_uses_space_link() -> bool {
@@ -735,19 +875,16 @@ pub fn nft_rule_exists(table: &str, chain: &str, pattern: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Check if a namespace nftables rule exists matching a pattern.
-pub fn ns_nft_rule_exists(ns: &str, table: &str, chain: &str, pattern: &str) -> bool {
-    command_output_in_ns(ns, "nft", &["list", "chain", "inet", table, chain])
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(pattern))
-        .unwrap_or(false)
-}
-
-pub(crate) fn command_output_in_ns(ns: &str, program: &str, args: &[&str]) -> io::Result<Output> {
+pub(crate) fn command_output_in_ns(
+    ns: Netns<'_>,
+    program: &str,
+    args: &[&str],
+) -> io::Result<Output> {
     native::command_output_in_ns(ns, program, args)
 }
 
 pub(crate) fn command_status_in_ns(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
 ) -> io::Result<ExitStatus> {
@@ -755,7 +892,7 @@ pub(crate) fn command_status_in_ns(
 }
 
 pub(crate) fn command_output_with_stdin_in_ns(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
     stdin: &[u8],
@@ -781,13 +918,13 @@ pub fn sysctl_check(key: &str, expected: &str) -> bool {
 }
 
 pub fn ns_sysctl_check(ns: &str, key: &str, expected: &str) -> bool {
-    native::read_sysctl(Some(ns), key)
+    native::read_sysctl(Some(sandbox_netns(ns)), key)
         .map(|value| value.trim() == expected)
         .unwrap_or(false)
 }
 
 pub fn try_ns_sysctl_check(ns: &str, key: &str, expected: &str) -> Result<bool, NetworkProbeError> {
-    native::read_sysctl(Some(ns), key)
+    native::read_sysctl(Some(sandbox_netns(ns)), key)
         .map(|value| value.trim() == expected)
         .map_err(|detail| NetworkProbeError::Sysctl {
             key: key.to_string(),
@@ -812,9 +949,9 @@ pub(crate) fn guest_tcp_stream(
     ns: &str,
     port: std::num::NonZeroU16,
 ) -> io::Result<std::net::TcpStream> {
-    native::guest_tcp_stream(ns, port)
+    native::guest_tcp_stream(sandbox_netns(ns), port)
 }
 
 pub(crate) fn guest_dhcp_socket(ns: &str) -> io::Result<std::net::UdpSocket> {
-    native::guest_dhcp_socket(ns)
+    native::guest_dhcp_socket(sandbox_netns(ns))
 }

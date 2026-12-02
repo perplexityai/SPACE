@@ -205,6 +205,11 @@ pub enum PoolOpenError {
         #[source]
         source: crate::net::NetworkProbeError,
     },
+    #[error(
+        "SPACE_NODEMGR_SANDBOX_NETNS_DIR is set, but slot {slot}'s namespace may still be at \
+         {path}; change the setting only on a node with no slot namespaces"
+    )]
+    StrandedNamespace { slot: u32, path: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -576,6 +581,10 @@ impl NetworkPool {
         let conn = pplx_space_node_mgr_store::database::open_read_only(db_path)
             .map_err(SlotStoreError::from)?;
         validate_startup_ownership(&conn, config)?;
+        if crate::net::managed_netns_dir().is_some() {
+            let records = query_all_records(&conn).map_err(SlotStoreError::from)?;
+            require_no_stranded_namespaces(&records, Path::new(pplx_space_netns::RUN_NETNS))?;
+        }
         Ok(())
     }
 
@@ -1681,6 +1690,25 @@ impl NetworkPool {
     }
 }
 
+/// Refuses a slot namespace left in `old_dir` by running without the sandbox
+/// namespace directory: nothing would contain, reset or remove it. An entry
+/// that cannot be checked counts as left.
+fn require_no_stranded_namespaces(
+    records: &[SlotRecord],
+    old_dir: &Path,
+) -> Result<(), PoolOpenError> {
+    for record in records {
+        let path = old_dir.join(record.info.ns_name());
+        if path.try_exists().unwrap_or(true) {
+            return Err(PoolOpenError::StrandedNamespace {
+                slot: record.info.slot,
+                path,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn normalize_netns_name(value: &str) -> String {
     std::path::Path::new(value)
         .file_name()
@@ -1763,7 +1791,7 @@ fn should_retire_stale_pod_namespace_lease(
     if lease_may_be_live(&record.info) {
         return false;
     }
-    !net::ns_exists(existing_pod_netns)
+    !net::pod_ns_exists(existing_pod_netns)
 }
 
 fn retire_stale_pod_namespace_lease(

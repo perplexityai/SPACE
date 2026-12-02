@@ -94,7 +94,7 @@ fn linux_ssh_preserves_namespace_credentials_and_environment_arguments() {
             ("SAFE".into(), "with spaces".into()),
             ("UNSAFE".into(), "line\nbreak".into()),
         ]);
-        let command = linux_ssh_command(&cli, "sns-test", &env);
+        let command = linux_ssh_command(&cli, "/var/run/netns/sns-test", &env);
         assert_eq!(command.get_program(), "sudo");
         let expected: Vec<OsString> = [
             "nsenter",

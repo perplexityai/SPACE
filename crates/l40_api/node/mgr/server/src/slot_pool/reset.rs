@@ -931,13 +931,13 @@ pub(super) fn validate_slot_ready(
             )));
         }
     }
-    if !net::try_link_exists_in(&net.vpeer(), Some(&ns))? {
+    if !net::try_ns_link_exists(&ns, &net.vpeer())? {
         return Err(SlotValidationError::Missing(format!(
             "missing namespace interface {}",
             net.vpeer()
         )));
     }
-    if !net::try_link_exists_in(net::TAP_DEVICE, Some(&ns))? {
+    if !net::try_ns_link_exists(&ns, net::TAP_DEVICE)? {
         return Err(SlotValidationError::Missing(format!(
             "missing namespace tap {}",
             net::TAP_DEVICE

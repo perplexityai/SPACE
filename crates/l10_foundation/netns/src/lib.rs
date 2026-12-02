@@ -1,10 +1,42 @@
 //! Linux network namespaces and the rtnetlink operations made inside them:
-//! creating, entering and removing named namespaces under `/run/netns`,
-//! running a closure or a bounded host command inside one, links, addresses,
-//! routes, policy rules, neighbours and sysctls. The error types build on
+//! creating, entering and removing named namespaces in a directory, by
+//! convention [`RUN_NETNS`], running a closure or a bounded host command
+//! inside one, links, addresses, routes, policy rules, neighbours and sysctls. The error types build on
 //! every target; the operations are Linux-only.
 
 use std::io;
+
+/// Where `ip netns` and CNI keep named network namespaces.
+pub const RUN_NETNS: &str = "/run/netns";
+
+/// A named network namespace: the entry `name` in the directory `dir`, which
+/// a bind mount of the namespace occupies while it exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Netns<'a> {
+    dir: &'a str,
+    name: &'a str,
+}
+
+impl<'a> Netns<'a> {
+    pub const fn new(dir: &'a str, name: &'a str) -> Self {
+        Self { dir, name }
+    }
+
+    pub const fn dir(self) -> &'a str {
+        self.dir
+    }
+
+    pub const fn name(self) -> &'a str {
+        self.name
+    }
+
+    /// The entry, unchecked: open, create or remove it only once the name
+    /// is known to be one normal path component.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn entry(self) -> String {
+        format!("{}/{}", self.dir, self.name)
+    }
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum NetworkProbeError {
@@ -20,7 +52,7 @@ pub enum NetworkProbeError {
     Nft { detail: String },
     #[error("failed to inspect network namespace {ns}: {detail}")]
     Namespace { ns: String, detail: String },
-    /// The namespace's /run/netns entry was gone, or no longer named a
+    /// The namespace's entry was gone, or no longer named a
     /// namespace, when the probe entered it.
     #[error("failed to inspect network namespace {ns}: {detail}")]
     NamespaceMissing { ns: String, detail: String },
@@ -79,7 +111,7 @@ impl From<String> for NetworkOpError {
 
 /// Failure to enter a network namespace before running an operation inside
 /// it. Kept typed (instead of a formatted string) so callers can distinguish
-/// "the namespace's /run/netns entry no longer exists" — which is terminal
+/// "the namespace's entry no longer exists" — which is terminal
 /// until something recreates the namespace — from transient entry failures.
 #[derive(Debug, thiserror::Error)]
 pub enum NetnsEnterError {
@@ -94,7 +126,7 @@ pub enum NetnsEnterError {
         #[source]
         source: io::Error,
     },
-    /// The /run/netns entry exists but no longer names a namespace.
+    /// The namespace entry exists but no longer names a namespace.
     #[error("network namespace {path} is unmounted")]
     TargetUnmounted { path: String },
     #[error("{detail}")]
@@ -104,7 +136,7 @@ pub enum NetnsEnterError {
 }
 
 impl NetnsEnterError {
-    /// The target's /run/netns entry no longer exists or no longer names a
+    /// The target's entry no longer exists or no longer names a
     /// namespace. Every other entry failure, including a namespace that
     /// exists but cannot be entered, is not.
     pub fn is_target_missing(&self) -> bool {
@@ -117,7 +149,7 @@ impl NetnsEnterError {
 }
 
 /// Whether a command run in a namespace failed because that namespace's
-/// /run/netns entry was gone or unmounted. Commands that never entered a
+/// namespace entry was gone or unmounted. Commands that never entered a
 /// namespace never match.
 pub fn is_namespace_missing_io_error(error: &io::Error) -> bool {
     error
@@ -153,7 +185,7 @@ impl From<NetnsEnterError> for io::Error {
 /// namespace when `None`).
 #[derive(Debug, thiserror::Error)]
 pub enum DefaultIfaceError {
-    /// The namespace's /run/netns entry is gone (e.g. its owner removed it
+    /// The namespace's entry is gone (e.g. its owner removed it
     /// while a caller still holds its name). Terminal for
     /// the caller: retrying cannot succeed until the namespace is recreated.
     #[error("network namespace {path} is missing: {source}")]

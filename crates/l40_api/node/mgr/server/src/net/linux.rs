@@ -15,12 +15,14 @@ use pplx_space_netns::{
     try_root_default_route_uses_link, with_netlink,
 };
 
-use super::{DefaultIfaceError, NetId, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP};
+use super::{
+    DefaultIfaceError, NetId, Netns, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP,
+};
 
 pub fn setup_host_veth(
-    sandbox_ns: &str,
+    sandbox_ns: Netns<'_>,
     net: &NetId,
-    pod_netns: Option<&str>,
+    pod_netns: Option<Netns<'_>>,
 ) -> Result<(), NetworkOpError> {
     let sveth = net.sveth();
     let vpeer = net.vpeer();
@@ -65,7 +67,7 @@ pub fn setup_host_veth(
     }
 }
 
-pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError> {
+pub fn setup_namespace_links(ns: Netns<'_>, net: &NetId) -> Result<(), NetworkOpError> {
     let net = NetId::from_slot(net.slot);
     run_in_netns(ns, move || {
         create_persistent_tap(TAP_DEVICE).map_err(NetworkOpError::transient)?;
@@ -73,7 +75,7 @@ pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError
     })
 }
 
-pub fn reset_namespace_links(ns: &str, net: &NetId) -> Result<(), String> {
+pub fn reset_namespace_links(ns: Netns<'_>, net: &NetId) -> Result<(), String> {
     let net = NetId::from_slot(net.slot);
     run_in_netns(ns, move || {
         configure_namespace_links(&net).map_err(|error| error.to_string())
@@ -126,7 +128,7 @@ fn configure_namespace_links(net: &NetId) -> Result<(), NetworkOpError> {
 
 pub const NAMESPACE_ICMP_RATEMASK: &str = "6168";
 
-pub fn setup_namespace_sysctls(ns: &str) -> Result<(), NetworkOpError> {
+pub fn setup_namespace_sysctls(ns: Netns<'_>) -> Result<(), NetworkOpError> {
     write_sysctl(Some(ns), "net.ipv4.icmp_ratemask", NAMESPACE_ICMP_RATEMASK)
         .map_err(NetworkOpError::transient)?;
     write_sysctl(Some(ns), "net.ipv4.ip_forward", "1").map_err(NetworkOpError::transient)?;
@@ -143,7 +145,7 @@ pub fn setup_namespace_sysctls(ns: &str) -> Result<(), NetworkOpError> {
     write_sysctl(Some(ns), "net.mptcp.enabled", "0").map_err(NetworkOpError::transient)
 }
 
-pub fn add_host_route(net: &NetId, ns: Option<&str>) -> Result<(), NetworkOpError> {
+pub fn add_host_route(net: &NetId, ns: Option<Netns<'_>>) -> Result<(), NetworkOpError> {
     let sveth = net.sveth();
     let dest = parse_ipv4(&net.vpeer_ip_bare()).map_err(NetworkOpError::permanent)?;
     let configure = move || {
@@ -163,7 +165,7 @@ pub fn add_host_route(net: &NetId, ns: Option<&str>) -> Result<(), NetworkOpErro
     }
 }
 
-pub fn delete_host_route(net: &NetId, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_host_route(net: &NetId, ns: Option<Netns<'_>>) -> Result<(), String> {
     let sveth = net.sveth();
     let dest = parse_ipv4(&net.vpeer_ip_bare())?;
     let configure = move || {
@@ -185,15 +187,18 @@ pub fn delete_host_route(net: &NetId, ns: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn external_ipv4(ns: &str) -> Result<Ipv4Addr, DefaultIfaceError> {
+pub fn external_ipv4(ns: Netns<'_>) -> Result<Ipv4Addr, DefaultIfaceError> {
     pplx_space_netns::external_ipv4(ns, super::SANDBOX_LINK_PREFIX)
 }
 
-pub fn host_route_exists(net: &NetId, ns: Option<&str>) -> bool {
+pub fn host_route_exists(net: &NetId, ns: Option<Netns<'_>>) -> bool {
     try_host_route_exists(net, ns).unwrap_or(false)
 }
 
-pub fn try_host_route_exists(net: &NetId, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
+pub fn try_host_route_exists(
+    net: &NetId,
+    ns: Option<Netns<'_>>,
+) -> Result<bool, NetworkProbeError> {
     let dest = parse_ipv4(&net.vpeer_ip_bare())
         .map_err(|detail| NetworkProbeError::RouteDump { detail })?;
     try_link_host_route_exists(&net.sveth(), dest, ns)
@@ -225,7 +230,7 @@ fn parse_ipv4(value: &str) -> Result<Ipv4Addr, String> {
 }
 
 pub(crate) fn guest_tcp_stream(
-    ns: &str,
+    ns: Netns<'_>,
     port: std::num::NonZeroU16,
 ) -> std::io::Result<std::net::TcpStream> {
     run_in_netns(ns, move || {
@@ -238,7 +243,7 @@ pub(crate) fn guest_tcp_stream(
     })
 }
 
-pub(crate) fn guest_dhcp_socket(ns: &str) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn guest_dhcp_socket(ns: Netns<'_>) -> std::io::Result<std::net::UdpSocket> {
     run_in_netns(ns, move || {
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,

@@ -1,21 +1,29 @@
 use std::io::{self, Write};
 use std::process::{Command, ExitStatus, Output, Stdio};
 
-use super::{DefaultIfaceError, NetId, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP};
+// `ip netns` keeps every namespace in /run/netns. Off Linux, startup refuses
+// another sandbox directory, so only a namespace's name matters here.
+use super::{
+    DefaultIfaceError, NetId, Netns, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP,
+};
 
-pub fn add_netns(ns: &str) -> Result<(), NetworkOpError> {
+pub fn add_netns(ns: Netns<'_>) -> Result<(), NetworkOpError> {
+    let ns = ns.name();
     run("ip", &["netns", "add", ns]).map_err(NetworkOpError::transient)
 }
 
-pub fn delete_netns(ns: &str) -> Result<(), String> {
+pub fn delete_netns(ns: Netns<'_>) -> Result<(), String> {
+    let ns = ns.name();
     run("ip", &["netns", "delete", ns])
 }
 
 pub fn setup_host_veth(
-    ns: &str,
+    ns: Netns<'_>,
     net: &NetId,
-    pod_netns: Option<&str>,
+    pod_netns: Option<Netns<'_>>,
 ) -> Result<(), NetworkOpError> {
+    let ns = ns.name();
+    let pod_netns = pod_netns.map(Netns::name);
     run_ip_batch(
         pod_netns,
         &[
@@ -32,7 +40,8 @@ pub fn setup_host_veth(
     .map_err(NetworkOpError::transient)
 }
 
-pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError> {
+pub fn setup_namespace_links(ns: Netns<'_>, net: &NetId) -> Result<(), NetworkOpError> {
+    let ns = ns.name();
     run_ip_batch(
         Some(ns),
         &[
@@ -49,7 +58,8 @@ pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError
     .map_err(NetworkOpError::transient)
 }
 
-pub fn reset_namespace_links(ns: &str, net: &NetId) -> Result<(), String> {
+pub fn reset_namespace_links(ns: Netns<'_>, net: &NetId) -> Result<(), String> {
+    let ns = ns.name();
     run_ip_batch(
         Some(ns),
         &[
@@ -66,7 +76,8 @@ pub fn reset_namespace_links(ns: &str, net: &NetId) -> Result<(), String> {
 
 pub const NAMESPACE_ICMP_RATEMASK: &str = "6168";
 
-pub fn setup_namespace_sysctls(ns: &str) -> Result<(), NetworkOpError> {
+pub fn setup_namespace_sysctls(ns: Netns<'_>) -> Result<(), NetworkOpError> {
+    let ns = ns.name();
     run_in_ns(
         ns,
         "sysctl",
@@ -85,7 +96,8 @@ pub fn setup_namespace_sysctls(ns: &str) -> Result<(), NetworkOpError> {
     .map_err(NetworkOpError::transient)
 }
 
-pub fn add_host_route(net: &NetId, ns: Option<&str>) -> Result<(), NetworkOpError> {
+pub fn add_host_route(net: &NetId, ns: Option<Netns<'_>>) -> Result<(), NetworkOpError> {
+    let ns = ns.map(Netns::name);
     if let Some(ns) = ns {
         run_in_ns(
             ns,
@@ -101,7 +113,8 @@ pub fn add_host_route(net: &NetId, ns: Option<&str>) -> Result<(), NetworkOpErro
     .map_err(NetworkOpError::transient)
 }
 
-pub fn delete_host_route(net: &NetId, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_host_route(net: &NetId, ns: Option<Netns<'_>>) -> Result<(), String> {
+    let ns = ns.map(Netns::name);
     if let Some(ns) = ns {
         run_in_ns(ns, "ip", &["route", "delete", &net.vpeer_ip_bare()])
     } else {
@@ -109,7 +122,8 @@ pub fn delete_host_route(net: &NetId, ns: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn delete_default_route_for_link(name: &str, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_default_route_for_link(name: &str, ns: Option<Netns<'_>>) -> Result<(), String> {
+    let ns = ns.map(Netns::name);
     if let Some(ns) = ns {
         run_in_ns(ns, "ip", &["route", "delete", "default", "dev", name])
     } else {
@@ -117,7 +131,8 @@ pub fn delete_default_route_for_link(name: &str, ns: Option<&str>) -> Result<(),
     }
 }
 
-pub fn delete_link(name: &str, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_link(name: &str, ns: Option<Netns<'_>>) -> Result<(), String> {
+    let ns = ns.map(Netns::name);
     if let Some(ns) = ns {
         run_in_ns(ns, "ip", &["link", "delete", name])
     } else {
@@ -125,13 +140,15 @@ pub fn delete_link(name: &str, ns: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn add_tproxy_rule_tolerant(ns: &str, mark: u32, table: u32) {
+pub fn add_tproxy_rule_tolerant(ns: Netns<'_>, mark: u32, table: u32) {
+    let ns = ns.name();
     let mark = mark.to_string();
     let table = table.to_string();
     run_in_ns_tolerant(ns, "ip", &["rule", "add", "fwmark", &mark, "table", &table]);
 }
 
-pub fn replace_tproxy_route(ns: &str, table: u32) -> Result<(), String> {
+pub fn replace_tproxy_route(ns: Netns<'_>, table: u32) -> Result<(), String> {
+    let ns = ns.name();
     let table = table.to_string();
     run_in_ns(
         ns,
@@ -142,7 +159,8 @@ pub fn replace_tproxy_route(ns: &str, table: u32) -> Result<(), String> {
     )
 }
 
-pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<(), String> {
+pub fn clear_tproxy_policy_routing(ns: Netns<'_>, mark: u32, table: u32) -> Result<(), String> {
+    let ns = ns.name();
     let mark = mark.to_string();
     let table = table.to_string();
     for _ in 0..32 {
@@ -162,16 +180,22 @@ pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<()
     run_in_ns(ns, "ip", &["route", "flush", "table", &table])
 }
 
-pub fn flush_neighbours(ns: &str) -> Result<(), String> {
+pub fn flush_neighbours(ns: Netns<'_>) -> Result<(), String> {
+    let ns = ns.name();
     run_in_ns(ns, "ip", &["neigh", "flush", "all"])
 }
 
-pub(crate) fn command_output_in_ns(ns: &str, program: &str, args: &[&str]) -> io::Result<Output> {
+pub(crate) fn command_output_in_ns(
+    ns: Netns<'_>,
+    program: &str,
+    args: &[&str],
+) -> io::Result<Output> {
+    let ns = ns.name();
     command_output_with_budget(ns, program, args, &[], crate::host_command::PROBE_BUDGET)
 }
 
 pub(crate) fn command_status_in_ns(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
 ) -> io::Result<ExitStatus> {
@@ -179,11 +203,12 @@ pub(crate) fn command_status_in_ns(
 }
 
 pub(crate) fn command_output_with_stdin_in_ns(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
     stdin: &[u8],
 ) -> io::Result<Output> {
+    let ns = ns.name();
     command_output_with_budget(
         ns,
         program,
@@ -205,12 +230,13 @@ fn command_output_with_budget(
     crate::host_command::output(&mut command, budget, stdin)
 }
 
-pub fn default_iface(ns: Option<&str>) -> Result<String, DefaultIfaceError> {
-    let output = if let Some(ns) = ns {
+pub fn default_iface(netns: Option<Netns<'_>>) -> Result<String, DefaultIfaceError> {
+    let output = if let Some(netns) = netns {
+        let ns = netns.name();
         // The `ip netns exec` shell-out loses the open(2) errno, so probe the
         // namespace explicitly to classify a missing-namespace failure the way
         // the Linux implementation does.
-        if !ns_exists(ns) {
+        if !ns_exists(netns) {
             return Err(DefaultIfaceError::NetnsMissing {
                 path: format!("/run/netns/{ns}"),
                 source: io::Error::from(io::ErrorKind::NotFound),
@@ -245,7 +271,8 @@ pub fn default_iface(ns: Option<&str>) -> Result<String, DefaultIfaceError> {
         })
 }
 
-pub fn external_ipv4(ns: &str) -> Result<std::net::Ipv4Addr, DefaultIfaceError> {
+pub fn external_ipv4(ns: Netns<'_>) -> Result<std::net::Ipv4Addr, DefaultIfaceError> {
+    let ns = ns.name();
     let output = Command::new("ip")
         .args(["-n", ns, "-4", "-o", "addr", "show"])
         .output()
@@ -266,7 +293,8 @@ pub fn external_ipv4(ns: &str) -> Result<std::net::Ipv4Addr, DefaultIfaceError> 
         .ok_or_else(|| DefaultIfaceError::Other("no external IPv4 address".to_string()))
 }
 
-pub fn ns_exists(name: &str) -> bool {
+pub fn ns_exists(ns: Netns<'_>) -> bool {
+    let name = ns.name();
     Command::new("ip")
         .args(["netns", "list"])
         .output()
@@ -278,11 +306,12 @@ pub fn ns_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn link_exists(name: &str, ns: Option<&str>) -> bool {
+pub fn link_exists(name: &str, ns: Option<Netns<'_>>) -> bool {
     try_link_exists(name, ns).unwrap_or(false)
 }
 
-pub fn try_link_exists(name: &str, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
+pub fn try_link_exists(name: &str, ns: Option<Netns<'_>>) -> Result<bool, NetworkProbeError> {
+    let ns = ns.map(Netns::name);
     let output = if let Some(ns) = ns {
         Command::new("ip")
             .args(["netns", "exec", ns, "ip", "link", "show", name])
@@ -317,11 +346,15 @@ fn fallback_link_absent(output: &Output) -> bool {
         || stderr.contains("No such device")
 }
 
-pub fn host_route_exists(net: &NetId, ns: Option<&str>) -> bool {
+pub fn host_route_exists(net: &NetId, ns: Option<Netns<'_>>) -> bool {
     try_host_route_exists(net, ns).unwrap_or(false)
 }
 
-pub fn try_host_route_exists(net: &NetId, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
+pub fn try_host_route_exists(
+    net: &NetId,
+    ns: Option<Netns<'_>>,
+) -> Result<bool, NetworkProbeError> {
+    let ns = ns.map(Netns::name);
     let needle = format!("{} dev {}", net.vpeer_ip_bare(), net.sveth());
     let output = if let Some(ns) = ns {
         Command::new("ip")
@@ -388,7 +421,8 @@ fn default_route_output_uses_space_link(output: &str) -> bool {
     })
 }
 
-pub fn read_sysctl(ns: Option<&str>, key: &str) -> Result<String, String> {
+pub fn read_sysctl(ns: Option<Netns<'_>>, key: &str) -> Result<String, String> {
+    let ns = ns.map(Netns::name);
     let output = if let Some(ns) = ns {
         Command::new("ip")
             .args(["netns", "exec", ns, "sysctl", "-n", key])
@@ -401,7 +435,8 @@ pub fn read_sysctl(ns: Option<&str>, key: &str) -> Result<String, String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
-pub fn write_sysctl(ns: Option<&str>, key: &str, value: &str) -> Result<(), String> {
+pub fn write_sysctl(ns: Option<Netns<'_>>, key: &str, value: &str) -> Result<(), String> {
+    let ns = ns.map(Netns::name);
     let assignment = format!("{key}={value}");
     if let Some(ns) = ns {
         run_in_ns(ns, "sysctl", &["-q", "-w", &assignment])
@@ -479,7 +514,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 pub(crate) fn guest_tcp_stream(
-    _ns: &str,
+    _ns: Netns<'_>,
     _port: std::num::NonZeroU16,
 ) -> std::io::Result<std::net::TcpStream> {
     Err(std::io::Error::new(
@@ -488,7 +523,7 @@ pub(crate) fn guest_tcp_stream(
     ))
 }
 
-pub(crate) fn guest_dhcp_socket(_ns: &str) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn guest_dhcp_socket(_ns: Netns<'_>) -> std::io::Result<std::net::UdpSocket> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "guest DHCP requires Linux namespaces",

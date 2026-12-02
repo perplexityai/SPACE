@@ -23,9 +23,8 @@ use rtnetlink::packet_route::route::{
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkVeth, RouteMessageBuilder, new_connection};
 
-use crate::{DefaultIfaceError, NetnsEnterError, NetworkOpError, NetworkProbeError};
+use crate::{DefaultIfaceError, Netns, NetnsEnterError, NetworkOpError, NetworkProbeError};
 
-const NETNS_DIR: &str = "/run/netns";
 const NETLINK_TIMEOUT: Duration = Duration::from_secs(5);
 
 thread_local! {
@@ -35,13 +34,14 @@ thread_local! {
 /// Creates the named network namespace `ns`: a new namespace bind-mounted at
 /// [`netns_path`]`(ns)`, which stays until [`delete_netns`] removes it. Refuses
 /// a name [`netns_path`] refuses.
-pub fn add_netns(ns: &str) -> Result<(), NetworkOpError> {
-    check_netns_name(ns).map_err(NetworkOpError::from_io_error)?;
-    let path = entry_path(ns);
-    fs::create_dir_all(NETNS_DIR).map_err(NetworkOpError::from_io_error)?;
+pub fn add_netns(ns: Netns<'_>) -> Result<(), NetworkOpError> {
+    check_netns_name(ns.name()).map_err(NetworkOpError::from_io_error)?;
+    let path = ns.entry();
+    fs::create_dir_all(ns.dir()).map_err(NetworkOpError::from_io_error)?;
     if Path::new(&path).exists() {
         return Err(NetworkOpError::transient(format!(
-            "network namespace {ns} already exists"
+            "network namespace {} already exists",
+            ns.name()
         )));
     }
     fs::OpenOptions::new()
@@ -62,7 +62,8 @@ pub fn add_netns(ns: &str) -> Result<(), NetworkOpError> {
     .join()
     .map_err(|_| {
         NetworkOpError::transient(format!(
-            "network namespace creation thread panicked for {ns}"
+            "network namespace creation thread panicked for {}",
+            ns.name()
         ))
     })?;
 
@@ -74,9 +75,9 @@ pub fn add_netns(ns: &str) -> Result<(), NetworkOpError> {
 
 /// Removes the named network namespace `ns`; one that does not exist is
 /// already removed. Refuses a name [`netns_path`] refuses.
-pub fn delete_netns(ns: &str) -> Result<(), String> {
-    check_netns_name(ns).map_err(|error| error.to_string())?;
-    let path = entry_path(ns);
+pub fn delete_netns(ns: Netns<'_>) -> Result<(), String> {
+    check_netns_name(ns.name()).map_err(|error| error.to_string())?;
+    let path = ns.entry();
     if !Path::new(&path).exists() {
         return Ok(());
     }
@@ -84,7 +85,10 @@ pub fn delete_netns(ns: &str) -> Result<(), String> {
     if let Err(error) = umount2(path.as_str(), MntFlags::MNT_DETACH)
         && error != nix::errno::Errno::EINVAL
     {
-        return Err(format!("failed to unmount namespace {ns}: {error}"));
+        return Err(format!(
+            "failed to unmount namespace {}: {error}",
+            ns.name()
+        ));
     }
 
     match fs::remove_file(&path) {
@@ -94,7 +98,7 @@ pub fn delete_netns(ns: &str) -> Result<(), String> {
     }
 }
 
-pub fn delete_default_route_for_link(name: &str, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_default_route_for_link(name: &str, ns: Option<Netns<'_>>) -> Result<(), String> {
     let name = name.to_string();
     let configure = move || {
         block_on_netlink(async move {
@@ -120,7 +124,7 @@ pub fn delete_default_route_for_link(name: &str, ns: Option<&str>) -> Result<(),
     }
 }
 
-pub fn delete_link(name: &str, ns: Option<&str>) -> Result<(), String> {
+pub fn delete_link(name: &str, ns: Option<Netns<'_>>) -> Result<(), String> {
     let name = name.to_string();
     let configure = move || {
         block_on_netlink(async move {
@@ -146,9 +150,8 @@ pub fn delete_link(name: &str, ns: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn add_tproxy_rule_tolerant(ns: &str, mark: u32, table: u32) {
-    let ns = ns.to_string();
-    let _ = run_in_netns(&ns, move || {
+pub fn add_tproxy_rule_tolerant(ns: Netns<'_>, mark: u32, table: u32) {
+    let _ = run_in_netns(ns, move || {
         block_on_netlink(async move {
             with_handle(|handle| async move {
                 let _ = handle
@@ -167,7 +170,7 @@ pub fn add_tproxy_rule_tolerant(ns: &str, mark: u32, table: u32) {
     });
 }
 
-pub fn replace_tproxy_route(ns: &str, table: u32) -> Result<(), String> {
+pub fn replace_tproxy_route(ns: Netns<'_>, table: u32) -> Result<(), String> {
     run_in_netns(ns, move || {
         block_on_netlink(async move {
             with_handle(|handle| async move {
@@ -192,7 +195,7 @@ pub fn replace_tproxy_route(ns: &str, table: u32) -> Result<(), String> {
     })
 }
 
-pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<(), String> {
+pub fn clear_tproxy_policy_routing(ns: Netns<'_>, mark: u32, table: u32) -> Result<(), String> {
     run_in_netns(ns, move || {
         block_on_netlink(async move {
             with_handle(|handle| async move {
@@ -227,7 +230,7 @@ pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<()
     })
 }
 
-pub fn flush_neighbours(ns: &str) -> Result<(), String> {
+pub fn flush_neighbours(ns: Netns<'_>) -> Result<(), String> {
     run_in_netns(ns, move || {
         block_on_netlink(async move {
             with_handle(|handle| async move {
@@ -253,16 +256,16 @@ pub fn flush_neighbours(ns: &str) -> Result<(), String> {
     })
 }
 
-pub fn command_output_in_ns(ns: &str, program: &str, args: &[&str]) -> io::Result<Output> {
+pub fn command_output_in_ns(ns: Netns<'_>, program: &str, args: &[&str]) -> io::Result<Output> {
     command_output_with_budget(ns, program, args, &[], crate::host_command::PROBE_BUDGET)
 }
 
-pub fn command_status_in_ns(ns: &str, program: &str, args: &[&str]) -> io::Result<ExitStatus> {
+pub fn command_status_in_ns(ns: Netns<'_>, program: &str, args: &[&str]) -> io::Result<ExitStatus> {
     command_output_with_stdin_in_ns(ns, program, args, &[]).map(|output| output.status)
 }
 
 pub fn command_output_with_stdin_in_ns(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
     stdin: &[u8],
@@ -277,7 +280,7 @@ pub fn command_output_with_stdin_in_ns(
 }
 
 fn command_output_with_budget(
-    ns: &str,
+    ns: Netns<'_>,
     program: &str,
     args: &[&str],
     stdin: &[u8],
@@ -291,7 +294,7 @@ fn command_output_with_budget(
     })
 }
 
-pub fn default_iface(ns: Option<&str>) -> Result<String, DefaultIfaceError> {
+pub fn default_iface(ns: Option<Netns<'_>>) -> Result<String, DefaultIfaceError> {
     let read = || {
         block_on_netlink(async move {
             with_handle(|handle| async move {
@@ -327,7 +330,7 @@ pub fn default_iface(ns: Option<&str>) -> Result<String, DefaultIfaceError> {
 /// The first IPv4 address in the named network namespace `ns`, in interface
 /// index order, that is neither loopback nor link-local, on a non-loopback
 /// interface whose name does not start with `skip_link_prefix`.
-pub fn external_ipv4(ns: &str, skip_link_prefix: &str) -> Result<Ipv4Addr, DefaultIfaceError> {
+pub fn external_ipv4(ns: Netns<'_>, skip_link_prefix: &str) -> Result<Ipv4Addr, DefaultIfaceError> {
     let skip_link_prefix = skip_link_prefix.to_string();
     run_in_netns(ns, move || {
         block_on_netlink(async move {
@@ -383,18 +386,18 @@ pub fn external_ipv4(ns: &str, skip_link_prefix: &str) -> Result<Ipv4Addr, Defau
 
 /// Whether the named network namespace `name` exists. A name [`netns_path`]
 /// refuses names none.
-pub fn ns_exists(name: &str) -> bool {
-    if check_netns_name(name).is_err() {
+pub fn ns_exists(ns: Netns<'_>) -> bool {
+    if check_netns_name(ns.name()).is_err() {
         return false;
     }
-    Path::new(&entry_path(name)).exists()
+    Path::new(&ns.entry()).exists()
 }
 
-pub fn link_exists(name: &str, ns: Option<&str>) -> bool {
+pub fn link_exists(name: &str, ns: Option<Netns<'_>>) -> bool {
     try_link_exists(name, ns).unwrap_or(false)
 }
 
-pub fn try_link_exists(name: &str, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
+pub fn try_link_exists(name: &str, ns: Option<Netns<'_>>) -> Result<bool, NetworkProbeError> {
     let name = name.to_string();
     let query_name = name.clone();
     let read = move || {
@@ -424,7 +427,7 @@ pub fn try_link_exists(name: &str, ns: Option<&str>) -> Result<bool, NetworkProb
 pub fn try_link_host_route_exists(
     link: &str,
     dest: Ipv4Addr,
-    ns: Option<&str>,
+    ns: Option<Netns<'_>>,
 ) -> Result<bool, NetworkProbeError> {
     let link = link.to_string();
     let read = move || {
@@ -513,7 +516,7 @@ pub fn try_root_default_route_uses_link(link_prefixes: &[&str]) -> Result<bool, 
 /// pieces; each `.` becomes `/` under `/proc/sys`. An empty key, one with a
 /// NUL, and one with an empty piece (a leading, trailing or doubled `.` or
 /// `/`, which covers `..`) is refused before any namespace is entered.
-pub fn read_sysctl(ns: Option<&str>, key: &str) -> Result<String, String> {
+pub fn read_sysctl(ns: Option<Netns<'_>>, key: &str) -> Result<String, String> {
     check_sysctl_key(key)?;
     let path = sysctl_path(key);
     let read = move || {
@@ -531,7 +534,7 @@ pub fn read_sysctl(ns: Option<&str>, key: &str) -> Result<String, String> {
 /// Writes `value` to the sysctl `key`, in the named network namespace `ns`
 /// or, without one, the calling thread's. A key is spelled and refused as
 /// [`read_sysctl`] says, before any namespace is entered.
-pub fn write_sysctl(ns: Option<&str>, key: &str, value: &str) -> Result<(), String> {
+pub fn write_sysctl(ns: Option<Netns<'_>>, key: &str, value: &str) -> Result<(), String> {
     check_sysctl_key(key)?;
     let path = sysctl_path(key);
     let value = value.to_string();
@@ -837,7 +840,7 @@ impl Netlink {
 }
 
 /// Keeps a namespace-entry failure typed so a probe can report a missing or
-/// unmounted /run/netns entry apart from every other failure.
+/// unmounted namespace entry apart from every other failure.
 enum NamespaceProbeError {
     Enter(NetnsEnterError),
     Probe(String),
@@ -850,11 +853,11 @@ impl From<NetnsEnterError> for NamespaceProbeError {
 }
 
 fn probe_in_netns<T: Send + 'static>(
-    ns: &str,
+    ns: Netns<'_>,
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, NetworkProbeError> {
     run_in_netns(ns, move || read().map_err(NamespaceProbeError::Probe)).map_err(|error| {
-        let ns = ns.to_string();
+        let ns = ns.name().to_string();
         match error {
             NamespaceProbeError::Enter(error) if error.is_target_missing() => {
                 NetworkProbeError::NamespaceMissing {
@@ -877,22 +880,21 @@ fn probe_in_netns<T: Send + 'static>(
 /// [`with_netlink`] called from `f` runs on this thread, so its requests are
 /// made in `ns`. A name [`netns_path`] refuses fails as
 /// [`NetnsEnterError::OpenTarget`] with [`io::ErrorKind::InvalidInput`].
-pub fn run_in_netns<F, T, E>(ns: &str, f: F) -> Result<T, E>
+pub fn run_in_netns<F, T, E>(ns: Netns<'_>, f: F) -> Result<T, E>
 where
     F: FnOnce() -> Result<T, E> + Send + 'static,
     T: Send + 'static,
     E: From<NetnsEnterError> + Send + 'static,
 {
-    if let Err(source) = check_netns_name(ns) {
+    let target_path = ns.entry();
+    if let Err(source) = check_netns_name(ns.name()) {
         return Err(E::from(NetnsEnterError::OpenTarget {
-            path: entry_path(ns),
+            path: target_path,
             source,
         }));
     }
-    let ns = ns.to_string();
-    let thread_ns = ns.clone();
+    let ns = ns.name().to_string();
     thread::spawn(move || {
-        let target_path = entry_path(&thread_ns);
         let target = fs::File::open(&target_path).map_err(|source| {
             E::from(NetnsEnterError::OpenTarget {
                 path: target_path.clone(),
@@ -947,7 +949,7 @@ fn run_entered<T, E: From<NetnsEnterError>>(
     }
 }
 
-/// Enter the namespace an opened /run/netns entry names. Removing a named
+/// Enter the namespace an opened namespace entry names. Removing a named
 /// namespace unmounts the entry before unlinking it; an entry opened in
 /// between is a plain file, which setns refuses. The kernel refuses it with
 /// EINVAL, but a seccomp filter can refuse setns first, so a refusal is
@@ -1109,13 +1111,13 @@ pub(super) fn sysctl_path(key: &str) -> std::path::PathBuf {
     Path::new("/proc/sys").join(key.replace('.', "/"))
 }
 
-/// The path of the named network namespace `ns` under `/run/netns`. `ns` must
-/// be exactly one normal path component: not empty, not `.` or `..`, and
+/// The path of the named network namespace `ns` in its directory. Its name
+/// must be exactly one normal path component: not empty, not `.` or `..`, and
 /// without `/` or NUL. Any other name is refused with
 /// [`io::ErrorKind::InvalidInput`].
-pub fn netns_path(ns: &str) -> io::Result<String> {
-    check_netns_name(ns)?;
-    Ok(entry_path(ns))
+pub fn netns_path(ns: Netns<'_>) -> io::Result<String> {
+    check_netns_name(ns.name())?;
+    Ok(ns.entry())
 }
 
 /// Refuses a namespace name that is not exactly one normal path component:
@@ -1129,12 +1131,6 @@ pub(super) fn check_netns_name(ns: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// The entry `ns` names in the namespace directory, unchecked: do not open,
-/// create or remove the result unless [`check_netns_name`] accepted `ns`.
-fn entry_path(ns: &str) -> String {
-    format!("{NETNS_DIR}/{ns}")
 }
 
 fn owned_args(args: &[&str]) -> Vec<String> {

@@ -147,6 +147,8 @@ pub enum RunNodeMgrError {
     SelectionConfiguration(#[from] crate::config::SelectionConfigurationError),
     #[error(transparent)]
     DiskIoCeiling(#[from] crate::service::disk_io_ceiling::InvalidCeiling),
+    #[error(transparent)]
+    SandboxNetnsDir(#[from] crate::net::InvalidSandboxNetnsDir),
     #[error("failed to read node config {path}: {source}")]
     ReadConfig {
         path: PathBuf,
@@ -645,6 +647,7 @@ pub async fn run(
         resolve_disk_io_reservation_config(file.disk_io_reservation)?;
     let service_settings = crate::config::ServiceSettings::from_env()?;
     let disk_io_ceiling = crate::service::disk_io_ceiling::DiskIoCeiling::from_env()?;
+    crate::net::configure_sandbox_netns_dir()?;
     tracing::info!(
         maximum_iops = disk_io_ceiling.configured(),
         "operator rootfs disk IOPS ceiling resolved; unset leaves assignments unchanged"

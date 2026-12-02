@@ -43,6 +43,10 @@ maxConcurrentBuilds: 1
 
 # Optional OS ID -> VERSION_ID -> guest seed reference for stock-seed OCI builds.
 ociGuestSeeds: {}
+
+# space-node-manager-local's sandboxNetnsDir, which must match it: where
+# node-manager keeps sandbox network namespaces. Empty: /run/netns.
+sandboxNetnsDir: ""
 # On SIGTERM build-manager stops claiming work and waits up to this long for
 # running builds before it exits (--drain-timeout-seconds, the binary's
 # default; crates/l40_api/build/mgr/server/src/run.rs).

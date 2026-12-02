@@ -123,7 +123,10 @@ holds bench-only settings that are not test hooks, such as a 45 s
 `SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS` and drain v2 on the API
 (`drainV2.enabled`, `SPACE_DRAIN_V2_ENABLED`); `space-cluster-controller-local`'s
 turns drain v2 on for the controller the same way. `templates/validate.yaml`
-refuses either switch here until drain v2 is ready to enable. The bring-up
+refuses either switch here until drain v2 is ready to enable. It refuses
+`sandboxNetnsDir` on `space-node-manager-local` and `space-build-manager-local`
+the same way (`SPACE_NODEMGR_SANDBOX_NETNS_DIR`, a sandbox network namespace
+directory apart from CNI's), which stays Kind-only for now. The bring-up
 passes `space-sandbox-manager-local`'s `values-kind.yaml` too, which turns on
 cold-sandbox eviction at a two-minute idle and shortens the cluster-deleted
 eviction quiescence to 10 s. This chart reads none of these files, so those

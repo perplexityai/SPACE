@@ -21,6 +21,10 @@ pools:
   - sandbox
   - builder
 
+# space-node-manager-local's sandboxNetnsDir, which must match it: where
+# node-manager keeps sandbox network namespaces. Empty: /run/netns.
+sandboxNetnsDir: ""
+
 resources:
   requests:
     cpu: 10m

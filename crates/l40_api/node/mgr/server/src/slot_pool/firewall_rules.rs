@@ -164,12 +164,17 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn observed(&self) {}
 }
 
-/// Declares no namespace directory: `/run/netns` also holds CNI-named ones.
+/// Declares the sandbox namespace directory when one is set; unset, they share
+/// /run/netns with CNI's and it declares none.
 struct Live;
 
 impl SlotHost for Live {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
         slot.ns_path().into()
+    }
+
+    fn namespace_dir(&self) -> Option<&Path> {
+        crate::net::managed_netns_dir().map(Path::new)
     }
 }
 

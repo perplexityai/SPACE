@@ -347,6 +347,32 @@ pub mod paths {
     pub fn isolated_net_gateway_control_socket(sandbox_id: &str) -> String {
         format!("{}/control.sock", isolated_net_gateway_run_dir(sandbox_id))
     }
+
+    /// Where CNI and `ip netns` keep named network namespaces, and node-manager
+    /// its sandbox ones unless [`SANDBOX_NETNS_DIR_ENV`] names another directory.
+    pub const HOST_NETNS_DIR: &str = "/var/run/netns";
+    /// node-manager's sandbox network namespace directory. build-manager and
+    /// space-ssh read the same setting to enter a sandbox's namespace.
+    pub const SANDBOX_NETNS_DIR_ENV: &str = "SPACE_NODEMGR_SANDBOX_NETNS_DIR";
+
+    /// Whether `value` is an absolute path spelled without `.`, `..`, or a
+    /// repeated or trailing `/`, so that its entries' paths are spelled one way.
+    pub fn is_plain_absolute_path(value: &str) -> bool {
+        // On the string: `Path::components` drops an inner `.`.
+        value
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    }
+
+    /// The sandbox namespace `name`'s entry given [`SANDBOX_NETNS_DIR_ENV`]'s
+    /// value: unset or blank, in [`HOST_NETNS_DIR`]. `None` for a value that is
+    /// not a plain absolute path.
+    pub fn sandbox_netns_path(dir: Option<&str>, name: &str) -> Option<String> {
+        match dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+            None => Some(format!("{HOST_NETNS_DIR}/{name}")),
+            Some(dir) => is_plain_absolute_path(dir).then(|| format!("{dir}/{name}")),
+        }
+    }
 }
 
 /// SPACE node Linux users and groups.

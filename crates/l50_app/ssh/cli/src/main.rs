@@ -6,6 +6,7 @@ use std::process::{Command, exit};
 use clap::Parser;
 use pplx_space_execution_spec::{ExecutionMetadata, GuestOperatingSystem};
 use pplx_space_guest_process::DEFAULT_GUEST_USER;
+use pplx_space_host_layout::paths;
 use pplx_space_sandbox_model::ids::sandbox_label_or_id as sandbox_label;
 use pplx_space_sandbox_model::{OneOrMany, SandboxId, SandboxSelector};
 
@@ -157,15 +158,23 @@ async fn main() {
     }
     let sandbox_env: BTreeMap<String, String> = sandbox_env.into();
 
-    exit_with_command(&mut linux_ssh_command(&cli, ns, &sandbox_env));
+    // node-manager's setting, which the operator's shell carries too when set.
+    let dir = std::env::var(paths::SANDBOX_NETNS_DIR_ENV).ok();
+    let netns = paths::sandbox_netns_path(dir.as_deref(), ns).unwrap_or_else(|| {
+        pplx_space_common_cli::exit_error(format!(
+            "{} must be an absolute path without `.`, `..`, or a repeated or trailing `/`",
+            paths::SANDBOX_NETNS_DIR_ENV
+        ))
+    });
+    exit_with_command(&mut linux_ssh_command(&cli, &netns, &sandbox_env));
 }
 
-fn linux_ssh_command(cli: &Cli, ns: &str, sandbox_env: &BTreeMap<String, String>) -> Command {
+fn linux_ssh_command(cli: &Cli, netns: &str, sandbox_env: &BTreeMap<String, String>) -> Command {
     let user = cli.user.as_deref().unwrap_or(DEFAULT_GUEST_USER);
     let mut command = Command::new("sudo");
     command
         .arg("nsenter")
-        .arg(format!("--net=/var/run/netns/{ns}"))
+        .arg(format!("--net={netns}"))
         .args(["ssh", "-i"])
         .arg(cli.identity_file.as_deref().unwrap_or(Path::new(SSH_KEY)))
         .args([

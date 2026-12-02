@@ -42,7 +42,9 @@ fn pod_namespace_step_is_done_only_when_the_namespace_entry_is_gone_or_unmounted
     );
     // nft runs in the namespace through this path; `true` keeps the fixture
     // read-only should that namespace ever exist.
-    let ingress = FirewallError::Exec(super::command_output_in_ns(&gone, "true", &[]).unwrap_err());
+    let ingress = FirewallError::Exec(
+        super::command_output_in_ns(crate::net::host_netns(&gone), "true", &[]).unwrap_err(),
+    );
     assert!(ingress.is_namespace_missing(), "{ingress:?}");
     let unmounted = || NetnsEnterError::TargetUnmounted {
         path: format!("/run/netns/{gone}"),
@@ -228,4 +230,43 @@ fn external_address_is_the_shim_redirect_address() {
         super::external_ipv4(&ns.0).unwrap(),
         "192.0.2.9".parse::<std::net::Ipv4Addr>().unwrap()
     );
+}
+
+// Catches a sandbox namespace directory accepted where its entries could be
+// CNI's, spelled two ways, or missing, and a set value read as unset.
+#[test]
+fn the_sandbox_netns_dir_is_a_plain_existing_directory_apart_from_cni() {
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("netns");
+    let managed = root.path().join("space-netns");
+    for dir in [&host, &managed] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let [root, host, managed] = [root.path(), &host, &managed].map(|dir| dir.to_str().unwrap());
+    let parse = |value: &str| super::parse_sandbox_netns_dir(Some(value), host.as_ref(), true);
+    for unset in ["", "  "] {
+        assert_eq!(parse(unset).unwrap(), None, "{unset:?}");
+    }
+    assert_eq!(parse(managed).unwrap().as_deref(), Some(managed));
+    let child = format!("{host}/sandboxes");
+    std::fs::create_dir(&child).unwrap();
+    let refused = [
+        "run/space-netns".to_owned(),
+        format!("{managed}/"),
+        format!("{root}//space-netns"),
+        format!("{root}/./space-netns"),
+        format!("{host}/../space-netns"),
+        format!("{root}/missing"),
+        host.to_owned(),
+        child,
+        root.to_owned(),
+    ];
+    for value in refused {
+        let error = parse(&value).unwrap_err().to_string();
+        assert!(
+            error.starts_with("SPACE_NODEMGR_SANDBOX_NETNS_DIR="),
+            "{value}: {error}"
+        );
+    }
+    super::parse_sandbox_netns_dir(Some(managed), host.as_ref(), false).unwrap_err();
 }

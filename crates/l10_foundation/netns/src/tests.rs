@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::{DefaultIfaceError, NetnsEnterError, NetworkOpError};
+use crate::{DefaultIfaceError, Netns, NetnsEnterError, NetworkOpError, RUN_NETNS};
 
 /// Removing a named namespace unmounts its /run/netns entry before unlinking
 /// it. An entry opened in between is a plain file that names no namespace,
@@ -108,10 +108,11 @@ fn a_namespace_name_must_be_one_path_component() {
     for name in ["", ".", "..", "a/b", "/abs", "a/", "../a", "a\0b"] {
         let error = super::linux::check_netns_name(name).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
-        let error = super::netns_path(name).unwrap_err();
+        let ns = Netns::new(RUN_NETNS, name);
+        let error = super::netns_path(ns).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
-        assert!(!super::ns_exists(name), "{name:?}");
-        let error = super::run_in_netns(name, || Ok::<_, NetnsEnterError>(())).unwrap_err();
+        assert!(!super::ns_exists(ns), "{name:?}");
+        let error = super::run_in_netns(ns, || Ok::<_, NetnsEnterError>(())).unwrap_err();
         assert!(
             matches!(&error, NetnsEnterError::OpenTarget { source, .. }
                 if source.kind() == io::ErrorKind::InvalidInput),
@@ -121,9 +122,10 @@ fn a_namespace_name_must_be_one_path_component() {
     }
     for name in ["ns-1", "a.b", "...", ".hidden"] {
         super::linux::check_netns_name(name).unwrap();
+        // The entry is in the namespace's own directory.
         assert_eq!(
-            super::netns_path(name).unwrap(),
-            format!("/run/netns/{name}")
+            super::netns_path(Netns::new("/run/space-netns", name)).unwrap(),
+            format!("/run/space-netns/{name}")
         );
     }
 }
@@ -219,7 +221,8 @@ fn a_sysctl_key_stays_under_proc_sys() {
         );
         // Refused before a namespace is entered, even one that is not there.
         assert_eq!(
-            super::write_sysctl(Some("missing"), key, "changed").unwrap_err(),
+            super::write_sysctl(Some(Netns::new(RUN_NETNS, "missing")), key, "changed")
+                .unwrap_err(),
             refused
         );
     }

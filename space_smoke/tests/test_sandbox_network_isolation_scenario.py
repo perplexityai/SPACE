@@ -230,6 +230,9 @@ class ProbeScript(unittest.TestCase):
         script = _tcp_probe_script(TARGETS[:1], timeout=3, pod_ip="10.244.1.1")
         self.assertIn('grep -qF " inet 10.244.1.1/"', script)
         self.assertIn('nsenter --net="$candidate"', script)
+        # Every mounted namespace, wherever it lives, not a directory's names.
+        self.assertIn("done < <(findmnt -rn -t nsfs -o TARGET)", script)
+        self.assertNotIn("/var/run/netns", script)
 
     def test_unsafe_inputs_are_refused(self) -> None:
         bad = [

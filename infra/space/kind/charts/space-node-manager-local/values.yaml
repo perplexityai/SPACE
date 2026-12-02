@@ -48,6 +48,14 @@ loopDeviceTarget: ""
 # Optional per-rootfs operations/s ceiling; empty retains saved assignments.
 diskIoMaxOperationsPerSec: ""
 
+# SPACE_NODEMGR_SANDBOX_NETNS_DIR: a node directory, such as /run/space-netns,
+# that only node-manager's sandbox network namespaces occupy, so the firewall
+# census can be complete. Empty keeps them in /run/netns beside CNI's. Kind and
+# infra/space/cluster only; set the same value on space-build-manager-local and
+# space-node-debug, and change it only on a node with no slot namespaces
+# (docs/configuration.md).
+sandboxNetnsDir: ""
+
 # The node's network-slot count (SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS), which
 # node-ctl advertises as the Node's space.pplx.net/network-slots capacity. Null
 # or empty leaves the variable unset, so node-manager uses its own default

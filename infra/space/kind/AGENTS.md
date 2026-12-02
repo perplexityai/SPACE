@@ -101,8 +101,8 @@ lists every case the smoke harness makes.
   per-node identity file (`scripts/register-direct-nodes.sh seed-ids`);
   Direct nodes then register through the admin API.
 - Preserve cache-loop autoclear and the shared `/space/cache` mount (set by
-  `space-cache.service`), node-manager's `Bidirectional` view of `/space/cache`
-  and `/var/run/netns`, every other pod's `HostToContainer` view of the cache
+  `space-cache.service`), node-manager's `Bidirectional` view of `/space/cache`,
+  `/var/run/netns` and a set `sandboxNetnsDir`, every other pod's `HostToContainer` view of the cache
   (build-manager's mounts must never reach the node's mount table), and
   per-jail vhost-vsock device creation by `space-kind-vsock-jails.service`.
   They are required for restart safety, mount containment and snapshot

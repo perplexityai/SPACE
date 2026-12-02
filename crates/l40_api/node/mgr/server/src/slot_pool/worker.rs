@@ -1302,7 +1302,7 @@ pub(super) fn host_ready_for_pool_fill(config: &NetworkPoolConfig) -> Result<(),
     }
 
     if let Some(pod_ns) = config.pod_netns_path.as_deref() {
-        if !net::ns_exists(pod_ns) {
+        if !net::pod_ns_exists(pod_ns) {
             return Err(format!("pod network namespace {pod_ns} does not exist"));
         }
         return Ok(());

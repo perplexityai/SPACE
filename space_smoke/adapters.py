@@ -10991,8 +10991,9 @@ def _tcp_probe_script(targets: Sequence[TcpTarget], *, timeout: float, pod_ip: s
     """Bash for the operator shell: one TCP connect per target, one result line each.
 
     With `pod_ip`, the connects run in the network namespace whose interface
-    carries that address, found among the node's netns handles; without it,
-    in the shell's own. The connects run concurrently, each under its own
+    carries that address, found among every namespace mounted where the shell
+    sees it (CNI's /var/run/netns, and node-manager's sandbox directory when it
+    has one), never by a handle's name; without it, in the shell's own. The connects run concurrently, each under its own
     timeout, so a refusal costs one timeout however many targets there are.
     Each result is one short line, written whole.
     """
@@ -11009,12 +11010,12 @@ def _tcp_probe_script(targets: Sequence[TcpTarget], *, timeout: float, pod_ip: s
         address = str(ipaddress.IPv4Address(pod_ip))
         lines += [
             'handle=""',
-            "for candidate in /var/run/netns/*; do",
+            "while IFS= read -r candidate; do",
             '  [ -e "$candidate" ] || continue',
             f'  if nsenter --net="$candidate" ip -4 -o addr show 2>/dev/null | grep -qF " inet {address}/"; then',
             '    handle="$candidate"; break',
             "  fi",
-            "done",
+            "done < <(findmnt -rn -t nsfs -o TARGET)",
             'if [ -z "$handle" ]; then echo "NETNS none"; exit 3; fi',
             'echo "NETNS $handle"',
             'enter="nsenter --net=$handle"',

@@ -180,6 +180,14 @@ rejects the Kind value itself.
 {{- end -}}
 {{- end -}}
 
+{{- /* A separate sandbox network namespace directory stays Kind-only for
+       now, like drain v2. */ -}}
+{{- range $c := list "space-node-manager-local" "space-build-manager-local" -}}
+{{- if (index $v $c | default dict).sandboxNetnsDir -}}
+{{- $fail = append $fail (printf "%s.sandboxNetnsDir must be empty: a separate sandbox network namespace directory is not enabled outside Kind yet" $c) -}}
+{{- end -}}
+{{- end -}}
+
 {{- if $fail -}}
 {{- fail (printf "\ninfra/space/cluster values are incomplete:\n- %s" (join "\n- " $fail)) -}}
 {{- end -}}
