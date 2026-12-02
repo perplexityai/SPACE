@@ -414,6 +414,29 @@ SELECT COALESCE(sn.local_artifact_id::text, ''), sn.state, COALESCE(sn.source_no
  ORDER BY sn."timestamp";
 """
 
+# The restore fields of one sandbox, and whether the check that refuses to
+# release a node `{node}` would refuse it at this read: the row `restoring`,
+# a restore lease held or unexpired, or its pin or active node the node.
+_RESTORE_FIELDS_SQL = """\
+SELECT row_to_json(r)::text FROM (
+  SELECT s.lifecycle, s.restore_lease_token::text AS restore_lease_token,
+         s.restore_lease_expires_at::text AS restore_lease_expires_at,
+         s.evacuation_restore_target, s.target_node_id::text AS target_node_id,
+         s.active_node_id::text AS active_node_id,
+         e.restore_dispatch_fence_token::text AS restore_dispatch_fence_token,
+         e.restore_dispatch_fence_expires_at::text AS restore_dispatch_fence_expires_at,
+         now()::text AS db_now,
+         (s.lifecycle = 'restoring'
+          OR s.restore_lease_token IS NOT NULL
+          OR s.restore_lease_expires_at > now()
+          OR s.target_node_id = {node}
+          OR s.active_node_id = {node}) AS check_refuses
+    FROM sandboxes s
+    LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+   WHERE s.id = '{sandbox_id}'
+) r;
+"""
+
 # A `catalog_state` read: the sandbox's pin, and each snapshot by artifact.
 _CATALOG_STATE_SQL = """\
 SELECT 'pin', COALESCE(current_local_artifact_id::text, ''), COALESCE(target_node_id::text, ''),
@@ -867,6 +890,19 @@ class StaleStateSeed:
                      "live_uris": uris.split() if uris else []}
                 )
         return sources
+
+    def restore_fields(self, sandbox_id: str, node_id: str) -> dict[str, Any] | None:
+        """The sandbox's restore fields at one read, its active execution's
+        restore dispatch fence, the database's clock, and whether the
+        release check for `node_id` would refuse it then; None without a
+        row."""
+
+        out = self._psql(
+            _RESTORE_FIELDS_SQL.format(sandbox_id=_uuid(sandbox_id), node=f"'{_uuid(node_id)}'"),
+            "read a sandbox's restore fields",
+        )
+        line = _last_row(out)
+        return json.loads(line[0]) if line and line[0] else None
 
     def catalog_state(self, sandbox_id: str) -> dict[str, Any]:
         """The sandbox's pin (`artifact`, `target`, `active`) and each full

@@ -19,7 +19,9 @@ decision, and judge that decision:
   uploaded capture whose stamp on the node lags; bytes with no artifact row,
   and an unpinned only copy, hold it until they are gone or durable;
 - with the restore-source hard pin on, a sandbox whose exact source names a
-  drained and deleted node wakes on another node without stranding.
+  drained and deleted node wakes on another node without stranding;
+- while it seals a worker, nothing pins a sandbox to that worker again, and
+  no read shows a restore that may read it while the release check would pass.
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -358,6 +361,34 @@ class StaleState:
                 node_state=observed,
             )
             self._fixture.wait(3)
+
+    @contextmanager
+    def sampled(self, read: Callable[[], Mapping[str, Any]], *, every: float, label: str) -> Iterator[list[dict[str, Any]]]:
+        """Read `read()` every `every` seconds on a thread for as long as the
+        body runs; the samples, each stamped with its time from the start,
+        recorded under `label`. A read that raises is recorded as such."""
+
+        samples: list[dict[str, Any]] = []
+        stop = threading.Event()
+        started = time.monotonic()
+
+        def run() -> None:
+            while not stop.is_set():
+                at = round(time.monotonic() - started, 1)
+                try:
+                    samples.append({"at": at, **dict(read())})
+                except Exception as error:  # noqa: BLE001 - a failed read is a sample too
+                    samples.append({"at": at, "read_error": repr(error)[:200]})
+                stop.wait(every)
+
+        thread = threading.Thread(target=run, name=f"sample-{label}", daemon=True)
+        thread.start()
+        try:
+            yield samples
+        finally:
+            stop.set()
+            thread.join(timeout=30)
+            self._fixture.record(label, {"every_seconds": every, "samples": samples})
 
     # --- measuring ----------------------------------------------------------------
 
@@ -737,6 +768,24 @@ class StaleState:
                 self._seed.restore_catalog(bare, saved)
 
         return self._scope.defer(f"put the catalog rows of {bare} back", restore, critical=True)
+
+    def defer_unblock(self, node_name: str, path: str) -> Compensation:
+        """Arm the put-back of a node-local path a run is about to cut."""
+
+        return self._scope.defer(
+            f"unblock {path} on {node_name}",
+            lambda: self._control.unblock_node_traffic(node_name, path),
+            critical=True,
+        )
+
+    def defer_node_manager_release(self, node_name: str) -> Compensation:
+        """Arm the continue of a node-manager a run is about to hold."""
+
+        return self._scope.defer(
+            f"release node-manager on {node_name}",
+            lambda: self._control.release_node_manager(node_name),
+            critical=True,
+        )
 
     def fenced(self) -> bool:
         """Whether the drain fenced the worker's instance for termination."""
