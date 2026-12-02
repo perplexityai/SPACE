@@ -63,7 +63,7 @@ jobs:
     if: github.repository == 'perplexityai/SPACE'
     name: Select Kind smoke
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       needed: ${{ steps.select.outputs.needed }}
       console: ${{ steps.select.outputs.console }}
