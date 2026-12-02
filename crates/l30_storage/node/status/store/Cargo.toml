@@ -14,7 +14,7 @@ postgres = ["node_status_snapshots"]
 workspace = true
 
 [features]
-# Snapshot seeding for other crates' tests; enable only from [dev-dependencies].
+# Snapshot seeding and reads for other crates' tests; enable only from [dev-dependencies].
 test-support = []
 
 [dependencies]

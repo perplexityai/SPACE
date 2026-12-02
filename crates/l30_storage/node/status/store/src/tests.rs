@@ -4,8 +4,11 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::test_support::{SnapshotSeed, upsert_snapshot};
-use super::{EnvironmentRefusal, environment_evidence, environment_refusal, reads_twin_metadata};
+use super::test_support::{SnapshotSeed, SnapshotStamps, snapshot_stamps, upsert_snapshot};
+use super::{
+    EnvironmentRefsWrite, EnvironmentRefusal, LocalBackupReportedAt, NodeStatusPublication,
+    environment_evidence, environment_refusal, reads_twin_metadata, upsert_from_publish,
+};
 
 async fn evidence(pool: &PgPool, node: NodeId) -> TestResult<bool> {
     let statement = sql!(format!(
@@ -380,5 +383,127 @@ async fn only_a_true_flag_reads_twin_metadata() -> TestResult {
             .await?;
         assert_eq!(reads, Some(expected), "{document:?}");
     }
+    Ok(())
+}
+
+/// A publication that reports nothing but the census prune flag, the
+/// backup report and the environment arrays: the inputs that move what
+/// [`snapshot_stamps`] reads.
+fn stamping(
+    node_id: NodeId,
+    prunes: bool,
+    local_backup: LocalBackupReportedAt,
+    environment_refs: EnvironmentRefsWrite<'_>,
+) -> NodeStatusPublication<'_> {
+    NodeStatusPublication {
+        node_id,
+        reported_window_secs: Some(60.0),
+        scheduling_status: None,
+        scheduling_reason: None,
+        network_slots_ready: None,
+        network_pool_min_ready: None,
+        network_slots_degraded: None,
+        network_slots_quarantined: None,
+        network_slots_total: None,
+        network_slots_leased: None,
+        network_pool_max_slots: None,
+        node_ctl: None,
+        stamps_sandbox_inventory_pruned_at: prunes,
+        local_backup_inventory_reported_at: local_backup,
+        execution_inventory_status: None,
+        execution_policy: None,
+        default_window_secs: 60.0,
+        environment_refs,
+    }
+}
+
+/// [`snapshot_stamps`] reads back what [`upsert_from_publish`] wrote, each
+/// column apart from the others: after some publication, each pair of
+/// stamps reads one set and the other unset, and the two arrays hold
+/// different sets.
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_stamps_reads_what_a_publication_wrote() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node = NodeId::new();
+    insert_ready_worker_node(&db.pool, node).await?;
+    assert_eq!(snapshot_stamps(&db.pool, node).await?, None);
+
+    let usable = vec![LISTED.to_string()];
+    let known = vec![LISTED.to_string(), UNLISTED.to_string()];
+    upsert_from_publish(
+        &db.pool,
+        &stamping(
+            node,
+            true,
+            LocalBackupReportedAt::Preserve,
+            EnvironmentRefsWrite::Record {
+                usable: &usable,
+                known: &known,
+            },
+        ),
+    )
+    .await?;
+    let recorded = snapshot_stamps(&db.pool, node)
+        .await?
+        .expect("a registered node's publication writes its snapshot");
+    let pruned_at = recorded
+        .sandbox_inventory_pruned_at
+        .expect("a pruning publication stamps the census");
+    assert!(
+        recorded.environment_refs_received_at.is_some(),
+        "recorded arrays carry their receipt"
+    );
+    assert_eq!(recorded.local_backup_inventory_reported_at, None);
+    assert_eq!(recorded.usable_environment_refs.as_ref(), Some(&usable));
+    assert_eq!(recorded.known_environment_refs.as_ref(), Some(&known));
+
+    // A later transaction: its clock is past the first one's.
+    upsert_from_publish(
+        &db.pool,
+        &stamping(
+            node,
+            false,
+            LocalBackupReportedAt::Stamp,
+            EnvironmentRefsWrite::Preserve,
+        ),
+    )
+    .await?;
+    let reported = snapshot_stamps(&db.pool, node)
+        .await?
+        .expect("still stored");
+    let reported_at = reported
+        .local_backup_inventory_reported_at
+        .expect("a backup report stamps its gate");
+    assert!(reported_at > pruned_at, "{reported_at} after {pruned_at}");
+    assert_eq!(
+        reported,
+        SnapshotStamps {
+            local_backup_inventory_reported_at: Some(reported_at),
+            ..recorded.clone()
+        }
+    );
+
+    upsert_from_publish(
+        &db.pool,
+        &stamping(
+            node,
+            false,
+            LocalBackupReportedAt::Withdraw,
+            EnvironmentRefsWrite::Clear,
+        ),
+    )
+    .await?;
+    assert_eq!(
+        snapshot_stamps(&db.pool, node).await?,
+        Some(SnapshotStamps {
+            sandbox_inventory_pruned_at: Some(pruned_at),
+            local_backup_inventory_reported_at: None,
+            usable_environment_refs: None,
+            known_environment_refs: None,
+            environment_refs_received_at: None,
+        })
+    );
     Ok(())
 }

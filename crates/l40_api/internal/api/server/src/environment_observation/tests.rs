@@ -11,9 +11,11 @@ use pplx_space_execution_spec::{
     EnvironmentReference, ExecutionCompatibilityProfile, RuntimeBinding, StateFormatIdentity,
     VersionSortKey,
 };
+use pplx_space_node_status_store::test_support::snapshot_stamps;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use time::OffsetDateTime;
 
 use crate::proto::{
     ExecutionInventoryObservation, ExecutionInventoryUnavailable,
@@ -105,25 +107,24 @@ async fn publish(
 struct Stored {
     usable: Option<Vec<String>>,
     known: Option<Vec<String>>,
-    received_at: Option<String>,
+    received_at: Option<OffsetDateTime>,
     certifications: i64,
 }
 
 async fn stored(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<Stored> {
-    let (usable, known, received_at, certifications) = sqlx::query_as(sql!(
-        "SELECT usable_environment_refs, known_environment_refs,
-                environment_refs_received_at::text,
-                (SELECT COUNT(*) FROM node_environment_certifications c
-                 WHERE c.node_id = nss.node_id)
-         FROM node_status_snapshots nss WHERE nss.node_id = $1"
+    let stamps = snapshot_stamps(pool, node_id)
+        .await?
+        .ok_or("a publication must store the node's snapshot")?;
+    let certifications = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM node_environment_certifications WHERE node_id = $1"
     ))
     .bind(node_id)
     .fetch_one(pool)
     .await?;
     Ok(Stored {
-        usable,
-        known,
-        received_at,
+        usable: stamps.usable_environment_refs,
+        known: stamps.known_environment_refs,
+        received_at: stamps.environment_refs_received_at,
         certifications,
     })
 }
