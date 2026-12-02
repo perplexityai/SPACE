@@ -3,11 +3,8 @@
 //! `environments/<environment>/` key.
 
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use aws_credential_types::Credentials;
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use bytes::Bytes;
 use pplx_space_artifact_model::{
     StorageOriginRejection, StorageUri, StorageUriParseError, TemplateArtifact,
@@ -15,8 +12,8 @@ use pplx_space_artifact_model::{
 };
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_object_store::{
-    ObjectCredentials, ObjectCredentialsError, ObjectStore, ObjectStoreError, ObjectTarget,
-    S3ObjectStore,
+    CachedDefaultChainCredentials, ObjectCredentials, ObjectCredentialsError, ObjectStore,
+    ObjectStoreError, ObjectTarget, S3ObjectStore,
 };
 
 /// Reading or writing a release's metadata failed.
@@ -346,7 +343,7 @@ pub trait ReleaseObjects: Send + Sync + 'static {
 /// [`ReleaseObjects`] on S3, signed with the process's default AWS credential
 /// chain (on EKS, the pod's workload identity). The chain is loaded once, on
 /// first use. Its provider doesn't cache, so the credentials it returns are
-/// kept until `CREDENTIAL_REFRESH_MARGIN` before they expire, rather than
+/// kept until shortly before they expire, rather than
 /// fetched for every object. A caller that never asks builds no client and
 /// loads no configuration.
 ///
@@ -370,13 +367,8 @@ pub struct S3ReleaseObjects {
     allow_endpoint_overrides: bool,
     trusted: TrustedStorageBuckets,
     store: OnceLock<S3ObjectStore>,
-    provider: tokio::sync::OnceCell<SharedCredentialsProvider>,
-    credentials: tokio::sync::Mutex<Option<Credentials>>,
+    credentials: CachedDefaultChainCredentials,
 }
-
-/// How long before they expire cached credentials are replaced: room for an
-/// object call that starts just before.
-const CREDENTIAL_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 impl S3ReleaseObjects {
     /// A client that refuses plaintext endpoints and, until trusted buckets
@@ -442,41 +434,8 @@ impl S3ReleaseObjects {
     }
 
     async fn parts(&self) -> Result<(&S3ObjectStore, ObjectCredentials), ObjectAccessError> {
-        let credentials = self.credentials().await?;
-        let credentials = ObjectCredentials {
-            access_key_id: credentials.access_key_id().to_owned(),
-            secret_access_key: credentials.secret_access_key().to_owned(),
-            session_token: credentials.session_token().map(str::to_owned),
-        };
+        let credentials = self.credentials.resolve().await?;
         Ok((self.store.get_or_init(S3ObjectStore::new), credentials))
-    }
-
-    async fn credentials(&self) -> Result<Credentials, ObjectAccessError> {
-        let mut cached = self.credentials.lock().await;
-        if let Some(credentials) = cached.as_ref()
-            && credentials.expiry().is_none_or(|expiry| {
-                expiry
-                    .duration_since(SystemTime::now())
-                    .is_ok_and(|left| left > CREDENTIAL_REFRESH_MARGIN)
-            })
-        {
-            return Ok(credentials.clone());
-        }
-        let provider = self
-            .provider
-            .get_or_try_init(|| async {
-                aws_config::load_defaults(aws_config::BehaviorVersion::latest())
-                    .await
-                    .credentials_provider()
-                    .ok_or(ObjectCredentialsError::NoProvider)
-            })
-            .await?;
-        let credentials = provider
-            .provide_credentials()
-            .await
-            .map_err(ObjectCredentialsError::from)?;
-        *cached = Some(credentials.clone());
-        Ok(credentials)
     }
 }
 

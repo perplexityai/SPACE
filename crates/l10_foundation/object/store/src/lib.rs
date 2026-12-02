@@ -32,6 +32,8 @@ use tracing::{Instrument, debug, info, warn};
 use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, s3_http_client};
 
 mod attempts;
+mod cached_credentials;
+pub use cached_credentials::CachedDefaultChainCredentials;
 mod content_md5;
 mod copy;
 pub use copy::CopyStorageClass;
@@ -90,7 +92,8 @@ impl ObjectCredentials {
     }
 }
 
-/// Why [`ObjectCredentials::from_default_chain`] could not produce credentials.
+/// Why [`ObjectCredentials::from_default_chain`] or
+/// [`CachedDefaultChainCredentials::resolve`] could not produce credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectCredentialsError {
     /// No provider at all is configured for this process. On EKS this means the

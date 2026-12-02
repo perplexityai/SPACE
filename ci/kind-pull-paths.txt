@@ -84,6 +84,9 @@ crates/l10_foundation/observability/**
 # Stores hold the runtime's SQL: statements moved out of the selected service
 # paths above still run on every request and node loop.
 crates/l30_storage/**
+# The release store's S3 client signs the cluster controller's twin
+# metadata reads and writes with the cached default-chain credentials here.
+crates/l10_foundation/object/store/src/cached_credentials.rs
 shim/otlp.go
 shim/identity.go
 shim/telemetry*.go
