@@ -129,6 +129,8 @@ fn a_set_sandbox_netns_dir_holds_the_slot_from_setup_to_teardown() {
         crate::net::setup_network(&ns, &net, Some(pod.name())).unwrap();
         assert!(entry.0.exists());
         assert_eq!(shared.exists(), shared_before);
+        // Startup containment finds the slot's TAP where setup put it.
+        assert!(crate::slot_pool::startup_containment::contain_namespace(&ns).unwrap());
         let report = runtime
             .block_on(pool.apply_firewall_rules(&store, request))
             .unwrap();

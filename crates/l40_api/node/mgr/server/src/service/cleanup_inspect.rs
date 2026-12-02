@@ -807,7 +807,7 @@ impl NodeManagerService {
         let ns = format!("sns-{uuid8}");
         let sveth = format!("sveth-{uuid8}");
         let vpeer = format!("vpeer-{uuid8}");
-        let ns_up = net::ns_exists(&ns);
+        let ns_up = net::sandbox_ns_exists(&ns);
 
         let SandboxCgroup {
             exists: cgroup_exists,

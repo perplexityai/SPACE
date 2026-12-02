@@ -1,6 +1,8 @@
 use std::io;
 
-use crate::{DefaultIfaceError, Netns, NetnsEnterError, NetworkOpError, RUN_NETNS};
+use crate::{DefaultIfaceError, NetnsEnterError, NetworkOpError};
+#[cfg(target_os = "linux")]
+use crate::{Netns, RUN_NETNS};
 
 /// Removing a named namespace unmounts its /run/netns entry before unlinking
 /// it. An entry opened in between is a plain file that names no namespace,

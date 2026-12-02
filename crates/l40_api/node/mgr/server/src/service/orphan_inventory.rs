@@ -357,7 +357,7 @@ impl OrphanInventory {
             records,
             &[
                 crate::net::managed_netns_dir()
-                    .unwrap_or("/var/run/netns")
+                    .unwrap_or(pplx_space_host_layout::paths::HOST_NETNS_DIR)
                     .into(),
                 "/sys/fs/cgroup/space".into(),
                 RUN_DIR.into(),

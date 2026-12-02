@@ -5,6 +5,7 @@ use std::process::{ExitStatus, Output};
 use std::sync::OnceLock;
 
 pub use native::NAMESPACE_ICMP_RATEMASK;
+use pplx_space_host_layout::paths::SANDBOX_NETNS_DIR_ENV;
 use pplx_space_netns::RUN_NETNS;
 pub(crate) use pplx_space_netns::is_namespace_missing_io_error;
 use pplx_space_netns::is_transient_io_error;
@@ -56,8 +57,6 @@ fn try_namespace_exists(ns: Netns<'_>) -> Result<bool, NetworkProbeError> {
         .try_exists()
         .map_err(|e| error(e.to_string()))
 }
-
-use pplx_space_host_layout::paths::SANDBOX_NETNS_DIR_ENV;
 
 static SANDBOX_NETNS_DIR: OnceLock<String> = OnceLock::new();
 
@@ -573,7 +572,7 @@ fn teardown_network_links(
 ) -> Result<(), NetworkTeardownError> {
     let mut removed_leaked_root_peer = false;
 
-    if ns_exists(ns) {
+    if sandbox_ns_exists(ns) {
         crate::firewall::teardown_namespace_rules(ns);
         log_cleanup_result(
             "delete sandbox tap link",
@@ -673,7 +672,7 @@ fn log_cleanup_result(operation: &str, result: Result<(), String>) {
 /// core slot objects are missing, callers should fall back to full teardown +
 /// setup.
 pub fn reset_network_slot(ns: &str, net: &NetId, pod_netns: Option<&str>) -> Result<(), String> {
-    if !ns_exists(ns) {
+    if !sandbox_ns_exists(ns) {
         return Err(format!("missing namespace {ns}"));
     }
     if !link_exists_in(&net.sveth(), pod_netns) {
@@ -810,7 +809,7 @@ pub fn ingress_iface_for_namespace(ns: Option<&str>) -> Result<String, DefaultIf
 }
 
 /// Whether the sandbox namespace `name` exists.
-pub fn ns_exists(name: &str) -> bool {
+pub fn sandbox_ns_exists(name: &str) -> bool {
     native::ns_exists(sandbox_netns(name))
 }
 

@@ -895,7 +895,7 @@ pub(super) fn validate_slot_ready(
 ) -> Result<(), SlotValidationError> {
     let net = NetId::from_slot(slot_id);
     let ns = net.ns();
-    if !net::ns_exists(&ns) {
+    if !net::sandbox_ns_exists(&ns) {
         return Err(SlotValidationError::Missing(format!(
             "missing namespace {ns}"
         )));

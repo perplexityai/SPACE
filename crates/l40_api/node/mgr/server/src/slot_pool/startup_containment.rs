@@ -63,7 +63,7 @@ pub(super) fn contain_namespaces(
 }
 
 pub(super) fn contain_namespace(namespace: &str) -> Result<bool, PoolOpenError> {
-    if !net::ns_exists(namespace) {
+    if !net::sandbox_ns_exists(namespace) {
         return Ok(false);
     }
     let tap_exists = net::try_ns_link_exists(namespace, net::TAP_DEVICE).map_err(|source| {
