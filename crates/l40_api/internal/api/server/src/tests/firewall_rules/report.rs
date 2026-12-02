@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use pplx_space_firewall_rules_store::REPORT_MAX_AGE;
+use pplx_space_firewall_rules_store::test_support::wait_for_lock_waiters;
+use pplx_space_firewall_rules_store::{REPORT_MAX_AGE, fetch_instructions};
 use pplx_space_node_mgr_client::proto::{
     FirewallRulesCensus as Census, FirewallRulesCensusGap, FirewallRulesCensusGapKind as Gap,
     FirewallRulesSlotEvidence, FirewallRulesSlotOutcome as Slot, FirewallRulesSlotReason as Reason,
@@ -13,8 +14,14 @@ use pplx_space_node_mgr_client::proto::{
 use super::*;
 use crate::proto::{FirewallRulesReportOutcome as Outcome, ReportFirewallRulesRequest};
 
-/// Bounds every wait on a lock or the clock.
+/// Bounds each wait on a spawned report, a spawned verb or a gate signal.
 const WAIT: Duration = Duration::from_secs(10);
+/// How long `lease` holds each target: longer than any test, so the
+/// opener always finds it live.
+const LEASE: Duration = Duration::from_secs(600);
+/// When an issued target's first check falls due; no test here reaches a
+/// check.
+const FIRST_CHECK_IN: Duration = Duration::from_secs(90);
 
 async fn report(
     client: &mut ClusterApiClient<Channel>,
@@ -99,96 +106,165 @@ async fn row(conn: impl sqlx::PgExecutor<'_>, node: NodeId) -> TestResult<Option
     .await?)
 }
 
-/// Assign `node` `generation` of `revision` and ask it round `round` about
-/// that generation under `epoch`, issued `age` before the database clock.
-async fn ask(
-    pool: &sqlx::PgPool,
-    node: NodeId,
-    (generation, revision): (u64, Uuid),
-    round: u64,
-    epoch: u64,
-    age: Duration,
-) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (node_id) DO UPDATE
-         SET assignment_generation = EXCLUDED.assignment_generation,
-             revision_id = EXCLUDED.revision_id"
-    ))
-    .bind(node)
-    .bind(i64::try_from(generation)?)
-    .bind(revision)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO firewall_rules_node_observations (
-             node_id, manager_epoch, pending_round, pending_round_issued_at,
-             pending_assignment_generation
-         )
-         VALUES ($1, $2, $3, clock_timestamp() - make_interval(secs => $5), $4)
-         ON CONFLICT (node_id) DO UPDATE
-         SET manager_epoch = EXCLUDED.manager_epoch,
-             pending_round = EXCLUDED.pending_round,
-             pending_round_issued_at = EXCLUDED.pending_round_issued_at,
-             pending_assignment_generation = EXCLUDED.pending_assignment_generation"
-    ))
-    .bind(node)
-    .bind(i64::try_from(epoch)?)
-    .bind(i64::try_from(round)?)
-    .bind(i64::try_from(generation)?)
-    .bind(age.as_secs_f64())
-    .execute(pool)
-    .await?;
-    Ok(())
+/// A node's assignment as its rollout's lease issued it.
+struct Issued {
+    target: LeasedTarget,
+    /// The generation and revision issued.
+    assigned: (u64, Uuid),
 }
 
-/// Wait until `count` backends wait on a lock.
-async fn wait_for_lock_waiters(pool: &sqlx::PgPool, count: i64) -> TestResult {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT count(*) FROM pg_stat_activity
-         WHERE datname = current_database() AND wait_event_type = 'Lock'"
+/// Issue each of `nodes` its first assignment from a new rolling rollout,
+/// queuing its wakeup with `Wake`, and keep each lease in flight for the
+/// opener.
+async fn issue(pool: &sqlx::PgPool, nodes: &[NodeId]) -> TestResult<Vec<Issued>> {
+    let rollout = rollout(pool, "rolling").await?;
+    save_targets(pool, rollout, nodes).await?;
+    issue_targets(pool, rollout, nodes.len(), &mut Wake).await
+}
+
+/// Lease `count` of `rollout`'s targets and issue each its first assignment
+/// through `wakeup`.
+async fn issue_targets(
+    pool: &sqlx::PgPool,
+    rollout: RolloutId,
+    count: usize,
+    wakeup: &mut impl Wakeup,
+) -> TestResult<Vec<Issued>> {
+    let mut conn = pool.acquire().await?;
+    let mut issued = Vec::new();
+    for target in lease(&mut conn, rollout, count).await? {
+        let stamp = match issue_first_assignment(&mut conn, &target, FIRST_CHECK_IN, wakeup).await?
+        {
+            Issuance::Issued(stamp) => stamp,
+            other => return Err(format!("{target:?} wasn't issued: {other:?}").into()),
+        };
+        let assignment = fetch_instructions(&mut *conn, target.node_id)
+            .await?
+            .assignment
+            .ok_or("an issued node has no assignment")?;
+        issued.push(Issued {
+            target,
+            assigned: (stamp.assignment_generation, assignment.revision_id.0),
+        });
+    }
+    Ok(issued)
+}
+
+/// Lease `count` of `rollout`'s targets.
+async fn lease(
+    conn: &mut sqlx::PgConnection,
+    rollout: RolloutId,
+    count: usize,
+) -> TestResult<Vec<LeasedTarget>> {
+    let leased = lease_targets(
+        conn,
+        rollout,
+        u64::try_from(count)?,
+        LEASE,
+        u32::try_from(count)?,
+    )
+    .await?;
+    if leased.len() != count {
+        return Err(format!("{} of {count} targets leased", leased.len()).into());
+    }
+    Ok(leased)
+}
+
+/// Ask `issued`'s node about its assignment under `epoch`, as the opener
+/// does, returning the round.
+async fn ask(pool: &sqlx::PgPool, issued: &Issued, epoch: u64) -> TestResult<u64> {
+    let mut conn = pool.acquire().await?;
+    match open_round(&mut conn, &issued.target, epoch, &mut Wake).await? {
+        Opening::Opened(question) => Ok(question.round),
+        other => Err(format!("no round was opened: {other:?}").into()),
+    }
+}
+
+/// Make `node`'s pending round issued `age` before the database clock.
+async fn age_round(conn: impl sqlx::PgExecutor<'_>, node: NodeId, age: Duration) -> TestResult {
+    let aged = sqlx::query(sql!(
+        "UPDATE firewall_rules_node_observations
+         SET pending_round_issued_at = clock_timestamp() - make_interval(secs => $2)
+         WHERE node_id = $1"
     ))
-    .fetch_one(pool)
+    .bind(node)
+    .bind(age.as_secs_f64())
+    .execute(conn)
     .await?
-        < count
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{count} lock waiters never appeared"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    .rows_affected();
+    if aged != 1 {
+        return Err(format!("node {node} has no observation row to age").into());
     }
     Ok(())
 }
 
-/// Lock `node`'s observation row until the returned transaction ends.
-async fn hold_observation(
-    pool: &sqlx::PgPool,
-    node: NodeId,
-) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let mut holder = pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM firewall_rules_node_observations WHERE node_id = $1 FOR UPDATE"
-    ))
-    .bind(node)
-    .execute(&mut *holder)
-    .await?;
-    Ok(holder)
+/// A wakeup that, inside its verb's transaction, says so and waits to be
+/// released before queuing the node's wakeup: the verb holds its locks
+/// meanwhile.
+struct Gate {
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
-/// One enrolled worker whose node-ctl may fetch and report, with a revision.
-struct Reporter {
+impl Wakeup for Gate {
+    async fn wake<C>(&mut self, tx: &mut C, node: NodeId) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        if let Some(release) = self.release.take() {
+            let _ = release.await;
+        }
+        Wake.wake(tx, node).await
+    }
+}
+
+/// A [`Gate`], the signal that its verb waits in it, and its release.
+fn gate() -> (
+    Gate,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let gate = Gate {
+        entered: Some(entered),
+        release: Some(released),
+    };
+    (gate, waiting, release)
+}
+
+/// One enrolled worker whose node-ctl may fetch and report, issued an
+/// assignment by a rolling rollout that still leases it, or, as
+/// [`enrolled`] returns it, not yet issued one.
+struct Reporter<I = Issued> {
     harness: ReviewedClusterApi,
     token: String,
     node: NodeId,
-    revision: Uuid,
+    issued: I,
     pool: sqlx::PgPool,
     _db: TestDb,
 }
 
-async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
+impl Reporter<()> {
+    /// Issue the worker its first assignment from a new rolling rollout.
+    async fn issue(self) -> TestResult<Reporter> {
+        let issued = issue(&self.pool, &[self.node]).await?.remove(0);
+        Ok(Reporter {
+            harness: self.harness,
+            token: self.token,
+            node: self.node,
+            issued,
+            pool: self.pool,
+            _db: self._db,
+        })
+    }
+}
+
+/// An enrolled worker that no rollout has assigned yet.
+async fn enrolled(max_connections: u32) -> TestResult<Option<Reporter<()>>> {
     let Some(ClusterFixture { mut service, db }) =
         cluster_fixture_with_max_connections(max_connections).await?
     else {
@@ -196,7 +272,7 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
     };
     let pool = db.pool.clone();
     let node = register(&pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
-    let revision = insert_revision(&pool, SSH).await?;
+    upsert_snapshot(&pool, node, SnapshotSeed::default()).await?;
     service.firewall_enrollment = Enrollment::Fixture(vec![node]);
     let token = projected_token("node-ctl-a");
     let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
@@ -204,10 +280,17 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
         harness: serve_granting(service, reviews, true, true).await?,
         token,
         node,
-        revision,
+        issued: (),
         pool,
         _db: db,
     }))
+}
+
+async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
+    match enrolled(max_connections).await? {
+        Some(enrolled) => Ok(Some(enrolled.issue().await?)),
+        None => Ok(None),
+    }
 }
 
 /// The stack end to end: the opener's round, fetched through Fetch, answered
@@ -345,31 +428,29 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
 
 /// After a lost acknowledgement and a newer round, a replay of the accepted
 /// report, even with its slots reordered, is a duplicate, and an altered one a
-/// conflict; neither touches round 8 or round 7's evidence. Catches duplicate
-/// detection by round alone or by raw text, a conflict that replaces evidence,
-/// and a late answer that clears the newer round or refreshes the old one.
+/// conflict; neither touches the newer round or the accepted one's evidence.
+/// Catches duplicate detection by round alone or by raw text, a conflict that
+/// compares the accepted round with the report's generation or epoch rather
+/// than its round, a conflict that replaces evidence, and a late answer that
+/// clears the newer round or refreshes the old one.
 #[tokio::test(flavor = "current_thread")]
 async fn replayed_reports_after_a_newer_round_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
         return Ok(());
     };
     let (pool, client) = (&r.pool, &mut r.harness.client);
-    ask(pool, r.node, (12, r.revision), 7, 1, Duration::ZERO).await?;
-    let accepted = incomplete(answer(r.node, 7, (12, r.revision), 1));
+    // A later rollout's assignment, asked under epoch 3, so the accepted
+    // round (1), its generation (2) and the epoch (3) differ.
+    let next = next_rollout(pool, &r.issued.target).await?;
+    let issued = issue_targets(pool, next, 1, &mut Wake).await?.remove(0);
+    let round = ask(pool, &issued, 3).await?;
+    let accepted = incomplete(answer(r.node, round, issued.assigned, 3));
     assert_eq!(
         report(client, &r.token, accepted.clone()).await?,
         Ok(Outcome::Accepted)
     );
-    // The opener's round 8, past the accepted round 7.
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_node_observations
-         SET pending_round = 8, pending_round_issued_at = clock_timestamp(),
-             pending_assignment_generation = 12
-         WHERE node_id = $1"
-    ))
-    .bind(r.node)
-    .execute(pool)
-    .await?;
+    // The opener's next round, past the accepted one.
+    ask(pool, &issued, 3).await?;
     let before = row(pool, r.node).await?;
 
     let mut reordered = accepted.clone();
@@ -388,91 +469,107 @@ async fn replayed_reports_after_a_newer_round_write_nothing() -> TestResult {
     Ok(())
 }
 
-/// A round bound to B/12: an answer naming C at generation 12 isn't about
-/// the node's assignment, and once the assignment moved to C/13, B's answer
-/// is stale and C's can't borrow B's round. Catches acceptance that skips the
-/// current-assignment check or its revision, or matches the round to the
-/// current generation.
+/// A round bound to the node's first assignment: an answer naming another
+/// revision at that generation isn't about the node's assignment, and once a
+/// later rollout moved the assignment on, the first assignment's answer is
+/// stale, as is one pairing the round's generation with the later revision,
+/// and the later one's can't borrow its round. Catches acceptance that skips
+/// the current-assignment check, its revision or its generation, or matches
+/// the round to the current generation.
 #[tokio::test(flavor = "current_thread")]
 async fn answers_for_another_assignment_than_the_round_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
         return Ok(());
     };
     let (pool, client) = (&r.pool, &mut r.harness.client);
-    let c = insert_revision(pool, ORDERED).await?;
-    ask(pool, r.node, (12, r.revision), 7, 1, Duration::ZERO).await?;
+    let other = insert_revision(pool, ORDERED).await?;
+    let round = ask(pool, &r.issued, 1).await?;
     let before = row(pool, r.node).await?;
-    let other_revision = answer(r.node, 7, (12, c), 1);
+    let (generation, _) = r.issued.assigned;
+    let other_revision = answer(r.node, round, (generation, other), 1);
     assert_eq!(
         report(client, &r.token, other_revision).await?,
         Ok(Outcome::Superseded)
     );
     assert_eq!(row(pool, r.node).await?, before);
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_node_assignments
-         SET assignment_generation = 13, revision_id = $2
-         WHERE node_id = $1"
-    ))
-    .bind(r.node)
-    .bind(c)
-    .execute(pool)
-    .await?;
+    let next = next_rollout(pool, &r.issued.target).await?;
+    let moved = issue_targets(pool, next, 1, &mut Wake)
+        .await?
+        .remove(0)
+        .assigned;
     let before = row(pool, r.node).await?;
     for (asked, expected) in [
-        ((12, r.revision), Outcome::Superseded),
-        ((13, c), Outcome::GenerationMismatch),
+        (r.issued.assigned, Outcome::Superseded),
+        // The round's generation with the later revision: only the
+        // assignment's generation tells it apart.
+        ((generation, moved.1), Outcome::Superseded),
+        (moved, Outcome::GenerationMismatch),
     ] {
-        let request = answer(r.node, 7, asked, 1);
+        let request = answer(r.node, round, asked, 1);
         assert_eq!(report(client, &r.token, request).await?, Ok(expected));
-        assert_eq!(row(pool, r.node).await?, before, "{expected:?}");
+        assert_eq!(row(pool, r.node).await?, before, "{asked:?} {expected:?}");
     }
     Ok(())
 }
 
-/// Expired, wrong-epoch and unasked reports, and a late answer to round 7
-/// once round 8 is pending, change nothing and create no row; a round just
+/// Expired, wrong-epoch and unasked reports, unasked both before and after
+/// the worker's first assignment, and a late answer to a round once the
+/// opener asked a newer one, change nothing and create no row; a round just
 /// inside the limit is accepted. Catches a missing epoch or freshness check,
 /// freshness measured from `updated_at` or by another limit than the
 /// opener's, a write keyed by the node or the generation rather than the
-/// pending round, and a report that creates the observation row.
+/// pending round, a report that creates the observation row, and a missing
+/// assignment judged before the missing round.
 #[tokio::test(flavor = "current_thread")]
 async fn reports_outside_the_pending_round_write_nothing() -> TestResult {
-    let Some(mut r) = reporter(2).await? else {
+    let Some(mut unassigned) = enrolled(2).await? else {
         return Ok(());
     };
+    let (pool, client) = (&unassigned.pool, &mut unassigned.harness.client);
+    let revision = insert_revision(pool, SSH).await?;
+    let mut conn = pool.acquire().await?;
+    let instructions = fetch_instructions(&mut *conn, unassigned.node).await?;
+    drop(conn);
+    assert_eq!(instructions.assignment, None);
+    let unasked = answer(unassigned.node, 1, (1, revision), 1);
+    assert_eq!(
+        report(client, &unassigned.token, unasked).await?,
+        Ok(Outcome::NotPending)
+    );
+    assert_eq!(row(pool, unassigned.node).await?, None);
+
+    let mut r = unassigned.issue().await?;
     let (pool, client) = (&r.pool, &mut r.harness.client);
-    let current = (12, r.revision);
-    let unasked = answer(r.node, 7, current, 1);
+    let current = r.issued.assigned;
+    let unasked = answer(r.node, 1, current, 1);
     assert_eq!(
         report(client, &r.token, unasked).await?,
         Ok(Outcome::NotPending)
     );
     assert_eq!(row(pool, r.node).await?, None);
 
+    // Some steps age the pending round or have the opener replace it, as the
+    // clock and the opener would; each then answers the first round or the
+    // newer.
+    let first = ask(pool, &r.issued, 1).await?;
+    let mut newer = first;
     let inside = REPORT_MAX_AGE - Duration::from_secs(5);
-    for (asked, age, request, expected) in [
-        (
-            7,
-            REPORT_MAX_AGE,
-            answer(r.node, 7, current, 1),
-            Outcome::Expired,
-        ),
-        (
-            7,
-            Duration::ZERO,
-            answer(r.node, 7, current, 2),
-            Outcome::EpochMismatch,
-        ),
-        (
-            8,
-            Duration::ZERO,
-            answer(r.node, 7, current, 1),
-            Outcome::NotPending,
-        ),
-        (7, inside, answer(r.node, 7, current, 1), Outcome::Accepted),
+    for (age, reask, answers_newer, epoch, expected) in [
+        (Some(REPORT_MAX_AGE), false, false, 1, Outcome::Expired),
+        // The opener replaces the expired round.
+        (None, true, true, 2, Outcome::EpochMismatch),
+        (None, false, false, 1, Outcome::NotPending),
+        (Some(inside), false, true, 1, Outcome::Accepted),
     ] {
-        ask(pool, r.node, current, asked, 1, age).await?;
+        if let Some(age) = age {
+            age_round(pool, r.node, age).await?;
+        }
+        if reask {
+            newer = ask(pool, &r.issued, 1).await?;
+        }
+        let round = if answers_newer { newer } else { first };
         let before = row(pool, r.node).await?;
+        let request = answer(r.node, round, current, epoch);
         assert_eq!(report(client, &r.token, request).await?, Ok(expected));
         if expected != Outcome::Accepted {
             assert_eq!(row(pool, r.node).await?, before, "{expected:?}");
@@ -493,16 +590,22 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
         return Ok(());
     };
     let pool = &r.pool;
-    let request = answer(r.node, 7, (12, r.revision), 1);
-    let spawn_report = || {
-        let (mut client, token, request) =
-            (r.harness.client.clone(), r.token.clone(), request.clone());
+    let spawn_report = |round| {
+        let (mut client, token) = (r.harness.client.clone(), r.token.clone());
+        let request = answer(r.node, round, r.issued.assigned, 1);
         tokio::spawn(async move { report(&mut client, &token, request).await.unwrap() })
     };
 
-    ask(pool, r.node, (12, r.revision), 7, 1, Duration::ZERO).await?;
-    let mut holder = hold_observation(pool, r.node).await?;
-    let waiting = spawn_report();
+    let round = ask(pool, &r.issued, 1).await?;
+    // Lock the observation row until the holder ends.
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM firewall_rules_node_observations WHERE node_id = $1 FOR UPDATE"
+    ))
+    .bind(r.node)
+    .execute(&mut *holder)
+    .await?;
+    let waiting = spawn_report(round);
     wait_for_lock_waiters(pool, 1).await?;
     let mut probe = pool.begin().await?;
     let pinned = sqlx::query(sql!(
@@ -518,15 +621,7 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
     );
     probe.rollback().await?;
     // The round expires now, after the waiting report's transaction began.
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_node_observations
-         SET pending_round_issued_at = clock_timestamp() - make_interval(secs => $2)
-         WHERE node_id = $1"
-    ))
-    .bind(r.node)
-    .bind(REPORT_MAX_AGE.as_secs_f64())
-    .execute(&mut *holder)
-    .await?;
+    age_round(&mut *holder, r.node, REPORT_MAX_AGE).await?;
     let before = row(&mut *holder, r.node).await?;
     holder.commit().await?;
     assert_eq!(
@@ -535,21 +630,22 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
     );
     assert_eq!(row(pool, r.node).await?, before);
 
-    // A supersede uncommitted when the report starts.
-    ask(pool, r.node, (12, r.revision), 7, 1, Duration::ZERO).await?;
+    // A supersede uncommitted when the report starts: the next rollout's
+    // issuance has written the node's new assignment and waits in its wakeup.
+    // The opener replaces the expired round first.
+    let round = ask(pool, &r.issued, 1).await?;
     let before = row(pool, r.node).await?;
-    let mut supersede = pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_node_assignments
-         SET assignment_generation = 13
-         WHERE node_id = $1"
-    ))
-    .bind(r.node)
-    .execute(&mut *supersede)
-    .await?;
-    let waiting = spawn_report();
+    let next = next_rollout(pool, &r.issued.target).await?;
+    let (mut gate, entered, release) = gate();
+    let issuing = tokio::spawn({
+        let pool = pool.clone();
+        async move { issue_targets(&pool, next, 1, &mut gate).await }
+    });
+    tokio::time::timeout(WAIT, entered).await??;
+    let waiting = spawn_report(round);
     wait_for_lock_waiters(pool, 1).await?;
-    supersede.commit().await?;
+    release.send(()).map_err(|()| "the issuance ended early")?;
+    tokio::time::timeout(WAIT, issuing).await???;
     assert_eq!(
         tokio::time::timeout(WAIT, waiting).await??,
         Ok(Outcome::Superseded)
@@ -558,38 +654,84 @@ async fn reports_are_judged_after_their_lock_waits() -> TestResult {
     Ok(())
 }
 
-/// An answer to round 7, replaced by round 8 while the answer waits on the
-/// observation row, is not pending and leaves round 8 alone. Catches a round
-/// read before the lock, and a write keyed by the node rather than the
-/// pending round.
+/// An answer to an expired round, replaced by the opener's newer round while
+/// the answer waits on the observation row the opener holds, is not pending
+/// and leaves the opener's row as it committed it. Catches a round read
+/// before the lock, a write keyed by the node rather than the pending round,
+/// and a refusal that writes, even only `updated_at`.
 #[tokio::test(flavor = "current_thread")]
 async fn delayed_answers_leave_a_newer_round_pending() -> TestResult {
     let Some(r) = reporter(5).await? else {
         return Ok(());
     };
     let pool = &r.pool;
-    ask(pool, r.node, (12, r.revision), 7, 1, Duration::ZERO).await?;
-    let mut holder = hold_observation(pool, r.node).await?;
-    let (mut client, token) = (r.harness.client.clone(), r.token.clone());
-    let request = answer(r.node, 7, (12, r.revision), 1);
-    let waiting = tokio::spawn(async move { report(&mut client, &token, request).await.unwrap() });
+    let round = ask(pool, &r.issued, 1).await?;
+    age_round(pool, r.node, REPORT_MAX_AGE).await?;
+    let (mut gate, entered, release) = gate();
+    let opening = tokio::spawn({
+        let (pool, target) = (pool.clone(), r.issued.target.clone());
+        async move {
+            let mut conn = pool.acquire().await.map_err(DbError::from)?;
+            open_round(&mut conn, &target, 1, &mut gate).await
+        }
+    });
+    // The opener holds the observation row, its round not yet written.
+    tokio::time::timeout(WAIT, entered).await??;
+    // A holder queued on the row ahead of the answer reads the row the opener
+    // commits, then keeps the answer waiting until it ends.
+    let (read, replaced) = tokio::sync::oneshot::channel();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let holding = tokio::spawn({
+        let (pool, node) = (pool.clone(), r.node);
+        async move {
+            let mut holder = pool.begin().await?;
+            let replaced = sqlx::query_scalar::<_, String>(sql!(
+                "SELECT row_to_json(o)::text FROM firewall_rules_node_observations o
+                 WHERE node_id = $1
+                 FOR UPDATE"
+            ))
+            .bind(node)
+            .fetch_optional(&mut *holder)
+            .await?;
+            let _ = read.send(replaced);
+            let _ = ended.await;
+            holder.commit().await?;
+            TestResult::Ok(())
+        }
+    });
     wait_for_lock_waiters(pool, 1).await?;
-    sqlx::query(sql!(
-        "UPDATE firewall_rules_node_observations
-         SET pending_round = 8, pending_round_issued_at = clock_timestamp()
-         WHERE node_id = $1"
-    ))
-    .bind(r.node)
-    .execute(&mut *holder)
-    .await?;
-    let replaced = row(&mut *holder, r.node).await?;
-    holder.commit().await?;
+    let (mut client, token) = (r.harness.client.clone(), r.token.clone());
+    let request = answer(r.node, round, r.issued.assigned, 1);
+    let waiting = tokio::spawn(async move { report(&mut client, &token, request).await.unwrap() });
+    wait_for_lock_waiters(pool, 2).await?;
+    release.send(()).map_err(|()| "the opener ended early")?;
+    let Opening::Opened(newer) = tokio::time::timeout(WAIT, opening).await??? else {
+        return Err("the opener asked no newer round".into());
+    };
+    let replaced = tokio::time::timeout(WAIT, replaced).await??;
+    end.send(()).map_err(|()| "the holder ended early")?;
+    tokio::time::timeout(WAIT, holding).await???;
     assert_eq!(
         tokio::time::timeout(WAIT, waiting).await??,
         Ok(Outcome::NotPending)
     );
-    assert_eq!(row(pool, r.node).await?, replaced);
+    let mut conn = pool.acquire().await?;
+    let pending = fetch_instructions(&mut *conn, r.node).await?.pending_round;
+    assert_eq!((row(pool, r.node).await?, pending), (replaced, Some(newer)));
     Ok(())
+}
+
+/// End `target`'s lease, finish its rollout and save its node as a later
+/// rollout's target.
+async fn next_rollout(pool: &sqlx::PgPool, target: &LeasedTarget) -> TestResult<RolloutId> {
+    let release = Requeue::Release { error: None };
+    if !requeue(pool, target, &release).await? {
+        return Err(format!("{target:?} wasn't released").into());
+    }
+    set_phase(pool, target.rollout_id, "completed").await?;
+    let next = rollout(pool, "rolling").await?;
+    save_targets(pool, next, &[target.node_id]).await?;
+    Ok(next)
 }
 
 /// Only a report-authorized node-ctl reporting for its own resolved, enrolled
@@ -606,13 +748,19 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     };
     let pool = fixture.db.pool.clone();
     let pool = &pool;
-    let revision = insert_revision(pool, SSH).await?;
     let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     // B at the peer address, so a fallback to it would be caught.
     let b = register(pool, "worker", "ready", "127.0.0.1", "worker-b", "uid-b").await?;
+    let mut answers = Vec::new();
     for node in [a, b] {
-        ask(pool, node, (12, revision), 7, 1, Duration::ZERO).await?;
+        upsert_snapshot(pool, node, SnapshotSeed::default()).await?;
     }
+    for issued in issue(pool, &[a, b]).await? {
+        let round = ask(pool, &issued, 1).await?;
+        answers.push(answer(issued.target.node_id, round, issued.assigned, 1));
+    }
+    answers.sort_by_key(|request| request.node_id != a.to_string());
+    let [own, for_b] = <[_; 2]>::try_from(answers).map_err(|_| "two answers")?;
     let rows = async || -> TestResult<_> { Ok((row(pool, a).await?, row(pool, b).await?)) };
     let before = rows().await?;
 
@@ -630,7 +778,6 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
             service_account_status(AUDIENCE, NODE_CTL),
         ),
     ];
-    let own = answer(a, 7, (12, revision), 1);
     let report_denied = Err((
         Code::PermissionDenied,
         "the caller may not report firewall rules".to_owned(),
@@ -648,7 +795,6 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     let mut report_only = serve_granting(enrolled(), reviews.clone(), false, true).await?;
     let client = &mut report_only.client;
     assert_eq!(fetch(client, Some(&node_ctl_a)).await?, denied());
-    let for_b = answer(b, 7, (12, revision), 1);
     for bearer in [&no_claims, &node_ctl_a] {
         assert_eq!(report(client, bearer, for_b.clone()).await?, report_denied);
     }
@@ -685,23 +831,28 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
     Ok(())
 }
 
-/// Each malformation of an otherwise acceptable report, whose integers are
-/// all 0 and whose census lists every gap kind, is INVALID_ARGUMENT and
-/// writes nothing, and the report itself is accepted: 0 is a value, and an
-/// unset field never reads as 0. Catches a decoder that defaults an unset
-/// field or enum, accepts an unknown enum value, a reason or gap slot that
-/// doesn't fit, a complete census with gaps or extra namespaces, or a bare
-/// census standing in for evidence, and a report the store refuses, here a
-/// duplicate slot, answered as anything but INVALID_ARGUMENT. The store's own
-/// tests cover each of its refusals.
+/// Each malformation of an otherwise acceptable report, whose epoch, slot
+/// generations, extra-namespace count and first slot id are 0, whose round
+/// and generation are 1, as the opener and issuance number from 1, and whose
+/// census lists every gap kind, is INVALID_ARGUMENT and writes nothing, as
+/// it is with the round and generation both 0; a round or a generation of 0,
+/// or both, is refused as another round or generation and writes nothing;
+/// and the report itself is accepted: 0 is a value, and an unset field never
+/// reads as 0. Catches a round or generation of 0 judged before the report
+/// is decoded, and a decoder that defaults an unset field or enum or refuses
+/// a round or generation of 0, alone or together, accepts an unknown enum
+/// value, a reason or gap slot that doesn't fit, a complete census with gaps
+/// or extra namespaces, or a bare census standing in for evidence, and a
+/// report the store refuses, here a duplicate slot, answered as anything but
+/// INVALID_ARGUMENT. The store's own tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
         return Ok(());
     };
     let (pool, client) = (&r.pool, &mut r.harness.client);
-    ask(pool, r.node, (0, r.revision), 0, 0, Duration::ZERO).await?;
-    let mut base = answer(r.node, 0, (0, r.revision), 0);
+    let round = ask(pool, &r.issued, 0).await?;
+    let mut base = answer(r.node, round, r.issued.assigned, 0);
     base.census = Census::Incomplete.into();
     base.census_gaps = vec![
         gap(Gap::Missing, Some(0)),
@@ -760,13 +911,50 @@ async fn malformed_reports_write_nothing() -> TestResult {
         ("duplicate slot", |q| q.slots[3].slot_id = Some(2)),
         ("node_id not a node", |q| q.node_id = "worker-a".into()),
     ];
+    // Each malformation also of the report with round and generation 0,
+    // which no round asks: malformed is judged before the round.
+    let zeroed = ReportFirewallRulesRequest {
+        round: Some(0),
+        assignment_generation: Some(0),
+        ..base.clone()
+    };
     for (label, malform) in malformations {
-        let mut request = base.clone();
-        malform(&mut request);
-        let outcome = report(client, &r.token, request).await?;
+        for (numbering, request) in [("asked", &base), ("round and generation 0", &zeroed)] {
+            let mut request = request.clone();
+            malform(&mut request);
+            let outcome = report(client, &r.token, request).await?;
+            assert_eq!(
+                outcome.map_err(|(code, _)| code),
+                Err(Code::InvalidArgument),
+                "{label}, {numbering}"
+            );
+            assert_eq!(row(pool, r.node).await?, before, "{label}, {numbering}");
+        }
+    }
+    // 0 is a value for the round and the generation too: each, and both, are
+    // judged as another round or generation, not refused as malformed.
+    for (label, request, expected) in [
+        (
+            "round 0",
+            ReportFirewallRulesRequest {
+                round: Some(0),
+                ..base.clone()
+            },
+            Outcome::NotPending,
+        ),
+        (
+            "generation 0",
+            ReportFirewallRulesRequest {
+                assignment_generation: Some(0),
+                ..base.clone()
+            },
+            Outcome::GenerationMismatch,
+        ),
+        ("round and generation 0", zeroed, Outcome::NotPending),
+    ] {
         assert_eq!(
-            outcome.map_err(|(code, _)| code),
-            Err(Code::InvalidArgument),
+            report(client, &r.token, request).await?,
+            Ok(expected),
             "{label}"
         );
         assert_eq!(row(pool, r.node).await?, before, "{label}");

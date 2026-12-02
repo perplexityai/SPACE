@@ -4933,6 +4933,46 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
             .await?
         );
     }
+    // A location orphaned but still attached proves nothing, and doesn't hand
+    // the latest-attempt proof back to an older attempt. Every writer that
+    // orphans a location also detaches it in the same statement, so no
+    // writer leaves one; both readiness reads still refuse it, and only this
+    // step tests that.
+    let (latest_artifact, latest) = (LocalArtifactId::new(), SnapshotId::new());
+    begin_artifact_backup_from_node(
+        &fixture.service,
+        std::net::IpAddr::V4(worker_b_ip),
+        sandbox_id,
+        latest_artifact,
+        latest,
+        pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+        pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
+    )
+    .await?;
+    finalize_ready_from_node(&fixture.service, worker_b_ip, latest).await?;
+    let latest_proof = Artifact::LatestReadySuspendSnapshotId(latest.to_string());
+    if !check(sandbox_id, latest_proof.clone(), Some(worker_a_ip)).await? {
+        return Err(format!("attempt {latest} is not the latest ready suspend attempt").into());
+    }
+    if !check(sandbox_id, exact(latest_artifact, full), Some(worker_a_ip)).await? {
+        return Err(format!("artifact {latest_artifact} has no ready backup").into());
+    }
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
+    ))
+    .bind(latest)
+    .execute(pool)
+    .await?;
+    assert!(!check(sandbox_id, exact(latest_artifact, full), Some(worker_a_ip)).await?);
+    assert!(
+        !check(
+            sandbox_id,
+            Artifact::LatestReadySuspendSnapshotId(suspend_attempt.to_string()),
+            Some(worker_a_ip)
+        )
+        .await?
+    );
+    assert!(!check(sandbox_id, latest_proof, Some(worker_a_ip)).await?);
     Ok(())
 }
 
