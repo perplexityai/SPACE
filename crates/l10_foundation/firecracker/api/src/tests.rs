@@ -74,17 +74,11 @@ fn assert_non_utf8_path_error(error: FcApiError, expected_field: &'static str) {
     }
 }
 
-fn rootfs_limiter() -> RateLimiter {
-    RateLimiter {
-        bandwidth: TokenBucket {
-            size: 104_857_600,
-            refill_time_ms: 1000,
-        },
-        operations: TokenBucket {
-            size: 5_000,
-            refill_time_ms: 5_000,
-        },
-    }
+fn rootfs_limiter() -> serde_json::Value {
+    serde_json::json!({
+        "bandwidth": { "size": 104_857_600, "refill_time": 1000 },
+        "ops": { "size": 5_000, "refill_time": 5_000 }
+    })
 }
 
 #[test]
@@ -101,13 +95,11 @@ fn drive_rate_limiter_request_matches_firecracker_contract() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_drive_rate_limiter_update_patches_the_drive() {
+/// Accept one request, answer it with 204 and return its head and body.
+fn one_request(socket: &Path) -> tokio::task::JoinHandle<(String, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("firecracker.socket");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let firecracker = tokio::spawn(async move {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut chunk = [0_u8; 4096];
@@ -133,7 +125,14 @@ async fn a_drive_rate_limiter_update_patches_the_drive() {
             .await
             .unwrap();
         (head, body)
-    });
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_rate_limiter_update_patches_the_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("firecracker.socket");
+    let firecracker = one_request(&socket);
 
     FcApiClient::new(&socket)
         .update_drive_rate_limiter("rootfs", &rootfs_limiter())
@@ -147,20 +146,44 @@ async fn a_drive_rate_limiter_update_patches_the_drive() {
     );
 }
 
-#[test]
-fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
-    use pplx_space_execution_spec::{BalloonConfig, BalloonDevice};
-    use std::num::NonZeroU32;
+#[tokio::test(flavor = "current_thread")]
+async fn drive_operations_request_matches_firecracker_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("firecracker.socket");
+    let firecracker = one_request(&socket);
 
+    FcApiClient::new(&socket)
+        .update_drive_operations("scratch", 12_000, 3_000)
+        .await
+        .unwrap();
+    let (head, body) = firecracker.await.unwrap();
+    assert_eq!(head.lines().next(), Some("PATCH /drives/scratch HTTP/1.1"));
+    let body = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "drive_id": "scratch",
+            "rate_limiter": {
+                "ops": { "size": 12_000, "refill_time": 3_000, "one_time_burst": 0 }
+            }
+        })
+    );
+    assert!(body["rate_limiter"].get("bandwidth").is_none());
+}
+
+#[test]
+fn balloon_device_json_parses_for_each_mode() {
+    let device = |amount_mib, deflate_on_oom, stats_polling_interval_s, hinting, reporting| {
+        FirecrackerBalloon {
+            amount_mib,
+            deflate_on_oom,
+            stats_polling_interval_s,
+            free_page_hinting: hinting,
+            free_page_reporting: reporting,
+        }
+    };
     let cases = [
         (
-            BalloonConfig::new(
-                BalloonDevice::Inflate {
-                    amount_mib: NonZeroU32::new(1024).unwrap(),
-                    deflate_on_oom: true,
-                },
-                0,
-            ),
             serde_json::json!({
                 "amount_mib": 1024,
                 "deflate_on_oom": true,
@@ -168,9 +191,9 @@ fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
                 "free_page_hinting": false,
                 "free_page_reporting": false
             }),
+            device(1024, true, 0, false, false),
         ),
         (
-            BalloonConfig::new(BalloonDevice::FreePageReporting, 5),
             serde_json::json!({
                 "amount_mib": 0,
                 "deflate_on_oom": false,
@@ -178,9 +201,9 @@ fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
                 "free_page_hinting": false,
                 "free_page_reporting": true
             }),
+            device(0, false, 5, false, true),
         ),
         (
-            BalloonConfig::new(BalloonDevice::FreePageHinting, 0),
             serde_json::json!({
                 "amount_mib": 0,
                 "deflate_on_oom": false,
@@ -188,15 +211,14 @@ fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
                 "free_page_hinting": true,
                 "free_page_reporting": false
             }),
+            device(0, false, 0, true, false),
         ),
     ];
-    for (config, expected) in cases {
-        let rendered = balloon_json(config);
-        assert_eq!(rendered, expected, "{config:?}");
-        // What Firecracker reports back for the device maps to the same mode.
+    for (body, expected) in cases {
         assert_eq!(
-            FirecrackerBalloon::from_json(&rendered).unwrap().mode(),
-            config.mode()
+            FirecrackerBalloon::from_json(&body).unwrap(),
+            expected,
+            "{body}"
         );
     }
 }

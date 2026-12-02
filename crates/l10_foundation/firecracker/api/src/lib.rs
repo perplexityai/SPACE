@@ -1,6 +1,10 @@
+//! A client for Firecracker's HTTP API on its Unix socket: pause and resume
+//! a VM, create and load snapshots, update a drive's rate limiter, read the
+//! VM's state and configuration, and drive the balloon device's free-page
+//! hinting.
+
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use pplx_space_execution_spec::{BalloonConfig, BalloonMode, RateLimiter, TokenBucket};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -78,9 +82,9 @@ impl FromStr for FirecrackerVmState {
     }
 }
 
-// SPACE intentionally uses Firecracker diff snapshots with dirty-page tracking.
-// Full snapshots were measured to write the entire guest memory file on every
-// suspend/checkpoint, while diff snapshots scale with the dirty set and do not
+// This client always asks for Firecracker diff snapshots with dirty-page
+// tracking. Full snapshots were measured to write the entire guest memory file
+// on every snapshot, while diff snapshots scale with the dirty set and do not
 // regress restore latency.
 const CREATE_SNAPSHOT_TYPE: &str = "Diff";
 const LOAD_SNAPSHOT_RESUME_VM: bool = false;
@@ -110,8 +114,8 @@ impl FcApiClient {
         self.patch_vm("Resumed").await
     }
 
-    /// Create a snapshot using SPACE's default Firecracker snapshot options.
-    /// VM must be paused first.
+    /// Create a snapshot with the options this client always asks for (a
+    /// diff snapshot). VM must be paused first.
     pub async fn create_snapshot(
         &self,
         snapshot_path: impl AsRef<Path>,
@@ -131,14 +135,15 @@ impl FcApiClient {
         self.put("/snapshot/load", &body).await
     }
 
-    /// Replace a drive's rate limiter. Valid once the VM exists, including
-    /// right after a snapshot load while it is still paused.
+    /// Replace a drive's rate limiter. `rate_limiter` is Firecracker's
+    /// `rate_limiter` object and is sent as given. Valid once the VM exists,
+    /// including right after a snapshot load while it is still paused.
     pub async fn update_drive_rate_limiter(
         &self,
         drive_id: &str,
-        limiter: &RateLimiter,
+        rate_limiter: &serde_json::Value,
     ) -> Result<(), FcApiError> {
-        let body = drive_rate_limiter_request_body(drive_id, limiter);
+        let body = drive_rate_limiter_request_body(drive_id, rate_limiter);
         self.request("PATCH", &format!("/drives/{drive_id}"), &body)
             .await
     }
@@ -152,14 +157,15 @@ impl FcApiClient {
     pub async fn update_drive_operations(
         &self,
         drive_id: &str,
-        operations: TokenBucket,
+        size: u64,
+        refill_time_ms: u64,
     ) -> Result<(), FcApiError> {
         self.request(
             "PATCH",
             &format!("/drives/{drive_id}"),
             &serde_json::json!({"drive_id": drive_id, "rate_limiter": {"ops": {
-                "size": operations.size,
-                "refill_time": operations.refill_time_ms,
+                "size": size,
+                "refill_time": refill_time_ms,
                 "one_time_burst": 0
             }}}),
         )
@@ -366,29 +372,13 @@ fn create_snapshot_request_body(
     }))
 }
 
-fn drive_rate_limiter_request_body(drive_id: &str, limiter: &RateLimiter) -> serde_json::Value {
+fn drive_rate_limiter_request_body(
+    drive_id: &str,
+    rate_limiter: &serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "drive_id": drive_id,
-        "rate_limiter": rate_limiter_json(limiter),
-    })
-}
-
-/// A Firecracker `rate_limiter` object, as a drive or network interface
-/// takes it at boot or in a PATCH.
-pub fn rate_limiter_json(limiter: &RateLimiter) -> serde_json::Value {
-    crate::boot::token_buckets(limiter)
-}
-
-/// A Firecracker `balloon` device object, as the VM configuration takes it
-/// at boot. Field names follow Firecracker's `BalloonDeviceConfig`, which
-/// rejects unknown fields.
-pub fn balloon_json(config: BalloonConfig) -> serde_json::Value {
-    serde_json::json!({
-        "amount_mib": config.amount_mib(),
-        "deflate_on_oom": config.deflate_on_oom(),
-        "stats_polling_interval_s": config.stats_polling_interval_s(),
-        "free_page_hinting": config.free_page_hinting(),
-        "free_page_reporting": config.free_page_reporting()
+        "rate_limiter": rate_limiter,
     })
 }
 
@@ -426,21 +416,9 @@ impl FirecrackerBalloon {
             free_page_reporting: optional_bool(body, "free_page_reporting")?,
         })
     }
-
-    /// The SPACE balloon mode that renders this device. SPACE enables one
-    /// feature per device; a device with none is a plain inflation balloon.
-    pub const fn mode(self) -> BalloonMode {
-        if self.free_page_hinting {
-            BalloonMode::FreePageHinting
-        } else if self.free_page_reporting {
-            BalloonMode::FreePageReporting
-        } else {
-            BalloonMode::Inflate
-        }
-    }
 }
 
-/// The subset of `GET /balloon/statistics` SPACE records. Guest-reported
+/// The subset of `GET /balloon/statistics` this client reads. Guest-reported
 /// fields are absent until the guest driver first reports them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FirecrackerBalloonStatistics {

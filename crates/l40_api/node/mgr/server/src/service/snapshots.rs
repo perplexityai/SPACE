@@ -951,7 +951,9 @@ impl NodeManagerService {
         // from. Replace it with the sandbox's own while the VM is still
         // paused; a sandbox must not run under another VM's limits.
         if let Some(limiter) = rootfs_limiter
-            && let Err(error) = client.update_drive_rate_limiter("rootfs", limiter).await
+            && let Err(error) = client
+                .update_drive_rate_limiter("rootfs", &crate::fc_api::rate_limiter_json(limiter))
+                .await
         {
             let status = Status::internal(format!(
                 "apply rootfs rate limit after snapshot load failed: {error}"
@@ -1620,7 +1622,7 @@ async fn prepare_balloon_for_snapshot(
             return;
         }
     };
-    let mode = balloon.mode();
+    let mode = crate::fc_api::balloon_mode(balloon);
     if balloon.stats_polling_interval_s > 0 {
         match tokio::time::timeout(BALLOON_PROBE_TIMEOUT, client.balloon_statistics()).await {
             Ok(Ok(stats)) => {
