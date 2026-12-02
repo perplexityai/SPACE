@@ -624,7 +624,7 @@ The harness normally runs the Kubernetes substrate: a pod per sandbox, placed
 by kube-scheduler. `SPACE_KIND_SUBSTRATE=direct` (`lib/substrate.sh`; the
 default is `kubernetes`) runs the same cluster and images with the API and
 cluster controller on the Direct substrate
-(`crates/l40_api/api/src/controllers/substrate/direct.rs`): they place node-local
+(`crates/l40_api/substrate/direct/src/lib.rs`): they place node-local
 VMs on the nodes in the Direct node registry and create no sandbox pods. The
 selection is per cluster, for its lifetime. Its database holds one substrate's
 node and sandbox rows, so the bring-up refuses a cluster running the other one

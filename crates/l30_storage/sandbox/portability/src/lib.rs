@@ -555,7 +555,7 @@ pub fn sandbox_attached_anywhere(sandbox_alias: &str) -> String {
 ///
 /// Three of the paths that write a route pin it to the placement columns,
 /// each differently. All live in
-/// `crates/l40_api/api/src/controllers/substrate/direct.rs`:
+/// `crates/l40_api/substrate/direct/src/lib.rs`:
 ///
 /// * `persist_route_identity_receipt` moves `current_node_id` to a different
 ///   node only under an `EXISTS` requiring `sandboxes.active_node_id` to

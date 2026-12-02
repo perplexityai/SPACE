@@ -22,10 +22,10 @@ don't add a second cache or fall back to a full-object GET to get it.
 ## Substrate contract
 
 Both substrates are supported. Kubernetes runs production. Direct
-(`direct.rs`: registered nodes, node-local VMs, no pod per sandbox) runs
-single-host and non-Kubernetes deployments and is the planned base for
-pod-less hosting on Kubernetes nodes. Breaking or silently degrading either
-is a regression, whichever one the change was for.
+(`crates/l40_api/substrate/direct/src/lib.rs`: registered nodes, node-local
+VMs, no pod per sandbox) runs single-host and non-Kubernetes deployments and
+is the planned base for pod-less hosting on Kubernetes nodes. Breaking or
+silently degrading either is a regression, whichever one the change was for.
 
 An adapter should answer only two kinds of question. Nodes: which exist, how
 to reach a node's node-api, whether a node may take new work, whether it is
@@ -34,10 +34,11 @@ suspend, retire and delete one execution on a chosen node; connect to it;
 what the infrastructure observes about it. Placement, admission, warm-pool
 policy, lifecycle transitions, leases, generation allocation, retries and
 failure exits, repair, drain and evacuation are core logic. It belongs once,
-in shared code outside `direct.rs` and `kubernetes/` that calls the adapter,
-such as the sandbox controller (`controllers/sandbox/`) and
-`pplx-space-sandbox-store`. Much of it still lives in the adapters. That code
-is debt: don't extend it, and put new core logic in shared code.
+in shared code outside `crates/l40_api/substrate/direct/src/lib.rs` and
+`kubernetes/` that calls the adapter, such as the sandbox controller
+(`controllers/sandbox/`) and `pplx-space-sandbox-store`. Much of it still
+lives in the adapters. That code is debt: don't extend it, and put new core
+logic in shared code.
 
 For new work:
 
@@ -50,11 +51,12 @@ For new work:
   row names both.
 - Record every gap. If one substrate cannot support an operation yet, return
   `SubstrateError::Unsupported` from it and add a row to the gap table in its
-  module doc (`direct.rs` or `kubernetes/mod.rs`). An `Unsupported` without a
-  row, or a row without an owner and a removal plan, fails review; an
-  existing row is not precedent for a new one. A PR that changes Direct's
-  behavior updates the `direct.rs` module doc, and the PR that closes a gap
-  deletes its row.
+  module doc (`crates/l40_api/substrate/direct/src/lib.rs` or
+  `kubernetes/mod.rs`). An `Unsupported` without a row, or a row without an
+  owner and a removal plan, fails review; an existing row is not precedent for
+  a new one. A PR that changes Direct's behavior updates the
+  `crates/l40_api/substrate/direct/src/lib.rs` module doc, and the PR that
+  closes a gap deletes its row.
 - No single-substrate reconcilers for sandbox or node state. A loop that
   repairs, retries, drains, evacuates or collects that state runs for both
   substrates and reaches it through the adapter. A loop that manages
@@ -104,9 +106,9 @@ For new work:
 - `node_direct`, `sandbox_direct_route_identities` and
   `sandbox_direct_route_provenance` are Direct's tables, owned by
   `pplx-space-direct-store`. Outside tests, write the route-identity and
-  provenance tables only from `direct.rs`, through that store's verbs,
-  and `node_direct` only from the Direct node registry
-  (`routes/admin/node_maintenance.rs`), through
+  provenance tables only from `crates/l40_api/substrate/direct/src/lib.rs`,
+  through that store's verbs, and `node_direct` only from the Direct node
+  registry (`routes/admin/node_maintenance.rs`), through
   `pplx-space-direct-coordinator`, which writes it together with `nodes`.
   Elsewhere, read them only through an existing query that joins them
   (archcheck's `pattern_ratchet.direct_tables`). Direct-table joins in
@@ -120,10 +122,10 @@ substrate-dependent test that runs on one substrate names the gap row that
 keeps it off the other.
 
 A test that uses Postgres fails when Postgres is unavailable. Only the
-optional fixtures (`try_pg_test_db` and its variants, which `direct/tests.rs`
-uses) skip instead, and only when the run sets `SPACE_TEST_DEPS_OPTIONAL`.
-Such a skip is not evidence the test passed ("Service-dependency tests" in
-`docs/rust/space-conventions.md`).
+optional fixtures (`try_pg_test_db` and its variants, which
+`crates/l40_api/substrate/direct/src/tests.rs` uses) skip instead, and only
+when the run sets `SPACE_TEST_DEPS_OPTIONAL`. Such a skip is not evidence the
+test passed ("Service-dependency tests" in `docs/rust/space-conventions.md`).
 
 ## Task detail
 

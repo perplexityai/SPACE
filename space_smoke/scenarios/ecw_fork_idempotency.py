@@ -11,7 +11,7 @@ PATH = "/tmp/space-smoke-fork-replay.txt"
 
 
 # Forks are Kubernetes-only: the Direct substrate answers them Unsupported
-# (crates/l40_api/api/src/controllers/substrate/direct.rs).
+# (crates/l40_api/substrate/direct/src/lib.rs).
 @smoke.scenario(
     "ecw.fork_idempotency", sandbox=smoke.SandboxConfig(timeout=600), substrates=("kubernetes",)
 )

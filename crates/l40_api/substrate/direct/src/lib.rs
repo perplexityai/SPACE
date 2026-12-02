@@ -1,7 +1,7 @@
 //! The Direct substrate: [`DirectSubstrate`] dials each worker's node-api at
 //! `node_direct.node_api_endpoint`, with no sandbox pods. The rules for
-//! changing it are in this directory's `AGENTS.md`. Below is what it does
-//! today: a selection, not a complete classification.
+//! changing it are in `crates/l40_api/api/src/controllers/substrate/AGENTS.md`.
+//! Below is what it does today: a selection, not a complete classification.
 //!
 //! # Operations
 //!
