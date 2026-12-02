@@ -8777,6 +8777,7 @@ dependencies = [
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-sbx-mgr-node-mgr-transport",
  "pplx-space-sbx-mgr-store",
  "pplx-space-sbx-mgr-vm-diagnostics",
  "pplx-space-semver",
@@ -8881,6 +8882,26 @@ name = "pplx-space-sbx-mgr-migrations"
 version = "0.8.2"
 dependencies = [
  "sqlx",
+]
+
+[[package]]
+name = "pplx-space-sbx-mgr-node-mgr-transport"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "http 1.5.0",
+ "pplx-space-common-grpc",
+ "pplx-space-node-mgr-client",
+ "prost",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

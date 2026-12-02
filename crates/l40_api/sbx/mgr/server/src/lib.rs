@@ -15,7 +15,6 @@ mod lifecycle_metrics;
 pub mod local_artifacts;
 pub mod metrics;
 mod net_gateway_clients;
-pub(crate) mod node_manager_transport;
 mod node_state_sync;
 pub(crate) mod retained_source;
 pub(crate) mod rootfs_encryption;
@@ -38,6 +37,7 @@ mod transfer_directory;
 pub(crate) mod watchdog;
 
 pub use pplx_space_sbx_mgr_client::{SOCKET_PATH, proto};
+pub(crate) use pplx_space_sbx_mgr_node_mgr_transport as node_manager_transport;
 pub(crate) use pplx_space_sbx_mgr_store::auto_lifecycle_delete_receipts;
 pub(crate) use pplx_space_sbx_mgr_store::{
     auto_lifecycle, db, endpoint_proof, restore_operation, state,

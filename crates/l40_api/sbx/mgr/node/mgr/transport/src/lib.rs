@@ -8,6 +8,9 @@
 //! constructor's retry policy and connection timing. Tests substitute a
 //! transport serving an in-process node-manager.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 use std::sync::Arc;
 
 pub use pplx_space_node_mgr_client::{ConnectError, NodeManagerGrpcClient};
@@ -75,5 +78,6 @@ impl NodeManagerConnector {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fake;
+#[cfg(feature = "test-support")]
+#[allow(clippy::unwrap_used)]
+pub mod fake;

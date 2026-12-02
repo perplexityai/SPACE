@@ -28,13 +28,13 @@ type Route = Arc<
 
 /// The RPCs a [`FakeNodeManager`] answers, keyed by method name.
 #[derive(Default)]
-pub(crate) struct FakeNodeManager {
+pub struct FakeNodeManager {
     routes: HashMap<&'static str, Route>,
 }
 
 impl FakeNodeManager {
     /// Answer `method` (for example `"StopProcess"`) with `handler`.
-    pub(crate) fn unary<Req, Resp, F>(self, method: &'static str, handler: F) -> Self
+    pub fn unary<Req, Resp, F>(self, method: &'static str, handler: F) -> Self
     where
         Req: prost::Message + Default + Send + 'static,
         Resp: prost::Message + Send + 'static,
@@ -45,7 +45,7 @@ impl FakeNodeManager {
 
     /// Answer `method` with the future `handler` returns, for a call that
     /// must wait, or never answer, as a node-manager queued behind a lock.
-    pub(crate) fn unary_async<Req, Resp, F, Fut>(mut self, method: &'static str, handler: F) -> Self
+    pub fn unary_async<Req, Resp, F, Fut>(mut self, method: &'static str, handler: F) -> Self
     where
         Req: prost::Message + Default + Send + 'static,
         Resp: prost::Message + Send + 'static,
@@ -66,7 +66,7 @@ impl FakeNodeManager {
     }
 
     /// Start serving. The server stops when the returned handle drops.
-    pub(crate) fn serve(self) -> ServedNodeManager {
+    pub fn serve(self) -> ServedNodeManager {
         let sockets = tempfile::tempdir().unwrap();
         let socket = sockets.path().join("node-manager.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -110,7 +110,7 @@ impl FakeNodeManager {
 }
 
 /// A running [`FakeNodeManager`].
-pub(crate) struct ServedNodeManager {
+pub struct ServedNodeManager {
     connector: NodeManagerConnector,
     calls: Arc<Mutex<Vec<String>>>,
     stop: CancellationToken,
@@ -119,13 +119,13 @@ pub(crate) struct ServedNodeManager {
 
 impl ServedNodeManager {
     /// A connector whose clients all reach this server.
-    pub(crate) fn connector(&self) -> NodeManagerConnector {
+    pub fn connector(&self) -> NodeManagerConnector {
         self.connector.clone()
     }
 
     /// Method names of every call received, answered or refused, in arrival
     /// order.
-    pub(crate) fn calls(&self) -> Vec<String> {
+    pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -138,7 +138,7 @@ impl Drop for ServedNodeManager {
 
 /// A connector whose clients are all `client`, for tests that already serve a
 /// node-manager of their own.
-pub(crate) fn fixed_client(client: NodeManagerGrpcClient) -> NodeManagerConnector {
+pub fn fixed_client(client: NodeManagerGrpcClient) -> NodeManagerConnector {
     NodeManagerConnector::new(Arc::new(InProcess(client)))
 }
 
@@ -147,20 +147,20 @@ pub(crate) fn fixed_client(client: NodeManagerGrpcClient) -> NodeManagerConnecto
 /// node whose node-manager is down, `connect` and `connect_once` fail to dial
 /// and a lazy client's calls fail with `Unavailable`. `connect` dials once
 /// rather than waiting out the host connector's retry budget.
-pub(crate) fn unbound(socket: &Path) -> NodeManagerConnector {
+pub fn unbound(socket: &Path) -> NodeManagerConnector {
     NodeManagerConnector::new(Arc::new(Unbound(socket.to_owned())))
 }
 
 /// A connector whose clients dial `socket`, a path nothing binds, only when
 /// called: `connect` succeeds and every call then fails in the transport with
 /// `Unavailable`, as when node-manager goes away between the dial and a call.
-pub(crate) fn unbound_on_call(socket: &Path) -> NodeManagerConnector {
+pub fn unbound_on_call(socket: &Path) -> NodeManagerConnector {
     fixed_client(lazy_client(socket))
 }
 
 /// [`unbound`] on a socket in a fresh directory that nothing creates, for
 /// tests that build a subsystem context rather than a service.
-pub(crate) fn unbound_in_absent_dir() -> NodeManagerConnector {
+pub fn unbound_in_absent_dir() -> NodeManagerConnector {
     unbound(
         &std::env::temp_dir()
             .join(format!("space-sbx-mgr-test-{}", uuid::Uuid::now_v7()))
@@ -172,14 +172,14 @@ pub(crate) fn unbound_in_absent_dir() -> NodeManagerConnector {
 /// saturated node-manager does: its socket is bound, so a dial completes into
 /// the listen backlog, but nothing ever accepts it, so neither the HTTP/2
 /// handshake nor any call completes.
-pub(crate) struct StalledNodeManager {
+pub struct StalledNodeManager {
     connector: NodeManagerConnector,
     _listener: tokio::net::UnixListener,
     _sockets: tempfile::TempDir,
 }
 
 impl StalledNodeManager {
-    pub(crate) fn bind() -> Self {
+    pub fn bind() -> Self {
         let sockets = tempfile::tempdir().unwrap();
         let socket = sockets.path().join("node-manager.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -191,7 +191,7 @@ impl StalledNodeManager {
     }
 
     /// A connector whose clients all reach this socket.
-    pub(crate) fn connector(&self) -> NodeManagerConnector {
+    pub fn connector(&self) -> NodeManagerConnector {
         self.connector.clone()
     }
 }
