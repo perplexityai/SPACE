@@ -653,16 +653,18 @@ class SmokeServices:
         ) -> tuple[str, Compensation]:
             if not isinstance(kind, KindHarness):
                 raise SmokeConfigurationError("ECW pool claims require the local Kind backend")
-            api_key = secrets.token_hex(32)
+            name = run_api_key_name("ecw-pool-claim")
+            context.record("ecw_pool_claim_api_key_name", name)
             context.scope.defer(
-                "delete run-scoped ECW credential",
-                lambda: kind.delete_api_key(api_key),
+                "revoke run-scoped ECW credential",
+                lambda: kind.revoke_api_key(name),
                 critical=True,
             )
-            kind.seed_api_key(api_key)
+            with context.phase("mint run-scoped ECW pool-claim credential"):
+                secret = kind.mint_api_key(name)
             creator = EcwSdk(
                 EcwConfig(
-                    api_key=api_key,
+                    api_key=secret,
                     api_url=kind.config.api_url,
                     api_host=kind.environment.get("ECW_API_HOST", "api.local.e2b.test"),
                 )
