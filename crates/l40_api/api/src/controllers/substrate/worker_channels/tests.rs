@@ -85,3 +85,33 @@ async fn callers_share_a_failed_dial_and_the_next_call_dials_again() {
     );
     assert_eq!(channels.len(), 0, "a failed dial is not kept");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn kept_worker_channels_serve_every_call_to_a_worker()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+
+    let server = pplx_space_node_api_sim::SimWorkerHarness::builder("node-api-endpoint-test-node")
+        .start()
+        .await?;
+    let addr = server.endpoint().to_string();
+    let channels = channels();
+    for sandbox in ["kept-channel-first", "kept-channel-second"] {
+        let mut client = channels.client(&addr).await?;
+        client
+            .spaced_wait_ready(pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest {
+                sandbox_id: sandbox.to_string(),
+                timeout: None,
+            })
+            .await?;
+    }
+    assert_eq!(
+        channels.len(),
+        1,
+        "the second call reuses the first channel"
+    );
+    drop(server);
+    Ok(())
+}

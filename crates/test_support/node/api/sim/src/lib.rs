@@ -13,10 +13,16 @@ pub mod node_info;
 pub mod processes;
 pub mod state;
 pub mod templates;
+pub mod test_process;
 pub mod worker;
 
 pub use harness::{SimWorkerHarness, SimWorkerHarnessBuilder, SimWorkerHarnessError};
 pub use node_info::SimNodeInfoService;
 pub use processes::{SimProcessError, SimProcessSpec, SimProcessTable};
 pub use state::{SandboxRecord, SimState, SimStateError, Snapshot};
+pub use test_process::{
+    enter_sim_worker_process, enter_sim_worker_process_with,
+    enter_sim_worker_process_with_owned_token_files,
+    enter_sim_worker_process_with_owned_token_files_and,
+};
 pub use worker::{SimWorkerApiInternalService, SimWorkerApiService};

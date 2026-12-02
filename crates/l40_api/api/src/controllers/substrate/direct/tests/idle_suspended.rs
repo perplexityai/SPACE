@@ -192,8 +192,8 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
     let node_id = NodeId::new();
     let (server, state) = start_sim_worker(node_id).await?;
     seed_worker(&fixture.pool, node_id, server.endpoint()).await?;
-    let no_wake = crate::e2b::auto_lifecycle_policy(60, true, false);
-    let wake_on_access = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let no_wake = suspend_on_access_idle(60, false);
+    let wake_on_access = suspend_on_access_idle(60, true);
 
     for (label, local_policy, restore_in_flight, expect) in [
         ("override denies", &no_wake, false, Expect::Refused),
@@ -304,8 +304,8 @@ async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -
     let node_id = NodeId::new();
     let (server, state) = start_sim_worker(node_id).await?;
     seed_worker(&fixture.pool, node_id, server.endpoint()).await?;
-    let no_wake = crate::e2b::auto_lifecycle_policy(60, true, false);
-    let wake_on_access = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let no_wake = suspend_on_access_idle(60, false);
+    let wake_on_access = suspend_on_access_idle(60, true);
 
     for (label, local_policy, expect_wake) in [
         ("override denies", &no_wake, false),
@@ -796,7 +796,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
     let (other_server, other) = start_sim_worker(other_id).await?;
     seed_worker(&fixture.pool, source_id, source_server.endpoint()).await?;
     seed_worker(&fixture.pool, other_id, other_server.endpoint()).await?;
-    let wake_on_access = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let wake_on_access = suspend_on_access_idle(60, true);
 
     for (label, entry, first_wake_fails) in [
         ("wake whose first Wake fails", Entry::Wake, true),
@@ -1016,7 +1016,7 @@ async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResul
         server.endpoint(),
     )
     .await?;
-    let policy = crate::e2b::auto_lifecycle_policy(60, true, true);
+    let policy = suspend_on_access_idle(60, true);
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
@@ -1119,7 +1119,7 @@ async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -
     set_auto_lifecycle_policy(
         &fixture.pool,
         sandbox_id,
-        &crate::e2b::auto_lifecycle_policy(60, true, false),
+        &suspend_on_access_idle(60, false),
     )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
