@@ -21,6 +21,10 @@ use pplx_space_sandbox_store::fork_source_lifecycle::{
 };
 #[cfg(test)]
 use pplx_space_sql_locator::sql;
+use reconnect::{
+    reconnect_admission_refusal_outcome, record_reconnect_attempt,
+    record_reconnect_substrate_error, resolve_activation_options,
+};
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
 
 const FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS: usize = 4;
@@ -2944,6 +2948,7 @@ impl SandboxController {
     }
 }
 
+pub(super) mod reconnect;
 pub(crate) mod user_admission;
 
 #[cfg(test)]

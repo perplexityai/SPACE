@@ -3,52 +3,6 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_template_model::TemplateId;
 
-mod activation_timeout_tests {
-    use super::*;
-    use crate::models::SandboxActivationRequest;
-
-    #[test]
-    fn caller_ready_timeout_is_clamped_to_alb_budget() {
-        // A caller-supplied wait above the budget must be capped, or the
-        // restore/wake/start handler could run past the gateway ceiling.
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(600),
-        };
-        let options = resolve_activation_options(Some(&request), true).unwrap();
-        assert_eq!(options.ready_timeout, DEFAULT_BLOCKING_WAIT_TIMEOUT);
-    }
-
-    #[test]
-    fn caller_ready_timeout_below_budget_is_preserved() {
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(30),
-        };
-        let options = resolve_activation_options(Some(&request), true).unwrap();
-        assert_eq!(options.ready_timeout, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn missing_ready_timeout_defaults_to_alb_budget() {
-        let options = resolve_activation_options(None, true).unwrap();
-        assert_eq!(
-            DEFAULT_BLOCKING_WAIT_TIMEOUT,
-            crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET
-        );
-        assert_eq!(options.ready_timeout, DEFAULT_BLOCKING_WAIT_TIMEOUT);
-    }
-
-    #[test]
-    fn zero_ready_timeout_is_rejected() {
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(0),
-        };
-        resolve_activation_options(Some(&request), true).unwrap_err();
-    }
-}
-
 mod touch_auto_lifecycle_tests {
     use super::*;
 
