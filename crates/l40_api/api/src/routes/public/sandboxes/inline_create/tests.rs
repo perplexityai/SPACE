@@ -211,6 +211,22 @@ mod postgres {
         })
     }
 
+    /// When the operation's claim was taken or last renewed; an error
+    /// while the operation is unclaimed.
+    async fn claimed_at(
+        fixture: &AdmissionPoolFixture,
+        operation_id: OperationId,
+    ) -> TestDbResult<time::OffsetDateTime> {
+        Ok(pplx_space_public_operation_store::operations::fetch_admin(
+            &fixture.db.pool,
+            operation_id,
+        )
+        .await?
+        .ok_or("the operation exists")?
+        .claimed_at
+        .ok_or("the operation is claimed")?)
+    }
+
     async fn event_types(
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
@@ -913,18 +929,10 @@ mod postgres {
             .await
             .expect("create is recorded");
         script.0.started.notified().await;
-        let claimed_at = || async {
-            sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-                "SELECT claimed_at FROM public_operations WHERE operation_id = $1"
-            ))
-            .bind(response.operation_id.as_uuid())
-            .fetch_one(&fixture.db.pool)
-            .await
-        };
-        let first = claimed_at().await?;
+        let first = claimed_at(&fixture, response.operation_id).await?;
         let mut renewed = false;
         for _ in 0..200 {
-            if claimed_at().await? > first {
+            if claimed_at(&fixture, response.operation_id).await? > first {
                 renewed = true;
                 break;
             }
@@ -1307,15 +1315,7 @@ mod postgres {
         let response = create_cold(&fixture, &inline, "held-create", None)
             .await
             .expect("create is recorded");
-        let claimed_at = || async {
-            sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-                "SELECT claimed_at FROM public_operations WHERE operation_id = $1"
-            ))
-            .bind(response.operation_id.as_uuid())
-            .fetch_one(&fixture.db.pool)
-            .await
-        };
-        let first = claimed_at().await?;
+        let first = claimed_at(&fixture, response.operation_id).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             script.calls(),
@@ -1325,7 +1325,7 @@ mod postgres {
         let row = operation_row(&fixture, response.operation_id).await?;
         assert_eq!((row.state.as_str(), row.attempts), ("running", 1));
         assert!(
-            claimed_at().await? > first,
+            claimed_at(&fixture, response.operation_id).await? > first,
             "the claim is renewed while the hold keeps the execution from starting"
         );
         tokio::fs::write(release_file, b"release").await?;

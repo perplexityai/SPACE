@@ -312,11 +312,8 @@ async fn land_lifecycle(
 /// * `failed` on Direct over a row that isn't transient: the
 ///   transient-lifecycle sweeper fails only a transient row, and Direct has no
 ///   node report that fails one;
-/// * `suspending` and `restoring` over rows their writers' guards refuse (a
-///   suspend claims only a running Kubernetes execution's `started` or
-///   `paused` row, a drain evacuation's claim needs the node force-draining,
-///   which refuses the action itself, and a restore claim takes only a
-///   `suspended` row);
+/// * `restoring` over rows its writers' guards refuse (a restore claim takes
+///   only a `suspended` row);
 /// * `suspended` over `stopped`, which the suspend stamp refuses; on
 ///   Kubernetes a suspend's finalize writes `suspended`, and it needs a
 ///   claimed running execution these landings don't have;
@@ -716,8 +713,9 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
 
 /// The wake handler maps the completion CAS to its response. The row is
 /// moved after the handler read it, which is the race the CAS exists for:
-/// a newer suspend claim is a silent success that keeps the claim, and a
-/// teardown or terminal lifecycle is a 500 that keeps that lifecycle.
+/// a teardown or terminal lifecycle is a 500 that keeps that lifecycle. A
+/// Direct suspend writes no `suspending` claim, so a newer claim's silent
+/// success is the Kubernetes test's.
 ///
 /// A wake from `suspended` is a worker-local restore that leaves the row
 /// `suspended` for the CAS to advance, so it reaches `started` only because
@@ -738,7 +736,6 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 
     for moved_to in [
         None,
-        Some("suspending"),
         Some("stopping"),
         Some("stopped"),
         Some("deleting"),
@@ -782,17 +779,6 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
                 assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new("started", "on_node")),
-                    "woken from {prior}"
-                );
-            }
-            Some("suspending") => {
-                assert_eq!(
-                    result?, ok_body,
-                    "woken from {prior}: a newer suspend claim is not a wake failure"
-                );
-                assert_eq!(
-                    row(pool, sandbox_id).await?,
-                    Some(Row::new("suspending", "on_node")),
                     "woken from {prior}"
                 );
             }
@@ -872,14 +858,7 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     let landings = ["failed", "quarantined"]
         .into_iter()
         .chain(StoredSandboxLifecycle::tombstones_as_str())
-        .chain([
-            "deleting",
-            "stopping",
-            "stopped",
-            "suspending",
-            "suspended",
-            "restoring",
-        ])
+        .chain(["deleting", "stopping", "stopped", "suspended", "restoring"])
         .map(Some);
     for landed in [None].into_iter().chain(landings) {
         let sandbox_id = SandboxId::new();
