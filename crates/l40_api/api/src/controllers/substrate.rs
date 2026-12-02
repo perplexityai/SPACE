@@ -4,6 +4,9 @@ pub mod twin_readers;
 
 pub use pplx_space_substrate::*;
 pub use pplx_space_substrate_direct as direct;
+pub use pplx_space_substrate_placement::environment_placement;
+#[cfg(feature = "kubernetes")]
+pub use pplx_space_substrate_placement::node_group_placement;
 pub use twin_readers::{KubernetesNodePresence, PreparedTwinReaders, TwinWorkerReader};
 
 #[cfg(feature = "kubernetes")]

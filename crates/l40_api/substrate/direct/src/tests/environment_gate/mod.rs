@@ -13,7 +13,7 @@ use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_node_status_store::{EnvironmentRefsWrite, EnvironmentRefusal};
 
 use super::*;
-use pplx_space_substrate::environment_placement::EnvironmentPlacementGate;
+use pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate;
 
 const E0: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";

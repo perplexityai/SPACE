@@ -114,18 +114,18 @@ impl EnvironmentPlacementGate {
     /// other than the one it requires has to refuse `on` here too.
     pub fn check_kubernetes_support(
         self,
-        runtime_upgrade: super::runtime_upgrade::RuntimeUpgradeAtActivation,
-    ) -> Result<(), super::SubstrateError> {
+        runtime_upgrade: pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation,
+    ) -> Result<(), pplx_space_substrate::SubstrateError> {
         match self {
             Self::Off | Self::Shadow => Ok(()),
             Self::On if !runtime_upgrade.is_enabled() => Ok(()),
-            Self::On => Err(super::SubstrateError::Unsupported {
+            Self::On => Err(pplx_space_substrate::SubstrateError::Unsupported {
                 message: format!(
                     "{}=on isn't supported on the Kubernetes substrate while {} is on: \
                      runtime-upgrade pods don't yet require the upgrade's target environment; \
                      turn resume-time upgrades off or use shadow",
                     Self::ENV,
-                    super::runtime_upgrade::RuntimeUpgradeAtActivation::ENV,
+                    pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation::ENV,
                 ),
             }),
         }

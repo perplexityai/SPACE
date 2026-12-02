@@ -499,7 +499,7 @@ pplx-space-node-execution-inventory-store = [
 pplx-space-node-group-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
-  "pplx-space-substrate",
+  "pplx-space-substrate-placement",
 ]
 pplx-space-node-registration-store = [
   "pplx-space-api",
@@ -521,13 +521,13 @@ pplx-space-node-status-store = [
   "pplx-space-node-registration-store",
   "pplx-space-runtime-upgrade-campaign-store",
   "pplx-space-sandbox-store",
-  "pplx-space-substrate",
   "pplx-space-substrate-direct",
+  "pplx-space-substrate-placement",
 ]
 pplx-space-node-template-inventory-store = [
   "pplx-space-api",
   "pplx-space-internal-api-server",
-  "pplx-space-substrate",
+  "pplx-space-substrate-placement",
 ]
 pplx-space-postgres-pool = [
   "pplx-space-api",
@@ -539,6 +539,7 @@ pplx-space-postgres-pool = [
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
+  "pplx-space-substrate-placement",
 ]
 pplx-space-public-operation-store = ["pplx-space-api"]
 pplx-space-runtime-environment-catalog-store = [
@@ -639,6 +640,7 @@ pplx-space-template-release-store = [
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
+  "pplx-space-substrate-placement",
 ]
 pplx-space-template-store = [
   "pplx-space-api",
