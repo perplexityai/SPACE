@@ -793,7 +793,7 @@ cohort constraints and the separate permission for historical unbound work.
 | --- | --- | --- |
 | `SPACE_ENV` | unset | Deployment identity for telemetry; it does not authorize execution environments. |
 | `SPACE_SERVICE_NAME`, `SPACE_VERSION` | unset | SPACE identity tier: outrank `OTEL_SERVICE_NAME`/`OTEL_RESOURCE_ATTRIBUTES` and `DD_*`. |
-| `SPACE_K8S_POD_NAME` | unset | Reported as `k8s.pod.name` on the metrics resource. |
+| `SPACE_K8S_POD_NAME` | unset | Reported as `k8s.pod.name` on the metrics resource, and as `pod_name` on the gRPC client balancing metrics, which fall back to `HOSTNAME` inside Kubernetes. |
 | `SPACE_LOG_FORMAT` | auto | `json`, `compact`, `pretty` or `text`. |
 | `SPACE_TRACE_FILTER` | follows `RUST_LOG` | Span filter, independent of the log filter. |
 | `SPACE_GIT_SHA` | build identity file | Overrides the build git SHA reported in telemetry. |

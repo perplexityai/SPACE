@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 # internal
 pplx-space-metrics-emit = { workspace = true }
+pplx-space-observability = { workspace = true }

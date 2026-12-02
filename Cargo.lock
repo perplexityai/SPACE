@@ -6513,6 +6513,7 @@ name = "pplx-space-grpc-metrics"
 version = "0.8.2"
 dependencies = [
  "pplx-space-metrics-emit",
+ "pplx-space-observability",
 ]
 
 [[package]]
