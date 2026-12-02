@@ -15,11 +15,12 @@ use pplx_space_api::controllers::substrate::{
 use pplx_space_durations::PositiveDuration;
 use pplx_space_k8s_ids::{PodName, PodUid};
 use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::SandboxStoreError;
 use pplx_space_sandbox_store::k8s_executions::transient_sweeper;
 use pplx_space_sandbox_store::row_locks;
 use pplx_space_sandbox_store::sweeper;
-use sqlx::PgPool;
 
 use super::classify::{ExecutionRoutability, ProbeObservation};
 use super::probe::{ProbeNodeError, SweepCandidate};
@@ -203,12 +204,9 @@ async fn observe_candidate_pods(
 /// released, so it would act on a row a new owner had just claimed. Taking the
 /// lock first, in the CAS's own transaction, makes the CAS read a snapshot
 /// that includes any such claim.
-async fn begin_locked(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+async fn begin_locked(pool: &Db, sandbox_id: SandboxId) -> Result<Tx<'static>, DbError> {
     let mut tx = pool.begin().await?;
-    row_locks::lock_id(&mut *tx, sandbox_id).await?;
+    row_locks::lock_id(&mut tx, sandbox_id).await?;
     Ok(tx)
 }
 
@@ -221,15 +219,15 @@ async fn begin_locked(
 /// Returns `false`, and the caller rolls the revert back, when the active
 /// execution is no longer the one the candidate observed.
 async fn retire_reverted_restore_execution(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     sandbox_id: SandboxId,
     fence: &PodIdentityFence,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     if fence.recorded == RecordedExecution::Unread {
         return Ok(false);
     }
     let retired = transient_sweeper::retire_reverted_restore_execution(
-        &mut **tx,
+        &mut *tx,
         sandbox_id,
         fence.pod_name.as_str(),
         fence.generation,
@@ -242,10 +240,10 @@ async fn retire_reverted_restore_execution(
         // The retired execution no longer places the row. The cleanup that
         // follows unplaces it too, but it is best-effort, and a `suspended`
         // row left reading as placed is one nothing revisits.
-        sweeper::unplace_reverted_restore(&mut **tx, sandbox_id).await?;
+        sweeper::unplace_reverted_restore(&mut *tx, sandbox_id).await?;
         // The node state the open exposures described died with the runtime.
         pplx_space_sandbox_store::port_exposures::invalidate_open_observations(
-            &mut **tx, sandbox_id,
+            &mut *tx, sandbox_id,
         )
         .await?;
     }
@@ -253,7 +251,7 @@ async fn retire_reverted_restore_execution(
 }
 
 pub struct SubstrateSweepSink {
-    pool: PgPool,
+    pool: Db,
     substrate: Arc<Substrate>,
     /// Per-node node-api clients for the liveness probe, keyed by
     /// `k8s_node_name`. Mirrors the node-drain promotion client cache:
@@ -291,9 +289,9 @@ fn should_evict_probe_client(error: &SubstrateError) -> bool {
 }
 
 impl SubstrateSweepSink {
-    pub fn new(pool: PgPool, substrate: Arc<Substrate>) -> Self {
+    pub fn new(pool: impl Into<Db>, substrate: Arc<Substrate>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             substrate,
             probe_clients: tokio::sync::Mutex::new(HashMap::new()),
             abandoned_restore_retirement: AbandonedRestoreRetirement::Disabled,
@@ -392,7 +390,7 @@ impl SweepSink for SubstrateSweepSink {
         &self,
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
-    ) -> Result<Vec<SweepCandidate>, sqlx::Error> {
+    ) -> Result<Vec<SweepCandidate>, DbError> {
         // `as BIGINT` for the SQL bind. `u64::MAX` is ~5.8e11 years and
         // `i64::MAX` is ~2.9e11 years; only an operator who sets
         // `SPACE_TRANSIENT_LIFECYCLE_SWEEPER_<...>_AGE_SECS` past `i64::MAX`
@@ -588,11 +586,11 @@ impl SweepSink for SubstrateSweepSink {
         sandbox_id: SandboxId,
         target: SandboxLifecycle,
         age: PositiveDuration,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         let mut tx = begin_locked(&self.pool, sandbox_id).await?;
         let claimed =
-            sweeper::converge_restoring(&mut *tx, sandbox_id, managed_by, target, age).await?;
+            sweeper::converge_restoring(&mut tx, sandbox_id, managed_by, target, age).await?;
         tx.commit().await?;
         Ok(claimed)
     }
@@ -603,7 +601,7 @@ impl SweepSink for SubstrateSweepSink {
         lifecycle: SandboxLifecycle,
         reverted: &RevertedToSuspended,
         preserve_local_artifact: bool,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         // Bound to the exact write this sweep made, not merely to the row
         // reading `suspended`. A restore that started and genuinely suspended
@@ -619,7 +617,6 @@ impl SweepSink for SubstrateSweepSink {
             reverted.prior_placement_changed_at,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     async fn revert_to_suspended(
@@ -628,14 +625,14 @@ impl SweepSink for SubstrateSweepSink {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         fence: &RetireFence,
-    ) -> Result<Option<RevertedToSuspended>, sqlx::Error> {
+    ) -> Result<Option<RevertedToSuspended>, DbError> {
         let managed_by = self.substrate.managed_by();
         let mut tx = self.pool.begin().await?;
         // Take the sandbox row lock that every execution claim also takes, so
         // the execution check below can't race a new claim, and read the
         // placement clock the CAS clears while holding it.
         let prior_placement_changed_at: Option<Option<time::OffsetDateTime>> =
-            sweeper::lock_placement_changed_at(&mut *tx, sandbox_id, managed_by).await?;
+            sweeper::lock_placement_changed_at(&mut tx, sandbox_id, managed_by).await?;
         let Some(prior_placement_changed_at) = prior_placement_changed_at else {
             tx.rollback().await?;
             return Ok(None);
@@ -644,9 +641,7 @@ impl SweepSink for SubstrateSweepSink {
         // CAS's "no pod IP" check reads a committed IP rather than racing one.
         // If an execution-only writer holds that lock, defer to the next tick
         // rather than waiting while holding the sandbox lock.
-        let execution_locked = transient_sweeper::lock_active_nowait(&mut *tx, sandbox_id)
-            .await
-            .map_err(sqlx::Error::from);
+        let execution_locked = transient_sweeper::lock_active_nowait(&mut tx, sandbox_id).await;
         match execution_locked {
             Ok(_) => {}
             Err(error) if crate::node_drain::store::is_lock_timeout(&error) => {
@@ -658,11 +653,11 @@ impl SweepSink for SubstrateSweepSink {
         let retire = self.abandoned_restore_retirement.is_enabled();
         let deadline = self.restoring_episode_deadline;
         let claimed = if retire {
-            sweeper::revert_to_suspended(&mut *tx, sandbox_id, managed_by, lifecycle, age, deadline)
+            sweeper::revert_to_suspended(&mut tx, sandbox_id, managed_by, lifecycle, age, deadline)
                 .await?
         } else {
             sweeper::revert_to_suspended_lifecycle_only(
-                &mut *tx, sandbox_id, managed_by, lifecycle, age, deadline,
+                &mut tx, sandbox_id, managed_by, lifecycle, age, deadline,
             )
             .await?
         };
@@ -683,7 +678,9 @@ impl SweepSink for SubstrateSweepSink {
                 retire_reverted_restore_execution(&mut tx, sandbox_id, pod_fence).await?
             }
             RetireFence::NoExecution => {
-                !pplx_space_sandbox_store::k8s_executions::exists(&mut *tx, sandbox_id).await?
+                !pplx_space_sandbox_store::k8s_executions::exists(&mut tx, sandbox_id)
+                    .await
+                    .map_err(|SandboxStoreError::Database(error)| error)?
             }
             // The candidate select always observes one of the two above; a
             // caller that observed nothing can't name the execution to retire.
@@ -706,18 +703,17 @@ impl SweepSink for SubstrateSweepSink {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         guard: FailGuard,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         let managed_by = self.substrate.managed_by();
         if !is_activation_owned(lifecycle) {
             return sweeper::fail_aged_candidate(
                 &self.pool, sandbox_id, managed_by, lifecycle, age, guard,
             )
-            .await
-            .map_err(sqlx::Error::from);
+            .await;
         }
         let mut tx = begin_locked(&self.pool, sandbox_id).await?;
         let token =
-            sweeper::fail_aged_candidate(&mut *tx, sandbox_id, managed_by, lifecycle, age, guard)
+            sweeper::fail_aged_candidate(&mut tx, sandbox_id, managed_by, lifecycle, age, guard)
                 .await?;
         tx.commit().await?;
         Ok(token)
@@ -728,7 +724,7 @@ impl SweepSink for SubstrateSweepSink {
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
         write_token: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::undo_fail_aged_candidate(
             &self.pool,
@@ -738,13 +734,12 @@ impl SweepSink for SubstrateSweepSink {
             write_token,
         )
         .await
-        .map_err(sqlx::Error::from)
     }
 
     async fn list_unrestorable_restoring(
         &self,
         min_placement_age: PositiveDuration,
-    ) -> Result<Vec<(SandboxId, Duration)>, sqlx::Error> {
+    ) -> Result<Vec<(SandboxId, Duration)>, DbError> {
         let managed_by = self.substrate.managed_by();
         let rows = sweeper::list_unrestorable_restoring(
             &self.pool,
@@ -766,11 +761,10 @@ impl SweepSink for SubstrateSweepSink {
         &self,
         sandbox_id: SandboxId,
         min_placement_age: PositiveDuration,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::fail_unrestorable_restoring(&self.pool, sandbox_id, managed_by, min_placement_age)
             .await
-            .map_err(sqlx::Error::from)
     }
 
     async fn retire_fence_mismatch(
@@ -802,7 +796,7 @@ impl SweepSink for SubstrateSweepSink {
     async fn list_failed_active_executions(
         &self,
         batch_size: i64,
-    ) -> Result<Vec<FailedCleanupCandidate>, sqlx::Error> {
+    ) -> Result<Vec<FailedCleanupCandidate>, DbError> {
         let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
             return Ok(Vec::new());
         };
@@ -840,7 +834,7 @@ impl SweepSink for SubstrateSweepSink {
     async fn first_activation(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<FirstActivation>, sqlx::Error> {
+    ) -> Result<Option<FirstActivation>, DbError> {
         let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
             return Ok(None);
         };
@@ -856,7 +850,7 @@ impl SweepSink for SubstrateSweepSink {
         }))
     }
 
-    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
         let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
             return Ok(());
         };
@@ -885,16 +879,11 @@ impl SweepSink for SubstrateSweepSink {
             .map_err(|err| err.to_string())
     }
 
-    async fn repair_failed_active_execution(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<bool, sqlx::Error> {
+    async fn repair_failed_active_execution(&self, sandbox_id: SandboxId) -> Result<bool, DbError> {
         let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
             return Ok(false);
         };
-        sweeper::repair_failed_active_execution(&self.pool, sandbox_id, managed_by)
-            .await
-            .map_err(sqlx::Error::from)
+        sweeper::repair_failed_active_execution(&self.pool, sandbox_id, managed_by).await
     }
 
     /// List preserved `started` rows whose `command_ready_pending` marker has
@@ -908,7 +897,7 @@ impl SweepSink for SubstrateSweepSink {
     async fn list_command_ready_pending(
         &self,
         age: PositiveDuration,
-    ) -> Result<Vec<CommandReadyPendingCandidate>, sqlx::Error> {
+    ) -> Result<Vec<CommandReadyPendingCandidate>, DbError> {
         let managed_by = self.substrate.managed_by();
         let rows = sweeper::list_command_ready_pending(
             &self.pool,
@@ -952,31 +941,26 @@ impl SweepSink for SubstrateSweepSink {
             .await
     }
 
-    async fn heal_command_ready_pending(&self, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+    async fn heal_command_ready_pending(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
         let managed_by = self.substrate.managed_by();
-        sweeper::heal_command_ready_pending(&self.pool, sandbox_id, managed_by)
-            .await
-            .map_err(sqlx::Error::from)
+        sweeper::heal_command_ready_pending(&self.pool, sandbox_id, managed_by).await
     }
 
     async fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         let managed_by = self.substrate.managed_by();
-        sweeper::reap_command_ready_pending(&self.pool, sandbox_id, managed_by)
-            .await
-            .map_err(sqlx::Error::from)
+        sweeper::reap_command_ready_pending(&self.pool, sandbox_id, managed_by).await
     }
 
     async fn undo_reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
         write_token: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::undo_reap_command_ready_pending(&self.pool, sandbox_id, managed_by, write_token)
             .await
-            .map_err(sqlx::Error::from)
     }
 }

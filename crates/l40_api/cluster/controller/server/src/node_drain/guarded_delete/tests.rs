@@ -121,7 +121,7 @@ async fn delete(
     let mut tx = pool.begin().await?;
     assert!(lock_node(&mut *tx, node_id).await?);
     let outcome = delete_locked_node(
-        &mut tx,
+        &mut *tx,
         &NodeIdentity {
             node_id,
             managed_by: SubstrateKind::Kubernetes,

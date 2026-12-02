@@ -186,6 +186,7 @@ use crate::metrics::node_drain as node_drain_metrics;
 use pplx_space_api::controllers::substrate::NODE_RPC_BLOCKING_BUDGET;
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::NodeDrainMode;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sandbox_pod::EvacuationPlacement;
 use tokio::sync::Mutex;
@@ -3138,6 +3139,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 .sink
                 .set_drain_phase(node_id, PHASE_DRAINING, PHASE_DRAINED, None)
                 .await
+                .map_err(DbError::from)
             {
                 Ok(true) => {
                     node_drain_metrics::drained(PHASE_DRAINING, PHASE_DRAINED, mode);

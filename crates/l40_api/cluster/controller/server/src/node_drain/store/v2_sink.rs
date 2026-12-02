@@ -382,7 +382,7 @@ pub(crate) async fn delete_v2_terminated(
         ));
     }
     let deleted = guarded_delete::delete_locked_node(
-        &mut tx,
+        &mut *tx,
         &NodeIdentity {
             node_id: node.id,
             managed_by: SubstrateKind::Kubernetes,

@@ -823,6 +823,7 @@ async fn contention_codes_are_classified() -> TestResult {
             )))
             .execute(&pool)
             .await
+            .map_err(DbError::from)
             .expect_err("the statement raises")
         }
     };

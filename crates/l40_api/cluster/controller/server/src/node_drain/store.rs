@@ -52,6 +52,7 @@ use pplx_space_snapshot_store::lost::{self as snapshot_lost, FailedUpload};
 
 use pplx_space_api::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_node_api_client::NodeApiClient;
+use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor};
 use sqlx::PgPool;
 
 use pplx_space_sandbox_residency::{
@@ -183,10 +184,10 @@ impl pod_less_giveup::GenerationTeardownObserver for SourceNodeTeardown<'_> {
 /// `None` when the node row is gone — the caller decides whether that is a
 /// retryable lookup failure or a give-up, since the two consumers differ.
 async fn node_api_row(
-    pool: &PgPool,
+    executor: impl Executor<'_>,
     node_id: NodeId,
-) -> Result<Option<OwnedNodeApiTarget>, sqlx::Error> {
-    let row = node_lookup::node_api_target(pool, node_id).await?;
+) -> Result<Option<OwnedNodeApiTarget>, DbError> {
+    let row = node_lookup::node_api_target(executor, node_id).await?;
     Ok(row.map(
         |NodeApiTargetRow {
              role,
@@ -221,11 +222,8 @@ pub(crate) const DRAIN_COMPLETION_LOCK_TIMEOUT: Duration = Duration::from_secs(5
 /// `set_drain_phase failed` WARN every [`super::DEFAULT_TICK`] — ~720 an hour,
 /// in the same channel this reconciler's pacer exists to protect — and it reads
 /// identical to a real outage for anyone alerting on it.
-pub(crate) fn is_lock_timeout(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "55P03")
+pub(crate) fn is_lock_timeout(error: &DbError) -> bool {
+    error.kind() == DbErrorKind::LockNotAvailable
 }
 
 /// `$1` = node id, `$2` = new phase, `$3` = last error, `$4` = expected phase.

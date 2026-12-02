@@ -18,8 +18,8 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::{guarded_delete, locks};
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_store::drain_terminate::{NodeReferences, node_references};
-use sqlx::{Postgres, Transaction};
 
 /// Lock the node row `FOR UPDATE`. Returns whether it exists. The lock lasts
 /// until the caller's transaction ends.
@@ -56,32 +56,32 @@ pub(crate) enum GuardedDelete {
 }
 
 /// Delete the node row the caller locked with [`lock_node`], guarded as the
-/// module says. The caller commits on [`GuardedDelete::Deleted`]; nothing
-/// else wrote anything.
-pub(crate) async fn delete_locked_node(
-    tx: &mut Transaction<'_, Postgres>,
+/// module says. The caller must pass its open transaction, the one
+/// [`lock_node`] locked the row in: the locks last until it ends, and outside
+/// one each lock ends with its own statement. The caller commits on
+/// [`GuardedDelete::Deleted`]; nothing else wrote anything.
+pub(crate) async fn delete_locked_node<C>(
+    tx: &mut C,
     node: &NodeIdentity<'_>,
-) -> Result<GuardedDelete, sqlx::Error> {
-    let identity = locks::share_lock_k8s_identity(&mut **tx, node.node_id).await?;
+) -> Result<GuardedDelete, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let identity = locks::share_lock_k8s_identity(&mut *tx, node.node_id).await?;
     let (uid, instance_id) = identity.unwrap_or_default();
     if uid.as_deref() != node.k8s_node_uid || instance_id.as_deref() != node.instance_id {
         return Ok(GuardedDelete::IdentityMoved);
     }
-    if guarded_delete::heartbeat_fresh(&mut **tx, node.node_id).await? {
+    if guarded_delete::heartbeat_fresh(&mut *tx, node.node_id).await? {
         return Ok(GuardedDelete::HeartbeatFresh);
     }
-    let references = node_references(
-        &mut **tx,
-        node.node_id,
-        node.k8s_node_name,
-        REFERENCE_SAMPLE,
-    )
-    .await?;
+    let references =
+        node_references(&mut *tx, node.node_id, node.k8s_node_name, REFERENCE_SAMPLE).await?;
     if !references.is_empty() {
         return Ok(GuardedDelete::Referenced(references));
     }
     if guarded_delete::delete_unreferenced_stale_node(
-        &mut **tx,
+        &mut *tx,
         node.node_id,
         node.managed_by,
         node.k8s_node_name,
@@ -92,13 +92,8 @@ pub(crate) async fn delete_locked_node(
     }
     // The statement's own snapshot saw a reference, or the row went: read
     // what names it now.
-    let references = node_references(
-        &mut **tx,
-        node.node_id,
-        node.k8s_node_name,
-        REFERENCE_SAMPLE,
-    )
-    .await?;
+    let references =
+        node_references(&mut *tx, node.node_id, node.k8s_node_name, REFERENCE_SAMPLE).await?;
     Ok(if references.is_empty() {
         GuardedDelete::IdentityMoved
     } else {
