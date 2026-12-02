@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pull-ci-${{ github.event.pull_request.number }}
+  group: coderabbit-approval-reset-${{ github.event.pull_request.number }}-relevant
   cancel-in-progress: true
 
 jobs:
