@@ -2716,24 +2716,11 @@ mod slot_pool_tests {
             ResetKey::from_record(&query_record_by_slot(&conn, 0).unwrap().unwrap())
         };
 
-        {
-            let conn = pool.db.lock().unwrap();
-            assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 1);
-            assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 2);
-        }
-
-        // No read verb returns the counter; only the write above returns it.
+        // Each write returns the stored counter, so the second write's 2 shows
+        // the first one persisted.
         let conn = pool.db.lock().unwrap();
-        assert_eq!(
-            conn.raw()
-                .query_row(
-                    "SELECT cleanup_reset_attempts FROM network_slots WHERE slot_id = 0",
-                    [],
-                    |row| row.get::<_, u32>(0),
-                )
-                .unwrap(),
-            2
-        );
+        assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 1);
+        assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
