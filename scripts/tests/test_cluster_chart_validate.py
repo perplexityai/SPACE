@@ -161,6 +161,20 @@ def test_component_switch_change_is_refused(release: str, switch: str, value: bo
     _assert_refused(release, _with((switch, "enabled"), value), f"{switch}.enabled")
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("space-internal-api-local", "firewallRules", "enrolledNodes"),
+        ("space-internal-api-local", "clusterApiAuth", "firewallRulesFetchServiceAccounts"),
+        ("space-internal-api-local", "clusterApiAuth", "firewallRulesReportServiceAccounts"),
+    ],
+    ids=".".join,
+)
+def test_firewall_rules_delivery_key_is_refused(path: tuple[str, ...]) -> None:
+    # Delivery is Kind-only for now; Kind installs these subcharts directly.
+    _assert_refused("space", _with(path, ["worker-a"]), ".".join(path))
+
+
 def test_mode_off_needs_no_telemetry_identity() -> None:
     values = copy.deepcopy(EXAMPLE)
     del values["global"]["observability"]["environment"]
