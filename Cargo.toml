@@ -241,6 +241,7 @@ members = [
     "crates/l20_domain/rpc/contracts",
     "crates/l20_domain/rpc/status/protocol",
     "crates/l10_foundation/btrfs",
+    "crates/l10_foundation/block/device",
     "crates/l20_domain/db/identity",
     "crates/l10_foundation/http/server",
     "crates/l10_foundation/firecracker/api",
@@ -617,6 +618,7 @@ pplx-space-rpc-auth = { path = "crates/l40_api/rpc/auth" }
 pplx-space-rpc-contracts = { path = "crates/l20_domain/rpc/contracts" }
 pplx-space-rpc-status-protocol = { path = "crates/l20_domain/rpc/status/protocol" }
 pplx-space-btrfs = { path = "crates/l10_foundation/btrfs" }
+pplx-space-block-device = { path = "crates/l10_foundation/block/device" }
 pplx-space-db-identity = { path = "crates/l20_domain/db/identity" }
 pplx-space-http-server = { path = "crates/l10_foundation/http/server" }
 pplx-space-firecracker-api = { path = "crates/l10_foundation/firecracker/api" }

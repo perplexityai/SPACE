@@ -338,11 +338,14 @@ mode = "required"
 
 # Node-manager host tools, and the namespace operations it runs through
 # `pplx-space-netns`, need the runner's child signal policy and ownership.
+# So does the `btrfs` call in `pplx-space-block-device`, which node-manager
+# runs to find the block devices under a btrfs path.
 # The runner lives in `pplx-space-host-command`, whose files stay in this rule.
 # Tests are excluded by the production-file inventory. Namespace setup, the
 # spawn owner and the existing non-Linux fallback are capped in the baseline.
 [rules.pattern_ratchet.node_manager_commands]
 include = [
+  "crates/l10_foundation/block/device/src/**",
   "crates/l10_foundation/host/command/src/**",
   "crates/l10_foundation/netns/src/**",
   "crates/l40_api/node/mgr/server/src/**",
