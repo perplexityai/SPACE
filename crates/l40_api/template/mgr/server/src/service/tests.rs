@@ -11,6 +11,7 @@ mod capabilities_rpc;
 mod digest_claim;
 mod export;
 mod lookup_rpc;
+mod manifest_write;
 mod partitions;
 mod register_race;
 mod schema_guards;

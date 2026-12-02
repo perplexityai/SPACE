@@ -60,6 +60,7 @@
 use crate::rootfs_backing::RootfsBackingPolicy;
 use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -2889,7 +2890,7 @@ async fn try_pull_from(
         PullError::Failure(PullFailure::ExecutionMetadataInvalid)
     })?;
     let manifest_json = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-    // Atomic write: stream to a process-unique sibling tmp file and rename
+    // Atomic write: stream to a uniquely named sibling tmp file and rename
     // onto manifest.json. Two concurrent decompresses produce byte-identical
     // bytes here, and `rename` is atomic, so either writer wins safely.
     if let Err(err) = write_file_atomic(Path::new(&manifest_path), manifest_json.as_bytes()).await {
@@ -3300,21 +3301,87 @@ impl Drop for PullCleanupGuard {
     }
 }
 
-/// Stream `contents` to a process-unique sibling tmp file and atomically
+/// Stream `contents` to a uniquely named sibling tmp file and atomically
 /// rename onto `path`. Two concurrent writers — possible when a cancelled
 /// future's `spawn_blocking` is still running and a fresh caller arrives —
 /// write to distinct tmp files; whichever rename lands last defines the
 /// final bytes. Used for the normalized `manifest.json` write, where both
 /// writers produce identical content so either is correct.
 async fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("write");
-    let tmp = path.with_file_name(format!("{file_name}.{pid}-{n}.tmp"));
-    tokio::fs::write(&tmp, contents).await?;
-    tokio::fs::rename(&tmp, path).await
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let parent = parent.to_path_buf();
+    let file_name = file_name.to_os_string();
+    let contents = contents.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let prefix = format!("{}.", file_name.to_string_lossy());
+        replace_file_unsynced(
+            &parent,
+            &file_name,
+            pplx_space_atomic_file::WriteOptions::unique(&prefix, ".tmp"),
+            &contents,
+        )
+        .map_err(ReplaceFileError::into_io)
+    })
+    .await
+    .map_err(|_| std::io::Error::other("background task failed"))?
+}
+
+/// The step of [`replace_file_unsynced`] that failed.
+#[derive(Debug)]
+pub(crate) enum ReplaceFileError {
+    /// A name was refused, or opening the parent, creating the temporary file
+    /// or writing it failed; the destination is unchanged.
+    Write(io::Error),
+    /// Renaming the temporary file over the destination; the destination is
+    /// unchanged.
+    Rename(io::Error),
+}
+
+impl ReplaceFileError {
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Write(error) | Self::Rename(error) => error,
+        }
+    }
+}
+
+/// Replaces `name` in `parent` (`.` when empty) with `contents`, staged in a
+/// temporary file named by `temporary` and created with mode `0o666` less the
+/// umask. Nothing is synced. A failed write or rename removes the temporary
+/// file, best effort.
+pub(crate) fn replace_file_unsynced(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    temporary: pplx_space_atomic_file::WriteOptions<'_>,
+    contents: &[u8],
+) -> Result<(), ReplaceFileError> {
+    use pplx_space_atomic_file::AtomicWriteError as Failed;
+    use std::io::Write as _;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let directory = std::fs::File::open(parent).map_err(ReplaceFileError::Write)?;
+    pplx_space_atomic_file::write_at_with(
+        &directory,
+        name,
+        temporary.mode(0o666),
+        pplx_space_atomic_file::Durability::Ephemeral,
+        |mut file| file.write_all(contents),
+    )
+    .map(drop)
+    .map_err(|failure| match failure {
+        Failed::InvalidTemporaryName | Failed::InvalidName => ReplaceFileError::Write(
+            io::Error::new(io::ErrorKind::InvalidInput, failure.to_string()),
+        ),
+        Failed::CreateTemporary(errno) => ReplaceFileError::Write(io::Error::from(errno)),
+        Failed::Write(error) | Failed::SyncFile(error) => ReplaceFileError::Write(error),
+        Failed::Rename(errno) => ReplaceFileError::Rename(io::Error::from(errno)),
+        Failed::SyncDirectory(error) => ReplaceFileError::Rename(error),
+    })
 }
 
 /// Percent-encode the characters that would break our query parser if they
