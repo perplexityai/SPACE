@@ -2761,8 +2761,8 @@ async fn release_claimed_operation(
     })
 }
 
-/// How long an archive cleanup whose destination conflicts waits before the
-/// next adoption attempt.
+/// How long an archive cleanup whose destination cannot be handed off yet waits
+/// before the next adoption attempt.
 const ARCHIVE_CLEANUP_CONFLICT_DEFER: Duration = Duration::from_secs(60 * 60);
 
 async fn gc_expired(
@@ -2793,17 +2793,28 @@ async fn gc_expired(
     for (id, org_id, uri) in
         operation_store::operations::expired_archive_cleanups(&mut tx, horizon, max_records).await?
     {
-        if orphan_locations::adopt(&mut tx, id, &uri, org_id).await? {
+        // An archive destination is admitted on the default storage endpoint and
+        // addressing; only that route is handed to the orphan sweeper.
+        let unsupported = match pplx_space_artifact_model::StorageUri::parse(&uri) {
+            Err(_) => Some("destination is malformed"),
+            Ok(parsed) if parsed.endpoint.is_some() => Some("destination sets an endpoint"),
+            Ok(parsed) if parsed.path_style => Some("destination sets path-style addressing"),
+            Ok(_) => None,
+        };
+        if let Some(reason) = unsupported {
+            tracing::warn!(operation_id = %id, reason, "archive cleanup destination is kept for later");
+        } else if orphan_locations::adopt(&mut tx, id, &uri, org_id).await? {
             operation_store::operations::clear_archive_cleanup(&mut tx, id).await?;
+            continue;
         } else {
             tracing::warn!(operation_id = %id, "archive cleanup destination conflicts with an existing location");
-            operation_store::operations::defer_archive_cleanup(
-                &mut tx,
-                id,
-                ARCHIVE_CLEANUP_CONFLICT_DEFER,
-            )
-            .await?;
         }
+        operation_store::operations::defer_archive_cleanup(
+            &mut tx,
+            id,
+            ARCHIVE_CLEANUP_CONFLICT_DEFER,
+        )
+        .await?;
     }
     let operation_ids = operation_store::operations::due_for_gc(&mut tx, max_records).await?;
 
