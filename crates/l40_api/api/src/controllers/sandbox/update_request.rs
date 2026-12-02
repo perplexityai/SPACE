@@ -18,8 +18,10 @@ fn to_field_patch(
     value: Option<u32>,
     field: &'static str,
 ) -> Result<FieldPatch<i32>, ControllerError> {
-    Ok(super::queries::stored_resource(value, field)?
-        .map_or(FieldPatch::Unchanged, FieldPatch::Set))
+    Ok(
+        super::lifecycle::requested_size_metrics::stored_resource(value, field)?
+            .map_or(FieldPatch::Unchanged, FieldPatch::Set),
+    )
 }
 
 impl SandboxController {

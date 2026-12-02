@@ -70,11 +70,6 @@ use crate::reconcile_queue::{
 struct SandboxObservedState {
     sandbox_id: SandboxId,
     node_id: Option<NodeId>,
-    node_name: Option<String>,
-    node_role: Option<String>,
-    node_managed_by: Option<String>,
-    node_api_endpoint: Option<String>,
-    substrate_node_id: Option<String>,
     template: Option<String>,
     status: Option<String>,
     version: ObservedSpacedVersion,
@@ -105,11 +100,6 @@ impl From<pplx_space_sandbox_teardown::direct::observed_reads::ObservedStateRow>
         Self {
             sandbox_id: row.sandbox_id,
             node_id: row.node_id,
-            node_name: row.node_name,
-            node_role: row.node_role,
-            node_managed_by: row.node_managed_by,
-            node_api_endpoint: row.node_api_endpoint,
-            substrate_node_id: row.substrate_node_id,
             template: row.template,
             status: row.status,
             version: row.version,
@@ -870,7 +860,6 @@ pub(crate) mod list_page;
 mod org;
 mod ports;
 mod queries;
-mod requested_size_metrics;
 mod responses;
 pub(crate) mod spaced;
 pub(crate) use ingress::ingress_activation;

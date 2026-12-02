@@ -1697,11 +1697,6 @@ mod response_tests {
         SandboxObservedState {
             sandbox_id: SandboxId::from_uuid(Uuid::nil()),
             node_id: Some(NodeId::from_uuid(Uuid::nil())),
-            node_name: None,
-            node_role: None,
-            node_managed_by: None,
-            node_api_endpoint: None,
-            substrate_node_id: None,
             template: None,
             status: None,
             version: ObservedSpacedVersion {

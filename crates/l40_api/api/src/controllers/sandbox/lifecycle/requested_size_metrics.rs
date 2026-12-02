@@ -9,7 +9,6 @@ use pplx_space_public_api::limits::MAX_SANDBOX_MEMORY_MIB;
 use pplx_space_sandbox_metrics::admission::AdmissionDecision;
 
 use super::ControllerError;
-use super::queries::stored_resource;
 use crate::controllers::substrate::SandboxResources;
 use crate::metrics::sandbox::api::{
     RequestedCompute, RequestedKind, RequestedSize, SandboxApiSurface, requested_size,
@@ -22,7 +21,9 @@ const UNKNOWN_TEMPLATE: &str = "unknown";
 /// The admission tag for a call's result: accepted on success, rejected when
 /// cluster activation admission refused it, and `None` (emit nothing) for
 /// any other failure.
-pub(super) fn admission<T>(result: &Result<T, ControllerError>) -> Option<AdmissionDecision> {
+pub(in crate::controllers::sandbox) fn admission<T>(
+    result: &Result<T, ControllerError>,
+) -> Option<AdmissionDecision> {
     match result {
         Ok(_) => Some(AdmissionDecision::Accepted),
         Err(error) if error.is_cluster_admission_rejection() => Some(AdmissionDecision::Rejected),
@@ -33,7 +34,7 @@ pub(super) fn admission<T>(result: &Result<T, ControllerError>) -> Option<Admiss
 /// Record a cold create's known disk size independently of its compute shape.
 /// `source` gates only compute samples: a direct create does not resolve its
 /// compute shape here but can still carry an explicit disk size.
-pub(super) fn record_create(
+pub(in crate::controllers::sandbox) fn record_create(
     surface: SandboxApiSurface,
     admission: AdmissionDecision,
     template: &str,
@@ -75,7 +76,11 @@ fn create_disk(resources: &SandboxResources) -> Option<u32> {
 /// Record a warm-pool claim's size, read from the claimed sandbox row. The
 /// pool config chose the compute size, so the compute samples are always
 /// defaulted. A claim spends no cluster admission, so it is always accepted.
-pub(super) fn record_pool_claim(surface: SandboxApiSurface, template: &str, sandbox: &Sandbox) {
+pub(in crate::controllers::sandbox) fn record_pool_claim(
+    surface: SandboxApiSurface,
+    template: &str,
+    sandbox: &Sandbox,
+) {
     emit(
         RequestedKind::Create,
         surface,
@@ -166,6 +171,20 @@ fn positive(value: Option<i32>) -> Option<u32> {
     value
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value > 0)
+}
+
+/// A resource request as the `integer` column stores it. A value past
+/// `i32::MAX` is rejected rather than wrapped to a negative.
+pub(in crate::controllers::sandbox) fn stored_resource(
+    value: Option<u32>,
+    field: &'static str,
+) -> Result<Option<i32>, ControllerError> {
+    value
+        .map(|value| {
+            i32::try_from(value)
+                .map_err(|_| ControllerError::bad_request(format!("{field} is out of range")))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
