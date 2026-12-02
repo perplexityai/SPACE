@@ -1200,6 +1200,7 @@ pub use spaced::{
 };
 #[cfg(test)]
 mod tests;
+mod update_request;
 mod updates;
 
 use responses::*;
