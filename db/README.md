@@ -626,13 +626,28 @@ together — the migrations that cannot set their own bounds are the ones the
 retry does not cover.
 
 One more gap to know about: a deadlock raises `40P01`, not `55P03`, and is not
-retried either. `deadlock_timeout` is 1s, at or below every in-file bound the
-corpus uses (`1s` and `5s`), so a file that holds `ACCESS EXCLUSIVE` from an
-earlier statement while a later one waits can lose that way rather than to its
-own `lock_timeout`. A single DDL statement is mostly safe from this, but not
-inherently — one statement can still lock several objects, as
-`ALTER TABLE a ADD CONSTRAINT ... REFERENCES b` does, and that can cycle with a
-session taking the same objects in the other order.
+retried either. `deadlock_timeout` is 1s, so a file with a `1s` or `5s` bound
+that holds `ACCESS EXCLUSIVE` from an earlier statement while a later one waits
+can lose that way rather than to its own `lock_timeout`. A single DDL statement
+is mostly safe from this, but not inherently — one statement can still lock
+several objects, as `ALTER TABLE a ADD CONSTRAINT ... REFERENCES b` does, and
+that can cycle with a session taking the same objects in the other order. To
+rule it out, make the file's first lock its only wait, taken before it holds
+any other lock, and take the rest with `NOWAIT`, which raises `55P03` when
+refused and so is retried too. The foreign-key drops in
+`20261202171000` through `20261202171004` take the referenced table first,
+under `lock_timeout = '200ms'`, then the referencing tables with `NOWAIT`.
+
+A bound below `deadlock_timeout` has a cost of its own. A conflicting lock
+request cancels a running autovacuum only after waiting `deadlock_timeout`, so
+a `200ms` bound never does, and an anti-wraparound autovacuum (`to prevent
+wraparound` in `pg_stat_activity`) is never cancelled at any bound. While
+autovacuum works the table, every attempt can lose, and the run fails cleanly
+once its five attempts are spent, about 16 s after the first. If a migrate Job
+fails on lock timeouts, look for what holds a lock on that table: an autovacuum
+in `pg_stat_progress_vacuum`, or any session in `pg_stat_activity` and
+`pg_locks`. Re-run once it has finished. Migrations that already applied stay applied, and the re-run resumes
+at the failed one.
 
 The inherited five minutes assumes `space_migrator` exists. When it does not,
 `assume_migrator_role` warns and leaves the session on the connecting role,
