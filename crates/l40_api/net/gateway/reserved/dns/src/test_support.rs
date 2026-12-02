@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use hickory_resolver::proto::op::{Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::A;
 use hickory_resolver::proto::rr::{RData, Record};
+use pplx_space_net_common::{DomainName, NetworkPolicyV1};
 
 use super::{
     CLOUDFLARE_DNS, GOOGLE_DNS, MAX_CONCURRENT_LOOKUPS, ReservedDnsCore, ReservedResolver,
@@ -14,13 +15,13 @@ use super::{
 type AnswerFactory = dyn Fn(&Query) -> ResolverAnswer + Send + Sync;
 
 #[derive(Clone)]
-pub(crate) struct RecordedResolver {
+pub struct RecordedResolver {
     answer: Arc<AnswerFactory>,
     requests: Arc<Mutex<Vec<(IpAddr, Query)>>>,
 }
 
 impl RecordedResolver {
-    pub(crate) fn new(answer: Ipv4Addr) -> Self {
+    pub fn new(answer: Ipv4Addr) -> Self {
         Self::with_answer(move |question| ResolverAnswer {
             question: question.clone(),
             code: ResponseCode::NoError,
@@ -42,17 +43,24 @@ impl RecordedResolver {
         }
     }
 
-    pub(crate) fn core(&self) -> ReservedDnsCore {
-        ReservedDnsCore::with_resolver(Arc::new(self.clone()), MAX_CONCURRENT_LOOKUPS)
+    pub fn core(
+        &self,
+        domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
+    ) -> ReservedDnsCore {
+        ReservedDnsCore::with_resolver(
+            Arc::new(self.clone()),
+            MAX_CONCURRENT_LOOKUPS,
+            domain_is_allowed,
+        )
     }
 
-    pub(crate) fn requests(&self) -> Vec<(IpAddr, Query)> {
+    pub fn requests(&self) -> Vec<(IpAddr, Query)> {
         self.requests.lock().unwrap().clone()
     }
 }
 
-pub(crate) fn test_core() -> ReservedDnsCore {
-    RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)).core()
+pub fn test_core(domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool) -> ReservedDnsCore {
+    RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)).core(domain_is_allowed)
 }
 
 impl ResolverBackend for RecordedResolver {

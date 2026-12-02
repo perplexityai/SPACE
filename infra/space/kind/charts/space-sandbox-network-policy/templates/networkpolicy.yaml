@@ -109,7 +109,7 @@ spec:
     # table's postrouting rule in crates/l40_api/node/mgr/server/src/firewall.rs),
     # so guest traffic leaves as this pod. Guest DNS takes this route too: the
     # gateway answers the guest's reserved resolvers over DNS-over-TLS to the
-    # public resolvers (crates/l40_api/net/gateway/server/src/reserved_dns.rs),
+    # public resolvers (crates/l40_api/net/gateway/reserved/dns/src/lib.rs),
     # and a public resolver the guest names itself is ordinary egress. There
     # is no IPv6 rule, so the default-deny refuses IPv6 egress.
     - to:

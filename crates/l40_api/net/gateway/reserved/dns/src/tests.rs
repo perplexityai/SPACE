@@ -1,4 +1,3 @@
-use crate::state::ReservedDnsCancellation;
 use std::sync::Arc;
 
 use hickory_resolver::proto::rr::rdata::A;
@@ -8,10 +7,21 @@ use pplx_space_net_common::{
 use tokio::sync::Notify;
 
 use super::*;
-use crate::reserved_dns::test_support::RecordedResolver;
+use crate::test_support::RecordedResolver;
+
+// Stand-in: the gateway's domain rule at the time of writing, so these tests don't need the host.
+fn gateway_domain_rule_stand_in(policy: &NetworkPolicyV1, domain: &DomainName) -> bool {
+    if policy.denies_domain(domain) {
+        false
+    } else if policy.matches_domain_allow_rule(domain) {
+        true
+    } else {
+        policy.default_action().allows_egress()
+    }
+}
 
 fn core_with_backend(resolver: Arc<dyn ResolverBackend>, capacity: usize) -> ReservedDnsCore {
-    ReservedDnsCore::with_resolver(resolver, capacity)
+    ReservedDnsCore::with_resolver(resolver, capacity, gateway_domain_rule_stand_in)
 }
 
 #[test]
@@ -19,7 +29,7 @@ fn resolver_tcp_socket_is_marked_before_it_is_returned() {
     let observed_mark = std::cell::Cell::new(None);
     let socket = apply_outbound_mark(
         42_u8,
-        Some(pplx_space_net_gateway_client::OUTBOUND_MARK),
+        Some(pplx_space_net_common::proxy::OUTBOUND_MARK),
         |_socket, mark| {
             observed_mark.set(Some(mark));
             Ok(())
@@ -29,7 +39,7 @@ fn resolver_tcp_socket_is_marked_before_it_is_returned() {
 
     assert_eq!(
         observed_mark.get(),
-        Some(pplx_space_net_gateway_client::OUTBOUND_MARK)
+        Some(pplx_space_net_common::proxy::OUTBOUND_MARK)
     );
     assert_eq!(socket, 42);
 }
@@ -37,7 +47,7 @@ fn resolver_tcp_socket_is_marked_before_it_is_returned() {
 #[test]
 fn classifier_uses_only_reserved_ip() {
     let resolver = Arc::new(RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)));
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
     assert_eq!(
         core.resolver_for("1.1.1.1".parse().unwrap()),
         Some(ReservedResolver::Cloudflare)
@@ -49,17 +59,6 @@ fn classifier_uses_only_reserved_ip() {
     assert!(core.resolver_for("9.9.9.9".parse().unwrap()).is_none());
 }
 
-#[test]
-fn policy_install_cancels_only_operations_from_the_previous_policy() {
-    let cancellation = ReservedDnsCancellation::default();
-    let previous = cancellation.operation_token();
-
-    cancellation.cancel_in_flight();
-
-    assert!(previous.is_cancelled());
-    assert!(!cancellation.operation_token().is_cancelled());
-}
-
 #[tokio::test]
 async fn denied_qname_never_reaches_resolver_even_when_destination_is_allowed() {
     let resolver = Arc::new(RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)));
@@ -68,7 +67,7 @@ async fn denied_qname_never_reaches_resolver_even_when_destination_is_allowed() 
         &[destination("8.8.8.8"), destination("allowed.example")],
         &[],
     );
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
 
     let reply = resolve_wire(
         &core,
@@ -108,7 +107,7 @@ async fn aaaa_queries_are_policy_gated_local_nodata() {
         &[destination("1.1.1.1"), destination("allowed.example")],
         &[],
     );
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
 
     let allowed = resolve_wire(
         &core,
@@ -151,7 +150,7 @@ async fn allowed_query_reuses_resolver_ip_but_not_guest_fields() {
         ],
         &[],
     );
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
     for (guest_name, policy_domain, clean_query) in [
         ("allowed.example", "allowed.example", "allowed.example."),
         ("ALLOWED.Example", "allowed.example", "allowed.example."),
@@ -205,7 +204,7 @@ async fn allowed_query_reuses_resolver_ip_but_not_guest_fields() {
 async fn invalid_requests_fail_before_hickory_lookup() {
     let resolver = Arc::new(RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)));
     let policy = NetworkPolicyV1::allow_all();
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
     let mut non_in = guest_message("allowed.example", RecordType::A);
     non_in.queries[0].query_class = DNSClass::CH;
     let mut non_in_aaaa = non_in.clone();
@@ -262,7 +261,7 @@ async fn invalid_requests_fail_before_hickory_lookup() {
 async fn malformed_escaped_and_non_ascii_names_never_reach_hickory() {
     let resolver = Arc::new(RecordedResolver::new(Ipv4Addr::new(192, 0, 2, 1)));
     let policy = NetworkPolicyV1::allow_all();
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
 
     for (kind, wire) in [
         ("malformed", self_pointer_query()),
@@ -283,7 +282,7 @@ async fn compressed_qname_is_canonicalized_before_the_clean_lookup() {
         &[destination("8.8.8.8"), destination("a.b")],
         &[],
     );
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
 
     let reply = resolve_wire(&core, "8.8.8.8", &header_pointer_query(), &policy).await;
 
@@ -323,7 +322,7 @@ async fn response_keeps_only_reachable_allowed_addresses_and_clamps_ttl() {
         &[destination("8.8.8.8"), destination("allowed.example")],
         &[destination("203.0.113.0/24")],
     );
-    let core = resolver.core();
+    let core = resolver.core(gateway_domain_rule_stand_in);
 
     let reply = resolve_wire(
         &core,
@@ -434,7 +433,7 @@ async fn negative_answers_and_sanitization_failures_preserve_response_codes() {
     ] {
         let resolver = RecordedResolver::with_answer(move |_| answer.clone());
         let reply = resolve_wire(
-            &resolver.core(),
+            &resolver.core(gateway_domain_rule_stand_in),
             "8.8.8.8",
             &query("allowed.example", RecordType::A),
             &NetworkPolicyV1::allow_all(),

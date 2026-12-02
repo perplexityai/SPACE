@@ -290,7 +290,7 @@ fn proxy(
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception: Default::default(),
-        reserved_dns: resolver.core(),
+        reserved_dns: resolver.core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token,

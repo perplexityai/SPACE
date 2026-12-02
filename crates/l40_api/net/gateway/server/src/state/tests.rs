@@ -350,6 +350,17 @@ async fn domain_policy_installs_ready() {
     assert!(snapshot.policy.is_some());
 }
 
+#[test]
+fn policy_install_cancels_only_operations_from_the_previous_policy() {
+    let cancellation = ReservedDnsCancellation::default();
+    let previous = cancellation.operation_token();
+
+    cancellation.cancel_in_flight();
+
+    assert!(previous.is_cancelled());
+    assert!(!cancellation.operation_token().is_cancelled());
+}
+
 #[tokio::test]
 async fn policy_install_reconciles_dns_and_connections_on_self_hydration() {
     let state = GatewayNetworkState::pending_policy();

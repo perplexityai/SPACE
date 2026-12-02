@@ -38,7 +38,6 @@ hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server", "server-auto", "http1", "http2"] }
 libc = { workspace = true }
 lru = { workspace = true }
-metrics = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 socket2 = { workspace = true }
@@ -75,6 +74,7 @@ pplx-space-metrics-emit = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-observability = { workspace = true, default-features = false }
 pplx-space-net-gateway-client = { workspace = true }
+pplx-space-net-gateway-reserved-dns = { workspace = true }
 pplx-space-spaced-protocol = { workspace = true }
 pplx-space-spaced-client = { workspace = true }
 pplx-space-uds-peer-auth = { workspace = true }
@@ -91,6 +91,7 @@ insta = { workspace = true }
 nix = { workspace = true, features = ["net"] }
 pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
 pplx-space-observability = { workspace = true, features = ["test-capture"] }
+pplx-space-net-gateway-reserved-dns = { workspace = true, features = ["test-support"] }
 # Devbox validation (`#[ignore]`d): capture the proxy's real tracing output to
 # assert the SNI was extracted end-to-end through `tcp_proxy::run`.
 tracing-subscriber = { workspace = true }
