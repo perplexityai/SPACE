@@ -116,6 +116,7 @@ pplx-space-storage-vend-store = { workspace = true }
 pplx-space-template-release-store = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }
+pplx-space-token-review = { workspace = true }
 pplx-space-uds-peer-auth = { workspace = true }
 pplx-space-unix-socket-bind = { workspace = true }
 

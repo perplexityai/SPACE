@@ -5883,6 +5883,7 @@ dependencies = [
  "pplx-space-template-store",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-token-review",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "prost",
