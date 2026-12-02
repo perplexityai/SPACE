@@ -4,10 +4,12 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::fork_operations::ForkDiskStorageClass;
 use crate::metrics::operations::ClaimAttempt;
+use pplx_space_artifact_model::StorageUri;
 use pplx_space_credmgr_client::STORAGE_SESSION_TTL_SECONDS;
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+use pplx_space_postgres_pool::{CredentialsPool, Db, DbError, Executor, Tx};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicErrorCode,
     PublicOperationEvent, PublicOperationEventType, PublicOperationRecord, PublicOperationResult,
@@ -17,7 +19,10 @@ use pplx_space_public_operation_store as operation_store;
 use pplx_space_public_operation_store::operations::{ClaimedPublicOperationRow, JoinableOperation};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
-use pplx_space_snapshot_store::{orphan_locations, storage_location::has_attached_prefix_conflict};
+use pplx_space_snapshot_store::{
+    location_replace::archive_candidate, orphan_locations,
+    storage_location::has_attached_prefix_conflict,
+};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -2001,10 +2006,125 @@ impl SupersededCreates {
     }
 }
 
+/// Atomically fill one available archive slot, using the credential-fenced candidate reads.
+pub async fn admit_archive(
+    pool: &CredentialsPool,
+    managed_by: &str,
+    bucket: &str,
+    idle_days: i32,
+    global: NonZeroU32,
+    per_org: NonZeroU32,
+) -> Result<Option<OperationId>, PublicOperationStoreError> {
+    let mut tx = pool.db().begin().await?;
+    operation_store::operations::lock_sandbox_key(&mut tx, "archive_admission").await?;
+    let horizon = Duration::from_secs(u64::from(STORAGE_SESSION_TTL_SECONDS));
+    let counts = operation_store::operations::active_archives_by_org(&mut tx, horizon).await?;
+    if counts.iter().map(|(_, count)| count).sum::<i64>() >= i64::from(global.get()) {
+        return Ok(None);
+    }
+    let excluded = counts
+        .into_iter()
+        .filter_map(|(org, count)| (count >= i64::from(per_org.get())).then_some(org))
+        .collect::<Vec<_>>();
+    let Some(candidate) =
+        archive_candidate(&mut tx, idle_days, bucket, managed_by, &excluded, None).await?
+    else {
+        return Ok(None);
+    };
+    let id = OperationId::new();
+    let sandbox = candidate.sandbox_id;
+    let target = pplx_space_public_api::PublicSandboxId::from(sandbox).to_string();
+    lock_fork_source_lifecycle(&mut tx, sandbox).await?;
+    if !sandbox_store::row_locks::lock_exists(&mut tx, sandbox).await?
+        || sandbox_store::fork_source_lifecycle::active_fork_source_operation_exists(
+            &mut tx, sandbox,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    lock_sandbox_queue(&mut tx, candidate.org_id, &target).await?;
+    if operation_store::operations::other_active_on_sandbox(
+        &mut tx,
+        candidate.org_id,
+        &target,
+        &[],
+        id,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    let Some(fresh) = archive_candidate(
+        &mut tx,
+        idle_days,
+        bucket,
+        managed_by,
+        &excluded,
+        Some(sandbox),
+    )
+    .await?
+    .filter(|fresh| fresh.org_id == candidate.org_id) else {
+        return Ok(None);
+    };
+    let Ok(base) = StorageUri::parse(&fresh.base_uri) else {
+        return Ok(None);
+    };
+    let destination = base.cold_snapshot_destination(
+        &id.as_uuid().to_string(),
+        &sandbox.to_string(),
+        &fresh.snapshot_id.to_string(),
+    );
+    let payload_json = serde_json::json!({
+        "org_id": fresh.org_id, "sandbox_id": sandbox, "source_snapshot_id": fresh.snapshot_id,
+        "source_location_id": fresh.location_id, "source_uri": fresh.source_uri,
+        "destination_uri": destination.to_string(), "storage_class": ForkDiskStorageClass::Cold,
+    });
+    let (result, superseded) = create_operation_with_id_tx(
+        &mut tx,
+        Some(id),
+        CreatePublicOperation {
+            org_id: fresh.org_id,
+            actor_user_id: None,
+            api_product: ApiProduct::Native,
+            kind: OperationKind::ArchiveSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target),
+            payload_json,
+            idempotency: None,
+            traceparent: None,
+        },
+    )
+    .await?;
+    let CreatePublicOperationResult::Created(created) = result else {
+        return Ok(None);
+    };
+    tx.commit().await?;
+    CreationRecord {
+        superseded,
+        api_product: ApiProduct::Native,
+        kind: OperationKind::ArchiveSandbox,
+        target_type: Some(OperationTargetType::Sandbox),
+    }
+    .record();
+    Ok(Some(created))
+}
+
 /// The caller must pass its open transaction: a `Tx`, or a driver transaction's
 /// connection as `&mut *tx`.
 pub async fn create_operation_tx<C>(
     tx: &mut C,
+    input: CreatePublicOperation<'_>,
+) -> Result<(CreatePublicOperationResult, SupersededCreates), PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    create_operation_with_id_tx(tx, None, input).await
+}
+
+async fn create_operation_with_id_tx<C>(
+    tx: &mut C,
+    operation_id: Option<OperationId>,
     input: CreatePublicOperation<'_>,
 ) -> Result<(CreatePublicOperationResult, SupersededCreates), PublicOperationStoreError>
 where
@@ -2045,7 +2165,7 @@ where
     if let Some(target_id) = sandbox_queue_target(&input) {
         lock_sandbox_queue(tx, input.org_id, target_id).await?;
     }
-    let operation_id = OperationId::new();
+    let operation_id = operation_id.unwrap_or_default();
     // Stamp `requested_at` at insert, not at the transaction's start: a lock
     // wait above or in the caller can outlast an operation for the same
     // target that commits first, and the dispatcher orders by this column.

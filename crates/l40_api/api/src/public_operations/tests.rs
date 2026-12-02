@@ -2073,6 +2073,221 @@ async fn admin_operations_name_the_actor_by_email() -> TestResult {
 }
 
 #[tokio::test]
+async fn archive_admission_serializes_capacity_and_counts_issued_terminal_operations() -> TestResult
+{
+    Box::pin(archive_admission_cases()).await
+}
+
+async fn archive_admission_cases() -> TestResult {
+    use pplx_space_artifact_model::snapshot_attempt_key_prefix;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+
+    let db = pg_test_db().await?;
+    let pool = CredentialsPool::shared(db.pool.clone());
+    sqlx::query(sql!(
+        "UPDATE organizations SET snapshot_base_object_storage_uri = 's3://example-snapshots/tenant?region=us-east-1' WHERE id = $1"
+    )).bind(SEED_ORG_ID).execute(&db.pool).await?;
+    let [recent, idle] = std::array::from_fn(|_| SandboxId::new());
+    for (sandbox, last_used_days, managed_by) in [(recent, 1, "space"), (idle, 40, "k8s")] {
+        seed_sandbox(
+            &db.pool,
+            sandbox,
+            UserId::from_uuid(SEED_USER_ID),
+            OrgId::from_uuid(SEED_ORG_ID),
+            "suspended",
+        )
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '40 days',
+                  last_used_at = NOW() - make_interval(days => $2), managed_by = $3 WHERE id = $1"
+        ))
+        .bind(sandbox)
+        .bind(last_used_days)
+        .bind(managed_by)
+        .execute(&db.pool)
+        .await?;
+        let snapshot = Uuid::now_v7();
+        let path =
+            snapshot_attempt_key_prefix("tenant", &sandbox.to_string(), &snapshot.to_string());
+        sqlx::query(sql!(
+            "WITH snapshot AS (
+                 INSERT INTO snapshots (id, sandbox_id, type, state, org_id, local_artifact_id, artifact_kind, artifact_origin)
+                 VALUES ($1, $2, 'full', 'ready', $3, $1, 'full', 'suspend') RETURNING id
+             )
+             INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             SELECT id, $4, $3 FROM snapshot"
+        )).bind(snapshot).bind(sandbox).bind(SEED_ORG_ID)
+            .bind(format!("s3://example-snapshots/{path}?region=us-east-1")).execute(&db.pool).await?;
+    }
+    let admit = |substrate, global, org| {
+        admit_archive(
+            &pool,
+            substrate,
+            "example-snapshots",
+            30,
+            NonZeroU32::new(global).unwrap(),
+            NonZeroU32::new(org).unwrap(),
+        )
+    };
+    assert!(
+        admit("space", 1, 2).await?.is_none(),
+        "recent use resets the idle window"
+    );
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '50 days', last_used_at = NULL WHERE id = $1"
+    )).bind(recent).execute(&db.pool).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET managed_by = 'space' WHERE id = $1"
+    ))
+    .bind(idle)
+    .execute(&db.pool)
+    .await?;
+    let candidate = || archive_candidate(&db.pool, 30, "example-snapshots", "space", &[], None);
+    assert_eq!(candidate().await?.ok_or("no candidate")?.sandbox_id, recent);
+    // A completed archive leaves the location under the Cold prefix, outside the suspend path.
+    let (location, snapshot, source): (Uuid, Uuid, String) = sqlx::query_as(sql!(
+        "SELECT l.id, l.snapshot_id, l.storage_connection_string FROM snapshot_storage_locations l
+           JOIN snapshots sn ON sn.id = l.snapshot_id WHERE sn.sandbox_id = $1"
+    ))
+    .bind(recent)
+    .fetch_one(&db.pool)
+    .await?;
+    let archived = pplx_space_artifact_model::StorageUri::parse(
+        "s3://example-snapshots/tenant?region=us-east-1",
+    )?
+    .cold_snapshot_destination(
+        &Uuid::now_v7().to_string(),
+        &recent.to_string(),
+        &snapshot.to_string(),
+    );
+    for (uri, expected) in [(archived.to_string(), idle), (source, recent)] {
+        sqlx::query(sql!(
+            "UPDATE snapshot_storage_locations SET storage_connection_string = $2 WHERE id = $1"
+        ))
+        .bind(location)
+        .bind(uri)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            candidate().await?.ok_or("no candidate")?.sandbox_id,
+            expected
+        );
+    }
+    for (kind, target) in [
+        (
+            OperationKind::StartSandbox,
+            pplx_space_public_api::PublicSandboxId::from(recent).to_string(),
+        ),
+        (OperationKind::ForkSandbox, recent.to_string()),
+        (
+            OperationKind::ArchiveSandbox,
+            pplx_space_public_api::PublicSandboxId::from(recent).to_string(),
+        ),
+    ] {
+        let operation_id = OperationId::new();
+        let archive_failed = kind == OperationKind::ArchiveSandbox;
+        operation_store::operations::insert(
+            &db.pool,
+            operation_store::operations::NewOperation {
+                operation_id,
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                actor_user_id: None,
+                api_product: ApiProduct::Native.as_str(),
+                kind,
+                target_type: Some(&OperationTargetType::Sandbox),
+                target_id: Some(&target),
+                payload_json: serde_json::json!({}),
+                gc_after_days: 7,
+                traceparent: None,
+            },
+        )
+        .await?;
+        if archive_failed {
+            sqlx::query(sql!(
+                "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
+            ))
+            .bind(operation_id.as_uuid())
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            candidate()
+                .await?
+                .ok_or("oldest blocked the sweep")?
+                .sandbox_id,
+            idle
+        );
+        if archive_failed {
+            sqlx::query(sql!(
+                "UPDATE public_operations SET created_at = NOW() - INTERVAL '25 hours' WHERE operation_id = $1"
+            ))
+            .bind(operation_id.as_uuid())
+            .execute(&db.pool)
+            .await?;
+            assert_eq!(candidate().await?.ok_or("no candidate")?.sandbox_id, recent);
+        }
+        sqlx::query(sql!(
+            "DELETE FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(operation_id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+    }
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET managed_by = 'k8s' WHERE id = $1"
+    ))
+    .bind(idle)
+    .execute(&db.pool)
+    .await?;
+    // Distinct candidates, so a sandbox row lock alone cannot enforce the global cap.
+    let (a, b) = tokio::join!(admit("space", 1, 2), admit("k8s", 1, 2));
+    let (id, waiting) = match (a?, b?) {
+        (Some(id), None) => (id, "k8s"),
+        (None, Some(id)) => (id, "space"),
+        _ => return Err("concurrent admission did not yield exactly one operation".into()),
+    };
+    let event: String = sqlx::query_scalar(sql!(
+        "SELECT event_type FROM public_operation_events WHERE operation_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(event, PublicOperationEventType::Created.as_str());
+    assert!(
+        admit(waiting, 2, 1).await?.is_none(),
+        "the org ceiling binds independently"
+    );
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'failed', payload_json = payload_json ||
+             jsonb_build_object('copy_issued', jsonb_build_object('not_after', NOW() - INTERVAL '1 second'))
+         WHERE operation_id = $1"
+    )).bind(id.as_uuid()).execute(&db.pool).await?;
+    assert!(
+        admit(waiting, 1, 2).await?.is_none(),
+        "the issued failure still counts"
+    );
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'expired' WHERE operation_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert!(
+        admit(waiting, 1, 2).await?.is_none(),
+        "expiry preserves the issued slot"
+    );
+    sqlx::query(sql!(
+        "UPDATE public_operations SET payload_json = jsonb_set(payload_json, '{copy_issued,not_after}',
+             to_jsonb(NOW() - make_interval(secs => $2))) WHERE operation_id = $1"
+    )).bind(id.as_uuid()).bind(f64::from(STORAGE_SESSION_TTL_SECONDS) + 1.0).execute(&db.pool).await?;
+    assert!(
+        admit(waiting, 1, 2).await?.is_some(),
+        "the elapsed credential horizon frees admission"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_cleanup_gc_hands_off_only_after_the_credential_horizon() -> TestResult {
     Box::pin(archive_cleanup_gc_cases()).await
 }

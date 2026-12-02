@@ -1691,6 +1691,28 @@ pub async fn scrub_finished_payload_path(
     Ok(scrubbed)
 }
 
+/// Under the admission lock, count live operations and issued copies with a live or unreadable credential horizon.
+pub async fn active_archives_by_org(
+    tx: impl Executor<'_>,
+    horizon: Duration,
+) -> Result<Vec<(Uuid, i64)>, DbError> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT org_id, COUNT(*) FROM public_operations
+          WHERE kind = 'archive_sandbox' AND (
+                state IN ('queued', 'running')
+                OR (state IN ('failed', 'canceled', 'expired') AND payload_json ? 'copy_issued'
+                    AND COALESCE(CASE
+                          WHEN pg_input_is_valid(payload_json -> 'copy_issued' ->> 'not_after', 'timestamptz')
+                           AND payload_json -> 'copy_issued' ->> 'not_after' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                          THEN (payload_json -> 'copy_issued' ->> 'not_after')::timestamptz
+                        END >= NOW() - make_interval(secs => $1), TRUE)))
+          GROUP BY org_id"
+    ))
+    .bind(horizon.as_secs_f64())
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
 /// Lock due, unsuccessful archive cleanup intents once issued credentials have aged out.
 pub async fn expired_archive_cleanups(
     tx: impl Executor<'_>,
