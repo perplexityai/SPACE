@@ -21,8 +21,8 @@ postgres = [
 workspace = true
 
 [features]
-# An in-memory `ReleaseObjects` for other crates' tests; enable it only from
-# [dev-dependencies].
+# An in-memory `ReleaseObjects` and release seeding for other crates' tests;
+# enable it only from [dev-dependencies].
 test-support = []
 
 [dependencies]

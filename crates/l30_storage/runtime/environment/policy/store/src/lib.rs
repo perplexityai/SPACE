@@ -383,5 +383,8 @@ fn parse_environment(value: &str) -> Result<EnvironmentReference, GetPolicyError
         })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests;

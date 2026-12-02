@@ -15,25 +15,9 @@ pub(crate) use pplx_space_node_api_sim::{
 #[cfg(feature = "kubernetes")]
 pub(crate) mod kubernetes;
 
-/// Make `environment` the cluster default through the policy store, which
-/// records it as `allowed`, as an operator's `PUT .../default` does.
 #[cfg(feature = "kubernetes")]
-pub(crate) async fn set_default_environment(
-    pool: &PgPool,
-    environment: &str,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    use pplx_space_runtime_environment_policy_store::{
-        PolicyChange, PolicyChangeReason, set_default,
-    };
-    let change = PolicyChange {
-        actor: None,
-        reason: PolicyChangeReason::new("test")?,
-    };
-    let mut tx = pool.begin().await?;
-    set_default(&mut *tx, environment.parse()?, &change).await?;
-    tx.commit().await?;
-    Ok(())
-}
+pub(crate) use pplx_space_runtime_environment_policy_store::test_support::set_default_environment;
+pub(crate) use pplx_space_template_release_store::test_support::insert_release;
 
 /// A Direct substrate over the test database; it needs no apiserver.
 pub(crate) fn direct_substrate(pool: &PgPool) -> Substrate {
@@ -187,23 +171,6 @@ pub(crate) async fn insert_snapshot(
         .storage_location()
         .ok_or("the snapshot has no storage location")?
         .id())
-}
-
-/// Register a Firecracker release of `template` at `hash`, with no execution
-/// metadata, owned as the template is, and return its id.
-pub(crate) async fn insert_release(
-    pool: &PgPool,
-    template: &str,
-    hash: &str,
-) -> pplx_space_db_test_fixtures::TestDbResult<uuid::Uuid> {
-    let mut tx = pool.begin().await?;
-    let release = pplx_space_template_release_store::registration::insert_release(
-        &mut *tx, template, "fc", hash, None, None,
-    )
-    .await?
-    .ok_or_else(|| format!("{template} has no template row or already has {hash}"))?;
-    tx.commit().await?;
-    Ok(release.id)
 }
 
 /// Create `tag` of `template`, pointing at `release_id`.
