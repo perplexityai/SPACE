@@ -664,7 +664,6 @@ helpers = [
   # one helper derivation can't see.
   "pplx-space-s3-http-client",
   "pplx-space-sqlite",
-  "pplx-space-valkey",
 ]
 
 # The codec facades: l10_foundation crates that re-export only a driver's
