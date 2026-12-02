@@ -15,7 +15,7 @@
 
 use pplx_space_accounts::OrgId;
 use pplx_space_node_model::NodeGroupId;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use std::str::FromStr;
 
@@ -161,10 +161,10 @@ async fn fetch_group_response(
 /// [`fetch_group_response`] with the miss/error cases already mapped onto
 /// ready-to-return responses, for the read-back that every handler performs.
 async fn fetch_group_or_error(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_group_id: NodeGroupId,
 ) -> Result<AdminNodeGroupResponse, Box<axum::response::Response>> {
-    let store = AdminNodeGroupStore::new(pool.clone());
+    let store = AdminNodeGroupStore::new(db.clone());
     match fetch_group_response(&store, node_group_id).await {
         Ok(Some(response)) => Ok(response),
         Ok(None) => Err(Box::new(
@@ -178,7 +178,7 @@ pub async fn list_node_groups(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
     let store = AdminNodeGroupStore::new(state.pool.clone());
@@ -206,7 +206,8 @@ pub async fn get_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let (node_group_id, action) = match parse_group_spec(&spec) {
@@ -217,7 +218,7 @@ pub async fn get_node_group(
         return api_error(StatusCode::METHOD_NOT_ALLOWED, "admin actions require POST")
             .into_response();
     }
-    match fetch_group_or_error(&state.pool, node_group_id).await {
+    match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => Json(response).into_response(),
         Err(response) => *response,
     }
@@ -234,7 +235,8 @@ pub async fn create_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let request: CreateNodeGroupRequest = match parse_json_body(&body, "create node group") {
@@ -275,7 +277,7 @@ pub async fn create_node_group(
     // candidate set to check an already-running pod against. Refusing the
     // create is cheaper than defending that state everywhere downstream.
     if request.org_id.is_some() {
-        match pplx_space_node_group_store::generic_node_group_exists(&state.pool).await {
+        match pplx_space_node_group_store::generic_node_group_exists(&db).await {
             Ok(true) => {}
             Ok(false) => {
                 return api_error(
@@ -298,7 +300,7 @@ pub async fn create_node_group(
     }
 
     let insert = node_group_store::insert_node_group(
-        &state.pool,
+        &db,
         &request.name,
         request.org_id,
         template_policy,
@@ -362,7 +364,7 @@ pub async fn create_node_group(
         error: None,
     });
 
-    match fetch_group_or_error(&state.pool, node_group_id).await {
+    match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
         Err(response) => *response,
     }
@@ -410,7 +412,8 @@ async fn apply_assign_org(
     node_group_id: NodeGroupId,
     body: &[u8],
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let request: AssignOrgRequest = match parse_json_body(body, "assign-org") {
@@ -418,11 +421,11 @@ async fn apply_assign_org(
         Err(err) => return err.into_response(),
     };
 
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
-    let group = match lock_node_group(&mut *tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -447,7 +450,7 @@ async fn apply_assign_org(
         // No-op: already in the requested state. Don't audit a transition
         // that didn't happen; just return the current state.
         drop(tx);
-        return match fetch_group_or_error(&state.pool, node_group_id).await {
+        return match fetch_group_or_error(&db, node_group_id).await {
             Ok(response) => Json(response).into_response(),
             Err(response) => *response,
         };
@@ -462,8 +465,7 @@ async fn apply_assign_org(
         .into_response();
     }
     if let Some(org_id) = request.org_id {
-        match pplx_space_accounts_store::organizations::organization_exists(&mut *tx, org_id).await
-        {
+        match pplx_space_accounts_store::organizations::organization_exists(&mut tx, org_id).await {
             Ok(true) => {}
             Ok(false) => {
                 audit_failure("unknown org");
@@ -496,7 +498,7 @@ async fn apply_assign_org(
     // Cached generic rootfs never blocks: generic templates are placeable on
     // any group.
     let stranded = match pplx_space_node_template_inventory_store::stranded_org_specific_templates(
-        &mut *tx,
+        &mut tx,
         node_group_id,
         request.org_id,
     )
@@ -531,10 +533,10 @@ async fn apply_assign_org(
         return db_error(err).into_response();
     }
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
 
-    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
+    let response = match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -564,19 +566,20 @@ async fn apply_set_default(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     node_group_id: NodeGroupId,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
-    let incumbent =
-        match pplx_space_node_group_store::locks::lock_default_node_group(&mut *tx).await {
-            Ok(incumbent) => incumbent,
-            Err(err) => return db_error(err).into_response(),
-        };
-    let group = match lock_node_group(&mut *tx, node_group_id).await {
+    let incumbent = match pplx_space_node_group_store::locks::lock_default_node_group(&mut tx).await
+    {
+        Ok(incumbent) => incumbent,
+        Err(err) => return db_error(err).into_response(),
+    };
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -604,7 +607,7 @@ async fn apply_set_default(
     if incumbent == Some(node_group_id) {
         // Already the default — idempotent no-op.
         drop(tx);
-        return match fetch_group_or_error(&state.pool, node_group_id).await {
+        return match fetch_group_or_error(&db, node_group_id).await {
             Ok(response) => Json(response).into_response(),
             Err(response) => *response,
         };
@@ -634,9 +637,9 @@ async fn apply_set_default(
         return db_error(err).into_response();
     }
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
+    let response = match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -663,18 +666,19 @@ pub async fn delete_node_group(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
-    let group = match lock_node_group(&mut *tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -714,8 +718,7 @@ pub async fn delete_node_group(
         )
             .into_response();
     }
-    if let Err(err) = pplx_space_node_group_store::delete_node_group(&mut *tx, node_group_id).await
-    {
+    if let Err(err) = pplx_space_node_group_store::delete_node_group(&mut tx, node_group_id).await {
         // The empty-group guard above can race a concurrent label mirror;
         // the nodes FK is the backstop.
         if violated_constraint(&err).as_deref() == Some("nodes_node_group_id_fkey") {
@@ -730,7 +733,7 @@ pub async fn delete_node_group(
         return db_error(err).into_response();
     }
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
     audit::record_node_group(AdminNodeGroupAuditEntry {
         actor: &actor,
@@ -755,7 +758,8 @@ pub async fn set_template_policy(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
@@ -766,11 +770,11 @@ pub async fn set_template_policy(
         Ok(request) => request,
         Err(err) => return err.into_response(),
     };
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
-    let group = match lock_node_group(&mut *tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -805,9 +809,9 @@ pub async fn set_template_policy(
         return db_error(err).into_response();
     }
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
+    let response = match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };
@@ -838,7 +842,8 @@ pub async fn set_compat(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let node_group_id = match parse_bare_group_id(&spec) {
@@ -858,11 +863,11 @@ pub async fn set_compat(
     names.sort();
     names.dedup();
 
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
-    let group = match lock_node_group(&mut *tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -908,12 +913,12 @@ pub async fn set_compat(
     // database constraint to catch it. With it, either this transaction sees
     // the post-flip row and rejects, or the flip waits and its cross-org prune
     // removes the freshly inserted row.
-    let known =
-        match pplx_space_template_store::templates::share_lock_visibilities(&mut *tx, &names).await
-        {
-            Ok(rows) => rows,
-            Err(err) => return db_error(err).into_response(),
-        };
+    let known = match pplx_space_template_store::templates::share_lock_visibilities(&mut tx, &names)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return db_error(err).into_response(),
+    };
     let missing: Vec<&str> = {
         let known_names: std::collections::HashSet<&str> =
             known.iter().map(|row| row.name.as_str()).collect();
@@ -959,9 +964,9 @@ pub async fn set_compat(
         return db_error(err).into_response();
     }
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
-    let response = match fetch_group_or_error(&state.pool, node_group_id).await {
+    let response = match fetch_group_or_error(&db, node_group_id).await {
         Ok(response) => response,
         Err(response) => return *response,
     };

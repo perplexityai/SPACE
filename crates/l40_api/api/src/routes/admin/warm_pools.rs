@@ -6,7 +6,7 @@ use axum::{
 };
 use pplx_space_cluster_pool::WarmPoolPolicyRecord;
 use pplx_space_execution_spec::DiskIoLimits;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ pub async fn list_warm_pools(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
 
@@ -35,7 +35,7 @@ pub async fn upsert_warm_pool(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(request): Json<ClusterPoolConfigRequest>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
 
@@ -54,7 +54,7 @@ pub async fn disable_warm_pool(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(pool_id): Path<Uuid>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
 
@@ -87,11 +87,12 @@ pub async fn list_warm_pool_policies(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
 
-    match pplx_space_cluster_pool::fc_warm_pool_policies(&state.pool).await {
+    match pplx_space_cluster_pool::fc_warm_pool_policies(&db).await {
         Ok(policies) => Json(
             policies
                 .into_iter()
@@ -122,7 +123,7 @@ pub async fn get_warm_pool_policy_capabilities(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
         return err.into_response();
     }
 
@@ -137,7 +138,8 @@ pub async fn upsert_warm_pool_policy(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(request): Json<WarmPoolPolicyRequest>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let disk_io_ceiling = match configured_disk_io_ceiling() {
@@ -148,7 +150,7 @@ pub async fn upsert_warm_pool_policy(
         return err.into_response();
     }
 
-    match store_policy(&state.pool, &request).await {
+    match store_policy(&db, &request).await {
         Ok(policy) => Json(WarmPoolPolicyResponse::from(policy)).into_response(),
         // Through `db_error` like the other guarded admin writes: this is an
         // `INSERT ... ON CONFLICT`, so it blocks on a concurrent unfinished
@@ -175,11 +177,11 @@ fn api_error(
 }
 
 async fn store_policy(
-    pool: &sqlx::PgPool,
+    db: &Db,
     request: &WarmPoolPolicyRequest,
 ) -> Result<WarmPoolPolicyRecord, DbError> {
     pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
-        pool,
+        db,
         &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
             template_name: request.template_name.trim(),
             vcpu: request.vcpu as i32,

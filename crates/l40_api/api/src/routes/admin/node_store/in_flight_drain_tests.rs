@@ -15,6 +15,7 @@ use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKi
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::drain_write;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -167,7 +168,7 @@ async fn escalation_rewrites_the_mode_and_keeps_the_drains_age() -> TestResult {
     );
     assert_eq!(before.mode.as_deref(), Some("gentle"));
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     update_in_flight_drain(&mut tx, node_id, Some(NodeDrainMode::Forced)).await?;
     tx.commit().await?;
 
@@ -222,7 +223,7 @@ async fn escalation_overwrites_any_prior_mode_and_keeps_the_age() -> TestResult 
         let before = drain_columns(pool, node_id).await?;
         assert_eq!(before.mode.as_deref(), prior, "fixture must seed {prior:?}");
 
-        let mut tx = pool.begin().await?;
+        let mut tx = Db::from(pool.clone()).begin().await?;
         update_in_flight_drain(&mut tx, node_id, Some(NodeDrainMode::Forced)).await?;
         tx.commit().await?;
 
@@ -262,7 +263,7 @@ async fn the_in_flight_write_never_moves_the_replacement_intent() -> TestResult 
         let before = drain_columns(pool, node_id).await?;
         assert_eq!(before.decrement_capacity, !replace_after_terminate);
 
-        let mut tx = pool.begin().await?;
+        let mut tx = Db::from(pool.clone()).begin().await?;
         update_in_flight_drain(&mut tx, node_id, Some(NodeDrainMode::Forced)).await?;
         tx.commit().await?;
 
@@ -299,7 +300,7 @@ async fn a_same_mode_drain_preserves_an_unparseable_mode_column() -> TestResult 
     let pool = &db.pool;
 
     let preserved = insert_unparseable_draining_node(pool).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     update_in_flight_drain(&mut tx, preserved, None).await?;
     tx.commit().await?;
     assert_eq!(
@@ -309,7 +310,7 @@ async fn a_same_mode_drain_preserves_an_unparseable_mode_column() -> TestResult 
     );
 
     let escalated = insert_unparseable_draining_node(pool).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     update_in_flight_drain(&mut tx, escalated, Some(NodeDrainMode::Forced)).await?;
     tx.commit().await?;
     assert_eq!(

@@ -24,7 +24,7 @@ async fn reconcile_targets_require_a_live_registration_only_for_direct_nodes() -
     }
     seed_direct_registration(&db.pool, registered_direct, None, "10.0.0.80:9802").await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let targets = reconcile_target_node_ids(&mut tx).await?;
     tx.rollback().await?;
 

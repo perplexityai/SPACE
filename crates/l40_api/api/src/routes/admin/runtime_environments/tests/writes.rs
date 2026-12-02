@@ -917,7 +917,7 @@ async fn a_recheck_counts_a_twin_the_block_would_stop() -> TestResult {
 
     // The block read E0 as stopped one generation ago; a write landed since.
     let generation = policy_store::get_generation(&h.db.pool).await?;
-    let mut block = h.db.pool.begin().await?;
+    let mut block = Db::from(h.db.pool.clone()).begin().await?;
     let recheck = recheck_block(&mut block, e0, Some(generation - 1), None, true)
         .await
         .map_err(|_| "recheck failed")?
@@ -950,7 +950,7 @@ async fn a_recheck_counts_a_twin_the_block_would_stop() -> TestResult {
     );
 
     policy_store::set_environment_state(
-        &mut *block,
+        &mut block,
         e0,
         RuntimeEnvironmentState::Blocked,
         &PolicyChange {
@@ -959,7 +959,7 @@ async fn a_recheck_counts_a_twin_the_block_would_stop() -> TestResult {
         },
     )
     .await?;
-    let after = read_population(&mut block, true).await?;
+    let after = read_population_in_tx(&mut block, true).await?;
     assert!(
         AtRisk::of_block(&after, e0).is_empty(),
         "after the block is written the twin reads as unused"

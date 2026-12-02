@@ -4,6 +4,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_postgres_pool::Db;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -14,7 +15,7 @@ use crate::routes::admin::test_fixtures::seed_k8s_node;
 
 /// Whether the drain [`read_node_drain`] reads refuses activations.
 async fn is_node_wake_gate_closed(pool: &PgPool, node_id: NodeId) -> Result<bool, WakeGateError> {
-    Ok(read_node_drain(pool, node_id)
+    Ok(read_node_drain(&Db::from(pool.clone()), node_id)
         .await?
         .is_some_and(NodeDrain::refuses_activations))
 }
@@ -107,7 +108,7 @@ async fn unrecognized_drain_phase_fails_the_wake_gate_check() -> TestResult {
     )
     .await?;
 
-    let err = read_node_drain(&db.pool, node_id)
+    let err = read_node_drain(&Db::from(db.pool.clone()), node_id)
         .await
         .expect_err("an unrecognized drain phase must fail the check");
     assert!(matches!(&err, WakeGateError::UnknownPhase(_)), "{err:?}");
@@ -158,7 +159,7 @@ async fn an_unrecognized_engine_or_v2_phase_fails_the_wake_gate_check() -> TestR
             .bind(engine)
             .execute(&db.pool)
             .await?;
-        let err = read_node_drain(&db.pool, node_id)
+        let err = read_node_drain(&Db::from(db.pool.clone()), node_id)
             .await
             .expect_err("an unrecognized drain must fail the check");
         assert!(

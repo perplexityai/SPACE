@@ -5,6 +5,7 @@
 use super::*;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::drain_v2::StoredV2Status;
+use pplx_space_postgres_pool::Db;
 
 /// The flag that lets `:drain` start a v2 drain
 /// ([`crate::controllers::DrainV2Switch`]). The API's stop gate doesn't read
@@ -404,12 +405,15 @@ pub(super) async fn v2_start_stopped_refusal(
     if pending.is_empty() {
         return StoppedCheck::Ran;
     }
-    let stopped =
-        match pplx_space_sandbox_store::drain_admission::stopped_among(&state.pool, &pending).await
-        {
-            Ok(stopped) => stopped,
-            Err(error) => return StoppedCheck::ReadFailed(error),
-        };
+    let stopped = match pplx_space_sandbox_store::drain_admission::stopped_among(
+        &Db::from(state.pool.clone()),
+        &pending,
+    )
+    .await
+    {
+        Ok(stopped) => stopped,
+        Err(error) => return StoppedCheck::ReadFailed(error),
+    };
     if stopped.is_empty() {
         return StoppedCheck::Ran;
     }

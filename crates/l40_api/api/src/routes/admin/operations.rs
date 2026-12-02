@@ -35,7 +35,12 @@ pub async fn list_admin_operations(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(query): Query<ListAdminOperationsQuery>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &actor,
+    )
+    .await
+    {
         return err.into_response();
     }
     let input = match query.into_store_input() {
@@ -55,7 +60,12 @@ pub async fn get_admin_operation(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(operation_id): Path<String>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    if let Err(err) = require_managing_org_admin(
+        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &actor,
+    )
+    .await
+    {
         return err.into_response();
     }
     let operation_id = match operation_id.parse::<OperationId>() {

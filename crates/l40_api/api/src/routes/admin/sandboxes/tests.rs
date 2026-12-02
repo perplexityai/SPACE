@@ -287,7 +287,7 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     };
     let idempotency_key = IdempotencyKey::parse(Uuid::now_v7().to_string())?;
     let response = enqueue_admin_update_operation(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(owner_org),
         UserId::from_uuid(managing_admin),
         target,
@@ -1844,7 +1844,7 @@ async fn admin_create_is_admitted_for_the_sandbox_it_records()
     };
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let created = create_sandbox_for_org(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         AdminCreateSandboxRequest {
             org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
             user_id: None,

@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{CreateCommandRequest, CreateTerminalSessionRequest, PublicSandboxId};
 
 use super::{AdminSandboxTarget, fetch_admin_sandbox};
@@ -165,7 +166,7 @@ async fn resolve_sandbox(
     // "public api database error" — so there is no hand-rolled log here. The
     // `sandbox_id` is recoverable from the `http.server` span's `url.path`,
     // which carries it.
-    let sandbox = fetch_admin_sandbox(&state.pool, target)
+    let sandbox = fetch_admin_sandbox(&Db::from(state.pool.clone()), target)
         .await
         .map_err(database_error)?
         .ok_or_else(|| PublicApiError::not_found("sandbox not found"))?;

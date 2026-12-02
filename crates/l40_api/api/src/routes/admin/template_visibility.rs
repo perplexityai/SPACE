@@ -17,7 +17,7 @@ use axum::{
 };
 use pplx_space_accounts::OrgId;
 use pplx_space_admin_protocol::{AdminTemplateVisibilityResponse, SetTemplateVisibilityRequest};
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::Db;
 use pplx_space_template_model::TemplateName;
 use pplx_space_template_model::TemplateVisibility;
 
@@ -85,7 +85,8 @@ pub async fn set_template_visibility(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let template_name = match parse_template_spec(&spec) {
@@ -105,14 +106,14 @@ pub async fn set_template_visibility(
         .into_response();
     }
 
-    let mut tx = match state.pool.begin().await {
+    let mut tx = match db.begin().await {
         Ok(tx) => tx,
-        Err(err) => return db_error(DbError::from(err)).into_response(),
+        Err(err) => return db_error(err).into_response(),
     };
     // `FOR UPDATE`: the visibility write and its guards share one lock window
     // on the template row, so two operators cannot race the in-use guards.
     let template = match pplx_space_template_store::templates::lock_visibility(
-        &mut *tx,
+        &mut tx,
         template_name.as_str(),
     )
     .await
@@ -164,8 +165,7 @@ pub async fn set_template_visibility(
         .into_response();
     }
     if let Some(org_id) = request.org_id {
-        match pplx_space_accounts_store::organizations::organization_exists(&mut *tx, org_id).await
-        {
+        match pplx_space_accounts_store::organizations::organization_exists(&mut tx, org_id).await {
             Ok(true) => {}
             Ok(false) => {
                 audit_failure("unknown org");
@@ -209,7 +209,7 @@ pub async fn set_template_visibility(
     // lands with the create-time authorization gate; until then this guard is
     // best-effort against concurrent creates.
     let in_use = match pplx_space_sandbox_store::template_usage::template_sandboxes_in_use(
-        &mut *tx,
+        &mut tx,
         template_name.as_str(),
     )
     .await
@@ -245,7 +245,7 @@ pub async fn set_template_visibility(
         // quiescence guards.
         let owner_encrypted =
             match pplx_space_template_release_store::template_has_owner_encryption(
-                state.credentials_pool.pool(),
+                &state.credentials_pool.db(),
                 template_name.as_str(),
             )
             .await
@@ -274,7 +274,7 @@ pub async fn set_template_visibility(
         // v1 is conservative: any cached copy blocks the narrow, including
         // copies already on the owner's dedicated nodes.
         let cached = match pplx_space_node_template_inventory_store::template_inventory_rows(
-            &mut *tx,
+            &mut tx,
             template_name.as_str(),
         )
         .await
@@ -298,7 +298,7 @@ pub async fn set_template_visibility(
     }
 
     if let Err(err) = pplx_space_template_store::templates::update_visibility(
-        &mut *tx,
+        &mut tx,
         template_name.as_str(),
         request.visibility,
         request.org_id,
@@ -317,7 +317,7 @@ pub async fn set_template_visibility(
         // `restricted` policy is org-only), so every pruned row belonged to
         // another org's group.
         match pplx_space_node_group_store::prune_cross_org_template_compat(
-            &mut *tx,
+            &mut tx,
             template_name.as_str(),
             owner,
         )
@@ -330,7 +330,7 @@ pub async fn set_template_visibility(
         0
     };
     if let Err(err) = tx.commit().await {
-        return db_error(DbError::from(err)).into_response();
+        return db_error(err).into_response();
     }
 
     let response = AdminTemplateVisibilityResponse {

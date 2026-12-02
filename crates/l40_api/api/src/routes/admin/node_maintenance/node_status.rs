@@ -1,6 +1,7 @@
 //! Admin node status, health and reconcile routes, and the cached node status they read.
 
 use super::*;
+use pplx_space_postgres_pool::Db;
 
 pub(super) type NodeStatusRow = pplx_space_node_status_store::NodeStatusSummary<
     Vec<ServiceHealthResponse>,
@@ -148,17 +149,17 @@ pub(super) async fn fetch_inventory_node(
 }
 
 pub(super) async fn fetch_node_status_map(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_ids: &[NodeId],
 ) -> Result<Vec<NodeStatusRow>, DbError> {
     if node_ids.is_empty() {
         return Ok(Vec::new());
     }
-    pplx_space_node_status_store::status_summaries(pool, node_ids).await
+    pplx_space_node_status_store::status_summaries(db, node_ids).await
 }
 
 pub(super) async fn node_status_refresh_needed(
-    pool: &sqlx::PgPool,
+    db: &Db,
     nodes: &[NodeRow],
 ) -> Result<bool, DbError> {
     let node_ids = nodes
@@ -169,7 +170,7 @@ pub(super) async fn node_status_refresh_needed(
     if node_ids.is_empty() {
         return Ok(false);
     }
-    let statuses = fetch_node_status_map(pool, &node_ids).await?;
+    let statuses = fetch_node_status_map(db, &node_ids).await?;
     let now = OffsetDateTime::now_utc();
     Ok(node_ids.iter().any(|node_id| {
         statuses
@@ -180,10 +181,7 @@ pub(super) async fn node_status_refresh_needed(
     }))
 }
 
-pub(super) async fn fetch_cached_node_health(
-    pool: &sqlx::PgPool,
-    node: &NodeRow,
-) -> NodeHealthStatusResponse {
+pub(super) async fn fetch_cached_node_health(db: &Db, node: &NodeRow) -> NodeHealthStatusResponse {
     if !node_supports_state_reconciliation(node.role) {
         return NodeHealthStatusResponse {
             reachable: false,
@@ -194,7 +192,7 @@ pub(super) async fn fetch_cached_node_health(
         };
     }
 
-    match fetch_node_status_map(pool, &[node.id]).await {
+    match fetch_node_status_map(db, &[node.id]).await {
         Ok(statuses) => {
             let Some(status) = statuses
                 .into_iter()
@@ -274,7 +272,8 @@ pub async fn refresh_node_status(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(req): Json<RefreshNodeStatusRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     // A node's status window at node-ctl's default poll interval. A refresh is a
@@ -290,7 +289,7 @@ pub async fn refresh_node_status(
     };
 
     if !req.force {
-        match node_status_refresh_needed(&state.pool, &nodes).await {
+        match node_status_refresh_needed(&db, &nodes).await {
             Ok(true) => {}
             Ok(false) => {
                 return Json(RefreshNodeStatusResponse {
@@ -308,29 +307,22 @@ pub async fn refresh_node_status(
     }
 
     let node_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let enqueued = match enqueue_node_reconcile_refs_for_nodes(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        node_ids,
-        &default_node_publish_refs(),
-    )
-    .await
-    {
-        Ok(enqueued) => enqueued,
-        Err(error) => {
-            tracing::warn!(%error, "failed to enqueue node status refresh reconciliation");
-            Vec::new()
-        }
-    };
+    let enqueued =
+        match enqueue_node_reconcile_refs_for_nodes(&db, node_ids, &default_node_publish_refs())
+            .await
+        {
+            Ok(enqueued) => enqueued,
+            Err(error) => {
+                tracing::warn!(%error, "failed to enqueue node status refresh reconciliation");
+                Vec::new()
+            }
+        };
     let trigger_nodes = enqueued
         .iter()
         .map(|enqueued| enqueued.node_id)
         .collect::<Vec<_>>();
-    if let Err(error) = enqueue_triggers(
-        &state.pool,
-        trigger_nodes,
-        ReconcileReason::ManualNodeStatusRefresh,
-    )
-    .await
+    if let Err(error) =
+        enqueue_triggers(&db, trigger_nodes, ReconcileReason::ManualNodeStatusRefresh).await
     {
         tracing::warn!(%error, "failed to enqueue manual node status refresh triggers");
     }
@@ -352,7 +344,8 @@ pub async fn reconcile_nodes(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(req): Json<ReconcileNodesRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let refs = match reconcile_refs_from_request(&req) {
@@ -372,13 +365,7 @@ pub async fn reconcile_nodes(
     nodes.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.name.cmp(&b.name)));
 
     let node_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-    let queued_node_ids = match enqueue_node_reconcile_refs_for_nodes(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        node_ids,
-        &refs,
-    )
-    .await
-    {
+    let queued_node_ids = match enqueue_node_reconcile_refs_for_nodes(&db, node_ids, &refs).await {
         Ok(enqueued) => enqueued
             .into_iter()
             .map(|enqueued| enqueued.node_id)
@@ -412,12 +399,8 @@ pub async fn reconcile_nodes(
         .filter(|node| node.queued)
         .map(|node| node.node_id)
         .collect::<Vec<_>>();
-    if let Err(error) = enqueue_triggers(
-        &state.pool,
-        trigger_nodes,
-        ReconcileReason::ManualNodeReconcile,
-    )
-    .await
+    if let Err(error) =
+        enqueue_triggers(&db, trigger_nodes, ReconcileReason::ManualNodeReconcile).await
     {
         tracing::warn!(%error, "failed to enqueue manual node reconcile triggers");
     }
@@ -436,7 +419,8 @@ pub async fn node_health(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(id): Path<NodeId>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
 
@@ -452,7 +436,7 @@ pub async fn node_health(
         .into_response();
     }
 
-    Json(fetch_cached_node_health(&state.pool, &node).await).into_response()
+    Json(fetch_cached_node_health(&db, &node).await).into_response()
 }
 
 pub async fn reconcile_node_network_policy(
@@ -460,7 +444,8 @@ pub async fn reconcile_node_network_policy(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(id): Path<NodeId>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
 
@@ -478,7 +463,7 @@ pub async fn reconcile_node_network_policy(
 
     let refs = [ReconcileRef::full(ReconcileFacet::NetworkPolicy)];
     match enqueue_node_reconcile_refs_and_trigger(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+        &db,
         node.id,
         &refs,
         ReconcileReason::ManualNodeNetworkPolicyReconcile,

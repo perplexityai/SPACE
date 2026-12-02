@@ -39,10 +39,11 @@ pub(super) async fn get_adopted(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
-    let adopted = match store::read_adopted(&state.pool).await {
+    let adopted = match store::read_adopted(&db).await {
         Ok(adopted) => adopted,
         Err(error) => return stored_state_error(error, read_db_error),
     };
@@ -138,7 +139,8 @@ pub(super) async fn start_rollout(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
         return err.into_response();
     }
     let request: StartRequest = match parse_json_body(&body, "firewall rollout") {
@@ -155,7 +157,7 @@ pub(super) async fn start_rollout(
         revision,
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    match store::start_rollout(&Db::from(state.pool.clone()), &start).await {
+    match store::start_rollout(&db, &start).await {
         Ok(started) => (StatusCode::CREATED, Json(started_response(started))).into_response(),
         Err(error) => start_error(error),
     }

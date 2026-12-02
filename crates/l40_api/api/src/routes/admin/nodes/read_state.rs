@@ -11,7 +11,7 @@ use pplx_space_admin_protocol::{
 use pplx_space_cluster_trigger_queue::QueuedTrigger;
 
 use pplx_space_node_execution_inventory_store::InstallationGuestRow;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::super::node_store::AdminNodeStore;
 use super::super::support::{format_optional_time, format_time};
@@ -71,11 +71,12 @@ async fn read_page_state(
     store: &AdminNodeStore,
     node_ids: &[NodeId],
 ) -> Result<PageState, DbError> {
-    let triggers = pplx_space_cluster_trigger_queue::queued_triggers(&state.pool, node_ids)
-        .await?
-        .into_iter()
-        .map(|trigger| (trigger.node_id, admin_reconcile_trigger(trigger)))
-        .collect();
+    let triggers =
+        pplx_space_cluster_trigger_queue::queued_triggers(&Db::from(state.pool.clone()), node_ids)
+            .await?
+            .into_iter()
+            .map(|trigger| (trigger.node_id, admin_reconcile_trigger(trigger)))
+            .collect();
     let installations =
         runtime_installations_by_node(store.runtime_installations_for_nodes(node_ids).await?);
     Ok((triggers, installations))
