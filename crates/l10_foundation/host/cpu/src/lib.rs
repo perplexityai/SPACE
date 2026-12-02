@@ -10,14 +10,14 @@
 //!
 //! The identity is the processor's vendor, family, model, and stepping, read
 //! from `/proc/cpuinfo` and rendered as a Kubernetes label value so the same
-//! string can be recorded on a snapshot and published on a node. Microcode
+//! string can be recorded with captured VM state and published on a host. Microcode
 //! revision is deliberately left out: it changes on routine host updates and
 //! isn't what distinguishes the generations whose MSR sets differ.
 //!
 //! # Examples
 //!
 //! ```rust
-//! # use pplx_space_execution_spec::HostCpu;
+//! # use pplx_space_host_cpu::HostCpu;
 //! let cpuinfo = "processor\t: 0\n\
 //!                vendor_id\t: GenuineIntel\n\
 //!                cpu family\t: 6\n\
@@ -34,13 +34,13 @@ use std::str::FromStr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use super::{LabelValue, LabelValueParseError};
+use pplx_space_k8s_ids::{LabelValue, LabelValueParseError};
 
 /// Error returned when a host CPU identity isn't a non-empty Kubernetes label
 /// value.
 ///
 /// ```rust
-/// # use pplx_space_execution_spec::HostCpu;
+/// # use pplx_space_host_cpu::HostCpu;
 /// assert!(HostCpu::parse("").is_err());
 /// assert!(HostCpu::parse("Intel(R) Xeon(R)").is_err());
 /// ```
@@ -65,7 +65,7 @@ pub enum HostCpuParseError {
 /// out, so equal identities aren't proof of compatibility either.
 ///
 /// ```rust
-/// # use pplx_space_execution_spec::HostCpu;
+/// # use pplx_space_host_cpu::HostCpu;
 /// let cpu = HostCpu::parse("genuineintel-6-85-4").unwrap();
 /// assert_eq!(cpu.to_string(), "genuineintel-6-85-4");
 /// ```
@@ -102,7 +102,7 @@ impl HostCpu {
     /// rather than as a guess.
     ///
     /// ```rust
-    /// # use pplx_space_execution_spec::HostCpu;
+    /// # use pplx_space_host_cpu::HostCpu;
     /// let cpuinfo = "processor\t: 0\n\
     ///                CPU implementer\t: 0x41\n\
     ///                CPU architecture: 8\n\
@@ -152,7 +152,7 @@ impl HostCpu {
     /// `/proc/cpuinfo`. `None` when the file is unreadable or doesn't
     /// identify the processor.
     ///
-    /// `/proc/cpuinfo` isn't namespaced, so a containerized node daemon sees
+    /// `/proc/cpuinfo` isn't namespaced, so a containerized daemon sees
     /// the host's processor.
     #[cfg(target_os = "linux")]
     pub fn current() -> Option<&'static Self> {
@@ -223,17 +223,17 @@ pub enum HostCpuCompatibilityParseError {
 }
 
 /// One-way compatibilities between unequal [`HostCpu`] identities: which
-/// hosts, beyond those of the capture CPU itself, can load a snapshot.
+/// hosts, beyond those of the capture CPU itself, can load captured VM state.
 ///
 /// [`HostCpuCompatibility::can_load`] treats only equal identities as
 /// compatible unless this list says otherwise, because the identity can't tell which pairs work. An
 /// operator who knows a CPU's MSR set covers another's lists the pair, and
-/// snapshots of the older CPU may then also restore on the newer one instead
-/// of waiting for hosts of their own. Pairs aren't transitive or symmetric;
+/// state captured on the older CPU may then also load on the newer one instead
+/// of waiting for hosts of its own. Pairs aren't transitive or symmetric;
 /// each allowed direction is listed.
 ///
 /// ```rust
-/// # use pplx_space_execution_spec::{HostCpu, HostCpuCompatibility};
+/// # use pplx_space_host_cpu::{HostCpu, HostCpuCompatibility};
 /// let compat =
 ///     HostCpuCompatibility::parse("genuineintel-6-85-4=>genuineintel-6-85-7").unwrap();
 /// let skylake = HostCpu::parse("genuineintel-6-85-4").unwrap();

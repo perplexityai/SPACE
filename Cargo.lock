@@ -6298,7 +6298,7 @@ dependencies = [
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
- "pplx-space-k8s-ids",
+ "pplx-space-host-cpu",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -6529,6 +6529,16 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-host-cpu"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-k8s-ids",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
