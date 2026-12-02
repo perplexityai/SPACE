@@ -487,6 +487,10 @@ root bypasses permission checks: call
 `pplx_space_test_env::unprivileged_or_skip(...)` and return when it returns
 false, so a root run prints a SKIPPED line instead of passing silently. The
 unprivileged CI step refuses to run as root, so these tests run there.
+Both CI steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
+checking alignment. A test whose meaning depends on the filesystem enforcing
+O_DIRECT takes its directory from `pplx_space_test_env::disk_tempdir()`,
+which CI points at the workspace disk through `SPACE_TEST_DISK_TMPDIR`.
 
 The group's filter has one clause per line. The job checks that each clause
 matches at least one test and that every test it matches is in the group, so

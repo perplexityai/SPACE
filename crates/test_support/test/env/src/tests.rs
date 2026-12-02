@@ -40,6 +40,16 @@ fn child_environment_is_configured_without_changing_the_parent() {
 }
 
 #[test]
+fn disk_tempdirs_go_under_the_configured_directory() {
+    let root = tempfile::tempdir().unwrap();
+    if enter_test_process(&[(DISK_TMPDIR, Some(root.path().as_os_str()))]) {
+        let configured = std::path::PathBuf::from(std::env::var_os(DISK_TMPDIR).unwrap());
+        let directory = disk_tempdir().unwrap();
+        assert_eq!(directory.path().parent(), Some(configured.as_path()));
+    }
+}
+
+#[test]
 fn child_failure_fails_the_parent() {
     if std::env::var_os(CHILD).is_some() {
         assert!(enter_test_process(&[]));

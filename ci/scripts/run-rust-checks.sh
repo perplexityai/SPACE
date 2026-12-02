@@ -890,6 +890,11 @@ sccache_cleanup=false
 # cache-save steps cannot read them.
 on_exit() {
     local status=$?
+    # GitHub CI keeps /tmp on a tmpfs, whose filling up fails tests with
+    # errors that point elsewhere.
+    if [ "${status}" -ne 0 ] && [ "${needs_nextest}" = true ]; then
+        df -h /tmp >&2 || true
+    fi
     if [ "${sccache_cleanup}" = true ]; then
         cleanup
     fi

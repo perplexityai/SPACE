@@ -528,6 +528,11 @@ jobs:
             # Only this runner gains from it: on the standard runners the
             # prefetch slows the concurrent CI image pull by more than it saves.
             prefetch_crates: true
+            # The tests' temporary directories go to /tmp, on a tmpfs of this
+            # size, so a stalled runner disk does not stall their fsyncs. The
+            # step peaked at 138 MiB there, almost all of it one crate's
+            # doctest build.
+            tmp_tmpfs_size: 384m
             timeout: 120
           - name: Go shim
             scope: go
@@ -961,6 +966,7 @@ jobs:
           SPACE_CI_HOST_NETWORK: ${{ matrix.host_network }}
           SPACE_CI_PRIVILEGED: ${{ matrix.privileged }}
           SPACE_CI_UNPRIVILEGED_USER: ${{ matrix.unprivileged_user == true }}
+          SPACE_CI_TMP_TMPFS_SIZE: ${{ matrix.tmp_tmpfs_size }}
           SPACE_CI_TEST_SERVICES: ${{ steps.test-services.outputs.env }}
           SPACE_CI_RUST_CACHE: ${{ matrix.rust_cache == true }}
           SPACE_CI_SCCACHE_DIR: ${{ runner.temp }}/space-sccache
@@ -1022,6 +1028,19 @@ jobs:
           fi
           if [[ "${SPACE_CI_PRIVILEGED}" == true ]]; then
             docker_args+=(--privileged)
+          fi
+          # Docker's tmpfs is noexec by default, and tests run programs they
+          # write under their temporary directories. tmpfs buffers O_DIRECT
+          # without checking alignment, so the tests that need a filesystem
+          # enforcing it take their directories from SPACE_TEST_DISK_TMPDIR,
+          # on the workspace disk. The runner user, whose uid the container
+          # runs as, creates it.
+          if [[ -n "${SPACE_CI_TMP_TMPFS_SIZE}" ]]; then
+            mkdir -p "${GITHUB_WORKSPACE}/target/test-disk-tmp"
+            docker_args+=(
+              --tmpfs "/tmp:exec,mode=1777,size=${SPACE_CI_TMP_TMPFS_SIZE}"
+              --env SPACE_TEST_DISK_TMPDIR=/workspace/target/test-disk-tmp
+            )
           fi
           # The image's space-ci account has the runner user's uid, so the
           # container writes the workspace and caches as their owner. It needs
@@ -1090,6 +1109,15 @@ jobs:
             --privileged
             --cgroupns private
             --env SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1
+            # A tmpfs /tmp, as in the step above. This step peaked at 730 MiB
+            # there, most of it the guest worker's embedding test. The size
+            # also covers the NoCoW wrapper's sparse 512 MiB btrfs image
+            # filling up; the tests wrote 19 MiB of it. They create device
+            # nodes and set-id files in their temporary directories, so the
+            # mount keeps dev and suid, which Docker's tmpfs default drops.
+            --tmpfs "/tmp:exec,dev,suid,mode=1777,size=2g"
+            # The direct-I/O tests' disk-backed directory, as above.
+            --env SPACE_TEST_DISK_TMPDIR=/workspace/target/test-disk-tmp
             --volume /var/run/docker.sock:/var/run/docker.sock
             --volume "${GITHUB_WORKSPACE}:/workspace"
             --volume "${SPACE_CI_CARGO_REGISTRY}:/usr/local/cargo/registry"
@@ -1104,6 +1132,7 @@ jobs:
           if [[ "${SPACE_CI_MAIN_ONLY_TESTS}" == true ]]; then
             docker_args+=(--env SPACE_CI_MAIN_ONLY_TESTS=1)
           fi
+          mkdir -p "${GITHUB_WORKSPACE}/target/test-disk-tmp"
           docker run "${docker_args[@]}" "space-ci:${GITHUB_SHA}" \
             bash -c 'git config --global --add safe.directory /workspace && exec bash ci/scripts/with-nocow-test-filesystem.sh bash ci/scripts/run-rust-checks.sh tests-privileged'
 

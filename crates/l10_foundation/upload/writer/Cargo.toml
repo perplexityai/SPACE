@@ -18,5 +18,6 @@ tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }

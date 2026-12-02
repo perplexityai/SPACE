@@ -5,7 +5,7 @@ const FRAME_BYTES: usize = 64 * 1024;
 
 #[tokio::test]
 async fn uploads_of_any_size_are_written_exactly() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = pplx_space_test_env::disk_tempdir().unwrap();
     let frame = FRAME_BYTES;
     for size in [
         0,
@@ -104,7 +104,7 @@ async fn write_in_frames(writer: &mut UploadWriter, data: &[u8]) {
 // borrow one only for their final write where it can go direct.
 #[tokio::test]
 async fn a_small_upload_holds_no_upload_buffer_while_it_arrives() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = pplx_space_test_env::disk_tempdir().unwrap();
     let path = directory.path().join("small");
     let pool = Arc::new(UploadBufferPool::new());
     let file = tokio::fs::File::create(&path).await.unwrap();
@@ -130,7 +130,7 @@ async fn a_small_upload_holds_no_upload_buffer_while_it_arrives() {
 // last whole block and writes the rest buffered.
 #[tokio::test]
 async fn a_small_upload_with_a_partial_block_is_written_exactly() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = pplx_space_test_env::disk_tempdir().unwrap();
     let path = directory.path().join("partial");
     let file = tokio::fs::File::create(&path).await.unwrap();
     let mut writer = UploadWriter::new(file, false, Arc::new(UploadBufferPool::new()))
@@ -204,11 +204,11 @@ async fn uploads_into_a_fifo_are_not_written_direct() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn uploads_stay_direct_where_the_filesystem_allows_it() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = pplx_space_test_env::disk_tempdir().unwrap();
     let path = directory.path().join("upload");
     let probe = std::fs::File::create(&path).unwrap();
     if set_direct_io(&probe, true).is_err() {
-        // tmpfs, for example, has no O_DIRECT.
+        // tmpfs before Linux 6.6, for example, has no O_DIRECT.
         return;
     }
     drop(probe);
