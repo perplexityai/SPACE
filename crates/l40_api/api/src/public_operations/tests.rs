@@ -2217,6 +2217,91 @@ async fn archive_cleanup_gc_cases() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_conflicting_archive_cleanup_does_not_starve_later_ones() -> TestResult {
+    Box::pin(archive_cleanup_conflict_case()).await
+}
+
+async fn archive_cleanup_conflict_case() -> TestResult {
+    use pplx_space_artifact_model::StorageUri;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    // The older cleanup sorts first and its destination id is already taken.
+    let [conflict, later] = std::array::from_fn(|_| Uuid::now_v7());
+    let sandbox = SandboxId::new();
+    seed_sandbox(
+        &db.pool,
+        sandbox,
+        UserId::from_uuid(SEED_USER_ID),
+        OrgId::from_uuid(SEED_ORG_ID),
+        "suspended",
+    )
+    .await?;
+    let base = StorageUri::parse("s3://example-snapshots/tenant?region=us-east-1")?;
+    for id in [conflict, later] {
+        sqlx::query(sql!(
+            "INSERT INTO public_operations
+                (operation_id, org_id, kind, state, gc_after, payload_json)
+             VALUES ($1, $2, 'archive_sandbox', 'failed', NOW(), jsonb_build_object(
+                'destination_uri', $3::text, 'copy_issued', jsonb_build_object(
+                     'not_after', NOW() - make_interval(secs => $4))))"
+        ))
+        .bind(id)
+        .bind(SEED_ORG_ID)
+        .bind(
+            base.cold_snapshot_destination(&id.to_string(), &sandbox.to_string(), &id.to_string())
+                .to_string(),
+        )
+        .bind(f64::from(STORAGE_SESSION_TTL_SECONDS) + 1.0)
+        .execute(&db.pool)
+        .await?;
+    }
+    sqlx::query(sql!(
+        "WITH snapshot AS (
+             INSERT INTO snapshots (id, sandbox_id, type, state, org_id, timestamp)
+             VALUES ($1, $2, 'full', 'ready', $3, NOW()) RETURNING id
+         )
+         INSERT INTO snapshot_storage_locations
+             (id, snapshot_id, storage_connection_string, org_id)
+         SELECT id, id, 's3://example-snapshots/elsewhere', $3 FROM snapshot"
+    ))
+    .bind(conflict)
+    .bind(sandbox)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    for _ in 0..2 {
+        store
+            .gc_expired(PublicOperationGcRequest {
+                max_records: 1,
+                payload_scrub_rules: &[],
+            })
+            .await?;
+    }
+    let adopted: Vec<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT id FROM snapshot_storage_locations
+          WHERE snapshot_id IS NULL AND orphaned_at IS NOT NULL"
+    ))
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(adopted, vec![later]);
+    let (pending, deferred): (bool, bool) = sqlx::query_as(sql!(
+        "SELECT payload_json ? 'destination_uri', gc_after > NOW()
+           FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(conflict)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (pending, deferred),
+        (true, true),
+        "the conflict stays pending"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

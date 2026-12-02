@@ -48,7 +48,7 @@ use crate::proto::{
 };
 use crate::storage_exchange::{
     AuthorizedExchange, RequestedExchange, S3Resource, StorageActions, StorageExchangeError,
-    StorageSubject, VendRoleArn, authorize_exchange,
+    StorageSubject, VendRoleArn, authorize_exchange, confirm_archive_write,
 };
 use crate::storage_vend_store::{StorageVendStore, StorageVendStoreError};
 use crate::volume_wrap_store::VolumeWrapStore;
@@ -419,14 +419,14 @@ impl CredentialManager for CredentialManagerService {
         }
         let request = request.into_inner();
         let requested = RequestedExchange::parse(&caller, &request);
-        let authorized =
-            match authorize_exchange(self.storage_vend_store()?.as_ref(), &caller, request).await {
-                Ok(authorized) => authorized,
-                Err(error) => {
-                    audit_exchange_denial(&caller, &requested, &error);
-                    return Err(storage_exchange_error_to_status(error));
-                }
-            };
+        let store = self.storage_vend_store()?;
+        let authorized = match authorize_exchange(store.as_ref(), &caller, request.clone()).await {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                audit_exchange_denial(&caller, &requested, &error);
+                return Err(storage_exchange_error_to_status(error));
+            }
+        };
         let role = match authorized.vend_role(self.storage_vend_role.as_ref()) {
             Ok(role) => role,
             Err(error) => {
@@ -459,6 +459,13 @@ impl CredentialManager for CredentialManagerService {
                 return Err(status);
             }
         };
+        // Dropping the credentials refuses a session issued after the grant ended.
+        if let Err(error) =
+            confirm_archive_write(store.as_ref(), &caller, request, &authorized).await
+        {
+            audit_exchange_denial(&caller, &requested, &error);
+            return Err(storage_exchange_error_to_status(error));
+        }
         audit_exchange_issuance(&caller, &authorized, expires_in);
 
         Ok(Response::new(ExchangeTokenResponse {

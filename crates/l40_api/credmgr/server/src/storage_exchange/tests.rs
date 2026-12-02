@@ -207,6 +207,46 @@ async fn copy_exchange_rejects_broader_or_unattributed_resources() {
 }
 
 #[tokio::test]
+async fn archive_write_is_confirmed_only_while_its_grant_holds() {
+    let org = OrgId::new();
+    let sandbox = SandboxId::new();
+    let mut request = sandbox_request(sandbox);
+    let directory = request
+        .resource
+        .trim_start_matches("arn:aws:s3:::space-snapshots/")
+        .trim_end_matches("/*")
+        .replace("tenant/", &format!("tenant/cold/{}/", uuid::Uuid::now_v7()));
+    request.resource = format!("arn:aws:s3:::space-snapshots/{directory}/metadata.json");
+    let mut store = TestStore::default();
+    let mut context = sandbox_context(org);
+    context.archive_snapshot_write = Some(
+        StorageUri::parse(&format!(
+            "s3://space-snapshots/{directory}?region=us-east-1"
+        ))
+        .unwrap(),
+    );
+    store.sandboxes.insert(sandbox, context);
+    let caller = caller(ClientService::VolumeManager, "worker-b", "worker-b-uid");
+    let authorized = authorize_exchange(&store, &caller, request.clone())
+        .await
+        .unwrap();
+    assert!(authorized.archive_write);
+    confirm_archive_write(&store, &caller, request.clone(), &authorized)
+        .await
+        .unwrap();
+    // The grant ends at the copy deadline; a session issued after it is refused.
+    store
+        .sandboxes
+        .get_mut(&sandbox)
+        .unwrap()
+        .archive_snapshot_write = None;
+    assert!(matches!(
+        confirm_archive_write(&store, &caller, request, &authorized).await,
+        Err(StorageExchangeError::UnauthorizedResource)
+    ));
+}
+
+#[tokio::test]
 async fn portable_fork_of_a_cold_source_vends_exact_copy_permissions() {
     let sandbox = SandboxId::new();
     let mut request = sandbox_request(sandbox);
@@ -885,6 +925,7 @@ fn session_policy_is_exact_and_enforces_the_sts_size_limit() {
         organization_id: None,
         role_override: None,
         copy_source: None,
+        archive_write: false,
     };
     let policy: serde_json::Value =
         serde_json::from_str(&authorized.session_policy().unwrap()).unwrap();
@@ -950,6 +991,7 @@ fn ambient_or_static_credentials_are_never_a_vend_result() {
         organization_id: None,
         role_override: None,
         copy_source: None,
+        archive_write: false,
     };
     assert!(matches!(
         authorized.vend_role(None).unwrap_err(),

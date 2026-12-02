@@ -1724,6 +1724,24 @@ pub async fn clear_archive_cleanup(tx: impl Executor<'_>, id: Uuid) -> Result<()
     Ok(())
 }
 
+/// Postpone a locked archive cleanup by `delay` while its intent stays pending,
+/// so a destination that cannot be adopted yet does not hold back later ones.
+pub async fn defer_archive_cleanup(
+    tx: impl Executor<'_>,
+    id: Uuid,
+    delay: Duration,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "UPDATE public_operations SET gc_after = NOW() + make_interval(secs => $2)
+          WHERE operation_id = $1"
+    ))
+    .bind(id)
+    .bind(delay.as_secs_f64())
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Up to `limit` finished operations past their `gc_after` by the database
 /// clock, earliest first.
 pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<Uuid>, DbError> {

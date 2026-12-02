@@ -275,6 +275,8 @@ pub(crate) struct AuthorizedExchange {
     pub(crate) organization_id: Option<OrgId>,
     role_override: Option<VendRoleArn>,
     pub(crate) copy_source: Option<S3Resource>,
+    /// The write rests on an archive grant that ends at its copy deadline.
+    pub(crate) archive_write: bool,
 }
 
 impl AuthorizedExchange {
@@ -414,6 +416,7 @@ async fn authorize_single_exchange(
 
     let mut organization_id = None;
     let mut role_override = None;
+    let mut archive_grant = false;
     match &parsed.subject {
         StorageSubject::Resource(SubjectId::Sandbox(sandbox_id)) => {
             let SubjectResource::Snapshot(snapshot) = subject_resource else {
@@ -461,6 +464,7 @@ async fn authorize_single_exchange(
             {
                 return Err(StorageExchangeError::UnauthorizedResource);
             }
+            archive_grant = direct_cold_write;
             if let ResolvedCaller::K8sJwt(identity) = caller {
                 let node_matches = context.nodes.iter().any(|node| {
                     node.name == *identity.node().node_name()
@@ -541,7 +545,23 @@ async fn authorize_single_exchange(
         organization_id,
         role_override,
         copy_source: None,
+        archive_write: archive_grant,
     })
+}
+
+/// Re-authorize an archive write after its session was issued. The session
+/// then started no later than the grant's copy deadline, so it expires within
+/// one session lifetime of that deadline.
+pub(crate) async fn confirm_archive_write(
+    store: &dyn StorageVendStore,
+    caller: &ResolvedCaller,
+    request: ExchangeTokenRequest,
+    authorized: &AuthorizedExchange,
+) -> Result<(), StorageExchangeError> {
+    if authorized.archive_write {
+        authorize_exchange(store, caller, request).await?;
+    }
+    Ok(())
 }
 
 fn parse_request(
