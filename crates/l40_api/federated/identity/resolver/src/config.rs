@@ -9,9 +9,11 @@ pub struct FederatedIdentityConfig {
 }
 
 impl FederatedIdentityConfig {
-    pub fn from_env() -> Result<Self, FederatedIdentityPolicyError> {
+    /// `enabled` is whether the host enables federated identity, which api
+    /// decides with its `federated-identity` feature.
+    pub fn from_env(enabled: bool) -> Result<Self, FederatedIdentityPolicyError> {
         Ok(Self {
-            enabled: cfg!(feature = "federated-identity"),
+            enabled,
             policy: FederatedIdentityPolicy::from_env()?,
         })
     }

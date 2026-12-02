@@ -99,8 +99,8 @@ impl FederatedServiceGrant {
 
     /// The credential provider's expiry for this grant, stored verbatim. `time`
     /// rather than `jiff` because the only consumer is a `TIMESTAMPTZ` bind
-    /// and that is the sqlx type feature this crate enables; no arithmetic
-    /// happens on it.
+    /// and that is the sqlx type feature the federated grant store enables; no
+    /// arithmetic happens on it.
     pub fn expires_at(&self) -> OffsetDateTime {
         self.expires_at
     }

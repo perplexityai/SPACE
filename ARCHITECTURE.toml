@@ -441,6 +441,7 @@ pplx-space-accounts-store = [
   "pplx-space-api",
   "pplx-space-credmgr",
   "pplx-space-db-migrate",
+  "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
 ]
 pplx-space-admin-audit-store = [
@@ -471,7 +472,10 @@ pplx-space-direct-store = [
   "pplx-space-api",
   "pplx-space-direct-coordinator",
 ]
-pplx-space-federated-grant-store = ["pplx-space-api", "pplx-space-credmgr"]
+pplx-space-federated-grant-store = [
+  "pplx-space-credmgr",
+  "pplx-space-federated-identity-resolver",
+]
 pplx-space-firewall-rules-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
@@ -515,6 +519,7 @@ pplx-space-postgres-pool = [
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",
   "pplx-space-credmgr",
+  "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
 ]
