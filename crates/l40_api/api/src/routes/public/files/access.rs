@@ -14,7 +14,6 @@ use axum::{
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{FileOperation, guest_key};
-use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::RequestFingerprint;
 use pplx_space_sandbox_model::SandboxId;
 
@@ -91,13 +90,7 @@ pub(crate) async fn decide(
     let Some(Extension(call)) = call else {
         return Err(PublicApiError::internal());
     };
-    let sandbox = ensure_sandbox_owner(
-        authorized,
-        &Db::from(state.pool.clone()),
-        org.id,
-        &sandbox_id,
-    )
-    .await?;
+    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
     let authorization = FileAccessAuthorization {
         org_id: org.id,
         owner: actor.map(|Extension(AuthUser(user))| user.id),
@@ -149,7 +142,7 @@ async fn prepare(
     let grant = state
         .sandbox_controller
         .spaced_runtime_grant(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &state.pool,
             sandbox,
             SandboxApiMetricIdentity::native(metric_name(operation)),
             Some(ExecutionActivityKind::Access),

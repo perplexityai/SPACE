@@ -34,13 +34,12 @@ pub async fn list_templates(
 ) -> Result<Json<PublicPage<PublicTemplate>>, PublicApiError> {
     let limit = query.limit();
     let cursor = query.cursor()?;
-    let db = Db::from(state.pool.clone());
-    let rows = fetch_template_rows(&db, org.id, cursor.as_deref(), limit)
+    let rows = fetch_template_rows(&state.pool, org.id, cursor.as_deref(), limit)
         .await
         .map_err(database_error)?;
     let (rows, next_cursor) = template_page_rows(rows, limit)?;
     let names = rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
-    let variants = fetch_template_variants(&db, &names)
+    let variants = fetch_template_variants(&state.pool, &names)
         .await
         .map_err(database_error)?;
     let data = public_templates(rows, variants);
@@ -57,14 +56,14 @@ pub async fn get_template(
         .map_err(|error| PublicApiError::bad_request(format!("invalid template name: {error}")))?
         .as_str()
         .to_string();
-    let db = Db::from(state.pool.clone());
-    let Some(row) = pplx_space_template_store::templates::get_visible(&db, org.id, &template_name)
-        .await
-        .map_err(database_error)?
+    let Some(row) =
+        pplx_space_template_store::templates::get_visible(&state.pool, org.id, &template_name)
+            .await
+            .map_err(database_error)?
     else {
         return Err(PublicApiError::not_found("template not found"));
     };
-    let variants = fetch_template_variants(&db, std::slice::from_ref(&template_name))
+    let variants = fetch_template_variants(&state.pool, std::slice::from_ref(&template_name))
         .await
         .map_err(database_error)?;
     let mut data = public_templates(vec![row], variants);

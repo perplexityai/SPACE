@@ -9,6 +9,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_model::{FirewallRuleRevision, diff};
 use pplx_space_firewall_rules_store::RolloutId;
 use pplx_space_firewall_rules_store::test_support::promotable_canary;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use uuid::Uuid;

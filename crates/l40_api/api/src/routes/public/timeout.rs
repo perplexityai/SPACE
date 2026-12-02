@@ -1,7 +1,6 @@
 use crate::routes::public::error::database_error;
 use axum::{Json, http::HeaderMap};
 use pplx_space_accounts::OrgId;
-use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     RequestFingerprint, SandboxLifecycleState, SetSandboxTimeoutRequest, SetSandboxTimeoutResponse,
     routes::SET_SANDBOX_TIMEOUT,
@@ -32,7 +31,6 @@ pub(super) async fn set_timeout(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Json<SetSandboxTimeoutResponse>, PublicApiError> {
-    let db = Db::from(state.pool.clone());
     let request: SetSandboxTimeoutRequest = serde_json::from_slice(body)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     let sandbox_id = super::sandboxes::parse_public_sandbox_id(sandbox_id)?;
@@ -66,7 +64,7 @@ pub(super) async fn set_timeout(
     if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle) {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
-    let public = read_public_sandbox(&db, org_id, sandbox_id).await?;
+    let public = read_public_sandbox(&state.pool, org_id, sandbox_id).await?;
     if matches!(
         public.state,
         SandboxLifecycleState::Deleting
@@ -79,7 +77,7 @@ pub(super) async fn set_timeout(
     }
     let tracked = state
         .sandbox_controller
-        .tracked_response(&db, sandbox.clone())
+        .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
     if tracked.state_input.terminal_state().is_some() {
@@ -110,7 +108,7 @@ pub(super) async fn set_timeout(
     let outcome = state
         .sandbox_controller
         .set_access_idle_timeout(
-            &db,
+            &state.pool,
             &sandbox,
             timeout_secs,
             prost_types::Timestamp {
@@ -122,7 +120,7 @@ pub(super) async fn set_timeout(
         )
         .await
         .map_err(controller_error)?;
-    let after = read_public_sandbox(&db, org_id, sandbox_id).await?;
+    let after = read_public_sandbox(&state.pool, org_id, sandbox_id).await?;
     // The acknowledgement has no timestamp, and a stored deadline can predate this reset.
     // Estimate before the call assuming node and API clocks agree within five seconds.
     // Dormant sandboxes only persist intent, so report their actual nullable stored deadline.

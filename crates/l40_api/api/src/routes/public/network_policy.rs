@@ -29,7 +29,7 @@ pub async fn get_sandbox_network_policy(
     Path(sandbox_id): Path<String>,
 ) -> Result<Response, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    ensure_sandbox_owner(&Db::from(state.pool.clone()), org.id, sandbox_id).await?;
+    ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     document::get(&state, sandbox_id)
         .await?
         .ok_or_else(|| PublicApiError::not_found("sandbox has no network policy"))

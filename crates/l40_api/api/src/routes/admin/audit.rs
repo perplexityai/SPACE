@@ -191,7 +191,7 @@ pub(super) async fn list_audit_events(
     Query(query): Query<ListAdminAuditEventsQuery>,
 ) -> Result<Json<ListAdminAuditEventsResponse>, PublicApiError> {
     let limit = query.normalized_limit()?;
-    let events = pplx_space_admin_audit_store::list_newest(&Db::from(state.pool.clone()), limit)
+    let events = pplx_space_admin_audit_store::list_newest(&state.pool, limit)
         .await
         .map_err(database_error)?
         .into_iter()

@@ -165,11 +165,10 @@ pub(super) async fn get_runtime_environments(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
-    match policy_store::get_record(&db).await {
+    match policy_store::get_record(&state.pool).await {
         Ok(record) => Json(policy_response(&record)).into_response(),
         Err(error) => policy_read_error(error),
     }
@@ -573,8 +572,7 @@ pub(super) async fn set_default_runtime_environment(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let expected = match expected_generation(&headers) {
@@ -607,18 +605,18 @@ pub(super) async fn set_default_runtime_environment(
     // a stale read only asks for an acknowledgement that wasn't needed. A
     // failed read is answered only after the store's own refusals, so a write
     // the store refuses gets the store's message.
-    let at_risk = if request.strand || already_stale(&db, expected).await {
+    let at_risk = if request.strand || already_stale(&state.pool, expected).await {
         Ok(None)
     } else {
         first_default_at_risk(
-            &db,
+            &state.pool,
             environment,
             state.sandbox_controller.boots_template_twins(),
         )
         .await
     };
 
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => {
             return audit.fail("the write failed", db_error(err).into_response());
@@ -741,8 +739,7 @@ pub(super) async fn set_runtime_environment_state(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let expected = match expected_generation(&headers) {
@@ -789,9 +786,9 @@ pub(super) async fn set_runtime_environment_state(
     // after the store's own refusals.
     let check = if requested == RuntimeEnvironmentState::Blocked
         && !request.strand
-        && !already_stale(&db, expected).await
+        && !already_stale(&state.pool, expected).await
     {
-        block_check(&db, environment, boots_template_twins).await
+        block_check(&state.pool, environment, boots_template_twins).await
     } else {
         Ok(BlockCheck::Checked {
             at_risk: None,
@@ -799,7 +796,7 @@ pub(super) async fn set_runtime_environment_state(
         })
     };
 
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => {
             return audit.fail("the write failed", db_error(err).into_response());
@@ -1139,11 +1136,10 @@ pub(super) async fn list_runtime_environment_nodes(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(query): Query<NodeRuntimePolicyQuery>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
-    let policy = match policy_store::get(&db).await {
+    let policy = match policy_store::get(&state.pool).await {
         Ok(policy) => policy,
         Err(error) => return policy_read_error(error),
     };
@@ -1570,15 +1566,14 @@ pub(super) async fn get_runtime_environment_population(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
-    let policy = match policy_store::get(&db).await {
+    let policy = match policy_store::get(&state.pool).await {
         Ok(policy) => policy,
         Err(error) => return policy_read_error(error),
     };
-    match read_population(&db, state.sandbox_controller.boots_template_twins()).await {
+    match read_population(&state.pool, state.sandbox_controller.boots_template_twins()).await {
         Ok(population) => Json(population_response(&policy, population)).into_response(),
         Err(err) => read_db_error(err),
     }

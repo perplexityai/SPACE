@@ -18,7 +18,7 @@ use pplx_space_admin_protocol::{
 };
 use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeManagedBy};
 use pplx_space_node_registration_store::direct;
-use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -570,7 +570,7 @@ pub async fn list_admin_nodes(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Query(filters): Query<ListAdminNodesFilters>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     // Both parsed before any query runs, so a rejected parameter costs the
@@ -1009,14 +1009,13 @@ pub(super) async fn list_node_sandboxes(
     Path(node_id): Path<NodeId>,
     uri: axum::http::Uri,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
     // Parsed before authorization, where an extractor would run, so a
     // malformed query answers axum's 400 whoever sends it.
     let query = match Query::<NodeSandboxesQuery>::try_from_uri(&uri) {
         Ok(Query(query)) => query,
         Err(rejection) => return rejection.into_response(),
     };
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let legacy_after = query.after;
@@ -1051,7 +1050,9 @@ pub(super) async fn list_node_sandboxes(
     match paging {
         NodeSandboxPaging::Id(after) => {
             let mut sandboxes: Vec<node_store::NodeSandboxRow> =
-                match node_placements::list_by_id(&db, node_id, &filter, after, page_rows).await {
+                match node_placements::list_by_id(&state.pool, node_id, &filter, after, page_rows)
+                    .await
+                {
                     Ok(rows) => rows
                         .into_iter()
                         .map(node_store::NodeSandboxRow::from)
@@ -1068,13 +1069,18 @@ pub(super) async fn list_node_sandboxes(
                 .into_response()
         }
         NodeSandboxPaging::Change(cursor) => {
-            let mut rows =
-                match node_placements::list_by_change(&db, node_id, &filter, cursor, page_rows)
-                    .await
-                {
-                    Ok(rows) => rows,
-                    Err(err) => return db_error(err).into_response(),
-                };
+            let mut rows = match node_placements::list_by_change(
+                &state.pool,
+                node_id,
+                &filter,
+                cursor,
+                page_rows,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(err) => return db_error(err).into_response(),
+            };
             let next_cursor = if rows.len() > NODE_SANDBOX_PAGE {
                 rows.truncate(NODE_SANDBOX_PAGE);
                 rows.last().map(encode_node_sandbox_cursor)
@@ -1103,7 +1109,7 @@ pub async fn get_admin_node(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(spec): Path<String>,
 ) -> axum::response::Response {
-    if let Err(err) = require_managing_org_admin(&Db::from(state.pool.clone()), &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let (node_id, action) = match parse_spec(&spec) {
@@ -1655,8 +1661,7 @@ async fn apply_drain_action(
     action: DrainAction,
     drain_request: DrainRequest,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
 
@@ -1749,7 +1754,7 @@ async fn apply_drain_action(
     // recoverable: the node-drain reconciler observes `drain_phase` and
     // re-asserts cordon state, and `drain_last_error` captures the failure
     // for the operator.
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
@@ -2625,8 +2630,7 @@ async fn apply_force_upload_local_snapshots(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     node_id: NodeId,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Some(refusal) = refuse_without_node_drain(
@@ -2702,7 +2706,7 @@ async fn apply_force_upload_local_snapshots(
     // on the response.
     // `cap + 1` so a full page is distinguishable from a page that merely
     // filled the cap exactly, which is what flips `truncated` below.
-    let pinned = match admin_occupancy::pinned_local_only_sandboxes(&db, node_id).await {
+    let pinned = match admin_occupancy::pinned_local_only_sandboxes(&state.pool, node_id).await {
         Ok(rows) => rows,
         Err(err) => return db_error(err).into_response(),
     };
@@ -2762,7 +2766,7 @@ async fn apply_force_upload_local_snapshots(
     };
     let target_ref = &target;
     let controller_ref = &state.sandbox_controller;
-    let db_ref = &db;
+    let db_ref = &state.pool;
     use futures_util::stream::{self, StreamExt};
     // Per-RPC wake-gate re-check closes a TOCTOU between the up-front guard and
     // the per-sandbox RPC dispatch: a concurrent `:undrain` — or an `:undrain`

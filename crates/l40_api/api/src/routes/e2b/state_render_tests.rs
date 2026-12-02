@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use futures_util::StreamExt as _;
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::SandboxConditionType;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{StoredSandboxLifecycle, test_support::NON_CANONICAL_ROWS};
@@ -143,7 +143,7 @@ async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
 }
 
 async fn insert_row(
-    pool: &PgPool,
+    pool: &Db,
     sandbox_id: SandboxId,
     [node_id, other_node_id]: [NodeId; 2],
     stored: &str,
@@ -161,7 +161,7 @@ async fn insert_row(
     .bind(SEED_ORG_ID)
     .bind(stored)
     .bind(node_id)
-    .execute(pool)
+    .execute(pool.into_sqlx())
     .await?;
     let (observed_node_id, status) = match observed {
         Observed::Absent => return Ok(()),
@@ -176,7 +176,7 @@ async fn insert_row(
     .bind(sandbox_id)
     .bind(observed_node_id)
     .bind(status)
-    .execute(pool)
+    .execute(pool.into_sqlx())
     .await?;
     Ok(())
 }
@@ -192,10 +192,7 @@ async fn render_row(
         .ok_or("inserted sandbox is missing")?;
     let tracked = state
         .sandbox_controller
-        .tracked_response(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
-            row.clone(),
-        )
+        .tracked_response(pool, row.clone())
         .await?;
     let listed = state.sandbox_controller.cached_sandbox_response(&row);
 
@@ -234,26 +231,21 @@ async fn render_row(
         &tracked,
         0,
     );
-    let native = match read_public_sandbox(
-        &Db::from(pool.clone()),
-        OrgId::from_uuid(SEED_ORG_ID),
-        sandbox_id.into(),
-    )
-    .await
-    {
-        Ok(sandbox) => {
-            let ready = sandbox
-                .conditions
-                .iter()
-                .find(|condition| condition.condition_type == SandboxConditionType::Ready)
-                .map_or_else(
-                    || "none".to_string(),
-                    |condition| condition.status.to_string(),
-                );
-            format!("{} ready={ready}", sandbox.state)
-        }
-        Err(error) => error.into_response().status().as_u16().to_string(),
-    };
+    let native =
+        match read_public_sandbox(pool, OrgId::from_uuid(SEED_ORG_ID), sandbox_id.into()).await {
+            Ok(sandbox) => {
+                let ready = sandbox
+                    .conditions
+                    .iter()
+                    .find(|condition| condition.condition_type == SandboxConditionType::Ready)
+                    .map_or_else(
+                        || "none".to_string(),
+                        |condition| condition.status.to_string(),
+                    );
+                format!("{} ready={ready}", sandbox.state)
+            }
+            Err(error) => error.into_response().status().as_u16().to_string(),
+        };
 
     Ok(format!(
         "admin={admin:<40} ecw list={ecw_list:<7} get={ecw_get:<7} gate={ecw_gate:<4} \

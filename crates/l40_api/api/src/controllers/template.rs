@@ -126,7 +126,7 @@ impl TemplateBuildSubmission {
     /// `None` for a recipe that builds from scratch.
     async fn authorize_base(
         &mut self,
-        pool: &sqlx::PgPool,
+        pool: &pplx_space_postgres_pool::Db,
     ) -> Result<Option<TemplateName>, ControllerError> {
         use build_proto::recipe::origin::Kind;
         if let Some(base) =
@@ -232,7 +232,7 @@ impl PublicationGrant {
 pub struct TemplateController {
     substrate: Substrate,
     build_jobs: TemplateBuildJobsStore,
-    pool: sqlx::PgPool,
+    pool: pplx_space_postgres_pool::Db,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -344,7 +344,8 @@ where
 }
 
 impl TemplateController {
-    pub fn new(substrate: Substrate, pool: sqlx::PgPool) -> Self {
+    pub fn new(substrate: Substrate, pool: impl Into<pplx_space_postgres_pool::Db>) -> Self {
+        let pool = pool.into();
         Self {
             substrate,
             build_jobs: TemplateBuildJobsStore::new(pool.clone()),

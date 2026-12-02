@@ -62,7 +62,6 @@ pub(super) async fn fork_sandbox(
     let request = ForkRequest::from_wire(request.timeout, request.count)
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let idempotency_key = parse_idempotency_key(&headers)?;
-    let db = Db::from(state.pool.clone());
     let store = PublicOperationStore::new(state.pool.clone());
     let federated_owner = super::lifecycle::federated_owner_ref(&federated);
     // Malformed federated material is rejected up front even when the source
@@ -82,7 +81,7 @@ pub(super) async fn fork_sandbox(
     // anywhere is the replay, and a mismatch only counts in the namespace this
     // request is recorded under, which is known once the source's owner is
     // resolved below.
-    let replay_org_id = resolve_fork_replay_org_id(&db, org.id, federated_owner).await?;
+    let replay_org_id = resolve_fork_replay_org_id(&state.pool, org.id, federated_owner).await?;
     let mut replay_namespaces = Vec::new();
     if let Some(org_id) = replay_org_id {
         replay_namespaces.push((org_id, federated_owner.map(|owner| &owner.subject_id)));
@@ -147,7 +146,14 @@ pub(super) async fn fork_sandbox(
     }
     let (request_owner_org_id, federated_service_grant) = match federated_owner {
         Some(_) => {
-            prepare_fork_owner(&db, org.id, replay_org_id, &headers, federated_owner).await?
+            prepare_fork_owner(
+                &state.pool,
+                org.id,
+                replay_org_id,
+                &headers,
+                federated_owner,
+            )
+            .await?
         }
         None => (org.id, None),
     };

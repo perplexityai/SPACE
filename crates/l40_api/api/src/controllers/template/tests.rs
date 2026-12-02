@@ -112,7 +112,7 @@ async fn build_admission_accepts_owner_digest(
     let pinned = format!("private-base@{hash_a}");
     let mut submission = base_submission(pinned.clone(), OrgId::from_uuid(owner));
 
-    submission.authorize_base(&db.pool).await?;
+    submission.authorize_base(&db.pool.clone().into()).await?;
 
     let Some(Kind::FromTemplate(base)) = submission.recipe.origin.and_then(|origin| origin.kind)
     else {
@@ -148,7 +148,10 @@ async fn build_admission_reports_database_contention_as_retryable(
     .await?;
     let mut submission = base_submission("private-base:stable".into(), OrgId::from_uuid(owner));
 
-    let error = submission.authorize_base(&pool).await.unwrap_err();
+    let error = submission
+        .authorize_base(&pool.clone().into())
+        .await
+        .unwrap_err();
     lock.rollback().await?;
     pool.close().await;
 
@@ -178,14 +181,14 @@ async fn build_admission_authorizes_and_pins_the_base_release(
         "private-base:missing".into(),
     ] {
         let error = base_submission(base, OrgId::from_uuid(stranger))
-            .authorize_base(&db.pool)
+            .authorize_base(&db.pool.clone().into())
             .await
             .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
         assert_eq!(error.to_string(), "base template not found");
     }
     let mut accepted = base_submission("private-base:stable".into(), OrgId::from_uuid(owner));
-    accepted.authorize_base(&db.pool).await?;
+    accepted.authorize_base(&db.pool.clone().into()).await?;
     if !pplx_space_template_store::release_tags::retarget(
         &db.pool,
         release_b,
@@ -221,7 +224,7 @@ async fn build_admission_authorizes_and_pins_the_base_release(
         return Err(format!("the base template stayed {visibility}").into());
     }
     let mut shared = base_submission("private-base:stable".into(), OrgId::from_uuid(stranger));
-    shared.authorize_base(&db.pool).await?;
+    shared.authorize_base(&db.pool.clone().into()).await?;
     let Some(Kind::FromTemplate(base)) = shared.recipe.origin.and_then(|origin| origin.kind) else {
         panic!("template origin")
     };

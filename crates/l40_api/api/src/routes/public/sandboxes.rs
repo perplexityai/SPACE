@@ -113,7 +113,7 @@ pub async fn create_sandbox(
             inline: inline_create::InlineCreate::from_env(&state),
         });
     let response = create_native_sandbox_operation(
-        &Db::from(state.pool.clone()),
+        &state.pool,
         org.id,
         actor.id,
         &idempotency_key,
@@ -694,7 +694,7 @@ pub async fn list_sandboxes(
         })
         .transpose()?;
     let rows = fetch_sandboxes_page(
-        &Db::from(state.pool.clone()),
+        &state.pool,
         org.id,
         subject_id,
         cursor,
@@ -713,7 +713,7 @@ pub async fn get_sandbox(
 ) -> Result<Json<PublicSandbox>, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     Ok(Json(
-        read_public_sandbox(&Db::from(state.pool.clone()), org.id, sandbox_id).await?,
+        read_public_sandbox(&state.pool, org.id, sandbox_id).await?,
     ))
 }
 
@@ -748,11 +748,7 @@ pub async fn get_sandbox_stats(
     }
     let stats = state
         .sandbox_controller
-        .stats(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandbox,
-            sandbox_id.into(),
-        )
+        .stats(&state.pool, &sandbox, sandbox_id.into())
         .await
         .map_err(controller_error)?;
     Ok(Json(public_stats_response(sandbox_id, stats)))
@@ -814,7 +810,7 @@ fn sandbox_metrics_stream(
                 .state
                 .sandbox_controller
                 .stats(
-                    &pplx_space_postgres_pool::Db::from(stream.state.pool.clone()),
+                    &stream.state.pool,
                     &stream.sandbox,
                     stream.sandbox_id.into(),
                 )
@@ -877,7 +873,7 @@ pub async fn update_sandbox(
     let idempotency_key = idempotency_key(&headers)?;
     validate_update_request(&request)?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    ensure_sandbox_owner(&Db::from(state.pool.clone()), org.id, sandbox_id).await?;
+    ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = UpdateSandboxOperationPayload {
@@ -944,7 +940,7 @@ pub async fn apply_custom_sandbox_action(
     })?;
     let rollback = rollback_request(action, &body)?;
     enqueue_lifecycle_operation(
-        &Db::from(state.pool.clone()),
+        &state.pool,
         Some(&state.inline_lifecycle),
         org.id,
         actor.id,
@@ -965,7 +961,7 @@ pub async fn delete_sandbox(
     Path(sandbox_id): Path<String>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     enqueue_lifecycle_operation(
-        &Db::from(state.pool.clone()),
+        &state.pool,
         None,
         org.id,
         actor.id,

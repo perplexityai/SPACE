@@ -81,7 +81,6 @@ pub(super) async fn authorize(
 }
 
 async fn authorize_request(state: &AppState, request: Request) -> Result<Request, PublicApiError> {
-    let db = Db::from(state.pool.clone());
     let (mut parts, body) = request.into_parts();
     if parts
         .extensions
@@ -147,7 +146,7 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         };
         let mut sandbox = state
             .sandbox_controller
-            .scoped_sandbox(&db, &scope, sandbox_id.into())
+            .scoped_sandbox(&state.pool, &scope, sandbox_id.into())
             .await
             .map_err(super::sandboxes::controller_error)?;
         if sandbox.is_none() {
@@ -177,7 +176,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                 let headers = namespaced.as_ref().unwrap_or(&parts.headers);
                 let replay = async || {
                     super::sandboxes::delete_replay_in_owner_scope(
-                        &db, org_id, subject_id, headers, sandbox_id,
+                        &state.pool,
+                        org_id,
+                        subject_id,
+                        headers,
+                        sandbox_id,
                     )
                     .await
                 };
@@ -191,7 +194,7 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                     // read has a row by now.
                     sandbox = state
                         .sandbox_controller
-                        .scoped_sandbox(&db, &scope, sandbox_id.into())
+                        .scoped_sandbox(&state.pool, &scope, sandbox_id.into())
                         .await
                         .map_err(super::sandboxes::controller_error)?;
                     // A delete with this key that canceled the create recorded
@@ -220,7 +223,7 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
             // may wake a suspended sandbox. Never renew another subject's grant.
             state
                 .sandbox_controller
-                .upsert_federated_service_grant(&db, sandbox.id, owner, &grant)
+                .upsert_federated_service_grant(&state.pool, sandbox.id, owner, &grant)
                 .await
                 .map_err(super::sandboxes::controller_error)?;
         }

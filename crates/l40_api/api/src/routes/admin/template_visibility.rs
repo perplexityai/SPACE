@@ -17,7 +17,6 @@ use axum::{
 };
 use pplx_space_accounts::OrgId;
 use pplx_space_admin_protocol::{AdminTemplateVisibilityResponse, SetTemplateVisibilityRequest};
-use pplx_space_postgres_pool::Db;
 use pplx_space_template_model::TemplateName;
 use pplx_space_template_model::TemplateVisibility;
 
@@ -85,8 +84,7 @@ pub async fn set_template_visibility(
     Path(spec): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let template_name = match parse_template_spec(&spec) {
@@ -106,7 +104,7 @@ pub async fn set_template_visibility(
         .into_response();
     }
 
-    let mut tx = match db.begin().await {
+    let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };

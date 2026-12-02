@@ -26,7 +26,7 @@ use pplx_space_firewall_rules_store::{
     self as store, AdoptedRevision, ChangePhaseError, PhaseChange, PhaseRefusal, Review,
     RevisionId, RolloutId, StartError, StartRollout, StartedRollout, StoredStateError,
 };
-use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_postgres_pool::DbError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
@@ -54,11 +54,10 @@ pub(super) async fn get_adopted(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
-    let adopted = match store::read_adopted(&db).await {
+    let adopted = match store::read_adopted(&state.pool).await {
         Ok(adopted) => adopted,
         Err(error) => return stored_state_error(error, read_db_error),
     };
@@ -154,8 +153,7 @@ pub(super) async fn start_rollout(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let request: StartRequest = match parse_json_body(&body, "firewall rollout") {
@@ -172,7 +170,7 @@ pub(super) async fn start_rollout(
         revision,
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    match store::start_rollout(&db, &start).await {
+    match store::start_rollout(&state.pool, &start).await {
         Ok(started) => (StatusCode::CREATED, Json(started_response(started))).into_response(),
         Err(error) => start_error(error),
     }
@@ -368,8 +366,7 @@ pub(super) async fn dispatch_rollout_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     let (rollout_id, action) = match parse_action(&spec) {
@@ -413,9 +410,9 @@ pub(super) async fn dispatch_rollout_action(
         expected_generation,
     };
     let changed = match action {
-        Action::Pause => store::pause_rollout(&db, rollout_id, &change).await,
-        Action::Resume => store::resume_rollout(&db, rollout_id, &change).await,
-        Action::Promote => store::promote_rollout(&db, rollout_id, &change).await,
+        Action::Pause => store::pause_rollout(&state.pool, rollout_id, &change).await,
+        Action::Resume => store::resume_rollout(&state.pool, rollout_id, &change).await,
+        Action::Promote => store::promote_rollout(&state.pool, rollout_id, &change).await,
     };
     match changed {
         Ok(changed) => {

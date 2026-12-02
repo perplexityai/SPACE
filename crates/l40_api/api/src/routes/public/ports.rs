@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     ClosePortExposureRequest, ListPortExposuresResponse, OpenPortExposureRequest, PortExposure,
     PortExposureApplyState, PortExposureDesiredState, PortExposureProtocol, PortExposureResponse,
@@ -52,10 +51,7 @@ pub async fn list_ports(
     let sandbox = ensure_sandbox_owner(authorized, &state, org.id, &sandbox_id).await?;
     let exposures = state
         .sandbox_controller
-        .list_sandbox_port_exposures(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-            &sandbox,
-        )
+        .list_sandbox_port_exposures(&state.pool, &sandbox)
         .await
         .map_err(controller_error)?
         .into_iter()
@@ -128,7 +124,6 @@ async fn apply_port_action(
     port: u16,
     action: PortAction,
 ) -> Result<PortExposureResponse, PublicApiError> {
-    let db = Db::from(state.pool.clone());
     validate_port(port)?;
     let idempotency_key = idempotency_key(&headers)?;
     let fingerprint = port_action_fingerprint(&sandbox_id, port, &action)?;
@@ -151,7 +146,7 @@ async fn apply_port_action(
             state
                 .sandbox_controller
                 .open_sandbox_port(
-                    &db,
+                    &state.pool,
                     &sandbox,
                     port,
                     request.protocol.map(controller_port_protocol),
@@ -164,7 +159,7 @@ async fn apply_port_action(
             state
                 .sandbox_controller
                 .close_sandbox_port(
-                    &db,
+                    &state.pool,
                     &sandbox,
                     port,
                     request.protocol.map(controller_port_protocol),
@@ -216,13 +211,7 @@ async fn ensure_sandbox_owner(
     sandbox_id: &str,
 ) -> Result<Sandbox, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
-    authorized_sandbox(
-        authorized,
-        &Db::from(state.pool.clone()),
-        org_id,
-        sandbox_id,
-    )
-    .await
+    authorized_sandbox(authorized, &state.pool, org_id, sandbox_id).await
 }
 
 fn validate_port(port: u16) -> Result<(), PublicApiError> {
@@ -299,10 +288,7 @@ async fn record_idempotent_port_response(
         tracing::error!(%error, "failed to serialize port response for idempotency");
         PublicApiError::internal()
     })?;
-    let mut tx = Db::from(state.pool.clone())
-        .begin()
-        .await
-        .map_err(database_error)?;
+    let mut tx = state.pool.begin().await.map_err(database_error)?;
     delete_expired_idempotency_record_tx(
         &mut tx,
         org_id,

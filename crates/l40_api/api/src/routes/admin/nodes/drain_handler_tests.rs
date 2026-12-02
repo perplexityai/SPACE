@@ -2070,7 +2070,7 @@ impl V2DrainProbe for CountedPreview {
 /// A [`V2DrainProbe`] whose preview lists `pending` pending after hiding the
 /// `sandboxes` table, so the handler's read of which are stopped fails.
 struct PreviewThenHideSandboxes {
-    pool: PgPool,
+    pool: pplx_space_postgres_pool::Db,
     pending: String,
 }
 
@@ -2085,7 +2085,7 @@ impl V2DrainProbe for PreviewThenHideSandboxes {
         };
         Box::pin(async move {
             sqlx::query(sql!("ALTER TABLE sandboxes RENAME TO sandboxes_hidden"))
-                .execute(&self.pool)
+                .execute(pplx_space_postgres_pool::Executor::into_sqlx(&self.pool))
                 .await
                 .expect("hide sandboxes");
             Ok(PreviewDrainNodeResponse {

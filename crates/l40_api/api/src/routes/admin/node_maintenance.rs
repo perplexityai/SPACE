@@ -306,7 +306,7 @@ async fn fetch_inventory_nodes(
             .filter_map(inventory_entry_to_row)
             .collect());
     }
-    fetch_nodes(&Db::from(state.pool.clone()), role_filter, false)
+    fetch_nodes(&state.pool, role_filter, false)
         .await
         .map_err(db_error)
 }
@@ -332,8 +332,7 @@ pub async fn create_node(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Json(req): Json<CreateNodeRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -379,7 +378,7 @@ pub async fn create_node(
         stamp_heartbeat: req.verify,
     };
     let reactivated = pplx_space_direct_coordinator::reactivate_node(
-        &db,
+        &state.pool,
         &registration,
         reuse_deleted_by_endpoint,
     )
@@ -388,20 +387,20 @@ pub async fn create_node(
 
     match reactivated {
         Ok(Some(row)) => {
-            enqueue_default_node_publish(&db, &row, ReconcileReason::NodeRegistered).await;
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeRegistered).await;
             return (StatusCode::CREATED, Json(node_response(row))).into_response();
         }
         Ok(None) => {}
         Err(err) => return db_error(err).into_response(),
     }
 
-    let result = pplx_space_direct_coordinator::create_node(&db, &registration)
+    let result = pplx_space_direct_coordinator::create_node(&state.pool, &registration)
         .await
         .map(registered_row);
 
     match result {
         Ok(row) => {
-            enqueue_default_node_publish(&db, &row, ReconcileReason::NodeRegistered).await;
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeRegistered).await;
             (StatusCode::CREATED, Json(node_response(row))).into_response()
         }
         Err(err) => db_error(err).into_response(),
@@ -414,8 +413,7 @@ pub async fn update_node(
     Path(id): Path<NodeId>,
     Json(req): Json<UpdateNodeRequest>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
@@ -434,7 +432,7 @@ pub async fn update_node(
         None => None,
     };
     let existing = if req.verify {
-        match fetch_node(&db, id).await {
+        match fetch_node(&state.pool, id).await {
             Ok(Some(node))
                 if node.deleted_at.is_none() && node.managed_by == REGISTRY_SUBSTRATE =>
             {
@@ -485,13 +483,13 @@ pub async fn update_node(
         metadata: req.metadata.as_ref(),
         stamp_heartbeat: req.verify,
     };
-    let result = pplx_space_direct_coordinator::update_node(&db, &update)
+    let result = pplx_space_direct_coordinator::update_node(&state.pool, &update)
         .await
         .map(|node| node.map(registered_row));
 
     match result {
         Ok(Some(row)) => {
-            enqueue_default_node_publish(&db, &row, ReconcileReason::NodeUpdated).await;
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeUpdated).await;
             Json(node_response(row)).into_response()
         }
         Ok(None) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
@@ -504,17 +502,19 @@ pub async fn delete_node(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(id): Path<NodeId>,
 ) -> impl IntoResponse {
-    let db = Db::from(state.pool.clone());
-    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
     if let Err(err) = require_admin_node_registry(&state) {
         return err.into_response();
     }
 
-    let result =
-        pplx_space_node_registration_store::direct::delete_direct_node(&db, id, REGISTRY_SUBSTRATE)
-            .await;
+    let result = pplx_space_node_registration_store::direct::delete_direct_node(
+        &state.pool,
+        id,
+        REGISTRY_SUBSTRATE,
+    )
+    .await;
 
     match result {
         Ok(count) if count > 0 => StatusCode::NO_CONTENT.into_response(),

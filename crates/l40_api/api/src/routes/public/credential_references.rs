@@ -23,14 +23,9 @@ pub(crate) async fn register(
     let definition = admission::definition(&request).map_err(reference_error)?;
     let request_id = IdempotencyKey::parse(request.request_id())
         .map_err(|_| PublicApiError::bad_request("invalid request_id"))?;
-    let reference = admission::register(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        org.id,
-        &request_id,
-        &definition,
-    )
-    .await
-    .map_err(reference_error)?;
+    let reference = admission::register(&state.pool, org.id, &request_id, &definition)
+        .await
+        .map_err(reference_error)?;
     Ok((StatusCode::CREATED, Json(reference)))
 }
 
@@ -42,13 +37,9 @@ pub(crate) async fn retire(
     let id = id
         .parse::<CredentialReferenceId>()
         .map_err(|_| PublicApiError::bad_request("invalid credential_reference_id"))?;
-    admission::retire(
-        &pplx_space_postgres_pool::Db::from(state.pool.clone()),
-        org.id,
-        id,
-    )
-    .await
-    .map_err(reference_error)?;
+    admission::retire(&state.pool, org.id, id)
+        .await
+        .map_err(reference_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
