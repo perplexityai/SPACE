@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import json
 import time
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -28,6 +29,7 @@ from space_smoke.adapters import (
     _preview_busy_retry_after,
 )
 from space_smoke.capabilities import CallAnswer, DrainV2Status, NodeCliOutcome, SandboxResidency
+from space_smoke.config import SandboxConfig
 from space_smoke.drain_v2 import (
     CALL_PASSED_STATUS,
     DRAIN_V2_ENABLED_ENV,
@@ -47,7 +49,15 @@ from space_smoke.drain_v2 import (
     validate_drain_v2_api_overrides,
     validate_drain_v2_overrides,
 )
-from space_smoke.runtime import CommandResult, InconclusiveSmoke, InvariantViolation, ResourceScope
+from space_smoke.fixtures import CommandSandboxFixture
+from space_smoke.runtime import (
+    CommandResult,
+    InconclusiveSmoke,
+    InvariantViolation,
+    ResourceScope,
+    ScenarioContext,
+)
+from space_smoke.services import NATIVE_API_SURFACE, SmokeServices
 
 NODE = "space-local-worker"
 NODE_ID = "00000000-0000-4000-8000-000000000001"
@@ -1043,3 +1053,82 @@ class CleanFleet(unittest.TestCase):
         drain, _ = _scoped(Fleet())
         with self.assertRaisesRegex(InvariantViolation, "undrain hasn't finished"):
             drain.pin_to_resident_worker()
+
+
+class _Native:
+    """Creates and deletes the Native fixture sandbox without a server."""
+
+    def create(self, _metadata, **_options: Any) -> Any:
+        return types.SimpleNamespace(sandbox_id="sbx-fixture")
+
+    def delete(self, _sandbox: Any) -> None:
+        pass
+
+
+class PoolClaimCredential(unittest.TestCase):
+    """The ECW pool claim's key is minted through the admin API, and its
+    revoke is armed before the mint, so a mint whose reply is lost is still
+    revoked."""
+
+    def _claim(self, mint_error: Exception | None = None) -> tuple[list[str], list[Any], str]:
+        trace: list[str] = []
+        creators: list[Any] = []
+        harness = _harness(_Executor())
+
+        def mint(name: str, **_: str) -> str:
+            trace.append(f"mint:{name}")
+            if mint_error is not None:
+                raise mint_error
+            return "minted-secret"
+
+        def create(scope: ResourceScope, creator: Any, _template: str, _metadata: Any):
+            creators.append(creator)
+            trace.append("create")
+            return "sbx-claimed", scope.defer("kill the claim", lambda: trace.append("kill"))
+
+        services = SmokeServices(
+            kind=harness,
+            ecw=None,
+            api_key="",
+            owns_api_key=True,
+            native=_Native(),  # type: ignore[arg-type]
+            api_surface=NATIVE_API_SURFACE,
+        )
+        context = ScenarioContext(ResourceScope(), {})
+        with (
+            mock.patch.object(harness, "mint_api_key", side_effect=mint),
+            mock.patch.object(
+                harness,
+                "revoke_api_key",
+                side_effect=lambda name, **_: trace.append(f"revoke:{name}"),
+            ),
+            mock.patch("space_smoke.services.create_owned_ecw_sandbox", side_effect=create),
+        ):
+            fixture = services.fixture(
+                CommandSandboxFixture,
+                context,
+                scenario_id="native.pool_claim_credential",
+                sandbox=SandboxConfig(),
+            )
+            claim = fixture._create_ecw_pool_claim
+            assert claim is not None
+            try:
+                claim("pool-template", {})
+            except RuntimeError:
+                pass
+            self.assertEqual(context.scope.close(), ())
+        name = context.evidence["ecw_pool_claim_api_key_name"]
+        assert isinstance(name, str)
+        return trace, creators, name
+
+    def test_the_claim_uses_the_minted_secret_and_revokes_the_key(self) -> None:
+        trace, creators, name = self._claim()
+
+        self.assertEqual(trace, [f"mint:{name}", "create", "kill", f"revoke:{name}"])
+        self.assertEqual([creator.config.api_key for creator in creators], ["minted-secret"])
+
+    def test_a_mint_that_fails_is_still_revoked_by_name(self) -> None:
+        trace, creators, name = self._claim(RuntimeError("reply lost"))
+
+        self.assertEqual(trace, [f"mint:{name}", f"revoke:{name}"])
+        self.assertEqual(creators, [])
