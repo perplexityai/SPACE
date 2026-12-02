@@ -7,63 +7,31 @@ use super::*;
 // therefore lives in `pplx-space-sandbox-model` next to the other quarantine
 // vocabularies, so renaming a metric tag cannot change what rows persist.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuarantineRecoveryAttemptOutcome {
-    RetryScheduled,
-    StaleClaim,
-    /// The pass never held the claim, so no durable retry state was written.
-    ClaimNotAcquired,
-    /// The claim was held, but the node-local database refused the write, so the
-    /// retry state is whatever the claim left behind. Distinct from
-    /// `ClaimNotAcquired`, which reports never having held the claim at all.
-    RetryWriteFailed,
-    /// A detached task panicked or was cancelled before it could classify and
-    /// persist its result. The claim lease remains the liveness backstop.
-    BackgroundTaskFailed,
-    /// The result completed the run of consecutive plan rejections that stops
-    /// automatic recovery, so no retry was scheduled: the episode is left to an
-    /// operator until it is re-armed.
-    AutomaticRecoveryStopped,
-}
-
-impl QuarantineRecoveryAttemptOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RetryScheduled => "retry_scheduled",
-            Self::StaleClaim => "stale_claim",
-            Self::ClaimNotAcquired => "claim_not_acquired",
-            Self::RetryWriteFailed => "retry_write_failed",
-            Self::BackgroundTaskFailed => "background_task_failed",
-            Self::AutomaticRecoveryStopped => "automatic_recovery_stopped",
-        }
+metric_vocabulary! {
+    QuarantineRecoveryAttemptOutcome {
+        RetryScheduled => "retry_scheduled",
+        StaleClaim => "stale_claim",
+        /// The pass never held the claim, so no durable retry state was written.
+        ClaimNotAcquired => "claim_not_acquired",
+        /// The claim was held, but the node-local database refused the write, so the
+        /// retry state is whatever the claim left behind. Distinct from
+        /// `ClaimNotAcquired`, which reports never having held the claim at all.
+        RetryWriteFailed => "retry_write_failed",
+        /// A detached task panicked or was cancelled before it could classify and
+        /// persist its result. The claim lease remains the liveness backstop.
+        BackgroundTaskFailed => "background_task_failed",
+        /// The result completed the run of consecutive plan rejections that stops
+        /// automatic recovery, so no retry was scheduled: the episode is left to an
+        /// operator until it is re-armed.
+        AutomaticRecoveryStopped => "automatic_recovery_stopped",
     }
 }
 
-impl fmt::Display for QuarantineRecoveryAttemptOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// What a completed legacy quarantine recovery actually delivered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuarantineRecoveryOutcome {
-    CleanupAdopted,
-    OrphanRestored,
-}
-
-impl QuarantineRecoveryOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CleanupAdopted => "cleanup_adopted",
-            Self::OrphanRestored => "orphan_restored",
-        }
-    }
-}
-
-impl fmt::Display for QuarantineRecoveryOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+metric_vocabulary! {
+    /// What a completed legacy quarantine recovery actually delivered.
+    QuarantineRecoveryOutcome {
+        CleanupAdopted => "cleanup_adopted",
+        OrphanRestored => "orphan_restored",
     }
 }
 

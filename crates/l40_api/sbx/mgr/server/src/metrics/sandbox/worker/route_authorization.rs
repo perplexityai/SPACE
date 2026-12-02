@@ -171,42 +171,19 @@ pub enum RouteIdentityAdoptionOutcome {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteIdentityAdoptionReason {
-    Absent,
-    Unchanged,
-    Unpublishable,
-    ProvisionalNotAdopted,
-    ControlPlaneMetadata,
-    ControlPlaneActivation,
-    StaleOrConflict,
-    PendingReceiptOwnsExecution,
-    LifecycleOwnsExecution,
-    NotFound,
-    Internal,
-}
-
-impl RouteIdentityAdoptionReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::Unchanged => "unchanged",
-            Self::Unpublishable => "unpublishable",
-            Self::ProvisionalNotAdopted => "provisional_not_adopted",
-            Self::ControlPlaneMetadata => "control_plane_metadata",
-            Self::ControlPlaneActivation => "control_plane_activation",
-            Self::StaleOrConflict => "stale_or_conflict",
-            Self::PendingReceiptOwnsExecution => "pending_receipt_owns_execution",
-            Self::LifecycleOwnsExecution => "lifecycle_owns_execution",
-            Self::NotFound => "not_found",
-            Self::Internal => "internal",
-        }
-    }
-}
-
-impl std::fmt::Display for RouteIdentityAdoptionReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    RouteIdentityAdoptionReason {
+        Absent => "absent",
+        Unchanged => "unchanged",
+        Unpublishable => "unpublishable",
+        ProvisionalNotAdopted => "provisional_not_adopted",
+        ControlPlaneMetadata => "control_plane_metadata",
+        ControlPlaneActivation => "control_plane_activation",
+        StaleOrConflict => "stale_or_conflict",
+        PendingReceiptOwnsExecution => "pending_receipt_owns_execution",
+        LifecycleOwnsExecution => "lifecycle_owns_execution",
+        NotFound => "not_found",
+        Internal => "internal",
     }
 }
 

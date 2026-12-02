@@ -31,28 +31,12 @@ pub fn auto_lifecycle_retries_exhausted(action: AutoLifecycleIdleAction) {
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AutoLifecycleDeleteAdmissionDisposition {
-    ReceiptClaimed,
-    Receiptless,
-    Blocked,
-    Failed,
-}
-
-impl AutoLifecycleDeleteAdmissionDisposition {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReceiptClaimed => "receipt_claimed",
-            Self::Receiptless => "receiptless",
-            Self::Blocked => "blocked",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for AutoLifecycleDeleteAdmissionDisposition {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+metric_vocabulary! {
+    AutoLifecycleDeleteAdmissionDisposition {
+        ReceiptClaimed => "receipt_claimed",
+        Receiptless => "receiptless",
+        Blocked => "blocked",
+        Failed => "failed",
     }
 }
 
@@ -67,24 +51,10 @@ pub fn auto_lifecycle_delete_admission(
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AutoLifecycleDeleteOutboxState {
-    Pending,
-    Completed,
-}
-
-impl AutoLifecycleDeleteOutboxState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Completed => "completed",
-        }
-    }
-}
-
-impl fmt::Display for AutoLifecycleDeleteOutboxState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+metric_vocabulary! {
+    AutoLifecycleDeleteOutboxState {
+        Pending => "pending",
+        Completed => "completed",
     }
 }
 

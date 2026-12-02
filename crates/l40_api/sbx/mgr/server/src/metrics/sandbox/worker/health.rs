@@ -13,80 +13,31 @@ pub fn guest_health(value: usize, lifecycle: &str, health: &str) {
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxHealthComponent {
-    Firecracker,
-    SpacedHost,
-    SpacedGuest,
-    NetGateway,
-}
-
-impl SandboxHealthComponent {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Firecracker => "firecracker",
-            Self::SpacedHost => "spaced_host",
-            Self::SpacedGuest => "spaced_guest",
-            Self::NetGateway => "net_gateway",
-        }
+metric_vocabulary! {
+    SandboxHealthComponent {
+        Firecracker => "firecracker",
+        SpacedHost => "spaced_host",
+        SpacedGuest => "spaced_guest",
+        NetGateway => "net_gateway",
     }
 }
 
-impl fmt::Display for SandboxHealthComponent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    SandboxHealthProbeOutcome {
+        Success => "success",
+        Timeout => "timeout",
+        Unavailable => "unavailable",
+        UnexpectedState => "unexpected_state",
+        NotApplicable => "not_applicable",
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxHealthProbeOutcome {
-    Success,
-    Timeout,
-    Unavailable,
-    UnexpectedState,
-    NotApplicable,
-}
-
-impl SandboxHealthProbeOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Timeout => "timeout",
-            Self::Unavailable => "unavailable",
-            Self::UnexpectedState => "unexpected_state",
-            Self::NotApplicable => "not_applicable",
-        }
-    }
-}
-
-impl fmt::Display for SandboxHealthProbeOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxHealthStatus {
-    Unspecified,
-    Initializing,
-    Healthy,
-    Degraded,
-}
-
-impl SandboxHealthStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "unspecified",
-            Self::Initializing => "initializing",
-            Self::Healthy => "healthy",
-            Self::Degraded => "degraded",
-        }
-    }
-}
-
-impl fmt::Display for SandboxHealthStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    SandboxHealthStatus {
+        Unspecified => "unspecified",
+        Initializing => "initializing",
+        Healthy => "healthy",
+        Degraded => "degraded",
     }
 }
 
@@ -132,43 +83,25 @@ pub fn sandbox_health_transition(status: SandboxHealthStatus) {
     );
 }
 
-/// Result of the bare `CONNECT` handshake the sandbox manager sends to a VM's
-/// spaced-guest vsock port once per degrading health transition. It separates
-/// a guest kernel that still services vsock (`accepted`, `refused`) from one
-/// that does not (`timeout`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxRawVsockCheckOutcome {
-    /// Firecracker relayed the guest kernel's acceptance (`OK <port>`).
-    Accepted,
-    /// The connection closed before an acknowledgement: the guest kernel
-    /// reset it, so nothing accepts on the port or its backlog is full.
-    Refused,
-    /// Firecracker answered with something other than an acknowledgement.
-    UnexpectedReply,
-    /// No answer within the check's deadline.
-    Timeout,
-    /// The VM's host-side vsock socket could not be connected.
-    HostSocketUnavailable,
-    /// The sandbox has no recorded vsock socket to check.
-    NotAttempted,
-}
-
-impl SandboxRawVsockCheckOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Refused => "refused",
-            Self::UnexpectedReply => "unexpected_reply",
-            Self::Timeout => "timeout",
-            Self::HostSocketUnavailable => "host_socket_unavailable",
-            Self::NotAttempted => "not_attempted",
-        }
-    }
-}
-
-impl fmt::Display for SandboxRawVsockCheckOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    /// Result of the bare `CONNECT` handshake the sandbox manager sends to a VM's
+    /// spaced-guest vsock port once per degrading health transition. It separates
+    /// a guest kernel that still services vsock (`accepted`, `refused`) from one
+    /// that does not (`timeout`).
+    SandboxRawVsockCheckOutcome {
+        /// Firecracker relayed the guest kernel's acceptance (`OK <port>`).
+        Accepted => "accepted",
+        /// The connection closed before an acknowledgement: the guest kernel
+        /// reset it, so nothing accepts on the port or its backlog is full.
+        Refused => "refused",
+        /// Firecracker answered with something other than an acknowledgement.
+        UnexpectedReply => "unexpected_reply",
+        /// No answer within the check's deadline.
+        Timeout => "timeout",
+        /// The VM's host-side vsock socket could not be connected.
+        HostSocketUnavailable => "host_socket_unavailable",
+        /// The sandbox has no recorded vsock socket to check.
+        NotAttempted => "not_attempted",
     }
 }
 
@@ -183,37 +116,21 @@ pub fn sandbox_health_raw_vsock_check(outcome: SandboxRawVsockCheckOutcome) {
     );
 }
 
-/// What became of the evidence report a degrading health transition asks the
-/// sandbox manager for. Each such transition counts exactly once: when its
-/// report is merged or dropped at admission, or when an admitted report is
-/// logged.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SandboxHealthEvidenceOutcome {
-    /// The sandbox already had a report waiting for a collector, which now
-    /// also covers this transition.
-    Merged,
-    /// The evidence queue was full; only the transition line was logged.
-    Dropped,
-    /// Collected in full before the collection deadline.
-    Complete,
-    /// The collection deadline expired; what was gathered was logged.
-    Partial,
-}
-
-impl SandboxHealthEvidenceOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Merged => "merged",
-            Self::Dropped => "dropped",
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-        }
-    }
-}
-
-impl fmt::Display for SandboxHealthEvidenceOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    /// What became of the evidence report a degrading health transition asks the
+    /// sandbox manager for. Each such transition counts exactly once: when its
+    /// report is merged or dropped at admission, or when an admitted report is
+    /// logged.
+    SandboxHealthEvidenceOutcome {
+        /// The sandbox already had a report waiting for a collector, which now
+        /// also covers this transition.
+        Merged => "merged",
+        /// The evidence queue was full; only the transition line was logged.
+        Dropped => "dropped",
+        /// Collected in full before the collection deadline.
+        Complete => "complete",
+        /// The collection deadline expired; what was gathered was logged.
+        Partial => "partial",
     }
 }
 
