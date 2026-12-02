@@ -25,7 +25,7 @@ jobs:
     if: github.repository == 'perplexityai/SPACE'
     name: Publish the CI image
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     permissions:
       contents: read
       packages: write
