@@ -52,7 +52,16 @@ pub(crate) use pplx_space_sandbox_admission_store::redis_span as redis_otel;
 pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
 mod run;
-pub mod template_build_jobs_store;
+/// The template build-jobs facade moved to `pplx-space-template-store`; this
+/// path keeps its old callers unchanged.
+pub mod template_build_jobs_store {
+    pub(crate) use pplx_space_template_store::build_jobs_store::{
+        BuildBaseGrantId, BuildJob, BuildSpec, BuilderPinnedGrants, RecordedBuild,
+    };
+    pub use pplx_space_template_store::build_jobs_store::{
+        TemplateBuildJobsStore, TemplateBuildJobsStoreError,
+    };
+}
 mod template_inventory_store;
 mod template_releases_store;
 // api's own callers still use this path; it goes once they import from net-common.

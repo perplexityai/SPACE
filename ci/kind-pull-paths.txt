@@ -41,7 +41,6 @@ templates/firecracker/recipes/seed.toml
 crates/l50_app/cluster/controller/**
 crates/l40_api/api/src/controllers/template.rs
 crates/l40_api/api/src/controllers/template/**
-crates/l40_api/api/src/template_build_jobs_store.rs
 crates/l40_api/api/src/controllers/substrate/kubernetes/node_sync.rs
 crates/l40_api/api/src/controllers/substrate/kubernetes/node_sync/**
 crates/l40_api/api/src/controllers/substrate/kubernetes/store/node_inventory.rs

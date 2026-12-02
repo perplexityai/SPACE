@@ -3,8 +3,9 @@ use std::str::FromStr;
 use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_template_model::{BuildRunId, BuildRunIdParseError, TemplateName};
-use pplx_space_template_store::{build_base_grants, build_jobs, publication_grants, templates};
 use time::OffsetDateTime;
+
+use crate::{build_base_grants, build_jobs, publication_grants, templates};
 
 #[derive(Clone)]
 pub struct TemplateBuildJobsStore {
@@ -12,13 +13,13 @@ pub struct TemplateBuildJobsStore {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BuildJob {
+pub struct BuildJob {
     pub daemon_job_id: BuildRunId,
 }
 
 /// A build a builder accepted, as the control plane recorded it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordedBuild {
+pub struct RecordedBuild {
     pub daemon_job_id: BuildRunId,
     /// The builder that accepted the job; `None` for a job routed without a
     /// pinned builder, or whose builder's node row has since been deleted.
@@ -31,10 +32,10 @@ pub(crate) struct RecordedBuild {
 /// One build submission's pre-dispatch base grant
 /// (`template_build_base_grants.id`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BuildBaseGrantId(uuid::Uuid);
+pub struct BuildBaseGrantId(uuid::Uuid);
 
 impl BuildBaseGrantId {
-    pub(crate) const fn as_uuid(self) -> uuid::Uuid {
+    pub const fn as_uuid(self) -> uuid::Uuid {
         self.0
     }
 }
@@ -42,13 +43,13 @@ impl BuildBaseGrantId {
 /// The pre-dispatch grants of one build submission that are pinned to the
 /// builder that accepts it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BuilderPinnedGrants {
+pub struct BuilderPinnedGrants {
     pub base: Option<BuildBaseGrantId>,
     pub tenant_publication: Option<TenantPublicationGrantId>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BuildSpec {
+pub struct BuildSpec {
     pub tags: Vec<String>,
     pub cpu_count: Option<u32>,
     pub memory_mb: Option<u32>,
@@ -80,7 +81,7 @@ impl TemplateBuildJobsStoreError {
     /// third variant that wrapped a [`DbError`] would otherwise have to be
     /// remembered in both — a miss there fails open, reporting a lost lock
     /// race as permanent.
-    pub(crate) fn as_db_error(&self) -> Option<&DbError> {
+    pub fn as_db_error(&self) -> Option<&DbError> {
         match self {
             Self::Storage(error) => Some(error),
             Self::InvalidDaemonJobId(_)
@@ -96,7 +97,7 @@ impl TemplateBuildJobsStore {
         Self { db: db.into() }
     }
 
-    pub(crate) async fn template_owner_matches(
+    pub async fn template_owner_matches(
         &self,
         template_name: &TemplateName,
         org_id: OrgId,
@@ -104,7 +105,7 @@ impl TemplateBuildJobsStore {
         templates::not_owned_by_another_org(&self.db, template_name, org_id).await
     }
 
-    pub(crate) async fn record_accepted_build(
+    pub async fn record_accepted_build(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,
@@ -168,7 +169,7 @@ impl TemplateBuildJobsStore {
     /// never alters another build's authorization. Rows older than the longest
     /// validity ClusterApi honours are swept here, since nothing else observes
     /// a build's end.
-    pub(crate) async fn record_base_grant(
+    pub async fn record_base_grant(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,
@@ -189,7 +190,7 @@ impl TemplateBuildJobsStore {
     /// because the build may publish before the API records the response.
     /// Rows older than the freshness ClusterApi honours are swept here, since
     /// nothing else observes a build's end.
-    pub(crate) async fn record_system_publication_grant(
+    pub async fn record_system_publication_grant(
         &self,
         template_name: &TemplateName,
     ) -> Result<SystemPublicationGrantId, TemplateBuildJobsStoreError> {
@@ -201,7 +202,7 @@ impl TemplateBuildJobsStore {
 
     /// Withdraw the grant of a submission that was never dispatched. Other
     /// submissions' grants are untouched.
-    pub(crate) async fn revoke_system_publication_grant(
+    pub async fn revoke_system_publication_grant(
         &self,
         grant: SystemPublicationGrantId,
     ) -> Result<(), TemplateBuildJobsStoreError> {
@@ -220,7 +221,7 @@ impl TemplateBuildJobsStore {
     /// [`Self::record_accepted_build`] then pins it to the accepting builder.
     /// Rows older than the longest validity ClusterApi honours are swept
     /// here, since nothing else observes a build's end.
-    pub(crate) async fn record_tenant_publication_grant(
+    pub async fn record_tenant_publication_grant(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,
@@ -233,7 +234,7 @@ impl TemplateBuildJobsStore {
 
     /// Withdraw publication authority when dispatch or acceptance fails.
     /// Other submissions' grants are untouched.
-    pub(crate) async fn revoke_tenant_publication_grant(
+    pub async fn revoke_tenant_publication_grant(
         &self,
         grant: TenantPublicationGrantId,
     ) -> Result<(), TemplateBuildJobsStoreError> {
@@ -253,7 +254,7 @@ impl TemplateBuildJobsStore {
         build_base_grants::pin_to_builder(executor, base_grant.as_uuid(), builder_node_id).await
     }
 
-    pub(crate) async fn lookup_build(
+    pub async fn lookup_build(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,
@@ -273,7 +274,7 @@ impl TemplateBuildJobsStore {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn find_builder_node(
+    pub async fn find_builder_node(
         &self,
         daemon_job_id: BuildRunId,
     ) -> Result<Option<NodeId>, TemplateBuildJobsStoreError> {
@@ -285,7 +286,7 @@ impl TemplateBuildJobsStore {
     /// The newest `limit` builds of `template_name` that a builder accepted,
     /// newest first. Rows the ECW flow recorded before submitting carry no
     /// job ID yet and are left out.
-    pub(crate) async fn recent_builds(
+    pub async fn recent_builds(
         &self,
         template_name: &TemplateName,
         limit: u32,
@@ -302,7 +303,7 @@ impl TemplateBuildJobsStore {
             .collect()
     }
 
-    pub(crate) async fn record_build_spec(
+    pub async fn record_build_spec(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,
@@ -331,7 +332,7 @@ impl TemplateBuildJobsStore {
         Ok(())
     }
 
-    pub(crate) async fn lookup_build_spec(
+    pub async fn lookup_build_spec(
         &self,
         org_id: OrgId,
         template_name: &TemplateName,

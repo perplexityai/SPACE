@@ -7,6 +7,9 @@
 //!   (`template_release_tags`).
 //! * [`build_jobs`]: the builds a builder accepted and their requested specs
 //!   (`template_build_jobs`).
+//! * [`build_jobs_store`]: the build submission's facade over [`build_jobs`],
+//!   [`build_base_grants`], [`publication_grants`] and [`templates`]; it holds
+//!   a [`Db`](pplx_space_postgres_pool::Db) and has no SQL of its own.
 //! * [`build_base_grants`]: one build submission's authority to read its base
 //!   template (`template_build_base_grants`).
 //! * [`build_blobs`]: the uploaded file blobs an ECW build reads
@@ -59,6 +62,7 @@ pub mod base_snapshot_policies;
 pub mod build_base_grants;
 pub mod build_blobs;
 pub mod build_jobs;
+pub mod build_jobs_store;
 pub mod default_auto_lifecycle_policies;
 pub mod pool_policies;
 pub mod publication_grants;
