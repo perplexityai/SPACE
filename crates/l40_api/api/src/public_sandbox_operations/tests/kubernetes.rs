@@ -191,3 +191,201 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
     );
     Ok(())
 }
+
+/// A Kubernetes node row for a pin to name, registered under `name`.
+async fn insert_pin_node(pool: &PgPool, name: &str) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '192.0.2.10'::INET, 'worker', 'k8s', 'registered')"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
+         VALUES ($1, $2, 'pin-node-uid')"
+    ))
+    .bind(node_id)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok(node_id)
+}
+
+/// A native delete of a Kubernetes-managed `suspended` row pinned to node A
+/// (`target_node_id`), with no observed state, no usable ready full snapshot
+/// (none at all, or a `failed` one: no backup in flight) and a stale active
+/// execution on A (`running` or `created`, untouched for a day, well past the
+/// restore-ownership window) whose pod is gone: the apiserver answers 404 for
+/// it, the authoritative absence. No worker is reachable, and none is needed:
+/// the teardown accepts the absent pod with no in-VM request (the execution
+/// has no address and the apiserver no pod to give one), retires the
+/// execution's tracking, and the delete finalizes. Before it, the row and its
+/// execution name A to the terminate's reference read (the pin repair holds
+/// such a row for lack of a ready copy); after the committed delete no
+/// sandbox or execution row is left, and that read no longer names it.
+#[rstest::rstest]
+#[case::running_no_snapshot("running", None)]
+#[case::running_failed_snapshot("running", Some("failed"))]
+#[case::created_no_snapshot("created", None)]
+#[case::created_failed_snapshot("created", Some("failed"))]
+#[tokio::test(flavor = "current_thread")]
+async fn native_delete_of_a_pinned_suspended_row_whose_stale_execution_has_no_pod(
+    #[case] execution_state: &str,
+    #[case] snapshot_state: Option<&str>,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let node_name = "worker-pin-a.synthetic.internal";
+    let node_a = insert_pin_node(&db.pool, node_name).await?;
+    let sandbox_id = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
+             network_policy_generation, placement_changed_at
+         )
+         VALUES ($1, $2, $3, 'k8s', 'suspended', 'unplaced', $4, 1, NOW() - INTERVAL '1 day')"
+    ))
+    .bind(sandbox_id)
+    .bind(user_id)
+    .bind(org_id)
+    .bind(node_a)
+    .execute(&db.pool)
+    .await?;
+    let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name, state,
+             active, created_at, updated_at)
+         VALUES ($1, 1, $2, 'space', 'pin-pod-uid', $3, $4, TRUE,
+                 NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')"
+    ))
+    .bind(sandbox_id)
+    .bind(&pod_name)
+    .bind(node_name)
+    .bind(execution_state)
+    .execute(&db.pool)
+    .await?;
+    if let Some(state) = snapshot_state {
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id)
+             VALUES ($1, $2, 'full', $3, NOW() - INTERVAL '1 day', $4)"
+        ))
+        .bind(SnapshotId::new())
+        .bind(sandbox_id)
+        .bind(state)
+        .bind(org_id)
+        .execute(&db.pool)
+        .await?;
+    }
+    let observed: i64 = sqlx::query_scalar(sql!(
+        "SELECT count(*) FROM sandbox_observed_states WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(observed, 0, "no observed state");
+    let before = pplx_space_sandbox_store::drain_terminate::node_references(
+        &db.pool,
+        node_a,
+        Some(node_name),
+        10,
+    )
+    .await?;
+    assert_eq!(
+        (before.target, before.executions),
+        (vec![sandbox_id], vec![sandbox_id]),
+        "before the delete the pin and the active execution name A"
+    );
+
+    // Every pod read or delete answers 404. At each request, record whether
+    // the execution is still tracked active.
+    use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+        kube_status, scripted_kube_client_async,
+    };
+    let tracked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (client, log) = {
+        let pool = db.pool.clone();
+        let tracked = std::sync::Arc::clone(&tracked);
+        scripted_kube_client_async(move |request| {
+            let pool = pool.clone();
+            let tracked = std::sync::Arc::clone(&tracked);
+            async move {
+                let active: Option<bool> = sqlx::query_scalar(sql!(
+                    "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1"
+                ))
+                .bind(sandbox_id)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten();
+                tracked
+                    .lock()
+                    .unwrap()
+                    .push((request.method.clone(), active));
+                kube_status(axum::http::StatusCode::NOT_FOUND, "NotFound")
+            }
+        })
+    };
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        SandboxController::new(kubernetes(substrate_with_store_and_client(
+            db.pool.clone(),
+            client,
+        ))),
+    );
+    let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        let result = executor.execute(&operation).await;
+        let done = result.state == OperationState::Succeeded;
+        results.push(result);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        results.last().map(|result| result.state.clone()),
+        Some(OperationState::Succeeded),
+        "{results:?}"
+    );
+
+    // The teardown read the tracked pod with the execution still active,
+    // accepted its absence (404) and retired the execution's tracking, then
+    // deleted the pod by name (404, nothing to delete). It never looked for
+    // the node's node-api, the only other way to a worker, and the absent pod
+    // gave it no address: no worker request was made.
+    let requests = log.lock().unwrap().clone();
+    let pod_path = format!("/api/v1/namespaces/space/pods/{pod_name}");
+    assert!(
+        requests.iter().all(|request| request.path == pod_path),
+        "{requests:?}"
+    );
+    let tracked = tracked.lock().unwrap().clone();
+    assert_eq!(
+        tracked.first(),
+        Some(&(axum::http::Method::GET, Some(true))),
+        "{tracked:?}"
+    );
+    assert_eq!(
+        tracked.last(),
+        Some(&(axum::http::Method::DELETE, Some(false))),
+        "{tracked:?}"
+    );
+    assert!(fetch_sandbox(&db.pool, sandbox_id).await?.is_none());
+    let executions = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .len();
+    assert_eq!(executions, 0, "no execution row survives the delete");
+    let after = pplx_space_sandbox_store::drain_terminate::node_references(
+        &db.pool,
+        node_a,
+        Some(node_name),
+        10,
+    )
+    .await?;
+    assert!(after.is_empty(), "{after}");
+    Ok(())
+}

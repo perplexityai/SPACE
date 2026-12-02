@@ -57,8 +57,10 @@
 //! 2. **Cancel pending** (a v2 engine with no phase, after `:undrain`): send
 //!    `Cancel` under the generation, every tick until the node answers it.
 //!    The node unseals and hands nothing back: a sandbox the drain suspended
-//!    stays suspended until a call wakes it. Then lift the cordon, which
-//!    `:undrain` leaves on a v2 node so nothing places on a node still
+//!    stays suspended until a call wakes it, and a row a committed pin
+//!    repair batch released stays released: nothing rolls it back. Then
+//!    lift the cordon, which `:undrain` leaves on a v2 node so nothing
+//!    places on a node still
 //!    sealed, and once it is lifted clear the engine, `drain_status` and
 //!    the status (`drain_last_error`), only while
 //!    the row is still this generation's cancel. No row lock spans the
@@ -89,8 +91,7 @@
 //!    gone or terminal, or runs on an execution bound to a named other node.
 //!    No row the node doesn't list is read. A v2 drain doesn't move a stopped
 //!    sandbox: the node reports one pending, and a stopped disk reported
-//!    evacuated is never recorded, so the drain isn't finished. The loop
-//!    writes no sandbox row while it drains. The report is stored in
+//!    evacuated is never recorded, so the drain isn't finished. The report is stored in
 //!    `drain_status`, each recorded evacuation is added to
 //!    `evacuated_total`, and each pending entry the node reports running,
 //!    but for a warm-pool member, to `observed_running`. A drain the loop
@@ -104,7 +105,21 @@
 //!    hold shortened into the past thus doesn't stall at once. Once the
 //!    stored report is finished (nothing pending, nothing blocked, every
 //!    evacuation recorded: `StoredV2Report::finished`, the one rule), the
-//!    node moves to `drained`.
+//!    tick runs the **pin repair** before anything else moves: batches of at
+//!    most 256 rows, each a short transaction that locks the node's row
+//!    first and re-checks under it that the row is still the unfenced drain
+//!    the tick listed, holding the clean report it just stored, then locks
+//!    its candidates and releases the `suspended` rows that still name the
+//!    node once a user wake would restore each of them elsewhere exactly as
+//!    on the node, retiring their executions on it
+//!    (`pplx_space_sandbox_store::drain_terminate::pin_repair`): the only
+//!    sandbox-row writes the loop makes. It runs batches for at most
+//!    `PIN_REPAIR_STEP_BUDGET` (3 s) per step, starts none once shutdown
+//!    began, and keeps how far the pass got in memory, so the next tick
+//!    resumes it on its own fresh, clean report. Once the pass reaches the
+//!    last row the node moves to `drained`; until then it stays `draining`,
+//!    its status a progress line. A pin the repair clears is not an
+//!    evacuation: nothing is added to `evacuated_total`.
 //! 4. **Drained**: the cordon is converged, nothing else: no sandbox-row
 //!    or `drain_status` write, and the node isn't called. What the node
 //!    still holds is the terminate's fresh call to say. A tick whose cordon
@@ -119,16 +134,19 @@
 //!    an answer with nothing pending or blocked lets the loop fence, so a
 //!    node that still holds a stopped sandbox, which it reports pending, is
 //!    never fenced, and every sandbox it lists finished must be recorded,
-//!    by the evacuation verdict. The terminate transaction, under the node's
-//!    row lock, on the Kubernetes UID and recorded instance the tick listed,
-//!    cleans up the references of the rows that no longer need the node, the
-//!    only sandbox-row writes the loop makes (the durable suspended rows
-//!    naming it are released, their executions retired, and counted in
-//!    `evacuated_total`: `pplx_space_sandbox_store::drain_terminate`),
-//!    requires that nothing names the node (whose blockers go to
-//!    `drain_last_error`), and records
-//!    the instance to terminate, `node_k8s.instance_id`, as the fence
-//!    (`drain_status.terminate_instance`). Any other outcome, a failed call
+//!    by the evacuation verdict. On that clean report the pin repair runs
+//!    first, as a draining node's does (a node an older controller moved
+//!    here never had one); a pass that pauses keeps the node `terminating`,
+//!    its status a progress line, and the next tick resumes it. Once the pass
+//!    reaches the last row, the terminate transaction, under the node's row
+//!    lock, re-checks the drain, the Kubernetes UID and recorded instance the
+//!    tick listed and the clean report it stored, requires that nothing names
+//!    the node (whose blockers go to `drain_last_error`, with the rows the
+//!    repair held and why), and records the instance to terminate,
+//!    `node_k8s.instance_id`, as the fence (`drain_status.terminate_instance`).
+//!    It releases nothing itself, and nothing is repaired once a node is
+//!    fenced: a node an older controller fenced already ran that
+//!    controller's own release. Any other outcome, a failed call
 //!    (an unreadable seal among them) or a report that isn't finished, fences
 //!    nothing: the node returns to `drained`, with why in
 //!    `drain_last_error`, and the operator retries. So does a node whose
@@ -185,6 +203,7 @@
 //! as a timed-out one does.
 
 mod cleanup;
+mod repair;
 mod step;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -195,18 +214,21 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_aws_client::autoscaling::LifecycleState;
 use pplx_space_k8s_node_id::Ec2InstanceId;
-use pplx_space_node_registration_store::drain_v2::StoredV2Report;
+use pplx_space_node_registration_store::drain_v2::{StoredV2ArtifactKind, StoredV2Report};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{
     DrainEvacuated, DrainNodeRequest, DrainNodeResponse, drain_node_request,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use cleanup::{
     DispatchBackoff, NOT_AWS_TERMINATOR, TERMINATE_REFUSED, after_return, fence, let_go,
     return_drained, terminated_or_dispatch,
 };
 pub use cleanup::{Fence, TerminatedDelete};
+use repair::PinRepairs;
 use step::{OutstandingRows, step};
 #[cfg(test)]
 use step::{
@@ -627,14 +649,16 @@ pub fn cancel_request(generation: u64) -> DrainNodeRequest {
 }
 
 /// What the loop keeps between ticks: its [`V2LoopConfig`], the
-/// [`DispatchBackoff`], the nodes its last listing returned, and its warning
-/// pacer; and the shutdown token its ticks watch. In memory only: a
-/// controller that restarts starts with no listing.
+/// [`DispatchBackoff`], the nodes its last listing returned, its warning
+/// pacer, and how far each node's pin repair pass got; and the shutdown
+/// token its ticks watch. In memory only: a controller that restarts starts
+/// with no listing, and each pass from its first row.
 pub struct V2LoopState {
     config: V2LoopConfig,
     backoff: DispatchBackoff,
     listed: Mutex<HashSet<NodeId>>,
     warn_pacer: PerNodeWarnPacer,
+    repairs: PinRepairs,
     shutdown: CancellationToken,
 }
 
@@ -671,6 +695,7 @@ impl V2LoopState {
             backoff: DispatchBackoff::new(config.dispatch_backoff_base),
             listed: Mutex::default(),
             warn_pacer: PerNodeWarnPacer::new(BLOCKED_WARN_INTERVAL),
+            repairs: PinRepairs::default(),
             shutdown,
         }
     }
@@ -705,6 +730,35 @@ impl EvacuationRecord {
     pub const fn is_recorded(&self) -> bool {
         matches!(self, Self::Recorded)
     }
+}
+
+/// What one batch of the pin repair did ([`DrainV2Sink::repair_pins`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinRepair {
+    /// The batch committed.
+    Batch(RepairBatch),
+    /// Under the node's lock, the row is no longer the drain the tick
+    /// listed, with the clean report it stored, unfenced: the batch changed
+    /// nothing.
+    Moved,
+    /// A lock the batch waited for was held past its bound: the batch
+    /// changed nothing, and the next tick resumes.
+    Contended,
+}
+
+/// What a committed repair batch released and held.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairBatch {
+    /// The rows released, by id.
+    pub released: Vec<SandboxId>,
+    /// The rows that keep naming the node, each with why.
+    pub held: Vec<(SandboxId, String)>,
+    /// The last candidate the batch went through, where the next one
+    /// resumes.
+    pub last: Option<SandboxId>,
+    /// The batch found fewer candidates than it takes: the pass reached the
+    /// last row. Not that nothing names the node.
+    pub end: bool,
 }
 
 /// Why a `DrainNode` call failed, as the loop records it: the gRPC status the
@@ -891,15 +945,37 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         generation: u64,
         status: Option<&str>,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    /// One batch of `node`'s pin repair, in a short transaction of its own:
+    /// under the node's row lock, re-check that the row is still the drain
+    /// the tick listed (its phase, `generation`, Kubernetes UID and recorded
+    /// instance), unfenced, holding the clean report the tick stored
+    /// (`reported_at`); then release, of up to 256 candidates after `after`,
+    /// the `suspended` rows that a user wake would restore elsewhere exactly
+    /// as on the node, retiring their executions on it
+    /// (`pplx_space_sandbox_store::drain_terminate::pin_repair`). `listed`
+    /// maps each row the report lists evacuated to the full capture it
+    /// listed. Writes no drain accounting.
+    fn repair_pins(
+        &self,
+        node: &V2Node,
+        generation: u64,
+        reported_at: i64,
+        listed: &HashMap<SandboxId, Uuid>,
+        after: Option<SandboxId>,
+    ) -> impl std::future::Future<Output = Result<PinRepair, String>> + Send;
     /// The terminate transaction, under the node's row lock: re-check the
     /// generation's unfenced `terminating` node, on the Kubernetes UID and
-    /// recorded instance `node` was listed with, release its durable
-    /// suspended rows and count them in `evacuated_total`, require that no
-    /// pin names the node, and write the fence.
+    /// recorded instance `node` was listed with, holding the clean report
+    /// the tick stored (`reported_at`), require that nothing names the node,
+    /// and write the fence. It releases nothing: the pin repair ran before
+    /// it. A refusal names what holds the node, and `held`, the rows the
+    /// repair held, with why.
     fn fence(
         &self,
         node: &V2Node,
         generation: u64,
+        reported_at: i64,
+        held: &[(SandboxId, String)],
     ) -> impl std::future::Future<Output = Result<Fence, String>> + Send;
     /// Record the dispatch for the fenced `instance_id`: Auto Scaling
     /// accepted its termination, or already reports it terminating or
@@ -1201,6 +1277,7 @@ pub async fn tick<S: DrainV2Sink, A: V2InstanceAuthority>(
     }
     let listed: Vec<NodeId> = nodes.iter().map(|node| node.id).collect();
     state.warn_pacer.retain_live(&listed);
+    state.repairs.retain(&listed);
     let backoff = &state.backoff;
     let config = &state.config;
     let warn_pacer = &state.warn_pacer;
@@ -1251,16 +1328,7 @@ pub async fn tick<S: DrainV2Sink, A: V2InstanceAuthority>(
     }))
     .take_while(|_| std::future::ready(!shutdown.is_cancelled()))
     .map(|(node, evidence)| async move {
-        let outcome = step(
-            sink,
-            authority,
-            &node,
-            evidence.as_ref(),
-            backoff,
-            config,
-            warn_pacer,
-        )
-        .await;
+        let outcome = step(sink, authority, &node, evidence.as_ref(), state).await;
         (node.id, apply(sink, &node, outcome, warn_pacer).await)
     })
     .buffer_unordered(NODE_CONCURRENCY)
