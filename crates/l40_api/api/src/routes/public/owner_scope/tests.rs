@@ -835,20 +835,19 @@ async fn queued_native_create_grant_renewal_is_monotone_and_terminal_payload_is_
             })
             .await?
     );
-    let stored: sqlx::types::Json<Value> = sqlx::query_scalar(sql!(
-        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let stored = pplx_space_public_operation_store::test_support::stored_payload(
+        &fixture.db.pool,
+        operation_id,
+    )
+    .await?
+    .ok_or("the completed create is gone")?;
     assert!(
         stored
-            .0
             .pointer("/federated_create/service_grant_base64")
             .is_none()
     );
     assert_eq!(
-        stored.0.pointer("/federated_create/subject_id"),
+        stored.pointer("/federated_create/subject_id"),
         Some(&json!("101"))
     );
     Ok(())

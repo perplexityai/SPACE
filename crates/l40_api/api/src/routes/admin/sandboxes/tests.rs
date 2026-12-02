@@ -4,6 +4,7 @@ use pplx_space_accounts_store::{NewOrganization, UserRole};
 use pplx_space_public_operation_store::operations::{
     AdminOperationFilter, PublicOperationRow, fetch_admin, list_admin,
 };
+use pplx_space_public_operation_store::test_support::stored_payload;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -747,12 +748,35 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
         .await;
 
         assert_eq!(response.status(), expected_status, "{substrate} substrate");
-        let persisted_pins: Vec<Option<String>> = sqlx::query_scalar(sql!(
-            "SELECT payload_json->>'node_pool' FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(org_id)
-        .fetch_all(&db.pool)
-        .await?;
+        // Every operation in the org, read in one snapshot: no read verb
+        // returns a create's payload without claiming it.
+        let mut snapshot = Db::from(db.pool.clone()).begin_snapshot().await?;
+        let mut persisted_pins: Vec<Option<String>> = Vec::new();
+        for listed in list_admin(
+            &mut snapshot,
+            AdminOperationFilter {
+                org_id: Some(OrgId::from_uuid(org_id)),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: i64::MAX,
+            },
+        )
+        .await?
+        {
+            let operation_id = OperationId::from_uuid(listed.operation.operation_id);
+            let payload = stored_payload(&mut snapshot, operation_id)
+                .await?
+                .ok_or("the listed operation is gone")?;
+            persisted_pins.push(
+                payload
+                    .get("node_pool")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        snapshot.rollback().await?;
         if expected_status == StatusCode::ACCEPTED {
             assert_eq!(
                 persisted_pins,
@@ -1443,12 +1467,9 @@ mod cross_org_routes {
             operation.kind,
         );
         // Only the dispatcher's claim reads a payload back.
-        let payload: serde_json::Value = sqlx::query_scalar(sql!(
-            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id_value.as_uuid())
-        .fetch_one(&harness.db.pool)
-        .await?;
+        let payload = stored_payload(&harness.db.pool, operation_id_value)
+            .await?
+            .ok_or("the rollback operation is gone")?;
         assert_eq!(org_id, harness.tenant_org.as_uuid());
         assert_eq!(actor, Some(harness.operator.id.as_uuid()));
         assert_eq!(kind, OperationKind::RollbackSandbox.as_str());

@@ -5,7 +5,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
-use crate::operations;
+use crate::{idempotency, operations, test_support};
 
 mod guarded;
 
@@ -254,6 +254,166 @@ async fn the_backlog_reads_a_state_index_not_the_table() -> TestResult {
     assert!(
         !plan.contains("Seq Scan"),
         "the backlog scans the table:\n{plan}"
+    );
+    Ok(())
+}
+
+/// `stored_payload` reads back the payload an insert stored, unchanged by
+/// the claim that returns it, and nothing for an unknown operation.
+#[tokio::test(flavor = "current_thread")]
+async fn the_stored_payload_is_the_one_the_insert_wrote() -> TestResult {
+    let db = pg_test_db().await?;
+    let payload = serde_json::json!({
+        "node_pool": "pool-a",
+        "sandbox": {"env": {"KEY": "value"}},
+    });
+    let operation_id = OperationId::new();
+    operations::insert(
+        &db.pool,
+        operations::NewOperation {
+            operation_id,
+            org_id: seed_org()?,
+            actor_user_id: None,
+            api_product: "native",
+            kind: OperationKind::CreateSandbox,
+            target_type: Some(&OperationTargetType::Sandbox),
+            target_id: Some(&format!("sbx_{}", Uuid::now_v7())),
+            payload_json: payload.clone(),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    assert_eq!(
+        test_support::stored_payload(&db.pool, operation_id).await?,
+        Some(payload.clone())
+    );
+
+    let mut tx = db.pool.begin().await?;
+    let claimed = operations::claim_created(&mut *tx, operation_id, "claim").await?;
+    tx.commit().await?;
+    assert_eq!(claimed.payload_json, payload);
+    assert_eq!(
+        test_support::stored_payload(&db.pool, operation_id).await?,
+        Some(payload)
+    );
+    assert_eq!(
+        test_support::stored_payload(&db.pool, OperationId::new()).await?,
+        None
+    );
+    Ok(())
+}
+
+/// `claim_generation` reads the generation each claim returns, starting
+/// from an unclaimed operation's, keeps it through a requeue that refunds
+/// the claim's attempt, and reads nothing for an unknown operation.
+#[tokio::test(flavor = "current_thread")]
+async fn the_claim_generation_is_the_one_the_claim_returned() -> TestResult {
+    let db = pg_test_db().await?;
+    let target = format!("sbx_{}", Uuid::now_v7());
+    let operation_id = insert_queued(&db.pool, OperationKind::CreateSandbox, &target).await?;
+    assert_eq!(
+        test_support::claim_generation(&db.pool, operation_id).await?,
+        Some(0)
+    );
+
+    let mut tx = db.pool.begin().await?;
+    let first = operations::claim_created(&mut *tx, operation_id, "claim").await?;
+    tx.commit().await?;
+    assert_eq!(
+        test_support::claim_generation(&db.pool, operation_id).await?,
+        Some(first.claim_generation)
+    );
+
+    // The requeue refunds the attempt and keeps the generation, so from
+    // here on the two counters differ.
+    assert!(
+        operations::requeue_claimed(
+            &db.pool,
+            operation_id,
+            "claim",
+            operations::Requeue {
+                progress_message: "requeued",
+                retry_after_secs: 0.0,
+                count_attempt: false,
+                undo_first_start: false,
+            },
+        )
+        .await?
+    );
+    let mut tx = db.pool.begin().await?;
+    let second = operations::claim_created(&mut *tx, operation_id, "claim").await?;
+    tx.commit().await?;
+    assert_eq!((second.attempts, second.claim_generation), (1, 2));
+    assert_eq!(
+        test_support::claim_generation(&db.pool, operation_id).await?,
+        Some(2)
+    );
+    assert_eq!(
+        test_support::claim_generation(&db.pool, OperationId::new()).await?,
+        None
+    );
+    Ok(())
+}
+
+/// `idempotency_keys` lists every record the inserts wrote, expired ones
+/// included, in org, path template and key order.
+#[tokio::test(flavor = "current_thread")]
+async fn the_idempotency_keys_are_every_recorded_key() -> TestResult {
+    let db = pg_test_db().await?;
+    assert_eq!(test_support::idempotency_keys(&db.pool).await?, []);
+
+    let org_id = seed_org()?;
+    let target = format!("sbx_{}", Uuid::now_v7());
+    // Inserted out of order, the first one already expired, and one under
+    // another product and method.
+    for (path_template, idempotency_key, ttl_hours, api_product, method) in [
+        (
+            "/v1/sandboxes/{sandbox_id}/wake",
+            "key-b",
+            -1,
+            "native",
+            "POST",
+        ),
+        ("/v1/sandboxes", "key-c", 24, "admin", "DELETE"),
+        (
+            "/v1/sandboxes/{sandbox_id}/wake",
+            "key-a",
+            24,
+            "native",
+            "POST",
+        ),
+    ] {
+        let operation_id = insert_queued(&db.pool, OperationKind::WakeSandbox, &target).await?;
+        idempotency::insert_for_operation(
+            &db.pool,
+            Uuid::now_v7(),
+            api_product,
+            idempotency::IdempotencyKeyRef {
+                org_id,
+                method,
+                path_template,
+                idempotency_key,
+            },
+            &"f".repeat(64),
+            operation_id.as_uuid(),
+            ttl_hours,
+        )
+        .await?;
+    }
+
+    let key = |path_template: &str, idempotency_key: &str| test_support::StoredIdempotencyKey {
+        org_id,
+        path_template: path_template.to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
+    };
+    assert_eq!(
+        test_support::idempotency_keys(&db.pool).await?,
+        [
+            key("/v1/sandboxes", "key-c"),
+            key("/v1/sandboxes/{sandbox_id}/wake", "key-a"),
+            key("/v1/sandboxes/{sandbox_id}/wake", "key-b"),
+        ]
     );
     Ok(())
 }

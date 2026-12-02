@@ -389,12 +389,15 @@ async fn a_federated_owners_key_is_bound_in_its_own_namespace() -> TestDbResult<
     namespaced.update(subject.as_uuid().as_bytes());
     namespaced.update(b"federated-file-write");
     let namespaced = format!("native-owner-{}", hex::encode(namespaced.finalize()));
-    let bound: Vec<String> = sqlx::query_scalar(sql!(
-        "SELECT idempotency_key FROM public_idempotency_records WHERE path_template = $1"
-    ))
-    .bind(pplx_space_public_api::routes::WRITE_FILE.path())
-    .fetch_all(&fixture.db.pool)
-    .await?;
+    let bound: Vec<String> =
+        pplx_space_public_operation_store::test_support::idempotency_keys(&fixture.db.pool)
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.path_template == pplx_space_public_api::routes::WRITE_FILE.path()
+            })
+            .map(|record| record.idempotency_key)
+            .collect();
     assert_eq!(bound, vec![scoped(&namespaced)]);
     Ok(())
 }
