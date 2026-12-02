@@ -32,11 +32,9 @@
 //! that returns no ETag gets no condition; copy from it only keys that are
 //! written once.
 
-use aws_sdk_s3::types::{CompletedMultipartUpload, StorageClass};
+use aws_sdk_s3::types::CompletedMultipartUpload;
 use aws_smithy_types::error::display::DisplayErrorContext;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use std::fmt;
 use tracing::{info, warn};
 
 use crate::{
@@ -52,51 +50,6 @@ use crate::{
 /// rejected. The store's part size is normally far smaller and is what picks
 /// the single-versus-multipart cutover; this only caps it.
 const MAX_SINGLE_COPY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Provider-neutral destination tiers for an explicitly classed server-side
-/// copy.
-///
-/// Both tiers are readable without a restore step. `Cold` costs less to
-/// store and more to read. Each backend maps a tier to its own class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CopyStorageClass {
-    Hot,
-    Cold,
-}
-
-impl CopyStorageClass {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Hot => "hot",
-            Self::Cold => "cold",
-        }
-    }
-
-    /// The S3 storage class that holds this tier.
-    pub(crate) const fn s3_storage_class(self) -> &'static str {
-        match self {
-            Self::Hot => "STANDARD",
-            Self::Cold => "GLACIER_IR",
-        }
-    }
-}
-
-impl fmt::Display for CopyStorageClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// A backend that does not offer the requested class answers 400
-/// `InvalidStorageClass`; retrying cannot change that answer.
-fn rejects_storage_class<E: ProvideErrorMetadata>(
-    err: &crate::S3SdkError<E>,
-    class_requested: bool,
-) -> bool {
-    class_requested
-        && err.as_service_error().and_then(ProvideErrorMetadata::code)
-            == Some("InvalidStorageClass")
-}
 
 /// Characters `x-amz-copy-source` must carry percent-encoded.
 ///
@@ -152,12 +105,9 @@ impl S3ObjectStore {
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
         source_meta: &ObjectMeta,
-        storage_class: Option<CopyStorageClass>,
     ) -> Result<(), ObjectStoreError> {
         let copy_source = copy_source_value(source.bucket, source.key);
         let source_size = source_meta.size;
-        let storage_class = storage_class.map(|class| StorageClass::from(class.s3_storage_class()));
-        let class_requested = storage_class.is_some();
 
         if source_size <= self.copy_part_size() as u64 {
             info!(
@@ -181,16 +131,12 @@ impl S3ObjectStore {
                 .key(dest.key)
                 .copy_source(&copy_source)
                 .set_copy_source_if_match(source_meta.etag.clone())
-                .set_storage_class(storage_class)
                 .customize()
                 .config_override(self.op_config(creds, &dest, S3Operation::CopyObject))
                 .send()
                 .await
                 .map_err(|err| {
                     observe_s3_error(S3Operation::CopyObject, dest.bucket, dest.key, &err);
-                    if rejects_storage_class(&err, class_requested) {
-                        return ObjectStoreError::CopyStorageClassUnsupported;
-                    }
                     // Labelled with the *source*: a copy that fails because an
                     // object is gone is asking about the source, and the generic
                     // classifier would name the destination.
@@ -203,15 +149,8 @@ impl S3ObjectStore {
             return Ok(());
         }
 
-        self.multipart_copy(
-            creds,
-            source,
-            dest,
-            &copy_source,
-            source_meta,
-            storage_class,
-        )
-        .await
+        self.multipart_copy(creds, source, dest, &copy_source, source_meta)
+            .await
     }
 
     /// The part size copies are planned with. Clamped so a part never exceeds
@@ -234,7 +173,6 @@ impl S3ObjectStore {
         dest: ObjectTarget<'_>,
         copy_source: &str,
         source_meta: &ObjectMeta,
-        storage_class: Option<StorageClass>,
     ) -> Result<(), ObjectStoreError> {
         let size = source_meta.size;
         let part_size = self.copy_part_size();
@@ -251,13 +189,11 @@ impl S3ObjectStore {
             "starting multipart server-side copy"
         );
 
-        let class_requested = storage_class.is_some();
         let create = self
             .base
             .create_multipart_upload()
             .bucket(dest.bucket)
             .key(dest.key)
-            .set_storage_class(storage_class)
             .customize()
             .config_override(self.op_config(creds, &dest, S3Operation::CreateMultipartUpload))
             .send()
@@ -269,9 +205,6 @@ impl S3ObjectStore {
                     dest.key,
                     &err,
                 );
-                if rejects_storage_class(&err, class_requested) {
-                    return ObjectStoreError::CopyStorageClassUnsupported;
-                }
                 if let Some(error) = classify_terminal_s3_error(&err, dest.key) {
                     return error;
                 }
