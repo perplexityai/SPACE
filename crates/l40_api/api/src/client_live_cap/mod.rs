@@ -9,7 +9,7 @@
 //!   the client's id. Direct can't count and answers unknown, so the cap
 //!   admits there.
 //! - the *pending set*, a short-lived Redis record of recent admissions whose
-//!   pods no reflector has seen yet (`live_pending.lua`). Without it, a client
+//!   pods no reflector has seen yet ([`LivePendingSet`]). Without it, a client
 //!   could be admitted many times over the cap inside one watch delay.
 //!
 //! An admitted activation holds a [`LiveReservation`] until its pod exists or
@@ -58,18 +58,20 @@ use pplx_space_accounts::ClientId;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG,
 };
+use pplx_space_sandbox_admission_store::{
+    LivePendingSet, PendingOwners, PendingRead, ReserveVerdict,
+};
 use pplx_space_sandbox_model::SandboxId;
 
 use crate::controllers::substrate::{
     CountedIds, LiveSandboxCount, LiveSandboxCountUnknown, Substrate,
 };
 
-mod pending_set;
 #[cfg(test)]
 mod tests;
 
-use pending_set::{Member, PendingRead, PendingSet, PendingTiming, ReserveVerdict};
 pub use pplx_space_substrate::client_live_cap::{LiveHandoff, LiveReservation};
+use pplx_space_substrate::client_live_cap::{Member, PendingTiming};
 
 const PER_CLIENT_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_PER_CLIENT";
 const UNKNOWN_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_UNKNOWN";
@@ -282,7 +284,8 @@ fn resolve(
 #[must_use = "forget the snapshot once the teardown confirms"]
 pub struct LiveTeardown {
     sandbox: SandboxId,
-    owners: Vec<String>,
+    /// `None` when there was no set to read, or it couldn't be read.
+    owners: Option<PendingOwners>,
 }
 
 /// A client at its live cap.
@@ -313,7 +316,7 @@ pub struct ClientLiveCap {
 
 struct Inner {
     substrate: Substrate,
-    store: Option<PendingSet>,
+    store: Option<LivePendingSet>,
     config: ClientLiveCapConfig,
     feature_flags: FeatureFlagClient,
     /// What the quotas flag is evaluated with besides its constant subject:
@@ -392,7 +395,7 @@ impl ClientLiveCap {
         feature_flags: FeatureFlagClient,
     ) -> Self {
         let store = match config.redis_url.as_deref() {
-            Some(url) if config.any_cap() => match PendingSet::from_url(url) {
+            Some(url) if config.any_cap() => match LivePendingSet::from_url(url) {
                 Ok(store) => Some(store),
                 Err(error) => {
                     tracing::error!(%error, "failed to build the live cap's Redis pool; failing open");
@@ -703,7 +706,7 @@ impl ClientLiveCap {
     /// one pending window within the cap.
     async fn read_and_count(
         &self,
-        store: &PendingSet,
+        store: &LivePendingSet,
         check: &CapCheck,
         sandbox: SandboxId,
     ) -> Result<(PendingRead, u64, Option<Reason>), Reason> {
@@ -733,23 +736,23 @@ impl ClientLiveCap {
     pub async fn teardown_snapshot(&self, sandbox: SandboxId) -> LiveTeardown {
         let owners = match self.inner.store.as_ref() {
             Some(store) => match store.owners(sandbox).await {
-                Ok(owners) => owners,
+                Ok(owners) => Some(owners),
                 Err(error) => {
                     tracing::warn!(%error, %sandbox, "failed to read a sandbox's live-cap pending entries");
-                    Vec::new()
+                    None
                 }
             },
-            None => Vec::new(),
+            None => None,
         };
         LiveTeardown { sandbox, owners }
     }
 
     /// Stop counting the entries `teardown` snapshotted.
     pub async fn forget(&self, teardown: LiveTeardown) {
-        let Some(store) = self.inner.store.as_ref() else {
+        let (Some(store), Some(owners)) = (self.inner.store.as_ref(), teardown.owners) else {
             return;
         };
-        if let Err(error) = store.forget(teardown.sandbox, &teardown.owners).await {
+        if let Err(error) = store.forget(owners).await {
             tracing::warn!(%error, sandbox = %teardown.sandbox, "failed to forget a sandbox's live-cap pending entries");
         }
     }

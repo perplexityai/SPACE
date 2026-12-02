@@ -1,5 +1,5 @@
-//! Redis client for the live cap's pending set. The script and its key layout
-//! are in the sibling `live_pending.lua`; every call is one `EVALSHA`.
+//! The live cap's pending set. The script and its key layout are in the
+//! sibling `live_pending.lua`; every call is one `EVALSHA`.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -7,14 +7,19 @@ use std::time::Duration;
 
 use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use pplx_space_accounts::ClientId;
+use pplx_space_redis_limiter::span::{RedisEndpoint, record_redis_result, redis_client_span};
+use pplx_space_sandbox_admission_model::CountedIds;
+use pplx_space_sandbox_admission_model::pending::{
+    Member, PendingFuture, PendingMembers, PendingTiming,
+};
 use pplx_space_sandbox_model::SandboxId;
 use redis::Script;
 use tracing::Instrument as _;
 
-use crate::controllers::substrate::CountedIds;
-use crate::redis_otel::{RedisEndpoint, record_redis_result, redis_client_span};
-pub(super) use pplx_space_substrate::client_live_cap::{Member, PendingTiming};
-use pplx_space_substrate::client_live_cap::{PendingFuture, PendingMembers};
+use crate::AdmissionStoreError;
+
+#[cfg(test)]
+mod tests;
 
 /// Every key's prefix. The braces are a Redis Cluster hash tag, so every key
 /// lands in one slot and a script may read any client's set.
@@ -28,7 +33,7 @@ const LIVE_PENDING_LUA: &str = include_str!("live_pending.lua");
 static LIVE_PENDING_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(LIVE_PENDING_LUA));
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum PendingSetError {
+pub(crate) enum PendingSetError {
     #[error("redis pool build failed: {0}")]
     Build(#[from] deadpool_redis::CreatePoolError),
     #[error("redis pool checkout failed: {0}")]
@@ -43,17 +48,17 @@ pub(super) enum PendingSetError {
     Reply(String),
 }
 
-/// What one read returned: the members live at `cutoff`, as the Redis server
-/// clock reads it.
+/// What one read returned: the members live at its cutoff, as the Redis
+/// server clock reads it. Only [`LivePendingSet::reserve`] reads the cutoff.
 #[derive(Debug, Clone)]
-pub(super) struct PendingRead {
-    pub(super) cutoff: String,
-    pub(super) members: HashSet<SandboxId>,
+pub struct PendingRead {
+    cutoff: String,
+    pub members: HashSet<SandboxId>,
 }
 
 /// The script's verdict on one reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReserveVerdict {
+pub enum ReserveVerdict {
     /// Under the cap: the member was added.
     Admitted,
     /// The activation's own sandbox was already pending: renewed.
@@ -66,8 +71,21 @@ pub(super) enum ReserveVerdict {
     Stale,
 }
 
+/// One sandbox's entries, as [`LivePendingSet::owners`] returned them: what
+/// a teardown may [`LivePendingSet::forget`] once its substrate call
+/// confirms.
+#[derive(Debug, Clone)]
+pub struct PendingOwners {
+    sandbox: SandboxId,
+    /// `client|owner` pairs.
+    owners: Vec<String>,
+}
+
+/// The per-client live cap's pending set: sandboxes a client is starting,
+/// which the cap counts before the substrate shows them. Shared by every
+/// replica that points at the same Redis.
 #[derive(Clone)]
-pub(super) struct PendingSet {
+pub struct LivePendingSet {
     pool: Pool,
     endpoint: RedisEndpoint,
     /// [`KEY_PREFIX`], or a per-test prefix so tests sharing one Redis
@@ -92,10 +110,16 @@ fn secs(duration: Duration) -> String {
     format!("{:.3}", duration.as_secs_f64())
 }
 
-impl PendingSet {
-    pub(super) fn from_url(url: &str) -> Result<Self, PendingSetError> {
-        let endpoint = RedisEndpoint::from_url(url).map_err(PendingSetError::Endpoint)?;
-        let pool = RedisPoolConfig::from_url(url).create_pool(Some(Runtime::Tokio1))?;
+impl LivePendingSet {
+    /// Build a lazy connection pool from a `redis://` / `rediss://` URL, the
+    /// pending set's own. Connections are created on first use, so this does
+    /// not fail when Redis is unreachable.
+    pub fn from_url(url: &str) -> Result<Self, AdmissionStoreError> {
+        let endpoint = RedisEndpoint::from_url(url)
+            .map_err(|error| AdmissionStoreError::from_inner(PendingSetError::Endpoint(error)))?;
+        let pool = RedisPoolConfig::from_url(url)
+            .create_pool(Some(Runtime::Tokio1))
+            .map_err(|error| AdmissionStoreError::from_inner(PendingSetError::from(error)))?;
         Ok(Self {
             pool,
             endpoint,
@@ -103,14 +127,15 @@ impl PendingSet {
         })
     }
 
-    /// The same store under its own hash-tagged prefix.
-    #[cfg(test)]
-    pub(super) fn isolated(mut self, name: &str) -> Self {
+    /// The same store under its own hash-tagged prefix, so tests sharing one
+    /// Redis can't see each other's sets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn isolated(mut self, name: &str) -> Self {
         self.prefix = format!("{{space:live_pending:{name}}}");
         self
     }
 
-    async fn invoke<T>(&self, args: Vec<String>) -> Result<T, PendingSetError>
+    async fn invoke<T>(&self, args: Vec<String>) -> Result<T, AdmissionStoreError>
     where
         T: redis::FromRedisValue + Send,
     {
@@ -127,7 +152,7 @@ impl PendingSet {
             .await
             .unwrap_or(Err(PendingSetError::Timeout(OP_TIMEOUT)));
             record_redis_result(&tracing::Span::current(), result.as_ref().map(|_| ()));
-            result
+            result.map_err(AdmissionStoreError::from_inner)
         }
         .instrument(span)
         .await
@@ -135,15 +160,17 @@ impl PendingSet {
 
     /// The members live now for the ids `ids` selects, and the cutoff the
     /// matching [`Self::reserve`] counts at.
-    pub(super) async fn read(&self, ids: &CountedIds) -> Result<PendingRead, PendingSetError> {
+    pub async fn read(&self, ids: &CountedIds) -> Result<PendingRead, AdmissionStoreError> {
         let (mode, listed) = mode_and_ids(ids);
         let reply: Vec<String> = self
             .invoke(vec!["read".into(), mode.into(), listed])
             .await?;
         let mut reply = reply.into_iter();
-        let cutoff = reply
-            .next()
-            .ok_or_else(|| PendingSetError::Reply("read returned no cutoff".into()))?;
+        let cutoff = reply.next().ok_or_else(|| {
+            AdmissionStoreError::from_inner(PendingSetError::Reply(
+                "read returned no cutoff".into(),
+            ))
+        })?;
         let members = reply
             .filter_map(|member| member.parse::<SandboxId>().ok())
             .collect();
@@ -152,7 +179,7 @@ impl PendingSet {
 
     /// Add `member` if `visible` plus the pending members at the read's cutoff
     /// is below `cap`.
-    pub(super) async fn reserve(
+    pub async fn reserve(
         &self,
         ids: &CountedIds,
         read: &PendingRead,
@@ -160,7 +187,7 @@ impl PendingSet {
         cap: u64,
         visible: u64,
         timing: PendingTiming,
-    ) -> Result<ReserveVerdict, PendingSetError> {
+    ) -> Result<ReserveVerdict, AdmissionStoreError> {
         let (mode, listed) = mode_and_ids(ids);
         let read_members = read
             .members
@@ -190,17 +217,19 @@ impl PendingSet {
             "refused" => Ok(ReserveVerdict::Refused),
             "retry" => Ok(ReserveVerdict::Retry),
             "stale" => Ok(ReserveVerdict::Stale),
-            other => Err(PendingSetError::Reply(format!("reserve verdict {other}"))),
+            other => Err(AdmissionStoreError::from_inner(PendingSetError::Reply(
+                format!("reserve verdict {other}"),
+            ))),
         }
     }
 
     /// Push `member`'s expiry out by the TTL. `false` once the owner no longer
     /// holds a live member: released, forgotten by a teardown, or lapsed.
-    pub(super) async fn renew_in_redis(
+    pub async fn renew(
         &self,
         member: &Member<'_>,
         timing: PendingTiming,
-    ) -> Result<bool, PendingSetError> {
+    ) -> Result<bool, AdmissionStoreError> {
         let renewed: i64 = self
             .invoke(vec![
                 "renew".into(),
@@ -215,10 +244,7 @@ impl PendingSet {
     }
 
     /// Remove `member`'s owner. The member goes with its last owner.
-    pub(super) async fn release_in_redis(
-        &self,
-        member: &Member<'_>,
-    ) -> Result<(), PendingSetError> {
+    pub async fn release(&self, member: &Member<'_>) -> Result<(), AdmissionStoreError> {
         let _: i64 = self
             .invoke(vec![
                 "release".into(),
@@ -231,12 +257,12 @@ impl PendingSet {
     }
 
     /// Move `member`'s owner to sandbox `to`, without a cap check.
-    pub(super) async fn swap_in_redis(
+    pub async fn swap(
         &self,
         member: &Member<'_>,
         to: SandboxId,
         timing: PendingTiming,
-    ) -> Result<bool, PendingSetError> {
+    ) -> Result<bool, AdmissionStoreError> {
         let moved: i64 = self
             .invoke(vec![
                 "swap".into(),
@@ -251,41 +277,43 @@ impl PendingSet {
         Ok(moved == 1)
     }
 
-    /// `sandbox`'s entries as `client|owner` pairs: what a teardown may
-    /// forget once its substrate call confirms.
-    pub(super) async fn owners(&self, sandbox: SandboxId) -> Result<Vec<String>, PendingSetError> {
-        self.invoke(vec!["owners".into(), sandbox.to_string()])
-            .await
+    /// `sandbox`'s entries: what a teardown may forget once its substrate
+    /// call confirms.
+    pub async fn owners(&self, sandbox: SandboxId) -> Result<PendingOwners, AdmissionStoreError> {
+        let owners = self
+            .invoke(vec!["owners".into(), sandbox.to_string()])
+            .await?;
+        Ok(PendingOwners { sandbox, owners })
     }
 
     /// Remove exactly the entries `owners` names, as [`Self::owners`]
     /// returned them; entries added since stay.
-    pub(super) async fn forget(
-        &self,
-        sandbox: SandboxId,
-        owners: &[String],
-    ) -> Result<(), PendingSetError> {
-        if owners.is_empty() {
+    pub async fn forget(&self, owners: PendingOwners) -> Result<(), AdmissionStoreError> {
+        if owners.owners.is_empty() {
             return Ok(());
         }
         let _: i64 = self
-            .invoke(vec!["forget".into(), sandbox.to_string(), owners.join(",")])
+            .invoke(vec![
+                "forget".into(),
+                owners.sandbox.to_string(),
+                owners.owners.join(","),
+            ])
             .await?;
         Ok(())
     }
 }
 
-impl PendingMembers for PendingSet {
+impl PendingMembers for LivePendingSet {
     fn renew<'a>(
         &'a self,
         member: &'a Member<'a>,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(PendingSet::renew_in_redis(self, member, timing).await?) })
+        Box::pin(async move { Ok(LivePendingSet::renew(self, member, timing).await?) })
     }
 
     fn release<'a>(&'a self, member: &'a Member<'a>) -> PendingFuture<'a, ()> {
-        Box::pin(async move { Ok(PendingSet::release_in_redis(self, member).await?) })
+        Box::pin(async move { Ok(LivePendingSet::release(self, member).await?) })
     }
 
     fn swap<'a>(
@@ -294,6 +322,6 @@ impl PendingMembers for PendingSet {
         to: SandboxId,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(PendingSet::swap_in_redis(self, member, to, timing).await?) })
+        Box::pin(async move { Ok(LivePendingSet::swap(self, member, to, timing).await?) })
     }
 }

@@ -4924,7 +4924,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bcrypt",
- "deadpool-redis",
  "flate2",
  "futures-core",
  "futures-util",
@@ -5045,7 +5044,6 @@ dependencies = [
  "prost-types",
  "rand 0.10.2",
  "rcgen",
- "redis",
  "regex",
  "rstest",
  "schemars 1.2.2",
@@ -8487,8 +8485,21 @@ dependencies = [
 name = "pplx-space-sandbox-admission-store"
 version = "0.8.2"
 dependencies = [
+ "deadpool-redis",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
  "pplx-space-redis-limiter",
+ "pplx-space-sandbox-admission-model",
+ "pplx-space-sandbox-model",
+ "pplx-space-test-env",
+ "redis",
+ "testcontainers",
+ "testcontainers-modules",
  "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

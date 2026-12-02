@@ -59,8 +59,6 @@
 
 [layers.storage_access]
 pplx-space-api = [
-  "deadpool-redis",
-  "redis",
   "sqlx",
 ]
 pplx-space-build-mgr = [
