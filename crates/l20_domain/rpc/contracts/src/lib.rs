@@ -7,6 +7,12 @@
 //! inventory limits on unary requests and responses and on SQLite and sidecar
 //! reads; and the per-operation runtime RPC budgets. Producer and consumer
 //! must name the same constant, never restate the literal.
+//!
+//! A status marker that comes with a function to set it on a `tonic::Status`
+//! and one to read it back belongs in `pplx-space-rpc-status-protocol`, and so
+//! does a key that a marker there sets, even when another crate's marker
+//! reuses it; this crate keeps the bare constants that each side applies
+//! itself.
 
 pub mod inventory;
 pub mod operation_budget;

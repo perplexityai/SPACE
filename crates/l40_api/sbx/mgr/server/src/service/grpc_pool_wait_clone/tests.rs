@@ -191,8 +191,10 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
                 assert!(!cache.path().join(&donor).join("snapshot").exists());
                 if bound {
                     assert!(
-                        pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
-                            .is_some()
+                        pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(
+                            &error
+                        )
+                        .is_some()
                     );
                 }
             }

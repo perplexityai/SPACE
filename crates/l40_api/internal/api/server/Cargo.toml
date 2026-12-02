@@ -64,6 +64,7 @@ pplx-space-cluster-trigger-queue = { workspace = true }
 pplx-space-data-plane-session-store = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-durations = { workspace = true, features = ["serde"] }

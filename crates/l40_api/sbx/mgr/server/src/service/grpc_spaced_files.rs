@@ -601,7 +601,7 @@ impl SandboxManagerService {
         let response = client
             .stat_as_user(operation.path, parse_operation_user(operation.user)?)
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(stat_to_file_info(response)?))
     }
 
@@ -635,11 +635,11 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         // A missing directory can surface on the first entry rather than on
         // open, so entries get the same marking.
         let stream = futures_util::StreamExt::map(stream, |entry| {
-            entry.map_err(pplx_space_common_grpc::mark_guest_path_not_found)
+            entry.map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)
         });
         Ok(Response::new(fence_status_stream(
             forward_host_stream(stream, Ok),
@@ -678,7 +678,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(fence_status_stream(
             forward_host_stream(stream, |chunk| Ok(SpacedFileChunk { data: chunk.data })),
             identity_token,
@@ -760,7 +760,7 @@ impl SandboxManagerService {
         // Dropping the write on an identity change cancels it, so the guest
         // doesn't commit what it received.
         let response = tokio::select! {
-            response = write => response.map_err(pplx_space_common_grpc::mark_guest_path_not_found)?,
+            response = write => response.map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?,
             _ = identity_token.cancelled() => {
                 return Err(Status::aborted(
                     "sandbox execution identity changed while write was open",
@@ -815,7 +815,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedWriteBatchResponse {
             files_written: response.files_written,
         }))
@@ -850,7 +850,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedMkdirResponse {}))
     }
 
@@ -883,7 +883,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedRemoveResponse {}))
     }
 
@@ -916,7 +916,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedRenameResponse {}))
     }
 

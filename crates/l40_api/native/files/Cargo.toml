@@ -26,6 +26,7 @@ tracing = { workspace = true }
 # internal
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
+pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-public-api = { workspace = true }
 pplx-space-public-api-http = { workspace = true }

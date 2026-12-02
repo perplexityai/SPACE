@@ -559,9 +559,9 @@ async fn windows_policy_dispatches_files_and_only_advertised_flush() {
             let error = result.unwrap_err();
             assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             assert_eq!(
-                pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
+                pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
                     .map(|unsupported| unsupported.capability),
-                Some(pplx_space_common_grpc::GuestCapability::PlatformOperations)
+                Some(pplx_space_guest_capability::GuestCapability::PlatformOperations)
             );
         }
         assert_eq!(

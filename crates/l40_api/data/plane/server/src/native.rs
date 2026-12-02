@@ -45,7 +45,7 @@ pub(super) fn route_resolution_error(status: &tonic::Status) -> RouteResolutionE
         // ClusterApi routes no session to a sandbox that is restoring, and
         // marks that refusal: the restore is the wake on its way.
         tonic::Code::Unavailable
-            if pplx_space_common_grpc::SandboxServiceRouteNotReady::from_status(status)
+            if pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady::from_status(status)
                 .is_some() =>
         {
             RouteResolutionError::SessionNotReady

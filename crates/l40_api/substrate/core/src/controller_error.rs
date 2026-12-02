@@ -32,7 +32,7 @@ pub struct ControllerError {
     /// status said (`pplx_space_common_grpc::is_refused_before_start`).
     refused_before_start: bool,
     /// The guest reported the requested path missing, as its status said
-    /// (`pplx_space_common_grpc::is_guest_path_not_found`).
+    /// (`pplx_space_rpc_status_protocol::is_guest_path_not_found`).
     guest_path_not_found: bool,
 }
 

@@ -171,7 +171,7 @@ fn session_route_answer() -> Response {
 }
 
 fn route_not_ready_answer() -> Response {
-    pplx_space_common_grpc::sandbox_service_route_not_ready_status(
+    pplx_space_rpc_status_protocol::sandbox_service_route_not_ready_status(
         tonic::Code::Unavailable,
         "sandbox service route is not ready",
     )

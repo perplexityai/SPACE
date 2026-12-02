@@ -366,7 +366,9 @@ async fn agentless_memory_lifecycle_refuses_before_changing_state_or_contacting_
                 .unwrap_err()
         };
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert!(pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error).is_some());
+        assert!(
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some()
+        );
         assert_eq!(
             service.lookup_sandbox(&id).unwrap().state,
             SandboxStatus::from(state)

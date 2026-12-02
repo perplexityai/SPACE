@@ -135,7 +135,7 @@ impl SpaceApiBridgeRouteAuthorization {
                 // Only a start returns a stopped sandbox to running; a
                 // suspended one may still be restored through a fresh route.
                 return if state.is_unowned(SandboxState::Stopped) {
-                    pplx_space_common_grpc::mark_sandbox_not_running(
+                    pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                         refusal,
                         state.lifecycle().as_str(),
                     )
@@ -665,7 +665,7 @@ impl SandboxManagerService {
             return Err(if sandbox.state.precedes_first_run() {
                 status
             } else {
-                pplx_space_common_grpc::mark_desired_state_apply_terminal(status)
+                pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(status)
             });
         }
         Ok(sandbox)
@@ -1028,7 +1028,7 @@ impl SandboxManagerService {
             sandbox.execution_metadata.as_ref(),
             &policy,
         )
-        .map_err(pplx_space_common_grpc::mark_desired_state_apply_terminal)?;
+        .map_err(pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal)?;
         if !Self::stable_policy_update_state(sandbox.state) {
             let status = Status::failed_precondition(format!(
                 "cannot update auto lifecycle while sandbox is {}",
@@ -1045,7 +1045,7 @@ impl SandboxManagerService {
             return Err(if sandbox.state.is_transient() {
                 status
             } else {
-                pplx_space_common_grpc::mark_desired_state_apply_terminal(status)
+                pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(status)
             });
         }
 
@@ -1069,19 +1069,19 @@ impl SandboxManagerService {
             sandbox.execution_metadata.as_ref(),
             &policy,
         )
-        .map_err(pplx_space_common_grpc::mark_desired_state_apply_terminal)?;
+        .map_err(pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal)?;
         validate_v1_policy(&policy).map_err(Status::invalid_argument)?;
         let runtime = sandbox
             .runtime
             .parse()
             .map_err(|e| Status::failed_precondition(format!("runtime: {e}")))?;
         super::validation::validate_runtime_lifecycle_policy(runtime, &policy)
-            .map_err(pplx_space_common_grpc::mark_desired_state_apply_terminal)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal)?;
         super::validation::validate_execution_lifecycle_policy(
             sandbox.execution_metadata.as_ref(),
             &policy,
         )
-        .map_err(pplx_space_common_grpc::mark_desired_state_apply_terminal)?;
+        .map_err(pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal)?;
         policy.normalize_in_place();
 
         let mut runtime_state = if sandbox.auto_lifecycle == policy {

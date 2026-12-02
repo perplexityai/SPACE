@@ -70,9 +70,7 @@ async fn process_validation_is_terminal_before_guest_connection() {
         .unwrap_err();
     for error in [invalid_start, invalid_connect] {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert!(pplx_space_common_grpc::is_terminal_guest_process_error(
-            &error
-        ));
+        assert!(pplx_space_rpc_status_protocol::is_terminal_guest_process_error(&error));
     }
     fixture.stop().await;
 }
@@ -206,9 +204,9 @@ async fn process_interactive_control_rejects_legacy_guest_version_without_forwar
         assert!(error.message().contains("0.1.1"));
         assert!(error.message().contains("0.1.2 or newer"));
         assert_eq!(
-            pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
                 .map(|unsupported| unsupported.capability),
-            Some(pplx_space_common_grpc::GuestCapability::InteractiveProcessControl)
+            Some(pplx_space_guest_capability::GuestCapability::InteractiveProcessControl)
         );
     }
 
@@ -321,9 +319,9 @@ async fn readiness_only_guest_cannot_gain_operations_from_its_version() {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
-            pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
                 .map(|unsupported| unsupported.capability),
-            Some(pplx_space_common_grpc::GuestCapability::PlatformOperations)
+            Some(pplx_space_guest_capability::GuestCapability::PlatformOperations)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         fixture.stop().await;
@@ -363,7 +361,7 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error).is_some());
+    assert!(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     fixture.stop().await;
     task.abort();

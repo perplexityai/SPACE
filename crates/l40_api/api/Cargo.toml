@@ -182,6 +182,7 @@ pplx-space-internal-api-server = { workspace = true }
 insta = { workspace = true, features = ["json", "yaml", "redactions"] }
 jsonschema = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls", "test-support"] }
+pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
 pplx-space-federated-grant-store = { workspace = true }
 pplx-space-federated-identity = { workspace = true }

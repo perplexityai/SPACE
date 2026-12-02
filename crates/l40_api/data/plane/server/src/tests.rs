@@ -3566,8 +3566,8 @@ fn ecw_connect_backend_timeout_statuses_keep_sdk_timeout_shape() {
 #[test]
 fn ecw_connect_guest_capability_unsupported_gets_not_implemented_shape() {
     let error = ecw_connect::tonic_status_to_ecw_error(
-        pplx_space_common_grpc::guest_capability_unsupported_status(
-            pplx_space_common_grpc::GuestCapability::InteractiveProcessControl,
+        pplx_space_guest_capability::guest_capability_unsupported_status(
+            pplx_space_guest_capability::GuestCapability::InteractiveProcessControl,
             "guest spaced-svc version 0.1.1 does not support SendInput; rebuild or restore the sandbox with spaced guest version 0.1.2 or newer",
         ),
     );
