@@ -4,15 +4,6 @@ use super::*;
 use crate::client_live_cap::LiveReservation;
 use pplx_space_accounts::ClientId;
 
-/// Capacity classes understood by the substrate admission boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivationAdmissionClass {
-    /// A fresh execution without snapshot restoration.
-    Cold,
-    /// An execution restored from a durable sandbox snapshot.
-    Restore,
-}
-
 /// Why activation admission refused, which decides the status a caller sees
 /// and how the async dispatcher retries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

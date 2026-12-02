@@ -6,6 +6,8 @@ crates/l40_api/sandbox/pod/src/**
 crates/l40_api/api/src/controllers/substrate.rs
 crates/l40_api/api/src/controllers/substrate/**
 crates/l40_api/substrate/core/src/**
+# The live-count and admission-class vocabulary, moved out of substrate/core.
+crates/l20_domain/sandbox/admission/model/**
 crates/l40_api/api/src/cluster_admission.rs
 crates/l40_api/api/src/cluster_admission/**
 # The activation bucket's script and wrapper, moved out of cluster_admission/:

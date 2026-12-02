@@ -76,7 +76,6 @@ pub use controller_error::{ControllerError, ControllerRetryAfterCause};
 pub use runtime_rpc::RuntimeRpcError;
 
 mod execution_fence;
-mod live_count;
 mod local_artifact;
 pub mod node_api_client;
 mod pool_claims;
@@ -87,7 +86,6 @@ mod slot_headroom;
 mod unscheduled_backlog;
 
 pub use execution_fence::*;
-pub use live_count::*;
 pub use local_artifact::*;
 pub use node_api_client::*;
 pub use pool_claims::*;
@@ -96,6 +94,10 @@ pub use sandbox_state_probe::*;
 pub use slot_headroom::*;
 pub use unscheduled_backlog::*;
 
+pub use pplx_space_sandbox_admission_model::{
+    ActivationAdmissionClass, CountedIds, LiveCountExclusions, LiveSandboxCount,
+    LiveSandboxCountUnknown,
+};
 pub use retry_after::GATEWAY_RETRY_AFTER;
 
 /// `Retry-After` for a request that lost a race for a database lock.

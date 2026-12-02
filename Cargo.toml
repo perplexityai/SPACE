@@ -92,6 +92,7 @@ members = [
     "crates/l20_domain/node/drain",
     "crates/l20_domain/node/mgr/protocol",
     "crates/l20_domain/node/model",
+    "crates/l20_domain/sandbox/admission/model",
     "crates/l20_domain/sandbox/model",
     "crates/l40_api/node/mgr/server",
     "crates/l30_storage/node/registration/store",
@@ -575,6 +576,7 @@ pplx-space-zstd-stream = { path = "crates/l10_foundation/zstd/stream" }
 pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
 pplx-space-redis-limiter = { path = "crates/l10_foundation/redis/limiter" }
+pplx-space-sandbox-admission-model = { path = "crates/l20_domain/sandbox/admission/model" }
 pplx-space-sandbox-admission-store = { path = "crates/l30_storage/sandbox/admission/store" }
 pplx-space-public-api = { path = "crates/l20_domain/public/api" }
 pplx-space-native-files = { path = "crates/l40_api/native/files" }
