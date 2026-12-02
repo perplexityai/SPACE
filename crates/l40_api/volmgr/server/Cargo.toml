@@ -67,6 +67,7 @@ pplx-space-unix-socket-bind = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
 pplx-space-volmgr-store = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
+pplx-space-zstd-stream = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
@@ -79,6 +80,7 @@ pplx-space-common-grpc = { workspace = true }
 pplx-space-common-jobs = { workspace = true }
 pplx-space-cpu-admission = { workspace = true, features = ["test-support"] }
 pplx-space-volmgr-store = { workspace = true, features = ["test-support"] }
+pplx-space-zstd-stream = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-test-env = { workspace = true }

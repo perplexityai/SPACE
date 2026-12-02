@@ -50,6 +50,7 @@ use pplx_space_volmgr_client::{
 use pplx_space_volmgr_store::jobs::{
     Job, JobError, JobExecutor, JobFailureKind, JobFailureReason, JobPriority,
 };
+use pplx_space_zstd_stream::ZSTD_MAGIC;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -75,9 +76,6 @@ use stream_pull_timing::*;
 use stream_writeback::*;
 use transfer_metrics::*;
 pub use writeback_coordinator::*;
-
-// zstd frame magic: first 4 bytes of any zstd-compressed stream.
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 // zstd compression level: 3 gives a good balance of speed vs. ratio for large
 // binary files. Level 1 is ~2× faster with ~10%

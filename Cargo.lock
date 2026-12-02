@@ -10037,6 +10037,7 @@ dependencies = [
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
  "pplx-space-volmgr-store",
+ "pplx-space-zstd-stream",
  "rstest",
  "rusqlite",
  "serde",
@@ -10163,6 +10164,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+ "zstd",
+]
+
+[[package]]
+name = "pplx-space-zstd-stream"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
  "zstd",
 ]
 
