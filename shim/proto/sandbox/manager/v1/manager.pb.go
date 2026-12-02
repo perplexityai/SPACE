@@ -13389,7 +13389,8 @@ func (x *PreviewDrainNodeRequest) GetIncludeOrphanInventory() bool {
 // strict planner reads, a complete diagnostic orphan walk and stable confirmation.
 // An empty present receipt is valid. Older servers omit it; callers must not
 // interpret absence as complete evidence. Sealed nodes refuse with
-// FailedPrecondition. One preview per node; overlapping calls fail with Aborted.
+// FailedPrecondition. One cheap and one full preview per node at a time; another
+// of the same kind fails with Aborted.
 type PreviewDrainNodeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Report        *DrainReport           `protobuf:"bytes,1,opt,name=report,proto3" json:"report,omitempty"`

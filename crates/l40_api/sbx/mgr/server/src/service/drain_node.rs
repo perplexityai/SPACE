@@ -138,8 +138,10 @@
 //! `reason_code` is populated in cheap previews and live reports too; it does
 //! not imply the presence of a full-evidence receipt.
 //! A sealed node refuses it with `FailedPrecondition`, naming the
-//! generation it is sealed under, and one preview runs at a time: another
-//! fails at once with `Aborted` and the same marker as a `DrainNode` call.
+//! generation it is sealed under. One cheap and one full preview run at a
+//! time, each in its own slot, so a full preview's long orphan walk doesn't
+//! refuse a cheap one: another of the same kind fails at once with `Aborted`
+//! and the same marker as a `DrainNode` call.
 
 mod actions;
 mod planner;

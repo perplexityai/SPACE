@@ -194,9 +194,9 @@ impl SandboxManagerService {
         Ok(tombstone)
     }
 
-    /// One preview at a time: another that arrives meanwhile fails at once
-    /// with `Aborted`. Bounded by the drain's call timeout, as a drain call
-    /// is.
+    /// One cheap and one full preview at a time: another of the same kind
+    /// that arrives meanwhile fails at once with `Aborted`. Bounded by the
+    /// drain's call timeout, as a drain call is.
     pub(in crate::service) async fn preview_drain_node(
         &self,
         request: Request<PreviewDrainNodeRequest>,
@@ -232,13 +232,13 @@ impl SandboxManagerService {
                 status
             }
         })?;
-        let _preview = self.drain_actions.enter_preview().map_err(|status| {
-            if include_orphan_inventory {
-                EvidenceError::RecheckRequired.mark(status)
-            } else {
-                status
-            }
-        })?;
+        let _preview = if include_orphan_inventory {
+            self.drain_actions
+                .enter_full_preview()
+                .map_err(|status| EvidenceError::RecheckRequired.mark(status))?
+        } else {
+            self.drain_actions.enter_preview()?
+        };
         let timeout = self.drain_actions.call_timeout;
         // Tagged, so what the drain's scans log during a preview says it came
         // from one.

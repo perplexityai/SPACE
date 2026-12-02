@@ -2220,7 +2220,8 @@ message PreviewDrainNodeRequest { bool include_orphan_inventory = 1; }
 // strict planner reads, a complete diagnostic orphan walk and stable confirmation.
 // An empty present receipt is valid. Older servers omit it; callers must not
 // interpret absence as complete evidence. Sealed nodes refuse with
-// FailedPrecondition. One preview per node; overlapping calls fail with Aborted.
+// FailedPrecondition. One cheap and one full preview per node at a time; another
+// of the same kind fails with Aborted.
 message PreviewDrainNodeResponse {
   DrainReport report = 1;
   DrainPreviewEvidence full_evidence = 2;

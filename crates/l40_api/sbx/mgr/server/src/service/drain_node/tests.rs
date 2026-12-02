@@ -4186,9 +4186,10 @@ async fn a_preview_on_a_sealed_node_is_refused() {
     assert_eq!(report.pending.len(), 1, "{report:?}");
 }
 
-/// One preview at a time: a preview that arrives while another is in
-/// progress fails at once with `Aborted`, and once it ends, the next one
-/// runs. A preview takes no drain call's slot: a drain call meanwhile runs.
+/// One cheap preview at a time: a cheap preview that arrives while another
+/// is in progress fails at once with `Aborted`, and once it ends, the next
+/// one runs. A preview takes no drain call's slot: a drain call meanwhile
+/// runs.
 #[tokio::test]
 async fn a_preview_while_another_is_in_progress_is_aborted() {
     let inventory = orphan_inventory(Default::default());
@@ -4216,6 +4217,79 @@ async fn a_preview_while_another_is_in_progress_is_aborted() {
     assert!(finished(&previewed(
         service.preview_drain_node(preview_request()).await.unwrap()
     )));
+}
+
+/// A full preview holds its own slot through its orphan walk: a cheap
+/// preview meanwhile runs, and a second full preview fails at once with
+/// `Aborted`, marked for a recheck, without reaching node-manager.
+#[tokio::test]
+async fn a_cheap_preview_runs_while_a_full_preview_walks() {
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+    };
+    let walking = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary_async("ListOrphanCandidates", {
+            let walking = std::sync::Arc::clone(&walking);
+            let gate = std::sync::Arc::clone(&gate);
+            move |_: Q| {
+                let walking = std::sync::Arc::clone(&walking);
+                let gate = std::sync::Arc::clone(&gate);
+                async move {
+                    walking.notify_one();
+                    let _open = gate.acquire().await.unwrap();
+                    Ok(P {
+                        complete: true,
+                        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                        ..P::default()
+                    })
+                }
+            }
+        })
+        .serve();
+    let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+    let full = service.preview_drain_node_with_work(
+        full_preview_request(),
+        std::future::ready(work_of(&service)),
+        std::future::ready(Ok(None)),
+    );
+    let during = async {
+        walking.notified().await;
+        assert!(finished(&previewed(
+            service.preview_drain_node(preview_request()).await.unwrap()
+        )));
+        let refused = service
+            .preview_drain_node_with_work(
+                full_preview_request(),
+                std::future::ready(work_of(&service)),
+                std::future::ready(Ok(None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Aborted, "{refused:?}");
+        assert!(
+            refused.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused
+                .metadata()
+                .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            "recheck_required"
+        );
+        // The first full preview is still on its first page.
+        assert_eq!(inventory.calls().len(), 1);
+        gate.add_permits(1);
+    };
+    let (full, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(full, during)
+    })
+    .await
+    .expect("the gated walk ends once its gate opens");
+    assert!(full.unwrap().into_inner().full_evidence.is_some());
+    assert_eq!(inventory.calls().len(), 1);
 }
 
 /// What a preview must leave as it found it on one row: its lifecycle, when
@@ -5220,7 +5294,7 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
             .unwrap(),
         "node_read_failed"
     );
-    let _busy = service.drain_actions.enter_preview().unwrap();
+    let _busy = service.drain_actions.enter_full_preview().unwrap();
     let error = service
         .preview_drain_node_with_work(
             full_preview_request(),
