@@ -24,7 +24,7 @@ pub(crate) fn attached_prefix_conflict(id: &str, uri: &str) -> String {
 }
 
 /// Whether deleting the location's S3 prefix could remove another attached
-/// location. The caller holds the source lifecycle and live location locks.
+/// location. This reads current references; it does not fence new attachments.
 pub async fn has_attached_prefix_conflict(
     executor: impl Executor<'_>,
     location_id: Uuid,

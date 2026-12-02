@@ -2227,10 +2227,9 @@ async fn archive_cleanup_conflict_case() -> TestResult {
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    // The older cleanups sort first: one destination id is already taken, one
-    // destination sets its own storage endpoint and one sets path-style
-    // addressing.
-    let [conflict, endpoint, path_style, later] = std::array::from_fn(|_| Uuid::now_v7());
+    // The older cleanups sort first. The last destination can be handed off.
+    let [conflict, endpoint, path_style, nested, alias, later] =
+        std::array::from_fn(|_| Uuid::now_v7());
     let sandbox = SandboxId::new();
     seed_sandbox(
         &db.pool,
@@ -2245,10 +2244,15 @@ async fn archive_cleanup_conflict_case() -> TestResult {
         "s3://example-snapshots/tenant?region=us-east-1&endpoint=http://object-store.example:9000&path_style=false",
     )?;
     let path = StorageUri::parse("s3://example-snapshots/tenant?region=us-east-1&path_style=true")?;
+    let destination = |id: Uuid, base: &StorageUri| {
+        base.cold_snapshot_destination(&id.to_string(), &sandbox.to_string(), &id.to_string())
+    };
     for (id, base) in [
         (conflict, &base),
         (endpoint, &custom),
         (path_style, &path),
+        (nested, &base),
+        (alias, &base),
         (later, &base),
     ] {
         sqlx::query(sql!(
@@ -2260,29 +2264,35 @@ async fn archive_cleanup_conflict_case() -> TestResult {
         ))
         .bind(id)
         .bind(SEED_ORG_ID)
-        .bind(
-            base.cold_snapshot_destination(&id.to_string(), &sandbox.to_string(), &id.to_string())
-                .to_string(),
-        )
+        .bind(destination(id, base).to_string())
         .bind(f64::from(STORAGE_SESSION_TTL_SECONDS) + 1.0)
         .execute(&db.pool)
         .await?;
     }
-    sqlx::query(sql!(
-        "WITH snapshot AS (
-             INSERT INTO snapshots (id, sandbox_id, type, state, org_id, timestamp)
-             VALUES ($1, $2, 'full', 'ready', $3, NOW()) RETURNING id
-         )
-         INSERT INTO snapshot_storage_locations
-             (id, snapshot_id, storage_connection_string, org_id)
-         SELECT id, id, 's3://example-snapshots/elsewhere', $3 FROM snapshot"
-    ))
-    .bind(conflict)
-    .bind(sandbox)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
-    for _ in 0..4 {
+    let mut descendant = destination(nested, &base);
+    descendant.key_prefix.push_str("/attached");
+    for (id, uri) in [
+        (conflict, "s3://example-snapshots/elsewhere".to_owned()),
+        (Uuid::now_v7(), descendant.to_string()),
+        (Uuid::now_v7(), destination(alias, &base).to_string()),
+    ] {
+        sqlx::query(sql!(
+            "WITH snapshot AS (
+                 INSERT INTO snapshots (id, sandbox_id, type, state, org_id, timestamp)
+                 VALUES ($1, $2, 'full', 'ready', $3, NOW()) RETURNING id
+             )
+             INSERT INTO snapshot_storage_locations
+                 (id, snapshot_id, storage_connection_string, org_id)
+             SELECT id, id, $4, $3 FROM snapshot"
+        ))
+        .bind(id)
+        .bind(sandbox)
+        .bind(SEED_ORG_ID)
+        .bind(uri)
+        .execute(&db.pool)
+        .await?;
+    }
+    for _ in 0..6 {
         store
             .gc_expired(PublicOperationGcRequest {
                 max_records: 1,
@@ -2297,7 +2307,7 @@ async fn archive_cleanup_conflict_case() -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(adopted, vec![later]);
-    for id in [conflict, endpoint, path_style] {
+    for id in [conflict, endpoint, path_style, nested, alias] {
         let (pending, deferred): (bool, bool) = sqlx::query_as(sql!(
             "SELECT payload_json ? 'destination_uri', gc_after > NOW()
                FROM public_operations WHERE operation_id = $1"

@@ -17,7 +17,7 @@ use pplx_space_public_operation_store as operation_store;
 use pplx_space_public_operation_store::operations::{ClaimedPublicOperationRow, JoinableOperation};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
-use pplx_space_snapshot_store::orphan_locations;
+use pplx_space_snapshot_store::{orphan_locations, storage_location::has_attached_prefix_conflict};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -2799,6 +2799,11 @@ async fn gc_expired(
             Err(_) => Some("destination is malformed"),
             Ok(parsed) if parsed.endpoint.is_some() => Some("destination sets an endpoint"),
             Ok(parsed) if parsed.path_style => Some("destination sets path-style addressing"),
+            // Reads current references only; the destination prefix must still be
+            // owned by the operation.
+            Ok(_) if has_attached_prefix_conflict(&mut tx, id, &uri).await? => {
+                Some("an attached location shares the destination prefix")
+            }
             Ok(_) => None,
         };
         if let Some(reason) = unsupported {
