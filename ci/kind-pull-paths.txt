@@ -113,6 +113,8 @@ crates/l20_domain/spaced/**
 crates/l40_api/spaced/client/**
 crates/l40_api/spaced/guest/client/**
 crates/l40_api/spaced/guest/execution/**
+crates/l40_api/spaced/guest/file/watch/**
+crates/l40_api/spaced/guest/rpc/status/**
 crates/l40_api/spaced/guest/server/**
 crates/l40_api/spaced/host/client/**
 crates/l40_api/spaced/host/server/**

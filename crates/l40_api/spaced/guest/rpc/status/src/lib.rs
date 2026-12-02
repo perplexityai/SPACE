@@ -1,6 +1,17 @@
+//! gRPC statuses that the guest's execution service and its file watcher
+//! share: the errno-to-status mapping for I/O errors, and the marker for an
+//! admission refusal.
+
+use std::time::Duration;
+
 use tonic::Status;
 
-pub(crate) fn map_io_error(error: std::io::Error) -> Status {
+/// Mark an admission refusal before any execution work started.
+pub fn refused(status: Status) -> Status {
+    pplx_space_common_grpc::refused_before_start(status, Duration::from_secs(1))
+}
+
+pub fn map_io_error(error: std::io::Error) -> Status {
     if let Some(raw) = error.raw_os_error() {
         match raw {
             libc::ENOENT => return Status::not_found(error.to_string()),

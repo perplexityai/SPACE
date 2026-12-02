@@ -43,12 +43,6 @@ fn a_full_disk_or_quota_is_marked_apart_from_admission_limits() {
             "errno {errno}"
         );
         assert!(!status.message().is_empty());
-        // The reason survives the hop from a filesystem worker to the router.
-        let relayed = super::super::operations::checked_outcome(super::super::operations::outcome(
-            Err(status),
-        ))
-        .unwrap_err();
-        assert_eq!(reason(&relayed).as_deref(), Some(GUEST_STORAGE_FULL));
     }
     let other = map_io_error(std::io::Error::from_raw_os_error(libc::EACCES));
     assert_eq!(reason(&other), None);

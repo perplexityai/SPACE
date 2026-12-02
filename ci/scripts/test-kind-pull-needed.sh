@@ -67,6 +67,9 @@ assert_needed true crates/l40_api/spaced/client/src/retry_policy.rs
 assert_needed true crates/l20_domain/spaced/protocol/src/lib.rs
 # So does the guest's O_DIRECT upload writer, outside the spaced paths.
 assert_needed true crates/l10_foundation/upload/writer/src/lib.rs
+# And the guest's file watcher and its shared RPC statuses, beside guest execution.
+assert_needed true crates/l40_api/spaced/guest/file/watch/src/lib.rs
+assert_needed true crates/l40_api/spaced/guest/rpc/status/src/lib.rs
 assert_needed false crates/l40_api/internal/api/server/src/template_x/nested.rs
 assert_needed false shim/telemetry/nested.go
 assert_needed false scripts/tests/smoke-kind-x/nested.sh

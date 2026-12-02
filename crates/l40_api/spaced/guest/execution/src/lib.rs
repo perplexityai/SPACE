@@ -119,7 +119,4 @@ pub fn filesystem_worker_requested() -> bool {
     }
 }
 
-/// Mark an admission refusal before any execution work started.
-pub(crate) fn refused(status: Status) -> Status {
-    pplx_space_common_grpc::refused_before_start(status, Duration::from_secs(1))
-}
+pub(crate) use pplx_space_spaced_guest_rpc_status::refused;

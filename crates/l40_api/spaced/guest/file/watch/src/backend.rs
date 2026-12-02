@@ -12,7 +12,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
-use crate::filesystem::map_io_error;
+use pplx_space_spaced_guest_rpc_status::map_io_error;
 
 use super::event::WatchEvent;
 use super::filter::WatchFilter;

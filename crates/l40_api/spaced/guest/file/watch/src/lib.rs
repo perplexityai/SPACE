@@ -1,4 +1,9 @@
+//! Recursive file watching for the guest's filesystem service: streaming and
+//! pull watchers over a `notify` backend, glob filters, and a ledger of
+//! modified files.
+
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,16 +16,16 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
-use super::metadata::path_to_string;
 use backend::{NotifyTaskConfig, RegisteredWatch, spawn_notify_task};
 use event::{WatchEvent, WatchPathEncoding};
-pub(super) use filter::parse_watch_globs;
+pub use filter::parse_watch_globs;
 use filter::{WatchFilter, WatchFilterConfig};
 use ledger::Ledger;
 use paths::{
     consumer_accepts_event, default_ledger_roots, normalize_ledger_roots, normalize_watch_root,
     plan_watch_registration,
 };
+use pplx_space_spaced_guest_rpc_status::refused;
 use state::{
     DirectoryAdjustment, LedgerState, WatchConsumer, WatchConsumerRef, WatchManagerState,
     WatchRoot, WatchRootGeneration, WatchRootKey, active_consumer_count, adjust_directories_locked,
@@ -37,8 +42,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(super) type WatchStream =
-    std::pin::Pin<Box<dyn Stream<Item = Result<FileEvent, Status>> + Send>>;
+pub type WatchStream = std::pin::Pin<Box<dyn Stream<Item = Result<FileEvent, Status>> + Send>>;
 
 const MAX_ACTIVE_WATCHER_CONSUMERS: usize = 64;
 const MAX_LEDGER_ROOTS: usize = 8;
@@ -58,17 +62,23 @@ const PULL_WATCHER_TTL: Duration = Duration::from_secs(10 * 60);
 const PULL_WATCHER_REAPER_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_WINDOW_MS: u64 = 60_000;
 
-pub(super) struct QueuedFileEvent {
+pub(crate) struct QueuedFileEvent {
     event: FileEvent,
     _bytes: tokio::sync::OwnedSemaphorePermit,
 }
 
-pub(super) async fn normalize_watch_root_string(path: &GuestPath) -> Result<String, Status> {
+pub async fn normalize_watch_root_string(path: &GuestPath) -> Result<String, Status> {
     path_to_string(&normalize_watch_root(path).await?)
 }
 
+fn path_to_string(path: &Path) -> Result<String, Status> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| Status::invalid_argument("path is not valid UTF-8"))
+}
+
 #[derive(Clone)]
-pub(crate) struct WatchManager {
+pub struct WatchManager {
     inner: Arc<Mutex<WatchManagerState>>,
     shutdown: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
@@ -76,7 +86,7 @@ pub(crate) struct WatchManager {
 }
 
 impl WatchManager {
-    pub(super) fn new(shutdown: CancellationToken) -> Self {
+    pub fn new(shutdown: CancellationToken) -> Self {
         Self {
             inner: Arc::default(),
             shutdown: shutdown.child_token(),
@@ -85,7 +95,9 @@ impl WatchManager {
         }
     }
 
-    pub(super) async fn shutdown(&self) {
+    /// Ends every watch and the modified-files ledger, then waits for the
+    /// manager's tasks. Watches registered afterwards are refused.
+    pub async fn shutdown(&self) {
         self.shutdown.cancel();
         {
             let mut state = self.inner.lock().await;
@@ -98,7 +110,7 @@ impl WatchManager {
         self.tasks.wait().await;
     }
 
-    pub(super) async fn watch_stream(
+    pub async fn watch_stream(
         &self,
         path: GuestPath,
         recursive: bool,
@@ -151,7 +163,7 @@ impl WatchManager {
         }))
     }
 
-    pub(super) async fn create_watcher(
+    pub async fn create_watcher(
         &self,
         root: GuestPath,
         recursive: bool,
@@ -193,10 +205,7 @@ impl WatchManager {
         Ok((format!("w{consumer_id}"), normalized_root))
     }
 
-    pub(super) async fn get_watcher_events(
-        &self,
-        watcher_id: &str,
-    ) -> Result<Vec<FileEvent>, Status> {
+    pub async fn get_watcher_events(&self, watcher_id: &str) -> Result<Vec<FileEvent>, Status> {
         let mut state = self.inner.lock().await;
         let reference = state
             .pull_watchers
@@ -253,7 +262,7 @@ impl WatchManager {
         result
     }
 
-    pub(super) async fn remove_watcher(&self, watcher_id: &str) -> Result<(), Status> {
+    pub async fn remove_watcher(&self, watcher_id: &str) -> Result<(), Status> {
         let mut state = self.inner.lock().await;
         let reference = state
             .pull_watchers
@@ -266,7 +275,7 @@ impl WatchManager {
         Ok(())
     }
 
-    pub(super) async fn enable_file_changes(
+    pub async fn enable_file_changes(
         &self,
         roots: Vec<GuestPath>,
         include_globs: Vec<RelativeGlobPattern>,
@@ -379,7 +388,7 @@ impl WatchManager {
         Ok(observed_since_unix_ms)
     }
 
-    pub(super) async fn disable_file_changes(&self) {
+    pub async fn disable_file_changes(&self) {
         let mut state = self.inner.lock().await;
         // Fence both pending setup and event classification from the old session.
         state.ledger_generation += 1;
@@ -396,7 +405,7 @@ impl WatchManager {
         }
     }
 
-    pub(super) async fn get_modified_files(
+    pub async fn get_modified_files(
         &self,
         request: GetModifiedFilesRequest,
     ) -> Result<GetModifiedFilesResponse, Status> {
@@ -971,7 +980,7 @@ fn now_unix_ms() -> Result<u64, Status> {
     )?)
 }
 
-pub(super) fn unix_ms_to_timestamp(unix_ms: u64) -> prost_types::Timestamp {
+pub fn unix_ms_to_timestamp(unix_ms: u64) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: (unix_ms / 1_000) as i64,
         nanos: ((unix_ms % 1_000) * 1_000_000) as i32,

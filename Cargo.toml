@@ -36,6 +36,8 @@ members = [
     "crates/test_support/mock/branching/key/provider/svc",
     "crates/l10_foundation/spaced/build",
     "crates/l40_api/spaced/guest/execution",
+    "crates/l40_api/spaced/guest/file/watch",
+    "crates/l40_api/spaced/guest/rpc/status",
     "crates/l20_domain/spaced/guest/protocol",
     "crates/l20_domain/spaced/protocol",
     "crates/l20_domain/spaced/update",
@@ -597,6 +599,8 @@ pplx-space-systemd-watchdog = { path = "crates/l10_foundation/systemd/watchdog" 
 pplx-space-spaced-build = { path = "crates/l10_foundation/spaced/build" }
 pplx-space-spaced-guest-protocol = { path = "crates/l20_domain/spaced/guest/protocol" }
 pplx-space-spaced-guest-execution = { path = "crates/l40_api/spaced/guest/execution" }
+pplx-space-spaced-guest-file-watch = { path = "crates/l40_api/spaced/guest/file/watch" }
+pplx-space-spaced-guest-rpc-status = { path = "crates/l40_api/spaced/guest/rpc/status" }
 pplx-space-spaced-protocol = { path = "crates/l20_domain/spaced/protocol" }
 pplx-space-spaced-update = { path = "crates/l20_domain/spaced/update" }
 pplx-space-spaced-guest-update = { path = "crates/l40_api/spaced/guest/update" }
