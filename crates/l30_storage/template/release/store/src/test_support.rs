@@ -1,6 +1,7 @@
 //! An in-memory [`ReleaseObjects`], for this crate's tests and the crates
-//! that drive twins. Compiled for this crate's tests and behind the
-//! `test-support` feature; enable it only from `[dev-dependencies]`.
+//! that drive twins, and release seeding for other crates' tests. Compiled
+//! for this crate's tests and behind the `test-support` feature; enable it
+//! only from `[dev-dependencies]`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -8,6 +9,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pplx_space_execution_spec::EnvironmentReference;
+use sqlx::PgPool;
 
 use crate::{ObjectAccessError, ReleaseObjects, TwinMetadataTarget};
 
@@ -108,4 +110,19 @@ impl ReleaseObjects for MemoryReleaseObjects {
         self.put(target.bucket(), &key, document);
         Ok(())
     }
+}
+
+/// Register a Firecracker release of `template` at `hash`, with no execution
+/// metadata, owned as the template is, and return its id.
+pub async fn insert_release(
+    pool: &PgPool,
+    template: &str,
+    hash: &str,
+) -> Result<uuid::Uuid, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = pool.begin().await?;
+    let release = crate::registration::insert_release(&mut *tx, template, "fc", hash, None, None)
+        .await?
+        .ok_or_else(|| format!("{template} has no template row or already has {hash}"))?;
+    tx.commit().await?;
+    Ok(release.id)
 }
