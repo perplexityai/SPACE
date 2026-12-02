@@ -51,6 +51,7 @@ use crate::rootfs_dmcrypt::{
 };
 
 use crate::device_backing::{self, Backing, DIRECT_IO_BLOCK_BYTES, LoopDevice};
+use crate::device_prepare_timing::{Kind, Mode, PrepareTimings, Step};
 
 mod busy_holders;
 #[cfg(any(target_os = "linux", test))]
@@ -756,6 +757,8 @@ pub struct PrepareParams<'a> {
     /// `true` to format a fresh volume (recreate + LUKS-format + mkfs.btrfs);
     /// `false` to open + mount an already-formatted `backing_path`.
     pub fresh: bool,
+    /// Step timings for this prepare (see [`crate::device_prepare_timing`]).
+    pub timings: &'a PrepareTimings,
 }
 
 /// Format (or open) and mount an encrypted volume, returning its mount
@@ -772,6 +775,7 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
         size_bytes,
         dek,
         fresh,
+        timings,
     } = params;
 
     if size_bytes == 0 {
@@ -793,12 +797,23 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
     // Idempotent re-entry, keyed on device identity (not path spelling).
     // Ordered before the restore staging so a retried prepare can never
     // overwrite the backing file under a live volume.
-    if is_mounted(&mount_dir).await? {
-        let identity = mapper_identity(&mapper).await;
-        let mount_num = mount_device_numbers_of(&mount_dir).await?;
+    let live = timings
+        .time(Step::LiveProbe, async {
+            if !is_mounted(&mount_dir).await? {
+                return Ok(None);
+            }
+            let identity = mapper_identity(&mapper).await;
+            let mount_num = mount_device_numbers_of(&mount_dir).await?;
+            Ok::<_, DmCryptError>(Some((identity, mount_num)))
+        })
+        .await?;
+    if let Some((identity, mount_num)) = live {
         match idempotent_arm(&identity, mount_num) {
             // Accept ONLY on positive proof the mount is present and ours.
-            IdempotentArm::Accept => return Ok(PreparedEncryptedVolume { mount_dir }),
+            IdempotentArm::Accept => {
+                timings.set_kind(Kind::Reuse);
+                return Ok(PreparedEncryptedVolume { mount_dir });
+            }
             // Unknown (probe error, or the mount vanished mid-check): never
             // accept an unverified mount, never destroy — fail retryably.
             IdempotentArm::Retry => {
@@ -814,7 +829,9 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
             // before the fresh build. Peel every layer: the visible mount can
             // shadow an older stale mount at the same path.
             IdempotentArm::Rebuild => {
-                unmount_all_at_path(&mount_dir).await?;
+                timings
+                    .time(Step::StaleUnmount, unmount_all_at_path(&mount_dir))
+                    .await?;
             }
         }
     }
@@ -825,15 +842,26 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
     // re-mount it instead of attempting a second `cryptsetup open`. Never use
     // this recovery for a fresh format or while a restore source still needs
     // staging; either case could overwrite a live volume.
-    match mapper_identity(&mapper).await {
+    let identity = {
+        let step = timings.step(Step::MapperProbe);
+        let identity = mapper_identity(&mapper).await;
+        step.succeeded();
+        identity
+    };
+    match identity {
         MapperIdentity::Present(_) => {
             let path = backing_path.clone();
-            let backing = device_backing::blocking(move || Backing::open(&path, false)).await?;
-            let reconciled =
-                reconcile_stale_mapper(&mapper, backing.as_ref().map(|b| &b.file)).await?;
+            let reconciled = timings
+                .time(Step::StaleMapperReconcile, async {
+                    let backing =
+                        device_backing::blocking(move || Backing::open(&path, false)).await?;
+                    reconcile_stale_mapper(&mapper, backing.as_ref().map(|b| &b.file)).await
+                })
+                .await?;
             if !reconciled {
                 if !fresh && restore_source.is_none() {
-                    mount_mapper(&mapper, &mount_dir).await?;
+                    timings.set_kind(Kind::Reuse);
+                    mount_mapper(&mapper, &mount_dir, timings).await?;
                     return Ok(PreparedEncryptedVolume { mount_dir });
                 }
                 return Err(DmCryptError::Command {
@@ -857,8 +885,14 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
         ));
         let source = source.clone();
         let staged_backing = backing_path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::contained_copy::stage_file_contained(&root, &source, &staged_backing)
+        timings.set_kind(Kind::Restore);
+        crate::device_prepare_timing::time_stage(timings, move |stage| {
+            crate::contained_copy::stage_file_contained_timed(
+                &root,
+                &source,
+                &staged_backing,
+                stage,
+            )
         })
         .await
         // A JoinError is a panic in the staging task — a server fault, not a
@@ -868,25 +902,33 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedEncryptedVolum
             cmd: "restore staging task".to_string(),
             source: std::io::Error::other(error),
         })?
-        .map_err(|error| match error {
-            e @ crate::contained_copy::ContainedCopyError::Escape { .. } => {
-                DmCryptError::InvalidParams(e.to_string())
-            }
-            crate::contained_copy::ContainedCopyError::Io { op, path, source } => {
-                DmCryptError::Io {
-                    cmd: format!("{op} {}", path.display()),
-                    source,
-                }
-            }
-        })?;
+        .map_err(crate::rootfs_dmcrypt::stage_error)?;
     }
 
-    verify_kernel_support().await?;
+    timings
+        .time(Step::KernelSupport, verify_kernel_support())
+        .await?;
+    timings.set_kind_if_unset(if fresh { Kind::Fresh } else { Kind::Reopen });
 
-    match build_volume(&mapper, &backing_path, &mount_dir, size_bytes, dek, fresh).await {
+    match build_volume(
+        &mapper,
+        &backing_path,
+        &mount_dir,
+        size_bytes,
+        dek,
+        fresh,
+        timings,
+    )
+    .await
+    {
         Ok(()) => Ok(PreparedEncryptedVolume { mount_dir }),
         Err(e) => {
-            let _ = release(&sandbox_id, &volume_name, &backing_path, &mount_dir).await;
+            let _ = timings
+                .time(
+                    Step::Unwind,
+                    release(&sandbox_id, &volume_name, &backing_path, &mount_dir),
+                )
+                .await;
             Err(e)
         }
     }
@@ -901,38 +943,77 @@ async fn build_volume(
     size_bytes: u64,
     dek: &[u8],
     fresh: bool,
+    timings: &PrepareTimings,
 ) -> Result<(), DmCryptError> {
     let path = backing_path.to_owned();
-    let (backing, loop_device) = device_backing::blocking(move || {
-        let backing = if fresh {
-            let backing = Backing::replace(&path)?;
-            backing.resize(volume_backing_size_bytes(size_bytes))?;
-            backing
-        } else {
-            Backing::require(Backing::open(&path, true)?)?
-        };
-        let device = if backing_supports_direct_io(backing.file.metadata()?.len()) {
-            LoopDevice::attach_direct(&backing, false)?
-        } else {
-            LoopDevice::attach(&backing, false)?
-        };
-        Ok((backing, device))
-    })
-    .await?;
+    let backing = timings
+        .time(
+            Step::BackingOpen,
+            device_backing::blocking(move || {
+                Ok(if fresh {
+                    let backing = Backing::replace(&path)?;
+                    backing.resize(volume_backing_size_bytes(size_bytes))?;
+                    backing
+                } else {
+                    Backing::require(Backing::open(&path, true)?)?
+                })
+            }),
+        )
+        .await?;
+    // Tag the mode actually chosen: a backing whose length is not a whole
+    // number of direct-I/O blocks falls back to buffered I/O.
+    let (backing, loop_device) = {
+        let mut step = timings.step(Step::LoopAttach);
+        let attached = device_backing::blocking(move || {
+            let direct = backing_supports_direct_io(backing.file.metadata()?.len());
+            let device = if direct {
+                LoopDevice::attach_direct(&backing, false)?
+            } else {
+                LoopDevice::attach(&backing, false)?
+            };
+            Ok((backing, device, direct))
+        })
+        .await;
+        if let Ok((_, _, direct)) = &attached {
+            step.set_mode(if *direct {
+                Mode::Direct
+            } else {
+                Mode::Buffered
+            });
+        }
+        step.finish(attached)
+            .map(|(backing, device, _)| (backing, device))?
+    };
     let loop_path = loop_device.path().to_string_lossy();
     if fresh {
-        run_with_stdin("cryptsetup", &luks_format_args(&loop_path), dek).await?;
+        timings
+            .time(
+                Step::LuksFormat,
+                run_with_stdin("cryptsetup", &luks_format_args(&loop_path), dek),
+            )
+            .await?;
     }
 
     let mapper_dev = format!("/dev/mapper/{mapper}");
     let open_args = ["open", "--key-file=-", loop_path.as_ref(), mapper];
-    if let Err(error) = run_with_stdin("cryptsetup", &open_args, dek).await {
+    if let Err(error) = timings
+        .time(
+            Step::LuksOpen,
+            run_with_stdin("cryptsetup", &open_args, dek),
+        )
+        .await
+    {
         // A deadline-cancelled capture leaves its mapping (and mounts) behind;
         // reconcile confirmed debris and retry once, else propagate.
         let reconciled = if matches!(
             &error, DmCryptError::Command { stderr, .. } if stderr.contains("already exists")
         ) {
-            reconcile_stale_mapper(mapper, Some(&backing.file)).await?
+            timings
+                .time(
+                    Step::LuksOpenReconcile,
+                    reconcile_stale_mapper(mapper, Some(&backing.file)),
+                )
+                .await?
         } else {
             false
         };
@@ -943,14 +1024,21 @@ async fn build_volume(
                 explain_leaked_mapping(mapper, error).await
             });
         }
-        run_with_stdin("cryptsetup", &open_args, dek).await?;
+        timings
+            .time(
+                Step::LuksOpenRetry,
+                run_with_stdin("cryptsetup", &open_args, dek),
+            )
+            .await?;
     }
 
     if fresh {
-        run("mkfs.btrfs", &["-q", &mapper_dev]).await?;
+        timings
+            .time(Step::Mkfs, run("mkfs.btrfs", &["-q", &mapper_dev]))
+            .await?;
     }
 
-    mount_mapper(mapper, mount_dir).await
+    mount_mapper(mapper, mount_dir, timings).await
 }
 
 /// `mount -o remount,ro` the filesystem mounted at `point`, and confirm its
@@ -1038,18 +1126,32 @@ async fn explain_leaked_mapping(mapper: &str, error: DmCryptError) -> DmCryptErr
     }
 }
 
-async fn mount_mapper(mapper: &str, mount_dir: &Path) -> Result<(), DmCryptError> {
+async fn mount_mapper(
+    mapper: &str,
+    mount_dir: &Path,
+    timings: &PrepareTimings,
+) -> Result<(), DmCryptError> {
     let mapper_dev = format!("/dev/mapper/{mapper}");
     let target = mount_dir.to_owned();
-    device_backing::blocking(move || device_backing::mount(Path::new(&mapper_dev), &target))
+    timings
+        .time(
+            Step::Mount,
+            device_backing::blocking(move || {
+                device_backing::mount(Path::new(&mapper_dev), &target)
+            }),
+        )
         .await?;
     // A cache peer may have renamed the parent after it was pinned. Do not
     // hand back a path which no longer names this newly mounted filesystem.
-    if idempotent_arm(
-        &mapper_identity(mapper).await,
-        mount_device_numbers_of(mount_dir).await?,
-    ) != IdempotentArm::Accept
-    {
+    let arm = timings
+        .time(Step::MountVerify, async {
+            Ok::<_, DmCryptError>(idempotent_arm(
+                &mapper_identity(mapper).await,
+                mount_device_numbers_of(mount_dir).await?,
+            ))
+        })
+        .await?;
+    if arm != IdempotentArm::Accept {
         return Err(DmCryptError::InvalidParams(
             "mounted volume moved before publication".into(),
         ));

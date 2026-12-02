@@ -372,3 +372,54 @@ fn a_disk_file_copy_refuses_an_empty_source_and_keeps_the_destination() {
     stage_file_contained(&root, &empty, &out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"");
 }
+
+#[test]
+fn timed_staging_reports_every_phase_and_matches_untimed_result() {
+    let (_tmp, root) = setup();
+    let src = root.join("snapshot").join("snapshot.luks");
+    let dst = root.join("instance").join("snapshot.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+    std::fs::write(&dst, b"stale-and-longer-content").unwrap();
+
+    let mut timings = StageTimings::default();
+    stage_disk_file_contained_timed(&root, &src, &dst, &mut timings).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+    assert!(timings.succeeded);
+    assert!(timings.copy.is_some(), "{timings:?}");
+    assert!(timings.fsync.is_some(), "{timings:?}");
+    assert!(timings.rename.is_some(), "{timings:?}");
+    assert!(
+        timings.old_inode_release.is_some(),
+        "replacing an existing file must time the old inode's release: {timings:?}"
+    );
+}
+
+#[test]
+fn timed_staging_without_a_previous_file_skips_old_inode_release() {
+    let (_tmp, root) = setup();
+    let src = root.join("snapshot").join("snapshot.luks");
+    let dst = root.join("instance").join("snapshot.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+
+    let mut timings = StageTimings::default();
+    stage_file_contained_timed(&root, &src, &dst, &mut timings).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+    assert!(timings.succeeded);
+    assert!(timings.rename.is_some(), "{timings:?}");
+    assert_eq!(timings.old_inode_release, None, "{timings:?}");
+    assert_eq!(timings.replaced_extents, None, "{timings:?}");
+}
+
+#[test]
+fn timed_staging_leaves_later_phases_unset_on_failure() {
+    let (_tmp, root) = setup();
+    let src = root.join("snapshot").join("empty.luks");
+    let dst = root.join("instance").join("empty.luks");
+    std::fs::write(&src, b"").unwrap();
+
+    let mut timings = StageTimings::default();
+    stage_disk_file_contained_timed(&root, &src, &dst, &mut timings).unwrap_err();
+    assert!(!timings.succeeded);
+    assert_eq!(timings.rename, None, "{timings:?}");
+    assert!(!dst.exists());
+}

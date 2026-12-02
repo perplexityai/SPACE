@@ -70,6 +70,7 @@ use crate::host_command::Command;
 use std::path::{Path, PathBuf};
 
 use crate::device_backing::{self, Backing, LoopDevice};
+use crate::device_prepare_timing::{Kind, Mode, PrepareTimings, Step};
 use pplx_space_sandbox_model::SandboxId;
 
 pub(crate) mod fork;
@@ -505,6 +506,8 @@ pub struct PrepareParams<'a> {
     /// `Zeroizing` buffer; this module only borrows it and feeds it to
     /// cryptsetup over stdin.
     pub dek: &'a [u8],
+    /// Step timings for this prepare (see [`crate::device_prepare_timing`]).
+    pub timings: &'a PrepareTimings,
 }
 
 /// Bring up the encrypted rootfs device stack and return the composite mapper
@@ -519,6 +522,7 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryp
         restore_cow_source,
         rootfs_size_bytes,
         dek,
+        timings,
     } = params;
 
     // rootfs_size_bytes is an optional cross-check now — the COW is sized
@@ -535,12 +539,16 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryp
     }
     let (origin, origin_bytes) = {
         let path = origin_path.clone();
-        device_backing::blocking(move || {
-            let origin = Backing::require(Backing::open(&path, false)?)?;
-            let size = origin.file.metadata()?.len();
-            Ok((origin, size))
-        })
-        .await?
+        timings
+            .time(
+                Step::OriginOpen,
+                device_backing::blocking(move || {
+                    let origin = Backing::require(Backing::open(&path, false)?)?;
+                    let size = origin.file.metadata()?.len();
+                    Ok((origin, size))
+                }),
+            )
+            .await?
     };
     pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(origin_bytes)
         .map_err(|error| DmCryptError::InvalidParams(error.to_string()))?;
@@ -548,23 +556,46 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryp
     let composite = composite_name(&sandbox_id);
     let mapper_path = PathBuf::from(format!("/dev/mapper/{composite}"));
 
-    verify_kernel_support().await?;
+    timings
+        .time(Step::KernelSupport, verify_kernel_support())
+        .await?;
 
     // A live stack wins before staging or creating any backing file.
-    if dm_exists(&composite).await? {
-        return reuse_live_composite(&composite, origin, mapper_path).await;
+    if timings.time(Step::LiveProbe, dm_exists(&composite)).await? {
+        timings.set_kind(Kind::Reuse);
+        return timings
+            .time(
+                Step::LiveReuse,
+                reuse_live_composite(&composite, origin, mapper_path),
+            )
+            .await;
     }
     if let Some(source) = &restore_cow_source {
-        stage_restore_cow(&sandbox_id, source, &cow_path).await?;
+        timings.set_kind_if_unset(Kind::Restore);
+        stage_restore_cow(&sandbox_id, source, &cow_path, timings).await?;
     }
     // Remove only the partial stack, preserving any committed COW bytes.
-    release(&sandbox_id, &origin_path).await?;
+    timings
+        .time(Step::StaleRelease, release(&sandbox_id, &origin_path))
+        .await?;
     // Run the fallible build; on any error unwind whatever we created.
-    match build_stack(&sandbox_id, origin, cow_path, rootfs_size_bytes, dek).await {
+    match build_stack(
+        &sandbox_id,
+        origin,
+        cow_path,
+        rootfs_size_bytes,
+        dek,
+        timings,
+    )
+    .await
+    {
         Ok(()) => Ok(PreparedRootfs { mapper_path }),
         Err(e) => {
             // Best-effort unwind; surface the original error, not the cleanup's.
-            if let Err(cleanup) = release(&sandbox_id, &origin_path).await {
+            if let Err(cleanup) = timings
+                .time(Step::Unwind, release(&sandbox_id, &origin_path))
+                .await
+            {
                 tracing::warn!(%sandbox_id, %cleanup, "encrypted rootfs unwind failed; retaining backing files for repair");
             }
             Err(e)
@@ -612,16 +643,17 @@ async fn stage_restore_cow(
     sandbox_id: &SandboxId,
     source: &Path,
     cow_path: &Path,
+    timings: &PrepareTimings,
 ) -> Result<(), DmCryptError> {
     let root = PathBuf::from(pplx_space_host_layout::paths::sandbox_cache_dir(
         &sandbox_id.to_string(),
     ));
     let source = source.to_path_buf();
     let cow_path = cow_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::device_prepare_timing::time_stage(timings, move |stage| {
         // An encrypted COW is never empty: an empty one would replace the
         // instance's COW, whatever it holds, with one that has no LUKS header.
-        crate::contained_copy::stage_disk_file_contained(&root, &source, &cow_path)
+        crate::contained_copy::stage_disk_file_contained_timed(&root, &source, &cow_path, stage)
     })
     .await
     // A JoinError is a staging-task panic — a server fault, so map it to an
@@ -631,7 +663,13 @@ async fn stage_restore_cow(
         source: std::io::Error::other(error),
     })?
     .map(drop)
-    .map_err(|error| match error {
+    .map_err(stage_error)
+}
+
+/// Map a contained-copy failure onto the device-layer error taxonomy: a
+/// containment escape is the caller's mistake, the rest is I/O.
+pub(crate) fn stage_error(error: crate::contained_copy::ContainedCopyError) -> DmCryptError {
+    match error {
         e @ crate::contained_copy::ContainedCopyError::Escape { .. } => {
             DmCryptError::InvalidParams(e.to_string())
         }
@@ -639,7 +677,7 @@ async fn stage_restore_cow(
             cmd: format!("{op} {}", path.display()),
             source,
         },
-    })
+    }
 }
 
 /// The ordered device-build steps, factored out so [`prepare`] can wrap them
@@ -650,6 +688,7 @@ async fn build_stack(
     cow_path: PathBuf,
     rootfs_size_bytes: u64,
     dek: &[u8],
+    timings: &PrepareTimings,
 ) -> Result<(), DmCryptError> {
     let cow = cow_mapper_name(sandbox_id);
     let composite = composite_name(sandbox_id);
@@ -662,8 +701,14 @@ async fn build_stack(
     // overflow no matter how a caller computed the size (the guest can't
     // address past the device, and dm-snapshot stores one exception per
     // chunk, so total COW use is bounded by the device size).
-    let origin_loop = device_backing::blocking(move || LoopDevice::attach(&origin, true)).await?;
-    let origin_sectors = blockdev_sectors(origin_loop.path()).await?;
+    let origin_loop = {
+        let mut step = timings.step(Step::OriginLoopAttach);
+        step.set_mode(Mode::Buffered);
+        step.finish(device_backing::blocking(move || LoopDevice::attach(&origin, true)).await)?
+    };
+    let origin_sectors = timings
+        .time(Step::OriginBlockdev, blockdev_sectors(origin_loop.path()))
+        .await?;
     let origin_bytes = origin_sectors.saturating_mul(SECTOR_BYTES);
     pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(origin_bytes)
         .map_err(|error| DmCryptError::InvalidParams(error.to_string()))?;
@@ -683,51 +728,88 @@ async fn build_stack(
         .file_name()
         .ok_or_else(|| device_backing::error(std::io::ErrorKind::InvalidInput.into()))?
         .to_owned();
-    let (cow_backing, cow_loop, fresh) = device_backing::blocking(move || {
-        let (cow_backing, fresh) = match Backing::open(&cow_path, true)? {
-            Some(file) => (file, false),
-            None => (Backing::create_unpublished(&cow_path)?, true),
-        };
-        if fresh {
-            cow_backing.resize(cow_backing_size_bytes(origin_bytes))?;
-        }
-        let cow_loop = LoopDevice::attach(&cow_backing, false)?;
-        Ok((cow_backing, cow_loop, fresh))
-    })
-    .await?;
+    // Open-or-create (with its fsyncs) and the loop attach are timed apart:
+    // the same blocking work, split into two hops.
+    let (cow_backing, fresh) = timings
+        .time(
+            Step::BackingOpen,
+            device_backing::blocking(move || {
+                let (cow_backing, fresh) = match Backing::open(&cow_path, true)? {
+                    Some(file) => (file, false),
+                    None => (Backing::create_unpublished(&cow_path)?, true),
+                };
+                if fresh {
+                    cow_backing.resize(cow_backing_size_bytes(origin_bytes))?;
+                }
+                Ok((cow_backing, fresh))
+            }),
+        )
+        .await?;
+    timings.set_kind_if_unset(if fresh { Kind::Fresh } else { Kind::Reopen });
+    let (cow_backing, cow_loop) = {
+        let mut step = timings.step(Step::LoopAttach);
+        step.set_mode(Mode::Buffered);
+        step.finish(
+            device_backing::blocking(move || {
+                let cow_loop = LoopDevice::attach(&cow_backing, false)?;
+                Ok((cow_backing, cow_loop))
+            })
+            .await,
+        )?
+    };
     let cow_device = cow_loop.path().to_string_lossy();
     if fresh {
-        run_with_stdin("cryptsetup", &luks_format_args(&cow_device), dek).await?;
+        timings
+            .time(
+                Step::LuksFormat,
+                run_with_stdin("cryptsetup", &luks_format_args(&cow_device), dek),
+            )
+            .await?;
     } else {
         // Existing invalid or unreadable data is never authority to reformat.
-        run("cryptsetup", &["isLuks", &cow_device]).await?;
+        timings
+            .time(Step::LuksCheck, run("cryptsetup", &["isLuks", &cow_device]))
+            .await?;
     }
-    run_with_stdin(
-        "cryptsetup",
-        &["open", "--key-file=-", &cow_device, &cow],
-        dek,
-    )
-    .await?;
+    timings
+        .time(
+            Step::LuksOpen,
+            run_with_stdin(
+                "cryptsetup",
+                &["open", "--key-file=-", &cow_device, &cow],
+                dek,
+            ),
+        )
+        .await?;
 
     // FRESH ONLY: zero the COW metadata header so dm-snapshot sees a clean
     // exception store. NEVER on restore — see module docs.
     if fresh {
-        run(
-            "dd",
-            &[
-                "if=/dev/zero",
-                &format!("of={cow_mapper}"),
-                "bs=1M",
-                &format!("count={}", FRESH_COW_ZERO_PREFIX_BYTES / (1024 * 1024)),
-                "conv=fsync",
-            ],
-        )
-        .await?;
+        timings
+            .time(
+                Step::ZeroPrefix,
+                run(
+                    "dd",
+                    &[
+                        "if=/dev/zero",
+                        &format!("of={cow_mapper}"),
+                        "bs=1M",
+                        &format!("count={}", FRESH_COW_ZERO_PREFIX_BYTES / (1024 * 1024)),
+                        "conv=fsync",
+                    ],
+                ),
+            )
+            .await?;
         // Only a complete LUKS container with an initialized COW header may
         // select the reopen path on retry. Publish before creating the
         // composite, so every device that can carry guest writes has durable
         // backing. Existing COWs are never reformatted or republished.
-        device_backing::blocking(move || cow_backing.publish(&cow_name)).await?;
+        timings
+            .time(
+                Step::CowPublish,
+                device_backing::blocking(move || cow_backing.publish(&cow_name)),
+            )
+            .await?;
     }
 
     // Build the composite snapshot device over (origin, cow). `origin_sectors`
@@ -738,7 +820,12 @@ async fn build_stack(
         &origin_loop.path().to_string_lossy(),
         &cow_mapper,
     );
-    run("dmsetup", &["create", &composite, "--table", &table]).await?;
+    timings
+        .time(
+            Step::SnapshotCreate,
+            run("dmsetup", &["create", &composite, "--table", &table]),
+        )
+        .await?;
     // `dmsetup create` loads the kernel device but, on a host with no running
     // udev daemon (containers, minimal nodes), does not materialize the
     // `/dev/mapper/<name>` node — so the downstream bind-mount into the jail
@@ -746,7 +833,9 @@ async fn build_stack(
     // ACTIVE in `dmsetup ls`. (cryptsetup creates its own node on `open`,
     // which is why the COW mapper appears but the composite does not.)
     // `mknodes` materializes the node and is idempotent + udev-independent.
-    run("dmsetup", &["mknodes", &composite]).await?;
+    timings
+        .time(Step::DmMknodes, run("dmsetup", &["mknodes", &composite]))
+        .await?;
 
     Ok(())
 }

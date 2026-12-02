@@ -30,6 +30,9 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
             restore_cow_source: None,
             rootfs_size_bytes: 0,
             dek: key,
+            timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+                crate::device_prepare_timing::Method::EncryptedRootfs,
+            ),
         })
     };
     let source_device = open(source, source_cow.clone(), &source_key).await.unwrap();
