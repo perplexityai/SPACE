@@ -192,6 +192,66 @@ pub enum SuspendRestoreSnapshot {
     PlacementFresh,
 }
 
+/// The statement [`suspend_restore_storage_uri`] runs for `snapshot`: `$1` =
+/// the sandbox id. The newest candidate ([`suspend_restore_candidate`]) by
+/// snapshot timestamp, and only that order.
+fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
+    let candidate = suspend_restore_candidate(snapshot, "s", "sn", "ssl");
+    sql!(format!(
+        "SELECT ssl.storage_connection_string
+           FROM sandboxes s
+           JOIN snapshots sn ON sn.sandbox_id = s.id
+           JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+          WHERE s.id = $1
+            AND {candidate}
+          ORDER BY sn.timestamp DESC
+          LIMIT 1"
+    ))
+}
+
+/// Boolean SQL fragment: the snapshot aliased `sn`, with its storage
+/// location aliased `ssl`, is a candidate the `snapshot` selector loads for
+/// the `sandboxes` row aliased `sandbox`, which picks the newest candidate
+/// by `sn.timestamp`. The one definition of each selector's candidates:
+/// [`suspend_restore_storage_uri`] runs it, and the v2 drain's evacuation
+/// verdict asks it of the rows a node reports, so the two can't drift on
+/// what a wake loads.
+pub(crate) fn suspend_restore_candidate(
+    snapshot: SuspendRestoreSnapshot,
+    sandbox: &str,
+    sn: &str,
+    ssl: &str,
+) -> String {
+    let selector = match snapshot {
+        SuspendRestoreSnapshot::RestoreRetrySource => {
+            restore_retry_source_snapshot_is_current(sandbox, sn)
+        }
+        SuspendRestoreSnapshot::NewestRemote => {
+            let marked = snapshot_is_current_local_artifact(sandbox, sn);
+            let newest_full = no_newer_full_snapshot(sandbox, sn);
+            format!(
+                "({marked}
+                  OR ({sandbox}.current_local_artifact_id IS NULL AND {newest_full}))"
+            )
+        }
+        SuspendRestoreSnapshot::PlacementFresh => {
+            let marked = snapshot_is_current_local_artifact(sandbox, sn);
+            let fresh = fresh_ready_snapshot_exists(sandbox);
+            format!(
+                "({marked}
+                  OR ({sandbox}.current_local_artifact_id IS NULL AND {fresh}))"
+            )
+        }
+    };
+    format!(
+        "{sandbox}.lifecycle IN ('suspended', 'restoring')
+            AND {ssl}.orphaned_at IS NULL
+            AND {sn}.type = 'full'
+            AND {sn}.state = 'ready'
+            AND {selector}"
+    )
+}
+
 /// The storage connection string of the newest ready full snapshot of a
 /// `suspended` or `restoring` `sandbox_id` that has a live storage location
 /// and matches `snapshot`, unvalidated. `None` when nothing matches.
@@ -204,65 +264,12 @@ pub async fn suspend_restore_storage_uri(
     sandbox_id: SandboxId,
     snapshot: SuspendRestoreSnapshot,
 ) -> Result<Option<String>, DbError> {
-    static RESTORE_RETRY_SOURCE: LazyLock<String> = LazyLock::new(|| {
-        let retry_source = restore_retry_source_snapshot_is_current("s", "sn");
-        sql!(format!(
-            "SELECT ssl.storage_connection_string
-               FROM sandboxes s
-               JOIN snapshots sn ON sn.sandbox_id = s.id
-               JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-              WHERE s.id = $1
-                AND s.lifecycle IN ('suspended', 'restoring')
-                AND ssl.orphaned_at IS NULL
-                AND sn.type = 'full'
-                AND sn.state = 'ready'
-                AND {retry_source}
-              ORDER BY sn.timestamp DESC
-              LIMIT 1"
-        ))
-    });
-    static NEWEST_REMOTE: LazyLock<String> = LazyLock::new(|| {
-        let marked = snapshot_is_current_local_artifact("s", "sn");
-        let newest_full = no_newer_full_snapshot("s", "sn");
-        sql!(format!(
-            "SELECT ssl.storage_connection_string
-               FROM sandboxes s
-               JOIN snapshots sn ON sn.sandbox_id = s.id
-               JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-              WHERE s.id = $1
-                AND s.lifecycle IN ('suspended', 'restoring')
-                AND ssl.orphaned_at IS NULL
-                AND sn.type = 'full'
-                AND sn.state = 'ready'
-                AND (
-                    {marked}
-                    OR (s.current_local_artifact_id IS NULL AND {newest_full})
-                )
-              ORDER BY sn.timestamp DESC
-              LIMIT 1"
-        ))
-    });
-    static PLACEMENT_FRESH: LazyLock<String> = LazyLock::new(|| {
-        let marked = snapshot_is_current_local_artifact("s", "sn");
-        let fresh = fresh_ready_snapshot_exists("s");
-        sql!(format!(
-            "SELECT ssl.storage_connection_string
-               FROM sandboxes s
-               JOIN snapshots sn ON sn.sandbox_id = s.id
-               JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-              WHERE s.id = $1
-                AND s.lifecycle IN ('suspended', 'restoring')
-                AND ssl.orphaned_at IS NULL
-                AND sn.type = 'full'
-                AND sn.state = 'ready'
-                AND (
-                    {marked}
-                    OR (s.current_local_artifact_id IS NULL AND {fresh})
-                )
-              ORDER BY sn.timestamp DESC
-              LIMIT 1"
-        ))
-    });
+    static RESTORE_RETRY_SOURCE: LazyLock<String> =
+        LazyLock::new(|| suspend_restore_query(SuspendRestoreSnapshot::RestoreRetrySource));
+    static NEWEST_REMOTE: LazyLock<String> =
+        LazyLock::new(|| suspend_restore_query(SuspendRestoreSnapshot::NewestRemote));
+    static PLACEMENT_FRESH: LazyLock<String> =
+        LazyLock::new(|| suspend_restore_query(SuspendRestoreSnapshot::PlacementFresh));
     let query = match snapshot {
         SuspendRestoreSnapshot::RestoreRetrySource => &RESTORE_RETRY_SOURCE,
         SuspendRestoreSnapshot::NewestRemote => &NEWEST_REMOTE,
