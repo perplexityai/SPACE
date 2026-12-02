@@ -13,6 +13,10 @@ fn main() -> anyhow::Result<()> {
             .field_attribute(
                 ".space.volume.manager.v1.CopyObjectRequest.destination_storage_class",
                 "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+            )
+            .field_attribute(
+                ".space.volume.manager.v1.CopyObjectRequest.not_after_unix_ms",
+                "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
             ),
         &[vol_file],
         &[vol_dir],

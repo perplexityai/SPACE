@@ -180,7 +180,7 @@ impl ArchiveOperationExecutor {
             .archive_copy_worker()
             .await
             .map_err(|_| ArchiveStop::Retry("archive_worker_unavailable"))?;
-        if !operations::mark_archive_copy_issued(
+        let Some(copy_not_after_unix_ms) = operations::mark_archive_copy_issued(
             &self.pool,
             op.id,
             token,
@@ -189,9 +189,9 @@ impl ArchiveOperationExecutor {
             DURABLE_COPY_RPC_BUDGET + COPY_DEADLINE_SLACK,
         )
         .await?
-        {
+        else {
             return Err(ArchiveStop::Retry("archive_claim_lost"));
-        }
+        };
         let receipt = Substrate::copy_durable_artifact_at(
             &worker,
             CopyDurableArtifact {
@@ -202,7 +202,9 @@ impl ArchiveOperationExecutor {
                 destination_storage_uri: payload.destination_uri.clone(),
                 disk_storage_class: Some(payload.storage_class.into()),
             },
-            DurableArtifactCopyMode::Archive,
+            DurableArtifactCopyMode::Archive {
+                copy_not_after_unix_ms,
+            },
         )
         .await
         .map_err(|_| ArchiveStop::Failed("archive_copy_failed"))?;

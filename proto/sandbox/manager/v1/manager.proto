@@ -2498,6 +2498,9 @@ message EnvironmentCreateInput {
 message ClassedDurableArtifactSnapshotSource {
   DurableArtifactSnapshotSource artifact = 1;
   ForkDiskStorageClass storage_class = 2;
+  // Required for a full replica: no copy work starts at or after this
+  // instant, in Unix milliseconds. Unset for a fork copy.
+  optional int64 copy_not_after_unix_ms = 3;
 }
 
 // Provider-neutral storage tiers. Both are readable without a restore step;

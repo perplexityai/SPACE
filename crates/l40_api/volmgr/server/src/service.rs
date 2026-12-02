@@ -306,6 +306,11 @@ impl VolumeManagerService {
                 "copy RPC does not match destination storage class",
             ));
         }
+        if payload.expired() {
+            return Err(Status::failed_precondition(
+                "object copy deadline has passed",
+            ));
+        }
         let json =
             serde_json::to_string(&payload).map_err(|error| Status::internal(error.to_string()))?;
         // Reuse live work, but reverify after completion: retention may have

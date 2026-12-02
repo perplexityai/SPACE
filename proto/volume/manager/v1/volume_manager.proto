@@ -417,6 +417,9 @@ message CopyObjectRequest {
     string source_s3_uri = 2;
     string destination_s3_uri = 3;
     optional CopyStorageClass destination_storage_class = 4;
+    // When set, the copy is refused at or after this instant, in Unix
+    // milliseconds, including on every recovered attempt.
+    optional int64 not_after_unix_ms = 5;
 }
 
 // Provider-neutral storage tiers. Both are readable without a restore step;

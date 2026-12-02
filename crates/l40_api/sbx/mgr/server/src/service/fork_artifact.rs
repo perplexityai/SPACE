@@ -204,7 +204,21 @@ pub(super) enum CopyMode {
     },
     /// Copy every object of a plaintext suspend snapshot unchanged, for the
     /// same sandbox, so the destination restores exactly like the source.
-    FullReplica,
+    /// No copy starts at or after `not_after_unix_ms`.
+    FullReplica { not_after_unix_ms: i64 },
+}
+
+/// Refuse copy work at or after the caller's deadline, in Unix milliseconds.
+pub(super) fn refuse_after(not_after_unix_ms: i64) -> Result<(), Status> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    if now >= not_after_unix_ms {
+        return Err(Status::failed_precondition("copy deadline has passed"));
+    }
+    Ok(())
 }
 
 pub(super) struct CopyObjectsRequest<'a> {
@@ -326,17 +340,27 @@ where
             target_sandbox_id,
             destination_origin,
         } => (target_sandbox_id, destination_origin),
-        CopyMode::FullReplica => {
-            return copy_full_replica(
+        CopyMode::FullReplica { not_after_unix_ms } => {
+            let bytes_published = copy_full_replica(
                 volmgr,
                 source_sandbox_id,
                 source,
                 destination,
-                destination_storage_uri,
                 &metadata,
                 disk_storage_class,
+                not_after_unix_ms,
             )
-            .await;
+            .await?;
+            return Ok(crate::proto::CreateSnapshotResponse {
+                snapshot_name: String::new(),
+                r#type: crate::proto::SnapshotType::Full as i32,
+                published_artifact: None,
+                published_durable_artifact: Some(crate::proto::PublishedDurableArtifact {
+                    storage_uri: destination_storage_uri,
+                    bytes_published,
+                    verified_disk_storage_class: disk_storage_class.map(|class| class as i32),
+                }),
+            });
         }
     };
     let rootfs_artifact = rootfs_artifact(&metadata)?;
@@ -348,6 +372,7 @@ where
             destination,
             rootfs_artifact,
             disk_storage_class,
+            None,
         )
         .await
         {
@@ -456,10 +481,10 @@ async fn copy_full_replica(
     sandbox_id: SandboxId,
     source: &crate::snapshot_upload::SnapshotUploadConfig,
     destination: &crate::snapshot_upload::SnapshotUploadConfig,
-    destination_storage_uri: String,
     metadata: &crate::snapshot_upload::SnapshotMeta,
     disk_storage_class: Option<ForkDiskStorageClass>,
-) -> Result<crate::proto::CreateSnapshotResponse, Status> {
+    not_after_unix_ms: i64,
+) -> Result<u64, Status> {
     if disk_storage_class.is_none() {
         return Err(Status::invalid_argument(
             "a full replica requires a storage class",
@@ -470,6 +495,7 @@ async fn copy_full_replica(
     // sidecar, the publication marker, so it lands only after every payload.
     let mut bytes_published = 0_u64;
     for artifact in crate::snapshot_upload::upload_artifacts_for_kind(ArtifactKind::Full, format) {
+        refuse_after(not_after_unix_ms)?;
         let copied = copy_remote_disk(
             volmgr,
             sandbox_id,
@@ -477,20 +503,12 @@ async fn copy_full_replica(
             destination,
             artifact.kind,
             disk_storage_class,
+            Some(not_after_unix_ms),
         )
         .await?;
         bytes_published = bytes_published.saturating_add(copied);
     }
-    Ok(crate::proto::CreateSnapshotResponse {
-        snapshot_name: String::new(),
-        r#type: crate::proto::SnapshotType::Full as i32,
-        published_artifact: None,
-        published_durable_artifact: Some(crate::proto::PublishedDurableArtifact {
-            storage_uri: destination_storage_uri,
-            bytes_published,
-            verified_disk_storage_class: disk_storage_class.map(|class| class as i32),
-        }),
-    })
+    Ok(bytes_published)
 }
 
 /// The rootfs codec of a source a full replica can copy byte for byte: a
@@ -543,6 +561,7 @@ async fn copy_remote_disk(
     destination: &crate::snapshot_upload::SnapshotUploadConfig,
     artifact: SnapshotArtifact,
     disk_storage_class: Option<ForkDiskStorageClass>,
+    not_after_unix_ms: Option<i64>,
 ) -> Result<u64, Status> {
     bounded_transfer(
         async {
@@ -559,6 +578,7 @@ async fn copy_remote_disk(
                 source_s3_uri: artifact_uri(source, artifact),
                 destination_s3_uri: artifact_uri(destination, artifact),
                 destination_storage_class,
+                not_after_unix_ms,
             };
             let submitted = if destination_storage_class.is_some() {
                 volmgr.submit_classed_copy_object(request).await

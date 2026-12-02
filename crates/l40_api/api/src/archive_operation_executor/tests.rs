@@ -127,6 +127,7 @@ async fn archive_replay_cases() -> pplx_space_test_env::TestResult {
         let first = claim().await?;
         let mut old = first.operations.into_iter().next().expect("first claim");
         let old_token = first.claim_token;
+        let mut sent_deadline = None;
         if owned {
             let mark = || {
                 operations::mark_archive_copy_issued(
@@ -138,8 +139,9 @@ async fn archive_replay_cases() -> pplx_space_test_env::TestResult {
                     DURABLE_COPY_RPC_BUDGET + COPY_DEADLINE_SLACK,
                 )
             };
-            assert!(mark().await?);
-            assert!(!mark().await?, "cannot reset the deadline");
+            sent_deadline = mark().await?;
+            assert!(sent_deadline.is_some());
+            assert_eq!(mark().await?, None, "cannot reset the deadline");
             if has_receipt {
                 assert!(
                     operations::set_archive_copy_receipt(
@@ -178,6 +180,13 @@ async fn archive_replay_cases() -> pplx_space_test_env::TestResult {
             assert_eq!(
                 stamp("not_after")? - stamp("issued_at")?,
                 time::Duration::seconds(630)
+            );
+            // The executor sends exactly the deadline the database froze.
+            assert_eq!(
+                sent_deadline,
+                Some(i64::try_from(
+                    stamp("not_after")?.unix_timestamp_nanos() / 1_000_000
+                )?)
             );
             assert_eq!(op.payload["extra_field"], true);
             if has_receipt && competing.is_none() {

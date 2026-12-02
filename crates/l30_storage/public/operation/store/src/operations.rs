@@ -1103,6 +1103,9 @@ pub async fn set_claimed_payload(
 }
 
 /// Freeze an archive's single dispatch and deadline using the database clock.
+/// Returns the frozen deadline in epoch milliseconds, floored so it never
+/// falls after the stored instant, or `None` when the claim was lost or the
+/// dispatch is already frozen.
 pub async fn mark_archive_copy_issued(
     executor: impl Executor<'_>,
     operation_id: OperationId,
@@ -1110,25 +1113,25 @@ pub async fn mark_archive_copy_issued(
     claim_generation: i64,
     worker: &str,
     budget: Duration,
-) -> Result<bool, DbError> {
-    let updated = sqlx::query(sql!(
+) -> Result<Option<i64>, DbError> {
+    Ok(sqlx::query_scalar::<_, i64>(sql!(
         "UPDATE public_operations
             SET payload_json = jsonb_set(payload_json, '{copy_issued}', jsonb_build_object(
                 'worker', $4::text, 'issued_at', NOW(), 'not_after', NOW() + make_interval(secs => $5)
             )), updated_at = NOW()
           WHERE operation_id = $1 AND claim_token = $2 AND claim_generation = $3
             AND kind = 'archive_sandbox' AND state = 'running'
-            AND payload_json ? 'destination_uri' AND NOT (payload_json ? 'copy_issued')"
+            AND payload_json ? 'destination_uri' AND NOT (payload_json ? 'copy_issued')
+        RETURNING FLOOR(EXTRACT(EPOCH FROM
+            (payload_json->'copy_issued'->>'not_after')::timestamptz) * 1000)::BIGINT"
     ))
     .bind(operation_id.as_uuid())
     .bind(claim_token)
     .bind(claim_generation)
     .bind(worker)
     .bind(budget.as_secs_f64())
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected();
-    Ok(updated == 1)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
 }
 
 /// Record the receipt without altering the frozen destination or deadline.

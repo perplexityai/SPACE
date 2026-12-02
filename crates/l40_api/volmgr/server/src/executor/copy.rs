@@ -37,6 +37,7 @@ pub(crate) struct CopyPayload {
     source: ExactStorageUri,
     destination: ExactStorageUri,
     storage_class: Option<CopyStorageClass>,
+    not_after_unix_ms: Option<i64>,
 }
 
 impl TryFrom<CopyObjectRequest> for CopyPayload {
@@ -76,6 +77,7 @@ impl TryFrom<CopyObjectRequest> for CopyPayload {
             source,
             destination,
             storage_class,
+            not_after_unix_ms: request.not_after_unix_ms,
         })
     }
 }
@@ -90,6 +92,7 @@ impl From<CopyPayload> for CopyObjectRequest {
                 CopyStorageClass::Hot => WireCopyStorageClass::Hot as i32,
                 CopyStorageClass::Cold => WireCopyStorageClass::Cold as i32,
             }),
+            not_after_unix_ms: payload.not_after_unix_ms,
         }
     }
 }
@@ -100,6 +103,27 @@ impl CopyPayload {
     }
     pub(crate) fn destination(&self) -> &ExactStorageUri {
         &self.destination
+    }
+
+    /// Time left before the caller's deadline, zero once it has passed, or
+    /// `None` when the copy has no deadline. The deadline is a database-clock
+    /// value read against this worker's clock, so bounded skew is assumed.
+    fn remaining(&self) -> Option<std::time::Duration> {
+        self.not_after_unix_ms.map(|not_after| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(i64::MAX, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                });
+            std::time::Duration::from_millis(
+                u64::try_from(not_after.saturating_sub(now)).unwrap_or(0),
+            )
+        })
+    }
+
+    /// Whether the caller's deadline for this copy has passed.
+    pub(crate) fn expired(&self) -> bool {
+        self.remaining().is_some_and(|left| left.is_zero())
     }
 
     pub(crate) fn kind(&self) -> &'static str {
@@ -123,6 +147,10 @@ impl CopyPayload {
             let value = class.as_str();
             hash.update((value.len() as u64).to_be_bytes());
             hash.update(value.as_bytes());
+        }
+        if let Some(not_after) = self.not_after_unix_ms {
+            hash.update(b"not_after");
+            hash.update(not_after.to_be_bytes());
         }
         format!("{}:{}", self.kind(), hex_encode(&hash.finalize()))
     }
@@ -151,6 +179,22 @@ impl TransferExecutor {
     }
 
     async fn copy_object_inner(&self, payload: &CopyPayload) -> Result<i64, JobError> {
+        let Some(budget) = payload.remaining() else {
+            return self.copy_object_attempt(payload).await;
+        };
+        // Every attempt, including a recovered one, refuses before it asks for
+        // credentials. The budget is read once per attempt and then runs on the
+        // monotonic clock; dropping a timed-out attempt makes a best-effort abort of
+        // any multipart upload.
+        if budget.is_zero() {
+            return Err(copy_deadline_passed());
+        }
+        tokio::time::timeout(budget, self.copy_object_attempt(payload))
+            .await
+            .unwrap_or_else(|_| Err(copy_deadline_passed()))
+    }
+
+    async fn copy_object_attempt(&self, payload: &CopyPayload) -> Result<i64, JobError> {
         let source = payload.source.parsed();
         let destination = payload.destination.parsed();
         let creds = match &self.config.static_credentials {
@@ -215,6 +259,13 @@ impl TransferExecutor {
         }
         bytes_len_to_job_i64(source_meta.size, "copied object size")
     }
+}
+
+fn copy_deadline_passed() -> JobError {
+    JobError::permanent_with_reason(
+        JobFailureReason::InvalidInput,
+        "object copy deadline has passed",
+    )
 }
 
 fn target(uri: &StorageUri) -> ObjectTarget<'_> {

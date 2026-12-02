@@ -1215,7 +1215,13 @@ impl SandboxManagerService {
             match source.source.as_ref() {
                 Some(Source::DurableArtifact(source)) => {
                     return self
-                        .create_snapshot_from_durable_artifact(&req, source, artifact_kind, None)
+                        .create_snapshot_from_durable_artifact(
+                            &req,
+                            source,
+                            artifact_kind,
+                            None,
+                            None,
+                        )
                         .await;
                 }
                 Some(Source::ClassedDurableArtifact(source)) => {
@@ -1234,6 +1240,7 @@ impl SandboxManagerService {
                             artifact,
                             artifact_kind,
                             Some(class),
+                            source.copy_not_after_unix_ms,
                         )
                         .await;
                 }
@@ -1870,6 +1877,7 @@ impl SandboxManagerService {
         source: &crate::proto::DurableArtifactSnapshotSource,
         artifact_kind: ArtifactKind,
         disk_storage_class: Option<crate::proto::ForkDiskStorageClass>,
+        copy_not_after_unix_ms: Option<i64>,
     ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
         let identity = req.creation_identity.as_ref().ok_or_else(|| {
             Status::invalid_argument(
@@ -1901,6 +1909,7 @@ impl SandboxManagerService {
             source_sandbox_id,
             destination_sandbox_id,
             disk_storage_class,
+            copy_not_after_unix_ms,
         )?;
         if !source_storage.same_store(&destination_storage) {
             return Err(Status::invalid_argument(
@@ -1916,13 +1925,18 @@ impl SandboxManagerService {
         }
         // The replaced location is later deleted recursively, so a replica
         // must not sit inside it or contain it.
-        if matches!(mode, crate::service::fork_artifact::CopyMode::FullReplica)
-            && (req.r#type != crate::proto::SnapshotType::Full as i32
-                || prefixes_nest(&source_storage.key_prefix, &destination_storage.key_prefix))
+        if matches!(
+            mode,
+            crate::service::fork_artifact::CopyMode::FullReplica { .. }
+        ) && (req.r#type != crate::proto::SnapshotType::Full as i32
+            || prefixes_nest(&source_storage.key_prefix, &destination_storage.key_prefix))
         {
             return Err(Status::invalid_argument(
                 "a full replica needs an explicit FULL type and a disjoint destination prefix",
             ));
+        }
+        if let crate::service::fork_artifact::CopyMode::FullReplica { not_after_unix_ms } = mode {
+            crate::service::fork_artifact::refuse_after(not_after_unix_ms)?;
         }
 
         crate::service::fork_artifact::copy_objects(
@@ -2159,19 +2173,27 @@ fn durable_copy_mode(
     source_sandbox_id: SandboxId,
     destination_sandbox_id: SandboxId,
     disk_storage_class: Option<crate::proto::ForkDiskStorageClass>,
+    copy_not_after_unix_ms: Option<i64>,
 ) -> Result<crate::service::fork_artifact::CopyMode, Status> {
     use crate::service::fork_artifact::CopyMode;
     if artifact_kind == ArtifactKind::Full {
         let replica = disk_storage_class.is_some()
             && destination_origin == crate::proto::ArtifactOrigin::Suspend as i32
             && destination_sandbox_id == source_sandbox_id;
-        return if replica {
-            Ok(CopyMode::FullReplica)
-        } else {
-            Err(Status::unimplemented(
+        return match copy_not_after_unix_ms {
+            Some(not_after_unix_ms) if replica => Ok(CopyMode::FullReplica { not_after_unix_ms }),
+            None if replica => Err(Status::invalid_argument(
+                "a full replica requires a copy deadline",
+            )),
+            _ => Err(Status::unimplemented(
                 "durable full copies are classed replicas of a sandbox's own suspend snapshot",
-            ))
+            )),
         };
+    }
+    if copy_not_after_unix_ms.is_some() {
+        return Err(Status::invalid_argument(
+            "only a full replica carries a copy deadline",
+        ));
     }
     let destination_origin = durable_copy_destination_origin(destination_origin)?;
     if disk_storage_class.is_some() && destination_origin != ArtifactOrigin::Fork {

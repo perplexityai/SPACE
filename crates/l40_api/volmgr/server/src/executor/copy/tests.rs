@@ -11,6 +11,7 @@ struct CopyStore {
     destination: Mutex<Option<Vec<u8>>>,
     supported_copy_class: Mutex<Option<CopyStorageClass>>,
     corrupt: bool,
+    stall_copy: bool,
     copies: AtomicUsize,
 }
 
@@ -43,6 +44,9 @@ impl ObjectStore for CopyStore {
         let mut bytes = self.source.clone().expect("source exists");
         assert_eq!(source_meta.size, bytes.len() as u64);
         self.copies.fetch_add(1, Ordering::SeqCst);
+        if self.stall_copy {
+            std::future::pending::<()>().await;
+        }
         if self.corrupt {
             bytes.pop();
         }
@@ -116,6 +120,7 @@ fn request() -> CopyObjectRequest {
         source_s3_uri: "s3://example-artifacts/source?region=us-east-1".into(),
         destination_s3_uri: "s3://example-artifacts/destination?region=us-east-1".into(),
         destination_storage_class: None,
+        not_after_unix_ms: None,
     }
 }
 
@@ -126,6 +131,7 @@ fn durable_copy_payload_retains_exact_source_and_destination_uris() {
         source_s3_uri: "s3://example-artifacts/source?endpoint=http://object-store.example:9000&region=us-east-1".into(),
         destination_s3_uri: "s3://example-artifacts/destination?region=us-east-1&endpoint=http://object-store.example:9000".into(),
         destination_storage_class: None,
+        not_after_unix_ms: None,
     };
     let payload = CopyPayload::try_from(request.clone()).unwrap();
     assert_eq!(
@@ -143,9 +149,18 @@ fn durable_copy_payload_retains_exact_source_and_destination_uris() {
 }
 
 fn fixture(source: Option<Vec<u8>>, corrupt: bool) -> (Arc<CopyStore>, TransferExecutor, Job) {
+    stalling_fixture(source, corrupt, false)
+}
+
+fn stalling_fixture(
+    source: Option<Vec<u8>>,
+    corrupt: bool,
+    stall_copy: bool,
+) -> (Arc<CopyStore>, TransferExecutor, Job) {
     let store = Arc::new(CopyStore {
         source,
         corrupt,
+        stall_copy,
         destination: Mutex::new(None),
         supported_copy_class: Mutex::new(None),
         copies: AtomicUsize::new(0),
@@ -223,6 +238,54 @@ async fn cancellation_and_invalid_recovered_payloads_cannot_start_a_copy() {
     assert_eq!(error.failure_reason(), Some(JobFailureReason::InvalidInput));
     assert_eq!(store.copies.load(Ordering::SeqCst), 0);
     assert!(store.destination.lock().unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn copy_deadline_refuses_late_attempts_and_bounds_a_running_copy() {
+    // Without static credentials an exchange would fail as unavailable, so a
+    // permanent deadline refusal proves the check runs first.
+    let (store, _, mut job) = fixture(Some(vec![1, 2, 3]), false);
+    let executor = TransferExecutor::new_for_test(Default::default(), store.clone());
+    let base = request();
+    let mut late = base.clone();
+    late.not_after_unix_ms = Some(0);
+    let payload = CopyPayload::try_from(late).unwrap();
+    assert_ne!(
+        payload.dedup_key(),
+        CopyPayload::try_from(base.clone()).unwrap().dedup_key()
+    );
+    job.payload = serde_json::to_string(&payload).unwrap();
+    let error = executor
+        .execute(&job, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure_reason(), Some(JobFailureReason::InvalidInput));
+    assert_eq!(store.copies.load(Ordering::SeqCst), 0);
+
+    // A copy that has started but outlives its deadline is cut off there.
+    let (stalled, executor, mut job) = stalling_fixture(Some(vec![1, 2, 3]), false, true);
+    let mut running = base;
+    running.not_after_unix_ms = Some(
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 60_000,
+    );
+    job.payload = serde_json::to_string(&CopyPayload::try_from(running).unwrap()).unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        executor.execute(&job, CancellationToken::new()),
+    )
+    .await
+    .expect("the copy deadline ends a running copy")
+    .unwrap_err();
+    assert_eq!(error.failure_reason(), Some(JobFailureReason::InvalidInput));
+    assert_eq!(stalled.copies.load(Ordering::SeqCst), 1);
+    assert!(stalled.destination.lock().unwrap().is_none());
 }
 
 #[tokio::test]

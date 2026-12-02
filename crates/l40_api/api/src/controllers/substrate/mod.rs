@@ -588,7 +588,11 @@ pub(crate) struct CopyDurableArtifact {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DurableArtifactCopyMode {
     Fork,
-    Archive,
+    /// The deadline is the archive's frozen `copy_issued.not_after`, which
+    /// the workers enforce on the copy.
+    Archive {
+        copy_not_after_unix_ms: i64,
+    },
 }
 
 pub(crate) const DURABLE_COPY_RPC_BUDGET: Duration = Duration::from_secs(600);
@@ -2031,9 +2035,15 @@ impl Substrate {
             ArtifactOrigin, ClassedDurableArtifactSnapshotSource, DurableArtifactSnapshotSource,
             SnapshotType, create_snapshot_source::Source,
         };
-        let (snapshot_type, origin) = match mode {
-            DurableArtifactCopyMode::Fork => (SnapshotType::Disk, ArtifactOrigin::Fork),
-            DurableArtifactCopyMode::Archive => (SnapshotType::Full, ArtifactOrigin::Suspend),
+        let (snapshot_type, origin, copy_not_after_unix_ms) = match mode {
+            DurableArtifactCopyMode::Fork => (SnapshotType::Disk, ArtifactOrigin::Fork, None),
+            DurableArtifactCopyMode::Archive {
+                copy_not_after_unix_ms,
+            } => (
+                SnapshotType::Full,
+                ArtifactOrigin::Suspend,
+                Some(copy_not_after_unix_ms),
+            ),
         };
         let artifact = DurableArtifactSnapshotSource {
             source_storage_uri: copy.source_storage_uri,
@@ -2045,15 +2055,16 @@ impl Substrate {
             Some(class) => Source::ClassedDurableArtifact(ClassedDurableArtifactSnapshotSource {
                 artifact: Some(artifact),
                 storage_class: class as i32,
+                copy_not_after_unix_ms,
             }),
             None => Source::DurableArtifact(artifact),
         };
         let attempt_timeout = match mode {
             DurableArtifactCopyMode::Fork => Duration::from_secs(30),
-            DurableArtifactCopyMode::Archive => DURABLE_COPY_RPC_BUDGET,
+            DurableArtifactCopyMode::Archive { .. } => DURABLE_COPY_RPC_BUDGET,
         };
         let mut node_api = retrying_worker_node_api(endpoint, attempt_timeout)?;
-        if mode == DurableArtifactCopyMode::Archive {
+        if copy_not_after_unix_ms.is_some() {
             // An ambiguous reply consumes the archive's single dispatch.
             node_api = node_api.with_retry_policy(GrpcRetryPolicy::none());
         }
@@ -2078,7 +2089,7 @@ impl Substrate {
             .await
             .map_err(durable_snapshot_rpc_error)?
             .into_inner();
-        if mode == DurableArtifactCopyMode::Archive && response.r#type != snapshot_type as i32 {
+        if copy_not_after_unix_ms.is_some() && response.r#type != snapshot_type as i32 {
             return Err(SubstrateError::Failed {
                 message: "worker did not return a Full snapshot receipt".into(),
             }

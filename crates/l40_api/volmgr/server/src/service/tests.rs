@@ -9,6 +9,7 @@ async fn copy_jobs_deduplicate_live_work_without_claiming_a_pull_writer_barrier(
         source_s3_uri: "s3://example-artifacts/source?region=us-east-1".into(),
         destination_s3_uri: "s3://example-artifacts/destination?region=us-east-1".into(),
         destination_storage_class: None,
+        not_after_unix_ms: None,
     };
     let denied = service
         .submit_copy_object(service_request(request.clone(), users::SPACE_TMPLMGR))
@@ -56,6 +57,20 @@ async fn copy_jobs_deduplicate_live_work_without_claiming_a_pull_writer_barrier(
         .await
         .expect_err("S3 copies cannot promise the pull cancellation writer barrier");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(service.worker.list_jobs(None, None, 100).unwrap().len(), 1);
+
+    let late = crate::proto::CopyObjectRequest {
+        not_after_unix_ms: Some(0),
+        ..request.clone()
+    };
+    assert_eq!(
+        service
+            .submit_copy_object(root_request(late))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
     assert_eq!(service.worker.list_jobs(None, None, 100).unwrap().len(), 1);
 
     use crate::proto::CopyStorageClass;

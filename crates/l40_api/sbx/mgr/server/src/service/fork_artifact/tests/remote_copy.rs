@@ -63,6 +63,7 @@ impl Transfers {
                     .map(|uri| uri.key_prefix)
                     .map_err(|error| Status::invalid_argument(error.to_string()))
             };
+            assert_eq!(request.not_after_unix_ms, Some(i64::MAX));
             let source = key(&request.source_s3_uri)?;
             let name = source.strip_prefix("snapshot/").unwrap_or_default();
             assert_eq!(
@@ -546,6 +547,7 @@ async fn invalid_sources_and_interrupted_copy_waits_cannot_publish_metadata() {
 async fn run_replica(
     peer: &mut Peer,
     source: SandboxId,
+    not_after_unix_ms: i64,
 ) -> Result<crate::proto::CreateSnapshotResponse, Status> {
     let uri = "s3://example-artifacts/cold/operation/snapshot?region=us-east-1";
     let source_config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(
@@ -559,7 +561,7 @@ async fn run_replica(
         CopyObjectsRequest {
             operation_id: Uuid::now_v7(),
             source_sandbox_id: source,
-            mode: CopyMode::FullReplica,
+            mode: CopyMode::FullReplica { not_after_unix_ms },
             source: &source_config,
             destination: &destination_config,
             destination_storage_uri: uri.into(),
@@ -590,7 +592,7 @@ async fn full_replica_copies_every_object_classed_with_the_original_metadata_las
             true,
         )
         .await;
-        let published = run_replica(&mut peer, source)
+        let published = run_replica(&mut peer, source, i64::MAX)
             .await
             .unwrap()
             .published_durable_artifact
@@ -649,7 +651,10 @@ async fn full_replica_refuses_sources_it_cannot_copy_unchanged() {
         )
         .await;
         assert_eq!(
-            run_replica(&mut peer, source).await.unwrap_err().code(),
+            run_replica(&mut peer, source, i64::MAX)
+                .await
+                .unwrap_err()
+                .code(),
             tonic::Code::FailedPrecondition
         );
         assert_eq!(
@@ -666,11 +671,30 @@ async fn full_replica_refuses_sources_it_cannot_copy_unchanged() {
     )
     .await;
     assert_eq!(
-        run_replica(&mut peer, source).await.unwrap_err().code(),
+        run_replica(&mut peer, source, i64::MAX)
+            .await
+            .unwrap_err()
+            .code(),
         tonic::Code::Aborted
     );
     assert_eq!(
         *peer.transfers.calls.lock().unwrap(),
         ["pull:metadata.json", "copy:classed:binfile", "wait"]
+    );
+    // A replica past its deadline submits no copy.
+    let mut peer = peer_with(
+        suspended_metadata(source),
+        CopyReply::Complete,
+        Some(CopyStorageClass::Cold),
+        true,
+    )
+    .await;
+    assert_eq!(
+        run_replica(&mut peer, source, 0).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        *peer.transfers.calls.lock().unwrap(),
+        ["pull:metadata.json"]
     );
 }

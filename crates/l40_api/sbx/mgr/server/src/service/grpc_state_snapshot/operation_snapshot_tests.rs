@@ -52,6 +52,7 @@ fn operation_snapshot_rejects_a_classed_source_dropped_by_an_old_forwarder() {
                 ClassedDurableArtifactSnapshotSource {
                     artifact: Some(Default::default()),
                     storage_class: ForkDiskStorageClass::Cold as i32,
+                    copy_not_after_unix_ms: None,
                 },
             )),
         }),
@@ -364,19 +365,30 @@ fn durable_full_copies_are_only_classed_replicas_of_the_own_suspend_snapshot() {
     let cold = Some(ForkDiskStorageClass::Cold);
     let suspend = Origin::Suspend as i32;
     assert!(matches!(
-        durable_copy_mode(ArtifactKind::Full, suspend, own, own, cold),
-        Ok(CopyMode::FullReplica)
+        durable_copy_mode(ArtifactKind::Full, suspend, own, own, cold, Some(7)),
+        Ok(CopyMode::FullReplica {
+            not_after_unix_ms: 7
+        })
     ));
-    for (kind, origin, destination, class) in [
-        (ArtifactKind::Full, Origin::Fork as i32, own, cold),
-        (ArtifactKind::Full, suspend, other, cold),
-        (ArtifactKind::Full, suspend, own, None),
-        (ArtifactKind::Disk, suspend, own, cold),
+    for (kind, origin, destination, class, not_after) in [
+        (ArtifactKind::Full, Origin::Fork as i32, own, cold, Some(7)),
+        (ArtifactKind::Full, suspend, other, cold, Some(7)),
+        (ArtifactKind::Full, suspend, own, None, Some(7)),
+        // A replica carries a deadline and a fork copy does not.
+        (ArtifactKind::Full, suspend, own, cold, None),
+        (
+            ArtifactKind::Disk,
+            Origin::Fork as i32,
+            other,
+            cold,
+            Some(7),
+        ),
+        (ArtifactKind::Disk, suspend, own, cold, None),
     ] {
-        assert!(durable_copy_mode(kind, origin, own, destination, class).is_err());
+        assert!(durable_copy_mode(kind, origin, own, destination, class, not_after).is_err());
     }
     assert!(matches!(
-        durable_copy_mode(ArtifactKind::Disk, Origin::Fork as i32, own, other, cold),
+        durable_copy_mode(ArtifactKind::Disk, Origin::Fork as i32, own, other, cold, None),
         Ok(CopyMode::DiskProjection { target_sandbox_id, .. }) if target_sandbox_id == other
     ));
 }

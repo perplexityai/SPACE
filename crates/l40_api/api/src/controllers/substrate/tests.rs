@@ -48,7 +48,9 @@ async fn archive_durable_copy_does_not_retry_an_ambiguous_worker_reply()
             destination_storage_uri: "s3://example-snapshots/cold".into(),
             disk_storage_class: Some(sbx_proto::ForkDiskStorageClass::Cold),
         },
-        DurableArtifactCopyMode::Archive,
+        DurableArtifactCopyMode::Archive {
+            copy_not_after_unix_ms: i64::MAX,
+        },
     )
     .await
     .expect_err("an ambiguous response must fail the one-shot copy");

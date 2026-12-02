@@ -15432,11 +15432,14 @@ func (x *EnvironmentCreateInput) GetTemplate() string {
 }
 
 type ClassedDurableArtifactSnapshotSource struct {
-	state         protoimpl.MessageState         `protogen:"open.v1"`
-	Artifact      *DurableArtifactSnapshotSource `protobuf:"bytes,1,opt,name=artifact,proto3" json:"artifact,omitempty"`
-	StorageClass  ForkDiskStorageClass           `protobuf:"varint,2,opt,name=storage_class,json=storageClass,proto3,enum=space.sandbox.manager.v1.ForkDiskStorageClass" json:"storage_class,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState         `protogen:"open.v1"`
+	Artifact     *DurableArtifactSnapshotSource `protobuf:"bytes,1,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	StorageClass ForkDiskStorageClass           `protobuf:"varint,2,opt,name=storage_class,json=storageClass,proto3,enum=space.sandbox.manager.v1.ForkDiskStorageClass" json:"storage_class,omitempty"`
+	// Required for a full replica: no copy work starts at or after this
+	// instant, in Unix milliseconds. Unset for a fork copy.
+	CopyNotAfterUnixMs *int64 `protobuf:"varint,3,opt,name=copy_not_after_unix_ms,json=copyNotAfterUnixMs,proto3,oneof" json:"copy_not_after_unix_ms,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ClassedDurableArtifactSnapshotSource) Reset() {
@@ -15481,6 +15484,13 @@ func (x *ClassedDurableArtifactSnapshotSource) GetStorageClass() ForkDiskStorage
 		return x.StorageClass
 	}
 	return ForkDiskStorageClass_FORK_DISK_STORAGE_CLASS_UNSPECIFIED
+}
+
+func (x *ClassedDurableArtifactSnapshotSource) GetCopyNotAfterUnixMs() int64 {
+	if x != nil && x.CopyNotAfterUnixMs != nil {
+		return *x.CopyNotAfterUnixMs
+	}
+	return 0
 }
 
 type DrainNodeRequest_Drain struct {
@@ -16886,10 +16896,12 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x15environment_selection\x18\x01 \x01(\bR\x14environmentSelection\"R\n" +
 	"\x16EnvironmentCreateInput\x12\x1c\n" +
 	"\treference\x18\x01 \x01(\tR\treference\x12\x1a\n" +
-	"\btemplate\x18\x02 \x01(\tR\btemplate\"\xd0\x01\n" +
+	"\btemplate\x18\x02 \x01(\tR\btemplate\"\xa4\x02\n" +
 	"$ClassedDurableArtifactSnapshotSource\x12S\n" +
 	"\bartifact\x18\x01 \x01(\v27.space.sandbox.manager.v1.DurableArtifactSnapshotSourceR\bartifact\x12S\n" +
-	"\rstorage_class\x18\x02 \x01(\x0e2..space.sandbox.manager.v1.ForkDiskStorageClassR\fstorageClass*\x9f\x02\n" +
+	"\rstorage_class\x18\x02 \x01(\x0e2..space.sandbox.manager.v1.ForkDiskStorageClassR\fstorageClass\x127\n" +
+	"\x16copy_not_after_unix_ms\x18\x03 \x01(\x03H\x00R\x12copyNotAfterUnixMs\x88\x01\x01B\x19\n" +
+	"\x17_copy_not_after_unix_ms*\x9f\x02\n" +
 	"\x19GuestUpdateOperationPhase\x12,\n" +
 	"(GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$GUEST_UPDATE_OPERATION_PHASE_PENDING\x10\x01\x12'\n" +
@@ -18025,6 +18037,7 @@ func file_sandbox_manager_v1_manager_proto_init() {
 	}
 	file_sandbox_manager_v1_manager_proto_msgTypes[189].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[190].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[196].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
