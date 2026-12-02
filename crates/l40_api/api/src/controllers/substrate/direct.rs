@@ -140,7 +140,7 @@ use pplx_space_sbx_mgr_client::proto::{
     BootMode, StartRequest, SuspendRequest, WakeResponse, WakeTransition,
 };
 use pplx_space_snapshot_model::ArtifactOrigin;
-use sqlx::{FromRow, PgPool};
+use sqlx::PgPool;
 use tonic::{Code, transport::Endpoint};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -173,7 +173,7 @@ fn network_policy_to_proto(policy: &NetworkPolicyV1) -> NetworkPolicyProto {
 
 use super::override_request_policy;
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 struct DirectNode {
     id: NodeId,
     node_api_endpoint: String,

@@ -25,7 +25,6 @@ use pplx_space_template_mgr_client::proto::{
 };
 use pplx_space_template_model::TemplateName;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use sqlx::FromRow;
 use time::OffsetDateTime;
 use tonic::transport::Endpoint;
 
@@ -46,7 +45,7 @@ use node_api::*;
 pub use node_status::*;
 pub use node_templates::*;
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 struct NodeRow {
     id: NodeId,
     name: Option<String>,
