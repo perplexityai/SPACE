@@ -45,10 +45,10 @@
 //! calls, so renewals and standby polls leave no trace and the election's
 //! `leader_election.change` span is what shows a change. The lease store's
 //! methods return `impl Future + Send`, matching the reconciler sink traits in
-//! this crate. `run` relinquishes the leadership guard on every path today, but
-//! its `result?` sits one line below the `relinquish` call and `run` has no
-//! tests, which is why the guard fails closed on drop and owns the
-//! release-or-abandon choice.
+//! this crate. `run_under` relinquishes the leadership guard on every path
+//! today, but its `result?` sits one line below the `relinquish` call and no
+//! test drives a reconciler failure through it, which is why the guard fails
+//! closed on drop and owns the release-or-abandon choice.
 
 pub(crate) use pplx_space_kube_leader_election::*;
 

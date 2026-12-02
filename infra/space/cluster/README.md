@@ -117,6 +117,12 @@ The render fails, listing every gap, unless the file supplies:
   public EC2 name. `templates/validate.yaml` refuses it on. The
   reconcile-queue GC (`SPACE_RECONCILE_QUEUE_GC_ENABLED`), which Kind runs
   against that fake, stays off as it ships.
+- `space-cluster-controller-local.firewallRulesController.enabled` stays
+  empty, so the firewall rules rollout controller
+  (`SPACE_FIREWALL_RULES_CONTROLLER_ENABLED`) stays off: no production pacing
+  is approved, and its wakeup reason needs every queue reader to decode it.
+  `templates/validate.yaml` refuses any other value, `false` included, and the
+  variable in that chart's `reconcilers.*.env` or `testHookEnv`.
 
 The Kind bring-up also passes `space-api-local`'s `values-kind.yaml`, which
 holds bench-only settings that are not test hooks, such as a 45 s

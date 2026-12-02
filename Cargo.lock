@@ -5521,6 +5521,7 @@ dependencies = [
  "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-federated-identity",
+ "pplx-space-firewall-rules-model",
  "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
  "pplx-space-guest-process",

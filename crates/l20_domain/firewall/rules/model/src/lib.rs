@@ -16,6 +16,11 @@ mod shape;
 mod test_fixtures;
 
 pub use diff::{RuleChange, RuleRevisionDiff, diff};
+
+/// The manager epoch every node-manager reports, and the controller checks
+/// with, until the epoch is made durable. A node-manager restart keeps it, so
+/// a proof from before a restart still counts.
+pub const MILESTONE_ONE_MANAGER_EPOCH: u64 = 1;
 pub use model::{
     EmptyAllOfError, FirewallRuleRevision, IntegerRange, Ipv4Prefix, Match, Name, NameError,
     PayloadHeader, PrefixLengthError, Read, ReversedRangeError, Rule, RuleId, RuleRevisionError,

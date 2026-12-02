@@ -31,11 +31,11 @@
 //! Promotion, pause and resume are an operator's: the controller never
 //! writes the rollout's phase.
 //!
-//! It's off in every deployment: no production pacing, lease or check policy
-//! is approved, and the manager epoch is a fixture's. Before anything enables
-//! it, every reader and rollback target of the queue must decode the reason
-//! ([`ReconcileReason::FirewallRulesChanged`]), and the control plane must be
-//! disposable.
+//! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
+//! allows: no production pacing, lease or check policy is approved. Before
+//! anything enables it, every reader and rollback target of the queue must
+//! decode the reason ([`ReconcileReason::FirewallRulesChanged`]), and the
+//! control plane must be disposable.
 
 use std::time::Duration;
 
@@ -53,6 +53,7 @@ use sqlx::PgPool;
 use sqlx::pool::PoolConnection;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -89,8 +90,8 @@ impl RecheckWakeup for FirewallWakeup {
     }
 }
 
-/// What [`run`] runs with; only tests have one.
-#[derive(Clone, Copy, Debug)]
+/// What [`run`] runs with, from [`Config::from_environment`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Config {
     /// Raised to [`MIN_TICK`].
     pub(crate) tick: Duration,
@@ -104,8 +105,7 @@ pub(crate) struct Config {
     /// proved.
     pub(crate) active_limit: u64,
     pub(crate) policy: CheckPolicy,
-    /// The epoch checks judge answers by: a fixture's, as nothing owns one
-    /// yet.
+    /// The epoch checks judge answers by.
     pub(crate) manager_epoch: u64,
 }
 

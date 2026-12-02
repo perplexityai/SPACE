@@ -27,6 +27,14 @@ clusterActivationAdmission:
 drainV2:
   enabled: "false"
 
+# SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout loop on
+# the elected replica. Empty renders no variable, which leaves it off; a
+# scenario that needs it sets it for its own run, with any timing overrides in
+# `reconcilers.<name>.env`. The caller-provided-cluster chart refuses it.
+# Quote the value.
+firewallRulesController:
+  enabled: ""
+
 # The activation limiter's store. The public-operation dispatcher
 # (`NativePublicOperationExecutor::new`) builds its limiter from
 # `ClusterSandboxAdmissionConfig::from_env`, which reads SPACE_REDIS_URL;

@@ -406,6 +406,7 @@ pub async fn run_reconcilers(
     substrate: Substrate,
     tls_interception_exemptions: Option<TlsInterceptionExemptions>,
     egress_profiles: EgressProfiles,
+    firewall_rules: Option<crate::firewall_rules_rollout::Config>,
     shutdown_token: CancellationToken,
 ) -> Result<ShutdownOutcome, ReconcilerRuntimeError> {
     // Share substrate clients/caches across all reconcilers in this binary so
@@ -508,9 +509,10 @@ pub async fn run_reconcilers(
                 shutdown_token.child_token(),
             )
         }),
-        // The firewall rules rollout controller. Off: nothing configures it yet.
+        // The firewall rules rollout controller, where
+        // `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` turns it on.
         tokio::spawn(crate::firewall_rules_rollout::run(
-            None,
+            firewall_rules,
             pool.clone(),
             shutdown_token.child_token(),
         )),

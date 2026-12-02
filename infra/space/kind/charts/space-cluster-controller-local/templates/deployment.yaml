@@ -230,6 +230,13 @@ spec:
             # The drain's v2 engine; see `drainV2` in values.yaml.
             - name: SPACE_DRAIN_V2_ENABLED
               value: {{ .Values.drainV2.enabled | quote }}
+            {{- with .Values.firewallRulesController }}
+            {{- /* Rendered only when set; see `firewallRulesController` in values.yaml. */}}
+            {{- if and (not (kindIs "invalid" .enabled)) (not (empty (toString .enabled))) }}
+            - name: SPACE_FIREWALL_RULES_CONTROLLER_ENABLED
+              value: {{ .enabled | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.redis.url }}
             # The limiter's shared store; see `redis` in values.yaml.
             - name: SPACE_REDIS_URL
