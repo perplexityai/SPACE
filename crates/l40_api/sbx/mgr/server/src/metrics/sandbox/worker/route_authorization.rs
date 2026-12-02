@@ -217,31 +217,6 @@ impl std::fmt::Display for RouteIdentityAdoptionReason {
     }
 }
 
-impl std::str::FromStr for RouteIdentityAdoptionReason {
-    type Err = RouteIdentityAdoptionReasonParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "absent" => Ok(Self::Absent),
-            "unchanged" => Ok(Self::Unchanged),
-            "unpublishable" => Ok(Self::Unpublishable),
-            "provisional_not_adopted" => Ok(Self::ProvisionalNotAdopted),
-            "control_plane_metadata" => Ok(Self::ControlPlaneMetadata),
-            "control_plane_activation" => Ok(Self::ControlPlaneActivation),
-            "stale_or_conflict" => Ok(Self::StaleOrConflict),
-            "pending_receipt_owns_execution" => Ok(Self::PendingReceiptOwnsExecution),
-            "lifecycle_owns_execution" => Ok(Self::LifecycleOwnsExecution),
-            "not_found" => Ok(Self::NotFound),
-            "internal" => Ok(Self::Internal),
-            _ => Err(RouteIdentityAdoptionReasonParseError),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("unknown route identity adoption reason")]
-pub struct RouteIdentityAdoptionReasonParseError;
-
 impl RouteIdentityAdoptionOutcome {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
