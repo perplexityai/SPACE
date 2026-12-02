@@ -59,19 +59,16 @@ use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG,
 };
 use pplx_space_sandbox_admission_store::{
-    LivePendingSet, PendingOwners, PendingRead, ReserveVerdict,
+    CountedIds, LivePendingSet, Member, PendingOwners, PendingRead, PendingTiming, ReserveVerdict,
 };
 use pplx_space_sandbox_model::SandboxId;
 
-use crate::controllers::substrate::{
-    CountedIds, LiveSandboxCount, LiveSandboxCountUnknown, Substrate,
-};
+use crate::controllers::substrate::{LiveSandboxCount, LiveSandboxCountUnknown, Substrate};
 
 #[cfg(test)]
 mod tests;
 
 pub use pplx_space_substrate::client_live_cap::{LiveHandoff, LiveReservation};
-use pplx_space_substrate::client_live_cap::{Member, PendingTiming};
 
 const PER_CLIENT_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_PER_CLIENT";
 const UNKNOWN_ENV: &str = "SPACE_API_CLIENT_LIVE_CAP_UNKNOWN";
@@ -666,7 +663,7 @@ impl ClientLiveCap {
         match self.read_and_count(store, &check, sandbox).await {
             Ok((read, visible, degraded)) => {
                 let pending = read
-                    .members
+                    .members()
                     .iter()
                     .filter(|member| **member != sandbox)
                     .count();
@@ -717,7 +714,7 @@ impl ClientLiveCap {
         let (visible, degraded) = match self.inner.substrate.live_sandboxes_for_client(
             &check.ids,
             Some(sandbox),
-            &read.members,
+            read.members(),
         ) {
             LiveSandboxCount::Known(visible) => (visible, None),
             LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale) => {

@@ -10,6 +10,10 @@
 //! its own lazy connection pool from the URL the caller passes, and every call
 //! is bounded by 500 ms, so a stalled Redis surfaces as an
 //! [`AdmissionStoreError`] the caller fails open on.
+//!
+//! [`LivePendingSet`]'s verbs take the admission model's [`Member`],
+//! [`PendingTiming`] and [`CountedIds`], which this crate re-exports so its
+//! callers name them here.
 
 mod activation;
 mod concurrency;
@@ -20,3 +24,5 @@ pub use activation::{ActivationBucket, TokenOutcome};
 pub use concurrency::{ConcurrencyBucket, ConcurrencySlots, SlotKey, SlotOutcome, slot_key};
 pub use error::AdmissionStoreError;
 pub use live_pending::{LivePendingSet, PendingOwners, PendingRead, ReserveVerdict};
+pub use pplx_space_sandbox_admission_model::CountedIds;
+pub use pplx_space_sandbox_admission_model::pending::{Member, PendingTiming};

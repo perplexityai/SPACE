@@ -53,7 +53,14 @@ pub(crate) enum PendingSetError {
 #[derive(Debug, Clone)]
 pub struct PendingRead {
     cutoff: String,
-    pub members: HashSet<SandboxId>,
+    members: HashSet<SandboxId>,
+}
+
+impl PendingRead {
+    /// The distinct sandboxes with an entry live at the read's cutoff.
+    pub fn members(&self) -> &HashSet<SandboxId> {
+        &self.members
+    }
 }
 
 /// The script's verdict on one reservation.
@@ -225,7 +232,8 @@ impl LivePendingSet {
 
     /// Push `member`'s expiry out by the TTL. `false` once the owner no longer
     /// holds a live member: released, forgotten by a teardown, or lapsed.
-    pub async fn renew(
+    /// [`PendingMembers::renew`] is its public route.
+    async fn renew_in_redis(
         &self,
         member: &Member<'_>,
         timing: PendingTiming,
@@ -244,7 +252,8 @@ impl LivePendingSet {
     }
 
     /// Remove `member`'s owner. The member goes with its last owner.
-    pub async fn release(&self, member: &Member<'_>) -> Result<(), AdmissionStoreError> {
+    /// [`PendingMembers::release`] is its public route.
+    async fn release_in_redis(&self, member: &Member<'_>) -> Result<(), AdmissionStoreError> {
         let _: i64 = self
             .invoke(vec![
                 "release".into(),
@@ -257,7 +266,8 @@ impl LivePendingSet {
     }
 
     /// Move `member`'s owner to sandbox `to`, without a cap check.
-    pub async fn swap(
+    /// [`PendingMembers::swap`] is its public route.
+    async fn swap_in_redis(
         &self,
         member: &Member<'_>,
         to: SandboxId,
@@ -309,11 +319,11 @@ impl PendingMembers for LivePendingSet {
         member: &'a Member<'a>,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(LivePendingSet::renew(self, member, timing).await?) })
+        Box::pin(async move { Ok(self.renew_in_redis(member, timing).await?) })
     }
 
     fn release<'a>(&'a self, member: &'a Member<'a>) -> PendingFuture<'a, ()> {
-        Box::pin(async move { Ok(LivePendingSet::release(self, member).await?) })
+        Box::pin(async move { Ok(self.release_in_redis(member).await?) })
     }
 
     fn swap<'a>(
@@ -322,6 +332,6 @@ impl PendingMembers for LivePendingSet {
         to: SandboxId,
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
-        Box::pin(async move { Ok(LivePendingSet::swap(self, member, to, timing).await?) })
+        Box::pin(async move { Ok(self.swap_in_redis(member, to, timing).await?) })
     }
 }

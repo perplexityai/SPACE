@@ -15,6 +15,11 @@ use testcontainers_modules::redis::Redis;
 
 use super::*;
 
+// The pins compare the script's hash and each verb's whole command with
+// literals, byte for byte. They are strict on purpose, to prove the move from
+// api is wire-identical; a later change to the script or its arguments may
+// relax them.
+
 /// The SHA1 of `live_pending.lua`. Every `EVALSHA` names it, and a Redis
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
@@ -28,8 +33,16 @@ const PRODUCTION_KEY: &str = "{space:live_pending}";
 const SANDBOX: &str = "019d84bd-280d-7331-99c6-b63377f3a3a2";
 const ADOPTED: &str = "019d84bd-280d-7331-99c6-b63377f3a3a3";
 
+/// The pins' timing: a TTL with a fraction shows the `{:.3}` form.
 const TIMING: PendingTiming = PendingTiming {
     ttl: Duration::from_millis(1500),
+    grace: Duration::from_secs(60),
+};
+
+/// For tests that need their members live throughout: no step of theirs
+/// waits for a lapse, so a stalled runner must not cause one.
+const LONG: PendingTiming = PendingTiming {
+    ttl: Duration::from_secs(30),
     grace: Duration::from_secs(60),
 };
 
@@ -118,7 +131,9 @@ fn monitor_words(line: &str) -> Vec<String> {
 /// Every `EVALSHA` Redis received for `key` while `run` ran, as the server
 /// logged it: the command, the script hash, the key count, the key and the
 /// arguments. `MONITOR` logs commands in execution order, so a marker sent
-/// after `run` ends the capture. Other tests' calls carry other keys.
+/// after `run` ends the capture, and a stream that ends before the marker is
+/// an error rather than a partial capture. Other tests' calls carry other
+/// keys.
 async fn evalsha_for<T>(
     url: &str,
     key: &str,
@@ -137,10 +152,12 @@ async fn evalsha_for<T>(
         .query_async(&mut conn)
         .await?;
     let mut calls = Vec::new();
+    let mut ended = false;
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(line) = lines.next().await {
             let words = monitor_words(&line);
             if words.first().map(String::as_str) == Some("ECHO") && words.get(1) == Some(&marker) {
+                ended = true;
                 break;
             }
             if words
@@ -153,6 +170,9 @@ async fn evalsha_for<T>(
         }
     })
     .await?;
+    if !ended {
+        return Err("the MONITOR stream ended before the capture's end marker".into());
+    }
     Ok((output, calls))
 }
 
@@ -297,6 +317,48 @@ async fn reserve_sends_the_read_it_counts_at() -> TestResult {
     Ok(())
 }
 
+/// `reserve` sends back, as its `ARGV[4]`, the cutoff its read returned,
+/// which is the server's string as the script wrote it (`%.6f`).
+#[tokio::test]
+async fn reserve_sends_back_the_cutoff_its_read_returned() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, key) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = Member {
+        client: &alpha,
+        sandbox: sandbox(SANDBOX),
+        owner: "owner-1",
+    };
+    let (sent, calls) = evalsha_for(&url, &key, async {
+        let read = set.read(&ids).await?;
+        let verdict = set.reserve(&ids, &read, &member, 1, 0, LONG).await?;
+        Ok::<_, AdmissionStoreError>((read, verdict))
+    })
+    .await?;
+    let (read, verdict) = sent?;
+    assert_eq!(verdict, ReserveVerdict::Admitted);
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    assert!(
+        read.cutoff
+            .split_once('.')
+            .is_some_and(|(whole, micros)| digits(whole) && digits(micros) && micros.len() == 6),
+        "kept as the script wrote it: {:?}",
+        read.cutoff
+    );
+    let reserves: Vec<_> = calls
+        .iter()
+        .filter(|call| call.get(4).map(String::as_str) == Some("reserve"))
+        .collect();
+    assert!(!reserves.is_empty(), "no reserve was sent: {calls:?}");
+    for call in reserves {
+        assert_eq!(call.get(7), Some(&read.cutoff), "{call:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn renew_sends_the_member_and_its_timing() -> TestResult {
     let Some((_node, url)) = try_redis_url().await? else {
@@ -309,7 +371,7 @@ async fn renew_sends_the_member_and_its_timing() -> TestResult {
         sandbox: sandbox(SANDBOX),
         owner: "owner-1",
     };
-    let (renewed, calls) = evalsha_for(&url, &key, set.renew(&member, TIMING)).await?;
+    let (renewed, calls) = evalsha_for(&url, &key, set.renew_in_redis(&member, TIMING)).await?;
     assert_sent(
         &calls,
         &evalsha(
@@ -333,7 +395,7 @@ async fn release_sends_the_member() -> TestResult {
         sandbox: sandbox(SANDBOX),
         owner: "owner-1",
     };
-    let (released, calls) = evalsha_for(&url, &key, set.release(&member)).await?;
+    let (released, calls) = evalsha_for(&url, &key, set.release_in_redis(&member)).await?;
     assert_sent(
         &calls,
         &evalsha(&key, &["release", "alpha", SANDBOX, "owner-1"]),
@@ -354,8 +416,12 @@ async fn swap_sends_both_sandboxes() -> TestResult {
         sandbox: sandbox(SANDBOX),
         owner: "owner-1",
     };
-    let (moved, calls) =
-        evalsha_for(&url, &key, set.swap(&member, sandbox(ADOPTED), TIMING)).await?;
+    let (moved, calls) = evalsha_for(
+        &url,
+        &key,
+        set.swap_in_redis(&member, sandbox(ADOPTED), TIMING),
+    )
+    .await?;
     assert_sent(
         &calls,
         &evalsha(
@@ -386,7 +452,7 @@ async fn owners_and_forget_send_the_snapshot() -> TestResult {
             owner,
         };
         let read = set.read(&ids).await?;
-        set.reserve(&ids, &read, &member, 1, 0, TIMING).await?;
+        set.reserve(&ids, &read, &member, 1, 0, LONG).await?;
     }
 
     let (owners, calls) = evalsha_for(&url, &key, set.owners(sandbox(SANDBOX))).await?;
@@ -436,11 +502,11 @@ async fn each_verb_answers_for_its_state() -> TestResult {
     let empty_read = set.read(&ids).await?;
     assert!(empty_read.members.is_empty());
     let verdict = set
-        .reserve(&ids, &empty_read, &member(first, "a"), 1, 0, TIMING)
+        .reserve(&ids, &empty_read, &member(first, "a"), 1, 0, LONG)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Admitted, "under the cap");
     let verdict = set
-        .reserve(&ids, &empty_read, &member(first, "b"), 1, 0, TIMING)
+        .reserve(&ids, &empty_read, &member(first, "b"), 1, 0, LONG)
         .await?;
     assert_eq!(
         verdict,
@@ -448,17 +514,17 @@ async fn each_verb_answers_for_its_state() -> TestResult {
         "its own sandbox is pending"
     );
     let verdict = set
-        .reserve(&ids, &empty_read, &member(second, "c"), 1, 0, TIMING)
+        .reserve(&ids, &empty_read, &member(second, "c"), 1, 0, LONG)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Retry, "the read missed `first`");
     let read = set.read(&ids).await?;
     assert_eq!(read.members, HashSet::from([first]));
     let verdict = set
-        .reserve(&ids, &read, &member(second, "c"), 1, 0, TIMING)
+        .reserve(&ids, &read, &member(second, "c"), 1, 0, LONG)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Refused, "at the cap");
     let verdict = set
-        .reserve(&ids, &read, &member(second, "c"), 2, 1, TIMING)
+        .reserve(&ids, &read, &member(second, "c"), 2, 1, LONG)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Refused, "a visible sandbox counts");
     let old = PendingRead {
@@ -466,7 +532,7 @@ async fn each_verb_answers_for_its_state() -> TestResult {
         members: HashSet::new(),
     };
     let verdict = set
-        .reserve(&ids, &old, &member(second, "c"), 9, 0, TIMING)
+        .reserve(&ids, &old, &member(second, "c"), 9, 0, LONG)
         .await?;
     assert_eq!(
         verdict,
@@ -475,17 +541,17 @@ async fn each_verb_answers_for_its_state() -> TestResult {
     );
 
     let held: &dyn PendingMembers = &set;
-    assert!(held.renew(&member(first, "a"), TIMING).await?, "renewed");
+    assert!(held.renew(&member(first, "a"), LONG).await?, "renewed");
     assert!(
-        held.swap(&member(first, "b"), second, TIMING).await?,
+        held.swap(&member(first, "b"), second, LONG).await?,
         "moved to `second`"
     );
     assert!(
-        !held.swap(&member(first, "b"), second, TIMING).await?,
+        !held.swap(&member(first, "b"), second, LONG).await?,
         "`b` no longer holds `first`"
     );
     assert!(
-        !held.renew(&member(first, "b"), TIMING).await?,
+        !held.renew(&member(first, "b"), LONG).await?,
         "nor renews it"
     );
     assert_eq!(set.owners(first).await?.owners, ["alpha|a"]);
@@ -498,11 +564,46 @@ async fn each_verb_answers_for_its_state() -> TestResult {
     let snapshot = set.owners(first).await?;
     let read = set.read(&ids).await?;
     let verdict = set
-        .reserve(&ids, &read, &member(first, "d"), 1, 0, TIMING)
+        .reserve(&ids, &read, &member(first, "d"), 1, 0, LONG)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Renewed);
     set.forget(snapshot).await?;
     assert_eq!(set.owners(first).await?.owners, ["alpha|d"]);
+
+    // `reserve` sends back every member the read returned: with two held
+    // under a cap of 2, a third on a fresh read is refused, not retried.
+    let beta = id("beta");
+    let beta_ids = CountedIds::Exactly(vec![beta.clone()]);
+    let held_by_beta = |sandbox, owner| Member {
+        client: &beta,
+        sandbox,
+        owner,
+    };
+    let (one, two) = (SandboxId::new(), SandboxId::new());
+    for (sandbox, owner) in [(one, "e"), (two, "f")] {
+        let read = set.read(&beta_ids).await?;
+        let verdict = set
+            .reserve(&beta_ids, &read, &held_by_beta(sandbox, owner), 2, 0, LONG)
+            .await?;
+        assert_eq!(verdict, ReserveVerdict::Admitted, "under the cap of 2");
+    }
+    let read = set.read(&beta_ids).await?;
+    assert_eq!(read.members(), &HashSet::from([one, two]));
+    let verdict = set
+        .reserve(
+            &beta_ids,
+            &read,
+            &held_by_beta(SandboxId::new(), "g"),
+            2,
+            0,
+            LONG,
+        )
+        .await?;
+    assert_eq!(
+        verdict,
+        ReserveVerdict::Refused,
+        "both counted from the read"
+    );
     Ok(())
 }
 
@@ -535,11 +636,11 @@ async fn a_lapsed_member_is_never_revived_past_the_cap() -> TestResult {
     let before_lapse = set.read(&ids).await?;
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert!(
-        !set.renew(&member(lapsing, "first"), short).await?,
+        !set.renew_in_redis(&member(lapsing, "first"), short).await?,
         "not renewed"
     );
     assert!(
-        !set.swap(&member(lapsing, "first"), SandboxId::new(), short)
+        !set.swap_in_redis(&member(lapsing, "first"), SandboxId::new(), short)
             .await?,
         "not moved"
     );
