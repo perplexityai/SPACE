@@ -1,10 +1,12 @@
 //! Golden fixtures for the create, lifecycle and update operation payloads.
 //!
-//! Each file under `fixtures/` holds the bytes a released binary writes into
-//! `public_operations.payload_json`; the executor of another release reads
-//! them during a deploy or rollback. A failure means the stored format
-//! changed: do not regenerate the file. Keep the old fixture decoding, and add
-//! the new form beside it with a mixed-version plan.
+//! Each file under `fixtures/` holds payloads the admin and native routes
+//! write into the `jsonb` column `public_operations.payload_json`; the
+//! executor of another release reads them during a deploy or rollback.
+//! Payloads compare as JSON values, because `jsonb` keeps no key order. A
+//! mismatch means the stored format changed: do not regenerate the file.
+//! Keep the old fixture decoding, and add the new form beside it with a
+//! mixed-version plan.
 
 use pplx_space_public_api::{CreateSandboxRequest, PublicSandboxMetadataValue, SandboxResources};
 use pplx_space_test_env::TestResult;
@@ -17,7 +19,8 @@ const SANDBOX: PublicSandboxId =
 
 /// Decodes each element of `fixture` the way the executor reads a payload,
 /// hands it to `check` beside the expected value, and requires the decoded
-/// payloads to re-encode to the fixture's bytes.
+/// payload to re-encode with `serde_json::to_value`, as the routes' `into_json`
+/// does, to the fixture's JSON value.
 fn assert_payload_fixture<T>(
     name: &str,
     fixture: &str,
@@ -29,17 +32,15 @@ where
 {
     let stored: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
     assert_eq!(stored.len(), expected.len(), "{name}: case count");
-    let mut decoded = Vec::new();
     for (value, (case, want)) in stored.into_iter().zip(expected) {
-        let payload: T = serde_json::from_value(value)?;
+        let payload: T = serde_json::from_value(value.clone())?;
         check(&format!("{name}: {case}"), &payload, want);
-        decoded.push(payload);
+        assert_eq!(
+            serde_json::to_value(&payload)?,
+            value,
+            "{name}: {case}: re-encoded value"
+        );
     }
-    assert_eq!(
-        serde_json::to_string_pretty(&decoded)? + "\n",
-        fixture,
-        "{name}: re-encoded bytes"
-    );
     Ok(())
 }
 
@@ -124,24 +125,36 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
         pool_claim: None,
         requested_by_user_id: None,
     };
-    let full = CreateSandboxOperationPayload {
-        sandbox_id: SANDBOX,
-        request: create_request()?,
-        metric_client_id: Some("example-client".to_string()),
+    // The admin route pins placement and records who asked; it sets nothing
+    // the native route sets.
+    let admin = CreateSandboxOperationPayload {
         node_pool: Some(NodePoolName::parse("isolated")?),
+        requested_by_user_id: Some(UserId::from_uuid(Uuid::from_u128(
+            0x0193_0000_0000_7000_8000_0000_0000_0024,
+        ))),
+        ..minimal.clone()
+    };
+    // The native route never pins placement or records a requester.
+    let native_federated = CreateSandboxOperationPayload {
+        metric_client_id: Some("example-client".to_string()),
         federated_create: Some(federated_create()?),
         pool_claim: Some(CreateSandboxPoolClaim {
             claim_id: Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0022),
             pool_slot_id: Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0023),
         }),
-        requested_by_user_id: Some(UserId::from_uuid(Uuid::from_u128(
-            0x0193_0000_0000_7000_8000_0000_0000_0024,
-        ))),
+        ..minimal.clone()
     };
     assert_payload_fixture(
         "create-sandbox.json",
         include_str!("fixtures/create-sandbox.json"),
-        &[("minimal", minimal), ("every optional field", full)],
+        &[
+            ("minimal", minimal),
+            ("admin with node pool and requester", admin),
+            (
+                "native federated with client attribution and pool claim",
+                native_federated,
+            ),
+        ],
         assert_same_create,
     )
 }

@@ -1,12 +1,22 @@
 //! Golden fixtures for the fork payload codec and the fork request
 //! fingerprint.
 //!
-//! Each file under `fixtures/` holds the bytes a released binary writes into
-//! `public_operations.payload_json`; old and new binaries read each other's
-//! rows during a deploy or rollback. The expected values are built field by
-//! field here, not through the payload's own transitions. A failure means the
-//! stored format changed: do not regenerate the file. Keep the old fixture
-//! decoding, and add the new form beside it with a mixed-version plan.
+//! `fork-v1-phases.json` and `fork-federated.json` hold the payloads this
+//! release writes into the `jsonb` column `public_operations.payload_json`;
+//! old and new binaries read each other's rows during a deploy or rollback.
+//! V2 is the envelope this release decodes for a fork with an explicit
+//! storage class. No release writes it yet: only tests set a class
+//! (`ForkRequest::with_disk_storage_class` is `#[cfg(test)]`), so
+//! `fork-v2-phases.json` pins what a later writer must produce, in the two
+//! phases a classed fork can reach. The expected values are built field by
+//! field here, not through the payload's own transitions.
+//!
+//! Payloads compare as JSON values, because `jsonb` keeps no key order. A
+//! mismatch means the stored format changed: do not regenerate the file.
+//! Keep the old fixture decoding, and add the new form beside it with a
+//! mixed-version plan.
+
+use std::collections::BTreeSet;
 
 use pplx_space_test_env::TestResult;
 
@@ -75,7 +85,8 @@ fn restoring() -> TestResult<ForkRestoringTarget> {
 }
 
 /// One payload per persisted workflow phase and artifact progress, in the
-/// order the fixtures list them.
+/// order the fixtures list them. [`variants`] checks that it covers every
+/// variant.
 fn every_phase() -> TestResult<Vec<(&'static str, ForkSandboxPayloadV1)>> {
     let base = base_payload()?;
     let mut legacy = base.clone();
@@ -168,6 +179,55 @@ fn every_phase() -> TestResult<Vec<(&'static str, ForkSandboxPayloadV1)>> {
     ])
 }
 
+/// The variants of the workflow, its artifact progress, its outcome and the
+/// frozen source's lifecycle that `payload` carries. Each `match` names every
+/// variant, so a new one fails to compile here until it has a label, and the
+/// V1 test then fails until [`every_phase`] has a case for it.
+fn variants(payload: &ForkSandboxPayloadV1) -> Vec<&'static str> {
+    let lifecycle = |source: &ForkFrozenSource| match source.lifecycle {
+        ForkSourceLifecycle::Started => "source started",
+        ForkSourceLifecycle::Paused => "source paused",
+        ForkSourceLifecycle::Suspended => "source suspended",
+    };
+    match &payload.workflow {
+        ForkWorkflowState::AwaitingSource => vec!["awaiting_source"],
+        ForkWorkflowState::MaterializingArtifact(materializing) => vec![
+            "materializing_artifact",
+            match materializing.progress {
+                ForkArtifactProgress::Live(_) => "live progress",
+                ForkArtifactProgress::Suspended(_) => "suspended artifact",
+            },
+            lifecycle(&materializing.source),
+        ],
+        ForkWorkflowState::RestoringTarget(restoring) => {
+            vec!["restoring_target", lifecycle(&restoring.source)]
+        }
+        ForkWorkflowState::TargetCompleted(completed) => vec![
+            "target_completed",
+            match completed.result {
+                ForkTargetOutcome::Succeeded { .. } => "succeeded",
+                ForkTargetOutcome::Failed { .. } => "failed",
+            },
+            lifecycle(&completed.restore.source),
+        ],
+    }
+}
+
+/// Every label [`variants`] can return.
+const EVERY_VARIANT: [&str; 11] = [
+    "awaiting_source",
+    "materializing_artifact",
+    "live progress",
+    "suspended artifact",
+    "restoring_target",
+    "target_completed",
+    "succeeded",
+    "failed",
+    "source started",
+    "source paused",
+    "source suspended",
+];
+
 fn egress_selection(header: &str) -> TestResult<crate::egress_profiles::EgressProfileSelection> {
     Ok(crate::egress_profiles::EgressProfiles::from_config(
         r#"{"alpha":{"allow":[{"domain":"alpha.example.test"}]},"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
@@ -235,8 +295,10 @@ fn federated_payloads() -> TestResult<Vec<(&'static str, ForkSandboxPayloadV1)>>
     ])
 }
 
-/// Decodes `fixture` through the executor's read path and re-encodes it
-/// through admission's write path, comparing each element with `expected`.
+/// Decodes `fixture` through the executor's read path, compares each element
+/// with `expected`, and re-encodes the decoded payloads with
+/// `serde_json::to_value`, as admission and the store write them, to the
+/// fixture's JSON value.
 fn assert_fork_fixture(
     name: &str,
     fixture: &str,
@@ -245,45 +307,64 @@ fn assert_fork_fixture(
     let stored: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
     assert_eq!(stored.len(), expected.len(), "{name}: case count");
     let mut decoded = Vec::new();
-    for (value, (case, want)) in stored.into_iter().zip(expected) {
-        let payload = decode_fork_payload(value)?;
+    for (value, (case, want)) in stored.iter().zip(expected) {
+        let payload = decode_fork_payload(value.clone())?;
         assert_eq!(&payload, want, "{name}: {case}");
+        assert_eq!(
+            &serde_json::to_value(ForkSandboxPayload::from_payload(payload.clone()))?,
+            value,
+            "{name}: {case}: re-encoded value"
+        );
         decoded.push(payload);
     }
-    let encoded: Vec<_> = decoded
-        .iter()
-        .cloned()
-        .map(ForkSandboxPayload::from_payload)
-        .collect();
-    assert_eq!(
-        serde_json::to_string_pretty(&encoded)? + "\n",
-        fixture,
-        "{name}: re-encoded bytes"
-    );
     Ok(decoded)
 }
 
 #[test]
 fn v1_fork_payload_fixture_decodes_and_re_encodes_in_every_phase() -> TestResult {
+    let cases = every_phase()?;
+    let covered: BTreeSet<_> = cases
+        .iter()
+        .flat_map(|(_, payload)| variants(payload))
+        .collect();
+    assert_eq!(covered, BTreeSet::from(EVERY_VARIANT), "every variant");
     assert_fork_fixture(
         "fork-v1-phases.json",
         include_str!("fixtures/fork-v1-phases.json"),
-        &every_phase()?,
+        &cases,
     )?;
     Ok(())
 }
 
+/// The executor refuses a classed fork unless its source is suspended, so a
+/// V2 payload reaches only these two phases.
 #[test]
-fn v2_fork_payload_fixture_decodes_and_re_encodes_in_every_phase() -> TestResult {
-    let classes = [ForkDiskStorageClass::Hot, ForkDiskStorageClass::Cold];
-    let expected: Vec<_> = every_phase()?
-        .into_iter()
-        .zip(classes.into_iter().cycle())
-        .map(|((case, mut payload), class)| {
-            payload.disk_storage_class = Some(class);
-            (case, payload)
-        })
-        .collect();
+fn v2_fork_payload_fixture_decodes_and_re_encodes_for_a_suspended_source() -> TestResult {
+    let base = base_payload()?;
+    let expected = [
+        (
+            "awaiting_source",
+            ForkSandboxPayloadV1 {
+                disk_storage_class: Some(ForkDiskStorageClass::Hot),
+                ..base.clone()
+            },
+        ),
+        (
+            "materializing_artifact, suspended source",
+            ForkSandboxPayloadV1 {
+                disk_storage_class: Some(ForkDiskStorageClass::Cold),
+                workflow: ForkWorkflowState::MaterializingArtifact(ForkMaterializingArtifact {
+                    source: frozen(ForkSourceLifecycle::Suspended)?,
+                    capture_id: CAPTURE,
+                    progress: ForkArtifactProgress::Suspended(ForkSuspendedArtifact {
+                        source_snapshot_id: SOURCE_SNAPSHOT,
+                        source_snapshot_storage_location_id: SOURCE_SNAPSHOT_LOCATION,
+                    }),
+                }),
+                ..base
+            },
+        ),
+    ];
     assert_fork_fixture(
         "fork-v2-phases.json",
         include_str!("fixtures/fork-v2-phases.json"),
@@ -318,7 +399,9 @@ fn federated_fork_payload_fixture_decodes_re_encodes_and_scrubs() -> TestResult 
 
 /// The digest is the SHA-256 of the compact preimage, computed outside this
 /// crate. Optional members are omitted when unset, so a request that sets
-/// none of them keeps the digest it had before they existed.
+/// none of them keeps the digest it had before they existed. No release sets
+/// a storage class yet, so the `HOT` and `COLD` cases pin what a later writer
+/// must produce.
 #[test]
 fn fork_request_fingerprints_keep_their_digests() -> TestResult {
     let plain = ForkRequest::from_wire(Some(300), Some(1))?;
@@ -371,4 +454,21 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
         );
     }
     Ok(())
+}
+
+/// Every fork's idempotency lock and stored record are keyed by this path
+/// template, so a retry that lands on another release finds the same lock
+/// and record. Releases before the `sbx_` switch match a fork's source by
+/// the bare UUID that the default `target_id` records.
+#[test]
+fn fork_idempotency_path_and_target_id_keep_their_form() {
+    assert_eq!(FORK_PATH_TEMPLATE.as_str(), "/sandboxes/{sandboxID}/fork");
+    assert_eq!(
+        fork_operation_target_id(SOURCE, false),
+        "01930000-0000-7000-8000-000000000001"
+    );
+    assert_eq!(
+        fork_operation_target_id(SOURCE, true),
+        "sbx_01930000-0000-7000-8000-000000000001"
+    );
 }

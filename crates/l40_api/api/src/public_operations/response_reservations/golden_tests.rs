@@ -2,10 +2,11 @@
 //! stores in its `response_json`.
 //!
 //! A request reserves the key in one release and may complete it, or replay
-//! it, in another, so each release must read the records the other writes. A
-//! failure means the stored format changed: do not regenerate the file. Keep
-//! the old fixture decoding, and add the new form beside it with a
-//! mixed-version plan.
+//! it, in another, so each release must read the records the other writes.
+//! `response_json` is `jsonb`, which keeps no key order, so the records
+//! compare as JSON values. A mismatch means the stored format changed: do not
+//! regenerate the file. Keep the old fixture decoding, and add the new form
+//! beside it with a mixed-version plan.
 
 use pplx_space_test_env::TestResult;
 
@@ -24,8 +25,9 @@ fn stored_reservation_fixture_decodes_and_re_encodes() -> TestResult {
         },
     ];
 
-    let decoded: Vec<StoredReservation> = serde_json::from_str(FIXTURE)?;
+    let stored: serde_json::Value = serde_json::from_str(FIXTURE)?;
+    let decoded: Vec<StoredReservation> = serde_json::from_value(stored.clone())?;
     assert_eq!(decoded, expected);
-    assert_eq!(serde_json::to_string_pretty(&decoded)? + "\n", FIXTURE);
+    assert_eq!(serde_json::to_value(&decoded)?, stored);
     Ok(())
 }
