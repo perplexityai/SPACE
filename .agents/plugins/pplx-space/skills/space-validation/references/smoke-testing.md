@@ -29,8 +29,8 @@ declares no packages runs only the public inventory.
 
 If a new test needs a missing operation, extend the typed fixtures, adapters, or
 capabilities alongside the scenario. Follow `space_smoke/AGENTS.md` for what a
-scenario may assert on, and the API boundary in `infra/space/kind/AGENTS.md` for
-Kind state manipulation.
+scenario may assert on and for Kind state manipulation, and the API boundary
+in `infra/space/kind/AGENTS.md`.
 
 Don't introduce a smoke test outside the framework: no new Bash or standalone
 Python smoke script, and no new test added to an existing script or to inline
@@ -108,12 +108,15 @@ Do not bake smoke-sized reconciler knobs (tick, grace, dry-run) into the kind
 chart values; before treating any chart value as arbitrary, grep the env var
 name under `crates/` for the consuming validation.
 
-Scope such knobs to the scenario instead: record the deployment's standing
-env through a named, allowlisted operation, apply the overrides, await the
-rollout, and restore the record in a scenario phase rather than in scenario
-cleanup — the cleanup budget is `min(120 s, 10 %)` of the scenario timeout
-and cannot absorb a rollout wait. `infra/space/kind/README.md` documents
-the local kind harness these scenarios run on.
+Scope such knobs to the scenario instead. Deployment environment overrides go
+through the typed harness ops in `space_smoke/adapters.py` (capture the
+standing literals, restore from the capture, verify running pods): record the
+deployment's standing env through a named, allowlisted operation, apply the
+overrides, await the rollout, and restore the record in a scenario phase
+rather than in scenario cleanup — the cleanup budget is `min(120 s, 10 %)` of
+the scenario timeout and cannot absorb a rollout wait.
+`infra/space/kind/README.md` documents the local kind harness these scenarios
+run on.
 
 ## In-cluster smoke Jobs
 
