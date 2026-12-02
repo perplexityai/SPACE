@@ -189,6 +189,14 @@ down to 0.40. The chart renders the four only when `rustBuild` is
 `snapshotReaper` replaces `chart/values-builder.yaml`'s null in the builder
 release.
 
+Upgrading an install made from an earlier version of this chart turns both
+loops off. Those versions inherited the bench's settings: eviction always
+engaged at a two-minute idle, and the reaper always engaged, with the bench's
+test-hook timers under a `test-hooks` build. To keep a loop running across the
+upgrade, set its `enabled: true` in your values file before you upgrade, with
+`engageFraction: "0"` if you want the always-engaged gate it had. Any other key
+you leave out takes the binary's default, not the bench's.
+
 node-ctl's firewall rule delivery is Kind-only for now.
 `templates/validate.yaml` refuses `space-node-ctl-local.firewallRules.enabled`
 (`SPACE_NODECTL_FIREWALL_RULES_ENABLED`) with any value but empty, `false`
