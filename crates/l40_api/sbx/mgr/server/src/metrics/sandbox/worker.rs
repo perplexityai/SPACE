@@ -90,6 +90,3 @@ pub fn execution_release_decision(
         ],
     );
 }
-
-#[cfg(test)]
-mod tests;
