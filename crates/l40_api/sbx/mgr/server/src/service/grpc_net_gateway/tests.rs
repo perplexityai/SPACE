@@ -1,10 +1,16 @@
 //! The cycle's socket handover and its fallback, against an in-process
 //! node-manager.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
 use super::*;
 use crate::node_manager_transport::fake::FakeNodeManager;
+use crate::service::SandboxManagerServiceOptions;
 use crate::service::tests::service_tests::insert_test_sandbox_with_runtime;
+use crate::state::SandboxState;
 use pplx_space_node_mgr_client::proto::{LaunchRequest, LaunchResponse, StopProcessResponse};
+use pplx_space_sandbox_model::SandboxId;
 
 /// The pid `insert_test_sandbox_with_runtime` records for the gateway.
 const OLD_PID: u32 = 10_002;

@@ -41,22 +41,14 @@ use pplx_space_sandbox_model::{
     ExecutionGeneration, IncompleteSandboxRouteIdentityError, SandboxCleanupEpisodeId, SandboxId,
     SandboxQuarantineReasonCode, SandboxRouteIdentity, SandboxRuntimeLabel, SpaceApiRouteIdentity,
 };
-use pplx_space_spaced_guest_protocol::{validate_duration, validate_optional_reason};
 use pplx_space_spaced_host_client::proto as host_proto;
+#[cfg(test)]
+use pplx_space_spaced_protocol::proto::host_control::GetNetworkPolicyRequest as HostControlGetNetworkPolicyRequest;
+#[cfg(test)]
 use pplx_space_spaced_protocol::proto::host_control::host_control_server::HostControl;
 use pplx_space_spaced_protocol::proto::host_control::{
-    ActiveForAccepted as HostControlActiveForAccepted, ActivityState as HostControlActivityState,
-    Denied as HostControlDenied, GetNetworkPolicyRequest as HostControlGetNetworkPolicyRequest,
-    GetNetworkPolicyResponse as HostControlGetNetworkPolicyResponse,
-    IssueGatewayIntermediateCertificateRequest, IssueGatewayIntermediateCertificateResponse,
-    RequestActiveForRequest as HostControlRequestActiveForRequest,
-    RequestActiveForResponse as HostControlRequestActiveForResponse,
-    RequestShutdownRequest as HostControlShutdownRequest,
-    RequestShutdownResponse as HostControlShutdownResponse,
-    SetActivityStateRequest as HostControlSetActivityStateRequest,
-    SetActivityStateResponse as HostControlSetActivityStateResponse,
+    ActiveForAccepted as HostControlActiveForAccepted, Denied as HostControlDenied,
     request_active_for_response::Outcome as HostControlActiveForOutcome,
-    request_shutdown_response::Outcome as HostControlShutdownOutcome,
 };
 use pplx_space_state_reconciliation::{ApplyDecisionKind, FACET_NETWORK_POLICY};
 use pplx_space_template_cache_permissions::{

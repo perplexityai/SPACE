@@ -1,4 +1,5 @@
-use super::*;
+use std::time::Duration;
+
 use pplx_space_common_grpc::{
     DEFAULT_GRPC_CONNECT_RETRY_POLICY, DEFAULT_LOCAL_GRPC_RETRY_POLICY, GrpcRetryContext,
     GrpcRetryPolicy,
@@ -7,9 +8,28 @@ use pplx_space_credential_injection::proto::ResolvedNetworkCredential;
 use pplx_space_credmgr_client::{
     NETWORK_CREDENTIAL_RESOLUTION_TIMEOUT, proto::ResolveNetworkCredentialsRequest,
 };
+use pplx_space_durations::parse_grpc_timeout;
 use pplx_space_net_common::EffectiveNetworkPolicyRef;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_spaced_guest_protocol::{validate_duration, validate_optional_reason};
+use pplx_space_spaced_protocol::proto::host_control::host_control_server::HostControl;
+use pplx_space_spaced_protocol::proto::host_control::{
+    ActivityState as HostControlActivityState, Denied as HostControlDenied,
+    GetNetworkPolicyRequest as HostControlGetNetworkPolicyRequest,
+    GetNetworkPolicyResponse as HostControlGetNetworkPolicyResponse,
+    IssueGatewayIntermediateCertificateRequest, IssueGatewayIntermediateCertificateResponse,
+    RequestActiveForRequest as HostControlRequestActiveForRequest,
+    RequestActiveForResponse as HostControlRequestActiveForResponse,
+    RequestShutdownRequest as HostControlShutdownRequest,
+    RequestShutdownResponse as HostControlShutdownResponse,
+    SetActivityStateRequest as HostControlSetActivityStateRequest,
+    SetActivityStateResponse as HostControlSetActivityStateResponse,
+    request_shutdown_response::Outcome as HostControlShutdownOutcome,
+};
+use tonic::{Request, Response, Status};
 
-use super::network_policy::EffectiveNetworkPolicy;
+use super::SandboxManagerService;
+use super::network_policy::{EffectiveNetworkPolicy, effective_network_policy_ref};
 
 // Add local authorization and transport headroom to the owning downstream
 // budgets. Shorter caller deadlines win.
