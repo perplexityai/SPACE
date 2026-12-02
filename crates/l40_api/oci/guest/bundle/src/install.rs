@@ -123,7 +123,12 @@ pub(super) fn install_current_guest_with_privilege(
     )
 }
 
-pub(crate) fn install_working_directory(
+/// Writes `working_dir`'s bytes, without a trailing newline, to
+/// `etc/spaced/working-directory` under `target_root`, replacing any entry
+/// there. With `as_root`, each command is built by
+/// [`pplx_space_root_command::command_as_root`]; without it, each runs as the
+/// calling user.
+pub fn install_working_directory(
     target_root: &Path,
     working_dir: &Path,
     as_root: bool,

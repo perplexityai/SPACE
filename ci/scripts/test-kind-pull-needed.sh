@@ -55,6 +55,8 @@ assert_needed() {
 # `*` also crosses `/`, would answer `true`.
 assert_needed true space_smoke/adapters.py
 assert_needed true crates/l40_api/build/mgr/engine/src/deep/nested.rs
+assert_needed true crates/l40_api/oci/guest/bundle/src/install.rs
+assert_needed true crates/l10_foundation/root/command/src/lib.rs
 assert_needed true crates/l10_foundation/oci/registry/src/ecr_auth.rs
 assert_needed true crates/l50_app/cluster/controller/svc/src/main.rs
 assert_needed true crates/l40_api/cluster/controller/server/src/leader_election/mod.rs

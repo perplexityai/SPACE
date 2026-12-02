@@ -1,3 +1,11 @@
+//! Captures the guest's programs, configuration and their shared-library
+//! dependencies from a seed root filesystem into a [`GuestBundle`], and
+//! installs that bundle, the current guest binaries and the image's working
+//! directory into another root filesystem. The bundle is the seed's userspace
+//! captured for OCI image assembly, not the `spaced` release bundle that guest
+//! updates install; [`install_current_guest`] copies the current `spaced` and
+//! `spaced-svc` in and records `bundle_version`.
+
 mod archive;
 mod dependencies;
 mod install;
@@ -7,11 +15,13 @@ use std::process::Command;
 
 pub use archive::GuestBundle;
 pub use install::install_current_guest;
-pub(crate) use install::install_working_directory;
+pub use install::install_working_directory;
 
-use crate::command_as_root;
+use pplx_space_root_command::command_as_root;
 
-pub(super) const REQUIRED_PATHS: &[&str] = &[
+/// Seed paths, relative to its root, that a capture requires: it fails with
+/// [`GuestBundleError::MissingPath`] when one is absent.
+pub const REQUIRED_PATHS: &[&str] = &[
     "bin/bash",
     "bin/sh",
     "etc/group",
@@ -32,7 +42,8 @@ pub(super) const REQUIRED_PATHS: &[&str] = &[
     "usr/sbin/sshd",
 ];
 
-pub(super) const OPTIONAL_PATHS: &[&str] = &[
+/// Seed paths, relative to its root, that a capture carries when they exist.
+pub const OPTIONAL_PATHS: &[&str] = &[
     "bin/mkdir",
     "bin/mknod",
     "bin/rm",
@@ -122,7 +133,7 @@ pub enum GuestBundleError {
     },
 }
 
-pub(super) fn normalize_relative_path(path: &Path) -> Result<PathBuf, GuestBundleError> {
+pub(crate) fn normalize_relative_path(path: &Path) -> Result<PathBuf, GuestBundleError> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -144,7 +155,7 @@ pub(super) fn normalize_relative_path(path: &Path) -> Result<PathBuf, GuestBundl
     Ok(normalized)
 }
 
-pub(super) fn privileged_command(program: &str, as_root: bool) -> Command {
+pub(crate) fn privileged_command(program: &str, as_root: bool) -> Command {
     if as_root {
         command_as_root(program)
     } else {
@@ -152,7 +163,7 @@ pub(super) fn privileged_command(program: &str, as_root: bool) -> Command {
     }
 }
 
-pub(super) fn run_status(
+pub(crate) fn run_status(
     operation: GuestBundleOperation,
     command: &mut Command,
 ) -> Result<(), GuestBundleError> {
@@ -171,7 +182,7 @@ pub(super) fn run_status(
     }
 }
 
-pub(super) fn path_arg(path: &Path) -> String {
+pub(crate) fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 

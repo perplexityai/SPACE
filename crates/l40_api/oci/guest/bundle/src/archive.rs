@@ -12,7 +12,11 @@ use super::{
 
 pub struct GuestBundle {
     archive: tempfile::NamedTempFile,
-    pub(crate) slots: bool,
+    /// Whether the seed declared the slotted update contract
+    /// (`etc/spaced/update-contract`); pass it to [`install_current_guest`].
+    ///
+    /// [`install_current_guest`]: crate::install_current_guest
+    pub slots: bool,
     managed_directories: Vec<PathBuf>,
 }
 
