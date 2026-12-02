@@ -288,6 +288,9 @@ pub(super) fn parse_json_body<T: serde::de::DeserializeOwned>(
 /// The generation an `If-Match` header asks a write to apply at: `None` when
 /// the header is absent, which makes the write unconditional. The error is a
 /// 400 message, so each caller answers it in its own error shape.
+///
+/// Digits, bare or in one balanced pair of quotes, as the admin OpenAPI
+/// pattern says: a truncated `"0` is refused rather than read as 0.
 pub(super) fn parse_if_match_generation(headers: &HeaderMap) -> Result<Option<u64>, &'static str> {
     let Some(value) = headers.get(header::IF_MATCH) else {
         return Ok(None);
@@ -295,9 +298,16 @@ pub(super) fn parse_if_match_generation(headers: &HeaderMap) -> Result<Option<u6
     let raw = value
         .to_str()
         .map_err(|_| "Invalid If-Match header")?
-        .trim()
-        .trim_matches('"');
-    raw.parse::<u64>()
+        .trim();
+    let digits = raw
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .unwrap_or(raw);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("If-Match must be a generation number");
+    }
+    digits
+        .parse::<u64>()
         .map(Some)
         .map_err(|_| "If-Match must be a generation number")
 }
@@ -376,3 +386,6 @@ pub(super) async fn require_managing_org_admin(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

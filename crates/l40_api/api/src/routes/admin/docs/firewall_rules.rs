@@ -1,4 +1,5 @@
-//! Admin OpenAPI entries for `/firewall-rules` and `/firewall-rollouts`.
+//! Admin OpenAPI entries for `/firewall-rules`, `/firewall-rollouts` and its
+//! phase changes.
 
 use pplx_space_firewall_rules_store::{REASON_MAX_CHARS, REPORT_MAX_AGE};
 use serde_json::{Map, Value, json};
@@ -118,4 +119,60 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
             }
         }),
     );
+    let actions = [
+        (
+            "pause",
+            "Pause a firewall rules rollout",
+            "Stops new work on a canary or rolling rollout: nothing is leased, issued or checked until resume, and a lease in flight can only be renewed, requeued, failed or redriven. The rollout keeps its slot.",
+        ),
+        (
+            "resume",
+            "Resume a paused firewall rules rollout",
+            "Returns a paused rollout to rolling once it has issued more than one item, which only rolling does, and to canary otherwise. Never a promotion: a rollout paused right after promotion returns to canary, to be promoted again. Restarts the checks of issued items not yet done or failed.",
+        ),
+        (
+            "promote",
+            "Promote a firewall rules rollout past its canary",
+            "Moves a canary to rolling once its one issued item is done and its node is still assigned the generation and revision that item issued. The check proved the canary when it wrote the item done; promotion doesn't judge that proof again, however old it is.",
+        ),
+    ];
+    for (verb, summary, description) in actions {
+        paths.insert(
+            format!("/firewall-rollouts/{{rollout_id}}:{verb}"),
+            json!({
+                "post": {
+                    "summary": summary,
+                    "description": description,
+                    "parameters": [
+                        { "name": "rollout_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+                        { "name": "If-Match", "in": "header", "required": true, "description": "The rollout generation the change was decided on, optionally quoted", "schema": { "type": "string", "pattern": super::IF_MATCH_GENERATION_PATTERN } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["reason"],
+                                    "properties": {
+                                        "reason": { "type": "string", "minLength": 1, "maxLength": REASON_MAX_CHARS, "description": "Why, recorded in the audit log. No NUL." }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Object with id, phase and generation, as the change left them" },
+                        "400": { "description": "Invalid body, reason, If-Match or path" },
+                        "403": { "description": "Managing organization administrator required" },
+                        "404": { "description": "No such rollout, or an unknown action" },
+                        "409": { "description": "The phase doesn't allow the change, or the canary can't be promoted. Object with error, refusal (finished, already_paused, not_resumable, not_canary, canary_not_done or superseded), and the rollout's current phase and generation. The phase refusals are checked before If-Match, so a retried change that already landed answers here; canary_not_done and superseded are checked after it" },
+                        "412": { "description": "If-Match isn't the rollout's generation. Object with error, refusal stale, and the current phase and generation" },
+                        "428": { "description": "If-Match is missing" }
+                    }
+                }
+            }),
+        );
+    }
 }

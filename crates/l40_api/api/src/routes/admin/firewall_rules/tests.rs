@@ -8,6 +8,7 @@ use axum::http::Method;
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_model::{FirewallRuleRevision, diff};
 use pplx_space_firewall_rules_store::RolloutId;
+use pplx_space_firewall_rules_store::test_support::promotable_canary;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -71,6 +72,12 @@ async fn only_managing_organization_admins_reach_the_firewall_routes() -> TestRe
     let body = serde_json::from_str(&push("null", EMPTY))?;
     h.assert_refused_to_non_operators(Method::POST, "/firewall-rollouts", Some(body))
         .await;
+    h.assert_refused_to_non_operators(
+        Method::POST,
+        &format!("/firewall-rollouts/{}:pause", Uuid::now_v7()),
+        Some(json!({"reason": "r"})),
+    )
+    .await;
     Ok(())
 }
 
@@ -330,4 +337,177 @@ async fn unreachable_refusals_stay_distinct() -> TestResult {
         ),
     );
     Ok(())
+}
+
+/// `rollout`'s whole header row, to show a refused change wrote nothing.
+async fn header(h: &AdminRouterHarness, rollout: RolloutId) -> TestResult<String> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT to_jsonb(r)::text FROM firewall_rules_rollouts r WHERE id = $1"
+    ))
+    .bind(rollout)
+    .fetch_one(&h.db.pool)
+    .await?)
+}
+
+/// `verb` on `rollout` as the operator, with `If-Match: generation`.
+async fn act(
+    h: &AdminRouterHarness,
+    rollout: RolloutId,
+    verb: &str,
+    generation: u64,
+) -> (StatusCode, Value) {
+    let generation = generation.to_string();
+    h.as_operator(
+        Method::POST,
+        &format!("/firewall-rollouts/{rollout}:{verb}"),
+        &[("if-match", &generation)],
+        Some(json!({"reason": "operator's reason"})),
+    )
+    .await
+}
+
+/// Catches an optional or unparsed If-Match, a runtime campaign verb taken
+/// for a firewall one, a path that isn't an action on a rollout answered as
+/// something else, and a body or reason that isn't strictly the one field;
+/// each would write at the generation the request names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_action_writes_nothing() -> TestResult {
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    let (rollout, _) = promotable_canary(&Db::from(h.db.pool.clone())).await?;
+    let before = header(&h, rollout).await?;
+    let (pause, promote) = (format!("{rollout}:pause"), format!("{rollout}:promote"));
+    let missing = format!("{}:pause", Uuid::now_v7());
+    let current = [("if-match", "0")];
+    let reason = || json!({"reason": "r"});
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Value, StatusCode);
+    let cases: [Case<'_>; 9] = [
+        (&pause, &[], reason(), StatusCode::PRECONDITION_REQUIRED),
+        (
+            &pause,
+            &[("if-match", "\"g0\"")],
+            reason(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            &format!("{rollout}:abort"),
+            &current,
+            reason(),
+            StatusCode::NOT_FOUND,
+        ),
+        (&missing, &current, reason(), StatusCode::NOT_FOUND),
+        (
+            &rollout.to_string(),
+            &current,
+            reason(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "not-a-uuid:pause",
+            &current,
+            reason(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (&promote, &current, json!({}), StatusCode::BAD_REQUEST),
+        (
+            &promote,
+            &current,
+            json!({"reason": "r", "retry_failed": true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            &promote,
+            &current,
+            json!({"reason": ""}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (action, headers, body, expected) in cases {
+        let path = format!("/firewall-rollouts/{action}");
+        let (status, answer) = h
+            .as_operator(Method::POST, &path, headers, Some(body.clone()))
+            .await;
+        assert_eq!(status, expected, "{action} {headers:?} {body}: {answer}");
+    }
+    assert_eq!(header(&h, rollout).await?, before);
+    Ok(())
+}
+
+/// Catches a change that answers anything but the phase and generation it
+/// left; a stale generation that answers 409, or 412 before the phase's own
+/// refusal; and a lost promotion's retry that promotes again or can't tell it
+/// landed.
+#[tokio::test(flavor = "current_thread")]
+async fn each_change_answers_the_phase_and_generation_it_left() -> TestResult {
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    let (rollout, _) = promotable_canary(&Db::from(h.db.pool.clone())).await?;
+    let left = |phase: &str, generation: u64| json!({"id": rollout.0, "phase": phase, "generation": generation});
+    assert_eq!(
+        act(&h, rollout, "pause", 0).await,
+        (StatusCode::OK, left("paused", 1))
+    );
+    let (status, body) = act(&h, rollout, "resume", 0).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_eq!(
+        (&body["refusal"], &body["phase"], &body["generation"]),
+        (&json!("stale"), &json!("paused"), &json!(1))
+    );
+    assert_eq!(
+        act(&h, rollout, "resume", 1).await,
+        (StatusCode::OK, left("canary", 2))
+    );
+    assert_eq!(
+        act(&h, rollout, "promote", 2).await,
+        (StatusCode::OK, left("rolling", 3))
+    );
+
+    // The promotion's response was lost; it's sent again as it was.
+    let (status, body) = act(&h, rollout, "promote", 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        (&body["refusal"], &body["phase"], &body["generation"]),
+        (&json!("not_canary"), &json!("rolling"), &json!(3))
+    );
+    assert_error_contains(&body, "not_canary");
+    Ok(())
+}
+
+/// Catches a refusal answered with another status, or a wire name a caller
+/// branches on changing.
+#[test]
+fn each_refusal_keeps_its_status_and_name() {
+    let refusals = [
+        (PhaseRefusal::Finished, StatusCode::CONFLICT, "finished"),
+        (
+            PhaseRefusal::AlreadyPaused,
+            StatusCode::CONFLICT,
+            "already_paused",
+        ),
+        (
+            PhaseRefusal::NotResumable,
+            StatusCode::CONFLICT,
+            "not_resumable",
+        ),
+        (PhaseRefusal::NotCanary, StatusCode::CONFLICT, "not_canary"),
+        (
+            PhaseRefusal::Stale { expected: 1 },
+            StatusCode::PRECONDITION_FAILED,
+            "stale",
+        ),
+        (
+            PhaseRefusal::CanaryNotDone,
+            StatusCode::CONFLICT,
+            "canary_not_done",
+        ),
+        (PhaseRefusal::Superseded, StatusCode::CONFLICT, "superseded"),
+    ];
+    for (refusal, status, name) in refusals {
+        assert_eq!(
+            (refusal_status(refusal), refusal_name(refusal)),
+            (status, name)
+        );
+    }
 }
