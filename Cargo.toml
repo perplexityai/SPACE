@@ -135,6 +135,8 @@ members = [
     "crates/l40_api/substrate/core",
     "crates/l20_domain/api/route",
     "crates/l10_foundation/byte/size",
+    "crates/l10_foundation/domain/name",
+    "crates/l10_foundation/ip/cidr",
     "crates/l10_foundation/semver",
     "crates/l10_foundation/durations",
     "crates/l10_foundation/stopwatch",
@@ -463,6 +465,8 @@ pplx-space-build-mgr-server = { path = "crates/l40_api/build/mgr/server" }
 pplx-space-build-mgr-store = { path = "crates/l30_storage/build/mgr/store" }
 pplx-space-oci-guest-bundle = { path = "crates/l40_api/oci/guest/bundle" }
 pplx-space-byte-size = { path = "crates/l10_foundation/byte/size" }
+pplx-space-domain-name = { path = "crates/l10_foundation/domain/name" }
+pplx-space-ip-cidr = { path = "crates/l10_foundation/ip/cidr" }
 pplx-space-durations = { path = "crates/l10_foundation/durations" }
 pplx-space-stopwatch = { path = "crates/l10_foundation/stopwatch" }
 pplx-space-cgroup-v2 = { path = "crates/l10_foundation/cgroup/v2" }

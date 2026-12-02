@@ -5,13 +5,17 @@
 //! stay identical across API, sbx-manager, node-manager, and net-gateway.
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::OnceLock;
+
+pub use pplx_space_domain_name::{DomainName, DomainNameParseError, WildcardDomainName};
+pub use pplx_space_ip_cidr::{IpCidr, IpCidrParseError};
+use pplx_space_ip_cidr::{ipv4_cidr_contains, normalize_ip};
 
 const DEFAULT_NETWORK_CREDENTIAL_PORT: u16 = 443;
 const MAX_NETWORK_CREDENTIAL_PATH_PREFIX_BYTES: usize = 2048;
@@ -87,6 +91,28 @@ pub enum NetworkPolicyValidationError {
     ReservedNetworkCredentialHeaderName(String),
     #[error("network-credential supported_http_methods must contain GET, POST or HEAD")]
     InvalidNetworkCredentialHttpMethods,
+}
+
+impl From<IpCidrParseError> for NetworkPolicyValidationError {
+    fn from(error: IpCidrParseError) -> Self {
+        match error {
+            IpCidrParseError::InvalidCidr(cidr) => Self::InvalidCidr(cidr),
+            IpCidrParseError::InvalidPrefixLength { cidr, prefix_len } => {
+                Self::InvalidPrefixLength { cidr, prefix_len }
+            }
+        }
+    }
+}
+
+impl From<DomainNameParseError> for NetworkPolicyValidationError {
+    fn from(error: DomainNameParseError) -> Self {
+        match error {
+            DomainNameParseError::InvalidDomain(domain) => Self::InvalidDomain(domain),
+            DomainNameParseError::InvalidWildcardDomain(domain) => {
+                Self::InvalidWildcardDomain(domain)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -278,36 +304,6 @@ fn guardrail_contains_ip(guardrail: &PlatformEgressHardDenyCidr, cidr: IpCidr, i
         return false;
     }
     true
-}
-
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        IpAddr::V4(_) => ip,
-    }
-}
-
-fn ipv4_cidr_contains(ip: Ipv4Addr, network: Ipv4Addr, prefix_len: u8) -> bool {
-    debug_assert!(prefix_len <= 32);
-    let mask = if prefix_len == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix_len)
-    };
-    (u32::from(ip) & mask) == (u32::from(network) & mask)
-}
-
-fn ipv6_cidr_contains(ip: Ipv6Addr, network: Ipv6Addr, prefix_len: u8) -> bool {
-    debug_assert!(prefix_len <= 128);
-    let mask = if prefix_len == 0 {
-        0
-    } else {
-        u128::MAX << (128 - prefix_len)
-    };
-    (u128::from(ip) & mask) == (u128::from(network) & mask)
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1170,7 +1166,7 @@ impl TryFrom<&proto::NetworkCredentialRuleV1> for NetworkCredentialRuleV1 {
                     credential_reference_id: reference_id,
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, NetworkPolicyValidationError>>()?;
         let supported_http_methods = rule
             .supported_http_methods
             .iter()
@@ -1495,310 +1491,6 @@ impl From<&EgressDestinationV1> for proto::EgressDestinationV1 {
             destination: Some(destination),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IpCidr {
-    network: IpAddr,
-    prefix_len: u8,
-}
-
-impl IpCidr {
-    /// True for genuinely-IPv6 networks. IPv4-mapped IPv6 CIDRs normalize to
-    /// IPv4 at parse time, so they never report as IPv6 here.
-    pub const fn is_ipv6(self) -> bool {
-        matches!(self.network, IpAddr::V6(_))
-    }
-
-    pub fn contains(self, ip: IpAddr) -> bool {
-        match (normalize_ip(self.network), normalize_ip(ip)) {
-            (IpAddr::V4(network), IpAddr::V4(ip)) if self.prefix_len <= 32 => {
-                ipv4_cidr_contains(ip, network, self.prefix_len)
-            }
-            (IpAddr::V6(network), IpAddr::V6(ip)) if self.prefix_len <= 128 => {
-                ipv6_cidr_contains(ip, network, self.prefix_len)
-            }
-            _ => false,
-        }
-    }
-
-    /// The addresses of this network outside `excluded`, as CIDRs. An
-    /// `excluded` that covers this network leaves nothing, and one that does
-    /// not overlap it leaves it whole. IPv6 parts inside the IPv4-mapped range
-    /// (`::ffff:0:0/96`) are left out: an IPv6 network matches no address
-    /// there, but their text form parses as an IPv4 network, so they would
-    /// change meaning in a policy protobuf.
-    pub fn without(self, excluded: Self) -> Vec<Self> {
-        if excluded.prefix_len <= self.prefix_len && excluded.contains(self.network) {
-            return Vec::new();
-        }
-        if !self.contains(excluded.network) {
-            return vec![self];
-        }
-        let mut remaining = Vec::new();
-        let mut current = self;
-        while current.prefix_len < excluded.prefix_len {
-            let (lower, upper) = current.halves();
-            if lower.contains(excluded.network) {
-                remaining.push(upper);
-                current = lower;
-            } else {
-                remaining.push(lower);
-                current = upper;
-            }
-        }
-        remaining.retain(|cidr| {
-            !matches!(cidr.network, IpAddr::V6(network) if network.to_ipv4_mapped().is_some())
-        });
-        remaining
-    }
-
-    fn halves(self) -> (Self, Self) {
-        let prefix_len = self.prefix_len + 1;
-        let upper = match self.network {
-            IpAddr::V4(network) => IpAddr::V4(Ipv4Addr::from(
-                u32::from(network) | (1 << (32 - prefix_len)),
-            )),
-            IpAddr::V6(network) => IpAddr::V6(Ipv6Addr::from(
-                u128::from(network) | (1 << (128 - prefix_len)),
-            )),
-        };
-        (
-            Self {
-                network: self.network,
-                prefix_len,
-            },
-            Self {
-                network: upper,
-                prefix_len,
-            },
-        )
-    }
-}
-
-impl FromStr for IpCidr {
-    type Err = NetworkPolicyValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let Some((ip, prefix)) = value.split_once('/') else {
-            return Err(NetworkPolicyValidationError::InvalidCidr(value.to_string()));
-        };
-        let mut ip = ip
-            .parse::<IpAddr>()
-            .map_err(|_| NetworkPolicyValidationError::InvalidCidr(value.to_string()))?;
-        let mut prefix_len = prefix
-            .parse::<u8>()
-            .map_err(|_| NetworkPolicyValidationError::InvalidCidr(value.to_string()))?;
-        if let IpAddr::V6(ipv6) = ip
-            && let Some(ipv4) = ipv6.to_ipv4_mapped()
-        {
-            if prefix_len < 96 {
-                return Err(NetworkPolicyValidationError::InvalidPrefixLength {
-                    cidr: value.to_string(),
-                    prefix_len,
-                });
-            }
-            ip = IpAddr::V4(ipv4);
-            prefix_len -= 96;
-        }
-        let max = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if prefix_len > max {
-            return Err(NetworkPolicyValidationError::InvalidPrefixLength {
-                cidr: value.to_string(),
-                prefix_len,
-            });
-        }
-        let network = match ip {
-            IpAddr::V4(ip) => {
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - prefix_len)
-                };
-                IpAddr::V4(Ipv4Addr::from(u32::from(ip) & mask))
-            }
-            IpAddr::V6(ip) => {
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - prefix_len)
-                };
-                IpAddr::V6(Ipv6Addr::from(u128::from(ip) & mask))
-            }
-        };
-        Ok(Self {
-            network,
-            prefix_len,
-        })
-    }
-}
-
-impl fmt::Display for IpCidr {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.network, self.prefix_len)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl Serialize for IpCidr {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for IpCidr {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct DomainName(String);
-
-impl DomainName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for DomainName {
-    type Err = NetworkPolicyValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        normalize_domain(value)
-            .map(Self)
-            .ok_or_else(|| NetworkPolicyValidationError::InvalidDomain(value.to_string()))
-    }
-}
-
-impl fmt::Display for DomainName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl Serialize for DomainName {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for DomainName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct WildcardDomainName(DomainName);
-
-impl WildcardDomainName {
-    pub fn matches(&self, domain: &str) -> bool {
-        domain
-            .parse::<DomainName>()
-            .is_ok_and(|domain| self.matches_domain_name(&domain))
-    }
-
-    pub fn matches_domain_name(&self, domain: &DomainName) -> bool {
-        let suffix = self.0.as_str();
-        domain
-            .as_str()
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
-    }
-}
-
-impl FromStr for WildcardDomainName {
-    type Err = NetworkPolicyValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let Some(suffix) = value.strip_prefix("*.") else {
-            return Err(NetworkPolicyValidationError::InvalidWildcardDomain(
-                value.to_string(),
-            ));
-        };
-        let suffix = DomainName::from_str(suffix)
-            .map_err(|_| NetworkPolicyValidationError::InvalidWildcardDomain(value.to_string()))?;
-        Ok(Self(suffix))
-    }
-}
-
-impl fmt::Display for WildcardDomainName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "*.{}", self.0)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl Serialize for WildcardDomainName {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for WildcardDomainName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(de::Error::custom)
-    }
-}
-
-fn normalize_domain(value: &str) -> Option<String> {
-    let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
-    if value.is_empty() || value.len() > 253 || value.contains('*') {
-        return None;
-    }
-    let labels = value.split('.').collect::<Vec<_>>();
-    if labels.len() < 2 {
-        return None;
-    }
-    if labels.iter().all(|label| valid_domain_label(label)) {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-fn valid_domain_label(label: &str) -> bool {
-    if label.is_empty() || label.len() > 63 {
-        return false;
-    }
-    let bytes = label.as_bytes();
-    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
 #[cfg(test)]
