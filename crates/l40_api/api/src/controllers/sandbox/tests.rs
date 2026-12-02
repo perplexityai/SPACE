@@ -211,6 +211,9 @@ mod policy_tests {
     };
 
     use super::*;
+    use crate::controllers::sandbox::ports::{
+        SANDBOX_PORT_APPLY_APPLIED, SANDBOX_PORT_DESIRED_OPEN, sandbox_port_exposure_ready_on_node,
+    };
 
     #[test]
     fn create_auto_lifecycle_policy_rejects_invalid_policy() {
