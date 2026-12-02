@@ -92,7 +92,7 @@ spec:
             {{- if not (kindIs "bool" $abandonedRestoreCleanup) }}
             {{- fail (printf "abandonedRestoreCleanup.enabled must be a boolean, got %s" (kindOf $abandonedRestoreCleanup)) }}
             {{- end }}
-            # Inventory's deletion of abandoned remote restores
+            # The node's removal of abandoned remote restores, on the control plane's DROP
             # (values.yaml abandonedRestoreCleanup).
             - name: SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP
               value: {{ $abandonedRestoreCleanup | quote }}

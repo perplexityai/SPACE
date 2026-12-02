@@ -2071,26 +2071,13 @@ async fn only_a_zero_byte_abandoned_remote_restore_is_listed_apart_and_none_is_d
         drop(staging);
         service.drain_actions.wait_idle().await;
 
-        let paths = service.inventory_paths();
-        crate::service::cache_cleanup::reconcile_sandbox_inventory_ids(
-            &service.db,
-            paths,
-            crate::service::cache_cleanup::list_sandbox_dirs_in(service.cache_root()),
-            Vec::new(),
-            Vec::new(),
-            crate::service::cache_cleanup::ReconcileSource::Test,
-            crate::service::cache_cleanup::InventoryOwnershipGuards::new(
-                crate::service::cache_cleanup::inventory_cleanup_guard_for_test,
-                |sandbox_id: pplx_space_sandbox_model::SandboxId| {
-                    service
-                        .auto_lifecycle
-                        .try_staging_guard(&sandbox_id.to_string())
-                },
-                &crate::service::cache_cleanup::inventory_execution_for_test,
-            )
-            .with_abandoned_restore_cleanup(service.abandoned_restore_cleanup_enabled()),
-        )
-        .unwrap();
+        let considered = service
+            .retire_abandoned_restores(service.state_writer_lease("test").unwrap())
+            .await;
+        assert!(
+            considered.is_empty(),
+            "{case:?}: off, nothing is considered"
+        );
         let kept = crate::db::read::sandbox_view(&service.db_conn().unwrap(), &id)
             .exists()
             .unwrap();

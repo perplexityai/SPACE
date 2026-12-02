@@ -149,6 +149,7 @@ mod planner;
 mod rpc;
 
 pub(super) use actions::{DrainActions, drain_node_window_from_env};
+pub(super) use rpc::abandoned_restore_snapshot;
 
 #[cfg(test)]
 mod producer_tests;

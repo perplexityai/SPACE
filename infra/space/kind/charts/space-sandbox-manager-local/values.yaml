@@ -34,9 +34,10 @@ snapshotStreamBtrfsSend: true
 networkCredentials:
   enabled: true
 
-# SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP: whether inventory deletes the
+# SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP: whether the node removes the
 # `restoring` row a failed restore from a remote copy left once nothing owns
-# it and the node holds no file of it (docs/configuration.md). Default off;
+# it, the node holds no file of it, and the control plane answers DROP for it
+# (docs/configuration.md). Default off;
 # a boolean only, which the template checks. It acts only where
 # SPACE_NODE_MANAGED_BY is k8s, as this chart sets.
 abandonedRestoreCleanup:

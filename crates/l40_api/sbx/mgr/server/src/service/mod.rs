@@ -97,9 +97,10 @@ const NETWORK_CREDENTIALS_ENABLED_ENV: &str = "SPACE_SBXMGR_NETWORK_CREDENTIALS_
 /// checkpoint's COW, and a runtime upgrade finish the disk of a checkpoint
 /// staged without a launch. Off by default; see `docs/configuration.md`.
 pub(crate) const STAGED_CHECKPOINT_DISK_ENV: &str = "SPACE_SBXMGR_STAGED_CHECKPOINT_DISK";
-/// Lets inventory remove the `restoring` rows a failed restore from a remote
-/// copy left, which the node holds nothing of, on a Kubernetes-managed node.
-/// Off by default; see `docs/configuration.md`.
+/// Lets the node remove the `restoring` rows a failed restore from a remote
+/// copy left, which it holds nothing of, on a Kubernetes-managed node, once
+/// the control plane answers that it no longer needs them
+/// ([`abandoned_restore_cleanup`]). Off by default; see `docs/configuration.md`.
 pub(crate) const ABANDONED_RESTORE_CLEANUP_ENV: &str = "SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP";
 
 use self::drain::DrainState;
@@ -475,6 +476,9 @@ pub struct SandboxManagerService {
     staged_checkpoint_disk: bool,
     /// [`ABANDONED_RESTORE_CLEANUP_ENV`], read once at startup.
     abandoned_restore_cleanup: bool,
+    /// The read-only questions the node asks the control plane
+    /// ([`cluster_questions::ClusterQuestions`]).
+    cluster_questions: Arc<dyn cluster_questions::ClusterQuestions>,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1154,6 +1158,10 @@ pub struct SandboxManagerServiceOptions {
     /// filesystem. `None` checks nothing, for a test's scratch cache.
     #[cfg(test)]
     pub(crate) cache_mount_table: Option<TestMountTable>,
+    /// The control plane's answers to the node's questions. `None` asks the
+    /// node's own ClusterApi client, which a test wires to nothing.
+    #[cfg(test)]
+    pub(crate) cluster_questions: Option<Arc<dyn cluster_questions::ClusterQuestions>>,
     /// Delay between pause reconciliation attempts. `None` keeps the
     /// production delay.
     #[cfg(test)]
@@ -1196,6 +1204,8 @@ impl Default for SandboxManagerServiceOptions {
             create_cache_dir: None,
             #[cfg(test)]
             cache_mount_table: None,
+            #[cfg(test)]
+            cluster_questions: None,
             #[cfg(test)]
             pause_reconciliation_backoff: None,
             #[cfg(test)]
@@ -1997,6 +2007,13 @@ impl SandboxManagerService {
                 ABANDONED_RESTORE_CLEANUP_ENV,
                 false,
             ),
+            #[cfg(test)]
+            cluster_questions: options
+                .cluster_questions
+                .clone()
+                .unwrap_or_else(|| Arc::new(cluster_questions::ClusterApiQuestions)),
+            #[cfg(not(test))]
+            cluster_questions: Arc::new(cluster_questions::ClusterApiQuestions),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
                 false,
@@ -2246,6 +2263,8 @@ mod eviction;
 pub(crate) mod snapshot_capture;
 pub(crate) mod write_gate;
 pub(crate) use eviction::{EvictionClaim, is_unrecorded_snapshot_refusal};
+mod abandoned_restore_cleanup;
+mod cluster_questions;
 mod drain_node;
 mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;

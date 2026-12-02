@@ -239,3 +239,63 @@ pub fn inventory_reconcile(
 pub fn drain_unheld_pins(count: usize) {
     gauge("sandbox.worker.drain.unheld_pins", count as f64, &[]);
 }
+
+/// What the abandoned-restore removal did with one `restoring` row a failed
+/// restore from a remote copy left: removed it on the control plane's
+/// `DROP`, or kept it, and why. The tag `sandbox.worker.abandoned_restore.disposition`
+/// carries; the log line beside it names the sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbandonedRestoreDisposition {
+    /// The control plane answered `DROP`, and the row was removed.
+    Drop,
+    /// The control plane answered `KEEP`.
+    Keep,
+    /// The question went unanswered: an RPC error, a timeout, `UNIMPLEMENTED`,
+    /// or no cluster-api to ask.
+    ErrorKeep,
+    /// An unspecified, unknown or `ALREADY_UPLOADED` disposition.
+    UnknownKeep,
+    /// The answer named no decision for the row.
+    MissingKeep,
+    /// The answer named more than one decision for the row.
+    DuplicateKeep,
+    /// The row changed between the pass's read and its delete.
+    WitnessChanged,
+    /// The row's restore source names no canonical snapshot of its own, so
+    /// nothing was asked.
+    UnverifiedSourceKeep,
+    /// After `DROP`, a lock was held, a file appeared or the cache mount
+    /// changed, so the row was kept.
+    RecheckKeep,
+}
+
+impl AbandonedRestoreDisposition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::Keep => "keep",
+            Self::ErrorKeep => "error_keep",
+            Self::UnknownKeep => "unknown_keep",
+            Self::MissingKeep => "missing_keep",
+            Self::DuplicateKeep => "duplicate_keep",
+            Self::WitnessChanged => "witness_changed",
+            Self::UnverifiedSourceKeep => "unverified_source_keep",
+            Self::RecheckKeep => "recheck_keep",
+        }
+    }
+}
+
+impl fmt::Display for AbandonedRestoreDisposition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Count one row the abandoned-restore removal considered, by what it did.
+pub fn abandoned_restore_disposition(disposition: AbandonedRestoreDisposition) {
+    counter(
+        "sandbox.worker.abandoned_restore.disposition",
+        1,
+        &[tag("disposition", disposition)],
+    );
+}

@@ -2678,6 +2678,9 @@ impl SandboxManagerService {
                     tracing::warn!(%error, "sandbox inventory reconciler blocking task failed");
                 }
             }
+            if !shutdown_token.is_cancelled() {
+                service.retire_abandoned_restores(state_writer.clone()).await;
+            }
             if shutdown_token.is_cancelled() { break; }
             super::drain::with_state_writer(
                 state_writer,

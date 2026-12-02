@@ -86,6 +86,7 @@ impl SandboxManagerServiceOptions {
             cleanup_run_dir: Some(scratch.to_owned()),
             create_cache_dir: Some(scratch.join("cache")),
             cache_mount_table: None,
+            cluster_questions: None,
             pause_reconciliation_backoff: None,
             snapshot_upload_retry_backoff_secs: None,
         }
