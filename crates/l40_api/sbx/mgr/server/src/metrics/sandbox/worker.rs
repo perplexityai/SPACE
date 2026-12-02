@@ -17,9 +17,7 @@
 use std::{fmt, str::FromStr, time::Instant};
 
 use pplx_space_auto_lifecycle::AutoLifecycleIdleAction;
-use pplx_space_sandbox_model::{
-    ExecutionReleaseDetachReason, ExecutionReleaseIntent, QuarantineRecoveryNoProgressReason,
-};
+use pplx_space_sandbox_model::QuarantineRecoveryNoProgressReason;
 
 use pplx_space_metrics_emit::{counter, distribution, elapsed_ms, gauge, tag, timing_ms};
 use pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason;
@@ -45,48 +43,3 @@ pub use net_gateway::*;
 pub use quarantine_recovery::*;
 pub use route_authorization::*;
 pub use teardown_suspend::*;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutionReleaseDecision {
-    Accepted,
-    Detached(ExecutionReleaseDetachReason),
-}
-
-impl ExecutionReleaseDecision {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Detached(_) => "detached",
-        }
-    }
-
-    const fn reason_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "not_applicable",
-            Self::Detached(reason) => reason.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for ExecutionReleaseDecision {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// A generation-fenced runtime execution release reached an ownership
-/// decision. Errors before a decision are excluded from this counter.
-pub fn execution_release_decision(
-    intent: ExecutionReleaseIntent,
-    decision: ExecutionReleaseDecision,
-) {
-    counter(
-        "sandbox.worker.execution_release.decision",
-        1,
-        &[
-            tag("intent", intent.as_str()),
-            tag("disposition", decision.as_str()),
-            tag("reason", decision.reason_str()),
-        ],
-    );
-}

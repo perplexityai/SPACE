@@ -34,10 +34,6 @@ pub fn apply_conflict(facet: &str) {
     counter("reconcile.apply.conflict", 1, &[tag("facet", facet)]);
 }
 
-pub fn drift_observed(facet: &str) {
-    counter("reconcile.drift.observed", 1, &[tag("facet", facet)]);
-}
-
 pub enum NetworkPolicyFetchOutcome {
     Success,
     Error,
