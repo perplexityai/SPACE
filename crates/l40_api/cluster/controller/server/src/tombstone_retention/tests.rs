@@ -269,37 +269,56 @@ async fn store_prunes_expired_deleted_sandbox_and_its_warm_pool_receipt() -> Tes
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let old_sandbox = seed_aged_sandbox(
-        &db.pool,
-        SubstrateKind::Kubernetes,
-        StoredSandboxLifecycle::Deleted.into(),
-        8 * DAY,
-    )
-    .await?;
-    let recent_sandbox = seed_aged_sandbox(
-        &db.pool,
-        SubstrateKind::Kubernetes,
-        StoredSandboxLifecycle::Deleted.into(),
-        Duration::from_secs(60 * 60),
-    )
-    .await?;
-    for sandbox_id in [old_sandbox, recent_sandbox] {
-        insert_pool_slot_receipt(&db.pool, sandbox_id, "bound").await?;
-    }
-
-    let report = TombstoneRetentionStore::new(db.pool.clone())
-        .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
+    // Direct tombstones first: only the Direct census prune writes `deleted`
+    // (`ingest::prune_census_absent_sandboxes`). A receipt is keyed by its
+    // reserved sandbox id alone, with no foreign key to `sandboxes`, and the
+    // prune retires the receipts of the ids it pruned whatever their
+    // substrate.
+    //
+    // Then Kubernetes tombstones. No writer is known to leave one: that census
+    // prune binds `managed_by` to Direct, as the initial public release's did,
+    // and no Kubernetes path writes `deleted`. The prune's candidate predicate
+    // (`l30_storage/sandbox/store/src/tombstone.rs:67`: lifecycle and age, no
+    // substrate filter) still takes such a row, and this is the only test of
+    // that predicate keeping a recent Kubernetes tombstone and its receipt.
+    for managed_by in [SubstrateKind::Space, SubstrateKind::Kubernetes] {
+        let old_sandbox = seed_aged_sandbox(
+            &db.pool,
+            managed_by,
+            StoredSandboxLifecycle::Deleted.into(),
+            8 * DAY,
+        )
         .await?;
+        let recent_sandbox = seed_aged_sandbox(
+            &db.pool,
+            managed_by,
+            StoredSandboxLifecycle::Deleted.into(),
+            Duration::from_secs(60 * 60),
+        )
+        .await?;
+        for sandbox_id in [old_sandbox, recent_sandbox] {
+            insert_pool_slot_receipt(&db.pool, sandbox_id, "bound").await?;
+        }
 
-    assert_eq!(report.deleted_sandboxes_deleted, 1);
-    assert_eq!(report.storage_locations_detached, 0);
-    let old_exists = sandbox_exists(&db.pool, old_sandbox).await?;
-    assert!(!old_exists);
-    assert_eq!(pool_slot_receipt_state(&db.pool, old_sandbox).await?, None);
-    assert_eq!(
-        pool_slot_receipt_state(&db.pool, recent_sandbox).await?,
-        Some("bound".to_string())
-    );
+        let report = TombstoneRetentionStore::new(db.pool.clone())
+            .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)
+            .await?;
+
+        assert_eq!(report.deleted_sandboxes_deleted, 1, "{managed_by:?}");
+        assert_eq!(report.storage_locations_detached, 0, "{managed_by:?}");
+        let old_exists = sandbox_exists(&db.pool, old_sandbox).await?;
+        assert!(!old_exists, "{managed_by:?}");
+        assert_eq!(
+            pool_slot_receipt_state(&db.pool, old_sandbox).await?,
+            None,
+            "{managed_by:?}"
+        );
+        assert_eq!(
+            pool_slot_receipt_state(&db.pool, recent_sandbox).await?,
+            Some("bound".to_string()),
+            "{managed_by:?}"
+        );
+    }
     Ok(())
 }
 
@@ -546,6 +565,10 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
     };
     let node_id = NodeId::new();
     insert_deleted_node(&db.pool, node_id, SubstrateKind::Space).await?;
+    // No release's writer sets `node_direct.deleted_at`; only tests do. The
+    // prune's target-node pin
+    // (`direct::prune_expired_direct_node_tombstones`) still reads such a
+    // row, and no other test pins a tombstone by its target node.
     sqlx::query(sql!(
         "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
          VALUES ($1, '10.0.0.13:9802', NOW() - INTERVAL '8 days')"

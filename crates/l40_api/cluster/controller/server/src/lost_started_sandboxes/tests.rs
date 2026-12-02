@@ -1102,7 +1102,14 @@ mod postgres_backed {
         }
 
         // A covering ready snapshot whose only location is orphaned can't be
-        // restored, so it doesn't keep the sandbox.
+        // restored, so it doesn't keep the sandbox. No writer leaves this
+        // row: the admin prune detaches a live sandbox's locations only from
+        // a snapshot older than its newest ready one, which would cover the
+        // activity clocks too and keep the sandbox. The give-up's
+        // restore-source check (`started_restore_source_absent`) still
+        // handles it: a covering snapshot counts only through a live
+        // location. No other test gives a covering snapshot only an orphaned
+        // location.
         let (orphaned, location) =
             insert_located_snapshot(&db.pool, seeded.sandbox_id, "ready", "1 minute", None).await?;
         if !orphan_fork_copy_location(&db.pool, orphaned, location).await? {

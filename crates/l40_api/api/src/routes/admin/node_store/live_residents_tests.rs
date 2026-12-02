@@ -460,6 +460,11 @@ async fn non_resident_lifecycles_are_excluded_even_when_reported() -> TestResult
     let pool = &db.pool;
     let node = insert_node(pool, Heartbeat::Fresh).await?;
 
+    // Direct writers leave `failed` (the transient-lifecycle sweeper's
+    // command-ready reap) and `suspended` (the suspend stamp) with the node
+    // still active. No writer leaves `deleted` on a node: the census prune
+    // clears the node columns as it writes it. The row stays for the
+    // residency exclusion of `deleted`, which still reads such a row.
     for lifecycle in ["failed", "deleted", "suspended"] {
         let sandbox = insert_sandbox(pool, node, lifecycle, Duration::from_secs(60)).await?;
         observe_on_node(pool, sandbox, node, lifecycle).await?;
@@ -552,6 +557,10 @@ async fn non_evacuable_lifecycles_occupy_the_node_without_blocking_a_drain() -> 
     let pool = &db.pool;
     let node = insert_node(pool, Heartbeat::Fresh).await?;
 
+    // The stop stamp leaves a Direct `stopped` row on its node. No writer
+    // leaves `created` on a node: an activation rollback writes it
+    // unplaced, with no active node. The row stays for the occupancy and
+    // residency arms that count a `created` row on the node it names.
     for lifecycle in ["stopped", "created"] {
         let sandbox =
             insert_sandbox(pool, node, lifecycle, Duration::from_secs(48 * 60 * 60)).await?;
