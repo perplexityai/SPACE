@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reject malformed known-egress chart values before they reach the pod.
 
-The runtime behavior is covered in `network_runtime/tests.rs`; these cases
+The runtime behavior is covered in `network_runtime/known_egress/tests.rs`; these cases
 exercise chart validation of wrong types, including falsy values that Helm
 otherwise treats as absent.
 """
