@@ -2,13 +2,13 @@
 //! through `SandboxController::update`, into the sandbox store's
 //! `update_desired_state`, and back out through the api's read path.
 //!
-//! Scope note: only the `metadata` branch is reachable here. The resources
+//! Scope note: this file exercises only the `metadata` branch. The resources
 //! branch calls `control_runtime_client` and drives the guest before it
 //! persists, so it needs a live runtime or a substrate mock — its column
 //! behaviour is covered at the store verb instead, and its vCPU allocation
 //! across a cold restart in the `kubernetes` submodule, against a simulated
 //! worker. The `auto_lifecycle` and `network_policy` branches are not
-//! exercised here.
+//! exercised here or in the `kubernetes` submodule.
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
