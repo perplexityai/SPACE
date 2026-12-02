@@ -144,10 +144,11 @@ impl SandboxController {
             "inherit_template_default"
         };
         let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
-        let policy_override = self
-            .egress_profiles
-            .resolve(&profiles)?
-            .compose_override(policy_override, sandbox.template_network_policy.as_ref())?;
+        let policy_override = crate::egress_profiles::compose_override(
+            &crate::egress_profiles::resolve(&self.egress_profiles, &profiles)?,
+            policy_override,
+            sandbox.template_network_policy.as_ref(),
+        )?;
         let policy_override = crate::tls_interception_exemptions::compose(
             self.tls_interception_exemptions.as_ref(),
             policy_override,

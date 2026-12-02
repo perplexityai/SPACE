@@ -1228,8 +1228,7 @@ impl SandboxController {
                 "fork restore requires an explicit egress profile selection",
             ));
         } else {
-            self.egress_profiles
-                .select(None, federated.owner.is_some())
+            crate::egress_profiles::select(&self.egress_profiles, None, federated.owner.is_some())
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?
         };
         if restore_from.is_some() && req.node_pool.is_some() {
@@ -1289,14 +1288,18 @@ impl SandboxController {
             if added.is_empty() {
                 req.network_policy.clone()
             } else {
-                self.egress_profiles
-                    .resolve(added)?
-                    .compose_override(req.network_policy.clone(), Some(&template_network_policy))?
+                crate::egress_profiles::compose_override(
+                    &crate::egress_profiles::resolve(&self.egress_profiles, added)?,
+                    req.network_policy.clone(),
+                    Some(&template_network_policy),
+                )?
             }
         } else {
-            self.egress_profiles
-                .resolve(&egress_profiles)?
-                .compose_override(req.network_policy.clone(), Some(&template_network_policy))?
+            crate::egress_profiles::compose_override(
+                &crate::egress_profiles::resolve(&self.egress_profiles, &egress_profiles)?,
+                req.network_policy.clone(),
+                Some(&template_network_policy),
+            )?
         };
         let network_policy_override = crate::tls_interception_exemptions::compose(
             self.tls_interception_exemptions.as_ref(),
