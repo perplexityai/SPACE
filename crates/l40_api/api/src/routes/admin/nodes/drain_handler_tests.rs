@@ -34,6 +34,7 @@ use pplx_space_accounts::{NodeId, SandboxOwnerSource, UserId};
 use pplx_space_accounts_store::clusters::cluster_managing_org_id;
 use pplx_space_admin_protocol::DrainRequest;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_api_sim::{ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker};
 use pplx_space_node_model::{NodeDrainMode, NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
@@ -55,9 +56,6 @@ use super::tests::{
 use super::{DrainAction, DrainPreviewError, V2DrainPreview, V2DrainProbe, apply_drain_action};
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::Substrate;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
-    ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker,
-};
 use crate::controllers::substrate::kubernetes::tests::{
     node_api_pod_on_node, substrate_with_store_and_client,
     substrate_with_store_client_proxy_port_and_pods,

@@ -1,10 +1,10 @@
 //! Refusal and failure arms of `create_execution` and `teardown_execution`.
 
 use axum::http::{Method, StatusCode};
+use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorkerConfig, start_scripted_worker};
 
 use super::super::scripted_test_doubles::{
-    KubeLog, KubeReply, ScriptedReply, ScriptedWorkerConfig, kube_status, pod_path, pod_reply,
-    requests_matching, scripted_kube_client, start_scripted_worker,
+    KubeLog, KubeReply, kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
 };
 use super::super::tests::{
     insert_test_sandbox_row, node_with_network_slots, sandbox_pod_on_node,

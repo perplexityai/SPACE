@@ -11,6 +11,8 @@ pub mod fs;
 pub mod harness;
 pub mod node_info;
 pub mod processes;
+pub mod scripted_worker;
+pub mod sequenced_wake;
 pub mod state;
 pub mod templates;
 pub mod test_process;
@@ -19,6 +21,14 @@ pub mod worker;
 pub use harness::{SimWorkerHarness, SimWorkerHarnessBuilder, SimWorkerHarnessError};
 pub use node_info::SimNodeInfoService;
 pub use processes::{SimProcessError, SimProcessSpec, SimProcessTable};
+pub use scripted_worker::{
+    CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE,
+    start_scripted_worker,
+};
+pub use sequenced_wake::{
+    SequencedWakeWorker, SequencedWakeWorkerHandle, start_sequenced_wake_worker,
+    start_sequenced_wake_worker_with_capability, test_worker_node_id,
+};
 pub use state::{SandboxRecord, SimState, SimStateError, Snapshot};
 pub use test_process::{
     enter_sim_worker_process, enter_sim_worker_process_with,

@@ -13,13 +13,15 @@ use axum::http::{Method, StatusCode};
 use futures_util::FutureExt as _;
 use k8s_openapi::api::core::v1::{Node, NodeAddress, NodeStatus};
 use pplx_space_accounts::NodeId;
+use pplx_space_node_api_sim::{
+    CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, start_scripted_worker,
+};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxTransitionTargetState};
 use sqlx::{Postgres, Transaction};
 
 use super::super::scripted_test_doubles::{
-    CallObserver, KubeReply, KubeRequest, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig,
-    kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
-    scripted_kube_client_async, start_scripted_worker,
+    KubeReply, KubeRequest, kube_status, pod_path, pod_reply, requests_matching,
+    scripted_kube_client, scripted_kube_client_async,
 };
 use super::super::tests::{insert_test_sandbox_row, substrate_with_inventory_caches_and_pool};
 use super::*;

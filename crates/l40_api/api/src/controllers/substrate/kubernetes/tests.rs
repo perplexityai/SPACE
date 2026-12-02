@@ -11,18 +11,19 @@ use super::*;
 use k8s_openapi::api::core::v1::PodStatus;
 
 pub(crate) use kubernetes_tests::{
-    SequencedWakeWorker, conflict_then_created_kubernetes_client, deleted_pod_kubernetes_client,
+    conflict_then_created_kubernetes_client, deleted_pod_kubernetes_client,
     existing_then_created_running_pod_kubernetes_client, inert_kubernetes_client,
     insert_k8s_execution, insert_ready_full_snapshot_relative_to_lifecycle,
     insert_test_sandbox_row, mock_kubernetes_client, node_api_pod_on_node, node_with_network_slots,
     paused_restore_test_subject, running_pod_kubernetes_client,
     running_pod_kubernetes_client_with_create_barrier, sandbox_pod_on_node,
-    start_sequenced_wake_worker, substrate_with_inventory_caches_and_pool, substrate_with_store,
+    substrate_with_inventory_caches_and_pool, substrate_with_store,
     substrate_with_store_and_client, substrate_with_store_client_pods_and_nodes,
     substrate_with_store_client_proxy_port_and_pod,
     substrate_with_store_client_proxy_port_and_pods, substrate_with_unreachable_store,
     test_sandbox_with_lifecycle,
 };
+pub(crate) use pplx_space_node_api_sim::start_sequenced_wake_worker;
 
 mod activating_client;
 pub(super) mod environment_placement;
@@ -78,11 +79,10 @@ mod kubernetes_tests {
     use pplx_space_internal_api_server::publish_sandbox_states;
     use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
     use pplx_space_node_api_client::proto::PublishedSandboxState;
-    use pplx_space_node_api_client::proto::worker_api_internal_server::{
-        WorkerApiInternal, WorkerApiInternalServer,
+    pub(crate) use pplx_space_node_api_sim::SequencedWakeWorkerHandle;
+    use pplx_space_node_api_sim::{
+        SimWorkerHarness, start_sequenced_wake_worker_with_capability, test_worker_node_id,
     };
-    use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
-    use pplx_space_node_api_sim::{SimState, SimWorkerApiService, SimWorkerHarness};
     use pplx_space_node_model::{
         NodeAddress, NodeGroup, NodeGroupName, NodeGroupPolicy,
         NodeManagedBy as SpaceNodeManagedBy, NodeRole as SpaceNodeRole, TemplateCompatSpec,
@@ -107,9 +107,6 @@ mod kubernetes_tests {
 
     use sqlx::{PgPool, postgres::PgPoolOptions};
     use tokio::sync::Semaphore;
-    use tokio::task::JoinHandle;
-    use tokio_util::sync::CancellationToken;
-    use tonic::transport::{Server, server::TcpIncoming};
 
     type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -2038,224 +2035,12 @@ mod kubernetes_tests {
         )
     }
 
-    fn test_worker_node_id() -> NodeId {
-        pplx_space_k8s_node_id::space_k8s_node_id("node-a", "worker")
-    }
-
     async fn start_sim_worker() -> Result<SimWorkerHarness, BoxError> {
         Ok(SimWorkerHarness::builder("node-a")
             .with_internal_api()
             .as_sandbox_pod()
             .start()
             .await?)
-    }
-
-    pub(crate) struct SequencedWakeWorker {
-        pub(crate) wake_attempts: Arc<AtomicUsize>,
-        pub(crate) succeed_after_attempt: Option<usize>,
-        pub(crate) echo_route_identity: bool,
-        /// Every Wake received, in arrival order.
-        pub(crate) received:
-            Arc<std::sync::Mutex<Vec<pplx_space_sbx_mgr_client::proto::WakeRequest>>>,
-        /// When set, every Wake is answered with this status instead.
-        pub(crate) rejection: Arc<std::sync::Mutex<Option<tonic::Status>>>,
-    }
-
-    #[tonic::async_trait]
-    impl WorkerApiInternal for SequencedWakeWorker {
-        async fn drain_node(
-            &self,
-            _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
-        ) -> Result<
-            tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented("not used by this test"))
-        }
-
-        async fn preview_drain_node(
-            &self,
-            _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
-        ) -> Result<
-            tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented("not used by this test"))
-        }
-
-        async fn abandon_runtime_upgrade(
-            &self,
-            _request: tonic::Request<
-                pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest,
-            >,
-        ) -> Result<
-            tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented("not used by this test"))
-        }
-
-        async fn get_runtime_upgrade(
-            &self,
-            _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
-        ) -> Result<
-            tonic::Response<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented("not used by this test"))
-        }
-
-        async fn adopt_pool_sandbox(
-            &self,
-            _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest>,
-        ) -> Result<
-            tonic::Response<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented("not used by this test"))
-        }
-
-        async fn wake_sandbox(
-            &self,
-            request: tonic::Request<pplx_space_sbx_mgr_client::proto::WakeRequest>,
-        ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::WakeResponse>, tonic::Status>
-        {
-            let request = request.into_inner();
-            self.received.lock().unwrap().push(request.clone());
-            let attempt = self.wake_attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Some(rejection) = self.rejection.lock().unwrap().clone() {
-                return Err(rejection);
-            }
-            if self
-                .succeed_after_attempt
-                .is_none_or(|succeed_after| attempt < succeed_after)
-            {
-                return Err(tonic::Status::failed_precondition(
-                    pplx_space_rpc_contracts::wake_signals::MISSING_RUNTIME_CONTEXT_MARKER,
-                ));
-            }
-            Ok(tonic::Response::new(
-                pplx_space_sbx_mgr_client::proto::WakeResponse {
-                    sandbox_id: request.sandbox_id,
-                    transition: pplx_space_sbx_mgr_client::proto::WakeTransition::Noop as i32,
-                    route_identity: self
-                        .echo_route_identity
-                        .then(|| {
-                            request
-                                .start_context
-                                .and_then(|context| context.route_identity)
-                                .map(|mut identity| {
-                                    identity.current_node_id =
-                                        Some(test_worker_node_id().to_string());
-                                    identity
-                                })
-                        })
-                        .flatten(),
-                },
-            ))
-        }
-    }
-
-    // `SequencedWakeWorker` is a custom `WorkerApiInternal` test double (not
-    // the `pplx-space-node-api-sim` simulator), so it keeps its own minimal
-    // spawn/shutdown scaffolding rather than going through
-    // `SimWorkerHarness`.
-    pub(crate) struct SequencedWakeWorkerHandle {
-        pub(crate) port: u16,
-        pub(crate) received:
-            Arc<std::sync::Mutex<Vec<pplx_space_sbx_mgr_client::proto::WakeRequest>>>,
-        pub(crate) rejection: Arc<std::sync::Mutex<Option<tonic::Status>>>,
-        health_reporter: tonic_health::server::HealthReporter,
-        shutdown: CancellationToken,
-        task: JoinHandle<()>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl Drop for SequencedWakeWorkerHandle {
-        fn drop(&mut self) {
-            self.shutdown.cancel();
-            self.task.abort();
-        }
-    }
-
-    pub(crate) async fn start_sequenced_wake_worker(
-        wake_attempts: Arc<AtomicUsize>,
-        succeed_after_attempt: Option<usize>,
-        echo_route_identity: bool,
-    ) -> Result<SequencedWakeWorkerHandle, BoxError> {
-        start_sequenced_wake_worker_with_capability(
-            wake_attempts,
-            succeed_after_attempt,
-            echo_route_identity,
-            true,
-        )
-        .await
-    }
-
-    async fn start_sequenced_wake_worker_with_capability(
-        wake_attempts: Arc<AtomicUsize>,
-        succeed_after_attempt: Option<usize>,
-        echo_route_identity: bool,
-        advertise_operation_receipts: bool,
-    ) -> Result<SequencedWakeWorkerHandle, BoxError> {
-        let dir = tempfile::tempdir()?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let shutdown = CancellationToken::new();
-        let server_shutdown = shutdown.clone();
-        let sim_state = SimState::new(
-            dir.path().join("snapshots"),
-            dir.path().join("sandboxes"),
-            "node-a".to_string(),
-        );
-        let worker_service = SimWorkerApiService::new(sim_state);
-        let received = Arc::default();
-        let rejection = Arc::default();
-        let service = SequencedWakeWorker {
-            wake_attempts,
-            succeed_after_attempt,
-            echo_route_identity,
-            received: Arc::clone(&received),
-            rejection: Arc::clone(&rejection),
-        };
-        let (health_reporter, health_service) = pplx_space_grpc_server::grpc_health_service();
-        health_reporter
-            .set_service_status(
-                pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
-                tonic_health::ServingStatus::Serving,
-            )
-            .await;
-        if advertise_operation_receipts {
-            health_reporter
-                .set_service_status(
-                    pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                    tonic_health::ServingStatus::Serving,
-                )
-                .await;
-        }
-        let task = tokio::spawn(async move {
-            let result = Server::builder()
-                .add_service(health_service)
-                .add_service(WorkerApiServer::new(worker_service))
-                .add_service(WorkerApiInternalServer::new(service))
-                .serve_with_incoming_shutdown(
-                    TcpIncoming::from(listener).with_nodelay(Some(true)),
-                    server_shutdown.cancelled_owned(),
-                )
-                .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, "test worker server exited with error");
-            }
-        });
-        Ok(SequencedWakeWorkerHandle {
-            port,
-            received,
-            rejection,
-            health_reporter,
-            shutdown,
-            task,
-            _dir: dir,
-        })
     }
 
     #[tokio::test]
