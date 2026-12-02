@@ -27,7 +27,6 @@ aes-gcm = { workspace = true }
 async-trait = { workspace = true }
 aws-config = { workspace = true, features = ["behavior-version-latest", "credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = { workspace = true, features = ["hardcoded-credentials"] }
-aws-sdk-acmpca = { workspace = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-secretsmanager = { workspace = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-k8s-ids = { workspace = true, features = ["serde"] }
@@ -40,7 +39,6 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 dashmap = { workspace = true }
 futures-util = { workspace = true }
-hex = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
 http-body = { workspace = true }
@@ -48,7 +46,6 @@ pplx-space-node-model = { workspace = true }
 pplx-space-snapshot-model = { workspace = true }
 pplx-space-subject-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
-sha2 = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -79,9 +76,9 @@ tonic = { workspace = true, features = ["tls-aws-lc"] }
 tower = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-# `verify-aws` is what checks a node CSR's self-signature; without it the
-# authority would forward a request it never proved was signed by the key
-# inside it.
+# `verify-aws` backs `verify_signature` in the node_ca tests, which check each
+# certificate against its issuer's key. The node CSR self-signature check is in
+# pplx-space-credmgr-intermediate-ca, which enables the feature itself.
 x509-parser = { workspace = true, features = ["verify-aws"] }
 zeroize = { workspace = true }
 
@@ -93,6 +90,7 @@ pplx-space-credential-injection = { workspace = true }
 pplx-space-credential-injection-store = { workspace = true }
 pplx-space-credential-provider-client = { workspace = true }
 pplx-space-credmgr-client = { workspace = true }
+pplx-space-credmgr-intermediate-ca = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-federated-grant-store = { workspace = true }
 pplx-space-federated-identity = { workspace = true }

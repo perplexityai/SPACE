@@ -8,7 +8,7 @@ pub mod credential_store;
 pub mod envelope;
 mod iam_role_arn;
 pub mod in_memory;
-pub mod intermediate_ca;
+pub use pplx_space_credmgr_intermediate_ca as intermediate_ca;
 pub mod intermediate_key_broker;
 pub mod intermediate_key_identity;
 pub mod intermediate_key_store;

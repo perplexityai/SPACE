@@ -28,7 +28,7 @@ const MAX_CSR_LEN: usize = pplx_space_credmgr_client::MAX_INTERMEDIATE_CSR_BYTES
 /// `ApiPassthrough`, so this value is never certified — it exists to satisfy
 /// that rule with a constant rather than with caller-chosen text.
 ///
-/// The node side ([`crate::node_ca`]) writes this same constant into the request
+/// The node side (`pplx_space_credmgr::node_ca`) writes this same constant into the request
 /// it offers, so the two halves of the contract cannot drift apart into a
 /// validator that refuses every real request.
 pub use pplx_space_credmgr_client::INTERMEDIATE_CSR_COMMON_NAME as CSR_COMMON_NAME;
