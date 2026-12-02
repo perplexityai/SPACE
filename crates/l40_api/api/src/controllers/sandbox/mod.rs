@@ -1354,6 +1354,7 @@ mod wake_completion;
 pub use spaced::SpacedListOptions;
 #[cfg(test)]
 mod tests;
+mod update_request;
 mod updates;
 
 use responses::*;

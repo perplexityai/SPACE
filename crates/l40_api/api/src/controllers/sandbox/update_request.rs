@@ -1,0 +1,297 @@
+//! The HTTP update path: `SandboxController::update` applies an
+//! `UpdateSandboxRequest`, and `set_network_policy` writes its network policy
+//! patch.
+
+use super::*;
+use crate::controllers::db_contention_error;
+use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventType};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::{self as sandbox_store, FieldPatch};
+use pplx_space_state_reconciliation::ReconcileReason;
+
+/// `UpdateSandboxRequest` has no spelling for "clear this override and
+/// inherit the template default", so an absent field means *unchanged*.
+/// `FieldPatch::Clear` becomes reachable when the request type grows an
+/// `InheritTemplateDefault` arm for resources, as the network-policy and
+/// auto-lifecycle patches already have.
+fn to_field_patch(
+    value: Option<u32>,
+    field: &'static str,
+) -> Result<FieldPatch<i32>, ControllerError> {
+    Ok(super::queries::stored_resource(value, field)?
+        .map_or(FieldPatch::Unchanged, FieldPatch::Set))
+}
+
+impl SandboxController {
+    pub async fn update(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        id: SandboxId,
+        req: UpdateSandboxRequest,
+        expected_network_policy_generation: Option<u64>,
+    ) -> Result<Option<u64>, ControllerError> {
+        let mut network_policy_generation = None;
+        if let Some(metadata) = req.metadata {
+            sandbox_store::update_desired_state(
+                db,
+                id,
+                sandbox_store::SandboxDesiredStatePatch {
+                    metadata: Some(&metadata),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| {
+                // `SandboxStoreError` wraps one transparent `DbError`, and
+                // classifying that keeps the classification across the store
+                // boundary.
+                db_contention_error(
+                    "failed to update sandbox metadata",
+                    &sandbox_store_db_error(err),
+                )
+            })?;
+        }
+
+        if req.vcpu.is_some() || req.memory_mib.is_some() || req.pids_max.is_some() {
+            let memory_mib = to_field_patch(req.memory_mib, "memory_mib")?;
+            let mut client = self
+                .control_runtime_client(db, sandbox, super::lifecycle::SandboxAction::Update)
+                .await?;
+            client
+                .update_sandbox(UpdateRequest {
+                    sandbox_id: id.to_string(),
+                    vcpu: req.vcpu,
+                    memory_mib: req.memory_mib,
+                    pids_max: req.pids_max,
+                    expected_current_owner: None,
+                    owner: None,
+                    process_env: Default::default(),
+                    replace_process_env: false,
+                })
+                .await?;
+
+            // vcpu on the row is the activation allocation. A live quota
+            // reduction must not replace it and cap every later activation.
+            // CPU quota and pids_max updates apply only to this execution.
+            if req.memory_mib.is_some() {
+                sandbox_store::update_desired_state(
+                    db,
+                    id,
+                    sandbox_store::SandboxDesiredStatePatch {
+                        memory_mib,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    db_contention_error(
+                        "failed to update sandbox resources",
+                        &sandbox_store_db_error(err),
+                    )
+                })?;
+            }
+        }
+
+        if let Some(patch) = req.auto_lifecycle {
+            let policy = match patch {
+                SandboxAutoLifecyclePatch::Set { policy } => policy,
+                SandboxAutoLifecyclePatch::InheritTemplateDefault => {
+                    let template = sandbox.template_id.as_deref().ok_or_else(|| {
+                        ControllerError::bad_request(
+                            "cannot inherit template auto lifecycle: sandbox has no template",
+                        )
+                    })?;
+                    // `sandboxes` records no runtime, so this resolves as
+                    // Firecracker, and a miss stays the plain not-found.
+                    self.template_default_auto_lifecycle(
+                        db,
+                        template,
+                        sandbox.content_hash.as_deref(),
+                        RuntimeKind::Firecracker,
+                        sandbox.org_id,
+                    )
+                    .await?
+                }
+            };
+            self.set_auto_lifecycle_policy(db, sandbox, policy).await?;
+        }
+
+        if let Some(patch) = req.network_policy {
+            network_policy_generation = Some(
+                self.set_network_policy(db, sandbox, patch, expected_network_policy_generation)
+                    .await?,
+            );
+        }
+
+        Ok(network_policy_generation)
+    }
+
+    pub async fn set_network_policy(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        patch: SandboxNetworkPolicyPatch,
+        expected_generation: Option<u64>,
+    ) -> Result<u64, ControllerError> {
+        let policy_override = match patch {
+            SandboxNetworkPolicyPatch::Set { policy } => Some(policy),
+            SandboxNetworkPolicyPatch::InheritTemplateDefault => None,
+        };
+        let operation = if policy_override.is_some() {
+            "set_override"
+        } else {
+            "inherit_template_default"
+        };
+        let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
+        let policy_override = self
+            .egress_profiles
+            .resolve(&profiles)?
+            .compose_override(policy_override, sandbox.template_network_policy.as_ref())?;
+        let policy_override = crate::tls_interception_exemptions::compose(
+            self.tls_interception_exemptions.as_ref(),
+            policy_override,
+            sandbox.template_network_policy.as_ref(),
+        );
+        let base_details = || {
+            let mut details = SandboxEventDetails::default()
+                .operation(operation)
+                .network_policy_source(if policy_override.is_some() {
+                    "override"
+                } else {
+                    "template"
+                });
+            if let Some(expected_generation) = expected_generation {
+                details =
+                    details.expected_network_policy_generation(expected_generation.to_string());
+            }
+            details
+        };
+        SandboxEvent::new(
+            sandbox.id,
+            SandboxEventType::NetworkPolicyUpdateRequested,
+            SandboxEventSource::Api,
+        )
+        .emit_with(base_details());
+        let policy_override_json = policy_override
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| {
+                let error = format!("failed to serialize network policy: {error}");
+                SandboxEvent::new(
+                    sandbox.id,
+                    SandboxEventType::NetworkPolicyUpdateFailed,
+                    SandboxEventSource::Api,
+                )
+                .emit_with(base_details().error(error.clone()));
+                ControllerError::internal(error)
+            })?;
+
+        let mut tx = db.begin().await.map_err(|err| {
+            db_contention_error("failed to begin sandbox network policy update", &err)
+        })?;
+        let generation = sandbox_store::intent::set_network_policy_override(
+            &mut tx,
+            sandbox.id,
+            policy_override_json,
+            expected_generation.map(|generation| generation as i64),
+        )
+        .await
+        .map_err(|err| {
+            let error = "failed to update sandbox network policy";
+            let mapped = db_contention_error(error, &err);
+            // Same rule as the enqueue arm below: the transaction has written
+            // nothing on a lost race and the caller retries, so a
+            // `NetworkPolicyUpdateFailed` event would record a transient
+            // collision as a failed update on the sandbox's timeline.
+            if !mapped.is_lock_contention() {
+                SandboxEvent::new(
+                    sandbox.id,
+                    SandboxEventType::NetworkPolicyUpdateFailed,
+                    SandboxEventSource::Api,
+                )
+                .emit_with(base_details().error(error));
+            }
+            mapped
+        })?;
+        let Some(generation) = generation else {
+            SandboxEvent::new(
+                sandbox.id,
+                SandboxEventType::NetworkPolicyUpdateFailed,
+                SandboxEventSource::Api,
+            )
+            .emit_with(
+                base_details()
+                    .error("network policy generation conflict")
+                    .routine(),
+            );
+            return Err(ControllerError::precondition_failed(
+                "sandbox network_policy_generation does not match If-Match",
+            ));
+        };
+
+        let refs = [ReconcileRef::network_policy(NetworkPolicyTarget::sandbox(
+            sandbox.id,
+        ))];
+        enqueue_sandbox_reconcile_and_trigger_tx(
+            &mut tx,
+            sandbox.id,
+            &refs,
+            ReconcileReason::SandboxNetworkPolicyUpdated,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                sandbox_id = %sandbox.id,
+                %error,
+                "failed to enqueue sandbox network policy reconcile"
+            );
+            // Classified like the `begin`, the `UPDATE`, and the `commit`
+            // around it. This is an ordinary INSERT into a hot queue table, so
+            // it takes a row lock and can lose the race like any other write —
+            // and leaving it on a bare 500 made the *rest* of the
+            // transaction's classification unreachable, which is the exact
+            // failure `db_contention_error`'s own docs warn about.
+            let mapped =
+                db_contention_error("failed to enqueue sandbox network policy reconcile", &error);
+            // No failure event on a lost race: nothing was written and the
+            // caller retries, so `NetworkPolicyUpdateFailed` would misreport a
+            // transient collision as a failed update. Matches the sibling
+            // enqueue in `ports.rs`.
+            if !mapped.is_lock_contention() {
+                SandboxEvent::new(
+                    sandbox.id,
+                    SandboxEventType::NetworkPolicyUpdateFailed,
+                    SandboxEventSource::Api,
+                )
+                .emit_with(base_details().error(error.to_string()).logged_by_caller());
+            }
+            mapped
+        })?;
+        tx.commit().await.map_err(|error| {
+            SandboxEvent::new(
+                sandbox.id,
+                SandboxEventType::NetworkPolicyUpdateFailed,
+                SandboxEventSource::Api,
+            )
+            .emit_with(base_details().error(error.to_string()));
+            db_contention_error("failed to commit sandbox network policy", &error)
+        })?;
+        SandboxEvent::new(
+            sandbox.id,
+            SandboxEventType::NetworkPolicyUpdateCompleted,
+            SandboxEventSource::Api,
+        )
+        .emit_with(
+            base_details()
+                .network_policy_generation(generation.to_string())
+                .result("desired_updated"),
+        );
+
+        Ok(u64::try_from(generation).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests;
