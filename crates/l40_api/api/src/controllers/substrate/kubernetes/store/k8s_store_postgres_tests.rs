@@ -13,7 +13,7 @@ use pplx_space_node_registration_store::{
 };
 use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
-use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow, SandboxDebugRecord};
+use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use serde_json::Value as JsonValue;
@@ -71,24 +71,6 @@ use stopped_restore_selector_tests::{
     stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_disk_artifact,
     stopped_disk_selector_requires_the_pinned_ready_disk_artifact,
 };
-type ForgottenRestoreRow = (
-    String,
-    String,
-    Option<Uuid>,
-    Option<Uuid>,
-    Option<OffsetDateTime>,
-    Option<OffsetDateTime>,
-    Option<Uuid>,
-);
-type ForgottenSuspendedRow = (
-    String,
-    String,
-    Option<NodeId>,
-    Option<NodeId>,
-    Option<OffsetDateTime>,
-    bool,
-    Option<LocalArtifactId>,
-);
 
 /// Typed reader for a `sandboxes` row and one of its `sandbox_k8s_executions` rows, keyed by
 /// `(sandbox_id, generation)`. Selecting every column the pod-absence
@@ -125,7 +107,7 @@ async fn execution_by_generation_row(
 /// `id`. Covers the `begin_restore_lifecycle` / `prepare_wake_sandbox`
 /// behavior chain, where individual tests each asserted 1-3 of these columns
 /// by hand.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct SandboxLeaseRow {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
@@ -133,14 +115,12 @@ struct SandboxLeaseRow {
 }
 
 async fn sandbox_lease_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxLeaseRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle, evacuation_restore_target, restore_lease_token
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let sandbox = stored_sandbox_record(pool, sandbox_id).await?;
+    Ok(SandboxLeaseRow {
+        lifecycle: sandbox.lifecycle,
+        evacuation_restore_target: sandbox.evacuation_restore_target,
+        restore_lease_token: sandbox.restore_lease_token,
+    })
 }
 
 /// Typed reader for a `sandboxes` row's placement columns, keyed by `id`.
@@ -161,13 +141,6 @@ async fn sandbox_placement_row(
         placement: sandbox.placement,
         active_node_id: sandbox.active_node_id,
     })
-}
-
-/// The sandbox's row as the admin debug view reads it; use it only for `placement_changed_at`, which `get` does not return.
-async fn stored_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxDebugRecord> {
-    Ok(debug_reads::record(pool, sandbox_id)
-        .await?
-        .ok_or("the sandboxes row is missing")?)
 }
 
 async fn stored_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
@@ -847,22 +820,26 @@ async fn started_recovery_handoff_keeps_generation_when_local_source_is_not_allo
 
     // Assert.
     assert!(matches!(outcome, StartedRecoveryReplacement::Pending));
-    let executions: Vec<(i64, String, bool, Option<Uuid>)> = sqlx::query_as(sql!(
-        "SELECT generation, state, active, activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY generation"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(&fixture.pool)
-    .await?;
+    let executions: Vec<(i64, String, bool, Option<SandboxActivationAttemptId>)> =
+        stored_executions(&fixture.pool, sandbox_id)
+            .await?
+            .into_iter()
+            .map(|execution| {
+                (
+                    execution.generation,
+                    execution.state,
+                    execution.active,
+                    execution.activation_attempt_id,
+                )
+            })
+            .collect();
     assert_eq!(
         executions,
         vec![(
             generation.get(),
             ActiveExecutionState::Recovering.as_str().to_string(),
             true,
-            Some(activation_attempt_id.as_uuid()),
+            Some(activation_attempt_id),
         )]
     );
     Ok(())
@@ -2823,12 +2800,9 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
         .begin_restore_lifecycle(sandbox_id, false)
         .await?;
     user_fresh_restore_token(claim);
-    let lease_expires_at: Option<OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_expires_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let lease_expires_at = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .restore_lease_expires_at;
     assert!(
         lease_expires_at.is_some(),
         "user restore claim must install a restore lease"
@@ -2856,17 +2830,9 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
         "the wake's completion CAS must move the `restoring` row to `started`"
     );
 
-    let (lease_expires_at, lease_token): (Option<OffsetDateTime>, Option<Uuid>) =
-        sqlx::query_as(sql!(
-            "SELECT restore_lease_expires_at, restore_lease_token
-               FROM sandboxes
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
+    let woken = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(
-        (lease_expires_at, lease_token),
+        (woken.restore_lease_expires_at, woken.restore_lease_token),
         (None, None),
         "the lifecycle flip to `started` must clear the restore lease atomically"
     );
@@ -3008,12 +2974,9 @@ async fn clear_command_ready_pending_is_a_cas_against_the_reaper(
         fixture.store.clear_command_ready_pending(started).await?,
         "clearing a started + marker row must claim it"
     );
-    let still_pending: bool = sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(started)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let still_pending = stored_sandbox_record(&fixture.pool, started)
+        .await?
+        .command_ready_pending;
     assert!(!still_pending, "the marker must be cleared");
     // A second clear claims nothing (marker already gone) — benign.
     assert!(
@@ -3938,22 +3901,20 @@ async fn failed_started_recovery_follows_owned_successor_generation(
 
     let lifecycle: String = stored_lifecycle(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
-    let successor: (String, bool, Option<Uuid>, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT state, active, activation_attempt_id, route_activation_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement.row.generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let ExecutionRow {
+        state,
+        active,
+        activation_attempt_id: successor_attempt,
+        route_activation_id: successor_route,
+        ..
+    } = stored_execution(&fixture.pool, sandbox_id, replacement.row.generation).await?;
     assert_eq!(
-        successor,
+        (state, active, successor_attempt, successor_route),
         (
             "recovery_failed".to_string(),
             false,
             None,
-            Some(activation_attempt_id.as_uuid()),
+            Some(activation_attempt_id),
         ),
         "terminal recovery must release the lease while preserving the route high-water mark"
     );
@@ -6236,7 +6197,7 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
 
     // Assert.
     assert!(forgotten);
-    let (
+    let pplx_space_sandbox_store::SandboxRecord {
         lifecycle,
         placement,
         active_node_id,
@@ -6244,20 +6205,8 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
         placement_changed_at,
         restore_lease_expires_at,
         restore_lease_token,
-    ): ForgottenRestoreRow = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                placement,
-                active_node_id,
-                target_node_id,
-                placement_changed_at,
-                restore_lease_expires_at,
-                restore_lease_token
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+        ..
+    } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
     assert_eq!(active_node_id, None);
@@ -6531,33 +6480,15 @@ async fn forget_pod_tracking_recovers_started_suspended_by_node_after_current_ba
         .await?;
 
     assert!(forgotten);
-    let (
+    let pplx_space_sandbox_store::SandboxRecord {
         lifecycle,
         placement,
         active_node_id,
         target_node_id,
         placement_changed_at,
         command_ready_pending,
-    ): (
-        String,
-        String,
-        Option<NodeId>,
-        Option<NodeId>,
-        Option<OffsetDateTime>,
-        bool,
-    ) = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                placement,
-                active_node_id,
-                target_node_id,
-                placement_changed_at,
-                command_ready_pending
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+        ..
+    } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
     assert_eq!(active_node_id, None);
@@ -6812,7 +6743,7 @@ async fn unchanged_pod_node_placement_does_not_touch_current_rows(
         .await?
         .updated_at
         == execution_written_at;
-    let sandbox_unchanged = stored_sandbox(&fixture.pool, sandbox_id)
+    let sandbox_unchanged = stored_sandbox_record(&fixture.pool, sandbox_id)
         .await?
         .placement_changed_at
         == Some(placement_changed_at);
@@ -7075,13 +7006,7 @@ async fn finish_suspended_execution_clears_active_node_but_preserves_target_node
     assert_eq!(sandbox.placement, "unplaced");
     assert_eq!(sandbox.active_node_id, None);
     assert_eq!(sandbox.target_node_id, Some(node_id));
-    let command_ready_pending: bool = sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
-    assert!(!command_ready_pending);
+    assert!(!sandbox.command_ready_pending);
 
     let active_execution_exists = stored_executions(&fixture.pool, sandbox_id)
         .await?
@@ -7695,25 +7620,16 @@ async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
         )
         .await?;
 
-    let (lifecycle, placement, marker_id, marker_kind): (
-        String,
-        String,
-        Option<Uuid>,
-        Option<String>,
-    ) = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                placement,
-                current_local_artifact_id,
-                current_local_artifact_kind
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let pplx_space_sandbox_store::SandboxRecord {
+        lifecycle,
+        placement,
+        current_local_artifact_id: marker_id,
+        current_local_artifact_kind: marker_kind,
+        ..
+    } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
-    assert_eq!(marker_id, Some(published_artifact.id.as_uuid()));
+    assert_eq!(marker_id, Some(published_artifact.id));
     assert_eq!(marker_kind.as_deref(), Some("full"));
 
     let ExecutionRow { active, state, .. } = stored_executions(&fixture.pool, sandbox_id)
@@ -8106,7 +8022,7 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
     .await?;
     finish_suspended_execution_with_artifact(fixture, sandbox_id, artifact_id).await?;
 
-    let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
+    let placement_changed_at = stored_sandbox_record(&fixture.pool, sandbox_id)
         .await?
         .placement_changed_at;
     assert_eq!(placement_changed_at, Some(prior_placement));
@@ -8629,28 +8545,16 @@ async fn forget_pod_tracking_recovers_started_with_current_suspend_backup(
         .forget_pod_tracking(sandbox_id, PlacementClock::Bump)
         .await?;
 
-    let (
+    let pplx_space_sandbox_store::SandboxRecord {
         lifecycle,
         placement,
         active_node_id,
         target_node_id,
         placement_changed_at,
         command_ready_pending,
-        current_artifact_id,
-    ): ForgottenSuspendedRow = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                placement,
-                active_node_id,
-                target_node_id,
-                placement_changed_at,
-                command_ready_pending,
-                current_local_artifact_id
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+        current_local_artifact_id: current_artifact_id,
+        ..
+    } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(placement, "unplaced");
     assert_eq!(active_node_id, None);
@@ -8970,7 +8874,7 @@ async fn forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable(
         .forget_pod_tracking(sandbox_id, PlacementClock::Preserve)
         .await?;
 
-    let placement_changed_at = stored_sandbox(&fixture.pool, sandbox_id)
+    let placement_changed_at = stored_sandbox_record(&fixture.pool, sandbox_id)
         .await?
         .placement_changed_at;
     assert_eq!(
@@ -9016,20 +8920,13 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         .await?;
     let first_token = user_fresh_restore_token(claim);
 
-    let (lifecycle, lease_active, lease_token): (String, bool, Option<Uuid>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle,
-                COALESCE(restore_lease_expires_at > NOW(), FALSE),
-                restore_lease_token
-           FROM sandboxes
-          WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
-    assert_eq!(lifecycle, "restoring");
-    assert!(lease_active, "user restore claim must acquire a live lease");
-    assert_eq!(lease_token, Some(first_token));
+    let claimed = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    assert_eq!(claimed.lifecycle, "restoring");
+    assert!(
+        pplx_space_sandbox_store::restore_owner_active(&fixture.pool, sandbox_id).await?,
+        "user restore claim must acquire a live lease"
+    );
+    assert_eq!(claimed.restore_lease_token, Some(first_token));
 
     // A slow restore: `restoring` long enough to be near the sweeper's reap
     // window, so a retry that clamped the source cutoff forward would show.
@@ -9063,12 +8960,9 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     .execute(&fixture.pool)
     .await?;
 
-    let original_source_boundary: OffsetDateTime = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let original_source_boundary = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .lifecycle_changed_at;
 
     // User retry after the lease expires: a timed-out restore intentionally
     // stays `restoring`; retrying must preserve the original source boundary
@@ -9082,15 +8976,12 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         first_token, second_token,
         "a redrive must take ownership with a fresh lease token"
     );
-    let (lifecycle, source_boundary, lease_token): (String, OffsetDateTime, Option<Uuid>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, lifecycle_changed_at, restore_lease_token
-           FROM sandboxes
-          WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
+    let pplx_space_sandbox_store::SandboxRecord {
+        lifecycle,
+        lifecycle_changed_at: source_boundary,
+        restore_lease_token: lease_token,
+        ..
+    } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(
         lifecycle, "restoring",
         "user restore retry should idempotently keep restoring lifecycle"
@@ -9330,12 +9221,9 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
     {
         return Err("the owned restore completion matched nothing".into());
     }
-    let lease_token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let lease_token = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .restore_lease_token;
     assert_eq!(
         lease_token, None,
         "successful restore finalization must clear the user restore lease"
@@ -9392,12 +9280,9 @@ async fn expired_restore_lease_with_live_execution_stays_in_flight(
         fixture.store.observe_user_restore(sandbox_id).await?,
         UserRestoreObservation::InFlight { .. }
     ));
-    let token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let token = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .restore_lease_token;
     assert_eq!(token, Some(first_token));
     Ok(())
 }
@@ -9448,15 +9333,11 @@ async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
         .store
         .release_user_restore_lease(sandbox_id, redrive_token)
         .await?;
-    let (lease_token, lease_expiry): (Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT restore_lease_token, restore_lease_expires_at
-               FROM sandboxes
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
-        .await?;
+    let released = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
+    let (lease_token, lease_expiry) = (
+        released.restore_lease_token,
+        released.restore_lease_expires_at,
+    );
     assert_eq!(
         lease_token,
         Some(redrive_token),
@@ -9481,12 +9362,9 @@ async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
         .store
         .release_user_restore_lease(sandbox_id, redrive_token)
         .await?;
-    let lease_token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let lease_token = stored_sandbox_record(&fixture.pool, sandbox_id)
+        .await?
+        .restore_lease_token;
     assert_eq!(
         lease_token,
         Some(retry_token),
@@ -9609,12 +9487,9 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
         lifecycle, "suspended",
         "fresh suspended claim should revert on clean restore failure"
     );
-    let lease_token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(fresh_clean_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let lease_token = stored_sandbox_record(&fixture.pool, fresh_clean_id)
+        .await?
+        .restore_lease_token;
     assert_eq!(
         lease_token, None,
         "fresh clean rollback should clear the restore lease"
@@ -9785,12 +9660,9 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
 /// source window, protects a markerless active re-drive from recovery.
 async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore) -> TestResult {
     let source_boundary = |id: SandboxId| async move {
-        sqlx::query_scalar::<_, OffsetDateTime>(sql!(
-            "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(id)
-        .fetch_one(&fixture.pool)
-        .await
+        stored_sandbox_record(&fixture.pool, id)
+            .await
+            .map(|sandbox| sandbox.lifecycle_changed_at)
     };
 
     // Markerless restoring (a timed-out user restore being re-driven): the
@@ -9818,12 +9690,9 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
         markerless_boundary,
         "markerless restoring redrive must preserve the restore source boundary"
     );
-    let lease_token: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(markerless)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let lease_token = stored_sandbox_record(&fixture.pool, markerless)
+        .await?
+        .restore_lease_token;
     assert_eq!(lease_token, Some(redrive_token));
 
     let active = SandboxId::new();
