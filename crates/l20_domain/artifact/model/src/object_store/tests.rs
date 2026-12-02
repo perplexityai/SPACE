@@ -407,3 +407,25 @@ fn twin_metadata_key_is_beside_the_shared_one_and_round_trips() {
         );
     }
 }
+
+#[test]
+fn cold_snapshot_destination_is_recognized_only_in_its_own_shape() {
+    let (sandbox, snapshot) = ("11111111-1111-1111-1111-111111111111", "snap");
+    for parent in ["", "tenant"] {
+        let base = StorageUri::parse(&format!("s3://bucket/{parent}?region=us-east-1")).unwrap();
+        assert!(
+            base.cold_snapshot_destination("op", sandbox, snapshot)
+                .is_cold_snapshot_destination()
+        );
+        let live = StorageUri {
+            key_prefix: snapshot_attempt_key_prefix(parent, sandbox, snapshot),
+            ..base.clone()
+        };
+        assert!(!live.is_cold_snapshot_destination());
+        let nested = StorageUri {
+            key_prefix: snapshot_attempt_key_prefix(&format!("{parent}/cold"), sandbox, snapshot),
+            ..base
+        };
+        assert!(!nested.is_cold_snapshot_destination());
+    }
+}

@@ -380,6 +380,24 @@ fn cross_node_restore_request_carries_storage_uri_and_source_node() {
     );
     assert_eq!(request.ready_timeout_secs, Some(3));
     assert_eq!(request.vcpu, Some(8));
+    use pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass as WireClass;
+    assert_eq!(request.suspend_restore_storage_class(), WireClass::Hot);
+    let cold = pplx_space_artifact_model::StorageUri::parse("s3://bucket/tenant?region=us-east-1")
+        .unwrap()
+        .cold_snapshot_destination("op", &sandbox_id.to_string(), "snapshot");
+    let candidate = DirectRestoreCandidate {
+        storage_uri: Some(cold.to_string()),
+        ..candidate
+    };
+    let request = direct_restore_start_request(
+        sandbox_id,
+        Some(8),
+        true,
+        Duration::from_millis(2500),
+        &candidate,
+        None,
+    );
+    assert_eq!(request.suspend_restore_storage_class(), WireClass::Cold);
 }
 
 #[test]
@@ -407,6 +425,7 @@ fn source_node_restore_request_preserves_local_fast_path() {
     assert_eq!(request.vcpu, None);
     assert_eq!(request.suspend_restore_storage_uri, None);
     assert_eq!(request.suspend_restore_source_node, None);
+    assert_eq!(request.suspend_restore_storage_class, None);
 }
 
 #[test]

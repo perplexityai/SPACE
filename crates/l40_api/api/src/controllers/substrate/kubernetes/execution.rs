@@ -2238,7 +2238,10 @@ impl KubernetesSubstrate {
                                     suspend_restore_source_node: restore_plan
                                         .as_ref()
                                         .and_then(|plan| plan.source_node_name.clone()),
-                                    suspend_restore_storage_class: None,
+                                    suspend_restore_storage_class: restore_plan
+                                        .as_ref()
+                                        .and_then(|plan| plan.storage_uri.as_deref())
+                                        .map(crate::controllers::substrate::restore_storage_class),
                                     route_identity: Some(wake_request_route_identity(
                                         route_identity,
                                     )),

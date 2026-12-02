@@ -596,6 +596,18 @@ impl StorageUri {
         }
     }
 
+    /// Whether this location has the shape [`Self::cold_snapshot_destination`]
+    /// builds: one suspend-snapshot attempt directly under `cold/<operation id>`.
+    pub fn is_cold_snapshot_destination(&self) -> bool {
+        let segments: Vec<_> = self.key_prefix.split('/').collect();
+        matches!(
+            segments.as_slice(),
+            [.., "cold", operation, SUSPEND_SNAPSHOT_KEY_SEGMENT, shard, sandbox, snapshot]
+                if [operation, sandbox, snapshot].iter().all(|id| !id.is_empty())
+                    && *shard == format!("{:02x}", snapshot_shard(sandbox))
+        )
+    }
+
     /// Parses an `s3://` connection string. See the type-level docs for
     /// the format.
     pub fn parse(uri: &str) -> Result<Self, StorageUriParseError> {

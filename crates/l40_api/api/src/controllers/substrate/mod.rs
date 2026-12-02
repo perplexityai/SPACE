@@ -221,6 +221,16 @@ impl ActivationCompletion {
 
 pub use pplx_space_sandbox_model::AbandonedRestoreRetirement;
 
+/// The wire storage class of the location a suspend restore reads, for the
+/// restore's metrics: Cold for a Cold archive destination, otherwise Hot.
+pub(crate) fn restore_storage_class(storage_uri: &str) -> i32 {
+    use pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass as WireClass;
+    match pplx_space_artifact_model::StorageUri::parse(storage_uri) {
+        Ok(uri) if uri.is_cold_snapshot_destination() => WireClass::Cold as i32,
+        _ => WireClass::Hot as i32,
+    }
+}
+
 /// Whether SPACE records which client's activation created a sandbox's
 /// runtime: the `sandboxes.activating_client_id` record, the
 /// `space.pplx.net/client-id` pod label and the label patch at warm-pool
