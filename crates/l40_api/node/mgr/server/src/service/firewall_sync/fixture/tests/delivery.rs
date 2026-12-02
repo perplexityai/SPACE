@@ -10,6 +10,8 @@ use pplx_space_firewall_rules_store::{
     Issuance, Opening, Wakeup, fetch_instructions, issue_first_assignment, lease_targets,
     open_round,
 };
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_rpc_auth::test_support::{pod_bound_service_account_status, projected_token};
@@ -34,7 +36,7 @@ impl Wakeup for Unqueued {
 }
 
 /// `NODE`'s observation row and its rollout item, as JSON.
-async fn rows(pool: &sqlx::PgPool) -> (serde_json::Value, String) {
+async fn observation_and_item(pool: &sqlx::PgPool) -> (serde_json::Value, String) {
     let observation = sqlx::query_scalar::<_, String>(sql!(
         "SELECT row_to_json(o)::text FROM firewall_rules_node_observations o WHERE node_id = $1"
     ))
@@ -70,28 +72,28 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let token = PathBuf::from(std::env::var_os(TOKEN_PATH).unwrap());
     let db = pplx_space_db_test_fixtures::pg_test_db().await.unwrap();
     let pool = &db.pool;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '192.0.2.10'::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(NODE)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'worker-a', 'uid-a')"
-    ))
-    .bind(NODE)
-    .execute(pool)
-    .await
-    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let registration = K8sNodeRegistration {
+        node_id: NODE,
+        name: "worker-a",
+        uid: "uid-a",
+        role: NodeRole::Worker,
+        address: Some("192.0.2.10"),
+        state: "ready",
+        manage_state: true,
+        instance_id: None,
+    };
+    if !register_k8s_node(&mut *conn, registration, |_| {})
+        .await
+        .unwrap()
+    {
+        panic!("{NODE} was already registered");
+    }
     upsert_snapshot(pool, NODE, SnapshotSeed::default())
         .await
         .unwrap();
     let rollout = rollout(pool, "rolling").await.unwrap();
     save_targets(pool, rollout, &[NODE]).await.unwrap();
-    let mut conn = pool.acquire().await.unwrap();
     let lease = Duration::from_secs(600);
     let target = lease_targets(&mut conn, rollout, 1, lease, 1)
         .await
@@ -104,7 +106,7 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     else {
         panic!("no round was opened");
     };
-    let (_, item) = rows(pool).await;
+    let (_, item) = observation_and_item(pool).await;
 
     // Slot 1 is bound; leased slot 0 and idle slot 2 keep another ruleset, and
     // one managed namespace is no slot's.
@@ -168,7 +170,7 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let (served, instructions) = tokio::join!(node_ctl, bounded(answered));
     served.unwrap();
     let assignment = instructions.assignment.unwrap();
-    let (observation, item_after) = rows(pool).await;
+    let (observation, item_after) = observation_and_item(pool).await;
     assert_eq!(observation["accepted_round"], round.round);
     let slot = |slot_id, outcome: &str, reason: Option<&str>| {
         let mut slot = serde_json::json!({
