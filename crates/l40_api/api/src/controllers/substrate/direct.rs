@@ -157,7 +157,6 @@ use super::{
 use crate::controllers::auto_lifecycle::policy_to_proto;
 use crate::controllers::substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use crate::controllers::{ControllerError, db_contention_error};
-use crate::driver_db::DriverDbContext;
 use crate::metrics::environment_placement::EnvironmentPlacementPath;
 use crate::models::Sandbox;
 use pplx_space_accounts::ClientId;
@@ -900,7 +899,7 @@ enum DirectRouteIdentityOperation {
 async fn persist_monotonic_direct_route_identity<C>(
     connection: &mut C,
     identity: &SandboxRouteIdentity,
-) -> Result<bool, sqlx::Error>
+) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
 {
@@ -1024,7 +1023,7 @@ impl DirectSubstrate {
     ) -> Result<pplx_space_sbx_mgr_client::proto::AutoLifecyclePolicy, SubstrateError> {
         pplx_space_sandbox_store::auto_lifecycle_policy(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
             .db_context("failed to reload activation auto lifecycle policy")?
             .map(Into::into)
             .ok_or_else(|| SubstrateError::NotFound {
@@ -2187,7 +2186,7 @@ impl DirectSubstrate {
         // node while the record runs. Adopt that record as a wake would.
         let started = pplx_space_sandbox_store::get(&self.pool, sandbox_id)
             .await
-            .map_err(sqlx::Error::from)
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
             .db_context_with(|| format!("failed to load lifecycle for sandbox {sandbox_id}"))?
             .is_some_and(|row| {
                 matches!(
@@ -3764,10 +3763,7 @@ impl SubstrateAdapter for DirectSubstrate {
         let persisted = persist_monotonic_direct_route_identity(tx, identity)
             .await
             .map_err(|error| {
-                db_contention_error(
-                    "failed to persist pooled direct route identity",
-                    &DbError::from(error),
-                )
+                db_contention_error("failed to persist pooled direct route identity", &error)
             })?;
         if !persisted {
             return Err(ControllerError::internal(format!(
