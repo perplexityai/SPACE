@@ -16,8 +16,6 @@
 
 use std::time::Duration;
 
-use tokio_util::sync::CancellationToken;
-
 /// Heartbeat cadence, shared by both limiters so one number sets the absence
 /// window a liveness monitor can safely assume.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
@@ -28,12 +26,8 @@ pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 // the build rather than the prose.
 const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() == 60);
 
-/// Call `emit` every `interval` until `shutdown_token` fires.
-///
-/// The first tick is due immediately rather than one interval in, so a
-/// short-lived loop still reports — though a loop whose token is already
-/// cancelled when it is first polled returns without emitting, because the
-/// `select!` below is biased toward shutdown.
+/// The heartbeat loop both limiters tick on. Its own documentation says what
+/// holds for any caller; what follows is what that means for these heartbeats.
 ///
 /// When the loop starts is the caller's choice, and it is neither the
 /// process's start nor its serving boundary — space-api spawns it partway
@@ -55,33 +49,22 @@ const _: () = assert!(HEARTBEAT_INTERVAL.as_secs() == 60);
 /// separate question, and not one this file can answer — unlisted tags are
 /// dropped at ingestion until the deployment's tag configuration allows them.
 ///
-/// `MissedTickBehavior::Delay` is a choice about count fidelity, not about
-/// absence: tokio's default discharges every missed tick at once, so a stalled
-/// runtime would leave its stall window empty and then over-report the next
-/// one. No test distinguishes the two — the behaviors diverge only once a
-/// deadline is actually missed — and an absence monitor cannot tell them apart
-/// either, so this matters only to a reader who thresholds on the count. The
-/// `biased;` below is likewise unpinned: the branches only race when a
-/// shutdown coincides with a due tick, which no test arranges.
-pub(crate) async fn run_heartbeat(
-    interval: Duration,
-    shutdown_token: CancellationToken,
-    mut emit: impl FnMut(),
-) {
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            // Biased so a shutdown that coincides with a due tick ends the loop
-            // instead of emitting one more point at random.
-            biased;
-            _ = shutdown_token.cancelled() => return,
-            _ = ticker.tick() => {}
-        }
-        emit();
-    }
-}
-
-#[cfg(test)]
-mod tests;
+/// The loop's `MissedTickBehavior::Delay` is a choice about count fidelity,
+/// not about absence: an absence monitor cannot tell it apart from tokio's
+/// default either, so this matters only to a reader who thresholds on the
+/// count.
+///
+/// A liveness monitor's window rests on the loop's cadence: a process that is
+/// serving nothing at all still reports throughout. Because the first tick is
+/// due immediately, a process that dies young still contributes a point, so
+/// its service's group is not empty for the window it lived in; which replica
+/// it was is not recoverable from this counter (see the granularity note
+/// above).
+///
+/// Shutdown has to end the heartbeat. space-api awaits it through its
+/// `TaskTracker` drain, and the cluster controller through its reconciler join
+/// set on a 10-second budget — and there, blowing that budget does more than
+/// delay exit: the controller reports an unclean drain and *abandons* its
+/// leadership lease rather than releasing it, so a standby waits the lease out
+/// instead of taking over promptly.
+pub(crate) use pplx_space_service_lifecycle::run_heartbeat;
