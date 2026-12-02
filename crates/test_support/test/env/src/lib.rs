@@ -122,6 +122,22 @@ pub fn unprivileged_or_skip(requirement: &str) -> bool {
     false
 }
 
+/// Set by GitHub CI, whose test containers keep `/tmp` on a tmpfs, to a
+/// directory on the runner's disk. An empty value leaves it unset.
+pub const DISK_TMPDIR: &str = "SPACE_TEST_DISK_TMPDIR";
+
+/// A temporary directory for a test whose meaning depends on the filesystem
+/// enforcing O_DIRECT. tmpfs refuses O_DIRECT before Linux 6.6 and from 6.6
+/// accepts it but buffers it, with no alignment checks, so a test there
+/// passes without exercising direct I/O. Created under [`DISK_TMPDIR`] when
+/// that is set and not empty, otherwise where [`tempfile::tempdir`] puts it.
+pub fn disk_tempdir() -> io::Result<tempfile::TempDir> {
+    match std::env::var_os(DISK_TMPDIR) {
+        Some(root) if !root.is_empty() => tempfile::tempdir_in(root),
+        _ => tempfile::tempdir(),
+    }
+}
+
 /// Run a test command with a deadline, returning its PID and captured output.
 /// Each returned output stream contains at most its final MiB. On Unix, timeout and
 /// unwinding terminate the owned process group; the direct child is reaped.

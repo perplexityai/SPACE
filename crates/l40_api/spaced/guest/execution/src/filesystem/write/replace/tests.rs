@@ -8,7 +8,7 @@ use std::io::Write;
 #[test]
 fn the_fallback_copies_the_uploaded_inode_whatever_its_name_now_names() {
     for substitute_with_symlink in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = pplx_space_test_env::disk_tempdir().unwrap();
         let temporary = directory.path().join(".destination.spaced-upload");
         let mut upload = std::fs::OpenOptions::new()
             .read(true)
