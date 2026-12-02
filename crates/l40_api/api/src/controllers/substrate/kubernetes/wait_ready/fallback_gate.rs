@@ -58,6 +58,11 @@ impl ReadinessFallbackGate {
         self.in_flight.available_permits()
     }
 
+    #[cfg(test)]
+    pub(in crate::controllers::substrate::kubernetes) fn is_pacing(&self) -> bool {
+        self.last_dispatched_at.try_lock().is_err()
+    }
+
     pub(in crate::controllers::substrate::kubernetes) async fn acquire_until(
         &self,
         deadline: Instant,

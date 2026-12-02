@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::controllers::substrate::kubernetes::wait_ready::{
-    PodGet, PodProxyWaitTarget, ReadinessFallbackPermit,
+    PodGet, PodProxyWaitTarget, ReadinessFallbackPermit, cached_settles_pre_ip,
 };
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
@@ -677,7 +677,13 @@ impl KubernetesSubstrate {
                     if let Some(bypass_settled) = bypass
                         && !is_term
                         && (deg_at.is_some_and(|due| now < due)
-                            || (bypass_settled && deg_at.is_none() && cached.is_some()))
+                            || cached.as_deref().is_some_and(|p| {
+                                if bypass_settled {
+                                    deg_at.is_none()
+                                } else {
+                                    cached_settles_pre_ip(p, deg_at.is_none())
+                                }
+                            }))
                     {
                         o.deferred_in_grace = true;
                         return false;

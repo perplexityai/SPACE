@@ -3,16 +3,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_node_api_sim::SandboxRecord;
+use pplx_space_node_api_sim::{CallObserver, SandboxRecord, ScriptedReply};
 use pplx_space_sbx_mgr_client::proto::{SandboxInfo, StateResponse};
 use pplx_space_sql_locator::sql;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::super::budgets::SubstrateBudgets;
-use super::super::scripted_test_doubles::{
-    CallObserver, ScriptedReply, scripted_kube_client_async,
-};
+use super::super::test_fixtures::scripted_kube_client_async;
 use super::fallback_gate::ReadinessFallbackGate;
 use super::proxy_reresolve::{PostIpProxyState, PreIpHandoff};
 use super::*;
@@ -24,29 +22,22 @@ async fn seed_exec(pool: &PgPool, name: &str, uid: &str) -> Result<SandboxId, Bo
     Ok(id)
 }
 
-fn tgt<'a>(pod_name: &'a str, uid: &'a str) -> PodProxyWaitTarget<'a> {
+fn tgt<'a>(pod_name: &'a str, pod_uid: &'a str) -> PodProxyWaitTarget<'a> {
     PodProxyWaitTarget {
         generation: 1,
         pod_name,
-        pod_uid: Some(uid),
+        pod_uid: Some(pod_uid),
     }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_out() {
-    let b = SubstrateBudgets::DEFAULT;
-    let five_s = Duration::from_secs(5);
-    assert_eq!(
-        (b.readiness_quiet_reflector, b.readiness_unseen_pod_fallback),
-        (five_s, five_s)
-    );
+    let (b, five_s) = (SubstrateBudgets::DEFAULT, Duration::from_secs(5));
+    assert_eq!(b.readiness_quiet_reflector, five_s);
+    assert_eq!(b.readiness_unseen_pod_fallback, five_s);
     let gate = ReadinessFallbackGate::new(4, Duration::from_millis(100));
     let (t0, dl) = (Instant::now(), Instant::now() + five_s);
-    let (active, peak, starts) = (
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-        Mutex::new(Vec::new()),
-    );
+    let (active, peak, starts) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(vec![]));
     futures_util::future::join_all((0..8).map(|_| {
         let (gate, active, peak, starts) = (gate.clone(), &active, &peak, &starts);
         async move {
@@ -59,26 +50,24 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
         }
     }))
     .await;
-    let recorded = starts.into_inner().unwrap();
-    assert_eq!((recorded.len(), peak.into_inner()), (8, 4));
-    assert!(recorded[4] >= Duration::from_millis(500));
+    let rec = starts.into_inner().unwrap();
+    assert_eq!((rec.len(), peak.into_inner()), (8, 4));
+    assert!(rec[4] >= Duration::from_millis(500));
     assert!(
-        recorded
-            .windows(2)
+        rec.windows(2)
             .all(|w| w[1] - w[0] >= Duration::from_millis(100))
     );
 
-    let one = ReadinessFallbackGate::new(1, Duration::from_millis(100));
-    let sec = Instant::now() + Duration::from_secs(1);
+    let (one, sec) = (
+        ReadinessFallbackGate::new(1, Duration::from_millis(100)),
+        Instant::now() + Duration::from_secs(1),
+    );
     let _held = one.acquire_until(sec).await.unwrap();
     let p1 = one.pace_until(sec, |_| true).await.unwrap();
     let p2 = one.pace_until(sec, |_| true).await.unwrap();
     assert!(p2 - p1 >= Duration::from_millis(100));
-    assert!(
-        one.acquire_until(Instant::now() + Duration::from_millis(40))
-            .await
-            .is_none()
-    );
+    let short = Instant::now() + Duration::from_millis(40);
+    assert!(one.acquire_until(short).await.is_none());
 }
 
 #[rstest::rstest]
@@ -88,6 +77,7 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
 #[case::unseen_dispatched_timeout_polls_once(3u8)]
 #[case::queued_unseen_respects_grace_after_watch_fault(4u8)]
 #[case::row_lookup_watch_fault_respects_grace(5u8)]
+#[case::pacing_reflector_ip_skips_get(6u8)]
 #[tokio::test(flavor = "current_thread")]
 async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     #[case] mode: u8,
@@ -108,14 +98,8 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 let ph = if mode == 1 { "Running" } else { "Pending" };
-                pod_reply(&sandbox_pod(
-                    name,
-                    uid,
-                    id,
-                    1,
-                    ph,
-                    (mode == 1).then_some("10.0.4.9"),
-                ))
+                let p = sandbox_pod(name, uid, id, 1, ph, (mode == 1).then_some("10.0.4.9"));
+                pod_reply(&p)
             } else {
                 kube_status(StatusCode::BAD_REQUEST, "BadRequest")
             }
@@ -128,9 +112,12 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     sub.budgets.readiness_unseen_pod_fallback =
         Duration::from_millis(if mode >= 4 { 30 } else { 60 });
     let mut held = None;
-    if mode >= 4 {
+    let far = Instant::now() + Duration::from_secs(5);
+    if mode == 6 {
+        sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::from_millis(200));
+        let _ = sub.readiness_fallback_gate.pace_until(far, |_| true).await;
+    } else if mode >= 4 {
         sub.readiness_fallback_gate = ReadinessFallbackGate::new(1, Duration::ZERO);
-        let far = Instant::now() + Duration::from_secs(5);
         held = sub.readiness_fallback_gate.acquire_until(far).await;
     }
     if mode == 3 {
@@ -143,71 +130,63 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     let driver = tokio::spawn({
         let (dsub, writer, hits) = (Arc::clone(&sub), Arc::clone(&writer), Arc::clone(&hits));
         async move {
+            let step = Duration::from_secs(1);
+            macro_rules! must {
+                (until $cond:expr, $msg:literal) => {
+                    tokio::time::timeout(step, async {
+                        while !($cond) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect($msg)
+                };
+                ($fut:expr, $msg:literal) => {
+                    tokio::time::timeout(step, $fut).await.expect($msg)
+                };
+            }
+            let gate = &dsub.readiness_fallback_gate;
             tokio::task::yield_now().await;
             if mode < 2 {
                 writer.lock().unwrap().mark_watch_error();
                 let _ = tx.send(PodEventSignal::CacheDegraded);
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
-                if mode == 0 {
-                    apply_pod(&writer, &tx, name, ready);
-                }
+            } else if mode == 6 {
+                must!(until gate.is_pacing(), "waiter did not enter pacing");
             } else if mode >= 4 {
-                let gate = &dsub.readiness_fallback_gate;
-                let step = Duration::from_secs(1);
-                tokio::time::timeout(step, gate.wait_queued(true))
-                    .await
-                    .expect("waiter did not enter fallback admission");
+                must!(gate.wait_queued(true), "waiter did not enter admission");
                 if mode == 5 {
                     use sqlx::Connection as _;
-                    let mut lock_c = sqlx::PgConnection::connect_with(&pool.connect_options())
-                        .await
-                        .unwrap();
+                    let opts = pool.connect_options();
+                    let mut lock_c = sqlx::PgConnection::connect_with(&opts).await.unwrap();
                     let mut lock_tx = lock_c.begin().await.unwrap();
                     let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
                     sqlx::query(lock_q).execute(&mut *lock_tx).await.unwrap();
                     drop(held.take());
-                    tokio::time::timeout(step, gate.wait_queued(false))
-                        .await
-                        .expect("waiter did not acquire fallback permit");
+                    must!(gate.wait_queued(false), "waiter did not acquire permit");
                     let wait_q = sql!(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
                     );
-                    tokio::time::timeout(step, async {
-                        while !sqlx::query_scalar::<_, bool>(wait_q)
-                            .fetch_one(&pool)
-                            .await
-                            .unwrap()
-                        {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .expect("execution-row lookup did not block on table lock");
+                    must!(
+                        until sqlx::query_scalar::<_, bool>(wait_q).fetch_one(&pool).await.unwrap(),
+                        "execution-row lookup did not block on table lock"
+                    );
                     writer.lock().unwrap().mark_watch_error();
                     lock_tx.rollback().await.unwrap();
                 } else {
                     writer.lock().unwrap().mark_watch_error();
                     drop(held.take());
-                    tokio::time::timeout(step, gate.wait_queued(false))
-                        .await
-                        .expect("waiter did not leave fallback admission");
+                    must!(gate.wait_queued(false), "waiter did not leave admission");
                 }
-                tokio::time::timeout(step, async {
-                    while gate.available_permits() == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("fallback permit was not released");
+                must!(until gate.available_permits() > 0, "permit was not released");
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
-                apply_pod(&writer, &tx, name, ready);
             } else {
-                tokio::time::timeout(Duration::from_secs(1), notify.notified())
-                    .await
-                    .expect("expected first fallback GET");
+                must!(notify.notified(), "expected first fallback GET");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 assert_eq!(hits.load(Ordering::SeqCst), 1);
+            }
+            if mode != 1 {
                 apply_pod(&writer, &tx, name, ready);
             }
         }
@@ -223,7 +202,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     let expected = Some((PodIp::parse("10.0.4.9")?, PodIpSource::Published));
     assert_eq!(
         (res, requests_matching(&log, &Method::GET).len()),
-        (expected, usize::from(!matches!(mode, 0 | 4 | 5)))
+        (expected, usize::from(!matches!(mode, 0 | 4 | 5 | 6)))
     );
     Ok(())
 }
@@ -293,7 +272,8 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
         proxy_w.sim.insert_new(mk_rec(false)).await?;
     }
 
-    let ready_get = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
+    let ready = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
+    let ready_get = ready.clone();
     let get_w = Arc::clone(&shared_writer);
     let (client, log) = scripted_kube_client(move |req| {
         if req.method == Method::GET && req.path == pod_path(name) {
@@ -316,18 +296,13 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
     sub.budgets.readiness_quiet_reflector = Duration::from_millis(20);
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(30);
 
-    let ready = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
     if mode == 1 {
         apply_pod(&writer, &tx, name, ready.clone());
         writer.lock().unwrap().mark_watch_error();
         tokio::time::sleep(Duration::from_millis(30)).await;
     } else if mode == 0 {
-        apply_pod(
-            &writer,
-            &tx,
-            name,
-            sandbox_pod(name, uid, id, 1, "Pending", None),
-        );
+        let pending = sandbox_pod(name, uid, id, 1, "Pending", None);
+        apply_pod(&writer, &tx, name, pending);
     }
     let tx_work = tx.clone();
     let driver = tokio::spawn(async move {
@@ -416,27 +391,12 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     let [ip1, ip2, ip3] = ["10.0.4.1", "10.0.4.2", "10.0.4.3"].map(|s| PodIp::parse(s).unwrap());
     let gets = || requests_matching(&log, &Method::GET).len();
     let (nr_h, handoff) = (PreIpHandoff::default(), PreIpHandoff::default());
-    let gate = &sub.readiness_fallback_gate;
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(gate.acquire_until(far).await.unwrap());
+    macro_rules! precheck {
+        ($dl:expr, $h:expr) => {
+            sub.resolve_cached_pod_ip_for_readiness(id, &target, $dl, Some($h))
+                .await?
+        };
     }
-    let short = Instant::now() + Duration::from_millis(40);
-    let blocked = sub
-        .resolve_cached_pod_ip_for_readiness(id, &target, short, Some(&handoff))
-        .await?;
-    assert_eq!((blocked, gets()), (None, 0));
-    held.pop();
-    let nr = sub
-        .resolve_cached_pod_ip_for_readiness(id, &target, far, Some(&nr_h))
-        .await?;
-    assert_eq!(nr, Some((ip3, PodIpSource::NodeReported)));
-    mode.store(0, Ordering::SeqCst);
-    let admitted = sub
-        .resolve_cached_pod_ip_for_readiness(id, &target, far, Some(&handoff))
-        .await?;
-    assert_eq!((admitted, gets()), (Some((ip3, PodIpSource::Published)), 2));
-
     macro_rules! step {
         ($dl:expr, $s:expr, $st:expr) => {
             sub.reresolve_post_ip_proxy_candidate(id, &target, $dl, $s, &mut $st)
@@ -448,6 +408,24 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
             apply_pod(&writer, &tx, name, pod_with_rv($ip, $rv, $u))
         };
     }
+    let gate = sub.readiness_fallback_gate.clone();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(gate.acquire_until(far).await.unwrap());
+    }
+    let blocked = precheck!(Instant::now() + Duration::from_millis(40), &handoff);
+    assert_eq!((blocked, gets()), (None, 0));
+    held.pop();
+    assert_eq!(
+        precheck!(far, &nr_h),
+        Some((ip3, PodIpSource::NodeReported))
+    );
+    mode.store(0, Ordering::SeqCst);
+    assert_eq!(
+        (precheck!(far, &handoff), gets()),
+        (Some((ip3, PodIpSource::Published)), 2)
+    );
+
     // Precheck unseen GET returning NodeReported consumes the healthy-unseen GET allowance.
     let started = Instant::now() - Duration::from_secs(1);
     let mut from_nr = PostIpProxyState::new(&sub, &target, (ip3, PodIpSource::NodeReported), &nr_h);
@@ -460,36 +438,40 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     let mut unseen = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     step!(Instant::now() + Duration::from_millis(30), started, unseen);
     assert_eq!(gets(), 2);
-    drop(held);
+    held.clear();
     mode.store(1, Ordering::SeqCst);
     step!(far, started, unseen);
     step!(far, started, unseen);
     assert_eq!(gets(), 3);
     mode.store(3, Ordering::SeqCst);
-    let mut unseen_503 =
-        PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
-    step!(far, started, unseen_503);
-    step!(far, started, unseen_503);
+    let mut u503 = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    step!(far, started, u503);
+    step!(far, started, u503);
     assert_eq!(gets(), 4);
-    let mut held_q = Vec::new();
+    sub.budgets.readiness_pod_get = Duration::from_millis(500);
     for _ in 0..4 {
-        held_q.push(gate.acquire_until(far).await.unwrap());
+        held.push(gate.acquire_until(far).await.unwrap());
     }
     let mut queued = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
-    let qfut = sub.reresolve_post_ip_proxy_candidate(id, &target, far, started, &mut queued);
-    let (qres, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(qfut, async {
-            gate.wait_queued(true).await;
-            apply!(Some("10.0.4.1"), "100", false);
+    {
+        let mut qfut =
+            sub.reresolve_post_ip_proxy_candidate(id, &target, far, started, &mut queued);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                res = &mut qfut => panic!("reresolve finished before queueing: {res:?}"),
+                () = gate.wait_queued(true) => {}
+            }
         })
-    })
-    .await?;
-    qres?;
+        .await?;
+        apply!(Some("10.0.4.1"), "100", false);
+        tokio::time::timeout(Duration::from_millis(200), &mut qfut).await??;
+    }
     assert_eq!(
         (queued.candidate, gets(), gate.available_permits()),
         (Some((ip1, PodIpSource::Published)), 4, 0)
     );
-    drop(held_q);
+    drop(held);
+    sub.budgets.readiness_pod_get = Duration::from_millis(35);
 
     // Carried pre-IP live GET rev 200 rejects reflector rev 110 (> initial 100) & stale/faulted Unschedulable.
     let mut carried = PostIpProxyState::new(&sub, &target, (ip3, PodIpSource::Published), &handoff);
@@ -543,10 +525,8 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     apply!(Some("10.0.4.3"), "22", false);
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
-    assert!(
-        pplx_space_sandbox_store::k8s_executions::retire::finish_active(&db.pool, id, "forgotten")
-            .await?
-    );
+    use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
+    assert!(finish_active(&db.pool, id, "forgotten").await?);
     apply!(Some("10.0.4.4"), "23", false);
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, None);

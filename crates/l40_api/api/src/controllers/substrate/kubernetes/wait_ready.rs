@@ -23,7 +23,10 @@ const LOG_TARGET: &str = module_path!();
 type BoxedReadinessFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SubstrateError>> + Send + 'a>>;
 
-fn cached_settles_pre_ip(pod: &SandboxPodView, alive_ok: bool) -> bool {
+pub(in crate::controllers::substrate::kubernetes) fn cached_settles_pre_ip(
+    pod: &SandboxPodView,
+    alive_ok: bool,
+) -> bool {
     let alive = terminal_pod_phase(pod).is_none();
     (alive && (assigned_pod_ip(pod).ok().flatten().is_some() || alive_ok))
         || unbound_unschedulable_message(pod).is_some()
