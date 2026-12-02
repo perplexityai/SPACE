@@ -50,6 +50,9 @@ crates/l40_api/build/mgr/**
 # transfers and containerd image pulls against.
 crates/l10_foundation/disk/headroom/**
 crates/l40_api/oci/guest/bundle/**
+# The containerd image pull and read-only rootfs mount build-manager
+# prepares OCI base images through.
+crates/l40_api/oci/image/mount/**
 # command_as_root and effective_uid: how build-manager and the OCI guest
 # bundle decide whether a host command needs sudo.
 crates/l10_foundation/root/command/**

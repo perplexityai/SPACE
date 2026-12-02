@@ -5286,6 +5286,7 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-object-store",
  "pplx-space-oci-guest-bundle",
+ "pplx-space-oci-image-mount",
  "pplx-space-oci-registry",
  "pplx-space-page-cache",
  "pplx-space-policy-authority",
@@ -8082,6 +8083,26 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-oci-image-mount"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "oci-spec",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-disk-headroom",
+ "pplx-space-host-linux",
+ "pplx-space-oci-registry",
+ "pplx-space-root-command",
+ "rstest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
