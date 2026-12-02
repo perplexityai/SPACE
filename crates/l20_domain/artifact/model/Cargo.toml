@@ -17,6 +17,7 @@ pplx-space-execution-spec = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-snapshot-model = { workspace = true }
+pplx-space-storage-uri = { workspace = true }
 pplx-space-template-model = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror = { workspace = true }
