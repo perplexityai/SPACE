@@ -7792,7 +7792,6 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "zeroize",
- "zstd",
 ]
 
 [[package]]

@@ -41,7 +41,6 @@ tokio = { workspace = true, features = ["net", "rt", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
 
 # internal
 pplx-space-sandbox-model = { workspace = true }

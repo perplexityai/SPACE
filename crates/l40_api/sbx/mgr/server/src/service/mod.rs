@@ -255,7 +255,7 @@ const ALLOW_SANDBOX_OBSERVER_OR_TMPLMGR: &[UdsPeerPrincipal] = &[
 ];
 // Guest update administration requires root or a local operator; node-api
 // retains separate authority for lifecycle and backup RPCs.
-const ALLOW_LOCAL_ARTIFACT_OPERATOR: &[UdsPeerPrincipal] = &[
+const ALLOW_LOCAL_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];

@@ -95,7 +95,7 @@ impl SandboxManagerService {
         &self,
         req: Request<crate::proto::GuestUpdateStatusRequest>,
     ) -> Result<Response<crate::proto::GuestUpdateOperation>, Status> {
-        self.authorize_peer(&req, "GuestUpdateStatus", ALLOW_LOCAL_ARTIFACT_OPERATOR)?;
+        self.authorize_peer(&req, "GuestUpdateStatus", ALLOW_LOCAL_OPERATOR)?;
         let req = req.into_inner();
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
         let record = if let Some(id) = req.operation_id {
@@ -160,7 +160,7 @@ impl SandboxManagerService {
         &self,
         req: Request<crate::proto::ApplyGuestUpdateRequest>,
     ) -> Result<Response<crate::proto::GuestUpdateOperation>, Status> {
-        self.authorize_peer(&req, "ApplyGuestUpdate", ALLOW_LOCAL_ARTIFACT_OPERATOR)?;
+        self.authorize_peer(&req, "ApplyGuestUpdate", ALLOW_LOCAL_OPERATOR)?;
         let req = req.into_inner();
         let execution = parse_execution(&req.expected_execution_id)?;
         pplx_space_spaced_guest_protocol::update::HoldOwner::validate_operation(
@@ -216,7 +216,7 @@ impl SandboxManagerService {
         &self,
         req: Request<crate::proto::RestartGuestRequest>,
     ) -> Result<Response<crate::proto::GuestUpdateOperation>, Status> {
-        self.authorize_peer(&req, "RestartGuest", ALLOW_LOCAL_ARTIFACT_OPERATOR)?;
+        self.authorize_peer(&req, "RestartGuest", ALLOW_LOCAL_OPERATOR)?;
         let req = req.into_inner();
         let execution = parse_execution(&req.expected_execution_id)?;
         pplx_space_spaced_guest_protocol::update::HoldOwner::validate_operation(
