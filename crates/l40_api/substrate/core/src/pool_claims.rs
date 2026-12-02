@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(crate) fn default_pool_eligible_for_request(
+pub fn default_pool_eligible_for_request(
     boot_mode: CreateBootMode,
     backend: &str,
     wait_until_ready: bool,
@@ -25,7 +25,7 @@ pub(crate) fn default_pool_eligible_for_request(
 /// reproduce that on a pooled sandbox at adoption (`substrate_supports_pool_env`
 /// is false), an env-bearing create must take the cold path rather than silently
 /// drop the requested variables.
-pub(crate) fn pool_eligible_with_env(
+pub fn pool_eligible_with_env(
     substrate_eligible: bool,
     substrate_supports_pool_env: bool,
     has_request_env: bool,

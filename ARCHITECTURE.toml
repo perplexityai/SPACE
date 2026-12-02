@@ -49,7 +49,10 @@ mode = "required"
 # baseline lists today's callers, and a new one fails.
 [rules.pattern_ratchet.kubernetes_access]
 patterns = ['\bas_kubernetes\s*\(']
-allow = ["crates/l40_api/api/src/controllers/substrate/**"]
+allow = [
+  "crates/l40_api/api/src/controllers/substrate.rs",
+  "crates/l40_api/api/src/controllers/substrate/**",
+]
 
 [rules.pattern_ratchet.kubernetes_access.no_crossing]
 mode = "required"
@@ -455,6 +458,7 @@ pplx-space-cluster-pool = [
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-store",
+  "pplx-space-substrate",
 ]
 pplx-space-cluster-trigger-queue = [
   "pplx-space-api",
@@ -491,6 +495,7 @@ pplx-space-node-execution-inventory-store = [
 pplx-space-node-group-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
+  "pplx-space-substrate",
 ]
 pplx-space-node-registration-store = [
   "pplx-space-api",
@@ -511,10 +516,12 @@ pplx-space-node-status-store = [
   "pplx-space-node-registration-store",
   "pplx-space-runtime-upgrade-campaign-store",
   "pplx-space-sandbox-store",
+  "pplx-space-substrate",
 ]
 pplx-space-node-template-inventory-store = [
   "pplx-space-api",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate",
 ]
 pplx-space-postgres-pool = [
   "pplx-space-api",
@@ -524,17 +531,20 @@ pplx-space-postgres-pool = [
   "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
 ]
 pplx-space-public-operation-store = ["pplx-space-api"]
 pplx-space-runtime-environment-catalog-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate",
 ]
 pplx-space-runtime-environment-policy-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate",
 ]
 pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",
@@ -569,6 +579,7 @@ pplx-space-sandbox-store = [
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
 ]
 pplx-space-sandbox-teardown = [
   "pplx-space-api",
@@ -589,6 +600,7 @@ pplx-space-snapshot-store = [
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
 ]
 pplx-space-storage-vend-store = ["pplx-space-credmgr"]
 pplx-space-template-mgr-store = ["pplx-space-template-mgr"]
@@ -615,6 +627,7 @@ pplx-space-template-release-store = [
   "pplx-space-cluster-pool",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate",
 ]
 pplx-space-template-store = [
   "pplx-space-api",

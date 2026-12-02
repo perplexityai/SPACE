@@ -586,7 +586,7 @@ impl CreateSandboxOperationExecutor {
             let effective =
                 crate::federated_identity::materialize_owner(&Db::from(self.pool.clone()), owner)
                     .await
-                    .map_err(ControllerError::from)?;
+                    .map_err(crate::controllers::materialize_owner_error)?;
             if effective.org_id != operation.org_id || effective.user_id != actor.id {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
             }

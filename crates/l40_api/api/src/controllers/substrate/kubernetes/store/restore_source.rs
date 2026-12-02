@@ -270,7 +270,7 @@ impl K8sStore {
     ///   *rejects* an artifact whose kind is not the `expected_kind` its caller
     ///   passes. `Disk` parses off the wire fine; the runtime check is what
     ///   refuses it, and both callers pass `ArtifactKind::Full`.
-    /// * `persist_optional_current_local_artifact` (shared `substrate/mod.rs`,
+    /// * `persist_optional_current_local_artifact` (`pplx-space-substrate`'s `lib.rs`,
     ///   sole production caller on the Direct substrate) takes `origin` as a
     ///   free parameter, and that caller passes `Suspend` with the same
     ///   `Full`-checked artifact.

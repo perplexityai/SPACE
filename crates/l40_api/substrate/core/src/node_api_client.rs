@@ -16,13 +16,13 @@ pub struct RuntimeClient {
     pub(super) kept: Option<pplx_space_common_grpc::ConnectionWatch>,
     /// Set for a Native data-plane request's client; see [`KeptCallReport`].
     #[cfg(feature = "kubernetes")]
-    pub(super) report: Option<std::sync::Arc<KeptCallReport>>,
+    pub report: Option<std::sync::Arc<KeptCallReport>>,
 }
 
 /// How long a Native data-plane request may hold its worker client before
 /// [`KeptCallReport`] describes the connection it used.
 #[cfg(feature = "kubernetes")]
-pub(super) const SLOW_KEPT_CALL: Duration = Duration::from_millis(2500);
+pub const SLOW_KEPT_CALL: Duration = Duration::from_millis(2500);
 
 /// Describes, once the last clone of a Native request's worker client is
 /// dropped after at least [`SLOW_KEPT_CALL`], the connection the request
@@ -33,19 +33,19 @@ pub(super) const SLOW_KEPT_CALL: Duration = Duration::from_millis(2500);
 /// control, ends with neither.
 #[cfg(feature = "kubernetes")]
 #[derive(Debug)]
-pub(super) struct KeptCallReport {
-    pub(super) handed_out: std::time::Instant,
-    pub(super) kept: bool,
-    pub(super) connection_age: Duration,
-    pub(super) idle: Duration,
-    pub(super) connections_at_handout: usize,
-    pub(super) watch: pplx_space_common_grpc::ConnectionWatch,
+pub struct KeptCallReport {
+    pub handed_out: std::time::Instant,
+    pub kept: bool,
+    pub connection_age: Duration,
+    pub idle: Duration,
+    pub connections_at_handout: usize,
+    pub watch: pplx_space_common_grpc::ConnectionWatch,
 }
 
 #[cfg(feature = "kubernetes")]
 impl KeptCallReport {
     /// What [`Drop`] reports, if anything: the fields of its event.
-    pub(super) fn slow_call(&self) -> Option<SlowKeptCall> {
+    pub fn slow_call(&self) -> Option<SlowKeptCall> {
         let held = self.handed_out.elapsed();
         (held >= SLOW_KEPT_CALL).then(|| SlowKeptCall {
             held,
@@ -63,13 +63,13 @@ impl KeptCallReport {
 
 #[cfg(feature = "kubernetes")]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct SlowKeptCall {
+pub struct SlowKeptCall {
     pub(super) held: Duration,
-    pub(super) kept: bool,
-    pub(super) connection_age: Duration,
-    pub(super) idle: Duration,
-    pub(super) redials: usize,
-    pub(super) connection_closed: bool,
+    pub kept: bool,
+    pub connection_age: Duration,
+    pub idle: Duration,
+    pub redials: usize,
+    pub connection_closed: bool,
 }
 
 #[cfg(feature = "kubernetes")]
@@ -91,7 +91,7 @@ impl Drop for KeptCallReport {
 
 impl RuntimeClient {
     /// A client on `channel`, which was dialed at `endpoint`.
-    pub(super) fn new(channel: Channel, endpoint: impl Into<std::sync::Arc<str>>) -> Self {
+    pub fn new(channel: Channel, endpoint: impl Into<std::sync::Arc<str>>) -> Self {
         let transport = node_api_channel(channel.clone(), SpaceBearerToken::NodeApi);
         Self {
             worker: WorkerApiClient::new(transport),
@@ -105,7 +105,7 @@ impl RuntimeClient {
 
     /// A client on a channel a cache keeps while `watch` is open.
     #[cfg(feature = "kubernetes")]
-    pub(super) fn kept(
+    pub fn kept(
         channel: Channel,
         endpoint: std::sync::Arc<str>,
         watch: pplx_space_common_grpc::ConnectionWatch,
@@ -118,12 +118,7 @@ impl RuntimeClient {
 
     /// This kept client, reporting its use as [`KeptCallReport`] describes.
     #[cfg(feature = "kubernetes")]
-    pub(super) fn with_report(
-        mut self,
-        kept: bool,
-        connection_age: Duration,
-        idle: Duration,
-    ) -> Self {
+    pub fn with_report(mut self, kept: bool, connection_age: Duration, idle: Duration) -> Self {
         if let Some(watch) = &self.kept {
             self.report = Some(std::sync::Arc::new(KeptCallReport {
                 handed_out: std::time::Instant::now(),
@@ -142,17 +137,17 @@ impl RuntimeClient {
     /// should reach a new connection, such as a draining node-api; this
     /// client and its clones keep working. A no-op for an uncached channel.
     /// The URI this client's worker was dialed at.
-    pub(crate) fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    pub(crate) fn retire_kept_connection(&self) {
+    pub fn retire_kept_connection(&self) {
         if let Some(watch) = &self.kept {
             watch.close();
         }
     }
 
-    pub(in crate::controllers) async fn require_activation_policy_support(
+    pub async fn require_activation_policy_support(
         &mut self,
         timeout: Duration,
     ) -> Result<(), ControllerError> {
@@ -163,7 +158,7 @@ impl RuntimeClient {
         .await
     }
 
-    pub(in crate::controllers) fn internal_client(&self) -> RuntimeInternalClient {
+    pub fn internal_client(&self) -> RuntimeInternalClient {
         WorkerApiInternalClient::new(node_api_channel(
             self.channel.clone(),
             SpaceBearerToken::NodeApiInternal,
@@ -209,10 +204,10 @@ pub type BuilderClient =
 /// lease TTL, and other crates derive their own timeouts and windows from the
 /// module, so a future timeout bump reaches every use of it and fails the
 /// build if it would reach the ownership window.
-pub(crate) const NODE_RPC_TIMEOUT: Duration =
+pub const NODE_RPC_TIMEOUT: Duration =
     pplx_space_rpc_contracts::restore_ownership::NODE_RPC_TIMEOUT;
 
-pub(crate) const NODE_RPC_TIMEOUT_SECS: u64 = NODE_RPC_TIMEOUT.as_secs();
+pub const NODE_RPC_TIMEOUT_SECS: u64 = NODE_RPC_TIMEOUT.as_secs();
 
 pub(super) const NODE_API_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -222,7 +217,7 @@ pub(super) const NODE_API_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_se
 /// detect exhaustion and return a structured, retryable response (carrying the
 /// sandbox id + `Retry-After`) before tonic severs the channel with a bare
 /// `Cancelled` 408.
-pub(super) const BLOCKING_WAIT_MARGIN_SECS: u64 = 15;
+pub const BLOCKING_WAIT_MARGIN_SECS: u64 = 15;
 
 /// API-side blocking-wait budget for create/restore/wake/access, held below
 /// [`NODE_RPC_TIMEOUT`] so a slow wait surfaces as a structured retryable
@@ -243,14 +238,14 @@ pub const NODE_RPC_BLOCKING_BUDGET: Duration =
 /// keep it in sync with the Helm values. The static assert pins
 /// `NODE_RPC_TIMEOUT < ALB idle`, so the binding cut can never silently exceed
 /// the gateway.
-pub(crate) const ALB_IDLE_TIMEOUT_SECS: u64 = 1800;
+pub const ALB_IDLE_TIMEOUT_SECS: u64 = 1800;
 
 const _: () = assert!(
     NODE_RPC_TIMEOUT_SECS < ALB_IDLE_TIMEOUT_SECS,
     "node-RPC channel timeout must stay below the ALB idle timeout",
 );
 
-pub(crate) fn node_api_endpoint(
+pub fn node_api_endpoint(
     addr: &str,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -280,7 +275,7 @@ pub(super) fn configure_node_api_endpoint(
     )
 }
 
-pub(super) fn retrying_worker_node_api(
+pub fn retrying_worker_node_api(
     endpoint_addr: &str,
     request_timeout: Duration,
 ) -> Result<NodeApiClient, SubstrateError> {
@@ -357,7 +352,7 @@ pub fn node_api_channel(
 
 /// Apply the node-api internal transport to `endpoint` for the TCP connect
 /// helpers, carrying the TLS handshake bound the transport applies.
-pub(super) async fn node_api_connect_endpoint(
+pub async fn node_api_connect_endpoint(
     endpoint: Endpoint,
 ) -> Result<pplx_space_common_grpc::internal_transport::ConnectEndpoint, ControllerError> {
     pplx_space_common_grpc::internal_transport::client_connect_endpoint(
@@ -368,7 +363,7 @@ pub(super) async fn node_api_connect_endpoint(
     .map_err(ControllerError::node_api_transport)
 }
 
-pub(in crate::controllers) async fn require_activation_policy_support(
+pub async fn require_activation_policy_support(
     transport: RuntimeTransport,
     timeout: Duration,
 ) -> Result<(), ControllerError> {
@@ -415,7 +410,7 @@ pub async fn connect_worker(endpoint: Endpoint) -> Result<RuntimeClient, Control
 /// [`connect_worker`] for a channel a cache keeps: the same dial, plus the
 /// watch that closes once the connection it was dialed with ends.
 #[cfg(feature = "kubernetes")]
-pub(super) async fn connect_worker_watched(
+pub async fn connect_worker_watched(
     endpoint: Endpoint,
 ) -> Result<(Channel, pplx_space_common_grpc::ConnectionWatch), ControllerError> {
     connect_worker_watched_with(
@@ -428,7 +423,7 @@ pub(super) async fn connect_worker_watched(
 /// [`connect_worker_watched`] with its first dial retried under
 /// `retry_policy`.
 #[cfg(feature = "kubernetes")]
-pub(super) async fn connect_worker_watched_with(
+pub async fn connect_worker_watched_with(
     endpoint: Endpoint,
     retry_policy: pplx_space_common_grpc::GrpcRetryPolicy,
 ) -> Result<(Channel, pplx_space_common_grpc::ConnectionWatch), ControllerError> {
@@ -467,7 +462,7 @@ pub async fn connect_worker_internal(
 }
 
 /// The internal bearer token a [`BuilderClient`] sends on every call.
-pub(crate) const BUILDER_BEARER_TOKEN: SpaceBearerToken = SpaceBearerToken::NodeApi;
+pub const BUILDER_BEARER_TOKEN: SpaceBearerToken = SpaceBearerToken::NodeApi;
 
 /// A client for the builder at `endpoint`, dialed under `retry_policy`,
 /// which production callers set to

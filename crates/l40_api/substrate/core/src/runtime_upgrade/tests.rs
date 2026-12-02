@@ -454,9 +454,9 @@ fn a_stranded_refusal_is_a_failed_precondition_naming_both_environments() {
     assert!(message.contains(&e1().to_string()), "{message}");
     assert!(message.contains(&sandbox.to_string()), "{message}");
     // Not a retryable answer: no Retry-After.
-    let controller = crate::controllers::ControllerError::from(error);
+    let controller = crate::ControllerError::from(error);
     assert_eq!(
-        controller.status,
+        controller.status(),
         axum::http::StatusCode::PRECONDITION_FAILED
     );
     assert!(controller.retry_after().is_none());

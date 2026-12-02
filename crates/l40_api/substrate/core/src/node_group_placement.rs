@@ -422,7 +422,7 @@ impl NodeGroupPlacementResolver {
 
 /// What the node reflector could say about a restore's source node.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RestoreSourceNode<'a> {
+pub enum RestoreSourceNode<'a> {
     /// The reflector holds the node object.
     Resolved(&'a Node),
     /// A **warm** reflector does not hold it: the node is gone.
@@ -444,7 +444,7 @@ pub(crate) enum RestoreSourceNode<'a> {
 /// the pin: a cold cache is a control-plane state that must not convert into a
 /// restore failure, and a vanished node fails the restore at binding with its
 /// existing shape. Kubelet admission stays the backstop in both cases.
-pub(crate) fn check_local_restore_source(
+pub fn check_local_restore_source(
     placement: &NodeGroupPlacement,
     sandbox_id: SandboxId,
     node_name: &str,

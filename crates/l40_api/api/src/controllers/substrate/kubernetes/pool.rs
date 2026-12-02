@@ -1,8 +1,8 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_byte_size::MemorySize;
 use pplx_space_cluster_pool::{
-    ClaimedPoolSlot, ManualPoolConfigSpec, PoolAssignment, PoolConfigWithCounts, PoolSlotState,
-    ReservedPoolSlot, WarmPoolStore,
+    ClaimedPoolSlot, ManualPoolConfigSpec, PoolAssignment, PoolSlotState, ReservedPoolSlot,
+    WarmPoolStore,
 };
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_k8s_ids::PodUid;
@@ -33,18 +33,6 @@ pub(super) fn pooled_route_activation_id(
 fn u32_to_i32(value: u32, field: &'static str) -> Result<i32, ControllerError> {
     i32::try_from(value)
         .map_err(|err| ControllerError::bad_request(format!("{field} is too large: {err}")))
-}
-
-fn i32_to_u32(value: i32, field: &'static str) -> Result<u32, ControllerError> {
-    u32::try_from(value).map_err(|err| {
-        ControllerError::internal(format!("cluster pool config has invalid {field}: {err}"))
-    })
-}
-
-fn i64_count_to_u32(value: i64, field: &'static str) -> Result<u32, ControllerError> {
-    u32::try_from(value).map_err(|err| {
-        ControllerError::internal(format!("cluster pool count has invalid {field}: {err}"))
-    })
 }
 
 pub(super) async fn list_pool_configs(
@@ -847,49 +835,6 @@ async fn fetch_pool_config(
         .map_err(|err| pool_store_error("failed to load cluster pool config", &err))?;
 
     row.map(TryInto::try_into).transpose()
-}
-
-impl TryFrom<PoolConfigWithCounts> for ClusterPoolConfigResponse {
-    type Error = ControllerError;
-
-    fn try_from(row: PoolConfigWithCounts) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: row.id,
-            template_release_id: row.template_release_id,
-            template_name: row.template_name,
-            content_hash: row.content_hash,
-            vcpu: i32_to_u32(row.vcpu, "vcpu")?,
-            memory_mib: i32_to_u32(row.memory_mib, "memory_mib")?,
-            disk_mib: row
-                .disk_mib
-                .map(|value| i32_to_u32(value, "disk_mib"))
-                .transpose()?,
-            target_ready_slots: i32_to_u32(row.target_ready_slots, "target_ready_slots")?,
-            refill_per_tick: i32_to_u32(row.refill_per_tick, "refill_per_tick")?,
-            max_warming_slots: i32_to_u32(row.max_warming_slots, "max_warming_slots")?,
-            namespace: row.namespace,
-            enabled: row.enabled,
-            encryptable: row.encryptable,
-            managed_by: row.managed_by,
-            warming_slots: i64_count_to_u32(
-                row.warming_slots.unwrap_or_default(),
-                "warming_slots",
-            )?,
-            ready_slots: i64_count_to_u32(row.ready_slots.unwrap_or_default(), "ready_slots")?,
-            claimed_slots: i64_count_to_u32(
-                row.claimed_slots.unwrap_or_default(),
-                "claimed_slots",
-            )?,
-            created_at: row
-                .created_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-            updated_at: row
-                .updated_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-        })
-    }
 }
 
 pub(super) fn pool_eligible_for_request(

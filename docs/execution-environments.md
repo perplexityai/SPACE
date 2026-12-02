@@ -1910,7 +1910,7 @@ settled on.
 The api owns operation ids: it derives one from the sandbox, the activation,
 the cause, the move and what the upgrade boots (the checkpoint for a restore,
 the recorded execution for a start; `EnvironmentMove::operation_id` in
-`crates/l40_api/api/src/controllers/substrate/runtime_upgrade.rs`). A retry of
+`crates/l40_api/substrate/core/src/runtime_upgrade.rs`). A retry of
 the same decision keeps the operation id, under a new attempt when it's a new
 pod, and a sandbox that moved since gets a new operation id from its next
 decision.
@@ -2523,7 +2523,7 @@ On Kubernetes, the control plane can decide a runtime upgrade when a stopped
 sandbox starts or a suspended one resumes, before it dispatches the activation.
 `SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` turns it on; it's off by default,
 and off, every start and restore proceeds as recorded. The decision lives in
-`crates/l40_api/api/src/controllers/substrate/runtime_upgrade.rs`, and the
+`crates/l40_api/substrate/core/src/runtime_upgrade.rs`, and the
 Kubernetes substrate runs it from its stopped-start path and from every
 restore into the started lifecycle: user resumes, connect-time wakes and
 started recovery. A drain's evacuation restore keeps the sandbox's

@@ -1253,7 +1253,8 @@ impl SandboxController {
         let sandbox_uuid = sandbox_id;
         let create_owner = match federated_owner {
             Some(owner) => crate::federated_identity::materialize_owner(db, owner)
-                .await?
+                .await
+                .map_err(crate::controllers::materialize_owner_error)?
                 .into(),
             None => SandboxCreateOwner::local(actor),
         };

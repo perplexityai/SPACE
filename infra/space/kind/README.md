@@ -719,7 +719,8 @@ environment from [the first-sandbox guide](../../../docs/first-sandbox.md).
 
 `Kind Direct CI` (`.github/workflows/kind-direct-ci.yml`) runs the lane
 nightly on `main`, on demand (`workflow_dispatch`), and on pull requests that
-change a path in its `paths:` filter: the Direct substrate controller, the
+change a path in its `paths:` filter: the Direct substrate controller and the
+substrate core it runs on, the
 node-maintenance admin routes, the internal API and cluster-controller servers,
 sandbox-manager, this directory, the root `Tiltfile`,
 `scripts/tests/lib/bootstrap-kind-stack.sh`,

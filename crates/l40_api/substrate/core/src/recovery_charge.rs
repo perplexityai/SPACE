@@ -40,7 +40,7 @@ impl ActivationRejectionKind {
     /// The controller error every path answers this rejection with. The
     /// `Retry-After` is header-only: it doesn't mark the response as an ECW
     /// convergence wait.
-    pub(crate) fn controller_error(
+    pub fn controller_error(
         self,
         message: String,
         retry_after: Option<Duration>,
@@ -70,7 +70,7 @@ pub struct ActivationAdmissionRejection {
 }
 
 impl ActivationAdmissionRejection {
-    pub(crate) fn new(
+    pub fn new(
         message: String,
         retry_after: Option<Duration>,
         kind: ActivationRejectionKind,
@@ -148,7 +148,7 @@ pub enum KeyResolution {
 
 impl KeyResolution {
     /// The client id to label a new pod with, given the sandbox's record.
-    pub(crate) fn pod_label(&self, record: Option<&ClientId>) -> Option<ClientId> {
+    pub fn pod_label(&self, record: Option<&ClientId>) -> Option<ClientId> {
         match self {
             Self::Resolved(id) => id.clone(),
             Self::Unresolved => record.cloned(),
@@ -280,7 +280,7 @@ impl std::fmt::Debug for RecoveryCharge {
 
 impl RecoveryCharge {
     /// This path charges the activation's admission.
-    pub(crate) fn enforce<T>(
+    pub fn enforce<T>(
         admission: Option<&Arc<T>>,
         cap: CapPolicy,
         attribution: ActivationAttribution,
@@ -301,7 +301,7 @@ impl RecoveryCharge {
     /// The activation was charged upstream and admitted. `admission` is
     /// still needed when `cap` is [`CapPolicy::Check`]: the cap runs where a
     /// pod gets created.
-    pub(crate) fn paid<T>(
+    pub fn paid<T>(
         admission: Option<&Arc<T>>,
         cap: CapPolicy,
         attribution: ActivationAttribution,
@@ -321,7 +321,7 @@ impl RecoveryCharge {
 
     /// Nobody charges the activation. `admission` is still needed when `cap`
     /// is [`CapPolicy::Check`].
-    pub(crate) fn exempt<T>(
+    pub fn exempt<T>(
         admission: Option<&Arc<T>>,
         cap: CapPolicy,
         attribution: ActivationAttribution,
@@ -340,8 +340,8 @@ impl RecoveryCharge {
     }
 
     /// A charge with no admission handle: nothing is charged or capped.
-    #[cfg(any(test, feature = "kubernetes"))]
-    pub(crate) fn uncapped(state: ChargeState, attribution: ActivationAttribution) -> Self {
+    #[cfg(any(test, feature = "kubernetes", feature = "test-support"))]
+    pub fn uncapped(state: ChargeState, attribution: ActivationAttribution) -> Self {
         Self {
             state,
             cap: CapPolicy::Skip,
@@ -353,7 +353,7 @@ impl RecoveryCharge {
 
     /// This activation once this path has charged it: paid, for the same
     /// client. An exempt policy stays exempt.
-    pub(crate) fn after_charge(&self) -> Self {
+    pub fn after_charge(&self) -> Self {
         let state = match self.state {
             ChargeState::Exempt => ChargeState::Exempt,
             ChargeState::Enforce | ChargeState::Paid => ChargeState::Paid,
@@ -369,14 +369,14 @@ impl RecoveryCharge {
 
     /// This activation carrying `live`, the reservation the request took at
     /// entry, so the substrate work it starts can take it over.
-    pub(crate) fn with_live(mut self, live: &crate::client_live_cap::LiveHandoff) -> Self {
+    pub fn with_live(mut self, live: &crate::client_live_cap::LiveHandoff) -> Self {
         self.live = live.clone();
         self
     }
 
     /// Take the entry reservation this charge carries, if no one has yet.
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn take_live(&self) -> Option<LiveReservation> {
+    pub fn take_live(&self) -> Option<LiveReservation> {
         self.live.take()
     }
 
@@ -384,7 +384,7 @@ impl RecoveryCharge {
     /// [`CapPolicy::ReserveAtClaim`] into `Reserved` once it has reserved, or
     /// into `Check` when it may reuse a pod.
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn with_cap(&self, cap: CapPolicy) -> Self {
+    pub fn with_cap(&self, cap: CapPolicy) -> Self {
         Self {
             state: self.state,
             cap,
@@ -411,7 +411,7 @@ impl RecoveryCharge {
     /// activation with no client id (an inheriting one whose record is
     /// `NULL`).
     #[cfg(any(test, feature = "kubernetes"))]
-    pub(crate) async fn reserve_live_cap(
+    pub async fn reserve_live_cap(
         &self,
         sandbox: SandboxId,
         record: Option<&ClientId>,
@@ -431,7 +431,7 @@ impl RecoveryCharge {
     /// Whether a live cap could apply to this activation at all: a limiter is
     /// attached and it has a cap configured.
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn live_cap_configured(&self) -> bool {
+    pub fn live_cap_configured(&self) -> bool {
         self.admission
             .as_ref()
             .is_some_and(|admission| admission.live_cap_configured())
@@ -439,7 +439,7 @@ impl RecoveryCharge {
 
     /// The read-only pre-check of this activation's live cap.
     #[cfg(feature = "kubernetes")]
-    pub(crate) async fn precheck_live_cap(
+    pub async fn precheck_live_cap(
         &self,
         sandbox: SandboxId,
         record: Option<&ClientId>,
@@ -479,7 +479,7 @@ impl RecoveryCharge {
     /// the claim-winner pays: joining followers never call this, and a
     /// lease takeover pays even when its request entered while another
     /// restore was in flight.
-    pub(crate) async fn charge_restore_claim(&self) -> Result<(), SubstrateError> {
+    pub async fn charge_restore_claim(&self) -> Result<(), SubstrateError> {
         self.charge(ActivationAdmissionClass::Restore).await
     }
 
@@ -487,7 +487,7 @@ impl RecoveryCharge {
     /// Kubernetes substrate spends deferred cold admission, so this is unused
     /// without that feature.
     #[cfg(feature = "kubernetes")]
-    pub(crate) async fn charge_cold_activation(&self) -> Result<(), SubstrateError> {
+    pub async fn charge_cold_activation(&self) -> Result<(), SubstrateError> {
         self.charge(ActivationAdmissionClass::Cold).await
     }
 }
@@ -506,11 +506,11 @@ fn live_cap_rejection(error: ActivationAdmissionRejection) -> SubstrateError {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl RecoveryCharge {
     /// An exempt, uncapped charge acting for the sandbox's record, for tests
     /// that don't exercise attribution or caps.
-    pub(crate) fn exempt_for_tests() -> Self {
+    pub fn exempt_for_tests() -> Self {
         Self::uncapped(
             ChargeState::Exempt,
             ActivationAttribution::inherit_unresolved(),
@@ -520,7 +520,7 @@ impl RecoveryCharge {
     /// An enforcing charge acting for the sandbox's record, for tests that
     /// exercise admission but not attribution or caps.
     #[cfg(feature = "kubernetes")]
-    pub(crate) fn enforce_for_tests<T>(admission: Option<&Arc<T>>) -> Self
+    pub fn enforce_for_tests<T>(admission: Option<&Arc<T>>) -> Self
     where
         T: ActivationAdmission + 'static,
     {

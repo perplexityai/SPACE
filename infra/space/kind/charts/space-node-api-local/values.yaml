@@ -28,7 +28,8 @@ auth:
   # WorkerApi and NodeInfo (audience space-node-api). The api's substrate,
   # which the shared and admin api surfaces and the cluster-controller's
   # operation dispatcher, warm-pool probe and trigger fan-out all run
-  # (crates/l40_api/api/src/controllers/substrate/mod.rs, substrate/kubernetes/,
+  # (crates/l40_api/substrate/core/src/,
+  # crates/l40_api/api/src/controllers/substrate.rs, substrate/kubernetes/,
   # crates/l40_api/cluster/reconciler/src/trigger_fanout.rs); the data plane's
   # guest calls (crates/l40_api/data/plane/server/src/native/protocol.rs);
   # internal-api's service-port routes

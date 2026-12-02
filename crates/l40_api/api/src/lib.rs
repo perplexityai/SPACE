@@ -37,7 +37,7 @@ pub mod native_sandbox_limits;
 // lives in `pplx-space-sandbox-pod`, an optional dependency that this crate's
 // `kubernetes` feature enables.
 #[cfg(feature = "kubernetes")]
-pub mod node_group_placement;
+pub use pplx_space_substrate::node_group_placement;
 pub mod public_operation_driver;
 pub mod public_operations;
 pub mod public_sandbox_operations;

@@ -40,7 +40,7 @@ impl ClientIdTag {
     }
 
     /// Whether the tag names a client with its own limiter bucket.
-    pub(super) const fn has_own_bucket(self) -> bool {
+    pub const fn has_own_bucket(self) -> bool {
         !matches!(self.0, ClientIdTagValue::Unknown)
     }
 }

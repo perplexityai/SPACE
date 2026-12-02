@@ -61,6 +61,8 @@ impl ConsoleSignIn for User {
 }
 
 mod sandbox_state;
+use pplx_space_substrate::models::default_cluster_pool_enabled;
+pub use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 pub use sandbox_state::{SandboxStateInput, is_tombstone};
 
 // --- Database models ---
@@ -985,64 +987,6 @@ pub struct TemplateBuildListEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ClusterPoolConfigResponse {
-    pub id: Uuid,
-    pub template_release_id: Uuid,
-    pub template_name: String,
-    pub content_hash: String,
-    pub vcpu: u32,
-    pub memory_mib: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_mib: Option<u32>,
-    pub target_ready_slots: u32,
-    pub refill_per_tick: u32,
-    pub max_warming_slots: u32,
-    pub namespace: String,
-    pub enabled: bool,
-    pub encryptable: bool,
-    pub managed_by: PoolConfigOwner,
-    pub warming_slots: u32,
-    pub ready_slots: u32,
-    pub claimed_slots: u32,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterPoolConfigRequest {
-    pub template_name: String,
-    #[serde(default)]
-    pub content_hash: Option<String>,
-    pub vcpu: u32,
-    pub memory_mib: u32,
-    #[serde(default)]
-    pub disk_mib: Option<u32>,
-    // Omission preserves an existing override. Clearing is explicit so older
-    // admin clients cannot silently resize a pool back to the template default.
-    #[serde(default)]
-    pub reset_disk_to_template_default: bool,
-    pub target_ready_slots: u32,
-    pub refill_per_tick: u32,
-    pub max_warming_slots: u32,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    #[serde(default = "default_cluster_pool_enabled")]
-    pub enabled: bool,
-    /// Members of an encryptable config serve only encrypted creates.
-    #[serde(default)]
-    pub encryptable: bool,
-    /// The release whose config this changes, for an edit of an existing
-    /// pool: the change goes to that release's config, not to the release
-    /// `template_name` and `content_hash` resolve to now. A twin named here
-    /// keeps the change to itself. The release must be one of
-    /// `template_name`'s, and `content_hash`, when given, its own spelling of
-    /// the hash.
-    #[serde(default)]
-    pub template_release_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct WarmPoolPolicyResponse {
     pub template_name: String,
     pub runtime: String,
@@ -1116,10 +1060,6 @@ pub struct CreatePoolApiRequest {
 
 fn disabled_auto_lifecycle() -> AutoLifecyclePolicy {
     AutoLifecyclePolicy::disabled()
-}
-
-fn default_cluster_pool_enabled() -> bool {
-    true
 }
 
 fn default_warm_pool_policy_refill_per_tick() -> u32 {

@@ -182,7 +182,7 @@ async fn build_admission_authorizes_and_pins_the_base_release(
             .await
             .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
-        assert_eq!(error.message, "base template not found");
+        assert_eq!(error.to_string(), "base template not found");
     }
     let mut accepted = base_submission("private-base:stable".into(), OrgId::from_uuid(owner));
     accepted.authorize_base(&db.pool).await?;
@@ -691,7 +691,7 @@ async fn accepted_build_with_invalid_builder_identity_is_rejected(
         .lookup_build(TEST_ORG, &template_name, &job_id.to_string())
         .await?;
 
-    assert!(actual.message.contains("invalid node ID"));
+    assert!(actual.to_string().contains("invalid node ID"));
     assert_eq!(job, None);
     Ok(())
 }
