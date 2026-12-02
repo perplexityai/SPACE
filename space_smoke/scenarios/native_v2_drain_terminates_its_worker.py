@@ -1,8 +1,25 @@
-"""A drained v2 worker is terminated through its instance, and the drain deletes its row with no tombstone."""
+"""A drained v2 worker is terminated through its instance, the drain deletes its row with no tombstone, and a resident suspended there before the drain, whose pin `:terminate` released and the drain alone didn't, wakes once the node is gone with its memory intact."""
+
+import os
 
 import space_smoke as smoke
+from space_smoke.runtime import SmokeConfigurationError
 
 PATH = "/tmp/space-smoke-v2-terminate.txt"
+FILL_MIB = 64
+# The restore-source hard pin for the run (`on` or `off`); unset leaves the
+# bench's standing value. Either way the run records what each API process
+# runs.
+RESTORE_SOURCE_PIN_VARIANT_ENV = "SPACE_SMOKE_V2_TERMINATE_RESTORE_SOURCE_PIN"
+
+
+def restore_source_pin_variant() -> bool | None:
+    raw = os.environ.get(RESTORE_SOURCE_PIN_VARIANT_ENV, "").strip()
+    if not raw:
+        return None
+    if raw not in ("on", "off"):
+        raise SmokeConfigurationError(f"{RESTORE_SOURCE_PIN_VARIANT_ENV} must be on or off, not {raw!r}")
+    return raw == "on"
 
 
 # `native.v2_drain_evacuates_every_resident` is the drain. This is what follows
@@ -17,49 +34,115 @@ PATH = "/tmp/space-smoke-v2-terminate.txt"
 # never gets here: a v2 drain neither moves one nor terminates its node
 # (`native.v2_drain_refuses_stopped_sandboxes`). It stops a worker, so it runs
 # only by name.
+#
+# The started resident is the drain's own evacuation: the node suspends it,
+# and a wake lands it on the other worker before the terminate. The other
+# resident is a pin the drain finds already there: it is suspended on the
+# worker before the drain starts, so its row still names the worker. A
+# drain alone releases no pin: at `drained`, and after the started one's
+# wake, its row and its execution rows are as they were before the drain
+# (`expect_pinned_as_before`). `:terminate` releases it before the fence: by
+# the time the dispatch is recorded its row is `suspended`, `unplaced` and
+# names no node (`expect_released`). Being reported and counted evacuated is
+# accounting only, since a row still pinned can be both. It stays released
+# until its source node's row and Node are both gone. Its wake still names
+# that node as the restore's
+# source, which the restore-source hard pin turns into a required shortlist:
+# the run takes the pin on or off from
+# `SPACE_SMOKE_V2_TERMINATE_RESTORE_SOURCE_PIN`, on every process that
+# renders a restore pod, the controller's dispatcher included, and reads the
+# woken pod's node affinity: on, every required term names a node by
+# `metadata.name`; off, none does. Its memory is random tmpfs content, filled
+# and digested before its suspend, which only a restore of that suspended VM
+# brings back.
 @smoke.scenario(
     "native.v2_drain_terminates_its_worker",
     api_surfaces=("native",),
     substrates=("kubernetes",),
-    # A re-registration, one suspend and wake, the drained edge, the
-    # terminate and the replacement on a slow KVM bench.
+    rerun_environment=(RESTORE_SOURCE_PIN_VARIANT_ENV,),
+    # A re-registration, two suspends and wakes, the drained edge, the
+    # terminate, the replacement and, with the pin set, two API rollouts on a
+    # slow KVM bench.
     timeout_minutes=45,
     tier="manual",
     manual_reason="stops a Kind worker and replaces it, too invasive for the per-merge set",
 )
 def v2_drain_terminates_its_worker(test: smoke.CommandSandboxFixture) -> None:
-    """A worker under a fake AWS instance, v2-drained of a started resident
-    the drain leaves suspended and unplaced until a wake lands it on the
-    other worker, is `:terminate`d: the controller
-    fences its instance and records the dispatch of its termination through
-    the fake EC2; once the worker is stopped and EC2 says the instance is
-    terminated, the drain deletes the node's row with no tombstone. The
-    worker comes back under the same name with a new instance. The
-    resident's file is intact."""
+    """A worker under a fake AWS instance holds a started resident and one
+    already suspended there, holding memory, whose row still names the
+    worker. A v2 drain suspends the started one and reaches `drained`,
+    leaving the suspended one's pin as it was: its row still names the
+    worker, and its execution rows are unchanged. A wake lands the started
+    one on the other worker. The worker is then `:terminate`d: the
+    controller releases the suspended one's pin, leaving its row suspended
+    and unplaced and naming no node, fences the instance and records the
+    dispatch of its termination through the fake EC2; once the worker is
+    stopped and EC2 says the instance is terminated, the drain deletes the
+    node's row with no tombstone. The suspended resident stays
+    released until the row and the Node are gone; then a wake brings it back
+    with the memory it held before its suspend, its restore pod's node
+    affinity showing the restore-source hard pin the run set. The worker
+    comes back under the same name with a new instance. The first resident's
+    file is intact."""
 
     drain = test.drain_v2
 
-    with drain.v2_controller(aws=True):
+    pin = restore_source_pin_variant()
+    with drain.v2_controller(aws=True), drain.restore_source_pin(pin):
         with test.phase("pin the worker the fixture is not on, under a fake AWS instance"):
             drain.pin_to_resident_worker(away_from_fixture=True)
             drain.give_fake_instance()
 
-        with test.phase("pin a started resident to it"):
-            resident = drain.create_resident()
-            drain.write_file(resident, PATH)
+        with test.phase("pin a started resident to it, and one suspended there holding memory"):
+            woken = drain.create_resident()
+            kept = drain.create_resident()
+            drain.write_file(woken, PATH)
+            digest = drain.fill_memory(kept, mib=FILL_MIB)
+            test.record("kept_memory_digest", digest)
+            kept.suspend()
+            capture = drain.expect_new_capture(kept.sandbox_id)
+            before_drain = drain.pins(kept)
+            pinned = before_drain[0]
+            test.record("kept_row_before_drain", pinned.__dict__)
+            test.record("kept_node_state_before_drain", drain.node_state(kept.sandbox_id))
+            test.verify(
+                pinned.lifecycle == "suspended"
+                and drain.node_id.lower()
+                in {(node or "").lower() for node in (pinned.active_node_id, pinned.target_node_id)},
+                "the suspended resident's row does not name the worker it was suspended on",
+                row=pinned.__dict__,
+                capture=capture.artifact_id,
+            )
             test.sandbox.suspend()
             drain.release_other_worker()
 
-        with test.phase("drain with engine v2 until drained; a wake lands the resident elsewhere"):
+        with test.phase("drain with engine v2 until drained: the suspended resident's pin is kept"):
             drain.drain()
             report = drain.expect_drained()
-            drain.expect_evacuated(report, [resident.sandbox_id])
-            drain.expect_suspended_unplaced(resident.sandbox_id)
-            drain.wake_elsewhere(resident)
+            test.record("kept_row_at_drained", drain.expect_pinned_as_before(kept, before_drain).__dict__)
+            drain.expect_evacuated(report, [woken.sandbox_id, kept.sandbox_id])
+            drain.expect_suspended_unplaced(woken.sandbox_id)
 
-        with test.phase(":terminate: the instance goes, the drain deletes the row, a replacement returns"):
-            drain.terminate()
+        with test.phase("a wake lands the drained resident elsewhere; the suspended one stays pinned"):
+            drain.wake_elsewhere(woken)
+            drain.expect_pinned_as_before(kept, before_drain)
 
-        with test.phase("the resident's file survived"):
-            drain.expect_file(resident, PATH)
+        def released_at_dispatch() -> None:
+            test.record("kept_row_at_dispatch", drain.expect_released(kept.sandbox_id).__dict__)
+
+        def wake_once_gone() -> None:
+            drain.expect_node_gone()
+            test.record("kept_row_once_gone", drain.expect_released(kept.sandbox_id).__dict__)
+            drain.wake_elsewhere(kept)
+            drain.expect_restore_pod_affinity(kept.sandbox_id, pinned=pin)
+            drain.expect_memory(kept, digest)
+
+        with test.phase(
+            ":terminate: the suspended resident's pin is released before the fence, the instance "
+            "goes, the drain deletes the row; the suspended resident wakes, and a replacement returns"
+        ):
+            drain.terminate(after_dispatch=released_at_dispatch, after_row_deleted=wake_once_gone)
+
+        with test.phase("the first resident's file survived"):
+            drain.expect_file(woken, PATH)
             test.sandbox.wake()

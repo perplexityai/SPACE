@@ -2296,6 +2296,45 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
         the node has no v2 drain."""
         ...
 
+    def restore_source_pin_env(self) -> dict[str, str | None]:
+        """`SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN` on each Deployment
+        whose processes render restore pods, by role (`api`, `admin-api` on a
+        bench that runs the dedicated admin API, and `controller`); None
+        where unset."""
+        ...
+
+    def set_restore_source_pin_env(self, values: Mapping[str, str | None]) -> None:
+        """Write the pin by role (`true`, `false`, None unsets), await each
+        rollout, and refuse unless the Deployments read it back exactly; the
+        API roles under the caller's live public-API mutation Lease, the
+        controller under its live controller-mutation Lease."""
+        ...
+
+    def put_back_restore_source_pin_env(self, standing: Mapping[str, str | None]) -> None:
+        """Write back what `restore_source_pin_env` read, by role: each raw
+        string as it was, unchecked, None unsetting; otherwise as
+        `set_restore_source_pin_env`."""
+        ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
+        """The sandbox's `sandbox_k8s_executions` rows, oldest generation first."""
+        ...
+
+    def restore_source_pin_in_processes(self) -> dict[str, dict[str, dict[str, str | None]]]:
+        """The pin each running process started with, by role and pod: read
+        from `/proc/1/environ` of every Ready, not-terminating pod of those
+        Deployments, PID 1 checked to be the role's binary (`pin`, None where
+        unset), with the pod's `uid`, `node`, and its container's `image` and
+        `image_id`. Only that variable leaves the pod."""
+        ...
+
+    def sandbox_pod_node_affinity(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """Each execution pod of the sandbox as the apiserver holds it, by
+        name: `pod_name`, `uid`, `deleting`, `phase`, `node_name`, and its
+        node affinity's `required_terms` (`nodeSelectorTerms`) and
+        `preferred_terms`, as written."""
+        ...
+
     def drain_started_at(self, node_id: str) -> int | None:
         """`nodes.drain_started_at` in whole Unix seconds; None when unset."""
         ...

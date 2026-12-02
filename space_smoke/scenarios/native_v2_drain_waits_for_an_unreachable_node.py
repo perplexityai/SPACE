@@ -15,7 +15,11 @@ UNANSWERED_SECONDS = 150
 # answering once the drain has sealed it: the controller's calls fail, but
 # the node's own driver goes on making each resident durable, so the
 # residents reach `suspended` there with nothing answered; once node-api
-# answers again the next call reports them and the drain finishes.
+# answers again the drain finishes. The next call may report them, or the
+# node may have evicted their copies first and report nothing (an empty
+# report has been seen), so `expect_evacuated` accepts either a resident
+# recorded evacuated from a report or one left durable, suspended and
+# unplaced with no report naming it.
 @smoke.scenario(
     "native.v2_drain_waits_for_an_unreachable_node",
     api_surfaces=("native",),
@@ -30,9 +34,10 @@ def v2_drain_waits_for_an_unreachable_node(test: smoke.CommandSandboxFixture) ->
     `DrainNode` call and leaves the node `draining`, while the node keeps
     evacuating: each resident is made durable there, `suspended` with a
     stored snapshot and no VM on the other worker. Once node-api answers, the
-    node reports both evacuated and reaches `drained`; both are suspended and
-    unplaced, and a wake lands each on the other worker with its memory
-    intact."""
+    drain reaches `drained`: each resident is recorded evacuated from a
+    report, or, where no report named it, is left durable, suspended and
+    unplaced. Both are suspended and unplaced, and a wake lands each on the
+    other worker with its memory intact."""
 
     drain = test.drain_v2
 
