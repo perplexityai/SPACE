@@ -16,6 +16,9 @@ one needs an API reused or extended. Prefer reuse; add a new API only when the
 question or the latency budget genuinely differs. Migrating the inline
 statements a PR touches onto the store is in scope for that PR.
 
+Before changing a node service's SQLite store, read
+[node-local SQLite stores](references/node-local-sqlite-stores.md).
+
 Exemplar: `crates/l30_storage/sandbox/store` (`pplx-space-sandbox-store`, the
 `sandboxes` row — its crate docs carry the boundary rules). The shape it sets:
 

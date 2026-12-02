@@ -12,7 +12,7 @@
 //! it opened, and fails with [`database::Error`], whose `Display` and
 //! `source` are rusqlite's. node-ctl keeps the transactions whose reads guard
 //! its writes: run each verb whose doc asks for it inside the caller's
-//! transaction. This crate's `AGENTS.md` states the rules for its public
+//! transaction. This crate's `AGENTS.md` points to the rules for its public
 //! surface.
 //!
 //! [`dirty_facets`]' claim, clear and failure writes are guarded transitions:

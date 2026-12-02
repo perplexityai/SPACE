@@ -31,7 +31,7 @@
 //! callers keep both, with their transaction behavior, and their checks
 //! between statements. Each fails with [`Error`], which wraps rusqlite's,
 //! except [`template_settings::try_update_template_network_policy_tx`],
-//! whose error also reports a generation conflict. `AGENTS.md` lists the
+//! whose error also reports a generation conflict. `AGENTS.md` points to the
 //! rules for this crate's public surface.
 //!
 //! [`jobs`] is the exception. [`SharedConnection::background_worker`] builds

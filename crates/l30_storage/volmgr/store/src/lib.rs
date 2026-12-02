@@ -7,7 +7,7 @@
 //! [`SharedConnection`]. The job queue runs through [`jobs::JobWorker`], which
 //! [`SharedConnection::background_worker`] builds over that same connection.
 //! Every other function takes a [`Connection`], so it runs under the
-//! caller's held lock. `AGENTS.md` lists the rules for this crate's public
+//! caller's held lock. `AGENTS.md` points to the rules for this crate's public
 //! surface.
 
 #![forbid(unsafe_code)]

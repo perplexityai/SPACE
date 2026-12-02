@@ -6,7 +6,7 @@
 //! holds the connection types callers name; `pplx-space-db-migrate` applies
 //! its migrations. The job queue itself is read and written by the
 //! common-jobs worker, which build-manager reaches only through
-//! [`jobs::JobWorker`]. This crate's `AGENTS.md` states the rules for
+//! [`jobs::JobWorker`]. This crate's `AGENTS.md` points to the rules for
 //! extending either. The lease-guarded result write and the expired-lease
 //! give-up are verbs here with their `WHERE` whole. The result write's guard
 //! checks that the job the caller names is `running` under the lease owner
