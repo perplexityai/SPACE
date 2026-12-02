@@ -77,9 +77,19 @@ reviews:
           - "coderabbit.yaml"
           - "coderabbit.yml"
           - ".coderabbit.config.ts"
-          # Workflows hold CI's secrets and permissions, the required checks,
-          # and the workflow that dismisses CodeRabbit's stale approvals.
-          - ".github/**"
+          # The workflows that hold write tokens, cloud roles, secrets, or
+          # environments, or run on outside contributors' pull requests with a
+          # write token, the actions that assume cloud roles, and the workflow
+          # that dismisses CodeRabbit's stale approvals. The other workflows
+          # run with read-only tokens, the repository default, and are
+          # approved on their rating; the "Workflow privileges need a person"
+          # check fails a change that could hand any workflow more access.
+          - ".github/workflows/main-ci.yml"
+          - ".github/workflows/artifact-ci.yml"
+          - ".github/workflows/reference-deployment.yml"
+          - ".github/workflows/outside-contributions.yml"
+          - ".github/workflows/coderabbit-approval-reset.yml"
+          - ".github/actions/**"
           # What workflows run with publishing, deployment, or notification
           # credentials, so a defect is published or applied before a revert:
           # the scripts that publish the CI image, mirrored images, bundles
@@ -167,6 +177,13 @@ reviews:
           - "infra/space/packer/**"
           - "LICENSE"
           - "SECURITY.md"
+          # Markdown in the directories above is documentation, approved on its
+          # rating. SECURITY.md (where vulnerability reports go),
+          # docs/versioning.md (the compatibility promise the rating reads),
+          # and the command and agent files under agent plugin and skill
+          # directories stay with a person.
+          - "!infra/space/**/*.md"
+          - "!proto/**/*.md"
 
   merge_risk_instructions: |
     Minimal:
@@ -590,6 +607,30 @@ reviews:
           changes with them. Dependencies between workspace crates, crates.io
           version changes, and images built from this repository pass. Pass
           otherwise. When failing, list each item with its file and line.
+
+      - name: Workflow privileges need a person
+        mode: error
+        instructions: |
+          Workflow tokens are read-only unless a workflow or job grants more,
+          and actions must be pinned to a full commit SHA. Fail if the diff,
+          in any file under .github/, adds or changes:
+          - a `pull_request_target`, `workflow_run`, `issue_comment`, `issues`,
+            `discussion`, `discussion_comment`, or `repository_dispatch`
+            trigger. These run with the repository's secrets or a write token
+            on input someone outside the maintainers can control. Other
+            triggers (`push`, `pull_request`, `merge_group`, `schedule`,
+            `workflow_dispatch`, `workflow_call`) and their filters pass;
+          - a `permissions` entry that grants `write` (`id-token: write`
+            included) or `write-all`. Read-only or narrower permissions pass;
+          - `secrets`, including `secrets: inherit` and any
+            `${{ secrets.* }}` use, or an `environment`;
+          - a `uses:` reference to an action or reusable workflow outside this
+            repository, or its pinned SHA;
+          - a step that publishes, pushes, deletes, or prunes packages,
+            container images, caches, artifacts, or releases, or which ones
+            it touches (names, tags, registries, retention).
+          Pass everything else, and any pull request that changes no file
+          under .github/. When failing, list each item with its file and line.
 
       - name: Public-safe content
         mode: error
