@@ -55,7 +55,7 @@ use crate::{ItemPhase, RolloutId, Scope, end_transaction, leased_item, rollout_p
 /// Firewall rollouts don't pause on failures, and the shared claim refuses
 /// once `failed >= failure_budget`, so the budget is one no count reaches.
 /// Nothing else bounds unproven nodes in rolling; see the module docs.
-const NO_FAILURE_BUDGET: u64 = u64::MAX;
+pub(crate) const NO_FAILURE_BUDGET: u64 = u64::MAX;
 
 /// Key of the advisory lock that hands a node between rollouts. Frozen:
 /// mixed versions must contend on the same key.
@@ -82,6 +82,8 @@ pub enum Work {
     /// says what was issued, not that the node received or enforces it.
     Check {
         assignment_generation: u64,
+        /// When it was issued, or the rollout last resumed while it was
+        /// unproven: when its check started.
         issued_at: Timestamp,
     },
 }

@@ -69,6 +69,12 @@ pub struct StartRollout {
 /// The most characters a reason may hold, matching the schema's `CHECK`.
 pub const REASON_MAX_CHARS: usize = 1024;
 
+/// Whether `reason` holds 1 to [`REASON_MAX_CHARS`] characters and no NUL,
+/// as a start's must, and as the admin API asks of an operator's phase change.
+pub fn valid_reason(reason: &str) -> bool {
+    (1..=REASON_MAX_CHARS).contains(&reason.chars().count()) && !reason.contains('\0')
+}
+
 /// A committed start. Its rollout proves nothing yet, and one with no
 /// targets never will: completing it isn't evidence for adoption.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,8 +192,7 @@ async fn start_with(
     targets: &mut impl Targets,
 ) -> Result<StartedRollout, StartError> {
     // Refused before any lock, so a bad request isn't reported as disabled.
-    let chars = start.reason.chars().count();
-    if !(1..=REASON_MAX_CHARS).contains(&chars) || start.reason.contains('\0') {
+    if !valid_reason(&start.reason) {
         return Err(StartError::InvalidReason);
     }
     // A revision built in code may break nft's limits, which only the

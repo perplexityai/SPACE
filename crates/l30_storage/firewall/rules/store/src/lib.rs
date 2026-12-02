@@ -33,6 +33,10 @@
 //! pending round. [`accept_report`] records the node's answer to that round.
 //! [`check_target`] judges a leased due check: it asks, waits, or writes the
 //! item's outcome (done, a retry or failed).
+//!
+//! [`pause_rollout`], [`resume_rollout`] and [`promote_rollout`] are an
+//! operator's phase changes. Promotion trusts the canary's done item and
+//! confirms only its assignment; resume is never a promotion.
 
 use std::fmt;
 
@@ -43,6 +47,7 @@ mod fetch;
 mod issue;
 mod lease;
 mod leased_item;
+mod operator;
 mod read;
 mod report;
 mod round;
@@ -59,6 +64,10 @@ pub use lease::{
     LeasedTarget, Requeue, Work, fail_target, lease_checks, lease_first_canary, lease_targets,
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
+pub use operator::{
+    ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, pause_rollout, promote_rollout,
+    resume_rollout,
+};
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted, read_revision_by_id};
 pub use report::{
@@ -68,7 +77,7 @@ pub use report::{
 pub use round::{OpenRefusal, Opening, open_round};
 pub use start::{
     AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollout, StartedRollout,
-    start_rollout,
+    start_rollout, valid_reason,
 };
 pub use status::{
     CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,
