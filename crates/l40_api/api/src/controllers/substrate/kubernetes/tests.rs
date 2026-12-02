@@ -5394,16 +5394,17 @@ mod kubernetes_tests {
     /// A restore target the wake can't serve is refused before the claim: an
     /// evacuation restore toward a lifecycle no wake reaches (`Suspended`), and
     /// a user restore toward `Stopped`, which only the drain's re-placement may
-    /// ask for. Each runs against a row its claim would otherwise take: the
-    /// evacuation against a `suspended` evacuation of a `started` resident
-    /// (its marker set), the user restore against an unowned `suspended` row
-    /// (no lease, no execution). The row stays as it was, no pod is created,
-    /// and the refusal is a `Conflict`.
+    /// ask for. Each runs against a row both claims would otherwise take: a
+    /// `suspended` evacuation of a `started` resident whose cohort restore has
+    /// failed three times (its marker set, `restore_attempt_count` 3). The row
+    /// keeps its lifecycle, marker and retry count, no pod is created, and the
+    /// refusal is a `Conflict`.
     #[tokio::test(flavor = "current_thread")]
     async fn unservable_restore_targets_are_refused_before_the_claim() -> Result<(), BoxError> {
         // Each refusal names its own guard: past it, the user claim would take
-        // the `suspended` row and refuse only later, for want of a stopped
-        // re-placement's disk artifact.
+        // the `suspended` row (clearing the marker, which zeroes the retry
+        // count) and refuse only later, for want of a stopped re-placement's
+        // disk artifact.
         for (target, evacuation, refusal) in [
             (
                 SandboxLifecycle::Suspended,
@@ -5420,13 +5421,19 @@ mod kubernetes_tests {
             let db = pplx_space_db_test_fixtures::pg_test_db().await?;
             let pool = db.pool.clone();
             let sandbox_id = SandboxId::new();
-            let untouched = if evacuation {
-                seed_suspended_evacuation(&pool, sandbox_id).await?;
-                ("suspended".to_string(), Some("started".to_string()), 0)
-            } else {
-                insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
-                ("suspended".to_string(), None, 0)
-            };
+            seed_suspended_evacuation(&pool, sandbox_id).await?;
+            for attempt in 1..=3 {
+                let recorded = pplx_space_sandbox_store::drain::schedule_restore_retry(
+                    &pool,
+                    sandbox_id,
+                    pplx_space_durations::PositiveDuration::new_panic(Duration::from_secs(60)),
+                    pplx_space_durations::PositiveDuration::new_panic(Duration::from_secs(1800)),
+                )
+                .await?;
+                if recorded != Some(attempt) {
+                    return Err(format!("retry {attempt} recorded {recorded:?}").into());
+                }
+            }
             let (substrate, request_count) = substrate_with_failed_pod_creates(pool.clone());
 
             // Act.
@@ -5463,7 +5470,8 @@ mod kubernetes_tests {
             .fetch_one(&pool)
             .await?;
             assert_eq!(
-                row, untouched,
+                row,
+                ("suspended".to_string(), Some("started".to_string()), 3),
                 "{target}/evacuation={evacuation}: the row must be untouched"
             );
             assert_eq!(request_count.load(Ordering::SeqCst), 0);
