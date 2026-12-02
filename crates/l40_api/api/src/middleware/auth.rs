@@ -32,9 +32,8 @@ pub struct AuthOrg(pub Organization);
 #[derive(Debug, Clone)]
 pub struct AuthApiKey(pub ApiKey);
 
-/// Actor resolved alongside the API key. `None` when the key has
-/// `created_by` set but the user no longer exists, or when the org has no
-/// users at all. Handlers that need an actor are responsible for deciding
+/// Actor resolved alongside the API key, as `ApiKeyAuthContext::actor`
+/// describes. Handlers that need an actor are responsible for deciding
 /// whether the missing-actor case is fatal and returning a domain error.
 #[derive(Debug, Clone)]
 pub struct AuthEcwActor(pub Option<User>);
