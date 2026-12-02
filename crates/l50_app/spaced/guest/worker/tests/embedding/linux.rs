@@ -102,6 +102,59 @@ fn children() -> Vec<u32> {
     children
 }
 
+/// Adopts orphaned descendants as their subreaper. Releasing it, or dropping
+/// it during a failing case's unwind, kills and reaps every child and restores
+/// the prior subreaper setting, so no adopted process outlives the case.
+struct Adopted {
+    previous: Option<bool>,
+}
+
+/// Each reaped child's outcome, and whether the prior subreaper setting was
+/// restored.
+type Released = (
+    Vec<nix::Result<nix::sys::wait::WaitStatus>>,
+    nix::Result<()>,
+);
+
+impl Adopted {
+    fn adopt() -> Self {
+        let previous = nix::sys::prctl::get_child_subreaper().expect("subreaper setting");
+        nix::sys::prctl::set_child_subreaper(true).expect("socket holder subreaper");
+        Self {
+            previous: Some(previous),
+        }
+    }
+
+    /// Kills and reaps the remaining children and restores the prior setting.
+    fn release(mut self) -> Released {
+        self.clean_up()
+    }
+
+    fn clean_up(&mut self) -> Released {
+        let reaped = children()
+            .into_iter()
+            .map(|pid| {
+                let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("child pid"));
+                nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL)?;
+                nix::sys::wait::waitpid(pid, None)
+            })
+            .collect();
+        let restored = self
+            .previous
+            .take()
+            .map_or(Ok(()), nix::sys::prctl::set_child_subreaper);
+        (reaped, restored)
+    }
+}
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        if self.previous.is_some() {
+            let _ = self.clean_up();
+        }
+    }
+}
+
 pub(super) async fn run() {
     let host_identity = super::identity::current_status();
     assert!(host_identity.len() > 1, "exercise a multithreaded host");
@@ -319,13 +372,16 @@ pub(super) async fn run() {
     // Valid executable shape, wrong worker protocol: fail startup and reap.
     let (service, mut client, shutdown, server) =
         host(WorkerExecutable::open("/bin/true").expect("wrong artifact")).await;
-    let error = client
-        .stat_info(StatRequest {
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.stat_info(StatRequest {
             path: "/".into(),
             user: None,
-        })
-        .await
-        .expect_err("non-worker must fail startup");
+        }),
+    )
+    .await
+    .expect("startup fails promptly")
+    .expect_err("non-worker must fail startup");
     assert_eq!(error.code(), tonic::Code::Unavailable);
     drop(client);
     stop(service, shutdown, server).await;
@@ -338,15 +394,53 @@ pub(super) async fn run() {
     .expect("incompatible artifact");
     let (service, mut client, shutdown, server) =
         host(WorkerExecutable::open(&incompatible).expect("incompatible artifact")).await;
-    let error = client
-        .stat_info(StatRequest {
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.stat_info(StatRequest {
             path: "/".into(),
             user: None,
-        })
-        .await
-        .expect_err("mismatched protocol must fail before dispatch");
+        }),
+    )
+    .await
+    .expect("startup fails promptly")
+    .expect_err("mismatched protocol must fail before dispatch");
     assert_eq!(error.code(), tonic::Code::Unavailable);
     assert_eq!(error.message(), "incompatible filesystem worker protocol");
+    drop(client);
+    stop(service, shutdown, server).await;
+
+    // A worker that exits while a descendant holds its socket open and never
+    // answers: the transport never reports the exit, so only the reaped
+    // worker can end startup before its deadline.
+    let exiting = artifacts.path().join("exiting-worker");
+    std::fs::copy(std::env::current_exe().expect("test executable"), &exiting)
+        .expect("exiting artifact");
+    // Adopt the orphaned holder so this test can remove it, and remove it
+    // before asserting so a failing case leaves nothing behind.
+    let adopted = Adopted::adopt();
+    let (service, mut client, shutdown, server) =
+        host(WorkerExecutable::open(&exiting).expect("exiting artifact")).await;
+    let startup = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.stat_info(StatRequest {
+            path: "/".into(),
+            user: None,
+        }),
+    )
+    .await;
+    let (reaped, restored) = adopted.release();
+    let error = startup
+        .expect("startup ends once its worker exits")
+        .expect_err("exited worker must fail startup");
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    let [holder] = reaped.as_slice() else {
+        panic!("only the adopted socket holder remains");
+    };
+    assert!(matches!(
+        holder.as_ref().expect("stop and reap socket holder"),
+        nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGKILL, _)
+    ));
+    restored.expect("restore prior reparenting");
     drop(client);
     stop(service, shutdown, server).await;
 
