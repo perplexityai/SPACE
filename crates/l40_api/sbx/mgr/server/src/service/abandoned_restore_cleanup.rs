@@ -50,6 +50,11 @@ pub(super) const ABANDONED_RESTORE_REMOVALS_PER_PASS: usize = 16;
 /// allows.
 pub(super) const CANDIDATES_PER_QUESTION: usize = 64;
 
+/// How often, and how far apart, a removal tries the row's registries before
+/// it keeps the row for the next pass: at most about a tenth of a second.
+const REGISTRY_RETIREMENT_TRIES: usize = 10;
+const REGISTRY_RETIREMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Whether `row` may be offered to the removal at all: a `restoring` row of
 /// a restore from a remote copy whose staging failure was recorded, with no
 /// runtime, pin or cleanup intent, and no route that names a Direct-managed
@@ -248,7 +253,15 @@ impl SandboxManagerService {
         let Some(_staging) = self.auto_lifecycle.try_staging_guard(&row.id) else {
             return AbandonedRestoreDisposition::RecheckKeep;
         };
-        let Some(retire_registrations) = self.try_registration_retirement(&row.id) else {
+        // The registries are node-wide maps that periodic tasks take for a
+        // moment; a removal waits out such a moment, briefly, on its blocking
+        // worker, rather than leave a dropped row for the next pass.
+        let Some(retire_registrations) = (0..REGISTRY_RETIREMENT_TRIES).find_map(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(REGISTRY_RETIREMENT_WAIT);
+            }
+            self.try_registration_retirement(&row.id)
+        }) else {
             return AbandonedRestoreDisposition::RecheckKeep;
         };
         match sandboxes_without_files(self.inventory_paths(), vec![row.id.clone()]) {
