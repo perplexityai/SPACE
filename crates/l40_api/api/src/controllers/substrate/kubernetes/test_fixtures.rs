@@ -6,7 +6,10 @@
 //! `pplx_space_node_api_sim::scripted_worker`.
 //!
 //! Each submodule holds the fixtures of the adapter test module it is named
-//! after that `controllers::substrate::kubernetes_tests` also uses.
+//! after that `controllers::substrate::kubernetes_tests` also uses. The
+//! exception is `unscheduled_backlog`, named after the test module under
+//! `kubernetes_tests::cluster_admission`: its helpers serve only those tests
+//! and sit here because they write private `KubernetesSubstrate` fields.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;

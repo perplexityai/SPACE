@@ -1,6 +1,10 @@
 //! Tests that reach the adapter through the `Substrate` wrapper's dispatch.
 
+// This file is loaded through `#[path]`, so a bare `mod` would resolve beside
+// it rather than under `dispatch/`.
+#[path = "dispatch/durable_snapshot_tests.rs"]
 mod durable_snapshot;
+#[path = "dispatch/hydration_and_suspend_tests.rs"]
 mod hydration_and_suspend;
 
 use std::time::Duration;

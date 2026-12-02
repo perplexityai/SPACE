@@ -1,7 +1,12 @@
 //! Tests that drive the Redis-backed cluster admission or client live cap.
 
+// This file is loaded through `#[path]`, so a bare `mod` would resolve beside
+// it rather than under `cluster_admission/`.
+#[path = "cluster_admission/slot_headroom_tests.rs"]
 mod slot_headroom;
+#[path = "cluster_admission/substrate_scope_tests.rs"]
 mod substrate_scope;
+#[path = "cluster_admission/unscheduled_backlog_tests.rs"]
 mod unscheduled_backlog;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,6 +1,10 @@
 //! Tests that drive the adapter through `SandboxController` or its helpers.
 
+// This file is loaded through `#[path]`, so a bare `mod` would resolve beside
+// it rather than under `sandbox_controller/`.
+#[path = "sandbox_controller/k8s_store_postgres_tests.rs"]
 mod k8s_store_postgres_tests;
+#[path = "sandbox_controller/pooled_adoption_tests.rs"]
 mod pooled_adoption;
 
 use std::sync::atomic::Ordering;

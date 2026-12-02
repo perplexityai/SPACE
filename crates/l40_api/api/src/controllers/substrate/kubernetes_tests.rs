@@ -10,7 +10,13 @@
 //!
 //! They build the adapter with `kubernetes::test_fixtures`.
 
+// Each file is named `*_tests.rs` so archcheck and the error-policy script
+// read it as test code; `#[path]` keeps the module names.
+#[path = "kubernetes_tests/cluster_admission_tests.rs"]
 mod cluster_admission;
+#[path = "kubernetes_tests/direct_substrate_tests.rs"]
 mod direct_substrate;
+#[path = "kubernetes_tests/dispatch_tests.rs"]
 mod dispatch;
+#[path = "kubernetes_tests/sandbox_controller_tests.rs"]
 mod sandbox_controller;
