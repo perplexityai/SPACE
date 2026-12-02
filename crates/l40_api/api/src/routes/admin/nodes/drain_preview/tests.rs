@@ -1381,9 +1381,10 @@ fn assert_no_instance_refusal(body: &serde_json::Value) {
 /// never an empty preview. An empty legacy report without the receipt is
 /// not evidence. A receipt the admin API rejects (no orphan inventory
 /// coverage, more than the evidence limit, an invalid row) is an answer:
-/// 200 `unknown` naming why, never `not_clean`. A node's `Aborted` or
-/// `FailedPrecondition` without its busy or sealed marker is a failed
-/// preview: 503 `node_preview_failed`, not a busy node or an orphaned seal.
+/// 200 `unknown` naming why, with the admin API's refusals, never
+/// `not_clean`. A node's `Aborted` or `FailedPrecondition` without its busy
+/// or sealed marker is a failed preview: 503 `node_preview_failed`, not a
+/// busy node or an orphaned seal.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
     let incomplete = |code, reason: &'static str| {
@@ -1538,14 +1539,30 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
         assert_eq!(body[key], serde_json::json!([]), "{key}: {body}");
     }
 
-    for (name, code) in [
-        ("missing-coverage", "orphan_inventory_incomplete"),
-        ("unrecognized-coverage", "orphan_inventory_incomplete"),
-        ("unspecified-coverage", "orphan_inventory_incomplete"),
-        ("over-limit", "evidence_limit"),
-        ("invalid-row", "invalid_evidence"),
+    // Each on a node without its instance recorded: the receipt is never
+    // checked against Postgres, but the admin API's refusals still stand.
+    const NO_COVERAGE: &str = "the node did not establish gateway run directory and root \
+                               network namespace forward-chain coverage";
+    for (name, code, blocked) in [
+        (
+            "missing-coverage",
+            "orphan_inventory_incomplete",
+            NO_COVERAGE,
+        ),
+        (
+            "unrecognized-coverage",
+            "orphan_inventory_incomplete",
+            NO_COVERAGE,
+        ),
+        (
+            "unspecified-coverage",
+            "orphan_inventory_incomplete",
+            NO_COVERAGE,
+        ),
+        ("over-limit", "evidence_limit", "evidence limit"),
+        ("invalid-row", "invalid_evidence", "invalid evidence"),
     ] {
-        let node = insert_node(pool, "worker", "k8s", name).await?;
+        let node = insert_node_with(pool, "worker", "k8s", name, false).await?;
         let (status, body) = get(node).await;
         assert_eq!(
             (status, body["reason"].as_str()),
@@ -1555,8 +1572,14 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
         assert_eq!(body["verdict"], "unknown", "{name}: {body}");
         assert_eq!(reasons(&body), [(code, "node")], "{name}");
         assert!(body["error"].is_string(), "{name}: {body}");
-        // The node's own lists, not the legacy projection of blockers.
-        assert_eq!(body["blocked"], serde_json::json!([]), "{name}: {body}");
+        // The node reported no blocker: the legacy list names the rejection
+        // alone.
+        assert_eq!(
+            body["blocked"],
+            serde_json::json!([{ "reason": blocked }]),
+            "{name}: {body}"
+        );
+        assert_no_instance_refusal(&body);
         assert_eq!(body.get("warm_pool_evictions"), None);
         if code == "orphan_inventory_incomplete" {
             assert_eq!(body.get("orphan_inventory_coverage"), None);
@@ -1617,6 +1640,175 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
         );
         assert_eq!(body["verdict"], "unknown");
         assert_eq!(reasons(&body), [(code, "node")], "{name}");
+    }
+    Ok(())
+}
+
+/// A full receipt that reports one node-wide blocker, typed by its finding.
+fn with_a_node_blocker(blocker: &str) -> PreviewDrainNodeResponse {
+    let mut response = full_empty();
+    response
+        .report
+        .as_mut()
+        .unwrap()
+        .blocked
+        .push(DrainBlocked {
+            reason: blocker.into(),
+        });
+    response
+        .full_evidence
+        .as_mut()
+        .unwrap()
+        .findings
+        .push(DrainFinding {
+            code: DrainFindingCode::OrphanProcess as i32,
+            sandbox_id: None,
+            detail: blocker.into(),
+        });
+    response
+}
+
+/// A Kubernetes worker whose row records an empty Node UID, which the
+/// control-plane snapshot can't establish readiness from.
+async fn insert_node_without_uid(pool: &sqlx::PgPool, name: &str) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    let mut conn = pool.acquire().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name,
+            uid: "",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.47"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err(format!("node {node_id} was not registered").into());
+    }
+    Ok(node_id)
+}
+
+/// Old consoles read only the legacy `blocked` list, so a 200 `unknown`
+/// never leaves it empty: its first entry names the reason that decided the
+/// answer, as a `not_clean` answer names a blocker, and the node's own
+/// entries follow. That holds for a receipt the admin API rejects, an empty
+/// one or one with a blocker the rejection outranks, and for a rejection
+/// while reading the control-plane snapshot, of its own rows or of what the
+/// node reported.
+#[tokio::test(flavor = "current_thread")]
+async fn every_200_unknown_names_its_reason_first_in_the_legacy_blocked_list() -> TestResult {
+    const NODE_BLOCKER: &str = "untracked runtime process 4242:unknown";
+    let mut bad_evacuation = with_a_node_blocker(NODE_BLOCKER);
+    bad_evacuation
+        .report
+        .as_mut()
+        .unwrap()
+        .evacuated
+        .push(DrainEvacuated {
+            sandbox_id: "not-a-sandbox-id".into(),
+            artifact_kind: ArtifactKind::Full as i32,
+            artifact_id: uuid::Uuid::now_v7().to_string(),
+        });
+    let scripts = BTreeMap::from([
+        (
+            "empty-rejected".to_owned(),
+            Ok(PreviewDrainNodeResponse {
+                report: Some(DrainReport::default()),
+                full_evidence: Some(DrainPreviewEvidence::default()),
+            }),
+        ),
+        (
+            "stopped-and-invalid".to_owned(),
+            Ok(with_an_invalid_row(
+                pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Stopped,
+            )),
+        ),
+        ("no-uid".to_owned(), Ok(full_empty())),
+        (
+            "no-uid-and-blocker".to_owned(),
+            Ok(with_a_node_blocker(NODE_BLOCKER)),
+        ),
+        ("bad-evacuation".to_owned(), Ok(bad_evacuation)),
+    ]);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(scripts));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    const NO_UID: &str = "the node's Kubernetes name or UID is not recorded";
+    for (name, uid, deciding, blocked) in [
+        (
+            "empty-rejected",
+            true,
+            ("orphan_inventory_incomplete", "node"),
+            &[
+                "the node did not establish gateway run directory and root network namespace \
+               forward-chain coverage",
+            ][..],
+        ),
+        (
+            "stopped-and-invalid",
+            true,
+            ("invalid_evidence", "node"),
+            &["invalid evidence"][..],
+        ),
+        (
+            "no-uid",
+            false,
+            ("invalid_evidence", "postgres"),
+            &[NO_UID][..],
+        ),
+        (
+            "no-uid-and-blocker",
+            false,
+            ("invalid_evidence", "postgres"),
+            &[NO_UID, NODE_BLOCKER][..],
+        ),
+        (
+            "bad-evacuation",
+            true,
+            ("invalid_evidence", "node"),
+            &["invalid reported evacuation", NODE_BLOCKER][..],
+        ),
+    ] {
+        let node = if uid {
+            insert_node(pool, "worker", "k8s", name).await?
+        } else {
+            insert_node_without_uid(pool, name).await?
+        };
+        let (status, body) = harness
+            .as_operator(
+                Method::GET,
+                &format!("/nodes/{node}/drain-v2-preview"),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status, body["verdict"].as_str(), body["reason"].as_str()),
+            (StatusCode::OK, Some("unknown"), Some(deciding.0)),
+            "{name}: {body}"
+        );
+        assert!(reasons(&body).contains(&deciding), "{name}: {body}");
+        let reported: Vec<_> = body["blocked"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry["reason"].as_str().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(reported, blocked, "{name}: {body}");
     }
     Ok(())
 }
@@ -1842,8 +2034,21 @@ fn every_readiness_code_has_a_verdict_class_and_no_gateway_status() {
             &mut readiness,
         );
         assert_eq!(readiness.status(), status, "{code:?}");
-        let body = readiness.body(serde_json::json!({}));
+        let body = readiness.body(status, serde_json::json!({}));
         assert_eq!(body["verdict"], serde_json::json!(verdict), "{code:?}");
+        // A 200 `unknown` names its code in the legacy `blocked` list, as a
+        // `not_clean` one names its blockers; any other answer has none.
+        let words = serde_json::json!(code)
+            .as_str()
+            .unwrap_or_default()
+            .replace('_', " ");
+        assert_eq!(
+            body.get("blocked"),
+            (status == StatusCode::OK)
+                .then(|| serde_json::json!([{ "reason": words }]))
+                .as_ref(),
+            "{code:?}: {body}"
+        );
         let named = if code == Code::DrainInProgress {
             serde_json::json!(DRAIN_IN_PROGRESS_REASON)
         } else {

@@ -2323,8 +2323,8 @@ async function v2Refusals(c: Ctx, nodeId: string): Promise<string[] | null> {
   if (res.status === 503 && res.json?.reason === 'node_busy') return null;
   if (res.status !== 200) return Array.isArray(res.json?.refusals) ? res.json.refusals : null;
   // Evidence the API rejected (200 `unknown`), from the node or its own
-  // snapshot: its `blocked` is the node's own list, not the API's refusals.
-  // No answer yet.
+  // snapshot: its `blocked` names that rejection first, then the node's own
+  // list, not the API's refusals. No answer yet.
   if (res.json?.verdict === 'unknown') return null;
   // Every blocker is node-wide; the API's own refusals come first among them.
   return (res.json?.blocked ?? []).map((b: { reason: string }) => b.reason);

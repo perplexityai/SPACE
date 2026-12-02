@@ -306,30 +306,31 @@ impl Readiness {
             .collect()
     }
 
-    /// `body` with the readiness fields. The verdict comes from the reasons,
-    /// never from the status the route answers: a check whose evidence
-    /// can't establish readiness answers 200 `unknown`.
-    pub fn body(self, mut body: serde_json::Value) -> serde_json::Value {
+    /// `body` with the readiness fields, for an answer of `status`. The
+    /// verdict comes from the reasons, never from the status the route
+    /// answers: a check whose evidence can't establish readiness answers 200
+    /// `unknown`.
+    pub fn body(self, status: StatusCode, mut body: serde_json::Value) -> serde_json::Value {
         let verdict = self.verdict();
         let fields = body.as_object_mut().expect("preview body is an object");
+        // Old consoles look only at the legacy blocked array. Never let a
+        // 200 that isn't clean look like a finishable empty report there:
+        // `not_clean` lists every reason, and `unknown` names the reason
+        // that decided it ahead of the node's own entries.
         if verdict == Verdict::NotClean {
-            // Old consoles only look at the legacy blocked array. Never let
-            // a complete blocker look like a finishable empty report there.
-            let blocked = self
-                .reasons
-                .iter()
-                .map(|reason| {
-                    let code =
-                        serde_json::to_value(reason.code).expect("readiness code serializes");
-                    let text = reason
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
-                    serde_json::json!({ "reason": text })
-                })
-                .collect();
+            let blocked = self.reasons.iter().map(legacy_blocked).collect();
             fields.insert("blocked".into(), serde_json::Value::Array(blocked));
-        } else if verdict == Verdict::Unknown && !fields.contains_key("error") {
+        } else if verdict == Verdict::Unknown
+            && status == StatusCode::OK
+            && let Some(reason) = self.deciding()
+        {
+            let mut blocked = vec![legacy_blocked(reason)];
+            if let Some(serde_json::Value::Array(node)) = fields.remove("blocked") {
+                blocked.extend(node);
+            }
+            fields.insert("blocked".into(), serde_json::Value::Array(blocked));
+        }
+        if verdict == Verdict::Unknown && !fields.contains_key("error") {
             fields.insert(
                 "error".into(),
                 serde_json::json!("could not verify v2 drain readiness"),
@@ -360,6 +361,16 @@ impl Readiness {
         }
         body
     }
+}
+
+/// `reason` as a legacy `blocked` entry: its detail, or its code in words.
+fn legacy_blocked(reason: &Reason) -> serde_json::Value {
+    let code = serde_json::to_value(reason.code).expect("readiness code serializes");
+    let text = reason
+        .detail
+        .clone()
+        .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
+    serde_json::json!({ "reason": text })
 }
 
 pub(super) struct LocalRow {
@@ -1001,7 +1012,10 @@ mod tests {
         read_node_evidence(&evidence, &report, &mut readiness);
         readiness.warm_pool_evictions = Some(0);
         let status = readiness.status();
-        (status, readiness.body(serde_json::json!({ "blocked": [] })))
+        (
+            status,
+            readiness.body(status, serde_json::json!({ "blocked": [] })),
+        )
     }
 
     /// The strongest class decides the status, the verdict and the
@@ -1021,7 +1035,7 @@ mod tests {
                 readiness.warm_pool_evictions = Some(0);
             }
             let status = readiness.status();
-            let body = readiness.body(serde_json::json!({}));
+            let body = readiness.body(status, serde_json::json!({}));
             (status, body["verdict"].clone(), body.get("reason").cloned())
         };
         let unproven_over_blocker = &[Code::Stopped, Code::InvalidEvidence][..];
@@ -1192,7 +1206,7 @@ mod tests {
             &mut readiness,
         );
         let status = readiness.status();
-        let body = readiness.body(serde_json::json!({}));
+        let body = readiness.body(status, serde_json::json!({}));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["reasons"][0]["code"], "stopped");
         assert_eq!(body["reasons"][1]["code"], "activation_in_flight");
@@ -1241,7 +1255,8 @@ mod tests {
                 &BTreeSet::new(),
                 &mut readiness,
             );
-            readiness.body(serde_json::json!({}))
+            let status = readiness.status();
+            readiness.body(status, serde_json::json!({}))
         };
         for (state, name) in [
             (PoolSlotState::Ready, Some("worker")),

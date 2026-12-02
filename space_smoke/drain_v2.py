@@ -642,7 +642,8 @@ ROLLBACK_LATE_TEXT = "the sandbox is stopped"
 # The preview (GET .../drain-v2-preview) answers the node's report: the
 # entries under the stored report's keys, with a 200 whose `verdict` is
 # `unknown` when the admin API rejects the evidence, the node's receipt or
-# the control-plane snapshot. A node with a v2
+# the control-plane snapshot; its `blocked` names the rejection before the
+# node's own entries. A node with a v2
 # drain recorded, a cancel pending included, is refused 409 with
 # `drain_v2_in_progress`; a node sealed with no drain recorded 409 with
 # `orphaned_seal`; a node that gave no usable evidence 503 with

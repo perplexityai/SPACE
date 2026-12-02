@@ -415,6 +415,8 @@ async fn preview_within(
             let rows = drain_readiness::read_node_evidence(&evidence, &report, &mut readiness);
             if readiness.local_evidence_invalid() {
                 warn_rejected_evidence(node_id, &readiness, &evidence, &report);
+                let fields = body.as_object_mut().expect("preview body is an object");
+                fields.insert("refusals".into(), serde_json::json!(refusals));
                 return finish(readiness, body);
             }
             if let Err((status, Json(error))) = read_node_rows(
@@ -435,12 +437,12 @@ async fn preview_within(
             {
                 // Keep already-read node evidence and the database error,
                 // whose status (500, or 503 for a read that ran out of time
-                // or lost a lock race)
-                // outranks any the readiness read so far would answer.
+                // or lost a lock race) outranks any the readiness read so
+                // far would answer.
                 readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
                 copy_fields(&mut body, error);
                 warn_rejected_evidence(node_id, &readiness, &evidence, &report);
-                return (status, Json(readiness.body(body))).into_response();
+                return (status, Json(readiness.body(status, body))).into_response();
             }
             warn_rejected_evidence(node_id, &readiness, &evidence, &report);
             finish(readiness, body)
@@ -524,21 +526,23 @@ fn drain_in_progress(identity: &PreviewNodeIdentity) -> axum::response::Response
     readiness.push(code, Source::Postgres, None, None);
     (
         StatusCode::CONFLICT,
-        Json(readiness.body(serde_json::json!({ "error": error, "reason": reason }))),
+        Json(readiness.body(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": error, "reason": reason }),
+        )),
     )
         .into_response()
 }
 
 fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Response {
     let status = readiness.status();
-    (status, Json(readiness.body(body))).into_response()
+    (status, Json(readiness.body(status, body))).into_response()
 }
 
 /// Warns, once for each side, about the evidence of `node_id` the admin API
-/// rejected, which makes the preview read `unknown`. The node's receipt is
-/// logged with its sizes against the per-node limit; the control-plane
-/// snapshot with what tripped each rejection. Nothing rejected, nothing
-/// logged.
+/// rejected, which makes the preview read `unknown`, with what tripped each
+/// rejection. The node's receipt is also logged with its sizes against the
+/// per-node limit. Nothing rejected, nothing logged.
 fn warn_rejected_evidence(
     node_id: NodeId,
     readiness: &Readiness,
@@ -554,6 +558,7 @@ fn warn_rejected_evidence(
             %node_id,
             source = "node",
             codes = ?node.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+            tripped = ?tripped(&node, "entries in one of the receipt's lists"),
             rows = evidence.rows.len(),
             findings = evidence.findings.len(),
             pending = report.pending.len(),
@@ -564,32 +569,37 @@ fn warn_rejected_evidence(
         );
     }
     if !snapshot.is_empty() {
-        let tripped: Vec<String> = snapshot
-            .iter()
-            .map(|reason| {
-                let what = match (&reason.detail, reason.code) {
-                    (Some(detail), _) => detail.clone(),
-                    (None, Code::EvidenceLimit) => format!(
-                        "more than {} control-plane references to the node",
-                        drain_readiness::EVIDENCE_LIMIT
-                    ),
-                    (None, code) => format!("{code:?}"),
-                };
-                match reason.sandbox_id {
-                    Some(id) => format!("{id}: {what}"),
-                    None => what,
-                }
-            })
-            .collect();
         tracing::warn!(
             %node_id,
             source = "postgres",
             codes = ?snapshot.iter().map(|reason| reason.code).collect::<Vec<_>>(),
-            tripped = ?tripped,
+            tripped = ?tripped(&snapshot, "control-plane references to the node"),
             "drain preview: the control-plane snapshot can't establish readiness, so readiness \
              reads unknown"
         );
     }
+}
+
+/// What tripped each rejection in `rejected`: its detail, prefixed with its
+/// sandbox when it names one. An `evidence_limit` without a detail says that
+/// `over_limit` held more than the per-node limit.
+fn tripped(rejected: &[&drain_readiness::Reason], over_limit: &str) -> Vec<String> {
+    rejected
+        .iter()
+        .map(|reason| {
+            let what = match (&reason.detail, reason.code) {
+                (Some(detail), _) => detail.clone(),
+                (None, Code::EvidenceLimit) => {
+                    format!("more than {} {over_limit}", drain_readiness::EVIDENCE_LIMIT)
+                }
+                (None, code) => format!("{code:?}"),
+            };
+            match reason.sandbox_id {
+                Some(id) => format!("{id}: {what}"),
+                None => what,
+            }
+        })
+        .collect()
 }
 
 fn copy_fields(to: &mut serde_json::Value, from: serde_json::Value) {
@@ -639,7 +649,7 @@ async fn read_node_rows<T>(
 fn unknown_db((status, Json(body)): ApiError) -> ApiError {
     let mut readiness = Readiness::default();
     readiness.push(Code::PostgresReadFailed, Source::Postgres, None, None);
-    (status, Json(readiness.body(body)))
+    (status, Json(readiness.body(status, body)))
 }
 
 /// Why `err` is a read the database's own bounds ended, or `None` when it is
@@ -701,7 +711,7 @@ fn failure_with_refusals(error: &DrainPreviewError, refusals: &[&str]) -> axum::
         Source::Node
     };
     readiness.push(reason, source, None, None);
-    let mut response = (status, Json(readiness.body(body))).into_response();
+    let mut response = (status, Json(readiness.body(status, body))).into_response();
     if let Some(value) = error
         .retry_after()
         .and_then(crate::controllers::retry_after_header_value)
