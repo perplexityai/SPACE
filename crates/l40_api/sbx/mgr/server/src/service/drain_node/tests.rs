@@ -4883,10 +4883,12 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
     let stripped = OldPage::decode(current.encode_to_vec().as_slice())
         .unwrap()
         .encode_to_vec();
-    cases.push((
-        P::decode(stripped.as_slice()).unwrap(),
-        Some(tonic::Code::Unavailable),
-    ));
+    let stripped = P::decode(stripped.as_slice()).unwrap();
+    // The relay keeps `complete` and drops only the coverage, so the case
+    // below is refused for the missing coverage, not as an incomplete page.
+    assert!(stripped.complete);
+    assert_eq!(stripped.orphan_inventory_coverage, None);
+    cases.push((stripped, Some(tonic::Code::Unavailable)));
     for (gateway, chain) in [(0, 1), (1, 0), (99, 1), (1, 99)] {
         cases.push((
             P {
