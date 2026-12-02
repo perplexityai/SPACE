@@ -245,7 +245,7 @@ async fn cold_snapshot_write_requires_the_matching_active_archive_operation() ->
     use crate::{
         auth::{ClientService, K8sIdentity, ResolvedCaller},
         proto::ExchangeTokenRequest,
-        storage_exchange::authorize_exchange,
+        storage_exchange::{StorageExchangeError, authorize_exchange},
     };
     use pplx_space_accounts_store::{NewOrganization, organizations::create_organization};
     use pplx_space_artifact_model::snapshot_shard;
@@ -459,12 +459,33 @@ async fn cold_snapshot_write_requires_the_matching_active_archive_operation() ->
 
     set_snapshot_base_uri(&db, "s3://example-snapshots/elsewhere?region=us-east-1").await?;
     for denied in [
-        exact,
+        exact.clone(),
         request(&format!("elsewhere/cold/{operation}"), sandbox, snapshot),
     ] {
         authorize_exchange(&store, &caller, denied)
             .await
             .expect_err("a changed organization base must not grant either destination");
     }
+    // Same bucket and prefix, another region: the frozen destination no
+    // longer equals the one the current base derives.
+    set_snapshot_base_uri(&db, "s3://example-snapshots/tenant?region=us-west-2").await?;
+    authorize_exchange(&store, &caller, exact)
+        .await
+        .expect_err("a base change in region alone must not grant the frozen destination");
+
+    // A base that itself ends in `cold/<uuid>` keeps its ordinary snapshot
+    // keys under node attribution.
+    let cold_named_base = format!("tenant/cold/{}", uuid::Uuid::now_v7());
+    set_snapshot_base_uri(
+        &db,
+        &format!("s3://example-snapshots/{cold_named_base}?region=us-east-1"),
+    )
+    .await?;
+    let ordinary = request(&cold_named_base, sandbox, snapshot);
+    authorize_exchange(&store, &attributed, ordinary.clone()).await?;
+    assert!(matches!(
+        authorize_exchange(&store, &caller, ordinary).await,
+        Err(StorageExchangeError::WrongNode)
+    ));
     Ok(())
 }
