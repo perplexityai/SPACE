@@ -591,7 +591,7 @@ async fn resolve_cold_create_resources(
         restoring,
     } = input;
     // Direct's lack of this shape resolution is its "Cold create shape" gap
-    // row (`controllers/substrate/direct.rs`).
+    // row (`crates/l40_api/substrate/direct/src/lib.rs`).
     if !capabilities.resolves_cold_create_shape || runtime != RuntimeKind::Firecracker {
         return Ok((requested, DiskIoLimits::default(), None));
     }

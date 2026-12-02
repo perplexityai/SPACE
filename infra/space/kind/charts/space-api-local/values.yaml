@@ -153,7 +153,7 @@ postgres:
   poolMaxConnections: 100
 
 # The substrate the API runs: `kubernetes`, below, or `direct`, the
-# DirectSubstrate (crates/l40_api/api/src/controllers/substrate/direct.rs), which
+# DirectSubstrate (crates/l40_api/substrate/direct/src/lib.rs), which
 # places sandboxes on the nodes registered through the admin node registry
 # with no pod per sandbox. The `k8s` block still renders on `direct`, which
 # reads none of it. The bring-up selects it with SPACE_KIND_SUBSTRATE; see

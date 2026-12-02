@@ -35,7 +35,8 @@ Every table named here is in the control-plane Postgres store.
   `tombstone_retention`'s Direct tombstones).
 - A new loop over sandbox or node state runs for both substrates; see the
   [substrate contract](../../../api/src/controllers/substrate/AGENTS.md#substrate-contract).
-  Direct's gaps are in the `direct.rs` module doc.
+  Direct's gaps are in the `crates/l40_api/substrate/direct/src/lib.rs` module
+  doc.
 - `stuck_container_creating_gc` reads the `orphaned_sandboxes` and
   transient-lifecycle sweeper configs and runs only when both would retire
   the rows of the pods it deletes; changing those readers changes its gate.

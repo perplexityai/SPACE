@@ -22,7 +22,7 @@ use super::*;
 ///
 /// `managed_by = $4`, bound to `SubstrateKind::Space`, is a *substrate* filter.
 /// `DirectSubstrate::managed_by()` returns `"space"`
-/// (`api/src/controllers/substrate/direct.rs`) while
+/// (`substrate/direct/src/lib.rs`) while
 /// `KubernetesSubstrate::managed_by()` returns `"k8s"`
 /// (`.../substrate/kubernetes/adapter/substrate_adapter.rs`), and `sandboxes.managed_by` is
 /// bound from that adapter at create time

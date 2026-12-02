@@ -56,7 +56,7 @@ fn a_new_entry_sweeps_retired_ones_and_the_map_is_bounded() {
 // the failed entry is gone so the next call dials afresh.
 #[tokio::test]
 async fn callers_share_a_failed_dial_and_the_next_call_dials_again() {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return;
     }
     let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -89,7 +89,7 @@ async fn callers_share_a_failed_dial_and_the_next_call_dials_again() {
 #[tokio::test(flavor = "current_thread")]
 async fn kept_worker_channels_serve_every_call_to_a_worker()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 

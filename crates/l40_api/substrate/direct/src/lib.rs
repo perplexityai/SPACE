@@ -1,7 +1,7 @@
 //! The Direct substrate: [`DirectSubstrate`] dials each worker's node-api at
 //! `node_direct.node_api_endpoint`, with no sandbox pods. The rules for
-//! changing it are in this directory's `AGENTS.md`. Below is what it does
-//! today: a selection, not a complete classification.
+//! changing it are in `crates/l40_api/api/src/controllers/substrate/AGENTS.md`.
+//! Below is what it does today: a selection, not a complete classification.
 //!
 //! # Operations
 //!
@@ -42,22 +42,23 @@
 //! - Warm-pool claims adopt node-side, so `label_adopted_execution` has no
 //!   pod to label and answers `Labeled`.
 //! - Create, pool-adoption and restore candidates evaluate the environment
-//!   placement gate (`environment_placement.rs`) for bound work, by mode:
-//!   off ignores it, shadow counts and logs the candidates it would refuse,
-//!   and on leaves them out and lets the environment match stand in for the
-//!   state-format major-version check, the legacy runtime and guest
-//!   projections, and for creates and pool adoption the legacy kernel check.
-//!   Those checks survive, for unbound work and while the gate isn't on: the
-//!   format check in the cached-ready and last-known create candidates and
-//!   the source and remote restore candidates, the projections in every
-//!   candidate statement, the kernel check in the two create statements and
-//!   the pool statement. Other recorded components are checked in every mode.
-//!   The two create statements are filtered in Rust, so when on refuses every
-//!   holder a create that may pull (it names a build and needs neither a base
-//!   snapshot nor a pool) goes on to pull-on-create; one no holder was refused
-//!   for fails as off.
+//!   placement gate
+//!   (`crates/l40_api/substrate/core/src/environment_placement.rs`) for bound
+//!   work, by mode: off ignores it, shadow counts and logs the candidates it
+//!   would refuse, and on leaves them out and lets the environment match
+//!   stand in for the state-format major-version check, the legacy runtime
+//!   and guest projections, and for creates and pool adoption the legacy
+//!   kernel check. Those checks survive, for unbound work and while the gate
+//!   isn't on: the format check in the cached-ready and last-known create
+//!   candidates and the source and remote restore candidates, the projections
+//!   in every candidate statement, the kernel check in the two create
+//!   statements and the pool statement. Other recorded components are checked
+//!   in every mode. The two create statements are filtered in Rust, so when
+//!   on refuses every holder a create that may pull (it names a build and
+//!   needs neither a base snapshot nor a pool) goes on to pull-on-create; one
+//!   no holder was refused for fails as off.
 //! - With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on
-//!   ([`super::ActivationClientAttribution`], read in
+//!   ([`pplx_space_substrate::ActivationClientAttribution`], read in
 //!   `Substrate::from_env_with_lifecycle`), a create records its activating
 //!   client in `sandboxes.activating_client_id` when it inserts the row. Off,
 //!   the default, nothing records it. Because the worker creates each later
@@ -79,7 +80,8 @@
 //! - No-ops returning `None` or nothing: `list_inventory_nodes` (Postgres is
 //!   the inventory), `retire_fence_mismatch` and `observe_pod_identities`.
 //! - Direct-only: the node registry and the template pull and delete routes in
-//!   `routes/admin/node_maintenance.rs` (501 on Kubernetes).
+//!   `crates/l40_api/api/src/routes/admin/node_maintenance.rs` (501 on
+//!   Kubernetes).
 //!
 //! # Gaps
 //!
@@ -118,6 +120,8 @@
 //! refuses it with `FailedPrecondition` on a node without cluster-api wiring
 //! and otherwise takes a btrfs snapshot of the stopped sandbox.
 
+mod worker_channels;
+
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Tx};
 use std::{fmt, time::Duration};
 
@@ -144,8 +148,13 @@ use tonic::{Code, transport::Endpoint};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use super::environment_placement::{BindingScope, EnvironmentPlacementGate};
-use super::{
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_sbx_mgr_client::auto_lifecycle::policy::{policy_from_proto, policy_to_proto};
+use pplx_space_substrate::ControllerError;
+use pplx_space_substrate::controller_error::db_contention_error;
+use pplx_space_substrate::environment_placement::{BindingScope, EnvironmentPlacementGate};
+use pplx_space_substrate::metrics::environment_placement::EnvironmentPlacementPath;
+use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
     ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
@@ -154,11 +163,8 @@ use super::{
     SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder, connect_worker,
     node_api_endpoint, substrate_db_error,
 };
-use crate::controllers::auto_lifecycle::policy_to_proto;
-use crate::controllers::substrate::{ChargeState, KeyResolution, RecoveryCharge};
-use crate::controllers::{ControllerError, db_contention_error};
-use crate::metrics::environment_placement::EnvironmentPlacementPath;
-use crate::models::Sandbox;
+use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
+
 use pplx_space_accounts::ClientId;
 use pplx_space_node_registration_store::direct::{
     endpoints as direct_endpoints, placement_candidates,
@@ -169,7 +175,7 @@ fn network_policy_to_proto(policy: &NetworkPolicyV1) -> NetworkPolicyProto {
     NetworkPolicyProto::from(policy)
 }
 
-use super::override_request_policy;
+use pplx_space_substrate::override_request_policy;
 
 #[derive(Debug, Clone)]
 struct DirectNode {
@@ -309,7 +315,7 @@ type RecordedRefusal = (EnvironmentPlacementPath, &'static str, NodeId);
 #[derive(Clone)]
 pub struct DirectSubstrate {
     pool: Db,
-    worker_channels: std::sync::Arc<super::worker_channels::WorkerChannels>,
+    worker_channels: std::sync::Arc<crate::worker_channels::WorkerChannels>,
     builder_connect_retry_policy: pplx_space_common_grpc::GrpcRetryPolicy,
     /// Whether placement requires evidence for bound work.
     environment_placement: EnvironmentPlacementGate,
@@ -318,11 +324,11 @@ pub struct DirectSubstrate {
     #[cfg(test)]
     recorded_refusals: std::sync::Arc<std::sync::Mutex<Vec<RecordedRefusal>>>,
     /// Whether creates record their activating client; off unless set.
-    activation_client_attribution: super::ActivationClientAttribution,
+    activation_client_attribution: pplx_space_substrate::ActivationClientAttribution,
 }
 
 const DIRECT_NODE_CREATE_FAILURE_TTL_SECS: i64 = 10;
-const DIRECT_NODE_RPC_TIMEOUT: Duration = crate::controllers::substrate::NODE_RPC_TIMEOUT;
+const DIRECT_NODE_RPC_TIMEOUT: Duration = pplx_space_substrate::NODE_RPC_TIMEOUT;
 const DIRECT_NODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_PULL_ON_CREATE_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 const DIRECT_REMOTE_RESTORE_CANDIDATE_LIMIT: i64 = 7;
@@ -453,7 +459,7 @@ fn direct_route_generation_reservation_error(error: DbError) -> SubstrateError {
     // more attempt on a fresh connection. None of the three should reach the
     // client as `LockContention`, whose one-second `Retry-After` would answer
     // pool exhaustion by synchronising the stalled callers' return
-    // (see `crate::controllers::db_contention_error`).
+    // (see `pplx_space_substrate::controller_error::db_contention_error`).
     if matches!(
         error.kind(),
         DbErrorKind::Io | DbErrorKind::PoolTimedOut | DbErrorKind::QueryCanceled
@@ -745,7 +751,7 @@ fn refuse_wake_denied_by_local_override(
     let Some(policy) = record.auto_lifecycle.as_ref() else {
         return Ok(());
     };
-    let policy = match crate::controllers::auto_lifecycle::policy_from_proto(policy) {
+    let policy = match policy_from_proto(policy) {
         Ok(policy) => policy,
         Err(error) => {
             tracing::warn!(
@@ -867,7 +873,7 @@ impl<'a> ReceiptRecord<'a> {
     /// Write the record, unless attribution is off: then no receipt writes it.
     async fn write(
         self,
-        attribution: super::ActivationClientAttribution,
+        attribution: pplx_space_substrate::ActivationClientAttribution,
         connection: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
@@ -1032,7 +1038,7 @@ impl DirectSubstrate {
     }
 
     async fn activation_vcpu(&self, sandbox_id: SandboxId) -> Result<Option<u32>, SubstrateError> {
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&self.pool, sandbox_id)
+        let sandbox = pplx_space_substrate::fetch_sandbox(&self.pool, sandbox_id)
             .await
             .db_context("failed to reload activation CPU allocation")?
             .ok_or_else(|| SubstrateError::NotFound {
@@ -1060,7 +1066,7 @@ impl DirectSubstrate {
     pub fn new(pool: impl Into<Db>) -> Self {
         Self {
             pool: pool.into(),
-            worker_channels: std::sync::Arc::new(super::worker_channels::WorkerChannels::new(
+            worker_channels: std::sync::Arc::new(crate::worker_channels::WorkerChannels::new(
                 DIRECT_NODE_CONNECT_TIMEOUT,
                 DIRECT_NODE_RPC_TIMEOUT,
             )),
@@ -1069,11 +1075,12 @@ impl DirectSubstrate {
             environment_placement: EnvironmentPlacementGate::default(),
             #[cfg(test)]
             recorded_refusals: Default::default(),
-            activation_client_attribution: super::ActivationClientAttribution::Disabled,
+            activation_client_attribution:
+                pplx_space_substrate::ActivationClientAttribution::Disabled,
         }
     }
 
-    pub(super) fn environment_placement(&self) -> EnvironmentPlacementGate {
+    pub fn environment_placement(&self) -> EnvironmentPlacementGate {
         self.environment_placement
     }
 
@@ -1083,14 +1090,14 @@ impl DirectSubstrate {
         self
     }
 
-    /// [`record_refusals`](super::environment_placement::record_refusals)
+    /// [`record_refusals`](pplx_space_substrate::environment_placement::record_refusals)
     /// under this substrate's gate.
     fn record_environment_refusals<'a>(
         &self,
         path: EnvironmentPlacementPath,
         candidates: impl IntoIterator<Item = (NodeId, Option<&'a str>)>,
     ) {
-        let recorded = super::environment_placement::record_refusals(
+        let recorded = pplx_space_substrate::environment_placement::record_refusals(
             self.environment_placement,
             path,
             candidates,
@@ -1157,8 +1164,8 @@ impl DirectSubstrate {
     /// Dial builders under `policy`. A test whose builder refuses every
     /// connection sets a short one, so the dial gives up in milliseconds
     /// rather than after the default policy's ten seconds of retries.
-    #[cfg(test)]
-    pub(crate) fn with_builder_connect_retry_policy(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_builder_connect_retry_policy(
         mut self,
         policy: pplx_space_common_grpc::GrpcRetryPolicy,
     ) -> Self {
@@ -1168,7 +1175,7 @@ impl DirectSubstrate {
 
     pub fn with_activation_client_attribution(
         mut self,
-        attribution: super::ActivationClientAttribution,
+        attribution: pplx_space_substrate::ActivationClientAttribution,
     ) -> Self {
         self.activation_client_attribution = attribution;
         self
@@ -1176,11 +1183,15 @@ impl DirectSubstrate {
 
     /// Direct keeps no per-client inventory of live executions, so it can't
     /// count a client's live sandboxes (see the gap table above).
-    pub(super) fn live_sandboxes_for_client(&self) -> super::LiveSandboxCount {
-        super::LiveSandboxCount::Unknown(super::LiveSandboxCountUnknown::Unsupported)
+    pub fn live_sandboxes_for_client(&self) -> pplx_space_substrate::LiveSandboxCount {
+        pplx_space_substrate::LiveSandboxCount::Unknown(
+            pplx_space_substrate::LiveSandboxCountUnknown::Unsupported,
+        )
     }
 
-    pub(super) fn activation_client_attribution(&self) -> super::ActivationClientAttribution {
+    pub fn activation_client_attribution(
+        &self,
+    ) -> pplx_space_substrate::ActivationClientAttribution {
         self.activation_client_attribution
     }
 
@@ -1527,7 +1538,7 @@ impl DirectSubstrate {
         })
     }
 
-    pub(super) async fn reserve_rollback_route_identity(
+    pub async fn reserve_rollback_route_identity(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
@@ -1536,7 +1547,7 @@ impl DirectSubstrate {
             .await
     }
 
-    pub(super) async fn persist_rollback_route_identity(
+    pub async fn persist_rollback_route_identity(
         &self,
         sandbox_id: SandboxId,
         route_identity: Option<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity>,
@@ -1860,7 +1871,7 @@ impl DirectSubstrate {
             })
     }
 
-    pub(crate) async fn eligible_start_node_count(&self) -> Result<u64, SubstrateError> {
+    pub async fn eligible_start_node_count(&self) -> Result<u64, SubstrateError> {
         // Mirror the *tolerance* of direct placement's last-known-worker
         // fallback (LEFT JOIN, no `stale_after`, exclude only
         // full/draining/unavailable), not the strict cached-ready predicate.
@@ -1994,7 +2005,7 @@ impl DirectSubstrate {
         Ok(candidates)
     }
 
-    /// [`work_environment`](super::environment_placement::work_environment)
+    /// [`work_environment`](pplx_space_substrate::environment_placement::work_environment)
     /// under this substrate's gate.
     async fn work_environment(
         &self,
@@ -2002,7 +2013,7 @@ impl DirectSubstrate {
         content_hash: Option<&str>,
         scope: BindingScope,
     ) -> Result<Option<String>, SubstrateError> {
-        super::environment_placement::work_environment(
+        pplx_space_substrate::environment_placement::work_environment(
             self.environment_placement,
             &self.pool,
             template,
@@ -3520,7 +3531,7 @@ impl SubstrateAdapter for DirectSubstrate {
         file_changes_enabled: bool,
         implicit_wake_enabled: bool,
     ) -> bool {
-        super::default_pool_eligible_for_request(
+        pplx_space_substrate::default_pool_eligible_for_request(
             boot_mode,
             backend,
             wait_until_ready,
@@ -3776,7 +3787,7 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn prepare_pooled_execution(
         &self,
-        _metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
         _request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
         policy: &AutoLifecyclePolicy,
@@ -3825,9 +3836,9 @@ impl SubstrateAdapter for DirectSubstrate {
         &self,
         _claim: &PooledExecutionClaim,
         _client_id: Option<&pplx_space_accounts::ClientId>,
-        _on_transient: crate::controllers::substrate::AdoptionLabelTransient,
-    ) -> Result<crate::controllers::substrate::AdoptionLabelOutcome, ControllerError> {
-        Ok(crate::controllers::substrate::AdoptionLabelOutcome::Labeled)
+        _on_transient: pplx_space_substrate::AdoptionLabelTransient,
+    ) -> Result<pplx_space_substrate::AdoptionLabelOutcome, ControllerError> {
+        Ok(pplx_space_substrate::AdoptionLabelOutcome::Labeled)
     }
 
     async fn rollback_pooled_execution_claim(
@@ -4194,7 +4205,7 @@ impl SubstrateAdapter for DirectSubstrate {
     }
 
     /// The direct substrate has no pod object, so a
-    /// [`PodIdentityFence`](super::PodIdentityFence) has nothing to fence:
+    /// [`PodIdentityFence`](pplx_space_substrate::PodIdentityFence) has nothing to fence:
     /// this path addresses the node's sbx-mgr directly and never deletes a
     /// Kubernetes pod, which is the destructive step the fence exists to
     /// withhold. A fenced request is therefore accepted and retired, not
@@ -4238,10 +4249,10 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn start_execution(
         &self,
-        _metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         options: ActivationOptions,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ExecutionActivation, SubstrateError> {
         // This resident start path does not claim the portable-restore lease,
         // so its deferred restore charge is spent at entry.
@@ -4300,10 +4311,10 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn restore_execution(
         &self,
-        _metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         options: ActivationOptions,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ActivationCompletion, SubstrateError> {
         // Direct restore claims its substrate lease below; admission remains
         // charged at entry because the Direct path does not support joining a
@@ -4316,7 +4327,7 @@ impl SubstrateAdapter for DirectSubstrate {
     async fn suspend_execution(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<super::PublishedLocalArtifact>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::PublishedLocalArtifact>, SubstrateError> {
         let (_, _, mut client) = self.worker_client_for_sandbox(sandbox_id).await?;
         let response = client
             .suspend_sandbox(SuspendRequest {
@@ -4328,13 +4339,14 @@ impl SubstrateAdapter for DirectSubstrate {
                 format: 0,
             })
             .await
-            .map_err(super::suspend_rpc_error)?
+            .map_err(pplx_space_substrate::suspend_rpc_error)?
             .into_inner();
         self.clear_direct_route_identity(sandbox_id).await?;
-        let published_artifact = super::PublishedLocalArtifact::from_committed_suspend_response(
-            response, sandbox_id, "direct",
-        );
-        super::persist_optional_current_local_artifact(
+        let published_artifact =
+            pplx_space_substrate::PublishedLocalArtifact::from_committed_suspend_response(
+                response, sandbox_id, "direct",
+            );
+        pplx_space_substrate::persist_optional_current_local_artifact(
             &self.pool,
             sandbox_id,
             published_artifact,
@@ -4346,11 +4358,11 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn wake_execution(
         &self,
-        _metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox: &Sandbox,
         timeout: Duration,
         wake_activity: Option<ExecutionActivityKind>,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ExecutionActivation, SubstrateError> {
         charge.charge_restore_claim().await?;
         let sandbox_id = sandbox.id;
@@ -4565,7 +4577,7 @@ impl SubstrateAdapter for DirectSubstrate {
         sandbox_id: SandboxId,
         // Direct mode does not recreate Kubernetes pods, so there is no
         // recovery-path activation to charge here.
-        _charge: crate::controllers::substrate::RecoveryCharge,
+        _charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<RuntimeClient, ControllerError> {
         self.node_client(sandbox_id).await
     }
@@ -4586,18 +4598,18 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn access_runtime_client(
         &self,
-        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox: &Sandbox,
         activity: ExecutionActivityKind,
         timeout: Duration,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<RuntimeClient, ControllerError> {
         if let Ok(lifecycle @ (SandboxLifecycle::Suspended | SandboxLifecycle::Restoring)) =
             sandbox.lifecycle.parse::<SandboxLifecycle>()
         {
             if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(ControllerError::sandbox_not_running(
-                    crate::controllers::SandboxNotRunning {
+                    pplx_space_substrate::controller_error::SandboxNotRunning {
                         sandbox_id: sandbox.id,
                         lifecycle,
                     },

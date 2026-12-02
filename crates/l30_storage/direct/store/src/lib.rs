@@ -4,9 +4,9 @@
 //! highest generations it has reserved or routed
 //! (`sandbox_direct_route_provenance`).
 //!
-//! The Direct substrate (`controllers/substrate/direct.rs` in
-//! `pplx-space-api`) runs the statements whose main table is a route-identity
-//! or provenance table through these verbs; its reads that only join them
+//! The Direct substrate (`src/lib.rs` in `pplx-space-substrate-direct`)
+//! runs the statements whose main table is a route-identity or provenance
+//! table through these verbs; its reads that only join them
 //! onto `sandboxes` are `pplx-space-sandbox-store`'s, in its `direct`
 //! module. The admin node registry writes `node_direct` through [`nodes`],
 //! in the transactions `pplx-space-direct-coordinator` runs with the node's

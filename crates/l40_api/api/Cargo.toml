@@ -99,7 +99,6 @@ pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-durations = { workspace = true, features = ["serde"] }
 pplx-space-execution-catalog = { workspace = true }
-pplx-space-credmgr-client = { workspace = true }
 pplx-space-credential-injection = { workspace = true }
 pplx-space-credential-injection-store = { workspace = true }
 pplx-space-ecw-credential = { workspace = true }
@@ -125,7 +124,6 @@ pplx-space-node-registration-store = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true }
 pplx-space-data-plane-session-store = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
-pplx-space-direct-store = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
@@ -166,12 +164,14 @@ pplx-space-service-lifecycle = { workspace = true }
 pplx-space-snapshot-store = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
 pplx-space-substrate = { workspace = true }
+pplx-space-substrate-direct = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }
 
 [dev-dependencies]
 pplx-space-substrate = { workspace = true, features = ["test-support"] }
+pplx-space-substrate-direct = { workspace = true, features = ["test-support"] }
 pplx-space-template-release-store = { workspace = true, features = ["test-support"] }
 pplx-space-template-store = { workspace = true, features = ["test-support"] }
 pplx-space-api-route = { workspace = true, features = ["test-support"] }
@@ -182,6 +182,7 @@ jsonschema = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls", "test-support"] }
 pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-direct-store = { workspace = true }
 pplx-space-federated-grant-store = { workspace = true }
 pplx-space-federated-identity = { workspace = true }
 pplx-space-sandbox-admission-store = { workspace = true, features = ["test-support"] }

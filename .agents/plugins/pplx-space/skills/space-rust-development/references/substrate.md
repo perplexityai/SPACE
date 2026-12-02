@@ -3,7 +3,7 @@
 The substrate contract, the rules every change to substrate code follows, is
 in `crates/l40_api/api/src/controllers/substrate/AGENTS.md`. Read it first.
 This reference adds what one task needs; each heading says when to read it.
-Paths are relative to that directory (`direct.rs`, `kubernetes/`) or to the
+Paths are relative to that directory (`kubernetes/`) or to the
 crate's `src/` (`routes/`, `controllers/`).
 
 ## Writing or running a substrate test
@@ -17,10 +17,10 @@ variants), as
 `routes/public/sandboxes/admission_test_fixture.rs` does. Direct runs
 through `crate::test_support::direct_substrate` with a `SimWorkerHarness`
 worker, as `controllers/sandbox/lifecycle/characterization_tests.rs` does.
-Tests of Direct itself, under `direct/`, use the fixtures in
-`direct/tests.rs`. Adapter tests inside `kubernetes/` use the apiserver
-double in `kubernetes/test_fixtures.rs` and the node-api double in
-`pplx_space_node_api_sim::scripted_worker`, as
+Tests of Direct itself, under `crates/l40_api/substrate/direct/src/`, use the
+fixtures in `crates/l40_api/substrate/direct/src/tests.rs`. Adapter tests
+inside `kubernetes/` use the apiserver double in `kubernetes/test_fixtures.rs`
+and the node-api double in `pplx_space_node_api_sim::scripted_worker`, as
 `adapter_characterization_tests/` does. Kubernetes tests that reach code
 only this crate has (cluster admission, `SandboxController`, Direct, the
 `Substrate` wrapper) sit in `kubernetes_tests/` beside the wrapper. The
@@ -66,15 +66,15 @@ an error, not a fallback. Shipped images and Kind enable the feature; a plain
 The contract names these `pattern_ratchet` rules (`ARCHITECTURE.toml`) and
 says what `kubernetes_access` and `capability_identity` count.
 `capability_identity` skips the two files that hold the `capabilities()`
-implementations whole: `direct.rs` and
+implementations whole: `crates/l40_api/substrate/direct/src/lib.rs` and
 `kubernetes/adapter/substrate_adapter.rs`.
 
 For the Direct tables, their store (`pplx-space-direct-store`) and
 `pplx-space-direct-coordinator`: archcheck's `pattern_ratchet.direct_tables`
 fails a new use, or a new mention of the store's or the coordinator's crate,
-outside `direct.rs`, `direct/`, the store, the coordinator and a storage
-crate's `direct` module (`src/direct.rs`, `src/direct/`); its baseline lists
-today's.
+outside `crates/l40_api/substrate/direct/src/`, the store, the coordinator and
+a storage crate's `direct` module (`src/direct.rs`, `src/direct/`); its
+baseline lists today's.
 
 `pattern_ratchet.substrate_literals`: "Substrate values are bound parameters"
 in `docs/rust/space-conventions.md` says what it catches, and the rule's
