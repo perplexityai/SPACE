@@ -10,10 +10,12 @@ use std::fmt;
 
 #[cfg(test)]
 pub(crate) use pplx_space_substrate::controller_error::NODE_DRAIN_RETRY_AFTER;
+#[cfg(any(test, feature = "kubernetes"))]
+pub(crate) use pplx_space_substrate::controller_error::SandboxNotRunning;
 pub use pplx_space_substrate::controller_error::{ControllerError, ControllerRetryAfterCause};
 pub(crate) use pplx_space_substrate::controller_error::{
-    DbErrorLike, SandboxNotRunning, SnapshotUploadCheck, SnapshotUploadInFlight,
-    TemplateReleaseMiss, db_contention_error, is_activation_sealed, resolved_create_release,
+    DbErrorLike, SnapshotUploadCheck, SnapshotUploadInFlight, TemplateReleaseMiss,
+    db_contention_error, is_activation_sealed, resolved_create_release,
 };
 pub(crate) use pplx_space_substrate::pool_store_error;
 

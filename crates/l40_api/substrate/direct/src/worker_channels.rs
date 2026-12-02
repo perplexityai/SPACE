@@ -32,7 +32,7 @@ use futures_util::future::{BoxFuture, Shared};
 use pplx_space_common_grpc::GrpcRetryPolicy;
 use tonic::transport::Channel;
 
-use super::{ControllerError, RuntimeClient};
+use pplx_space_substrate::{ControllerError, RuntimeClient};
 
 const MAX_AGE: Duration = Duration::from_secs(300);
 const IDLE_TTL: Duration = Duration::from_secs(60);
@@ -97,9 +97,10 @@ impl WorkerChannels {
             self.retry_policy,
         );
         async move {
-            let endpoint = super::node_api_endpoint(&addr, connect_timeout, request_timeout)
-                .map_err(ControllerError::from)?;
-            let endpoint = super::node_api_connect_endpoint(endpoint).await?;
+            let endpoint =
+                pplx_space_substrate::node_api_endpoint(&addr, connect_timeout, request_timeout)
+                    .map_err(ControllerError::from)?;
+            let endpoint = pplx_space_substrate::node_api_connect_endpoint(endpoint).await?;
             // The bound covers a dial that outlives its own budget.
             let budget = endpoint.retrying_redial_bound(retry_policy, connect_timeout);
             tokio::time::timeout(

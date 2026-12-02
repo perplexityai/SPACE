@@ -91,7 +91,10 @@ async fn seed_idle_suspended_sandbox(
             .apply_access_deadline(
                 &sandbox_id.to_string(),
                 None,
-                Some(crate::controllers::auto_lifecycle::policy_to_proto(policy).encode_to_vec()),
+                Some(
+                    pplx_space_sbx_mgr_client::auto_lifecycle::policy::policy_to_proto(policy)
+                        .encode_to_vec(),
+                ),
             )
             .await?;
     }
@@ -124,7 +127,7 @@ async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement
 async fn wake_restores_an_idle_suspended_sandbox_on_its_artifact_node(
     #[case] wake_activity: Option<ExecutionActivityKind>,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -141,17 +144,17 @@ async fn wake_restores_an_idle_suspended_sandbox_on_its_artifact_node(
         server.endpoint(),
     )
     .await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
     assert_eq!(sandbox.active_node_id, Some(node_id));
 
     Box::pin(fixture.substrate.wake_execution(
-        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
         &sandbox,
         Duration::from_secs(5),
         wake_activity,
-        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
     ))
     .await?;
 
@@ -183,7 +186,7 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
         RestoreInFlight,
     }
 
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -219,16 +222,16 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
             state.set_status(&sandbox_id.to_string(), "running").await?;
             claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
         }
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("sandbox row");
 
         let result = Box::pin(fixture.substrate.wake_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
             &sandbox,
             Duration::from_secs(5),
             Some(ExecutionActivityKind::Command),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         ))
         .await;
 
@@ -295,7 +298,7 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
 /// placement is `target_node_id`, honors that node's Local override too.
 #[tokio::test(flavor = "current_thread")]
 async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -322,17 +325,19 @@ async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -
         .await?;
         pplx_space_direct_store::route_identities::delete(&fixture.pool, sandbox_id).await?;
         set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("sandbox row");
         assert_eq!(sandbox.active_node_id, None, "{label}");
 
         let result = Box::pin(fixture.substrate.access_runtime_client(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "ingress",
+            ),
             &sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(5),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         ))
         .await;
 
@@ -569,7 +574,7 @@ struct Case {
 })]
 #[tokio::test(flavor = "current_thread")]
 async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -625,7 +630,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
         }
         Row::Suspended | Row::Deleting => {}
     }
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
     // The wake carries the lifecycle it read; a delete moves the row on after.
@@ -638,11 +643,11 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
     }
 
     let result = Box::pin(fixture.substrate.wake_execution(
-        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
         &sandbox,
         Duration::from_secs(5),
         None,
-        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
     ))
     .await;
 
@@ -784,7 +789,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
         Access,
     }
 
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -819,21 +824,21 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
             async move {
                 match entry {
                     Entry::Wake => Box::pin(substrate.wake_execution(
-                        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+                        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
                         &sandbox,
                         Duration::from_secs(5),
                         None,
-                        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     ))
                     .await
                     .map(drop)
                     .map_err(|error| format!("{error:?}")),
                     Entry::Access => Box::pin(substrate.access_runtime_client(
-                        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+                        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
                         &sandbox,
                         ExecutionActivityKind::Access,
                         Duration::from_secs(5),
-                        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     ))
                     .await
                     .map(drop)
@@ -857,7 +862,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
 
         if first_wake_fails {
             source.fail_next_wake(sandbox_id.to_string()).await;
-            let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+            let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
                 .await?
                 .expect("sandbox row");
             assert!(
@@ -872,7 +877,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
                  {row:?}, route identity at {route_generation}"
             );
         }
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("sandbox row");
         wake(sandbox)
@@ -917,7 +922,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
 /// than the route identity is still unassigned.
 #[tokio::test(flavor = "current_thread")]
 async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -969,7 +974,7 @@ async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record()
 
         let result = Box::pin(fixture.substrate.runtime_client(
             sandbox_id,
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         ))
         .await;
 
@@ -999,7 +1004,7 @@ async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record()
 /// the restore lease: the row keeps the lifecycle the caller finalizes.
 #[tokio::test(flavor = "current_thread")]
 async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -1018,16 +1023,16 @@ async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResul
     .await?;
     let policy = suspend_on_access_idle(60, true);
     place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
 
     Box::pin(fixture.substrate.wake_execution(
-        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
         &sandbox,
         Duration::from_secs(5),
         None,
-        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
     ))
     .await?;
 
@@ -1047,7 +1052,7 @@ async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResul
 
 #[tokio::test(flavor = "current_thread")]
 async fn delete_of_an_idle_suspended_sandbox_tears_down_its_artifact_node() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -1099,7 +1104,7 @@ async fn delete_without_any_node_placement_stays_unavailable() -> TestResult {
 /// which the Native routes answer with `createCommand`'s refusal details.
 #[tokio::test(flavor = "current_thread")]
 async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -1122,16 +1127,16 @@ async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -
         &suspend_on_access_idle(60, false),
     )
     .await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
 
     let error = match Box::pin(fixture.substrate.access_runtime_client(
-        crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("files_read"),
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("files_read"),
         &sandbox,
         ExecutionActivityKind::Access,
         Duration::from_secs(5),
-        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
     ))
     .await
     {
@@ -1142,7 +1147,7 @@ async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -
     assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
     assert_eq!(
         error.sandbox_not_running_refusal(),
-        Some(crate::controllers::SandboxNotRunning {
+        Some(pplx_space_substrate::controller_error::SandboxNotRunning {
             sandbox_id,
             lifecycle: SandboxLifecycle::Suspended,
         })

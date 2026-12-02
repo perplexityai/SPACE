@@ -18,8 +18,7 @@ patterns = [
   '\bpplx_space_direct_coordinator\b',
 ]
 allow = [
-  "crates/l40_api/api/src/controllers/substrate/direct.rs",
-  "crates/l40_api/api/src/controllers/substrate/direct/**",
+  "crates/l40_api/substrate/direct/src/**",
   "crates/l30_storage/direct/coordinator/**",
   "crates/l30_storage/direct/store/**",
   "crates/l30_storage/**/src/direct.rs",
@@ -76,7 +75,7 @@ mode = "required"
 [rules.pattern_ratchet.capability_identity]
 patterns = ['\bSubstrateCapabilities\s*::\s*(?:DIRECT|KUBERNETES)\b']
 allow = [
-  "crates/l40_api/api/src/controllers/substrate/direct.rs",
+  "crates/l40_api/substrate/direct/src/lib.rs",
   "crates/l40_api/api/src/controllers/substrate/kubernetes/adapter/substrate_adapter.rs",
 ]
 
@@ -482,6 +481,7 @@ pplx-space-data-plane-session-store = [
 pplx-space-direct-store = [
   "pplx-space-api",
   "pplx-space-direct-coordinator",
+  "pplx-space-substrate-direct",
 ]
 pplx-space-federated-grant-store = [
   "pplx-space-credmgr",
@@ -508,6 +508,7 @@ pplx-space-node-registration-store = [
   "pplx-space-credmgr",
   "pplx-space-direct-coordinator",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate-direct",
 ]
 pplx-space-node-mgr-store = ["pplx-space-node-mgr"]
 pplx-space-node-runtime-manager-store = [
@@ -522,6 +523,7 @@ pplx-space-node-status-store = [
   "pplx-space-runtime-upgrade-campaign-store",
   "pplx-space-sandbox-store",
   "pplx-space-substrate",
+  "pplx-space-substrate-direct",
 ]
 pplx-space-node-template-inventory-store = [
   "pplx-space-api",
@@ -537,6 +539,7 @@ pplx-space-postgres-pool = [
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
+  "pplx-space-substrate-direct",
 ]
 pplx-space-public-operation-store = ["pplx-space-api"]
 pplx-space-runtime-environment-catalog-store = [
@@ -588,6 +591,7 @@ pplx-space-sandbox-store = [
   "pplx-space-internal-api-server",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
+  "pplx-space-substrate-direct",
 ]
 pplx-space-sandbox-teardown = [
   "pplx-space-api",

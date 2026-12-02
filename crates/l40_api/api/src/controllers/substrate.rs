@@ -1,10 +1,9 @@
-pub mod direct;
 #[cfg(feature = "kubernetes")]
 pub mod kubernetes;
 pub mod twin_readers;
-mod worker_channels;
 
 pub use pplx_space_substrate::*;
+pub use pplx_space_substrate_direct as direct;
 pub use twin_readers::{KubernetesNodePresence, PreparedTwinReaders, TwinWorkerReader};
 
 #[cfg(feature = "kubernetes")]

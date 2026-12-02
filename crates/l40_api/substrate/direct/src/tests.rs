@@ -657,7 +657,7 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
         return Ok(());
     };
     let sandbox_id = SandboxId::new();
-    let artifact = super::super::PublishedLocalArtifact {
+    let artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -681,7 +681,7 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
     )
     .await?;
 
-    let error = super::super::persist_optional_current_local_artifact(
+    let error = pplx_space_substrate::persist_optional_current_local_artifact(
         &Db::from(fixture.pool.clone()),
         sandbox_id,
         Some(artifact),
@@ -706,7 +706,7 @@ async fn deleting_snapshot_blocks_artifact_without_non_orphaned_ready_copy() -> 
         ),
     )
     .await?;
-    super::super::persist_optional_current_local_artifact(
+    pplx_space_substrate::persist_optional_current_local_artifact(
         &Db::from(fixture.pool.clone()),
         sandbox_id,
         Some(artifact),
@@ -911,12 +911,11 @@ async fn restore_attempt_renewal_extends_the_owned_lease() -> TestResult {
 }
 
 async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
-    postgres_fixture_with(crate::controllers::substrate::ActivationClientAttribution::Disabled)
-        .await
+    postgres_fixture_with(pplx_space_substrate::ActivationClientAttribution::Disabled).await
 }
 
 async fn postgres_fixture_with(
-    attribution: crate::controllers::substrate::ActivationClientAttribution,
+    attribution: pplx_space_substrate::ActivationClientAttribution,
 ) -> TestResult<Option<PostgresFixture>> {
     let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
         return Ok(None);
@@ -937,19 +936,19 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
         return Ok(());
     };
     let sandbox_id = SandboxId::new();
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("direct-placement@example.com".to_string())?,
     );
     let template = TemplateName::parse("seed")?;
-    let template_ref = super::super::TemplateRef {
+    let template_ref = pplx_space_substrate::TemplateRef {
         template: &template,
         content_hash: Some("hash-seed"),
         boot_mode: CreateBootMode::Cold,
         runtime: "fc",
     };
-    let resources = super::super::SandboxResources {
+    let resources = pplx_space_substrate::SandboxResources {
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -962,9 +961,10 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
-            metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
-                "create",
-            ),
+            metric_identity:
+                pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                    "create",
+                ),
             sandbox_id,
             actor: &actor,
             template_ref: &template_ref,
@@ -3083,7 +3083,7 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3113,19 +3113,19 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
     )
     .await?;
 
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("direct-create@example.com".to_string())?,
     );
     let template = TemplateName::parse("seed")?;
-    let template_ref = super::super::TemplateRef {
+    let template_ref = pplx_space_substrate::TemplateRef {
         template: &template,
         content_hash: Some("hash-seed"),
         boot_mode: CreateBootMode::Cold,
         runtime: "fc",
     };
-    let resources = super::super::SandboxResources {
+    let resources = pplx_space_substrate::SandboxResources {
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -3137,9 +3137,10 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
-            metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
-                "create",
-            ),
+            metric_identity:
+                pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                    "create",
+                ),
             sandbox_id,
             actor: &actor,
             template_ref: &template_ref,
@@ -3175,7 +3176,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3192,19 +3193,19 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
         .execute(&fixture.pool)
         .await?;
 
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("direct-create-preparation@example.com".to_string())?,
     );
     let template = TemplateName::parse("seed")?;
-    let template_ref = super::super::TemplateRef {
+    let template_ref = pplx_space_substrate::TemplateRef {
         template: &template,
         content_hash: Some("hash-seed"),
         boot_mode: CreateBootMode::Cold,
         runtime: "fc",
     };
-    let resources = super::super::SandboxResources {
+    let resources = pplx_space_substrate::SandboxResources {
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -3216,9 +3217,10 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
-            metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
-                "create",
-            ),
+            metric_identity:
+                pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                    "create",
+                ),
             sandbox_id,
             actor: &actor,
             template_ref: &template_ref,
@@ -3253,7 +3255,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
 
 #[tokio::test(flavor = "current_thread")]
 async fn two_step_direct_create_initializes_identity_for_initial_start() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3267,19 +3269,19 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     insert_template_inventory(&fixture.pool, node_id, "seed", "hash-seed", "9.0.0").await?;
 
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("two-step-direct-create@example.com".to_string())?,
     );
     let template = TemplateName::parse("seed")?;
-    let template_ref = super::super::TemplateRef {
+    let template_ref = pplx_space_substrate::TemplateRef {
         template: &template,
         content_hash: Some("hash-seed"),
         boot_mode: CreateBootMode::Cold,
         runtime: "fc",
     };
-    let resources = super::super::SandboxResources {
+    let resources = pplx_space_substrate::SandboxResources {
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -3291,9 +3293,10 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
     let outcome = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
-            metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
-                "create",
-            ),
+            metric_identity:
+                pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                    "create",
+                ),
             sandbox_id,
             actor: &actor,
             template_ref: &template_ref,
@@ -3334,7 +3337,7 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
 /// `create_postgres_tests::direct_worker_tests`.
 #[tokio::test(flavor = "current_thread")]
 async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -3365,20 +3368,20 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
         .substrate
         .retire_execution(RetireExecutionRequest {
             sandbox_id,
-            fence: super::super::RetireFence::Unobserved,
-            stop_route: super::super::RetireStopRoute::Execution,
+            fence: pplx_space_substrate::RetireFence::Unobserved,
+            stop_route: pplx_space_substrate::RetireStopRoute::Execution,
         })
         .await?;
     fixture
         .substrate
         .start_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
                 ready_timeout: Duration::from_secs(5),
             },
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await?;
 
@@ -3392,7 +3395,7 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3418,13 +3421,13 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
     fixture
         .substrate
         .start_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
                 ready_timeout: Duration::from_secs(5),
             },
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await?;
 
@@ -3695,7 +3698,7 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_reservation_recovers_authoritative_source_node_provenance() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3738,7 +3741,7 @@ async fn direct_reservation_recovers_authoritative_source_node_provenance() -> T
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_reservation_reconciles_a_seeded_floor_with_source_node_provenance() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3770,7 +3773,7 @@ async fn direct_reservation_reconciles_a_seeded_floor_with_source_node_provenanc
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_reservation_rejects_kubernetes_source_node_provenance() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3826,7 +3829,7 @@ async fn direct_reservation_lazily_bootstraps_a_legacy_sandbox_without_a_source_
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3865,13 +3868,13 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
     fixture
         .substrate
         .start_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
                 ready_timeout: Duration::from_secs(5),
             },
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
         .expect_err("a receipt for another worker must fail closed");
@@ -3887,7 +3890,7 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
 
 #[tokio::test(flavor = "current_thread")]
 async fn pooled_claim_rollback_clears_direct_route_identity() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -3968,7 +3971,7 @@ async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestR
         active_node_id: Some(node_id),
         route_identity: Some(route_identity.clone()),
     };
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("pooled-receipt@example.com".to_string())?,
@@ -3977,7 +3980,8 @@ async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestR
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let policy = NetworkPolicyV1::deny_all();
     let request = PooledExecutionClaimRequest {
-        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
+        metric_identity:
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
         actor: &actor,
         template: "seed",
         content_hash: Some("hash-seed"),
@@ -4017,13 +4021,12 @@ async fn cross_node_restore_handles_candidate_failures(
     #[case] source_support: bool,
     #[case] alternate_support: bool,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
     let Some(fixture) =
-        postgres_fixture_with(crate::controllers::substrate::ActivationClientAttribution::Enabled)
-            .await?
+        postgres_fixture_with(pplx_space_substrate::ActivationClientAttribution::Enabled).await?
     else {
         return Ok(());
     };
@@ -4120,15 +4123,17 @@ async fn cross_node_restore_handles_candidate_failures(
     let result = fixture
         .substrate
         .restore_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("restore"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "restore",
+            ),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
                 ready_timeout: Duration::from_secs(5),
             },
-            crate::controllers::substrate::RecoveryCharge::uncapped(
-                crate::controllers::substrate::ChargeState::Exempt,
-                crate::controllers::substrate::ActivationAttribution::client(
+            pplx_space_substrate::RecoveryCharge::uncapped(
+                pplx_space_substrate::ChargeState::Exempt,
+                pplx_space_substrate::ActivationAttribution::client(
                     pplx_space_accounts::ClientId::parse("restore-client")?,
                 ),
             ),
@@ -4208,7 +4213,7 @@ async fn cross_node_restore_handles_candidate_failures(
 
 #[tokio::test(flavor = "current_thread")]
 async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -4281,13 +4286,15 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
     let error = fixture
         .substrate
         .restore_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("restore"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "restore",
+            ),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
                 ready_timeout: Duration::from_secs(5),
             },
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
         .expect_err("mismatched destination receipt must fail closed");
@@ -4485,7 +4492,7 @@ async fn place_suspended_sandbox(
 async fn implicit_access_wake_honors_the_workers_effective_policy() -> TestResult {
     use prost::Message;
 
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -4516,23 +4523,26 @@ async fn implicit_access_wake_honors_the_workers_effective_policy() -> TestResul
                 &sandbox_id.to_string(),
                 None,
                 worker_policy.map(|policy| {
-                    crate::controllers::auto_lifecycle::policy_to_proto(&policy).encode_to_vec()
+                    pplx_space_sbx_mgr_client::auto_lifecycle::policy::policy_to_proto(&policy)
+                        .encode_to_vec()
                 }),
             )
             .await?;
         state.suspend_to_shared_dir(&sandbox_id.to_string()).await?;
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
             .expect("sandbox row");
 
         let result = fixture
             .substrate
             .access_runtime_client(
-                crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+                pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                    "ingress",
+                ),
                 &sandbox,
                 ExecutionActivityKind::Access,
                 Duration::from_secs(5),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
 
@@ -4567,7 +4577,7 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
         &suspend_on_access_idle(300, false),
     )
     .await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
 
@@ -4575,11 +4585,13 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
     let error = match fixture
         .substrate
         .access_runtime_client(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "ingress",
+            ),
             &sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(5),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
     {
@@ -4592,13 +4604,13 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
 
 #[tokio::test(flavor = "current_thread")]
 async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generation() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
-    let actor = super::super::ActorRef::new(
+    let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
         OrgId::new(),
         Email::parse("pool@example.com".to_owned())?,
@@ -4607,7 +4619,8 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
     let policy = suspend_on_access_idle(60, true);
     let network = NetworkPolicyV1::deny_all();
     let request = PooledExecutionClaimRequest {
-        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
+        metric_identity:
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
         actor: &actor,
         template: "seed",
         content_hash: Some("hash-seed"),
@@ -4673,7 +4686,7 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
 async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestResult {
     use prost::Message;
 
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -4705,7 +4718,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     // Reproduce the old request shape: a stale resident generation presented
     // as fresh activation authority is rejected after the resident retires.
     state.set_status(&sandbox_id.to_string(), "stopped").await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
     let runtime = connect_worker(DirectSubstrate::endpoint(server.endpoint())?).await?;
@@ -4735,11 +4748,11 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     fixture
         .substrate
         .wake_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
             &sandbox,
             Duration::from_secs(5),
             None,
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await?;
     let running = state.get(&sandbox_id.to_string()).await?;
@@ -4766,7 +4779,7 @@ async fn wake_keeps_generation_observed_during_resident_transition(
     #[case] observed: &str,
 ) -> TestResult {
     use prost::Message;
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = postgres_fixture().await? else {
@@ -4789,17 +4802,17 @@ async fn wake_keeps_generation_observed_during_resident_transition(
     state
         .transition_after_next_state_read(sandbox_id.to_string(), "paused")
         .await;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
     fixture
         .substrate
         .wake_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
             &sandbox,
             Duration::from_secs(5),
             Some(ExecutionActivityKind::Access),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await?;
     let resumed = state.get(&sandbox_id.to_string()).await?;

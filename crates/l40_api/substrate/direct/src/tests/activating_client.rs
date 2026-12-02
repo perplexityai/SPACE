@@ -11,7 +11,7 @@ use pplx_space_sbx_mgr_client::proto::{SandboxSubstrateKind, SpaceApiRouteIdenti
 use super::*;
 use std::sync::Arc;
 
-use crate::controllers::substrate::{
+use pplx_space_substrate::{
     ActivationAttribution, ActivationClientAttribution, CapPolicy, ChargeState, RecoveryCharge,
 };
 
@@ -96,11 +96,11 @@ fn only_a_resolved_client_id_is_written() {
 /// Admits every activation.
 struct AdmitAll;
 
-impl crate::controllers::substrate::ActivationAdmission for AdmitAll {
+impl pplx_space_substrate::ActivationAdmission for AdmitAll {
     fn admit(
         &self,
-        _class: crate::controllers::substrate::ActivationAdmissionClass,
-    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+        _class: pplx_space_substrate::ActivationAdmissionClass,
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 
@@ -108,7 +108,7 @@ impl crate::controllers::substrate::ActivationAdmission for AdmitAll {
         &self,
         _client: pplx_space_accounts::ClientId,
         _sandbox: SandboxId,
-    ) -> crate::controllers::substrate::LiveCapFuture<'_> {
+    ) -> pplx_space_substrate::LiveCapFuture<'_> {
         Box::pin(async { Ok(None) })
     }
 
@@ -116,7 +116,7 @@ impl crate::controllers::substrate::ActivationAdmission for AdmitAll {
         &self,
         _client: pplx_space_accounts::ClientId,
         _sandbox: SandboxId,
-    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 
@@ -152,7 +152,7 @@ async fn a_charged_start_records_its_client(
     #[case] expected: &str,
 ) -> TestResult {
     let charge = start_charge(state);
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = attributed_fixture().await? else {
@@ -172,7 +172,7 @@ async fn a_charged_start_records_its_client(
     fixture
         .substrate
         .start_execution(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
             sandbox_id,
             ActivationOptions {
                 blocking: true,
@@ -195,7 +195,7 @@ async fn a_charged_start_records_its_client(
 /// entry that hands the wake its charge.
 #[tokio::test(flavor = "current_thread")]
 async fn a_wake_that_restores_records_its_client() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let Some(fixture) = attributed_fixture().await? else {
@@ -217,20 +217,22 @@ async fn a_wake_that_restores_records_its_client() -> TestResult {
             &sandbox_id.to_string(),
             None,
             Some(prost::Message::encode_to_vec(
-                &crate::controllers::auto_lifecycle::policy_to_proto(&policy),
+                &pplx_space_sbx_mgr_client::auto_lifecycle::policy::policy_to_proto(&policy),
             )),
         )
         .await?;
     state.suspend_to_shared_dir(&sandbox_id.to_string()).await?;
     seed_record(&fixture.pool, sandbox_id, PREVIOUS).await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
         .expect("sandbox row");
 
     fixture
         .substrate
         .access_runtime_client(
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "ingress",
+            ),
             &sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(5),
