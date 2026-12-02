@@ -15,13 +15,17 @@
 //! point. In-flight guest connections through the old gateway drop; that is
 //! the accepted cost of cycling and why nothing cycles automatically.
 
+use std::time::Duration;
+
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_node_mgr_client::proto::StopProcessRequest;
+use tonic::{Request, Response, Status};
 
 use super::tail_support::connect_node;
-use super::*;
+use super::{ALLOW_SANDBOX_OPERATOR, SandboxManagerService};
 use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
 
 /// Bounded waits for the old gateway to exit: after SIGTERM, then after the
