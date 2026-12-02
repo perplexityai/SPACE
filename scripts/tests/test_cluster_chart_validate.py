@@ -161,6 +161,15 @@ def test_component_switch_change_is_refused(release: str, switch: str, value: bo
     _assert_refused(release, _with((switch, "enabled"), value), f"{switch}.enabled")
 
 
+@pytest.mark.parametrize(
+    ("release", "value"), [("space", "true"), ("space", False), ("space-builder", "true")]
+)
+def test_firewall_rules_delivery_is_refused(release: str, value: object) -> None:
+    # The subchart renders any non-empty value, false included.
+    values = _with(("space-node-ctl-local", "firewallRules", "enabled"), value)
+    _assert_refused(release, values, "space-node-ctl-local.firewallRules.enabled")
+
+
 def test_mode_off_needs_no_telemetry_identity() -> None:
     values = copy.deepcopy(EXAMPLE)
     del values["global"]["observability"]["environment"]

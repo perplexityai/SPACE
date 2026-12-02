@@ -310,7 +310,7 @@ struct NodeCtlService {
     cluster_reconcile_trigger: cluster_reconcile_trigger::ClusterReconcileTrigger,
     db: SharedConnection,
     peer_authorizer: UdsPeerAuthorizer,
-    /// Firewall rule delivery, which only a test fixture turns on.
+    /// Firewall rule delivery, on only for a worker that enables it.
     firewall_rules: Option<firewall_rules::Wake>,
 }
 
@@ -681,6 +681,7 @@ pub async fn run(
             None
         }
     };
+    let node_manager = pplx_space_node_mgr_client::lazy();
     let worker = NodeCtlWorker {
         db: db.clone(),
         node_id: node_id.clone(),
@@ -689,7 +690,7 @@ pub async fn run(
         cluster_reconcile_trigger: cluster_reconcile_trigger.clone(),
         resource_status_reader,
         network_pool_status_reader,
-        node_manager: pplx_space_node_mgr_client::lazy(),
+        node_manager: node_manager.clone(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
@@ -712,6 +713,12 @@ pub async fn run(
         ),
     )
     .map_err(RunNodeCtlError::BindSocket)?;
+    // Started after the last early return, so `stop` below always runs.
+    let mut firewall_rules = firewall_rules::Delivery::start(
+        &pplx_space_env_vars::ProcessEnvironment,
+        node_role,
+        node_manager,
+    );
     tracing::info!(
         socket_path = %cli.socket_path.display(),
         db_path = %cli.db_path.display(),
@@ -738,7 +745,7 @@ pub async fn run(
             tx,
             cluster_reconcile_trigger,
             db,
-            None,
+            firewall_rules.wake(),
         )))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
 
@@ -746,7 +753,7 @@ pub async fn run(
     #[cfg(feature = "test-hooks")]
     let service_mutex = shutdown_events::ObservedServiceMutex::new(service_mutex);
     let mut service_mutex = Some(service_mutex);
-    tokio::select! {
+    let outcome = tokio::select! {
         result = server => {
             shutdown_token.cancel();
             if let Err(error) = result {
@@ -777,17 +784,30 @@ pub async fn run(
                         .hard_exit(1, "node-ctl worker did not stop within the drain budget");
                 }
             }
+            Ok(())
+        }
+        // Only a panic ends it: fail as a server error does, for the same reason.
+        ended = firewall_rules.ended() => {
+            shutdown_token.cancel();
+            tracing::error!(?ended, "node-ctl firewall rules delivery ended");
+            service_mutex
+                .take()
+                .expect("service mutex held until shutdown")
+                .hard_exit(1, "node-ctl firewall rules delivery ended unexpectedly");
         }
         result = &mut worker_task => {
             let shutting_down = shutdown_token.is_cancelled();
             shutdown_token.cancel();
             match result {
-                Ok(()) if shutting_down => {}
-                Ok(()) => return Err(RunNodeCtlError::WorkerExited),
-                Err(error) => return Err(RunNodeCtlError::WorkerTaskFailed(error)),
+                Ok(()) if shutting_down => Ok(()),
+                Ok(()) => Err(RunNodeCtlError::WorkerExited),
+                Err(error) => Err(RunNodeCtlError::WorkerTaskFailed(error)),
             }
         }
-    }
+    };
+    // Stopped before ownership is released, so no hop runs beside a successor.
+    firewall_rules.stop().await;
+    outcome?;
 
     health_server.join().await;
     drop(service_mutex.take());

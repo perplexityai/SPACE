@@ -1,29 +1,42 @@
 //! Firewall rule delivery: node-ctl fetches its worker's current instructions
 //! once at start and again on each typed `FirewallRulesChanged` wake, sends
 //! them unchanged to node-manager, and reports node-manager's answer to a
-//! pending round. A wake means "fetch again", never "install this revision".
+//! pending round. A wake means "fetch again", never "install this revision",
+//! and stays pending until a Fetch is answered: a failed one is retried after
+//! a capped backoff.
 //! A Report is only ever resent unchanged, after an error that may hide a
 //! stored report or a transient one; node-manager's replay protection and the
-//! control plane's acceptance decide the rest. Only a test enables it.
+//! control plane's acceptance decide the rest. A worker delivers only with
+//! [`ENABLED_ENV`] on.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use pplx_space_common_grpc::{GrpcRetryContext, GrpcRetryPolicy};
+use pplx_space_env_vars::Environment;
 use pplx_space_node_api_client::proto::{
     FetchFirewallRulesRequest, FetchFirewallRulesResponse, FirewallRulesAssignment,
-    FirewallRulesPendingRound, FirewallRulesReportOutcome, ReportFirewallRulesRequest,
+    FirewallRulesPendingRound, FirewallRulesReportOutcome, NodeRole, ReportFirewallRulesRequest,
     ReportFirewallRulesResponse,
 };
 use pplx_space_node_mgr_client::NodeManagerGrpcClient;
 use pplx_space_node_mgr_client::proto as node_manager;
 use tokio::sync::Notify;
+use tokio::task::JoinError;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::{Code, Request, Response, Status};
 
+/// Turns delivery on for a worker when truthy. Off by default; an
+/// unrecognized value reads as off.
+const ENABLED_ENV: &str = "SPACE_NODECTL_FIREWALL_RULES_ENABLED";
+
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
+/// After a failed Fetch, the wait before the next: this, doubling up to
+/// [`FETCH_RETRY_MAX`]. A wake ends a wait early.
+const FETCH_RETRY_FIRST: Duration = Duration::from_secs(1);
+const FETCH_RETRY_MAX: Duration = Duration::from_secs(60);
 const SYNC_BUDGET: Duration = Duration::from_secs(10);
 /// A Sync that asks a question waits up to this: under node-manager's 120 s
 /// limit per call, and over one sweep plus a slot's dispatch wait.
@@ -84,10 +97,6 @@ pub(crate) trait Hops: Send + Sync + 'static {
 
 /// Fetch from and report to the cluster API with node-ctl's bearer, and sync
 /// with `manager`.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "production enables no firewall delivery yet")
-)]
 pub(crate) struct ClusterAndManager {
     pub(crate) manager: NodeManagerGrpcClient,
 }
@@ -137,12 +146,60 @@ impl Hops for ClusterAndManager {
     }
 }
 
+/// Delivery as node-ctl runs it: off, or its task and the task's wake.
+pub(crate) struct Delivery(Option<(Wake, AbortOnDropHandle<()>)>);
+
+impl Delivery {
+    /// Started only on a worker with [`ENABLED_ENV`] on, which is read once here.
+    pub(crate) fn start(
+        env: &dyn Environment,
+        role: Option<NodeRole>,
+        manager: NodeManagerGrpcClient,
+    ) -> Self {
+        let (raw, delivers) = delivers(env, role);
+        tracing::info!(
+            setting = ENABLED_ENV,
+            raw = raw.as_deref().unwrap_or("<unset>"),
+            node_role = crate::node_role_label(role),
+            delivers,
+            "firewall rules delivery"
+        );
+        Self(delivers.then(|| spawn(ClusterAndManager { manager })))
+    }
+
+    pub(crate) fn wake(&self) -> Option<Wake> {
+        self.0.as_ref().map(|(wake, _)| wake.clone())
+    }
+
+    /// Resolves once the task has ended, which only a panic ends; never while
+    /// delivery is off.
+    pub(crate) async fn ended(&mut self) -> Result<(), JoinError> {
+        match &mut self.0 {
+            Some((_, task)) => task.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Stops the task and waits until it has, so no hop starts after this.
+    pub(crate) async fn stop(self) {
+        if let Some((_, task)) = self.0 {
+            task.abort();
+            let _stopped = task.await;
+        }
+    }
+}
+
+/// The setting's raw value, and whether a node-ctl with `role` delivers: only
+/// a worker's does, and an unset role is a worker's, as everywhere else.
+fn delivers(env: &dyn Environment, role: Option<NodeRole>) -> (Option<String>, bool) {
+    let raw = env.var(ENABLED_ENV).ok();
+    let worker = matches!(role, None | Some(NodeRole::Worker));
+    let delivers = worker && pplx_space_env_vars::env_flag(raw.as_deref(), false);
+    (raw, delivers)
+}
+
 /// Start the delivery task, which fetches once at start and stops when its
 /// handle drops; deliveries never overlap.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "production enables no firewall delivery yet")
-)]
 pub(crate) fn spawn(hops: impl Hops) -> (Wake, AbortOnDropHandle<()>) {
     let notify = Arc::new(Notify::new());
     let wake = Wake(notify.clone());
@@ -151,7 +208,15 @@ pub(crate) fn spawn(hops: impl Hops) -> (Wake, AbortOnDropHandle<()>) {
     let delivery = tokio::spawn(async move {
         loop {
             notify.notified().await;
-            deliver(&hops).await;
+            // A wake stays pending until a Fetch is answered.
+            let mut retry_in = FETCH_RETRY_FIRST;
+            while !deliver(&hops).await {
+                tokio::select! {
+                    () = tokio::time::sleep(retry_in) => {}
+                    () = notify.notified() => {}
+                }
+                retry_in = retry_in.saturating_mul(2).min(FETCH_RETRY_MAX);
+            }
         }
     });
     (wake, AbortOnDropHandle::new(delivery))
@@ -232,7 +297,8 @@ impl Question {
     }
 }
 
-async fn deliver(hops: &impl Hops) {
+/// One pass; false when its Fetch wasn't answered, so the pass didn't happen.
+async fn deliver(hops: &impl Hops) -> bool {
     let FetchFirewallRulesResponse {
         node_id,
         assignment,
@@ -241,13 +307,24 @@ async fn deliver(hops: &impl Hops) {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::warn!(%error, "firewall rules fetch failed");
-            return;
+            return false;
         }
         Err(_elapsed) => {
             tracing::warn!("firewall rules fetch timed out");
-            return;
+            return false;
         }
     };
+    sync_and_report(hops, node_id, assignment, pending_round).await;
+    true
+}
+
+/// Sync what a Fetch answered and report node-manager's answer to its round.
+async fn sync_and_report(
+    hops: &impl Hops,
+    node_id: String,
+    assignment: Option<FirewallRulesAssignment>,
+    pending_round: Option<FirewallRulesPendingRound>,
+) {
     // Asked only while the round leaves its answer at least an assignment's
     // budget, read once so the Sync gets the budget that admitted it.
     let question = pending_round.and_then(Question::of).and_then(|question| {

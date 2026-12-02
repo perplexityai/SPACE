@@ -159,6 +159,13 @@ bench's choices. `install.sh` passes your file to the `space-builder` release
 after `chart/values-builder.yaml`, so your `sandboxEviction` replaces that
 file's null and turns eviction on in the builder release's sandbox-manager too.
 
+node-ctl's firewall rule delivery is Kind-only for now.
+`templates/validate.yaml` refuses `space-node-ctl-local.firewallRules.enabled`
+(`SPACE_NODECTL_FIREWALL_RULES_ENABLED`) with any value but empty, `false`
+included, so node-ctl renders without the variable and delivery stays off. A
+delivery task that keeps panicking would restart node-ctl in a loop and
+interrupt its node-status publishing.
+
 Telemetry follows `global.observability` through the space-kind-telemetry
 helper. A chart's `telemetry.traceExporter: "off"` still vetoes its traces,
 which is how build-manager keeps them off. Producers get no identity from the

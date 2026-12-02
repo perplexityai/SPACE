@@ -178,6 +178,13 @@ rejects the Kind value itself.
 {{- if or (not $snap.endpoint) (eq (toString $snap.endpoint) "http://object-store:8333") -}}
 {{- $fail = append $fail "space-sandbox-manager-local.snapshots.endpoint is required (the Kind object store is not installed)" -}}
 {{- end -}}
+{{- /* Kind-only for now: a delivery task that keeps panicking would put
+       node-ctl in a restart loop, interrupting node-status publishing. Any
+       value the subchart would render, false included, is refused. */ -}}
+{{- $fw := (((index $v "space-node-ctl-local" | default dict).firewallRules | default dict).enabled) -}}
+{{- if and (not (kindIs "invalid" $fw)) (toString $fw) -}}
+{{- $fail = append $fail "space-node-ctl-local.firewallRules.enabled must be empty: firewall rule delivery is not enabled outside Kind yet" -}}
+{{- end -}}
 {{- end -}}
 
 {{- if $fail -}}

@@ -50,6 +50,13 @@ spec:
           env:
             {{- include "space-node-service.env.identity" . | nindent 12 }}
             {{- include "space-node-service.env.clusterApi" . | nindent 12 }}
+            {{- with .Values.firewallRules }}
+            {{- /* Rendered only when set, as space-internal-api-local's runtimeDesiredState is. */}}
+            {{- if and (not (kindIs "invalid" .enabled)) (not (empty (toString .enabled))) }}
+            - name: SPACE_NODECTL_FIREWALL_RULES_ENABLED
+              value: {{ .enabled | quote }}
+            {{- end }}
+            {{- end }}
           {{- include "space-node-service.probes" $ctx | nindent 10 }}
           volumeMounts:
             {{- include "space-node-service.mount.run" . | nindent 12 }}
