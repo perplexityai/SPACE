@@ -372,20 +372,17 @@ fn delete_precondition_uid(request: &KubeRequest) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
 }
 
-/// The sandbox's current suspend artifact, if any. Raw until the store's
-/// row read returns the marker's origin.
+/// The sandbox's current suspend artifact, if any: its current local
+/// artifact when the marker's origin is `suspend`.
 async fn suspend_artifact_id(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> Result<Option<Uuid>, BoxError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT current_local_artifact_id FROM sandboxes
-          WHERE id = $1 AND current_local_artifact_origin = 'suspend'"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten())
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .filter(|row| row.current_local_artifact_origin.as_deref() == Some("suspend"))
+        .and_then(|row| row.current_local_artifact_id)
+        .map(LocalArtifactId::as_uuid))
 }
 
 /// Mark `artifact` as the sandbox's current full suspend artifact: the
