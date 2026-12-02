@@ -374,10 +374,11 @@ impl OrphanInventory {
         roots: &[PathBuf; 6],
         nft: impl FnOnce() -> Result<NftInventory, Status>,
     ) -> Result<ListOrphanCandidatesResponse, Status> {
-        let mut scans = self
-            .0
-            .try_lock()
-            .map_err(|_| Status::resource_exhausted("orphan inventory is busy; retry"))?;
+        let mut scans = self.0.try_lock().map_err(|_| {
+            Status::resource_exhausted(
+                pplx_space_node_mgr_client::proto::ORPHAN_INVENTORY_BUSY_REFUSAL,
+            )
+        })?;
         scans.retain(|_, scan| scan.touched.elapsed() < CURSOR_IDLE_TTL);
         let diagnostic =
             request.page_token == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START;

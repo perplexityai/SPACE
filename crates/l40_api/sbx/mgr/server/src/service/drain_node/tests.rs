@@ -4806,25 +4806,42 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     // Another spelling of the owned row's id is another directory.
     let respelled_dir = format!("/space/cache/sandboxes/{}", id.to_uppercase());
     let respelled = respelled_dir.clone();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
-        .unary("ListOrphanCandidates", move |q: Q| {
-            match q.page_token.as_str() {
-                DIAGNOSTIC_ORPHAN_START => Ok(P {
-                    orphaned_cache_dirs: vec![
-                        format!("/space/cache/sandboxes/{owned}"),
-                        orphan_dir.clone(),
-                        respelled.clone(),
-                    ],
-                    next_page_token: "opaque-next".into(),
-                    ..P::default()
-                }),
-                "opaque-next" => Ok(P {
-                    complete: true,
-                    orphan_inventory_coverage: Some(valid_orphan_coverage()),
-                    orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
-                    ..P::default()
-                }),
-                _ => panic!("unexpected inventory request"),
+        .unary("ListOrphanCandidates", {
+            let tokens = std::sync::Arc::clone(&tokens);
+            move |q: Q| {
+                tokens.lock().unwrap().push(q.page_token.clone());
+                // The first ask of each page is refused with a retryable
+                // text, written as an old node-manager sends it: busy on the
+                // start page, capacity on the continuation.
+                let refusal = match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Some("orphan inventory is busy; retry"),
+                    2 => Some("node diagnostic capacity exhausted; retry"),
+                    _ => None,
+                };
+                if let Some(refusal) = refusal {
+                    return Err(Status::resource_exhausted(refusal));
+                }
+                match q.page_token.as_str() {
+                    DIAGNOSTIC_ORPHAN_START => Ok(P {
+                        orphaned_cache_dirs: vec![
+                            format!("/space/cache/sandboxes/{owned}"),
+                            orphan_dir.clone(),
+                            respelled.clone(),
+                        ],
+                        next_page_token: "opaque-next".into(),
+                        ..P::default()
+                    }),
+                    "opaque-next" => Ok(P {
+                        complete: true,
+                        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                        orphaned_processes: vec!["123:unknown".into(), format!("124:{owned}")],
+                        ..P::default()
+                    }),
+                    _ => panic!("unexpected inventory request"),
+                }
             }
         })
         .serve();
@@ -4900,7 +4917,15 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     assert_eq!(service.activation_seal.status(), seal);
     assert!(service.drain_actions.running().is_empty());
     assert!(service.active_state_transition_methods().is_empty());
-    assert_eq!(inventory.calls().len(), 2);
+    // A refused page is asked again with its own token.
+    assert_eq!(
+        *tokens.lock().unwrap(),
+        [DIAGNOSTIC_ORPHAN_START; 2]
+            .into_iter()
+            .chain(["opaque-next"; 2])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(inventory.calls().len(), 4);
     assert!(
         service
             .preview_drain_node(preview_request())
@@ -4910,7 +4935,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
             .full_evidence
             .is_none()
     );
-    assert_eq!(inventory.calls().len(), 2);
+    assert_eq!(inventory.calls().len(), 4);
 }
 
 #[tokio::test]
@@ -5023,24 +5048,66 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
 async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
     use pplx_space_node_mgr_client::proto::{
         DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesRequest as Q,
-        ListOrphanCandidatesResponse as P,
+        ListOrphanCandidatesResponse as P, NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+        ORPHAN_INVENTORY_BUSY_REFUSAL,
     };
-    for code in [
-        tonic::Code::ResourceExhausted,
-        tonic::Code::InvalidArgument,
-        tonic::Code::Unavailable,
-        tonic::Code::DeadlineExceeded,
+    use tonic::Code;
+    // Old node-managers send these bytes; renaming a constant can't change them.
+    assert_eq!(
+        NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+        "node diagnostic capacity exhausted; retry"
+    );
+    assert_eq!(
+        ORPHAN_INVENTORY_BUSY_REFUSAL,
+        "orphan inventory is busy; retry"
+    );
+    // What node-manager always answers, and what the preview then answers.
+    for (code, message, answered) in [
+        (
+            Code::ResourceExhausted,
+            "inventory refused",
+            Code::ResourceExhausted,
+        ),
+        // A full scan table isn't retryable.
+        (
+            Code::ResourceExhausted,
+            "orphan diagnostic capacity exhausted",
+            Code::ResourceExhausted,
+        ),
+        (
+            Code::InvalidArgument,
+            "inventory refused",
+            Code::InvalidArgument,
+        ),
+        (Code::Unavailable, "inventory refused", Code::Unavailable),
+        (
+            Code::DeadlineExceeded,
+            "never answers",
+            Code::DeadlineExceeded,
+        ),
+        // Retryable refusals are asked again only until the deadline.
+        (
+            Code::ResourceExhausted,
+            "orphan inventory is busy; retry",
+            Code::DeadlineExceeded,
+        ),
+        (
+            Code::ResourceExhausted,
+            "node diagnostic capacity exhausted; retry",
+            Code::DeadlineExceeded,
+        ),
     ] {
         let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
             .unary_async("ListOrphanCandidates", move |q: Q| async move {
                 assert_eq!(q.page_token, DIAGNOSTIC_ORPHAN_START);
-                if code == tonic::Code::DeadlineExceeded {
+                if code == Code::DeadlineExceeded {
                     std::future::pending::<()>().await;
                 }
-                Err::<P, _>(Status::new(code, "inventory refused"))
+                Err::<P, _>(Status::new(code, message))
             })
             .serve();
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let started = tokio::time::Instant::now();
         let error = service
             .preview_drain_node_with_work(
                 full_preview_request(),
@@ -5049,7 +5116,7 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.code(), code);
+        assert_eq!(error.code(), answered, "{message}");
         assert_eq!(
             error
                 .metadata()
@@ -5057,11 +5124,21 @@ async fn full_preview_rpc_failure_and_timeout_never_become_empty_receipts() {
                 .unwrap(),
             "orphan_inventory_incomplete"
         );
-        assert_eq!(
-            inventory.calls().len(),
-            1,
-            "diagnostic scans do not busy-retry"
-        );
+        if answered == Code::DeadlineExceeded {
+            // A refusal that lasts until the deadline is named, not a hang.
+            let expected = if code == Code::DeadlineExceeded {
+                "orphan inventory deadline exceeded".to_owned()
+            } else {
+                format!("orphan inventory deadline exceeded; node-manager last answered: {message}")
+            };
+            assert_eq!(error.message(), expected);
+            assert!(started.elapsed() >= ORPHAN_INVENTORY_DEADLINE);
+            assert!(started.elapsed() < ORPHAN_INVENTORY_DEADLINE + Duration::from_secs(1));
+        } else {
+            assert_eq!(error.message(), message);
+        }
+        let retried = code != answered;
+        assert_eq!(inventory.calls().len() > 1, retried, "{message}");
     }
 }
 

@@ -12,6 +12,14 @@
 pub mod proto {
     /// Nonempty start token rejected safely by servers predating diagnostic scans.
     pub const DIAGNOSTIC_ORPHAN_START: &str = "diagnostic-start-v1";
+    /// `ResourceExhausted` text of a node diagnostic refused before it ran,
+    /// when every diagnostic slot is taken; retryable. Old node-managers send
+    /// the same text.
+    pub const NODE_DIAGNOSTIC_CAPACITY_REFUSAL: &str = "node diagnostic capacity exhausted; retry";
+    /// `ResourceExhausted` text of an orphan inventory page refused while
+    /// another caller's page is served; retryable with the same token. Old
+    /// node-managers send the same text.
+    pub const ORPHAN_INVENTORY_BUSY_REFUSAL: &str = "orphan inventory is busy; retry";
     tonic::include_proto!("space.node.v1");
 }
 
