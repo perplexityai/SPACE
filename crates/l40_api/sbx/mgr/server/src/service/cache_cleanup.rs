@@ -244,33 +244,39 @@ pub(super) enum CacheMount<'a> {
     Unchecked,
 }
 
-/// One mount, as a mountinfo table names it: what a read of the cache
-/// compares before and after, so a mount that changed under the read is
-/// never taken for the one it listed.
+/// One mount, as a mountinfo table names it, with the device its mount
+/// point's own directory is on: what a read of the cache compares before
+/// and after, so a mount that changed under the read is never taken for the
+/// one it listed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct CacheMountIdentity {
     mount_id: u64,
     device: (u32, u32),
     root: String,
     mount_point: String,
+    /// `st_dev` of the mount point, which a btrfs mount reports per
+    /// subvolume rather than as the table's `major:minor`.
+    root_device: u64,
 }
 
 impl CacheMount<'_> {
     /// The btrfs mount holding `cache_dir`: the table's entry whose mount
     /// point is the longest prefix of `cache_dir`, the later one where two
     /// mount the same point, since it is on top. `None` unless the table
-    /// reads, that entry is btrfs, and its device is the one `cache_dir`
-    /// itself is on (a btrfs subvolume has a device of its own, so a cache
-    /// directory that is one fails too).
+    /// reads, that entry is btrfs, and `cache_dir` is on the device its mount
+    /// point is on. Btrfs gives every subvolume, the top-level one included,
+    /// an anonymous device of its own, so `st_dev` is never the table's
+    /// `major:minor`; equal to the mount point's, it says the cache directory
+    /// is in the mounted subvolume, not on another filesystem or in another
+    /// subvolume below it.
     pub(super) fn identity(self, cache_dir: &Path) -> Option<CacheMountIdentity> {
         match self {
             Self::Btrfs { table } => {
                 use std::os::unix::fs::MetadataExt as _;
-                let (identity, fstype) = holding_mount(&table()?, cache_dir)?;
+                let (mut identity, fstype) = holding_mount(&table()?, cache_dir)?;
                 let device = std::fs::metadata(cache_dir).ok()?.dev();
-                (fstype == "btrfs"
-                    && identity.device == (rustix::fs::major(device), rustix::fs::minor(device)))
-                    .then_some(identity)
+                identity.root_device = std::fs::metadata(&identity.mount_point).ok()?.dev();
+                (fstype == "btrfs" && device == identity.root_device).then_some(identity)
             }
             #[cfg(test)]
             Self::Unchecked => Some(CacheMountIdentity::default()),
@@ -324,6 +330,7 @@ fn holding_mount(table: &str, path: &Path) -> Option<(CacheMountIdentity, String
                 device,
                 root,
                 mount_point,
+                root_device: 0,
             };
             best = Some((depth, identity, fstype.to_owned()));
         }

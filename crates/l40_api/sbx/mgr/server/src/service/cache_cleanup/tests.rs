@@ -1032,3 +1032,50 @@ async fn abandoned_restore_cleanup_runs_only_on_a_kubernetes_managed_node() {
         );
     }
 }
+
+/// The cache's mount is the btrfs entry of the mount table holding the cache
+/// directory, and the directory is on the device its mount point is on. On
+/// btrfs that device is the subvolume's anonymous one, never the table's
+/// `major:minor`, so a mount whose table device differs from the
+/// directory's still holds it. A cache directory on another device than the
+/// listed mount point, a mount of another type, and a table naming no mount
+/// that holds it each hold nothing.
+#[test]
+fn a_cache_mount_is_a_btrfs_mount_whose_mount_point_shares_the_directorys_device() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let identity = |table: String, dir: &Path| {
+        let read = move || Some(table.clone());
+        CacheMount::Btrfs { table: &read }.identity(dir)
+    };
+    // What a live btrfs worker reports: a device for the mount that is not
+    // the directory's own.
+    let listed_device = format!(
+        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n\
+         41 22 0:9999 / {} rw shared:20 - btrfs /dev/loop0 rw\n",
+        scratch.path().display()
+    );
+    assert!(
+        identity(listed_device, &cache).is_some(),
+        "btrfs, its own device"
+    );
+    let other_type = format!(
+        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n\
+         41 22 0:9999 / {} rw shared:20 - ext4 /dev/loop0 rw\n",
+        scratch.path().display()
+    );
+    assert!(identity(other_type, &cache).is_none(), "not btrfs");
+    // `/proc` is another filesystem than `/` beneath a table that calls `/`
+    // btrfs: the directory isn't on the mount point's device.
+    let other_device = "22 1 259:1 / / rw shared:1 - btrfs /dev/root rw\n".to_owned();
+    assert!(
+        identity(other_device, Path::new("/proc/self")).is_none(),
+        "another device"
+    );
+    let none = format!(
+        "41 22 0:9999 / {} rw shared:20 - btrfs /dev/loop0 rw\n",
+        scratch.path().join("elsewhere").display()
+    );
+    assert!(identity(none, &cache).is_none(), "no mount holds it");
+}
