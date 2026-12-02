@@ -416,12 +416,13 @@ fn shares_descriptors(pid: u32, tid: u32) -> io::Result<bool> {
 /// frames enter, which the process's own namespace need not be. None while
 /// it is attached to no tap, or once its number names another file.
 fn tap_namespace(descriptor: &OwnedFd) -> io::Result<Option<NamespaceIdentity>> {
-    let status = rustix::fs::fstat(descriptor)?;
-    let device = (
-        rustix::fs::major(status.st_rdev),
-        rustix::fs::minor(status.st_rdev),
-    );
-    if status.st_mode & libc::S_IFMT != libc::S_IFCHR || device != TUN_DEVICE {
+    let status = rustix::fs::statx(
+        descriptor,
+        "",
+        rustix::fs::AtFlags::EMPTY_PATH | rustix::fs::AtFlags::STATX_DONT_SYNC,
+        rustix::fs::StatxFlags::TYPE,
+    )?;
+    if device_kind(&status, &[]) != Some(Device::Tun) {
         return Ok(None);
     }
     // SAFETY: TUNGETDEVNETNS takes no argument and returns a new descriptor

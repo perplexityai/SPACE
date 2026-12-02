@@ -447,9 +447,15 @@ fn a_running_vms_kernel_workers_leave_the_census_complete() {
     let tree = TestTree::create();
     let node = Node::new();
     let [vm, _sidecar] = launch(&node, &tree, SLOT_0);
-    // Before Linux 6.13, and its backports, the worker is a kernel thread of
-    // its own outside the tree, and the census must be complete all the same.
     vm.run_vcpu();
+    // From Linux 6.13, and its backports, the worker is a thread of the VMM;
+    // before, a kernel thread moved into the VMM's cgroup.
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", vm.pid())).unwrap();
+    let procs = std::fs::read_to_string(tree.0.join("sandbox-0/cgroup.procs")).unwrap();
+    assert!(
+        tasks.count() > 1 || procs.lines().count() > 1,
+        "running the vCPU started no worker"
+    );
     let census = node.census(node.host(&tree), SWEEP_BUDGET);
     assert_eq!(census.census.gaps, []);
 }
