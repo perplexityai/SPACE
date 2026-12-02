@@ -162,9 +162,19 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     }
     /// Test seam between an observation's last read and its final checks.
     fn observed(&self) {}
+    /// The cgroup tree every guest's processes join, used to find extras
+    /// when the host declares no namespace directory.
+    fn process_tree(&self) -> Option<&Path> {
+        None
+    }
+    /// Test seams around pinning each tree cgroup's processes: after its first
+    /// listing, and after the listing that confirms the pins.
+    fn tree_listed(&self, _cgroup: &Path) {}
+    fn tree_pinned(&self, _cgroup: &Path) {}
 }
 
 /// Declares no namespace directory: `/run/netns` also holds CNI-named ones.
+/// Nor, yet, the cgroup tree, so a live census still reads `Unowned`.
 struct Live;
 
 impl SlotHost for Live {

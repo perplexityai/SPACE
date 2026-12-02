@@ -119,6 +119,17 @@ pub fn require_network_namespace(_namespace: &std::fs::File) -> std::io::Result<
 
 impl ProcessHandle {
     /// Non-Linux hosts cannot duplicate another process's descriptors.
+    pub fn duplicate_descriptor(
+        &self,
+        _target: i32,
+    ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "descriptor duplication requires Linux pidfds",
+        ))
+    }
+
+    /// Non-Linux hosts cannot duplicate another process's descriptors.
     pub fn duplicate_listening_socket(
         &self,
         _address: SocketAddr,

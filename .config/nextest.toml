@@ -132,7 +132,9 @@ test-group = "state-render"
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
 #
 # Root to create network namespaces and nftables tables: the node-mgr firewall
-# installation tests and the external address read.
+# installation tests and the external address read. The firewall census tests
+# also create cgroups below their own and pin, inspect and duplicate the
+# descriptors of guest processes they fork (pidfd_getfd, CAP_SYS_PTRACE).
 #
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).
@@ -191,6 +193,11 @@ or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::tests::lin
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_delivery_applies_only_to_the_bound_namespace))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_delivery_applies_to_every_eligible_namespace))
 or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::reads_real_tables_and_leaves_drift_alone))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::the_tree_census_accounts_for_every_process_and_tap))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::a_running_vms_kernel_workers_leave_the_census_complete))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::processes_that_exit_or_reuse_a_pid_mid_scan_are_judged_as_themselves))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::no_launch_order_hides_an_attached_tap))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::an_unowned_or_unreadable_tree_or_the_deadline_leaves_the_census_incomplete))
 or (package(pplx-space-node-mgr) and test(=net::tests::external_address_is_the_shim_redirect_address))
 or (package(pplx-space-netns) and test(=tests::entering_its_own_namespace_as_root_succeeds))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_start_s_first_guest_traffic_meets_the_accepted_assignment))

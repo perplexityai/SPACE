@@ -148,6 +148,22 @@ impl ProcessHandle {
 }
 
 impl ProcessHandle {
+    /// Duplicate descriptor `target` of the pinned process, or None if it is
+    /// closed. The pidfd, not the PID, names the process, so a reused PID
+    /// fails instead of yielding another process's descriptor. Requires
+    /// ptrace access to the process.
+    pub fn duplicate_descriptor(&self, target: i32) -> std::io::Result<Option<OwnedFd>> {
+        match rustix::process::pidfd_getfd(
+            &self.pidfd,
+            target,
+            rustix::process::PidfdGetfdFlags::empty(),
+        ) {
+            Ok(descriptor) => Ok(Some(descriptor)),
+            Err(rustix::io::Errno::BADF) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Duplicate a listening socket from the pinned process, if it holds one
     /// in `network_namespace` that matches: bound to exactly `address`, in
     /// that address's family; a listening TCP socket if `tcp` is true, a UDP

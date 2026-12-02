@@ -1,12 +1,15 @@
 //! Reads what every slot's sandbox namespace enforces now against the accepted
 //! assignment, writing nothing to nft. The census pairs the pool's inventory
-//! with the directory the host declares only managed namespaces occupy; a host
-//! without one, as `/run/netns` is shared, reports that gap. A census carries
-//! at most [`MAX_CENSUS_GAPS`] gaps; beyond that it keeps the first ones in the
-//! order below and ends with one [`CensusGap::Truncated`], and is incomplete.
+//! with the directory the host declares only managed namespaces occupy or,
+//! failing that, with the processes in the cgroup tree it declares every
+//! guest joins (`processes`); a host with neither, as `/run/netns` is shared,
+//! reports that gap. A census carries at most [`MAX_CENSUS_GAPS`] gaps; beyond
+//! that it keeps the first ones in the order below and ends with one
+//! [`CensusGap::Truncated`], and is incomplete.
 //! A sweep starts no read past [`SWEEP_BUDGET`], and one read can take two nft
 //! probes, so it ends within about 70 s of its start; a slot left then is
-//! unread.
+//! unread. A tree cgroup reached past it is not examined, and its processes
+//! count as omitted extras.
 //! Each reading is revalidated after the last one while its namespace is still
 //! pinned, since a released namespace's inode is soon reused. A sweep so holds
 //! one descriptor per eligible slot until its final checks, at most
@@ -36,6 +39,7 @@ use crate::firewall::rules::{Nft, nft};
 use crate::net::MAX_IPV4_NETWORK_SLOTS;
 use crate::slot_pool::{NetworkPool, SlotRecord};
 
+mod processes;
 #[cfg(test)]
 mod tests;
 
@@ -60,12 +64,16 @@ pub(crate) const SWEEP_BUDGET: Duration = Duration::from_secs(60);
 
 /// Complete when every eligible record was read at its final lifecycle, its
 /// namespace pinned, still the one its entry names and listed, and every
-/// listed entry is some record's. Gaps come in this order: each eligible
-/// record's, by slot; the listing's failure; each extra entry, sorted by path.
-/// Past [`MAX_CENSUS_GAPS`], the rest are omitted and counted by a final
-/// `Truncated`, so the census is never complete then; only `Extra` gaps are
-/// ever omitted. A `Missing` gap's slot reads `NamespaceMissing`, and an
-/// `Unread` one's `Unconfirmed` or `NamespaceUnreadable`.
+/// listed entry is some record's. With a process tree instead of a directory,
+/// "listed" drops out, and every member of the tree must be accounted for
+/// instead: a complete census then says nothing about a namespace no member
+/// reaches. Gaps come in this order: each eligible record's, by slot; the
+/// listing's failure; each extra entry, sorted by path, or each extra member,
+/// by PID. Past [`MAX_CENSUS_GAPS`], the rest are omitted and counted by a
+/// final `Truncated`, as are members the sweep's deadline left unexamined, so
+/// the census is never complete then; only `Extra` gaps are ever omitted. A
+/// `Missing` gap's slot reads `NamespaceMissing`, and an `Unread` one's
+/// `Unconfirmed` or `NamespaceUnreadable`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Census {
     pub gaps: Vec<CensusGap>,
@@ -80,8 +88,10 @@ impl Census {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CensusGap {
     InventoryFailed,
-    /// The host names no directory only managed namespaces occupy.
+    /// The host names no directory only managed namespaces occupy, nor a
+    /// cgroup v2 tree every guest joins.
     Unowned,
+    /// The directory, or the tree or a live member of it, couldn't be read.
     ListingFailed,
     /// An eligible slot has no namespace.
     Missing {
@@ -93,7 +103,9 @@ pub enum CensusGap {
     Unread {
         slot_id: u32,
     },
-    /// A managed namespace no record accounts for. Its path stays local.
+    /// A managed namespace no record accounts for, or a tree member that is
+    /// or drives a tap outside its own sandbox's standing slot, or shares a
+    /// tap's namespace with another. Its path stays local.
     Extra {
         entry: PathBuf,
     },
@@ -129,6 +141,11 @@ impl Gaps {
         } else {
             self.omitted += 1;
         }
+    }
+
+    /// Counts `count` gaps no one listed, as past the bound.
+    fn omit(&mut self, count: u64) {
+        self.omitted += count;
     }
 
     fn finish(mut self) -> Vec<CensusGap> {
@@ -299,7 +316,7 @@ fn observe_blocking(
         });
     }
     host.observed();
-    let census = finalize(pool, host, &reached, &mut slots);
+    let census = finalize(pool, host, &reached, &mut slots, deadline);
     // Last, so readings of a superseded generation are never returned.
     runnable(assignments.current(), node_id, generation)?;
     Ok(FirewallObservation {
@@ -349,9 +366,13 @@ fn finalize(
     host: &dyn SlotHost,
     reached: &[Reached],
     slots: &mut Vec<SlotEvidence>,
+    deadline: Instant,
 ) -> Census {
     let now = pool.all_records().ok();
-    let listed = listing(host);
+    let others = match host.namespace_dir().is_none().then(|| host.process_tree()) {
+        Some(Some(tree)) => Others::Tree(tree),
+        _ => Others::Listed(listing(host)),
+    };
     let by_slot: HashMap<_, _> = now
         .iter()
         .flatten()
@@ -359,6 +380,9 @@ fn finalize(
         .collect();
     // Each reading still at its slot's lifecycle, and whether it stands.
     let mut readings = HashMap::with_capacity(reached.len());
+    // Each standing reading's namespace, pinned until the tree is judged, and
+    // the sandbox its slot holds.
+    let mut accepted = HashMap::new();
     for slot in reached {
         let slot_id = slot.record.info.slot;
         let same_record = by_slot
@@ -378,6 +402,10 @@ fn finalize(
         if same_record {
             readings.insert(slot_id, (slot.index, stands));
         }
+        let sandbox = slot.record.info.sandbox_id.as_str();
+        if let (true, false, Some((_, namespace))) = (stands, sandbox.is_empty(), &slot.pinned) {
+            accepted.insert(*namespace, sandbox);
+        }
     }
     let Some(now) = now else {
         return Census {
@@ -394,8 +422,10 @@ fn finalize(
         .iter()
         .map(|record| host.namespace_path(&record.info))
         .collect();
-    let listed_paths: Option<HashSet<&PathBuf>> =
-        listed.as_ref().ok().map(|listed| listed.iter().collect());
+    let listed_paths: Option<HashSet<&PathBuf>> = match &others {
+        Others::Listed(Ok(listed)) => Some(listed.iter().collect()),
+        _ => None,
+    };
     for (record, path) in now.iter().zip(&paths) {
         if !eligible(record.state, record.health, &record.info.sandbox_id) {
             continue;
@@ -419,19 +449,37 @@ fn finalize(
             account(slots, &mut entries, record, Unknown::Unconfirmed);
         }
     }
-    match listed {
-        Err(gap) => gaps.push(gap),
-        Ok(listed) => {
+    match others {
+        Others::Listed(Err(gap)) => gaps.push(gap),
+        Others::Listed(Ok(listed)) => {
             let paths: HashSet<_> = paths.iter().collect();
             let extra = listed.into_iter().filter(|entry| !paths.contains(entry));
             for entry in extra {
                 gaps.push(CensusGap::Extra { entry });
             }
         }
+        Others::Tree(tree) => match processes::scan(tree, &accepted, host, deadline) {
+            Err(gap) => gaps.push(gap),
+            Ok(scanned) => {
+                if scanned.unreadable {
+                    gaps.push(CensusGap::ListingFailed);
+                }
+                for entry in scanned.extras {
+                    gaps.push(CensusGap::Extra { entry });
+                }
+                gaps.omit(scanned.omitted);
+            }
+        },
     }
     Census {
         gaps: gaps.finish(),
     }
+}
+
+/// Where the census looks for what no record accounts for.
+enum Others<'a> {
+    Listed(Result<Vec<PathBuf>, CensusGap>),
+    Tree(&'a Path),
 }
 
 /// Makes `record`'s slot say why its gap is unknown, at its final lifecycle.
