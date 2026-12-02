@@ -249,7 +249,7 @@ pub async fn write_file(
         [path.as_str()],
         user.as_ref(),
         |key| attempt(key.clone()),
-        |request| mkdir_parent(&state, &sandbox, request),
+        |request| mkdir_parent(&state, &db, &sandbox, request),
         sandbox.id,
     )
     .await
@@ -307,7 +307,7 @@ pub async fn write_file_batch(
             paths.iter().map(String::as_str),
             user.as_ref(),
             |key| attempt(entries.clone(), key),
-            |request| mkdir_parent(&state, &sandbox, request),
+            |request| mkdir_parent(&state, &db, &sandbox, request),
             sandbox.id,
         )
         .await
@@ -558,13 +558,14 @@ async fn ensure_sandbox_owner(
 
 async fn mkdir_parent(
     state: &AppState,
+    db: &Db,
     sandbox: &Sandbox,
     request: SpacedMkdirRequest,
 ) -> Result<(), ControllerError> {
     state
         .sandbox_controller
         .spaced_mkdir(
-            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            db,
             sandbox,
             SandboxApiMetricIdentity::native("files_write_parents"),
             request,

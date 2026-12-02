@@ -959,7 +959,7 @@ async fn a_recheck_counts_a_twin_the_block_would_stop() -> TestResult {
         },
     )
     .await?;
-    let after = read_population_in_tx(&mut block, true).await?;
+    let after = read_population(&mut block, true).await?;
     assert!(
         AtRisk::of_block(&after, e0).is_empty(),
         "after the block is written the twin reads as unused"
