@@ -159,50 +159,80 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
     )
 }
 
-#[test]
-fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
-    let lifecycle = |action, rollback, wake_activity| SandboxLifecycleOperationPayload {
-        sandbox_id: SANDBOX,
-        action,
-        rollback,
-        wake_activity,
-    };
-    assert_payload_fixture(
-        "sandbox-lifecycle.json",
-        include_str!("fixtures/sandbox-lifecycle.json"),
-        &[
-            (
-                "delete",
-                lifecycle(SandboxLifecycleAction::Delete, None, None),
-            ),
-            (
-                "rollback",
-                lifecycle(
-                    SandboxLifecycleAction::Rollback,
-                    Some(RollbackSandboxRequest {
-                        snapshot_name: "before-upgrade".to_string(),
-                        auto_restart: true,
-                    }),
-                    None,
-                ),
-            ),
+/// The cases that pin `action`'s persisted label: the payloads the routes
+/// write for it, each with the rollback body and wake activity it carries.
+/// Every action is one a binary writes: the native `:action` route queues
+/// each except delete, which has its own route, and the admin
+/// `:force-<action>` route queues all of them. The `match` names every
+/// variant, so a new action fails to compile here until it has a case, and the
+/// test then fails until `fixtures/sandbox-lifecycle.json` has its payload.
+fn lifecycle_cases(
+    action: SandboxLifecycleAction,
+) -> Vec<(
+    &'static str,
+    Option<RollbackSandboxRequest>,
+    Option<ImplicitWakeActivity>,
+)> {
+    let plain = |case| vec![(case, None, None)];
+    match action {
+        SandboxLifecycleAction::Start => plain("start"),
+        SandboxLifecycleAction::Stop => plain("stop"),
+        SandboxLifecycleAction::Pause => plain("pause"),
+        SandboxLifecycleAction::Resume => plain("resume"),
+        SandboxLifecycleAction::Suspend => plain("suspend"),
+        SandboxLifecycleAction::Restore => plain("restore"),
+        SandboxLifecycleAction::Wake => vec![
             (
                 "implicit wake for a command",
-                lifecycle(
-                    SandboxLifecycleAction::Wake,
-                    None,
-                    Some(ImplicitWakeActivity::Command),
-                ),
+                None,
+                Some(ImplicitWakeActivity::Command),
             ),
             (
                 "implicit wake for access",
-                lifecycle(
-                    SandboxLifecycleAction::Wake,
-                    None,
-                    Some(ImplicitWakeActivity::Access),
-                ),
+                None,
+                Some(ImplicitWakeActivity::Access),
             ),
         ],
+        SandboxLifecycleAction::Kill => plain("kill"),
+        SandboxLifecycleAction::Checkpoint => plain("checkpoint"),
+        SandboxLifecycleAction::EnableSnapshots => plain("enable_snapshots"),
+        SandboxLifecycleAction::DisableSnapshots => plain("disable_snapshots"),
+        SandboxLifecycleAction::Rollback => vec![(
+            "rollback",
+            Some(RollbackSandboxRequest {
+                snapshot_name: "before-upgrade".to_string(),
+                auto_restart: true,
+            }),
+            None,
+        )],
+        SandboxLifecycleAction::Delete => plain("delete"),
+    }
+}
+
+#[test]
+fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
+    let cases: Vec<(&str, SandboxLifecycleOperationPayload)> = SandboxLifecycleAction::ALL
+        .iter()
+        .flat_map(|&action| {
+            lifecycle_cases(action)
+                .into_iter()
+                .map(move |(case, rollback, wake_activity)| {
+                    (
+                        case,
+                        SandboxLifecycleOperationPayload {
+                            sandbox_id: SANDBOX,
+                            action,
+                            rollback,
+                            wake_activity,
+                        },
+                    )
+                })
+        })
+        .collect();
+    assert_payload_fixture(
+        "sandbox-lifecycle.json",
+        include_str!("fixtures/sandbox-lifecycle.json"),
+        &cases,
         |case, got, want| {
             let SandboxLifecycleOperationPayload {
                 sandbox_id,
