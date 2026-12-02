@@ -113,12 +113,15 @@
 //!    node once a user wake would restore each of them elsewhere exactly as
 //!    on the node, retiring their executions on it
 //!    (`pplx_space_sandbox_store::drain_terminate::pin_repair`): the only
-//!    sandbox-row writes the loop makes. It runs batches for at most
-//!    `PIN_REPAIR_STEP_BUDGET` (3 s) per step, starts none once shutdown
-//!    began, and keeps how far the pass got in memory, so the next tick
-//!    resumes it on its own fresh, clean report. Once the pass reaches the
-//!    last row the node moves to `drained`; until then it stays `draining`,
-//!    its status a progress line. A pin the repair clears is not an
+//!    sandbox-row writes the loop makes. A pass takes the rows the node's
+//!    `target_node_id` names, in id order, then those its `active_node_id`
+//!    alone names, found by a capped read once per step outside any lock.
+//!    It runs batches for at most `PIN_REPAIR_STEP_BUDGET` (3 s) per step,
+//!    starts none once shutdown began, and keeps how far the pass got, a
+//!    cursor per phase, in memory, so the next tick resumes it on its own
+//!    fresh, clean report. Once the pass reaches the last row of both the
+//!    node moves to `drained`; until then it stays `draining`, its status a
+//!    progress line. A pin the repair clears is not an
 //!    evacuation: nothing is added to `evacuated_total`.
 //! 4. **Drained**: the cordon is converged, nothing else: no sandbox-row
 //!    or `drain_status` write, and the node isn't called. What the node
@@ -746,6 +749,24 @@ pub enum PinRepair {
     Contended,
 }
 
+/// Which rows one repair batch takes up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairWork<'a> {
+    /// The next ones of the target keyset after `after`.
+    Target { after: Option<SandboxId> },
+    /// These active-only ids, at most a batch of them, from a discovery.
+    Ids(&'a [SandboxId]),
+}
+
+/// What one active-only discovery found ([`DrainV2Sink::discover_active_pins`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivePins {
+    /// Up to the cap of ids, by id.
+    pub ids: Vec<SandboxId>,
+    /// More follow the last one: the discovery was cut at its cap.
+    pub overflow: bool,
+}
+
 /// What a committed repair batch released and held.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepairBatch {
@@ -756,8 +777,9 @@ pub struct RepairBatch {
     /// The last candidate the batch went through, where the next one
     /// resumes.
     pub last: Option<SandboxId>,
-    /// The batch found fewer candidates than it takes: the pass reached the
-    /// last row. Not that nothing names the node.
+    /// A target-keyset batch found fewer candidates than it takes: the
+    /// keyset reached its last row. Not that nothing names the node; always
+    /// false for a batch of ids.
     pub end: bool,
 }
 
@@ -949,9 +971,11 @@ pub trait DrainV2Sink: Send + Sync + 'static {
     /// under the node's row lock, re-check that the row is still the drain
     /// the tick listed (its phase, `generation`, Kubernetes UID and recorded
     /// instance), unfenced, holding the clean report the tick stored
-    /// (`reported_at`); then release, of up to 256 candidates after `after`,
-    /// the `suspended` rows that a user wake would restore elsewhere exactly
-    /// as on the node, retiring their executions on it
+    /// (`reported_at`); then release, of up to 256 rows `work` names (the
+    /// next ones of the target keyset after a cursor, or ids the active-only
+    /// discovery found, [`Self::discover_active_pins`]), the `suspended` rows
+    /// that a user wake would restore elsewhere exactly as on the node,
+    /// retiring their executions on it
     /// (`pplx_space_sandbox_store::drain_terminate::pin_repair`). `listed`
     /// maps each row the report lists evacuated to the full capture it
     /// listed. Writes no drain accounting.
@@ -961,8 +985,19 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         generation: u64,
         reported_at: i64,
         listed: &HashMap<SandboxId, Uuid>,
-        after: Option<SandboxId>,
+        work: RepairWork<'_>,
     ) -> impl std::future::Future<Output = Result<PinRepair, String>> + Send;
+    /// Up to `cap` ids of the `suspended` rows that name `node_id` by
+    /// `active_node_id` alone, after `after`, by id, and whether more follow:
+    /// an advisory read, outside any lock, that authorizes nothing; each id
+    /// still goes through a [`Self::repair_pins`] batch
+    /// (`pplx_space_sandbox_store::drain_terminate::pin_repair::active_only_candidates`).
+    fn discover_active_pins(
+        &self,
+        node_id: NodeId,
+        after: Option<SandboxId>,
+        cap: u32,
+    ) -> impl std::future::Future<Output = Result<ActivePins, String>> + Send;
     /// The terminate transaction, under the node's row lock: re-check the
     /// generation's unfenced `terminating` node, on the Kubernetes UID and
     /// recorded instance `node` was listed with, holding the clean report

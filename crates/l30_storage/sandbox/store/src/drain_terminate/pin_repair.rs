@@ -6,11 +6,15 @@
 //! after it locked the node's row and re-checked the drain under that lock
 //! (the caller's half). Here, a batch:
 //!
-//! 1. picks up to [`MAX_REPAIR_BATCH`] candidates after a keyset cursor
-//!    ([`pin_repair_candidates`]): `suspended` rows whose `target_node_id`
-//!    or `active_node_id` names the node, by id. Each branch reads one
-//!    node's index range, so a batch reads past the cursor only, not every
-//!    row the node holds;
+//! 1. takes up to [`MAX_REPAIR_BATCH`] candidates: either the next ones of
+//!    the target keyset ([`pin_repair_candidates`]: `suspended` rows whose
+//!    `target_node_id` names the node, by id, after a cursor, read from the
+//!    node's ordered `(target_node_id, id)` range, so a batch reads past the
+//!    cursor only), or ids the caller found with the active-only discovery
+//!    ([`active_only_candidates`]), a capped read it runs once per step,
+//!    outside any lock, of the `suspended` rows that name the node by
+//!    `active_node_id` alone. Rows naming it by both pointers are the
+//!    target keyset's;
 //! 2. locks them `FOR UPDATE`, by id ([`repair_pins`]), the lock a restore
 //!    claim takes, and in a later statement, which reads what committed
 //!    before each lock was granted, re-reads each row's facts;
@@ -59,18 +63,16 @@ use crate::restore_source::SuspendRestoreSnapshot;
 /// until it ends.
 pub const MAX_REPAIR_BATCH: u32 = 256;
 
-/// Up to `limit` (at most [`MAX_REPAIR_BATCH`]) candidates for `node_id`'s
-/// pin repair after `after` (none: from the start), by id: `suspended` rows
-/// whose `target_node_id` or `active_node_id` names the node. A read: it
-/// takes no lock. Fewer than `limit` means the keyset reached the end, not
-/// that nothing names the node.
+/// Up to `limit` (at most [`MAX_REPAIR_BATCH`]) candidates of `node_id`'s
+/// target keyset after `after` (none: from the start), by id: `suspended`
+/// rows whose `target_node_id` names the node. A read: it takes no lock.
+/// Fewer than `limit` means the keyset reached its end, not that nothing
+/// names the node.
 ///
 /// It first makes the rest of the caller's transaction plan each statement
-/// for its bound values (`plan_cache_mode = force_custom_plan`): the batch's
-/// statements read one node's index ranges only when planned for that node,
-/// and a generic plan of the candidates, which can't tell the draining
-/// node's handful of active rows from another node's thousands, walks the
-/// whole primary key instead. The caller must pass its open transaction.
+/// for its bound values (`plan_cache_mode = force_custom_plan`), so the read
+/// stays on the node's ordered index range. The caller must pass its open
+/// transaction.
 pub async fn pin_repair_candidates<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -80,11 +82,7 @@ pub async fn pin_repair_candidates<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "SELECT set_config('plan_cache_mode', 'force_custom_plan', TRUE)"
-    ))
-    .execute((&mut *tx).into_sqlx())
-    .await?;
+    plan_for_bound_values(&mut *tx).await?;
     let limit = i64::from(limit.min(MAX_REPAIR_BATCH));
     let after = after.map_or(Uuid::nil(), |after| after.as_uuid());
     Ok(sqlx::query_scalar(CANDIDATES)
@@ -95,25 +93,96 @@ where
         .await?)
 }
 
-/// `$1` = node id, `$2` = the cursor (exclusive), `$3` = limit. Each branch
-/// is one node's index range past the cursor
-/// (`idx_sandboxes_target_node_ordered`, `idx_sandboxes_active_node`), cut
-/// to the limit before the union.
+/// `$1` = node id, `$2` = the cursor (exclusive), `$3` = limit: the node's
+/// ordered `idx_sandboxes_target_node_ordered` range past the cursor.
 pub(super) const CANDIDATES: &str = sql!(
-    "SELECT id FROM (
-             (SELECT id FROM sandboxes
-               WHERE target_node_id = $1 AND id > $2 AND lifecycle = 'suspended'
-               ORDER BY id
-               LIMIT $3)
-             UNION
-             (SELECT id FROM sandboxes
-               WHERE active_node_id = $1 AND id > $2 AND lifecycle = 'suspended'
-               ORDER BY id
-               LIMIT $3)
-         ) candidate
-         ORDER BY id
-         LIMIT $3"
+    "SELECT id FROM sandboxes
+      WHERE target_node_id = $1 AND id > $2 AND lifecycle = 'suspended'
+      ORDER BY id
+      LIMIT $3"
 );
+
+/// The most active-only candidate ids one discovery returns: 16 bytes each,
+/// so at most 64 KiB per step. Above it, the discovery says so
+/// ([`ActiveDiscovery::overflow`]) and the caller resumes after the last id
+/// it went through in a later step: never absence, and never the fence.
+pub const MAX_ACTIVE_DISCOVERY: u32 = 4096;
+
+/// What one active-only discovery found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveDiscovery {
+    /// Up to the cap of ids, by id.
+    pub ids: Vec<SandboxId>,
+    /// More ids follow the last one: the discovery was cut at its cap.
+    pub overflow: bool,
+}
+
+/// Up to `cap` (at most [`MAX_ACTIVE_DISCOVERY`]) ids of `suspended` rows
+/// that name `node_id` by `active_node_id` and not by `target_node_id`,
+/// after `after` (none: from the start), by id, and whether more follow.
+/// Advisory: a read outside any lock, which authorizes nothing; each id goes
+/// through a batch that locks the node, re-checks the drain, locks the row
+/// and proves it ([`repair_pins`]).
+///
+/// The node's `active_node_id` entries (`idx_sandboxes_active_node`, keyed
+/// by node alone) are read once and the matching ids sorted, cut to the cap
+/// plus one: the read is fenced off as a materialized scan so the planner
+/// can't trade it for a walk of the primary key in id order. The caller
+/// passes a short transaction of its own, which this plans for its bound
+/// values and which takes no lock.
+pub async fn active_only_candidates<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    after: Option<SandboxId>,
+    cap: u32,
+) -> Result<ActiveDiscovery, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let cap = cap.clamp(1, MAX_ACTIVE_DISCOVERY);
+    let after = after.map_or(Uuid::nil(), |after| after.as_uuid());
+    plan_for_bound_values(&mut *tx).await?;
+    let mut ids: Vec<SandboxId> = sqlx::query_scalar(ACTIVE_ONLY)
+        .bind(node_id)
+        .bind(after)
+        .bind(i64::from(cap) + 1)
+        .fetch_all((&mut *tx).into_sqlx())
+        .await?;
+    let overflow = ids.len() > cap as usize;
+    ids.truncate(cap as usize);
+    Ok(ActiveDiscovery { ids, overflow })
+}
+
+/// `$1` = node id, `$2` = the cursor (exclusive), `$3` = limit: the node's
+/// `active_node_id` bucket read once, then the active-only suspended rows
+/// past the cursor sorted and cut.
+pub(super) const ACTIVE_ONLY: &str = sql!(
+    "WITH bucket AS MATERIALIZED (
+         SELECT id FROM sandboxes
+          WHERE active_node_id = $1
+            AND lifecycle = 'suspended'
+            AND target_node_id IS DISTINCT FROM $1
+            AND id > $2
+     )
+     SELECT id FROM bucket ORDER BY id LIMIT $3"
+);
+
+/// Make the rest of the caller's transaction plan each statement for its
+/// bound values (`plan_cache_mode = force_custom_plan`): the repair's reads
+/// stay on one node's index ranges only when planned for that node, and a
+/// generic plan, which can't tell the draining node's rows from another
+/// node's thousands, walks the whole primary key instead.
+async fn plan_for_bound_values<C>(tx: &mut C) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "SELECT set_config('plan_cache_mode', 'force_custom_plan', TRUE)"
+    ))
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
 
 /// What one batch did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -414,8 +483,9 @@ where
         .collect())
 }
 
-/// One batch of `node_id`'s pin repair over `candidates`
-/// ([`pin_repair_candidates`]), in the caller's transaction, which has
+/// One batch of `node_id`'s pin repair over `candidates` (the target
+/// keyset's, [`pin_repair_candidates`], or ids the active-only discovery
+/// found, [`active_only_candidates`]), in the caller's transaction, which has
 /// locked the node's row and re-checked its drain under that lock: lock the
 /// candidates by id, re-read their facts, release the rows [`decide`]
 /// proves, and retire their active executions on `k8s_node_name` (none: no
@@ -438,6 +508,7 @@ where
     if candidates.is_empty() {
         return Ok(PinRepairBatch::default());
     }
+    plan_for_bound_values(&mut *tx).await?;
     let ids: Vec<Uuid> = candidates.iter().map(|id| id.as_uuid()).collect();
     let locked: Vec<Uuid> = sqlx::query_scalar(LOCK)
         .bind(&ids)
