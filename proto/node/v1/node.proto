@@ -173,12 +173,12 @@ service NodeManager {
   // Deny inbound traffic to a guest port (remove from sandbox allowlist).
   rpc DenyPort(DenyPortRequest) returns (DenyPortResponse);
 
-  // Durably accept the node's firewall assignment, then apply it to one slot
-  // or to every eligible slot; or answer a verification round's question from
-  // an observation of every slot; or both, in that order. Acceptance and a
-  // single slot's dispatch are reported separately; neither is node-wide, and
-  // node-wide work leaves the dispatch unset. A node that can't sync answers
-  // FAILED_PRECONDITION after authorization.
+  // Durably accept the node's firewall assignment, then apply it to every
+  // eligible slot (one slot, in tests); or answer a verification round's
+  // question from an observation of every slot; or both, in that order.
+  // Acceptance and a single slot's dispatch are reported separately; neither
+  // is node-wide, and node-wide work leaves the dispatch unset. A node that
+  // can't sync answers FAILED_PRECONDITION after authorization.
   rpc SyncFirewallRules(SyncFirewallRulesRequest) returns (SyncFirewallRulesResponse);
 
   // ─── Node artifact store ─────────────────────────────────────────────
@@ -448,7 +448,8 @@ message FirewallRulesAssignment {
 
 // An assignment, a question or both; neither is INVALID_ARGUMENT.
 message SyncFirewallRulesRequest {
-  // Canonical node ID the request names, checked against this node's own.
+  // Canonical node ID the request names, checked against the one this node's
+  // first accepted assignment bound.
   string node_id = 1;
   FirewallRulesAssignment assignment = 2;
   // A manager that predates it ignores it, and refuses a request without an

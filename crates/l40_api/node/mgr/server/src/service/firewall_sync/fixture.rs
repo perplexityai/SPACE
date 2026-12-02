@@ -1,27 +1,32 @@
-//! The test binding of `SyncFirewallRules` to one node, assignment record and
-//! either one slot or every eligible slot. One tracked worker runs the latest
-//! accepted generation's pass; deliveries of a generation during its pass join
-//! it, one after it settles starts it again, and a newer generation supersedes
-//! older work. Each run lists its slots afresh and never redirects work to
-//! another occupant, and reads each slot before writing it, so a redelivery
-//! reapplies only to slots without a conclusive match. Per-slot results live in
-//! memory only; no node-wide receipt. A question about the accepted generation
-//! is answered from its round's one observation (`rounds`), after any
-//! assignment in the same request and its pass; a question about another is
-//! not.
+//! The binding of `SyncFirewallRules` to the node its first accepted
+//! assignment names, its assignment record and every eligible slot, or in
+//! tests one slot. One tracked worker runs the latest accepted generation's
+//! pass; deliveries of a generation during its pass join it, one after it
+//! settles starts it again, and a newer generation supersedes older work. Each
+//! run lists its slots afresh and never redirects work to another occupant,
+//! and reads each slot before writing it, so a redelivery reapplies only to
+//! slots without a conclusive match. Per-slot results live in memory only; no
+//! node-wide receipt, so a restart over a readable record runs its pass again.
+//! A question about the accepted generation is answered from its round's one
+//! observation (`rounds`), after any assignment in the same request and its
+//! pass; a question about another is not.
+//!
+//! The record binds the node: without one, the first accepted assignment
+//! binds the delivery's node ID, durably before it is acknowledged, and an
+//! assignment for any other node is refused after that. A record that can't
+//! be read leaves the store unavailable, refusing deliveries and launches
+//! until a delivery rereads it.
 //!
 //! An uncertain result, such as an inconclusive readback, a job that ended
 //! without a result or a store that can't confirm it, is only its slot's: the
 //! pass goes on, and the slot stays unproved until a redelivery reaches it. A
 //! store that stays unhealthy leaves every slot unproved.
 //!
-//! An `All` binding also gates each runtime launch (`start`). A start waits for
-//! the pass to settle, then applies the accepted assignment to its own slot and
-//! launches only on a conclusive match there. A refused, dropped or failed start
-//! affects nothing else.
-//!
-//! A production binding is expected to build on this worker behind a
-//! default-off switch. Nothing signals a slot created after its pass listed.
+//! A node-wide binding also gates each runtime launch (`start`). A start waits
+//! for the pass to settle, then applies the accepted assignment to its own slot
+//! and launches only on a conclusive match there. A refused, dropped or failed
+//! start affects nothing else. Nothing signals a slot created after its pass
+//! listed.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -37,7 +42,7 @@ use uuid::Uuid;
 
 use super::super::NodeManagerService;
 use crate::firewall::assignment::{
-    AcceptError, Acceptance, FirewallAssignments, IncomingAssignment, OpenError,
+    AcceptError, Acceptance, FirewallAssignments, IncomingAssignment,
 };
 use crate::firewall::rules::Nft;
 use crate::firewall::rules::verify::Verification;
@@ -49,8 +54,7 @@ use crate::proto::{
 };
 use crate::slot_pool::firewall_rules::{SlotHost, runnable};
 use crate::slot_pool::{
-    NamespaceIdentity, NetworkPool, NotRun, SlotFirewallReport, SlotFirewallRequest, SlotTarget,
-    Stale,
+    NamespaceIdentity, NetworkPool, SlotFirewallReport, SlotFirewallRequest, SlotTarget,
 };
 
 mod rounds;
@@ -59,22 +63,22 @@ mod tests;
 
 /// What the binding trusts instead of the wire.
 pub(crate) struct FirewallSyncFixture {
-    pub node_id: NodeId,
     pub slots: BoundSlots,
     pub assignment_path: PathBuf,
     /// `NetworkPool::apply_firewall_rules_with`'s namespace and nft seams.
     pub host: Arc<dyn SlotHost>,
     pub nft: Arc<Nft<'static>>,
     /// How long a `One` delivery waits for its dispatch, a round's census
-    /// for its generation's pass, and a gated `All` start for the pass to
-    /// settle.
+    /// for its generation's pass, and a gated `All` start for an acceptance
+    /// and the pass, together.
     pub wait: Duration,
-    /// The epoch the round opener stamped, trusted while this process lives.
+    /// The epoch the round opener stamped.
     pub manager_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BoundSlots {
+    #[cfg(test)]
     One(u32),
     /// Every slot the slot apply would take when a run of the pass lists. A
     /// ready slot rebuilt in place keeps its generation, so it is still the target.
@@ -108,6 +112,7 @@ pub(crate) struct FirewallSync {
 
 /// The latest generation armed, and how far its pass got.
 struct Wanted {
+    node_id: NodeId,
     generation: u64,
     claimed: bool,
     /// Unset until listed; `Err` if the pool's inventory could not be read.
@@ -133,13 +138,20 @@ impl Wanted {
 }
 
 impl NodeManagerService {
-    /// Opens the binding's one assignment store and starts its worker. Tests
-    /// hold no service mutex; the store's path is theirs alone.
-    pub(crate) fn with_firewall_sync(
-        mut self,
-        fixture: FirewallSyncFixture,
-    ) -> Result<Self, OpenError> {
-        let assignments = Arc::new(FirewallAssignments::open(&fixture.assignment_path)?);
+    /// Opens the binding's one assignment store and starts its worker. Call
+    /// it only while holding the service mutex; tests hold none, and the
+    /// store's path is theirs alone.
+    pub(crate) fn with_firewall_sync(mut self, fixture: FirewallSyncFixture) -> Self {
+        let path = &fixture.assignment_path;
+        let assignments = FirewallAssignments::open(path).unwrap_or_else(|error| {
+            tracing::error!(
+                path = %path.display(),
+                %error,
+                "firewall assignment record unreadable; refusing deliveries and launches"
+            );
+            FirewallAssignments::unavailable(path)
+        });
+        let assignments = Arc::new(assignments);
         let sync = Arc::new(FirewallSync {
             fixture,
             assignments,
@@ -149,10 +161,11 @@ impl NodeManagerService {
             sweeps: tokio::sync::Mutex::new(()),
             order: Arc::default(),
         });
+        sync.arm_recorded();
         self.device_op_tasks
             .spawn(sync.clone().work(self.pool.clone()));
         self.firewall_sync = Some(sync);
-        Ok(self)
+        self
     }
 }
 
@@ -173,7 +186,7 @@ impl FirewallSync {
         let node_id = NodeId::from_uuid(canonical_uuid("node_id", &request.node_id)?);
         // Decoded and checked before anything is written.
         let question = request.question.map(question).transpose()?;
-        if question.is_some() && node_id != self.fixture.node_id {
+        if question.is_some() && self.bound().is_some_and(|bound| bound != node_id) {
             return Err(Status::failed_precondition(
                 "the question names another node",
             ));
@@ -234,10 +247,7 @@ impl FirewallSync {
                     })?;
                     // Starts apply the record now, so existing slots must not
                     // wait for a delivery that may yet be refused.
-                    if let Ok(Some(recovered)) = sync.assignments.current() {
-                        sync.wanted
-                            .send_if_modified(|wanted| arm(wanted, recovered.generation));
-                    }
+                    sync.arm_recorded();
                 }
                 let incoming = IncomingAssignment {
                     node_id,
@@ -247,11 +257,11 @@ impl FirewallSync {
                 };
                 let acceptance = sync
                     .assignments
-                    .accept(sync.fixture.node_id, incoming)
+                    .accept(node_id, incoming)
                     .map_err(accept_status)?;
                 // In the same job, so a cancelled caller can't strand a durable acceptance.
                 sync.wanted
-                    .send_if_modified(|wanted| arm(wanted, generation));
+                    .send_if_modified(|wanted| arm(wanted, node_id, generation));
                 Ok(acceptance)
             })
             .await?;
@@ -264,6 +274,7 @@ impl FirewallSync {
             acceptance: acceptance.into(),
             // A reply describes one slot at most, never the node.
             dispatch: match self.fixture.slots {
+                #[cfg(test)]
                 BoundSlots::One(_) => Some(self.settled(generation).await),
                 BoundSlots::All => None,
             },
@@ -281,16 +292,20 @@ impl FirewallSync {
         namespace: &Path,
         launch: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
+        #[cfg(test)]
         if !matches!(self.fixture.slots, BoundSlots::All) {
             return launch.await;
         }
-        let _order = self.order.read().await;
         let refused = |why: String| Status::failed_precondition(format!("firewall check: {why}"));
+        let deadline = tokio::time::Instant::now() + self.fixture.wait;
+        let Ok(_order) = tokio::time::timeout_at(deadline, self.order.read()).await else {
+            return Err(refused("an acceptance is still running".into()));
+        };
         if self.ended.is_cancelled() {
             return Err(refused("the binding ended".into()));
         }
-        // Only a delivery arms a pass, so once this one settles the worker
-        // stays off the slot until `_order` drops.
+        // After startup only a delivery arms a pass, so once this one settles
+        // the worker stays off the slot until `_order` drops.
         let mut wanted = self.wanted.subscribe();
         let idle = wanted.wait_for(|wanted| {
             wanted
@@ -298,7 +313,7 @@ impl FirewallSync {
                 .is_none_or(|wanted| wanted.claimed && wanted.settled())
         });
         tokio::select! {
-            idle = tokio::time::timeout(self.fixture.wait, idle) => {
+            idle = tokio::time::timeout_at(deadline, idle) => {
                 if idle.is_err() {
                     return Err(refused("the node-wide pass is still running".into()));
                 }
@@ -311,7 +326,7 @@ impl FirewallSync {
             Err(error) => return Err(refused(error.to_string())),
         };
         let request = SlotFirewallRequest {
-            node_id: self.fixture.node_id,
+            node_id: accepted.node_id,
             generation: accepted.generation,
             slot_id: lease.slot,
             expected: Some(SlotTarget {
@@ -362,6 +377,7 @@ impl FirewallSync {
 
     /// The one slot's dispatch for `generation` once settled, or as of the end
     /// of the wait.
+    #[cfg(test)]
     async fn settled(&self, generation: u64) -> FirewallSlotDispatch {
         self.settle(generation).await;
         let reply = |outcome: Outcome, detail: &str| FirewallSlotDispatch {
@@ -386,7 +402,7 @@ impl FirewallSync {
         let _ended = self.ended.clone().drop_guard();
         let mut changed = self.wanted.subscribe();
         loop {
-            let Some(generation) = self.claim() else {
+            let Some((node_id, generation)) = self.claim() else {
                 tokio::select! {
                     biased;
                     () = pool.shutdown_token.cancelled() => return,
@@ -400,7 +416,7 @@ impl FirewallSync {
                 Left::Unlisted => {
                     let pass = self.list(&pool).await;
                     if let Err(error) = &pass {
-                        tracing::warn!(generation, %error, "fixture firewall slot inventory failed");
+                        tracing::warn!(generation, %error, "firewall slot inventory failed");
                     }
                     self.update(generation, |wanted| wanted.pass = Some(pass));
                     match self.left(generation) {
@@ -413,7 +429,7 @@ impl FirewallSync {
             // results are dropped.
             for (index, slot_id, expected) in work {
                 let request = SlotFirewallRequest {
-                    node_id: self.fixture.node_id,
+                    node_id,
                     generation,
                     slot_id,
                     expected,
@@ -429,7 +445,7 @@ impl FirewallSync {
                     slot_id,
                     outcome = ?done.outcome(),
                     detail = done.detail,
-                    "fixture firewall slot dispatch finished"
+                    "firewall slot dispatch finished"
                 );
                 self.update(generation, |wanted| {
                     if let Some(Ok(items)) = &mut wanted.pass
@@ -445,7 +461,8 @@ impl FirewallSync {
     /// The run's slots: the bound one at whatever occupies it when reached, or
     /// every eligible one at the incarnation read.
     async fn list(&self, pool: &Arc<NetworkPool>) -> Result<Vec<Item>, String> {
-        let found = match self.fixture.slots {
+        let found: Vec<(u32, Option<SlotTarget>)> = match self.fixture.slots {
+            #[cfg(test)]
             BoundSlots::One(slot_id) => vec![(slot_id, None)],
             BoundSlots::All => {
                 let reader = pool.clone();
@@ -491,6 +508,20 @@ impl FirewallSync {
         }
     }
 
+    /// Arms the record's pass, if it can be read.
+    fn arm_recorded(&self) {
+        if let Ok(Some(recorded)) = self.assignments.current() {
+            self.wanted
+                .send_if_modified(|wanted| arm(wanted, recorded.node_id, recorded.generation));
+        }
+    }
+
+    /// The node the record binds, if it can be read.
+    fn bound(&self) -> Option<NodeId> {
+        let accepted = self.assignments.current().ok().flatten()?;
+        Some(accepted.node_id)
+    }
+
     fn update(&self, generation: u64, edit: impl FnOnce(&mut Wanted)) {
         self.wanted.send_if_modified(|wanted| match wanted {
             Some(wanted) if wanted.generation == generation => {
@@ -501,13 +532,13 @@ impl FirewallSync {
         });
     }
 
-    /// Marks the pending generation claimed and returns it.
-    fn claim(&self) -> Option<u64> {
+    /// Marks the pending generation claimed and returns it with its node.
+    fn claim(&self) -> Option<(NodeId, u64)> {
         let mut claimed = None;
         self.wanted.send_if_modified(|wanted| match wanted {
             Some(wanted) if !wanted.claimed => {
                 wanted.claimed = true;
-                claimed = Some(wanted.generation);
+                claimed = Some((wanted.node_id, wanted.generation));
                 true
             }
             _ => false,
@@ -518,7 +549,7 @@ impl FirewallSync {
 
 /// Arms `generation` unless a newer one is armed. A delivery during a pass
 /// joins it; one after the pass settles lists again.
-fn arm(wanted: &mut Option<Wanted>, generation: u64) -> bool {
+fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
     match wanted {
         Some(armed) if armed.generation > generation => false,
         Some(armed) if armed.generation == generation => {
@@ -531,6 +562,7 @@ fn arm(wanted: &mut Option<Wanted>, generation: u64) -> bool {
         }
         _ => {
             *wanted = Some(Wanted {
+                node_id,
                 generation,
                 claimed: false,
                 pass: None,

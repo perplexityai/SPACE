@@ -199,3 +199,10 @@ def test_mode_off_needs_no_telemetry_identity() -> None:
     assert _render("space", values).returncode == 0
     values["global"]["observability"]["mode"] = "datadog"
     _assert_refused("space", values, "global.observability.environment")
+
+
+@pytest.mark.parametrize("value", ["true", False, None], ids=["true", "false", "null"])
+def test_firewall_rules_sync_switch_is_refused(value: object) -> None:
+    # False and null still render the variable, so only empty is accepted.
+    values = _with(("space-node-manager-local", "firewallRulesSyncEnabled"), value)
+    _assert_refused("space", values, "space-node-manager-local.firewallRulesSyncEnabled")

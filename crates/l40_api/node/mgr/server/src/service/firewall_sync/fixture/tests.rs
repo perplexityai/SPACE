@@ -20,7 +20,8 @@ use crate::slot_pool::firewall_rules::tests::{
     poison, set_slot,
 };
 use crate::slot_pool::{
-    NamespaceIdentity, NetworkPoolConfig, SlotFirewallAttempt, SlotState, SlotStoreError,
+    NamespaceIdentity, NetworkPoolConfig, NotRun, SlotFirewallAttempt, SlotState, SlotStoreError,
+    Stale,
 };
 
 mod delivery;
@@ -32,7 +33,7 @@ const SLOT: u32 = 1;
 /// Within `BOUND`, so a reply always comes before the test gives up.
 const WAIT: Duration = Duration::from_secs(5);
 /// The binding's agreed manager epoch.
-const EPOCH: u64 = 1;
+const EPOCH: u64 = pplx_space_firewall_rules_model::MILESTONE_ONE_MANAGER_EPOCH;
 
 struct Bound {
     _dir: TempDir,
@@ -50,13 +51,15 @@ impl Bound {
     }
 }
 
-/// Two leased slots, `SLOT` bound, and `accepted` already in the record.
+/// Two leased slots, `SLOT` bound, and `accepted` already in the record and
+/// its startup pass settled.
 async fn bind(fault: Option<Fault>, accepted: Option<u64>, wait: Duration) -> Bound {
     let leased = [SlotState::Leased; 2];
     bind_slots(BoundSlots::One(SLOT), fault, accepted, wait, &leased).await
 }
 
-/// A healthy slot in each of `states`, each with its own namespace.
+/// A healthy slot in each of `states`, each with its own namespace, and
+/// `accepted`'s startup pass settled.
 async fn bind_slots(
     slots: BoundSlots,
     fault: Option<Fault>,
@@ -87,18 +90,10 @@ async fn bind_slots(
         namespaces.push(host.name(slot, kind));
         set_slot(&service.pool, slot, *state, 1);
     }
-    let nft = fake_nft(&host);
-    let service = service
-        .with_firewall_sync(FirewallSyncFixture {
-            node_id: NODE,
-            slots,
-            assignment_path: path.clone(),
-            host: host.clone(),
-            nft,
-            wait,
-            manager_epoch: EPOCH,
-        })
-        .unwrap();
+    let service = rebind(service, slots, &path, &host, wait);
+    if accepted.is_some() {
+        settled(&service).await;
+    }
     Bound {
         _dir: dir,
         path,
@@ -106,6 +101,24 @@ async fn bind_slots(
         namespaces,
         service,
     }
+}
+
+/// `service` bound to the record at `path` through `host`.
+fn rebind(
+    service: NodeManagerService,
+    slots: BoundSlots,
+    path: &Path,
+    host: &Arc<FakeHost>,
+    wait: Duration,
+) -> NodeManagerService {
+    service.with_firewall_sync(FirewallSyncFixture {
+        slots,
+        assignment_path: path.to_owned(),
+        host: host.clone(),
+        nft: fake_nft(host),
+        wait,
+        manager_epoch: EPOCH,
+    })
 }
 
 fn incoming(generation: u64, document: &str) -> IncomingAssignment<'_> {
@@ -187,6 +200,18 @@ async fn armed(service: &NodeManagerService, generation: u64) {
         .unwrap();
 }
 
+/// Waits until the armed pass, if any, has settled.
+async fn settled(service: &NodeManagerService) {
+    let sync = service.firewall_sync.clone().unwrap();
+    let mut wanted = sync.wanted.subscribe();
+    let idle = |wanted: &Option<Wanted>| {
+        wanted
+            .as_ref()
+            .is_none_or(|wanted| wanted.claimed && wanted.settled())
+    };
+    bounded(wanted.wait_for(idle)).await.unwrap();
+}
+
 fn nothing_armed(service: &NodeManagerService) -> bool {
     let sync = service.firewall_sync.clone().unwrap();
     sync.wanted.borrow().is_none()
@@ -242,8 +267,37 @@ async fn only_node_ctl_reaches_the_binding() {
     assert_eq!(bound.host.calls(), []);
 }
 
+// Catches a binding on by default or for an unrecognized value, or one that
+// binds fewer than every slot, keeps its record elsewhere, answers under
+// another epoch or waits another time.
+#[test]
+fn only_a_truthy_setting_binds_the_node() {
+    use pplx_space_host_layout::paths::NODE_MANAGER_FIREWALL_ASSIGNMENT_FILE as RECORD;
+
+    use super::super::LAUNCH_WAIT;
+    for (raw, binds) in [
+        (None, false),
+        (Some("false"), false),
+        (Some("maybe"), false),
+        (Some("true"), true),
+    ] {
+        let bound = super::super::binding(raw).map(|binding| {
+            let all = matches!(binding.slots, BoundSlots::All);
+            (
+                all,
+                binding.assignment_path,
+                binding.manager_epoch,
+                binding.wait,
+            )
+        });
+        let production = (true, PathBuf::from(RECORD), EPOCH, LAUNCH_WAIT);
+        assert_eq!(bound, binds.then_some(production), "{raw:?}");
+    }
+}
+
 // Catches an invalid, foreign, stale, conflicting or unwritten delivery
-// written or applied, or a malformed question let its assignment through.
+// written or applied, a malformed question let its assignment through, or a
+// node other than the first accepted one's admitted, before or after a restart.
 #[tokio::test]
 async fn refused_deliveries_neither_write_nor_apply() {
     let bound = bind(None, None, WAIT).await;
@@ -271,16 +325,10 @@ async fn refused_deliveries_neither_write_nor_apply() {
         question: ask(i64::MAX.cast_unsigned() + 1, 12),
         ..delivery(12)
     };
-    let foreign_question = SyncFirewallRulesRequest {
-        node_id: Uuid::from_u128(2).to_string(),
-        assignment: None,
-        question: ask(7, 12),
-    };
     let refused = [
         (missing, Code::InvalidArgument),
         (malformed, Code::InvalidArgument),
         (unstored_round, Code::InvalidArgument),
-        (foreign_question, Code::FailedPrecondition),
         (
             node(NODE.as_uuid().simple().to_string()),
             Code::InvalidArgument,
@@ -293,10 +341,6 @@ async fn refused_deliveries_neither_write_nor_apply() {
             assignment(|a| a.revision = "{}".into()),
             Code::InvalidArgument,
         ),
-        (
-            node(Uuid::from_u128(2).to_string()),
-            Code::FailedPrecondition,
-        ),
     ];
     for (body, code) in refused {
         let error = sync(&bound.service, body.clone()).await.unwrap_err();
@@ -308,23 +352,77 @@ async fn refused_deliveries_neither_write_nor_apply() {
         "a refused delivery was dispatched"
     );
 
+    // The first accepted assignment binds its node.
     sync(&bound.service, delivery(12)).await.unwrap();
     let record = std::fs::read(&bound.path).unwrap();
     let conflicting = assignment(|a| a.revision = document(13));
+    let other = || Uuid::from_u128(2).to_string();
+    let foreign_question = SyncFirewallRulesRequest {
+        node_id: other(),
+        assignment: None,
+        question: ask(7, 12),
+    };
+    let foreign = |generation| SyncFirewallRulesRequest {
+        node_id: other(),
+        ..delivery(generation)
+    };
     for (body, code) in [
         (delivery(11), Code::Aborted),
         (conflicting, Code::FailedPrecondition),
+        (foreign(13), Code::FailedPrecondition),
+        (foreign_question, Code::FailedPrecondition),
     ] {
         assert_eq!(sync(&bound.service, body).await.unwrap_err().code(), code);
     }
     assert_eq!(std::fs::read(&bound.path).unwrap(), record);
     assert_eq!(bound.host.installs().len(), 1);
 
+    // A restart over the same record keeps the binding.
+    let restarted = rebind(
+        service_for_unit_tests().await,
+        BoundSlots::One(SLOT),
+        &bound.path,
+        &bound.host,
+        WAIT,
+    );
+    let refused = sync(&restarted, foreign(13)).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(std::fs::read(&bound.path).unwrap(), record);
+    let committed = FirewallAssignmentAcceptance::Committed;
+    assert_eq!(reply(sync(&restarted, delivery(13)).await).1, committed);
+
     let unwritable = bind(None, None, WAIT).await;
     std::fs::remove_dir(unwritable.path.parent().unwrap()).unwrap();
     let error = sync(&unwritable.service, delivery(12)).await.unwrap_err();
     assert_eq!(error.code(), Code::Unavailable, "{error}");
     assert!(nothing_armed(&unwritable.service));
+}
+
+// Catches a record that can't be read, as a newer format after a rollback,
+// failing the binding open, or one a later delivery doesn't read again.
+#[tokio::test]
+async fn an_unreadable_record_refuses_deliveries_until_reread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.json");
+    std::fs::write(&path, br#"{"format_version":2}"#).unwrap();
+    let (slots, host) = (BoundSlots::One(SLOT), FakeHost::new(None));
+    let service = rebind(service_for_unit_tests().await, slots, &path, &host, WAIT);
+    let refused = sync(&service, delivery(12)).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Internal, "{refused}");
+    std::fs::remove_file(&path).unwrap();
+    let accepted = sync(&service, delivery(12)).await.unwrap();
+    assert_eq!(accepted.accepted_generation, Some(12));
+}
+
+// Catches a restart that leaves the bound slot on older rules until a
+// delivery: per-slot results die with the process, so the record's pass runs
+// again.
+#[tokio::test]
+async fn a_restart_over_a_readable_record_runs_its_pass() {
+    let bound = bind(None, Some(12), WAIT).await;
+    let tables = bound.host.tables.lock().unwrap().clone();
+    assert_eq!(tables.get(&bound.namespace()), Some(&installed(12)));
+    assert_eq!(bound.host.installs(), [bound.namespace()]);
 }
 
 // Catches an apply before the record is durable, one to a slot other than the
@@ -391,8 +489,11 @@ async fn deliveries_of_a_generation_share_its_one_attempt() {
 // attempted, or one not retried on redelivery.
 #[tokio::test]
 async fn a_busy_slot_runs_nothing_until_redelivery() {
-    // Accepted by an earlier owner, so every delivery here is a replay.
+    // Accepted by an earlier owner, so every delivery here is a replay. Its
+    // startup pass applied it, so take the slot off it for the retry to repair.
     let bound = bind(None, Some(12), WAIT).await;
+    bound.host.tables.lock().unwrap().remove(&bound.namespace());
+    let calls = bound.host.calls();
     let held = busy(&bound.service.pool, SLOT);
     let refused = sync(&bound.service, delivery(12)).await.unwrap();
     assert_eq!(refused.acceptance(), FirewallAssignmentAcceptance::Replayed);
@@ -402,7 +503,7 @@ async fn a_busy_slot_runs_nothing_until_redelivery() {
         dispatch.detail.contains("owned by other work"),
         "{dispatch:?}"
     );
-    assert_eq!(bound.host.calls(), []);
+    assert_eq!(bound.host.calls(), calls);
 
     drop(held);
     let retried = reply(sync(&bound.service, delivery(12)).await);
@@ -410,7 +511,7 @@ async fn a_busy_slot_runs_nothing_until_redelivery() {
         retried,
         (12, FirewallAssignmentAcceptance::Replayed, Outcome::Matched)
     );
-    assert_eq!(bound.host.installs(), [bound.namespace()]);
+    assert_eq!(bound.host.installs(), [bound.namespace(); 2]);
 }
 
 fn attempted(readback: Verification, current: Result<(), Stale>) -> SlotFirewallReport {

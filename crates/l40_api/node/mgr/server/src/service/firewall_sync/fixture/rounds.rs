@@ -22,7 +22,7 @@ use crate::proto::{
 use crate::slot_pool::firewall_rules::observe::{
     CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
 };
-use crate::slot_pool::{FirewallObservation, NetworkPool, SlotTarget};
+use crate::slot_pool::{FirewallObservation, NetworkPool, NotRunnable, SlotTarget};
 
 /// Rounds kept for replay.
 const RETAINED: usize = 8;
@@ -221,17 +221,23 @@ impl FirewallSync {
             let applying = move |slot_id: u32, target: &SlotTarget| {
                 pending.applying(generation, slot_id, target)
             };
-            let request = (sync.fixture.node_id, generation);
-            let answer = reader
-                .observe_firewall_rules_with(
-                    &sync.assignments,
-                    request,
-                    host,
-                    nft,
-                    applying,
-                    SWEEP_BUDGET,
-                )
-                .await;
+            // The record names the node.
+            let answer = match sync.assignments.current() {
+                Ok(Some(accepted)) => {
+                    reader
+                        .observe_firewall_rules_with(
+                            &sync.assignments,
+                            (accepted.node_id, generation),
+                            host,
+                            nft,
+                            applying,
+                            SWEEP_BUDGET,
+                        )
+                        .await
+                }
+                Ok(None) => Err(Refusal::Assignment(NotRunnable::NoAssignment)),
+                Err(unavailable) => Err(Refusal::Assignment(unavailable.into())),
+            };
             // Released before the answer, so its callers see the watermark it leaves.
             sweeping.observed = answer.is_ok();
             drop(sweeping);
@@ -254,6 +260,7 @@ impl FirewallSync {
         match &wanted.pass {
             // Not listed yet: an `All` pass takes every eligible slot.
             None => match self.fixture.slots {
+                #[cfg(test)]
                 BoundSlots::One(bound) => bound == slot_id,
                 BoundSlots::All => true,
             },

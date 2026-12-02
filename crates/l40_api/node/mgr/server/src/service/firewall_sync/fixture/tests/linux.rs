@@ -31,20 +31,17 @@ fn a_delivery_applies_only_to_the_bound_namespace() {
                 let mut service = service_for_unit_tests().await;
                 service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(2));
                 set_slot(&service.pool, SLOT, SlotState::Leased, 1);
-                let service = service
-                    .with_firewall_sync(FirewallSyncFixture {
-                        node_id: NODE,
-                        slots: BoundSlots::One(SLOT),
-                        assignment_path: path.clone(),
-                        host: Arc::new(Redirected(vec![
-                            sibling.name().to_string(),
-                            target.name().to_string(),
-                        ])),
-                        nft: Arc::new(crate::firewall::rules::nft),
-                        wait: WAIT,
-                        manager_epoch: EPOCH,
-                    })
-                    .unwrap();
+                let service = service.with_firewall_sync(FirewallSyncFixture {
+                    slots: BoundSlots::One(SLOT),
+                    assignment_path: path.clone(),
+                    host: Arc::new(Redirected(vec![
+                        sibling.name().to_string(),
+                        target.name().to_string(),
+                    ])),
+                    nft: Arc::new(crate::firewall::rules::nft),
+                    wait: WAIT,
+                    manager_epoch: EPOCH,
+                });
                 reply(sync(&service, delivery(12)).await)
             })
     });
@@ -56,9 +53,10 @@ fn a_delivery_applies_only_to_the_bound_namespace() {
     assert_eq!(list(&sibling, &["-j", "list", "ruleset"]), sibling_before);
 }
 
-// Catches a node-wide delivery that misses a leased or the idle slot's
-// namespace, or touches an ineligible one; or a redelivery that rewrites a
-// table nft lists as matching, or leaves one a reset removed.
+// Catches a first node-wide delivery, which binds the node, that misses a
+// leased or the idle slot's namespace, or touches an ineligible one; or a
+// redelivery that rewrites a table nft lists as matching, or leaves one a
+// reset removed.
 #[test]
 fn a_delivery_applies_to_every_eligible_namespace() {
     if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
@@ -87,17 +85,14 @@ fn a_delivery_applies_to_every_eligible_namespace() {
                 for (slot, state) in (0..).zip(states.into_iter().chain([SlotState::Dirty])) {
                     set_slot(&service.pool, slot, state, 1);
                 }
-                let service = service
-                    .with_firewall_sync(FirewallSyncFixture {
-                        node_id: NODE,
-                        slots: BoundSlots::All,
-                        assignment_path: path.clone(),
-                        host,
-                        nft: Arc::new(crate::firewall::rules::nft),
-                        wait: WAIT,
-                        manager_epoch: EPOCH,
-                    })
-                    .unwrap();
+                let service = service.with_firewall_sync(FirewallSyncFixture {
+                    slots: BoundSlots::All,
+                    assignment_path: path.clone(),
+                    host,
+                    nft: Arc::new(crate::firewall::rules::nft),
+                    wait: WAIT,
+                    manager_epoch: EPOCH,
+                });
                 sync_all(&service, 12).await;
                 let first = passed(&service, 12).await;
                 // The idle slot is reset, which leaves its namespace without the table.
@@ -202,17 +197,14 @@ fn a_start_s_first_guest_traffic_meets_the_accepted_assignment() {
                 service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(2));
                 set_slot(&service.pool, 0, SlotState::Leased, 1);
                 set_slot(&service.pool, 1, SlotState::Dirty, 1);
-                let mut service = service
-                    .with_firewall_sync(FirewallSyncFixture {
-                        node_id: NODE,
-                        slots: BoundSlots::All,
-                        assignment_path: path.clone(),
-                        host,
-                        nft: Arc::new(crate::firewall::rules::nft),
-                        wait: WAIT,
-                        manager_epoch: EPOCH,
-                    })
-                    .unwrap();
+                let mut service = service.with_firewall_sync(FirewallSyncFixture {
+                    slots: BoundSlots::All,
+                    assignment_path: path.clone(),
+                    host,
+                    nft: Arc::new(crate::firewall::rules::nft),
+                    wait: WAIT,
+                    manager_epoch: EPOCH,
+                });
                 sync_all(&service, 12).await;
                 assert_eq!(
                     passed(&service, 12).await.unwrap(),

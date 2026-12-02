@@ -251,7 +251,7 @@ pub struct NodeManagerService {
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
     #[cfg(test)]
     encrypted_capture_io: Option<snapshots::EncryptedCaptureTestIo>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     firewall_sync: Option<std::sync::Arc<firewall_sync::FirewallSync>>,
 }
 
@@ -477,7 +477,7 @@ impl NodeManagerService {
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
             #[cfg(test)]
             encrypted_capture_io: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             firewall_sync: None,
         })
     }
@@ -807,6 +807,7 @@ pub(crate) mod validation;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;
+pub(crate) use firewall_sync::SYNC_ENABLED_ENV as FIREWALL_RULES_SYNC_ENABLED_ENV;
 use network_helpers::*;
 
 use crate::snapshot_request::{StateCapture, StateRestore};

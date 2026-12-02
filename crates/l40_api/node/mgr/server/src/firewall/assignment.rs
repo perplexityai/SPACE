@@ -149,6 +149,19 @@ impl FirewallAssignments {
         })
     }
 
+    /// A store for a record [`open`](Self::open) refused: [`Unavailable`]
+    /// until a [`reopen`](Self::reopen) succeeds.
+    pub fn unavailable(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            writer: Mutex::new(()),
+            current: ArcSwapOption::empty(),
+            unavailable: AtomicBool::new(true),
+            #[cfg(test)]
+            write: write_record,
+        }
+    }
+
     /// Loads the record again as [`open`](Self::open) does, which ends
     /// [`Unavailable`]: the read makes what it reads durable first.
     pub fn reopen(&self) -> Result<(), OpenError> {

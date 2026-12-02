@@ -160,7 +160,7 @@ async fn only_pending_apply_work_is_applying() {
     };
     // Armed and not yet listed: the worker hasn't run on this runtime.
     sync.wanted.send_modify(|wanted| {
-        arm(wanted, 12);
+        arm(wanted, NODE, 12);
     });
     assert!(sync.applying(12, 0, &target(1)));
     assert!(!sync.applying(11, 0, &target(1)));
@@ -200,6 +200,7 @@ async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     };
     install(0, 12);
     install(1, 12);
+    let installs = bound.host.installs();
 
     let round_7 = sync(&bound.service, asking(7, 12)).await.unwrap();
     let answered = SyncFirewallRulesResponse {
@@ -222,8 +223,9 @@ async fn a_question_alone_reads_the_accepted_generation_once_per_round() {
     // The refused question reserved nothing.
     let round_9 = sync(&bound.service, asking(9, 12)).await.unwrap();
     assert_eq!(round_9.observation.unwrap().round, Some(9));
-    assert_eq!(bound.host.installs(), []);
-    assert!(nothing_armed(&bound.service));
+    // A pass armed here would repair slot 1.
+    settled(&bound.service).await;
+    assert_eq!(bound.host.installs(), installs);
 }
 
 // Catches a question observed before its assignment is accepted and applied,
