@@ -689,7 +689,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
                     charge,
                 )
                 .await?;
-            return connect_worker(binding.runtime_endpoint).await;
+            return Ok(connect_worker(binding.runtime_endpoint).await?);
         }
 
         Err(ControllerError::service_unavailable(
@@ -838,7 +838,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         let binding = self
             .ensure_execution_ready_for_access(&sandbox, metric_identity, timeout, charge)
             .await?;
-        connect_worker(binding.runtime_endpoint).await
+        Ok(connect_worker(binding.runtime_endpoint).await?)
     }
 
     async fn builder_client(&self) -> Result<BuilderClient, ControllerError> {

@@ -1852,7 +1852,11 @@ impl DirectSubstrate {
         addr: &str,
         request_timeout: Duration,
     ) -> Result<Endpoint, SubstrateError> {
-        node_api_endpoint(addr, DIRECT_NODE_CONNECT_TIMEOUT, request_timeout)
+        Ok(node_api_endpoint(
+            addr,
+            DIRECT_NODE_CONNECT_TIMEOUT,
+            request_timeout,
+        )?)
     }
 
     async fn random_ready_nodes(

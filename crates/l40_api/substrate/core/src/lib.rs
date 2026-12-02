@@ -20,15 +20,10 @@ use std::{
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_accounts::{Email, NodeId, OrgId, SandboxOwner, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_bearer_token::SpaceBearerToken;
-use pplx_space_common_grpc::{
-    GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
-};
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_net_common::proto::NetworkPolicyV1 as NetworkPolicyProto;
 use pplx_space_node_model::{NodeAddress, NodeManagedBy, NodePoolName, NodeRole};
-use pplx_space_rpc_auth::SpaceBearerInterceptor;
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxRouteIdentity,
 };
@@ -41,17 +36,10 @@ use pplx_space_template_model::TemplateName;
 pub fn override_request_policy(policy: Option<&NetworkPolicyV1>) -> Option<NetworkPolicyProto> {
     policy.map(NetworkPolicyProto::from)
 }
-use pplx_space_node_api_client::{
-    NodeApiClient, NodeApiEndpointConfig, WorkerApiClient as RetryingWorkerApiClient,
-    proto::{
-        builder_api_client::BuilderApiClient, worker_api_client::WorkerApiClient,
-        worker_api_internal_client::WorkerApiInternalClient,
-    },
-};
+use pplx_space_node_api_client::{NodeApiClient, WorkerApiClient as RetryingWorkerApiClient};
 use pplx_space_public_api::OperationId;
 use time::OffsetDateTime;
-use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Endpoint;
 use uuid::Uuid;
 
 use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
@@ -70,7 +58,7 @@ mod runtime_rpc;
 pub mod wake_trace;
 
 pub use controller_error::{ControllerError, ControllerRetryAfterCause};
-pub use runtime_rpc::RuntimeRpcError;
+pub use runtime_rpc::{RuntimeCall, RuntimeRpcError};
 
 mod execution_fence;
 mod local_artifact;

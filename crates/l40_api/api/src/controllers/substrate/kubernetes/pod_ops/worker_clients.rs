@@ -9,11 +9,11 @@ impl KubernetesSubstrate {
         port: u16,
     ) -> Result<tonic::transport::Endpoint, SubstrateError> {
         let addr = pod_ip.socket_addr(port).to_string();
-        node_api_endpoint(
+        Ok(node_api_endpoint(
             &addr,
             POD_WORKER_CONNECT_TIMEOUT,
             crate::controllers::substrate::NODE_RPC_TIMEOUT,
-        )
+        )?)
     }
 
     pub(in crate::controllers::substrate::kubernetes) async fn pod_worker_client(

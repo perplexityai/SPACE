@@ -28,12 +28,10 @@ thiserror = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tonic = { workspace = true }
-tonic-health = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v5", "v7", "serde"] }
 pplx-space-accounts = { workspace = true, features = ["serde"] }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
-pplx-space-bearer-token = { workspace = true }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
@@ -50,7 +48,6 @@ pplx-space-node-model = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true, features = ["schema", "serde"] }
 pplx-space-public-api-http = { workspace = true }
-pplx-space-rpc-auth = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-runtime-environment-catalog-store = { workspace = true }
 pplx-space-runtime-environment-policy-store = { workspace = true }

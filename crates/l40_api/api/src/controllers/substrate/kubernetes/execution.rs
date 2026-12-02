@@ -1052,6 +1052,7 @@ impl KubernetesSubstrate {
         let binding = self.binding_once_started(sandbox_id, deadline).await?;
         crate::controllers::substrate::node_api_client::connect_worker(binding.runtime_endpoint)
             .await
+            .map_err(ControllerError::from)
     }
 
     /// The binding [`Self::dial_once_started`] dials.
