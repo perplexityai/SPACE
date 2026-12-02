@@ -5147,6 +5147,7 @@ dependencies = [
  "pplx-space-host-layout",
  "pplx-space-sandbox-model",
  "pplx-space-snapshot-model",
+ "pplx-space-storage-uri",
  "pplx-space-template-model",
  "serde",
  "serde_json",
@@ -9404,6 +9405,13 @@ dependencies = [
 [[package]]
 name = "pplx-space-stopwatch"
 version = "0.8.2"
+
+[[package]]
+name = "pplx-space-storage-uri"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "pplx-space-storage-vend-store"
