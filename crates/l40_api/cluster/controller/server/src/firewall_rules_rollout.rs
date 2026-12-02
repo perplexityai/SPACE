@@ -14,7 +14,10 @@
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
 //! assignments it leased with it unissued. This holds failures, not proof:
 //! until one is judged, unproven assignments spread as fast as leases turn
-//! over.
+//! over. A check whose node's trigger is held waits uncharged, unless its
+//! attempts are spent, until the queue clears the hold; other producers'
+//! wakeups that land while the trigger is claimed can postpone that
+//! indefinitely.
 //!
 //! Every lease a tick takes ends before the tick returns ([`ending`]),
 //! unless the store can't be reached to end it or the tick is dropped on
