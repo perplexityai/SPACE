@@ -1,3 +1,7 @@
+//! Build-manager's containerd image mount: pulls a digest-pinned OCI image with the `ctr` CLI
+//! under a disk budget, tags an owned copy, bind-mounts a read-only snapshot view of it, and
+//! releases all of that on unmount, error or drop.
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,15 +12,30 @@ use async_trait::async_trait;
 use oci_spec::distribution::Reference as OciReference;
 use pplx_space_content_digest::{Digest, DigestParseError};
 use pplx_space_cpu_arch::{Arch, ArchParseError};
+#[cfg(test)]
+use pplx_space_disk_headroom::StorageAdmissionError;
+use pplx_space_disk_headroom::{StatvfsStorageProbe, StorageProbe};
+use pplx_space_oci_registry as registry;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::Instrument as _;
 
-use super::storage::{OciPullBudget, OciStorageConfig, OciStorageError};
-use super::{ECR_AUTH_DIR_PREFIX, ECR_REPOSITORIES_ENV, ecr_auth_root, registry};
-#[cfg(test)]
-use crate::storage::StorageAdmissionError;
-use crate::storage::{StatvfsStorageProbe, StorageProbe};
+use storage::{OciPullBudget, OciStorageConfig};
+
+mod storage;
+
+pub use storage::OciStorageError;
+
+/// The environment variable holding the JSON list of ECR repositories [`mount`] may pull from.
+/// It is read on each mount of an image outside Docker Hub, when the registry crate's `aws-ecr`
+/// feature is on.
+pub const ECR_REPOSITORIES_ENV: &str = "SPACE_BUILDER_ECR_REPOSITORIES";
+const DEFAULT_ECR_AUTH_DIR: &str = "/run/space-ecr-auth";
+const ECR_AUTH_DIR_PREFIX: &str = "space-ecr-auth-";
+
+fn ecr_auth_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(DEFAULT_ECR_AUTH_DIR)
+}
 
 const CONTAINERD_NAMESPACE: &str = "space-builds";
 const NATIVE_SNAPSHOTTER: &str = "native";
@@ -309,43 +328,6 @@ pub enum OciBuildError {
     },
 }
 
-impl OciBuildError {
-    /// The bounded cause metrics report for a failed containerd step.
-    pub fn error_kind(&self) -> crate::TemplateBuildErrorKind {
-        use crate::TemplateBuildErrorKind as Kind;
-        match self {
-            Self::ImageConfig(_)
-            | Self::InvalidWorkingDirectory
-            | Self::Registry { .. }
-            | Self::UnsupportedArch(_)
-            | Self::Command {
-                operation: OciOperation::PullImage | OciOperation::ReadImageConfig,
-                ..
-            } => Kind::ImagePull,
-            Self::Storage(_) => Kind::StorageAdmission,
-            Self::Command {
-                operation:
-                    OciOperation::TagImage
-                    | OciOperation::CreateSnapshotView
-                    | OciOperation::MountSnapshot
-                    | OciOperation::UnmountSnapshot
-                    | OciOperation::RemoveSnapshotView
-                    | OciOperation::RemoveImage,
-                ..
-            }
-            | Self::File { .. }
-            | Self::InvalidMountPath { .. }
-            | Self::MissingChainId
-            | Self::InvalidChainId { .. }
-            | Self::InvalidSnapshotMount { .. } => Kind::Unpack,
-            Self::Command {
-                operation: OciOperation::CheckContainerd,
-                ..
-            } => Kind::Other,
-        }
-    }
-}
-
 impl From<registry::RegistryError> for OciBuildError {
     fn from(source: registry::RegistryError) -> Self {
         Self::Registry {
@@ -419,7 +401,7 @@ struct ProcessCommandRunner;
 #[async_trait]
 impl CommandRunner for ProcessCommandRunner {
     async fn run(&self, command: &OciCommand) -> Result<CommandResult, CommandRunError> {
-        let mut process = if crate::effective_uid() == Some(0) {
+        let mut process = if pplx_space_root_command::effective_uid() == Some(0) {
             TokioCommand::new(command.program())
         } else {
             let mut process = TokioCommand::new("sudo");
@@ -551,8 +533,17 @@ fn bounded_output(bytes: &[u8]) -> String {
 
 pub struct OciRootfs {
     mount_path: PathBuf,
-    pub(super) working_dir: PathBuf,
+    working_dir: PathBuf,
     cleanup: Option<OciCleanup>,
+}
+
+impl std::fmt::Debug for OciRootfs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OciRootfs")
+            .field("mount_path", &self.mount_path)
+            .finish_non_exhaustive()
+    }
 }
 
 struct OciCleanup {
@@ -573,6 +564,12 @@ struct SourceImageGuard {
 impl OciRootfs {
     pub fn path(&self) -> &Path {
         &self.mount_path
+    }
+
+    /// The image configuration's working directory: `/` when it sets none or an empty one,
+    /// otherwise an absolute path without NUL bytes.
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
     }
 
     /// Releases the rootfs mount and containerd snapshot view, reporting cleanup failures.

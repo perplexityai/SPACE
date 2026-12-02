@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::storage::{StorageAdmissionError, StorageCheck, StorageProbe, check_available};
+use pplx_space_disk_headroom::{
+    StorageAdmissionError, StorageCheck, StorageProbe, check_available,
+};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const CONTAINERD_ROOT: &str = "/var/lib/containerd";

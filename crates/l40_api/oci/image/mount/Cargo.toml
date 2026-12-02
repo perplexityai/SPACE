@@ -1,0 +1,32 @@
+[package]
+name = "pplx-space-oci-image-mount"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+oci-spec = { workspace = true, features = ["image"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+# internal
+pplx-space-content-digest = { workspace = true }
+pplx-space-cpu-arch = { workspace = true }
+pplx-space-disk-headroom = { workspace = true }
+pplx-space-oci-registry = { workspace = true }
+pplx-space-root-command = { workspace = true }
+
+[dev-dependencies]
+pplx-space-host-linux = { workspace = true }
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
