@@ -6632,6 +6632,7 @@ dependencies = [
  "pplx-space-cpu-arch",
  "pplx-space-data-plane-session-store",
  "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
  "pplx-space-direct-store",
  "pplx-space-durations",
  "pplx-space-ecw-credential",
