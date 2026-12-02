@@ -81,12 +81,12 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
     fixture.tick(&reconciler).await;
     fixture.tick(&reconciler).await;
 
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items WHERE campaign_id = $1",
-    )
-    .bind(campaign)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::items(fixture.pool(), campaign)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("the campaign has an item")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "failed");
     assert!(
         error
@@ -194,14 +194,10 @@ async fn no_twin_commits_without_a_location_serving_the_manifest() -> TestResult
     fixture.tick(&reconciler).await;
 
     assert_eq!(fixture.twin("seed", &hash).await?, None);
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(release)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, release)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "pending", "retried, not failed: {error:?}");
     let error = error.unwrap_or_default();
     assert!(
@@ -457,14 +453,10 @@ async fn a_release_recording_no_execution_is_twinned_only_as_x86_64() -> TestRes
     let outcome = |release: Uuid| {
         let pool = pool.clone();
         async move {
-            sqlx::query_as::<_, (String, Option<String>)>(
-                "SELECT phase, last_error FROM runtime_upgrade_items
-                 WHERE campaign_id = $1 AND subject_id = $2",
-            )
-            .bind(campaign)
-            .bind(release)
-            .fetch_one(&pool)
-            .await
+            let item = store::test_support::item(&pool, campaign, release)
+                .await?
+                .ok_or("the item is stored")?;
+            TestResult::Ok((item.phase, item.last_error))
         }
     };
     assert_eq!(outcome(*plain).await?.0, "done");
@@ -521,14 +513,10 @@ async fn a_build_recording_execution_only_in_its_manifest_is_checked_against_it(
     fixture.tick(&reconciler).await;
 
     assert_eq!(fixture.twin("seed", &hash).await?, None);
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(release)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, release)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "failed", "{error:?}");
     // Refused by the cold-boot check against the manifest's execution, not
     // for some other reason a manifest-only build could fail.
@@ -568,14 +556,10 @@ async fn an_empty_metadata_document_is_read_as_none() -> TestResult {
     fixture.tick(&reconciler).await;
     fixture.tick(&reconciler).await;
 
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(release)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, release)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "done", "{error:?}");
     assert!(
         fixture.twin("seed", &hash).await?.is_some(),
@@ -662,14 +646,10 @@ async fn a_release_recorded_before_boot_components_is_twinned() -> TestResult {
     fixture.tick(&reconciler).await;
     fixture.tick(&reconciler).await;
 
-    let (phase, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT phase, last_error FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2",
-    )
-    .bind(campaign)
-    .bind(release)
-    .fetch_one(fixture.pool())
-    .await?;
+    let item = store::test_support::item(fixture.pool(), campaign, release)
+        .await?
+        .ok_or("the item is stored")?;
+    let (phase, error) = (item.phase, item.last_error);
     assert_eq!(phase, "done", "{error:?}");
     assert!(fixture.twin("seed", &hash).await?.is_some());
     Ok(())

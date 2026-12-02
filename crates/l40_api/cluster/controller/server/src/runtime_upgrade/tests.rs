@@ -75,14 +75,10 @@ async fn item(
     campaign: CampaignId,
     subject: Uuid,
 ) -> TestResult<(String, Option<String>, i64)> {
-    Ok(sqlx::query_as::<_, (String, Option<String>, i64)>(sql!(
-        "SELECT phase, last_error, attempts FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2"
-    ))
-    .bind(campaign)
-    .bind(subject)
-    .fetch_one(pool)
-    .await?)
+    let item = store::test_support::item(pool, campaign, subject)
+        .await?
+        .ok_or("the item is stored")?;
+    Ok((item.phase, item.last_error, item.attempts))
 }
 
 /// Sorted subject ids, as a driver's stable order needs.

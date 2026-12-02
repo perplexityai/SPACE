@@ -323,14 +323,10 @@ async fn item(
     campaign: CampaignId,
     sandbox: Uuid,
 ) -> TestResult<(String, Option<String>, i64)> {
-    Ok(sqlx::query_as::<_, (String, Option<String>, i64)>(sql!(
-        "SELECT phase, last_error, attempts FROM runtime_upgrade_items
-         WHERE campaign_id = $1 AND subject_id = $2"
-    ))
-    .bind(campaign)
-    .bind(sandbox)
-    .fetch_one(pool)
-    .await?)
+    let item = store::test_support::item(pool, campaign, sandbox)
+        .await?
+        .ok_or("the item is stored")?;
+    Ok((item.phase, item.last_error, item.attempts))
 }
 
 async fn set_lifecycle(pool: &PgPool, sandbox: Uuid, lifecycle: &str) -> TestResult {
