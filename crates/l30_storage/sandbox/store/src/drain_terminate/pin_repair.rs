@@ -26,7 +26,8 @@
 //!    three pick the same full capture, none tied with another at its
 //!    timestamp, at a location that parses as a storage URI; for a row the
 //!    node listed evacuated, that capture is the one it listed. So the
-//!    release never rewinds what a wake restores;
+//!    release never rewinds the capture a wake selects (but see below for
+//!    the node's own copy);
 //! 4. retires each released row's active execution on the node's name, and
 //!    nothing else of it. The retire doesn't check that the execution's pod
 //!    is gone: it runs only for a terminating node, whose pods go with the
@@ -42,33 +43,45 @@
 //! the repair before the fence. A drain alone releases nothing, so on a node
 //! `:terminate` has not run on, `draining` or `drained`, an undrain leaves
 //! every row and execution as the drain found them. A released row keeps its
-//! lifecycle and is placed nowhere; its next wake restores it on any node. An
-//! undrain doesn't undo a release: once a batch has committed, an undrain
-//! after `:terminate` and before the fence leaves its rows released and their
-//! executions retired, and nothing rolls them back. Neither does a refused
-//! `:terminate`: a pass that spans ticks can meet a failed or non-empty fresh
-//! report, and one that reached its end can find no instance recorded, and
-//! either returns the node to `drained` with the committed batches' rows
-//! still released and their executions retired, as a second `:terminate` or
-//! an `:undrain` finds them. A pod the node still
-//! runs for such an execution is then tracked by none. Before a wake creates
-//! its restore pod, pod creation deletes the sandbox's pods of strictly older
-//! generations, and creates no successor while such a deletion is
-//! unconfirmed or the pod cache can't list those pods: the wake takes a
-//! retryable deferral instead. So the leftover pod never runs beside a new
-//! one. While it runs it stays until a wake's sweep deletes it; once it has
-//! terminated, the orphaned restore pod cleanup may also remove it, where
+//! lifecycle and is placed nowhere. An undrain doesn't undo a release: once a
+//! batch has committed, an undrain after `:terminate` and before the fence
+//! leaves its rows released and their executions retired, and nothing rolls
+//! them back. Neither does a refused `:terminate`: a pass that spans ticks
+//! can meet a failed or non-empty fresh report, and one that reached its end
+//! can find no instance recorded, and either returns the node to `drained`
+//! with the committed batches' rows still released and their executions
+//! retired, as a second `:terminate` or an `:undrain` finds them.
+//! A pod the node still runs for such an execution is then tracked by none.
+//! Before a wake creates its restore pod, pod creation deletes the sandbox's
+//! pods of strictly older generations, and creates no successor while such a
+//! deletion is unconfirmed or the pod cache can't list those pods: the wake
+//! takes a retryable deferral instead. So the leftover pod never runs beside
+//! a new one. While it runs it stays until a wake's sweep deletes it; once it
+//! has terminated, the orphaned restore pod cleanup may also remove it, where
 //! that cleanup is enabled with its terminal-pod scan and out of dry run (off
-//! by default), while the row is `suspended` with no active execution. With
-//! no active execution of the sandbox left, their state is in the catalog,
-//! and a wake places them anywhere; one active on another node's name, or
-//! with no node name, isn't retired, and a wake reuses the restore storage
-//! URI annotation of its pod when the pod has one. The proof is of what the
-//! wake's catalog selection picks: a wake skips that selection only when
-//! the current pod, a still-active execution's, carries the restore storage
-//! URI annotation, a remote storage URI, which it reuses; a pod with only the
-//! source-node annotation still takes the URI from the catalog. The repair
-//! writes no drain accounting: a pin it clears is not an evacuation.
+//! by default), while the row is `suspended` with no active execution.
+//!
+//! The proof is of what the wake's catalog selection picks: a wake skips
+//! that selection only when the current pod, a still-active execution's,
+//! carries the restore storage URI annotation, a remote storage URI, which
+//! it reuses; a pod with only the source-node annotation still takes the URI
+//! from the catalog. With no active execution of the sandbox left, a released
+//! row's next wake restores the capture its selection picks from the
+//! catalog's storage URI on any node, not through a retired execution's
+//! placement. The retire takes only the active executions on this node's
+//! name: one on another name, or with no node name, stays active, and a wake
+//! reuses the restore storage URI annotation of that execution's pod when the
+//! pod has one. The retire keeps the retired execution's node name, though,
+//! so the
+//! wake still names the node as the restore's preferred source (a weighted
+//! scheduling preference, or, with the restore-source hard pin on, a
+//! required shortlist of the node and schedulable fallbacks). While the
+//! node is cordoned the pod lands elsewhere and stages the capture from the
+//! URI. If the node was undrained and the pod lands on it, sandbox-manager
+//! restores from the suspend snapshot files still in its cache when they
+//! are there, without staging the URI and without checking them against the
+//! selected capture; without them it stages the URI. The repair writes no
+//! drain accounting: a pin it clears is not an evacuation.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
