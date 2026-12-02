@@ -1571,7 +1571,10 @@ message ReportFirewallRulesRequest {
   string revision_id = 4;
   // The worker's node-manager incarnation.
   optional uint64 manager_epoch = 5;
-  // COMPLETE exactly when `census_gaps` is empty and `extra_namespaces` is 0.
+  // COMPLETE exactly when `census_gaps` is empty and `extra_namespaces` is 0:
+  // every eligible slot node-manager knows was read at its final lifecycle,
+  // while pinned. From a current node-manager, namespaces no slot names play
+  // no part.
   space.node.v1.FirewallRulesCensus census = 6;
   // In any order, each at most once. A MISSING or UNREAD gap names a slot
   // listed in `slots`, at most one gap per slot, so there are at most 3 more
@@ -1580,7 +1583,8 @@ message ReportFirewallRulesRequest {
   repeated space.node.v1.FirewallRulesCensusGap census_gaps = 7;
   // At most 16384, each slot ID once, in any order.
   repeated space.node.v1.FirewallRulesSlotEvidence slots = 8;
-  // How many managed namespaces no slot accounts for, at most 1048576.
+  // How many managed namespaces no slot accounts for, at most 1048576. Only
+  // an older node-manager sends more than 0.
   optional uint64 extra_namespaces = 9;
 }
 

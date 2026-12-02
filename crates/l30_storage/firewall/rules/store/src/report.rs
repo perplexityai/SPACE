@@ -55,7 +55,7 @@ pub enum InvalidReport {
     NoGaps,
 }
 
-/// Whether the worker accounted for every managed namespace.
+/// Whether the worker accounted for every eligible slot it knows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Census {
     /// No gap and no extra namespace.
@@ -64,7 +64,8 @@ pub enum Census {
     /// gap or extra namespace.
     Incomplete {
         gaps: Vec<CensusGap>,
-        /// Managed namespaces no slot accounts for.
+        /// Managed namespaces no slot accounts for, which only an older
+        /// node-manager counts.
         extra_namespaces: u64,
     },
 }

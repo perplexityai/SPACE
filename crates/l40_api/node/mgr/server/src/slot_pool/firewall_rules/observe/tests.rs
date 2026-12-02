@@ -1,13 +1,13 @@
-//! Observation against the slot apply's fake nft, whose namespace links sit in
-//! the fake host's own declared directory.
+//! Observation against the slot apply's fake nft, through the fake host's
+//! namespace links.
 
 use super::*;
+use crate::slot_pool::SlotState;
 use crate::slot_pool::firewall_rules::NamespaceIdentity;
 use crate::slot_pool::firewall_rules::tests::{
     FakeHost, Fault, NODE, accept, bounded, busy, fake_nft, heal, hook, installed, poison, pool,
     set_slot, store,
 };
-use crate::slot_pool::{SlotInfo, SlotState};
 
 mod linux;
 
@@ -48,21 +48,11 @@ fn slot(
     }
 }
 
-/// The fake host's links, but no declared directory, as on a live host.
-struct Undeclared(Arc<FakeHost>);
-
-impl SlotHost for Undeclared {
-    fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
-        self.0.namespace_path(slot)
-    }
-}
-
-// Catches a census that ignores a missing, unreadable or extra managed
-// namespace, a failed inventory, an undeclared directory or the deadline, a
-// record left out, a slot mid-deletion, unlistable or busy misreported, or nft
-// written.
+// Catches a census that ignores a missing or unreadable namespace, a failed
+// inventory or the deadline, a record left out, a slot mid-deletion,
+// unlistable or busy misreported, or nft written.
 #[tokio::test]
-async fn the_census_accounts_for_every_record_and_managed_namespace() {
+async fn the_census_accounts_for_every_record() {
     use SlotState::{Dirty, Leased, Missing, Ready};
     let (pool, _jobs) = pool(6);
     let (_dir, store) = store(Some(12));
@@ -79,7 +69,6 @@ async fn the_census_accounts_for_every_record_and_managed_namespace() {
     host.name(4, "ipc");
     // Slot 5's entry can't be opened at all.
     std::os::unix::fs::symlink(host.link(5), host.link(5)).unwrap();
-    host.name(9, "cgroup");
     let _busy = busy(&pool, 0);
     let nft = fake_nft(&host);
 
@@ -110,29 +99,20 @@ async fn the_census_accounts_for_every_record_and_managed_namespace() {
                 CensusGap::Missing { slot_id: 1 },
                 CensusGap::Missing { slot_id: 2 },
                 CensusGap::Unread { slot_id: 5 },
-                CensusGap::Extra {
-                    entry: host.link(9),
-                },
             ],
         },
         slots: slots(SlotOutcome::Verified),
     };
     assert_eq!(observed.unwrap(), expected);
 
-    let undeclared = Arc::new(Undeclared(host.clone()));
     let unlistable = fake_nft(&FakeHost::new(Some(Fault::Unlistable)));
-    let observed = observe(&pool, &store, undeclared, &unlistable, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &unlistable, SWEEP_BUDGET).await;
     let observed = observed.unwrap();
-    let gaps = [
-        CensusGap::Missing { slot_id: 1 },
-        CensusGap::Missing { slot_id: 2 },
-        CensusGap::Unread { slot_id: 5 },
-        CensusGap::Unowned,
-    ];
+    let gaps = &expected.census.gaps;
     let unreadable = SlotOutcome::Unknown(Unknown::TableUnreadable);
     assert_eq!(
-        (observed.census.gaps, observed.slots),
-        (gaps.to_vec(), slots(unreadable))
+        (&observed.census.gaps, observed.slots),
+        (gaps, slots(unreadable))
     );
 
     // Past the deadline, no eligible slot is read.
@@ -147,15 +127,10 @@ async fn the_census_accounts_for_every_record_and_managed_namespace() {
         slot(4, true, None, ineligible),
         slot(5, true, None, unconfirmed),
     ];
-    let mut gaps: Vec<_> = [0, 1, 2, 5]
-        .map(|slot_id| CensusGap::Unread { slot_id })
-        .into();
-    gaps.push(CensusGap::Extra {
-        entry: host.link(9),
-    });
+    let gaps = [0, 1, 2, 5].map(|slot_id| CensusGap::Unread { slot_id });
     assert_eq!(
         (observed.census.gaps, observed.slots),
-        (gaps, unreached.to_vec())
+        (gaps.to_vec(), unreached.to_vec())
     );
 
     poison(&pool);
@@ -166,24 +141,57 @@ async fn the_census_accounts_for_every_record_and_managed_namespace() {
     assert_eq!(host.installs(), []);
 }
 
-// Catches a bound overrun, a missing marker or a wrong count, or a different
-// or reordered prefix kept.
-#[test]
-fn gaps_past_the_bound_keep_a_prefix_and_end_in_a_count() {
-    let unread = |slot_id| CensusGap::Unread { slot_id };
-    for (pushed, omitted) in [(2, None), (3, Some(1)), (7, Some(5))] {
-        let mut gaps = Gaps::new(3);
-        for slot_id in 0..pushed {
-            gaps.push(unread(slot_id));
-        }
-        let mut expected = vec![unread(0), unread(1)];
-        expected.extend(omitted.map(|omitted| CensusGap::Truncated { omitted }));
-        assert_eq!(gaps.finish(), expected, "{pushed} gaps");
-    }
+// Catches a census judged on a namespace no slot names, as a host's CNI ones
+// are, or an unreadable namespace that vanished before the final check not
+// called missing.
+#[tokio::test]
+async fn only_known_slots_decide_the_census() {
+    use SlotState::{Leased, Ready};
+    let (pool, _jobs) = pool(2);
+    let (_dir, store) = store(Some(12));
+    let host = FakeHost::new(None);
+    let namespaces = [(0, Leased, "net"), (1, Ready, "uts")].map(|(slot_id, state, kind)| {
+        set_slot(&pool, slot_id, state, 1);
+        let namespace = host.name(slot_id, kind);
+        host.tables.lock().unwrap().insert(namespace, installed(12));
+        namespace
+    });
+    // An entry beside the slots' that none of them names.
+    host.name(9, "ipc");
+    let nft = fake_nft(&host);
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observed.unwrap();
+    let verified = [
+        slot(0, true, Some(namespaces[0]), SlotOutcome::Verified),
+        slot(1, false, Some(namespaces[1]), SlotOutcome::Verified),
+    ];
+    let complete = Census { gaps: Vec::new() };
+    assert_eq!(
+        (observed.census, observed.slots),
+        (complete, verified.to_vec())
+    );
+
+    // Its pin fails as unreadable, and its entry is gone by the final check.
+    std::fs::remove_file(host.link(1)).unwrap();
+    std::os::unix::fs::symlink(host.link(1), host.link(1)).unwrap();
+    let fake = host.clone();
+    hook(&host.observed, move || {
+        std::fs::remove_file(fake.link(1)).unwrap()
+    });
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observed.unwrap();
+    let missing = SlotOutcome::Unknown(Unknown::NamespaceMissing);
+    let vanished = [verified[0].clone(), slot(1, false, None, missing)];
+    let gaps = vec![CensusGap::Missing { slot_id: 1 }];
+    assert_eq!(
+        (observed.census.gaps, observed.slots),
+        (gaps, vanished.to_vec())
+    );
 }
 
 // Catches a reading kept or counted after its namespace or slot changed, a
-// slot gap whose slot gives another reason, a census judged before the last
+// namespace removed since its read not called missing, a slot gap whose slot
+// gives another reason, a census judged before the last
 // read, or a superseded generation's readings returned.
 #[tokio::test]
 async fn changes_before_finalizing_leave_no_reading_standing() {

@@ -429,10 +429,6 @@ impl SlotHost for FakeHost {
         fire(&self.looked_up);
     }
 
-    fn namespace_dir(&self) -> Option<&Path> {
-        Some(self.links.path())
-    }
-
     fn observed(&self) {
         fire(&self.observed);
     }

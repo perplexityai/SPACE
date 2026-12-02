@@ -287,9 +287,8 @@ async fn a_question_about_another_generation_delivers_only_the_assignment() {
     assert!(!reply.unanswered.is_empty());
 }
 
-// Catches a dropped or swapped gap, an extra or truncated namespace left
-// uncounted, a lost slot generation, outcome or reason, or a census judged by
-// its slots.
+// Catches a dropped or swapped gap, extra namespaces counted, a lost slot
+// generation, outcome or reason, or a census judged by its slots.
 #[test]
 fn evidence_is_the_observation_in_the_reports_terms() {
     let unknown = SlotOutcome::Unknown;
@@ -318,29 +317,11 @@ fn evidence_is_the_observation_in_the_reports_terms() {
             (Slot::Unknown, Reason::Unconfirmed),
         ),
     ];
-    // Each gap and its Report form; extras are only counted.
+    // Each gap and its Report form.
     let gaps = [
-        (
-            CensusGap::InventoryFailed,
-            Some((Gap::InventoryFailed, None)),
-        ),
-        (CensusGap::Unowned, Some((Gap::Unowned, None))),
-        (CensusGap::ListingFailed, Some((Gap::ListingFailed, None))),
-        (
-            CensusGap::Missing { slot_id: 4 },
-            Some((Gap::Missing, Some(4))),
-        ),
-        (
-            CensusGap::Unread { slot_id: 5 },
-            Some((Gap::Unread, Some(5))),
-        ),
-        (
-            CensusGap::Extra {
-                entry: "/run/netns/stray".into(),
-            },
-            None,
-        ),
-        (CensusGap::Truncated { omitted: 7 }, None),
+        (CensusGap::InventoryFailed, (Gap::InventoryFailed, None)),
+        (CensusGap::Missing { slot_id: 4 }, (Gap::Missing, Some(4))),
+        (CensusGap::Unread { slot_id: 5 }, (Gap::Unread, Some(5))),
     ];
     // Slot i at lifecycle generation i + 5, in both forms.
     let slots = |outcomes: &[(SlotOutcome, (Slot, Reason))]| {
@@ -391,13 +372,11 @@ fn evidence_is_the_observation_in_the_reports_terms() {
     expected.census = Census::Incomplete.into();
     expected.census_gaps = gaps
         .iter()
-        .filter_map(|(_, wire)| *wire)
-        .map(|(kind, slot_id)| FirewallRulesCensusGap {
-            kind: kind.into(),
-            slot_id,
+        .map(|(_, (kind, slot_id))| FirewallRulesCensusGap {
+            kind: (*kind).into(),
+            slot_id: *slot_id,
         })
         .collect();
-    expected.extra_namespaces = Some(1 + 7);
     expected.slots = wire;
     let gaps = gaps.into_iter().map(|(gap, _)| gap).collect();
     assert_eq!(observed(8, gaps, domain).evidence(EPOCH), Ok(expected));

@@ -8,13 +8,14 @@ use crate::netns_tests::{TestNamespace, contained};
 use crate::slot_pool::firewall_rules::tests::linux::{Redirected, owned_table};
 
 // Catches a verdict that disagrees with what nft lists in a real sandbox
-// namespace, or an observation that repairs the drift it reads.
+// namespace, an observation that repairs the drift it reads, or a census that
+// counts a namespace no slot names.
 #[test]
 fn reads_real_tables_and_leaves_drift_alone() {
     if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
         return;
     }
-    let [matching, drifted] = [(); 2].map(|()| TestNamespace::create());
+    let [matching, drifted, _unnamed] = [(); 3].map(|()| TestNamespace::create());
     let (pool, _jobs) = pool(2);
     let (_dir, store) = store(Some(12));
     for slot_id in [0, 1] {
@@ -51,6 +52,7 @@ fn reads_real_tables_and_leaves_drift_alone() {
     let outcomes: Vec<_> = observed.slots.iter().map(|slot| slot.outcome).collect();
     let mismatch = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(outcomes, [SlotOutcome::Verified, mismatch]);
+    assert!(observed.census.complete(), "{:?}", observed.census);
     // The table and chain, without the flushed rule.
     assert_eq!(owned_table(&drifted), installed(12)[..2]);
 }

@@ -36,14 +36,13 @@ pub(crate) struct Observed {
 
 impl Observed {
     /// The answer in the Report's terms under `manager_epoch`, or why there is
-    /// none. Host paths and sandbox IDs stay local.
+    /// none. Sandbox IDs and namespace identities stay local.
     pub(crate) fn evidence(&self, manager_epoch: u64) -> Result<FirewallRulesObservation, String> {
         let observation = self.answer.as_ref().map_err(ToString::to_string)?;
         let census = match observation.census.complete() {
             true => FirewallRulesCensus::Complete,
             false => FirewallRulesCensus::Incomplete,
         };
-        let (census_gaps, extra_namespaces) = gaps(&observation.census.gaps);
         Ok(FirewallRulesObservation {
             node_id: observation.node_id.to_string(),
             round: Some(self.round),
@@ -51,40 +50,25 @@ impl Observed {
             revision_id: observation.revision_id.to_string(),
             manager_epoch: Some(manager_epoch),
             census: census.into(),
-            census_gaps,
+            census_gaps: observation.census.gaps.iter().map(gap).collect(),
             slots: observation.slots.iter().map(slot).collect(),
-            extra_namespaces: Some(extra_namespaces),
+            // Namespaces no slot names play no part in the census.
+            extra_namespaces: Some(0),
         })
     }
 }
 
-/// The Report's gaps, and its count of extra namespaces: each listed extra,
-/// plus each one a truncation left out.
-fn gaps(gaps: &[CensusGap]) -> (Vec<FirewallRulesCensusGap>, u64) {
+fn gap(gap: &CensusGap) -> FirewallRulesCensusGap {
     use FirewallRulesCensusGapKind as Kind;
-    let (mut listed, mut extra) = (Vec::new(), 0);
-    for gap in gaps {
-        let (kind, slot_id) = match *gap {
-            CensusGap::InventoryFailed => (Kind::InventoryFailed, None),
-            CensusGap::Unowned => (Kind::Unowned, None),
-            CensusGap::ListingFailed => (Kind::ListingFailed, None),
-            CensusGap::Missing { slot_id } => (Kind::Missing, Some(slot_id)),
-            CensusGap::Unread { slot_id } => (Kind::Unread, Some(slot_id)),
-            CensusGap::Extra { .. } => {
-                extra += 1;
-                continue;
-            }
-            CensusGap::Truncated { omitted } => {
-                extra += omitted;
-                continue;
-            }
-        };
-        listed.push(FirewallRulesCensusGap {
-            kind: kind.into(),
-            slot_id,
-        });
+    let (kind, slot_id) = match *gap {
+        CensusGap::InventoryFailed => (Kind::InventoryFailed, None),
+        CensusGap::Missing { slot_id } => (Kind::Missing, Some(slot_id)),
+        CensusGap::Unread { slot_id } => (Kind::Unread, Some(slot_id)),
+    };
+    FirewallRulesCensusGap {
+        kind: kind.into(),
+        slot_id,
     }
-    (listed, extra)
 }
 
 fn slot(slot: &SlotEvidence) -> FirewallRulesSlotEvidence {
