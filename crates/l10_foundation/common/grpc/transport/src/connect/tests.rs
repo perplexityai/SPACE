@@ -1,3 +1,4 @@
+use crate::test_support::rebindable_loopback;
 use std::path::Path;
 use std::time::Duration;
 
@@ -300,7 +301,9 @@ async fn serve_tcp_health(
 // retries until the peer listens again, instead of failing the call.
 #[tokio::test]
 async fn a_kept_tcp_channel_waits_for_its_peer_to_come_back() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
@@ -375,7 +378,9 @@ async fn a_watched_channel_reports_when_its_peer_closes_the_connection() {
 // redial after the connection ended can be told from one that waited on it.
 #[tokio::test]
 async fn a_watch_counts_the_redials_its_channel_makes() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
@@ -451,7 +456,9 @@ async fn closing_a_watch_is_seen_by_every_clone() {
 // that keeps channels sees the same error it would without keeping them.
 #[tokio::test]
 async fn a_watched_dial_to_a_closed_port_fails() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Its redials to the freed port run for a few hundred milliseconds, so the
+    // address is one no parallel `127.0.0.1:0` bind can take.
+    let listener = std::net::TcpListener::bind(rebindable_loopback()).unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
@@ -961,7 +968,7 @@ async fn a_lazy_channels_timed_out_dial_is_a_client_connect_failure() {
 async fn calls_queued_on_a_failed_dial_fail_with_it_until_its_hold_passes() {
     const DIAL: Duration = Duration::from_secs(1);
     const HOLD: Duration = Duration::from_secs(1);
-    let blackhole = crate::test_support::Blackhole::bind("127.0.0.1:0".parse().unwrap())
+    let blackhole = crate::test_support::Blackhole::bind(rebindable_loopback())
         .await
         .unwrap();
     let address = blackhole.address();
@@ -1114,7 +1121,9 @@ async fn a_unix_socket_dial_is_a_client_connect_failure_only_when_nothing_listen
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_kept_channels_redial_that_never_connects_is_a_client_connect_failure() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
@@ -1154,7 +1163,9 @@ async fn a_kept_channels_redial_that_never_connects_is_a_client_connect_failure(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_watched_channels_connect_phase_timeout_is_a_client_connect_failure() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
