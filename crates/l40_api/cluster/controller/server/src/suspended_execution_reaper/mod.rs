@@ -91,8 +91,8 @@ use pplx_space_durations::PositiveDuration;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::SandboxId;
-use sqlx::PgPool;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -314,13 +314,13 @@ pub trait RetireSink: Send + Sync + 'static {
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
         min_age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<Vec<StaleExecutionCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<StaleExecutionCandidate>, DbError>> + Send;
 
     /// Largest `sandboxes.id` at call time, or `None` for an empty table.
     /// Used as the per-sweep high-water mark.
     fn current_max_sandbox_id(
         &self,
-    ) -> impl std::future::Future<Output = Result<Option<SandboxId>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<SandboxId>, DbError>> + Send;
 
     /// Run the retire transaction for one candidate whose pod was confirmed
     /// missing. Implementations must lock the sandbox row `FOR UPDATE`,
@@ -329,7 +329,7 @@ pub trait RetireSink: Send + Sync + 'static {
     fn retire_stale_execution(
         &self,
         candidate: &StaleExecutionCandidate,
-    ) -> impl std::future::Future<Output = Result<RetireOutcome, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<RetireOutcome, DbError>> + Send;
 }
 
 /// Kubernetes pod access used by the suspended execution reaper. Presence
@@ -773,7 +773,7 @@ fn emit_retire_event(candidate: &StaleExecutionCandidate, result: Option<&'stati
 /// the retire precondition, so there is nothing to do on the direct
 /// substrate.
 pub async fn run(
-    pool: PgPool,
+    db: impl Into<Db>,
     kube: Arc<KubernetesSubstrate>,
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,
@@ -796,7 +796,7 @@ pub async fn run(
     );
 
     let presence = SuspendedExecutionPodAccess::new(kube);
-    let sink = ExecutionDbStore::new(pool);
+    let sink = ExecutionDbStore::new(db);
     let mut reconciler = Reconciler::new(config.clone(), presence, sink);
 
     let mut interval = tokio::time::interval(config.tick);

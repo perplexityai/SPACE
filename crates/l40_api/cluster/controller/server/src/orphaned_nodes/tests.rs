@@ -112,7 +112,7 @@ impl OrphanedNodesSink for Arc<FakeSink> {
         &self,
         limit: i64,
         after: Option<NodeId>,
-    ) -> Result<Vec<OrphanCandidate>, sqlx::Error> {
+    ) -> Result<Vec<OrphanCandidate>, DbError> {
         let all = self.candidates.lock().unwrap().clone();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(all
@@ -126,13 +126,13 @@ impl OrphanedNodesSink for Arc<FakeSink> {
         &self,
         node_id: NodeId,
         expected_uid: Option<String>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         self.delete_calls
             .lock()
             .unwrap()
             .push((node_id, expected_uid.clone()));
         if self.fail_delete.lock().unwrap().contains(&node_id) {
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         if self.refuse_delete.lock().unwrap().contains(&node_id) {
             return Ok(false);
@@ -145,7 +145,7 @@ impl OrphanedNodesSink for Arc<FakeSink> {
         limit: i64,
         after: Option<NodeId>,
         live_k8s_node_names: &[String],
-    ) -> Result<Vec<PinnedOrphanCandidate>, sqlx::Error> {
+    ) -> Result<Vec<PinnedOrphanCandidate>, DbError> {
         self.pinned_list_cursors.lock().unwrap().push(after);
         let live_set: HashSet<&str> = live_k8s_node_names.iter().map(String::as_str).collect();
         let all = self.pinned_candidates.lock().unwrap().clone();
@@ -163,7 +163,7 @@ impl OrphanedNodesSink for Arc<FakeSink> {
         node_id: NodeId,
         expected_uid: Option<String>,
         expected_instance_id: String,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         *self.drain_write_attempts.lock().unwrap() += 1;
         let cancel = self.cancel_on_drain_write.lock().unwrap().take();
         if let Some(token) = cancel {

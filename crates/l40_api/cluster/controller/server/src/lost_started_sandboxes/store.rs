@@ -76,7 +76,7 @@ impl LostStartedSink for LostStartedDbStore {
             // outside any drain and carry the uid the scan observed, so a
             // same-name replacement refuses.
             SourceNode::Registered { k8s_node_uid, .. } => {
-                node_identity_holds(&mut tx, node_id, None, k8s_node_uid.as_deref()).await?
+                node_identity_holds(&mut *tx, node_id, None, k8s_node_uid.as_deref()).await?
             }
             SourceNode::Unverifiable => false,
         };

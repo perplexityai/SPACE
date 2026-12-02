@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -69,17 +69,17 @@ pub trait RetentionSink: Send + Sync + 'static {
         retention: Duration,
         max_records: u32,
         max_delete_per_tick: u32,
-    ) -> impl std::future::Future<Output = Result<TickReport, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
 }
 
 #[derive(Clone)]
 pub struct AdminAuditRetentionStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl AdminAuditRetentionStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -89,14 +89,14 @@ impl RetentionSink for AdminAuditRetentionStore {
         retention: Duration,
         max_records: u32,
         max_delete_per_tick: u32,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         let max_records = i64::from(max_records);
         let max_delete_per_tick = i64::from(max_delete_per_tick);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
 
         let aged_deleted = pplx_space_admin_audit_store::delete_older_than(
-            &mut *tx,
+            &mut tx,
             retention_secs,
             max_delete_per_tick,
         )
@@ -107,7 +107,7 @@ impl RetentionSink for AdminAuditRetentionStore {
 
         let overflow_deleted = if remaining_delete_budget > 0 {
             pplx_space_admin_audit_store::delete_beyond_newest(
-                &mut *tx,
+                &mut tx,
                 max_records,
                 remaining_delete_budget,
             )
@@ -116,7 +116,7 @@ impl RetentionSink for AdminAuditRetentionStore {
             0
         };
 
-        let retained_rows_count = pplx_space_admin_audit_store::count(&mut *tx).await?;
+        let retained_rows_count = pplx_space_admin_audit_store::count(&mut tx).await?;
         let retained_rows = count_to_u64(retained_rows_count);
 
         tx.commit().await?;
@@ -142,7 +142,7 @@ where
         Self { config, sink }
     }
 
-    pub async fn tick(&self) -> Result<TickReport, sqlx::Error> {
+    pub async fn tick(&self) -> Result<TickReport, DbError> {
         let report = self
             .sink
             .prune_audit_events(
@@ -209,10 +209,10 @@ where
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    db: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
-    run(config, AdminAuditRetentionStore::new(pool), shutdown_token)
+    run(config, AdminAuditRetentionStore::new(db), shutdown_token)
 }
 
 fn count_to_u64(value: i64) -> u64 {

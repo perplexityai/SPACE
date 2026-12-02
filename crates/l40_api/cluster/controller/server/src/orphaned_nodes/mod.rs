@@ -55,6 +55,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_postgres_pool::DbError;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -205,7 +206,7 @@ pub trait OrphanedNodesSink: Send + Sync + 'static {
         &self,
         limit: i64,
         after: Option<NodeId>,
-    ) -> impl std::future::Future<Output = Result<Vec<OrphanCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<OrphanCandidate>, DbError>> + Send;
 
     /// Conditional DELETE. Returns `Ok(true)` if the row was deleted.
     /// Returns `Ok(false)` (without error) if any of these atomic guards
@@ -220,7 +221,7 @@ pub trait OrphanedNodesSink: Send + Sync + 'static {
         &self,
         node_id: NodeId,
         expected_uid: Option<String>,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Undrained v1 Kubernetes workers absent from `live_k8s_node_names` and
     /// held by at least one non-terminal sandbox (`nodes.id > after`).
@@ -229,7 +230,7 @@ pub trait OrphanedNodesSink: Send + Sync + 'static {
         limit: i64,
         after: Option<NodeId>,
         live_k8s_node_names: &[String],
-    ) -> impl std::future::Future<Output = Result<Vec<PinnedOrphanCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<PinnedOrphanCandidate>, DbError>> + Send;
 
     /// Guarded `NULL -> draining` (`forced`) transition re-checking both
     /// `k8s_node_uid` and `instance_id` under `share_lock_k8s_identity`.
@@ -238,7 +239,7 @@ pub trait OrphanedNodesSink: Send + Sync + 'static {
         node_id: NodeId,
         expected_uid: Option<String>,
         expected_instance_id: String,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 }
 
 /// EC2 lookup surface. Production impl: [`Ec2InstanceLookup`].

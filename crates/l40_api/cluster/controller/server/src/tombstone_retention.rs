@@ -4,8 +4,8 @@ use pplx_space_sandbox_model::SandboxId;
 use std::time::{Duration, Instant};
 
 use pplx_space_node_registration_store::direct;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_store::tombstone;
-use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -66,17 +66,17 @@ pub trait RetentionSink: Send + Sync + 'static {
         &self,
         retention: Duration,
         max_records: u32,
-    ) -> impl std::future::Future<Output = Result<TickReport, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
 }
 
 #[derive(Clone)]
 pub struct TombstoneRetentionStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl TombstoneRetentionStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -85,13 +85,13 @@ impl RetentionSink for TombstoneRetentionStore {
         &self,
         retention: Duration,
         max_records: u32,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         let max_records = i64::from(max_records);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
 
         let direct_nodes_deleted = direct::prune_expired_direct_node_tombstones(
-            &mut *tx,
+            &mut tx,
             retention_secs,
             max_records,
             SubstrateKind::Space,
@@ -99,14 +99,14 @@ impl RetentionSink for TombstoneRetentionStore {
         .await?;
 
         let templates_deleted = pplx_space_template_store::templates::prune_deleted(
-            &mut *tx,
+            &mut tx,
             retention_secs,
             max_records,
         )
         .await?;
 
         let pruned_sandboxes =
-            tombstone::prune_deleted_sandboxes(&mut *tx, retention_secs, max_records).await?;
+            tombstone::prune_deleted_sandboxes(&mut tx, retention_secs, max_records).await?;
         // Same rationale as the sandbox store's delete_with_dependents (this
         // reaper predates it): receipts are not foreign-keyed to `sandboxes`,
         // and an orphaned receipt is unreachable by the suspended-fossil drain.
@@ -116,7 +116,7 @@ impl RetentionSink for TombstoneRetentionStore {
             .map(|id| SandboxId::from_uuid(*id))
             .collect::<Vec<_>>();
         pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
-            &mut *tx,
+            &mut tx,
             &deleted_reservations,
         )
         .await?;
@@ -124,13 +124,14 @@ impl RetentionSink for TombstoneRetentionStore {
         let storage_locations_detached = pruned_sandboxes.storage_locations_detached;
 
         let direct_node_tombstones_count =
-            direct_registry::count_tombstones(&mut *tx, SubstrateKind::Space).await?;
+            direct_registry::count_tombstones(&mut tx, SubstrateKind::Space).await?;
         let direct_node_tombstones = count_to_u64(direct_node_tombstones_count);
         let template_tombstones_count =
-            pplx_space_template_store::templates::count_deleted(&mut *tx).await?;
+            pplx_space_template_store::templates::count_deleted(&mut tx).await?;
         let template_tombstones = count_to_u64(template_tombstones_count);
-        let deleted_sandbox_rows_count =
-            pplx_space_sandbox_store::deleted_rows::count(&mut *tx).await?;
+        let deleted_sandbox_rows_count = pplx_space_sandbox_store::deleted_rows::count(&mut tx)
+            .await
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)?;
         let deleted_sandbox_rows = count_to_u64(deleted_sandbox_rows_count);
 
         tx.commit().await?;
@@ -160,7 +161,7 @@ where
         Self { config, sink }
     }
 
-    pub async fn tick(&self) -> Result<TickReport, sqlx::Error> {
+    pub async fn tick(&self) -> Result<TickReport, DbError> {
         let report = self
             .sink
             .prune_tombstones(self.config.retention, self.config.max_records_per_tick)
@@ -239,10 +240,10 @@ where
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    db: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
-    run(config, TombstoneRetentionStore::new(pool), shutdown_token)
+    run(config, TombstoneRetentionStore::new(db), shutdown_token)
 }
 
 fn count_to_u64(value: i64) -> u64 {

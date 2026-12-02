@@ -15,8 +15,8 @@
 
 use std::time::{Duration, Instant};
 
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_runtime_environment_catalog_store::{self as catalog_store, RecomputeOutcome};
-use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -28,23 +28,21 @@ const TICK: Duration = Duration::from_secs(300);
 pub trait EdgeRecomputeSink: Send + Sync + 'static {
     fn recompute_all_edges(
         &self,
-    ) -> impl std::future::Future<Output = Result<RecomputeOutcome, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<RecomputeOutcome, DbError>> + Send;
 }
 
 pub struct CatalogEdgeStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl EdgeRecomputeSink for CatalogEdgeStore {
-    async fn recompute_all_edges(&self) -> Result<RecomputeOutcome, sqlx::Error> {
-        catalog_store::recompute_all_edges(&pplx_space_postgres_pool::Db::from(self.pool.clone()))
-            .await
-            .map_err(sqlx::Error::from)
+    async fn recompute_all_edges(&self) -> Result<RecomputeOutcome, DbError> {
+        catalog_store::recompute_all_edges(&self.db).await
     }
 }
 
 /// One recompute, logged when it changed the catalog.
-pub async fn tick<S: EdgeRecomputeSink>(sink: &S) -> Result<RecomputeOutcome, sqlx::Error> {
+pub async fn tick<S: EdgeRecomputeSink>(sink: &S) -> Result<RecomputeOutcome, DbError> {
     let outcome = sink.recompute_all_edges().await?;
     match outcome {
         RecomputeOutcome::Recomputed { changed } if changed > 0 => {
@@ -83,10 +81,10 @@ pub async fn run<S: EdgeRecomputeSink>(sink: S, shutdown_token: CancellationToke
 }
 
 pub fn run_with_pool(
-    pool: PgPool,
+    db: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
-    run(CatalogEdgeStore { pool }, shutdown_token)
+    run(CatalogEdgeStore { db: db.into() }, shutdown_token)
 }
 
 #[cfg(test)]
