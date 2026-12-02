@@ -919,7 +919,7 @@ pub(super) fn e2b_metadata_value(value: &SandboxMetadataValue) -> String {
     }
 }
 
-pub(crate) fn translate_sandbox_state(native: &SandboxResponse) -> Option<SandboxStateE2b> {
+pub(super) fn translate_sandbox_state(native: &SandboxResponse) -> Option<SandboxStateE2b> {
     ecw_sandbox_state(&native.state_input)
 }
 
@@ -938,26 +938,8 @@ pub(super) fn terminal_sandbox_error(native: &SandboxResponse) -> E2bApiError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TerminalSandboxState {
-    Failed,
-    Stopped,
-}
-
 fn terminal_sandbox_state(native: &SandboxResponse) -> Option<TerminalSandboxState> {
-    ecw_terminal_state(&native.state_input)
-}
-
-/// The lifecycle both ECW renders read, so the list, get and connect paths
-/// agree on every terminal and at-rest row.
-fn ecw_lifecycle(state: &SandboxStateInput) -> String {
-    // A sandbox with neither a stored lifecycle nor an observed status reads
-    // as started.
-    state
-        .rendered_lifecycle()
-        .unwrap_or("started")
-        .trim()
-        .to_ascii_lowercase()
+    native.state_input.terminal_state()
 }
 
 /// The ECW state of a stored lifecycle read without its node's observation.
@@ -968,26 +950,12 @@ pub(super) fn translate_lifecycle_state(lifecycle: &str) -> Option<SandboxStateE
 /// The ECW state: `None` hides a stopped, failed or deleted sandbox, and
 /// every other lifecycle ECW does not name reads as running.
 fn ecw_sandbox_state(state: &SandboxStateInput) -> Option<SandboxStateE2b> {
-    if state.is_tombstone() {
+    if state.terminal_state().is_some() {
         return None;
     }
-    match ecw_lifecycle(state).as_str() {
+    match state.normalized_lifecycle().as_str() {
         "paused" | "suspended" => Some(SandboxStateE2b::Paused),
-        "stopped" | "failed" | "quarantined" => None,
         _ => Some(SandboxStateE2b::Running),
-    }
-}
-
-/// Whether ECW reports a terminal sandbox as failed, or as stopped or
-/// deleted and so not found.
-fn ecw_terminal_state(state: &SandboxStateInput) -> Option<TerminalSandboxState> {
-    if state.is_tombstone() {
-        return Some(TerminalSandboxState::Stopped);
-    }
-    match ecw_lifecycle(state).as_str() {
-        "failed" | "quarantined" => Some(TerminalSandboxState::Failed),
-        "stopped" => Some(TerminalSandboxState::Stopped),
-        _ => None,
     }
 }
 

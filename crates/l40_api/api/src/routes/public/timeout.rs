@@ -82,7 +82,7 @@ pub(super) async fn set_timeout(
         .tracked_response(&db, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if crate::routes::e2b::translate_sandbox_state(&tracked).is_none() {
+    if tracked.state_input.terminal_state().is_some() {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
     if public.idle_timeout.is_none() || public.idle_action.is_none() {
