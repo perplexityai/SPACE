@@ -24,6 +24,14 @@ use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWrit
 /// "non-empty" predicate the node-api client's `required_env` helper
 /// uses — an env var present but set to the empty string is treated as
 /// missing throughout the codebase.
+/// The reupload's destination lookup (`GetSandboxSnapshotStorageUri`) found
+/// no sandbox placed on this node by its id: the typed source of the status
+/// it fails with, which the drain reads to name an upload the control plane
+/// refused. It says nothing of why the control plane answered so.
+#[derive(Debug, thiserror::Error)]
+#[error("the control plane's reupload destination lookup answered NOT_FOUND")]
+pub(in crate::service) struct ReuploadDestinationMissing;
+
 pub(in crate::service) fn reupload_precondition_for_cluster_api_env(
     endpoint_set: bool,
     token_set: bool,
@@ -459,13 +467,17 @@ pub(in crate::service) fn reupload_resolution_to_config(
             "cannot reupload snapshot: org snapshot upload override lookup failed: \
              {reason}; the reconciler should retry once the cluster-api recovers",
         ))),
-        OrgSnapshotConfigResolution::ClusterRowMissing => Err(Status::failed_precondition(
-            "cannot reupload snapshot: cluster-api has no row for this sandbox \
-             (GetSandboxSnapshotStorageUri returned NotFound). Reupload requires \
-             a prior suspend to have registered the sandbox; the durable worker's \
-             BeginArtifactBackup would otherwise also fail permanently. \
-             Investigate state divergence between this node and the cluster.",
-        )),
+        OrgSnapshotConfigResolution::ClusterRowMissing => {
+            let mut status = Status::failed_precondition(
+                "cannot reupload snapshot: cluster-api has no row for this sandbox \
+                 (GetSandboxSnapshotStorageUri returned NotFound). Reupload requires \
+                 a prior suspend to have registered the sandbox; the durable worker's \
+                 BeginArtifactBackup would otherwise also fail permanently. \
+                 Investigate state divergence between this node and the cluster.",
+            );
+            status.set_source(Arc::new(ReuploadDestinationMissing));
+            Err(status)
+        }
     }
 }
 

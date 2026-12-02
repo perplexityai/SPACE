@@ -46,6 +46,47 @@ pub(in crate::service) fn drain_node_window_from_env() -> usize {
     drain_node_window(std::env::var(DRAIN_NODE_WINDOW_ENV).ok().as_deref())
 }
 
+/// How one of the drain's actions failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActionFailure {
+    reason: String,
+    /// The control plane answered the upload's destination lookup
+    /// `NOT_FOUND`, which the status carries as its typed source
+    /// ([`crate::service::grpc_lifecycle::ReuploadDestinationMissing`]); read
+    /// from the type, never from its text.
+    upload_refused: bool,
+}
+
+impl ActionFailure {
+    pub(super) fn from_status(status: &Status) -> Self {
+        Self {
+            reason: status.message().to_owned(),
+            upload_refused: std::error::Error::source(status).is_some_and(|source| {
+                source
+                    .downcast_ref::<crate::service::grpc_lifecycle::ReuploadDestinationMissing>()
+                    .is_some()
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ActionFailure {
+    fn from(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            upload_refused: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<String> for ActionFailure {
+    fn from(reason: String) -> Self {
+        reason.as_str().into()
+    }
+}
+
 /// The window `raw`, [`DRAIN_NODE_WINDOW_ENV`]'s value, sets: a number
 /// above [`MAX_DRAIN_NODE_WINDOW`], however large, is lowered to it.
 pub(super) fn drain_node_window(raw: Option<&str>) -> usize {
@@ -195,17 +236,29 @@ impl DrainActions {
     /// recorded before the action leaves `running`: a pass reads `running`
     /// before `failures`, so the next pass under that generation that no
     /// longer sees the action running sees its failure.
-    pub(super) fn finish(&self, generation: u64, sandbox_id: &str, failure: Option<String>) {
-        if let Some(reason) = failure {
+    pub(super) fn finish(&self, generation: u64, sandbox_id: &str, failure: Option<ActionFailure>) {
+        if let Some(ActionFailure {
+            reason,
+            upload_refused,
+        }) = failure
+        {
             let target = lock(&self.running)
                 .get(sandbox_id)
                 .map(|action| (action.kind(), action.artifact().map(str::to_owned)));
             if let Some((kind, artifact)) = target {
+                let upload_refused = upload_refused && kind == DrainAction::Upload;
+                if upload_refused {
+                    crate::metrics::sandbox::worker::drain_upload_refused();
+                }
                 let mut failures = lock(&self.failures);
                 if failures.0 == Some(generation) {
                     failures.1.insert(
                         (sandbox_id.to_owned(), kind),
-                        DrainFailure { reason, artifact },
+                        DrainFailure {
+                            reason,
+                            artifact,
+                            upload_refused,
+                        },
                     );
                 }
             }
@@ -311,7 +364,7 @@ impl SandboxManagerService {
                 service.drain_actions.finish(
                     generation,
                     &task_sandbox_id,
-                    result.err().map(|status| status.message().to_owned()),
+                    result.as_ref().err().map(ActionFailure::from_status),
                 );
             });
             if spawned.is_err() {

@@ -112,6 +112,10 @@ pub(super) struct DrainFailure {
     pub(super) reason: String,
     /// The artifact a failed upload was uploading.
     pub(super) artifact: Option<String>,
+    /// The upload failed because the control plane answered its
+    /// destination lookup `NOT_FOUND`
+    /// ([`crate::service::grpc_lifecycle::ReuploadDestinationMissing`]).
+    pub(super) upload_refused: bool,
 }
 
 /// The last failure of each kind of the drain's work on each sandbox.
@@ -246,6 +250,11 @@ pub(super) enum Wait {
     RowlessCache,
     /// A started sandbox the drain keeps running while it holds.
     Hold,
+    /// The drain's upload, running or about to start (`queued` while it
+    /// waits for a window slot), whose last attempt the control plane
+    /// refused: its destination lookup answered `NOT_FOUND`. Waited for and
+    /// retried as any upload; only the reported code differs.
+    UploadRefused { queued: bool },
 }
 
 impl Wait {
@@ -265,6 +274,7 @@ impl Wait {
             // a lifecycle that hasn't settled does.
             Self::RowlessCache => R::LifecycleSettling,
             Self::Hold => R::Hold,
+            Self::UploadRefused { .. } => R::UploadRefused,
             Self::Settle(SandboxStatus::Owned {
                 cleanup: CleanupState::Failed,
                 ..
@@ -281,7 +291,9 @@ impl Wait {
     pub(super) const fn kind(self) -> crate::proto::DrainWait {
         match self {
             Self::Hold => crate::proto::DrainWait::Hold,
-            Self::Work(_) | Self::Queued(_) | Self::Disk => crate::proto::DrainWait::Moving,
+            Self::Work(_) | Self::Queued(_) | Self::Disk | Self::UploadRefused { .. } => {
+                crate::proto::DrainWait::Moving
+            }
             Self::Refused
             | Self::Activation
             | Self::Recheck
@@ -314,6 +326,8 @@ impl Wait {
             Self::Stopped => STOPPED_REASON.to_owned(),
             Self::RowlessCache => ROWLESS_CACHE_REASON.to_owned(),
             Self::Hold => HOLD_REASON.to_owned(),
+            Self::UploadRefused { queued: false } => Self::Work(DrainAction::Upload).detail(),
+            Self::UploadRefused { queued: true } => Self::Queued(DrainAction::Upload).detail(),
         }
     }
 
@@ -333,6 +347,7 @@ impl Wait {
             Self::Stopped => "stopped".to_owned(),
             Self::RowlessCache => "rowless_cache".to_owned(),
             Self::Hold => "hold".to_owned(),
+            Self::UploadRefused { .. } => "upload_refused".to_owned(),
         }
     }
 }
@@ -459,6 +474,29 @@ impl PlanInputs {
             .get(&(sandbox_id.to_owned(), action))
             .filter(|last| action != DrainAction::Upload || last.artifact.as_deref() == artifact)
             .map(|last| format!("the last {} failed: {}", action.noun(), last.reason))
+    }
+
+    /// `wait`, the drain's work on or queue for `sandbox_id`'s `action`, as
+    /// the report names it: [`Wait::UploadRefused`] when it is an upload of
+    /// `artifact` whose last attempt, of exactly that artifact, the control
+    /// plane refused.
+    fn upload_wait(
+        &self,
+        sandbox_id: &str,
+        action: DrainAction,
+        artifact: Option<&str>,
+        wait: Wait,
+    ) -> Wait {
+        let refused = action == DrainAction::Upload
+            && self
+                .failures
+                .get(&(sandbox_id.to_owned(), action))
+                .is_some_and(|last| last.upload_refused && last.artifact.as_deref() == artifact);
+        match wait {
+            Wait::Work(_) if refused => Wait::UploadRefused { queued: false },
+            Wait::Queued(_) if refused => Wait::UploadRefused { queued: true },
+            other => other,
+        }
     }
 
     /// Why `action`'s last attempt failed under this generation, as a
@@ -801,7 +839,7 @@ impl Stage {
     fn wait(&self, inputs: &PlanInputs, sandbox_id: &str) -> Option<(Wait, Option<String>)> {
         let work = |action, artifact| {
             Some((
-                Wait::Work(action),
+                inputs.upload_wait(sandbox_id, action, artifact, Wait::Work(action)),
                 inputs.last_failure(sandbox_id, action, artifact),
             ))
         };
@@ -874,7 +912,7 @@ impl Stage {
             Some(running) if matches!(self.step, Step::Finished | Step::Evacuated(_)) => {
                 let kind = running.kind();
                 vec![(
-                    Wait::Work(kind),
+                    inputs.upload_wait(id, kind, running.artifact(), Wait::Work(kind)),
                     inputs.last_failure(id, kind, running.artifact()),
                 )]
             }
@@ -882,7 +920,12 @@ impl Stage {
                 .other_artifacts(inputs, row)
                 .map(|(artifact, _)| {
                     (
-                        Wait::Work(DrainAction::Upload),
+                        inputs.upload_wait(
+                            id,
+                            DrainAction::Upload,
+                            Some(artifact),
+                            Wait::Work(DrainAction::Upload),
+                        ),
                         inputs.last_failure(id, DrainAction::Upload, Some(artifact)),
                     )
                 })
@@ -1039,7 +1082,7 @@ impl DrainPlan {
             if windowed.reported {
                 self.wait(
                     &id,
-                    Wait::Queued(kind),
+                    inputs.upload_wait(&id, kind, windowed.action.artifact(), Wait::Queued(kind)),
                     inputs.last_failure_of(&windowed.action),
                 );
             }
@@ -1074,7 +1117,8 @@ impl DrainPlan {
         }
         if windowed.reported {
             let failure = inputs.last_failure_of(&windowed.action);
-            self.wait(&id, Wait::Work(kind), failure);
+            let wait = inputs.upload_wait(&id, kind, windowed.action.artifact(), Wait::Work(kind));
+            self.wait(&id, wait, failure);
         }
         self.actions.push(windowed.action);
         None

@@ -45,8 +45,8 @@ mod suspend;
 mod suspend_snapshot;
 mod teardown_suspend;
 
-pub(super) use self::artifact_backup::BackupCaller;
 use self::artifact_backup::reupload_format_from_sidecar;
+pub(super) use self::artifact_backup::{BackupCaller, ReuploadDestinationMissing};
 #[cfg(test)]
 use self::artifact_backup::{
     artifact_backup_format, artifact_backup_lookup_error, current_instance_backup_precondition,

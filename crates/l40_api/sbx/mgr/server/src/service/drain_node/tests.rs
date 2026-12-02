@@ -82,6 +82,7 @@ fn failed(reason: &str) -> DrainFailure {
     DrainFailure {
         reason: reason.to_owned(),
         artifact: None,
+        upload_refused: false,
     }
 }
 
@@ -1019,6 +1020,7 @@ fn each_sandbox_has_one_stage_its_slot_action_and_wait_come_from() {
                                                     }
                                                     .to_owned(),
                                                 ),
+                                                upload_refused: false,
                                             },
                                         )
                                     })
@@ -1410,6 +1412,7 @@ fn while_holding_a_suspend_waiting_for_disk_has_its_pin_uploaded_after_the_vms()
                 DrainFailure {
                     reason: "the control plane refused it".to_owned(),
                     artifact: Some(FULL_ARTIFACT.to_owned()),
+                    upload_refused: false,
                 },
             )]),
             ..inputs.clone()
@@ -1652,6 +1655,7 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
             DrainFailure {
                 reason: "connection reset".to_owned(),
                 artifact: Some(FULL_ARTIFACT.to_owned()),
+                upload_refused: false,
             },
         )]),
         ..PlanInputs::default()
@@ -1706,6 +1710,7 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
                 DrainFailure {
                     reason: "connection reset".to_owned(),
                     artifact: Some(NAMED_ARTIFACT.to_owned()),
+                    upload_refused: false,
                 },
             )]),
             ..inputs.clone()
@@ -2574,6 +2579,85 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     assert!(finished(&report), "{report:?}");
 }
 
+/// An upload whose destination lookup the control plane answered
+/// `NOT_FOUND` (the reupload's `ClusterRowMissing`) is reported with
+/// `DRAIN_PENDING_REASON_UPLOAD_REFUSED` and counted once in
+/// `sandbox.worker.drain.upload_refused`, read from the status's typed source.
+/// Any other upload failure, such as an unreachable control plane, keeps the
+/// drain's work code and counts nothing. Either way it is still pending and
+/// planned again.
+#[test]
+fn an_upload_the_control_plane_refused_is_named_and_counted() {
+    use crate::proto::DrainPendingReason as R;
+    use crate::service::grpc_lifecycle::{
+        OrgSnapshotConfigResolution, reupload_resolution_to_config,
+    };
+    let refused =
+        reupload_resolution_to_config(OrgSnapshotConfigResolution::ClusterRowMissing, true)
+            .unwrap_err();
+    for (case, status, code, counted) in [
+        ("refused", refused, R::UploadRefused, 1),
+        (
+            "unreachable",
+            Status::unavailable("can't reach cluster-api"),
+            R::DrainWork,
+            0,
+        ),
+    ] {
+        let actions = DrainActions::default();
+        assert!(actions.failures(7).is_empty());
+        assert!(actions.start("a", runs_upload_of(FULL_ARTIFACT)));
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        actions.finish(7, "a", Some(ActionFailure::from_status(&status)));
+        let refusals = counters
+            .finish()
+            .into_iter()
+            .filter(|counter| counter.name == "sandbox.worker.drain.upload_refused")
+            .map(|counter| (counter.value, counter.tags))
+            .collect::<Vec<_>>();
+        assert_eq!(refusals, vec![(1, Vec::new()); counted], "{case}");
+
+        let inputs = PlanInputs {
+            pending_backups: pending("a", FULL_ARTIFACT),
+            failures: actions.failures(7),
+            ..PlanInputs::default()
+        };
+        let planned = plan(&[pinned_suspended("a")], &inputs);
+        let report = report(planned, &BTreeMap::new(), &BTreeSet::new());
+        let [entry] = report.pending.as_slice() else {
+            panic!("{case}: one pending entry: {report:?}");
+        };
+        assert_eq!(entry.reason_code(), code, "{case}");
+        assert_eq!(entry.wait(), WireWait::Moving, "{case}");
+        assert!(
+            entry.reason.contains("the last upload failed"),
+            "{case}: {entry:?}"
+        );
+    }
+
+    // A refusal recorded for another kind of the drain's work names nothing.
+    let actions = DrainActions::default();
+    assert!(actions.failures(7).is_empty());
+    assert!(actions.start("a", runs(DrainAction::Suspend)));
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let refused =
+        reupload_resolution_to_config(OrgSnapshotConfigResolution::ClusterRowMissing, true)
+            .unwrap_err();
+    actions.finish(7, "a", Some(ActionFailure::from_status(&refused)));
+    assert!(
+        counters
+            .finish()
+            .iter()
+            .all(|counter| counter.name != "sandbox.worker.drain.upload_refused")
+    );
+    assert!(
+        actions
+            .failures(7)
+            .values()
+            .all(|failure| !failure.upload_refused)
+    );
+}
+
 /// Failures are kept under the generation they happened in: a later drain
 /// starts from none, and a failure of an action an earlier generation started
 /// isn't kept for the new one.
@@ -2590,6 +2674,7 @@ fn a_new_generation_forgets_the_old_failures() {
             DrainFailure {
                 reason: "no space".to_owned(),
                 artifact: Some(UNPINNED_ARTIFACT.to_owned()),
+                upload_refused: false,
             }
         )])
     );
@@ -3221,7 +3306,7 @@ fn a_failed_upload_is_named_the_last_uploads_failure_once() {
     assert!(actions.failures(7).is_empty());
     assert!(actions.start("a", runs_upload_of(FULL_ARTIFACT)));
     let answered = upload_gave_up("the store refused it".to_owned());
-    actions.finish(7, "a", Some(answered.message().to_owned()));
+    actions.finish(7, "a", Some(answered.message().to_owned().into()));
     let mut suspended = row("a", SandboxState::Suspended);
     suspended.pin = Some((FULL_ARTIFACT.into(), ArtifactKind::Full));
     let planned = plan(
@@ -3258,6 +3343,7 @@ fn an_upload_failure_is_the_reason_only_of_its_own_artifacts_wait() {
             DrainFailure {
                 reason: "connection reset".to_owned(),
                 artifact: Some(artifact.to_owned()),
+                upload_refused: false,
             },
         )])
     };

@@ -299,3 +299,10 @@ pub fn abandoned_restore_disposition(disposition: AbandonedRestoreDisposition) {
         &[tag("disposition", disposition)],
     );
 }
+
+/// One of the drain's uploads failed because the control plane answered its
+/// destination lookup `NOT_FOUND`. One count per failed attempt, with no
+/// cause or sandbox tag; the drain's pending entry names the sandbox.
+pub fn drain_upload_refused() {
+    counter("sandbox.worker.drain.upload_refused", 1, &[]);
+}
