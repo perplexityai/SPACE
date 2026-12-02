@@ -59,6 +59,7 @@ use pplx_space_api::controllers::substrate::runtime_upgrade::{
     attribute, decide,
 };
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_environment_policy_store::{
     RuntimeEnvironmentPolicy, RuntimeEnvironmentState,
 };
@@ -66,7 +67,6 @@ use pplx_space_runtime_upgrade_campaign_store::{
     self as store, Campaign, CampaignKind, ItemError, ItemOutcome, LeasedItem, SandboxCandidate,
 };
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{CampaignDriver, MAX_ATTEMPTS, Plan, ScanPlan, SubjectPage};
@@ -89,7 +89,7 @@ pub(super) const PLAN_CHANGED: &str =
 
 /// Drives `sandboxes` campaigns of one substrate's sandboxes.
 pub struct SandboxDriver<D> {
-    pool: PgPool,
+    pool: Db,
     /// The substrate's `sandboxes.managed_by`: only its sandboxes are found.
     managed_by: &'static str,
     dispatcher: Arc<D>,
@@ -98,9 +98,9 @@ pub struct SandboxDriver<D> {
 impl<D: SandboxUpgradeDispatcher> SandboxDriver<D> {
     /// A driver for the sandboxes `managed_by` owns
     /// (`SubstrateAdapter::managed_by`), moved through `dispatcher`.
-    pub fn new(pool: PgPool, managed_by: &'static str, dispatcher: D) -> Self {
+    pub fn new(pool: impl Into<Db>, managed_by: &'static str, dispatcher: D) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             managed_by,
             dispatcher: Arc::new(dispatcher),
         }
@@ -187,7 +187,7 @@ struct Inputs {
 }
 
 impl Inputs {
-    async fn read(pool: &PgPool) -> Result<Self, String> {
+    async fn read(pool: &Db) -> Result<Self, String> {
         let policy = pplx_space_runtime_environment_policy_store::get(pool)
             .await
             .map_err(|error| format!("reading the policy failed: {error}"))?;
@@ -428,7 +428,7 @@ fn error_outcome(error: DispatchError) -> ItemOutcome {
 /// sandbox is still on the source, and the policy still blocks the source
 /// with an edge to the target.
 async fn may_stop(
-    pool: &PgPool,
+    pool: &Db,
     campaign: &Campaign,
     execution: Option<&SandboxCandidate>,
 ) -> Result<Option<&'static str>, String> {
@@ -448,7 +448,7 @@ async fn may_stop(
 /// Whether a sandbox that published `execution` (`None`: no execution) is on
 /// `campaign`'s target, read fresh.
 async fn on_target(
-    pool: &PgPool,
+    pool: &Db,
     campaign: &Campaign,
     execution: Option<&SandboxCandidate>,
 ) -> Result<bool, String> {
@@ -460,7 +460,7 @@ async fn on_target(
 /// `execution` (`None`: no execution), read fresh, or `None` when it may: the
 /// sandbox is on the source or the target.
 async fn on_either_end(
-    pool: &PgPool,
+    pool: &Db,
     campaign: &Campaign,
     execution: Option<&SandboxCandidate>,
 ) -> Result<Option<&'static str>, String> {

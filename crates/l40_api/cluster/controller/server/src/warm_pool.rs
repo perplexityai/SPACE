@@ -33,7 +33,6 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_PROXY_PORT, PodEnvironment, SANDBOX_POOL_ROLE_WARM, SandboxPodConfigValues,
 };
-use sqlx::PgPool;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     sync::Semaphore,
@@ -171,7 +170,7 @@ impl Config {
 pub(crate) async fn run(
     kube: Client,
     cache: WarmPoolKubeCache,
-    pool: PgPool,
+    pool: impl Into<Db>,
     substrate: Arc<Substrate>,
     shutdown_token: CancellationToken,
 ) -> Result<(), WarmPoolError> {
@@ -448,9 +447,8 @@ struct Reconciler {
     pod_cache: PodCache,
     node_store: Store<Node>,
     store: WarmPoolStore,
-    /// The pool `store` wraps, for the reads and transactions that still take
-    /// the driver's pool.
-    pool: PgPool,
+    /// The pool `store` wraps, for the reads and transactions outside it.
+    pool: Db,
     substrate: Arc<Substrate>,
     namespace: String,
     pod_config: SandboxPodConfigValues,
@@ -530,19 +528,20 @@ impl Reconciler {
     fn new(
         kube: Client,
         cache: WarmPoolKubeCache,
-        pool: PgPool,
+        pool: impl Into<Db>,
         substrate: Arc<Substrate>,
         namespace: String,
         pod_config: SandboxPodConfigValues,
         tuning: ReconcilerTuning,
     ) -> Self {
+        let pool = pool.into();
         let node_group_placement =
             NodeGroupPlacementResolver::new(pool.clone(), pod_config.node_group_placement);
         Self {
             kube,
             pod_cache: cache.pods,
             node_store: cache.nodes,
-            store: WarmPoolStore::new(Db::from(pool.clone())),
+            store: WarmPoolStore::new(pool.clone()),
             pool,
             substrate,
             namespace,
@@ -1373,7 +1372,7 @@ impl Reconciler {
             &self.shutdown_token,
             pool_pod_environment(
                 gate,
-                &Db::from(self.pool.clone()),
+                &self.pool,
                 config.template_release_id,
                 config.template_name.as_str(),
                 &config.content_hash.to_string(),

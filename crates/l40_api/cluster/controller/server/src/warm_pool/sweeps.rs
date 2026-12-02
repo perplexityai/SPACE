@@ -7,7 +7,6 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, api::DeleteParams};
 use pplx_space_api::controllers::substrate::SubstrateAdapter;
 use pplx_space_cluster_pool::{PoolConfig, PoolError, PoolSlot, WarmPoolStore};
-use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 
@@ -472,7 +471,7 @@ impl Reconciler {
 
     pub(super) async fn fence_open_slot_tx(&self, id: Uuid) -> Result<bool, PoolError> {
         Box::pin(async move {
-            let mut tx = Db::from(self.pool.clone()).begin().await?;
+            let mut tx = self.pool.begin().await?;
             let ok = WarmPoolStore::lock_open_slot_for_delete(&mut tx, id).await?
                 && WarmPoolStore::fence_open_slot(&mut tx, id).await?;
             if ok {
@@ -485,7 +484,7 @@ impl Reconciler {
 
     pub(super) async fn reap_fenced_tx(&self, id: Uuid) -> Result<(), PoolError> {
         Box::pin(async move {
-            let mut tx = Db::from(self.pool.clone()).begin().await?;
+            let mut tx = self.pool.begin().await?;
             let z = Duration::ZERO;
             if WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(&mut tx, id, z).await? {
                 WarmPoolStore::delete_locked_claimed_slot(&mut tx, id).await?;
@@ -557,7 +556,7 @@ impl Reconciler {
                 self.timed_finalize_block("delete-claimed-slot-finalize", 4, async {
                     let mut tx = self.pool.begin().await.map_err(WarmPoolError::io)?;
                     if !WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(
-                        &mut *tx,
+                        &mut tx,
                         slot.id,
                         self.claimed_slot_timeout,
                     )
@@ -566,7 +565,7 @@ impl Reconciler {
                     {
                         return Ok(false);
                     }
-                    WarmPoolStore::delete_locked_claimed_slot(&mut *tx, slot.id)
+                    WarmPoolStore::delete_locked_claimed_slot(&mut tx, slot.id)
                         .await
                         .map_err(WarmPoolError::io)?;
                     tx.commit().await.map_err(WarmPoolError::io)?;
@@ -589,16 +588,16 @@ impl Reconciler {
         let deleted = self
             .timed_finalize_block("cleanup-pending-finalize", 5, async {
                 let mut tx = self.pool.begin().await.map_err(WarmPoolError::io)?;
-                if !WarmPoolStore::lock_cleanup_pending_slot_for_delete(&mut *tx, slot.id)
+                if !WarmPoolStore::lock_cleanup_pending_slot_for_delete(&mut tx, slot.id)
                     .await
                     .map_err(WarmPoolError::io)?
                 {
                     return Ok(false);
                 }
-                delete_with_dependents(&mut *tx, slot.reserved_sandbox_id)
+                delete_with_dependents(&mut tx, slot.reserved_sandbox_id)
                     .await
                     .map_err(WarmPoolError::io)?;
-                WarmPoolStore::delete_locked_cleanup_pending_slot(&mut *tx, slot.id)
+                WarmPoolStore::delete_locked_cleanup_pending_slot(&mut tx, slot.id)
                     .await
                     .map_err(WarmPoolError::io)?;
                 tx.commit().await.map_err(WarmPoolError::io)?;

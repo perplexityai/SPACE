@@ -19,6 +19,7 @@ use pplx_space_execution_spec::VcpuCount;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,

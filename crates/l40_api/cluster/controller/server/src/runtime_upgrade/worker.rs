@@ -8,7 +8,6 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_upgrade_campaign_store::{
     self as store, Campaign, ItemError, ItemOutcome, LeasedItem,
 };
-use sqlx::PgPool;
 use tokio::time::Instant;
 
 use super::{CampaignDriver, MAX_ATTEMPTS};
@@ -55,7 +54,7 @@ fn renewal_interval(lease: Duration) -> Duration {
 /// What a dispatch task needs, and nothing else from the reconciler.
 #[derive(Clone)]
 pub(super) struct Worker {
-    pool: PgPool,
+    pool: Db,
     /// Clamped as the store clamps it, so the worker's deadlines are the
     /// database's or earlier.
     lease: Duration,
@@ -63,9 +62,9 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn new(pool: PgPool, lease: Duration, deadline: Duration) -> Self {
+    pub(super) fn new(pool: impl Into<Db>, lease: Duration, deadline: Duration) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             lease: store::clamp_lease(lease),
             deadline,
         }
@@ -106,7 +105,7 @@ impl Worker {
         let attempt = Instant::now();
         let held_from = match tokio::time::timeout_at(
             first_held_until,
-            store::renew_lease(&Db::from(self.pool.clone()), &item, lease),
+            store::renew_lease(&self.pool, &item, lease),
         )
         .await
         {
@@ -201,11 +200,8 @@ impl Worker {
                 return;
             }
             let attempt = Instant::now();
-            match tokio::time::timeout_at(
-                held_until,
-                store::renew_lease(&Db::from(self.pool.clone()), item, lease),
-            )
-            .await
+            match tokio::time::timeout_at(held_until, store::renew_lease(&self.pool, item, lease))
+                .await
             {
                 Ok(Ok(true)) => held_until = attempt + held_for(lease),
                 Ok(Ok(false)) | Err(_) => return,

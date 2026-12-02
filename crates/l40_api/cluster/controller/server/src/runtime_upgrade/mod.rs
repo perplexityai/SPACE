@@ -77,7 +77,6 @@ use pplx_space_runtime_upgrade_campaign_store::{
     self as store, Campaign, CampaignId, CampaignKind, CampaignPhase, ItemOutcome, ItemPhase,
     LeasedItem,
 };
-use sqlx::PgPool;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -305,8 +304,8 @@ impl Drivers {
 /// `origins` is which storage locations the template driver uses
 /// ([`template_storage_origins`]).
 pub fn cluster_drivers(
-    pool: PgPool,
-    credentials_pool: PgPool,
+    pool: impl Into<Db>,
+    credentials_pool: impl Into<Db>,
     boots_twins: bool,
     workers: TwinWorkerReader,
     origins: TemplateStorageOrigins,
@@ -451,7 +450,7 @@ pub struct TickReport {
 }
 
 pub struct Reconciler {
-    pool: PgPool,
+    pool: Db,
     drivers: Drivers,
     worker: worker::Worker,
     config: ReconcilerConfig,
@@ -461,7 +460,8 @@ pub struct Reconciler {
 }
 
 impl Reconciler {
-    pub fn new(pool: PgPool, drivers: Drivers, config: ReconcilerConfig) -> Self {
+    pub fn new(pool: impl Into<Db>, drivers: Drivers, config: ReconcilerConfig) -> Self {
+        let pool = pool.into();
         Self {
             worker: worker::Worker::new(pool.clone(), config.lease, config.item_deadline),
             pool,
@@ -612,7 +612,7 @@ impl Reconciler {
     /// Pause `campaign` if it's over its failure budget. `true` when it's
     /// paused now, or the check failed and nothing should be leased.
     async fn pause_if_over_budget(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
-        match store::pause_if_over_budget(&Db::from(self.pool.clone()), campaign.id).await {
+        match store::pause_if_over_budget(&self.pool, campaign.id).await {
             Ok(true) => {
                 metrics::campaign_auto_paused(campaign.kind.as_str());
                 tracing::warn!(
@@ -683,7 +683,7 @@ impl Reconciler {
             return PassProgress::Continues;
         }
         match store::insert_pending(
-            &Db::from(self.pool.clone()),
+            &self.pool,
             campaign.id,
             subject_kind,
             &page.on_source,
@@ -767,8 +767,7 @@ impl Reconciler {
     }
 
     async fn lease(&self, campaign: &Campaign) -> Vec<LeasedItem> {
-        let db = Db::from(self.pool.clone());
-        store::lease_items(&db, campaign.id, self.config.lease, LEASE_SCAN)
+        store::lease_items(&self.pool, campaign.id, self.config.lease, LEASE_SCAN)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(campaign_id = %campaign.id, %error, "runtime_upgrade: leasing items failed");
@@ -781,7 +780,7 @@ impl Reconciler {
     /// source when its page was read been examined with nothing changing
     /// underneath. `true` when this call completed it.
     async fn complete_if_done(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
-        match store::complete_if_drained(&Db::from(self.pool.clone()), campaign.id).await {
+        match store::complete_if_drained(&self.pool, campaign.id).await {
             Ok(true) => {
                 tracing::info!(campaign_id = %campaign.id, "runtime_upgrade: the campaign completed");
                 report.completed.push(campaign.id);
@@ -849,7 +848,7 @@ fn report_campaigns(campaigns: &[Campaign]) {
 /// Run the reconciler until `shutdown` fires. Disabled, it only waits.
 pub async fn run(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     drivers: Drivers,
     shutdown: CancellationToken,
 ) {
