@@ -31,6 +31,13 @@ use tonic::{Code, Request, Response, Status};
 /// Turns delivery on for a worker when truthy. Off by default; an
 /// unrecognized value reads as off.
 const ENABLED_ENV: &str = "SPACE_NODECTL_FIREWALL_RULES_ENABLED";
+/// Names one worker, by node ID or Kubernetes node name, that applies its
+/// rules but never reports them, so a Kind scenario can show that unreported
+/// rules never complete. Read only with `test-hooks`.
+const WITHHOLD_REPORT_HOOK: &str = "SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT";
+/// `pplx_space_sandbox_pod`'s name for it, which node-ctl links only with
+/// `kubernetes`.
+const K8S_NODE_NAME_ENV: &str = "SPACE_K8S_NODE_NAME";
 
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
 /// After a failed Fetch, the wait before the next: this, doubling up to
@@ -154,6 +161,7 @@ impl Delivery {
     pub(crate) fn start(
         env: &dyn Environment,
         role: Option<NodeRole>,
+        node_id: &str,
         manager: NodeManagerGrpcClient,
     ) -> Self {
         let (raw, delivers) = delivers(env, role);
@@ -164,7 +172,12 @@ impl Delivery {
             delivers,
             "firewall rules delivery"
         );
-        Self(delivers.then(|| spawn(ClusterAndManager { manager })))
+        Self(delivers.then(|| {
+            spawn(
+                ClusterAndManager { manager },
+                Report::from_env(env, node_id),
+            )
+        }))
     }
 
     pub(crate) fn wake(&self) -> Option<Wake> {
@@ -198,9 +211,34 @@ fn delivers(env: &dyn Environment, role: Option<NodeRole>) -> (Option<String>, b
     (raw, delivers)
 }
 
+/// Whether a pass reports node-manager's answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Report {
+    Send,
+    /// Only a test hook withholds it.
+    Withhold,
+}
+
+impl Report {
+    fn from_env(env: &dyn Environment, node_id: &str) -> Self {
+        let Some(named) = pplx_space_test_hooks::test_hook(env, WITHHOLD_REPORT_HOOK) else {
+            return Self::Send;
+        };
+        let named = named.trim();
+        let node_name = env.var(K8S_NODE_NAME_ENV).ok();
+        let names_this = named == node_id || node_name.as_deref().map(str::trim) == Some(named);
+        // An empty hook names no worker, even one with an empty node name.
+        if !named.is_empty() && names_this {
+            Self::Withhold
+        } else {
+            Self::Send
+        }
+    }
+}
+
 /// Start the delivery task, which fetches once at start and stops when its
 /// handle drops; deliveries never overlap.
-pub(crate) fn spawn(hops: impl Hops) -> (Wake, AbortOnDropHandle<()>) {
+pub(crate) fn spawn(hops: impl Hops, reporting: Report) -> (Wake, AbortOnDropHandle<()>) {
     let notify = Arc::new(Notify::new());
     let wake = Wake(notify.clone());
     // The startup pass, so work already pending needs no wake.
@@ -210,7 +248,7 @@ pub(crate) fn spawn(hops: impl Hops) -> (Wake, AbortOnDropHandle<()>) {
             notify.notified().await;
             // A wake stays pending until a Fetch is answered.
             let mut retry_in = FETCH_RETRY_FIRST;
-            while !deliver(&hops).await {
+            while !deliver(&hops, reporting).await {
                 tokio::select! {
                     () = tokio::time::sleep(retry_in) => {}
                     () = notify.notified() => {}
@@ -298,7 +336,7 @@ impl Question {
 }
 
 /// One pass; false when its Fetch wasn't answered, so the pass didn't happen.
-async fn deliver(hops: &impl Hops) -> bool {
+async fn deliver(hops: &impl Hops, reporting: Report) -> bool {
     let FetchFirewallRulesResponse {
         node_id,
         assignment,
@@ -314,13 +352,14 @@ async fn deliver(hops: &impl Hops) -> bool {
             return false;
         }
     };
-    sync_and_report(hops, node_id, assignment, pending_round).await;
+    sync_and_report(hops, reporting, node_id, assignment, pending_round).await;
     true
 }
 
 /// Sync what a Fetch answered and report node-manager's answer to its round.
 async fn sync_and_report(
     hops: &impl Hops,
+    reporting: Report,
     node_id: String,
     assignment: Option<FirewallRulesAssignment>,
     pending_round: Option<FirewallRulesPendingRound>,
@@ -376,6 +415,13 @@ async fn sync_and_report(
         );
         return;
     };
+    if reporting == Report::Withhold {
+        tracing::warn!(
+            question.round,
+            "firewall rules report withheld by a test hook"
+        );
+        return;
+    }
     let Some(report) = question.report(&node_id, observation) else {
         tracing::warn!(
             question.round,
@@ -446,9 +492,12 @@ pub async fn serve_firewall_wake_for_test(
         .expect("cluster endpoint configured once per process");
     // Nothing drains the reconcile queue, so drains are dropped.
     let (tx, _) = tokio::sync::mpsc::channel(1);
-    let (wake, delivery) = spawn(ClusterAndManager {
-        manager: pplx_space_node_mgr_client::lazy_at(node_mgr_socket),
-    });
+    let (wake, delivery) = spawn(
+        ClusterAndManager {
+            manager: pplx_space_node_mgr_client::lazy_at(node_mgr_socket),
+        },
+        Report::Send,
+    );
     let service = crate::NodeCtlService::new(
         tx.clone(),
         crate::ClusterReconcileTrigger::new(tx, ""),

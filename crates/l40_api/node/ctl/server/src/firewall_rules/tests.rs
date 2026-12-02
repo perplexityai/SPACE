@@ -87,9 +87,13 @@ struct Node {
 impl Node {
     /// Delivery on, its startup Fetch not yet answered.
     fn start() -> Self {
+        Self::reporting(Report::Send)
+    }
+
+    fn reporting(reporting: Report) -> Self {
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let (tx, drains) = mpsc::channel(8);
-        let (wake, delivery) = spawn(Scripted(calls_tx));
+        let (wake, delivery) = spawn(Scripted(calls_tx), reporting);
         let service = NodeCtlService::new(
             tx.clone(),
             crate::ClusterReconcileTrigger::new(tx, NODE),
@@ -667,7 +671,7 @@ async fn only_an_enabled_worker_delivers() {
             env.set("SPACE_NODECTL_FIREWALL_RULES_ENABLED", raw);
         }
         // Dropped at once, which stops it before its first hop.
-        let delivery = Delivery::start(&env, role, pplx_space_node_mgr_client::lazy());
+        let delivery = Delivery::start(&env, role, NODE, pplx_space_node_mgr_client::lazy());
         assert_eq!(delivery.wake().is_some(), expected, "{raw:?} on {role:?}");
     }
 }
@@ -704,9 +708,52 @@ async fn only_a_delivery_task_that_ended_is_detected() {
     tokio::time::timeout(QUIET, off.ended())
         .await
         .expect_err("off never ends");
-    let mut panicked = Delivery(Some(spawn(Panics)));
+    let mut panicked = Delivery(Some(spawn(Panics, Report::Send)));
     let ended = tokio::time::timeout(QUIET, panicked.ended())
         .await
         .expect("a panic ends the task");
     assert!(ended.is_err_and(|error| error.is_panic()));
+}
+
+// Catches the hook matched against the wrong identity, or withholding another
+// worker's report.
+#[test]
+fn the_withhold_hook_names_only_this_worker() {
+    let cases = [
+        (None, None, Report::Send),
+        (Some(NODE), None, Report::Withhold),
+        (
+            Some(" kind-worker "),
+            Some(" kind-worker"),
+            Report::Withhold,
+        ),
+        (Some("kind-worker2"), Some("kind-worker"), Report::Send),
+        (Some(" "), Some(""), Report::Send),
+    ];
+    for (hook, node_name, expected) in cases {
+        let mut env = pplx_space_test_env::TestEnv::default();
+        if let Some(hook) = hook {
+            env.set("SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT", hook);
+        }
+        if let Some(node_name) = node_name {
+            env.set("SPACE_K8S_NODE_NAME", node_name);
+        }
+        assert_eq!(Report::from_env(&env, NODE), expected, "{hook:?}");
+    }
+}
+
+// Catches a withheld report still sent, its Fetch or Sync skipped, or delivery
+// stopping after it.
+#[tokio::test(start_paused = true)]
+async fn a_withheld_report_is_never_sent() {
+    let mut node = Node::reporting(Report::Withhold);
+    node.fetch().await.send(Ok(nothing())).unwrap();
+    let age = Duration::from_secs(5);
+    for number in [7, 8] {
+        node.fetched(asked(round(number, 12, age))).await;
+        let (request, reply) = node.sync().await;
+        assert_eq!(request, asking(number, 12));
+        reply.send(Ok(answered(number, 12))).unwrap();
+        node.quiet().await;
+    }
 }
