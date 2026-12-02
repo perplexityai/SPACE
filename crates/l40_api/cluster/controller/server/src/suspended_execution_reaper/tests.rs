@@ -184,7 +184,7 @@ impl RetireSink for FakeSink {
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
         _min_age: PositiveDuration,
-    ) -> Result<Vec<StaleExecutionCandidate>, sqlx::Error> {
+    ) -> Result<Vec<StaleExecutionCandidate>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.list_calls.push((after_sandbox_id, upper_bound));
         if state.pages.is_empty() {
@@ -192,18 +192,18 @@ impl RetireSink for FakeSink {
         }
         match state.pages.remove(0) {
             Some(page) => Ok(page),
-            None => Err(sqlx::Error::PoolClosed),
+            None => Err(DbError::from(sqlx::Error::PoolClosed)),
         }
     }
 
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error> {
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError> {
         Ok(self.0.lock().unwrap().max_sandbox_id)
     }
 
     async fn retire_stale_execution(
         &self,
         candidate: &StaleExecutionCandidate,
-    ) -> Result<RetireOutcome, sqlx::Error> {
+    ) -> Result<RetireOutcome, DbError> {
         let mut state = self.0.lock().unwrap();
         state.retire_calls.push(candidate.clone());
         Ok(state.retire_outcome.expect("outcome configured"))

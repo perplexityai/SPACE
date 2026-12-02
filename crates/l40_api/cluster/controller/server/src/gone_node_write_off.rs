@@ -17,6 +17,7 @@ use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
 use pplx_space_node_registration_store::locks;
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_store::{
     drain as sandbox_drain,
     lost::{DEAD_UPLOAD_SETTLE, release_created_residents_on_gone_node, write_off_lost_sandboxes},
@@ -35,19 +36,22 @@ use sqlx::{PgPool, Postgres, Transaction};
 /// `node_k8s`, so without the lock a concurrent drain-phase change or a
 /// reflector uid bump committing mid-transaction would be invisible to it.
 /// The shared lock holds those writers off until commit, or waits for theirs
-/// and then reads the committed version, refusing on drift.
-pub(crate) async fn node_identity_holds(
-    tx: &mut Transaction<'_, Postgres>,
+/// and then reads the committed version, refusing on drift. The caller must
+/// pass its open transaction: the locks last until it ends, and outside one
+/// each lock ends with its own statement.
+pub(crate) async fn node_identity_holds<C>(
+    tx: &mut C,
     node_id: NodeId,
     drain_phase: Option<&str>,
     expected_uid: Option<&str>,
-) -> Result<bool, sqlx::Error> {
-    if !locks::share_lock_k8s_node_in_drain_phase(&mut **tx, node_id, drain_phase).await? {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if !locks::share_lock_k8s_node_in_drain_phase(&mut *tx, node_id, drain_phase).await? {
         return Ok(false);
     }
-    locks::share_lock_k8s_registration_with_uid(&mut **tx, node_id, expected_uid)
-        .await
-        .map_err(sqlx::Error::from)
+    locks::share_lock_k8s_registration_with_uid(&mut *tx, node_id, expected_uid).await
 }
 
 /// Emit the `sandbox_lost` and `sandbox_failed` pair for a committed flip. The
@@ -78,7 +82,7 @@ pub(crate) async fn begin_verified_gone_node_tx<'a>(
     expected_uid: Option<&str>,
 ) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if !node_identity_holds(&mut tx, node_id, Some(drain_phase), expected_uid).await? {
+    if !node_identity_holds(&mut *tx, node_id, Some(drain_phase), expected_uid).await? {
         tx.rollback().await?;
         return Ok(None);
     }

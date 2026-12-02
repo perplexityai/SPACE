@@ -4,20 +4,20 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_durations::PositiveDuration;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_store::k8s_executions::suspended_reaper;
 use pplx_space_sandbox_store::repair::unplace_suspended_after_execution_retired;
 use pplx_space_sandbox_store::row_locks;
-use sqlx::PgPool;
 
 use super::{RetireOutcome, RetireSink, StaleExecutionCandidate};
 
 pub struct ExecutionDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl ExecutionDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -37,9 +37,9 @@ impl RetireSink for ExecutionDbStore {
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
         min_age: PositiveDuration,
-    ) -> Result<Vec<StaleExecutionCandidate>, sqlx::Error> {
+    ) -> Result<Vec<StaleExecutionCandidate>, DbError> {
         let rows = pplx_space_sandbox_store::stale_suspended_executions::list(
-            &self.pool,
+            &self.db,
             batch_size,
             after_sandbox_id,
             upper_bound,
@@ -60,14 +60,13 @@ impl RetireSink for ExecutionDbStore {
             .collect())
     }
 
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error> {
-        Ok(
-            pplx_space_sandbox_store::sandbox_id_bounds::newest_managed_by(
-                &self.pool,
-                SubstrateKind::Kubernetes,
-            )
-            .await?,
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError> {
+        pplx_space_sandbox_store::sandbox_id_bounds::newest_managed_by(
+            &self.db,
+            SubstrateKind::Kubernetes,
         )
+        .await
+        .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
     }
 
     /// One transaction, mirroring the API-driven suspend's
@@ -98,17 +97,17 @@ impl RetireSink for ExecutionDbStore {
     async fn retire_stale_execution(
         &self,
         candidate: &StaleExecutionCandidate,
-    ) -> Result<RetireOutcome, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+    ) -> Result<RetireOutcome, DbError> {
+        let mut tx = self.db.begin().await?;
 
-        let lifecycle = row_locks::lock_lifecycle(&mut *tx, candidate.sandbox_id).await?;
+        let lifecycle = row_locks::lock_lifecycle(&mut tx, candidate.sandbox_id).await?;
         if lifecycle.as_deref() != Some("suspended") {
             tx.rollback().await?;
             return Ok(RetireOutcome::SkippedRaced);
         }
 
         let retired = suspended_reaper::retire_stale_execution(
-            &mut *tx,
+            &mut tx,
             candidate.sandbox_id,
             candidate.generation,
             &candidate.pod_name,
@@ -121,13 +120,13 @@ impl RetireSink for ExecutionDbStore {
         }
 
         pplx_space_sandbox_store::port_exposures::invalidate_open_observations(
-            &mut *tx,
+            &mut tx,
             candidate.sandbox_id,
         )
         .await?;
 
         let projected =
-            unplace_suspended_after_execution_retired(&mut *tx, candidate.sandbox_id).await?;
+            unplace_suspended_after_execution_retired(&mut tx, candidate.sandbox_id).await?;
         if !projected {
             tx.rollback().await?;
             return Ok(RetireOutcome::SkippedSnapshotNotCurrent);

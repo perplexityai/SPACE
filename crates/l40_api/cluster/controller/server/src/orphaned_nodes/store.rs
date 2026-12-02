@@ -13,17 +13,17 @@ use pplx_space_accounts::NodeId;
 use pplx_space_node_registration_store::orphaned_nodes::{
     self, OrphanCandidateRow, PinnedOrphanCandidateRow,
 };
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::{OrphanCandidate, OrphanedNodesSink, PinnedOrphanCandidate};
 
 pub struct NodeDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl NodeDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -32,13 +32,13 @@ impl OrphanedNodesSink for NodeDbStore {
         &self,
         limit: i64,
         after: Option<NodeId>,
-    ) -> Result<Vec<OrphanCandidate>, sqlx::Error> {
+    ) -> Result<Vec<OrphanCandidate>, DbError> {
         // `after` is the per-sweep cursor: the reconciler passes the
         // last-scanned id from the prior tick so a fixed `max_per_tick` cap
         // can't permanently starve later candidates when the front of the
         // ascending-`id` order is dominated by live K8s nodes. `None` lets
         // the first tick of a sweep start from the beginning.
-        let rows = orphaned_nodes::candidates(&self.pool, after, limit).await?;
+        let rows = orphaned_nodes::candidates(&self.db, after, limit).await?;
         Ok(rows
             .into_iter()
             .map(
@@ -59,10 +59,8 @@ impl OrphanedNodesSink for NodeDbStore {
         &self,
         node_id: NodeId,
         expected_uid: Option<String>,
-    ) -> Result<bool, sqlx::Error> {
-        orphaned_nodes::delete_if_orphan(&self.pool, node_id, expected_uid.as_deref())
-            .await
-            .map_err(sqlx::Error::from)
+    ) -> Result<bool, DbError> {
+        orphaned_nodes::delete_if_orphan(&self.db, node_id, expected_uid.as_deref()).await
     }
 
     async fn list_pinned_candidates(
@@ -70,9 +68,9 @@ impl OrphanedNodesSink for NodeDbStore {
         limit: i64,
         after: Option<NodeId>,
         live_k8s_node_names: &[String],
-    ) -> Result<Vec<PinnedOrphanCandidate>, sqlx::Error> {
-        let rows = orphaned_nodes::pinned_candidates(&self.pool, after, limit, live_k8s_node_names)
-            .await?;
+    ) -> Result<Vec<PinnedOrphanCandidate>, DbError> {
+        let rows =
+            orphaned_nodes::pinned_candidates(&self.db, after, limit, live_k8s_node_names).await?;
         Ok(rows
             .into_iter()
             .map(
@@ -96,10 +94,10 @@ impl OrphanedNodesSink for NodeDbStore {
         node_id: NodeId,
         expected_uid: Option<String>,
         expected_instance_id: String,
-    ) -> Result<bool, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.begin().await?;
         let started = orphaned_nodes::start_forced_drain_if_gone(
-            &mut *tx,
+            &mut tx,
             node_id,
             expected_uid.as_deref(),
             &expected_instance_id,

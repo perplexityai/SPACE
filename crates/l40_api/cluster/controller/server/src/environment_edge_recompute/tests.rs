@@ -11,11 +11,11 @@ struct FakeSink {
 }
 
 impl EdgeRecomputeSink for FakeSink {
-    async fn recompute_all_edges(&self) -> Result<RecomputeOutcome, sqlx::Error> {
+    async fn recompute_all_edges(&self) -> Result<RecomputeOutcome, DbError> {
         *self.calls.lock().unwrap() += 1;
         match self.outcomes.lock().unwrap().pop() {
             Some(Ok(outcome)) => Ok(outcome),
-            Some(Err(())) => Err(sqlx::Error::PoolTimedOut),
+            Some(Err(())) => Err(DbError::from(sqlx::Error::PoolTimedOut)),
             None => Ok(RecomputeOutcome::Recomputed { changed: 0 }),
         }
     }

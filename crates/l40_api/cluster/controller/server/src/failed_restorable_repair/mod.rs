@@ -49,8 +49,8 @@ use pplx_space_durations::PositiveDuration;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;
@@ -272,7 +272,7 @@ fn emit_repair_event(candidate: &RepairCandidate, marker_cleared: bool) {
     .emit_with(details);
 }
 
-pub async fn run(pool: PgPool, config: ReconcilerConfig, shutdown_token: CancellationToken) {
+pub async fn run(db: impl Into<Db>, config: ReconcilerConfig, shutdown_token: CancellationToken) {
     if !config.enabled {
         tracing::info!(
             "failed_restorable_repair disabled \
@@ -289,7 +289,7 @@ pub async fn run(pool: PgPool, config: ReconcilerConfig, shutdown_token: Cancell
         "starting failed_restorable_repair"
     );
 
-    let mut reconciler = Reconciler::new(RepairDbStore::new(pool));
+    let mut reconciler = Reconciler::new(RepairDbStore::new(db));
     let mut interval = tokio::time::interval(config.tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;

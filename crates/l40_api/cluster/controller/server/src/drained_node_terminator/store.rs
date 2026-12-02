@@ -271,7 +271,7 @@ impl NodeDbStore {
         // the undrain/reflector UPDATE until this transaction commits (or
         // waits for theirs and then re-reads the latest committed version,
         // refusing on drift).
-        if !node_identity_holds(&mut tx, node_id, Some(PHASE_DRAINED), expected_uid).await? {
+        if !node_identity_holds(&mut *tx, node_id, Some(PHASE_DRAINED), expected_uid).await? {
             tx.rollback().await?;
             return Ok(Vec::new());
         }
