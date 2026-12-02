@@ -3323,6 +3323,73 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
     Ok(())
 }
 
+/// Activation boots with the row's allocation: `activation_vcpu` is what the
+/// start and restore requests send as `vcpu`, and the simulator ignores that
+/// field, so this reads it directly. A vcpu-only live update writes nothing the
+/// adapter reads (the quota applies to the running execution only, and
+/// `memory_mib` is the one field `SandboxController::update` persists), so the
+/// seed is just the started row. That a live update through the controller
+/// leaves the row at its allocation is covered by
+/// `live_cpu_update_preserves_allocation_across_cold_restart` in
+/// `create_postgres_tests::direct_worker_tests`.
+#[tokio::test(flavor = "current_thread")]
+async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    let mut record = creating_record(sandbox_id);
+    record.status = "running".to_string();
+    state.insert_new(record).await?;
+    insert_started_sandbox(
+        &fixture.pool,
+        sandbox_id,
+        node_id,
+        SubstrateKind::Space,
+        Some(8),
+    )
+    .await?;
+    insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
+
+    assert_eq!(
+        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        Some(8)
+    );
+
+    fixture
+        .substrate
+        .retire_execution(RetireExecutionRequest {
+            sandbox_id,
+            fence: super::super::RetireFence::Unobserved,
+            stop_route: super::super::RetireStopRoute::Execution,
+        })
+        .await?;
+    fixture
+        .substrate
+        .start_execution(
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            sandbox_id,
+            ActivationOptions {
+                blocking: true,
+                ready_timeout: Duration::from_secs(5),
+            },
+            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+        )
+        .await?;
+
+    assert_eq!(
+        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        Some(8)
+    );
+    drop(server);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {

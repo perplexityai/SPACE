@@ -496,8 +496,12 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
             )
             .await?;
         // The simulator supplies RPC completion; this test owns persistence,
-        // not real cgroup enforcement, which the supervisor tests cover. The
-        // row's allocation is what a later activation boots with.
+        // not real cgroup enforcement, which the supervisor tests cover. This
+        // test owns that a live update through the controller keeps the row's
+        // allocation. That activation boots with that allocation is asserted
+        // beside the adapter, in
+        // `activation_cpu_is_the_stored_allocation_after_a_live_cpu_update`
+        // (`controllers/substrate/direct/tests.rs`).
         assert_eq!(sandbox_record(pool, sandbox_id).await?.vcpu, Some(8));
         if quota == 2 {
             substrate
