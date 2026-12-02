@@ -56,26 +56,6 @@ impl fmt::Display for AutoLifecycleDeleteAdmissionDisposition {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("unknown auto-lifecycle delete admission disposition {0:?}")]
-pub struct AutoLifecycleDeleteAdmissionDispositionParseError(pub(super) String);
-
-impl FromStr for AutoLifecycleDeleteAdmissionDisposition {
-    type Err = AutoLifecycleDeleteAdmissionDispositionParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "receipt_claimed" => Ok(Self::ReceiptClaimed),
-            "receiptless" => Ok(Self::Receiptless),
-            "blocked" => Ok(Self::Blocked),
-            "failed" => Ok(Self::Failed),
-            other => Err(AutoLifecycleDeleteAdmissionDispositionParseError(
-                other.to_string(),
-            )),
-        }
-    }
-}
-
 pub fn auto_lifecycle_delete_admission(
     disposition: AutoLifecycleDeleteAdmissionDisposition,
     reason: AutoLifecycleDeleteAdmissionReason,
@@ -105,22 +85,6 @@ impl AutoLifecycleDeleteOutboxState {
 impl fmt::Display for AutoLifecycleDeleteOutboxState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("unknown auto-lifecycle delete outbox state {0:?}")]
-pub struct AutoLifecycleDeleteOutboxStateParseError(pub(super) String);
-
-impl FromStr for AutoLifecycleDeleteOutboxState {
-    type Err = AutoLifecycleDeleteOutboxStateParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "completed" => Ok(Self::Completed),
-            other => Err(AutoLifecycleDeleteOutboxStateParseError(other.to_string())),
-        }
     }
 }
 
