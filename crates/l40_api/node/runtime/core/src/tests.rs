@@ -52,6 +52,7 @@ fn restored_nocow_file_remains_reflink_compatible() {
 
 /// Sealing tests require an explicitly disposable btrfs filesystem and root
 /// for authenticated inode linking. CI must never count an unsupported skip.
+#[cfg(feature = "artifact-store")]
 pub(crate) fn verity_test_directory() -> Option<tempfile::TempDir> {
     if !pplx_space_test_env::root_or_skip("test fs-verity and authenticated inode links") {
         return None;

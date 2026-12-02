@@ -6248,6 +6248,7 @@ dependencies = [
  "pplx-space-cpu-arch",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
+ "pplx-space-fs-verity",
  "pplx-space-template-model",
  "semver",
  "serde",
@@ -6426,6 +6427,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-fs-verity"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-content-digest",
+ "pplx-space-test-env",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -7623,6 +7636,7 @@ dependencies = [
  "pplx-space-execution-spec",
  "pplx-space-file-io",
  "pplx-space-firecracker-api",
+ "pplx-space-fs-verity",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-host-linux",

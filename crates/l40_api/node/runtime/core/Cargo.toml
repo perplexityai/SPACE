@@ -55,6 +55,7 @@ pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 pplx-space-firecracker-api = { workspace = true }
+pplx-space-fs-verity = { workspace = true }
 pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-linux-ids = { workspace = true, features = ["serde"] }
 pplx-space-net-common = { workspace = true }

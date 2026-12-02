@@ -19,6 +19,7 @@ pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+pplx-space-fs-verity = { workspace = true }
 pplx-space-template-model = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

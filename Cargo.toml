@@ -153,6 +153,7 @@ members = [
     "crates/l30_storage/postgres/pool",
     "crates/l30_storage/sandbox/residency",
     "crates/l10_foundation/content/digest",
+    "crates/l10_foundation/fs/verity",
     "crates/l10_foundation/cpu/arch",
     "crates/l10_foundation/cpu/admission",
     "crates/l10_foundation/oci/registry",
@@ -459,6 +460,7 @@ pplx-space-common-proto-build = { path = "crates/l10_foundation/common/proto/bui
 pplx-space-work-coalescer = { path = "crates/l10_foundation/work/coalescer" }
 pplx-space-rollout-queue = { path = "crates/l10_foundation/rollout/queue" }
 pplx-space-content-digest = { path = "crates/l10_foundation/content/digest" }
+pplx-space-fs-verity = { path = "crates/l10_foundation/fs/verity" }
 pplx-space-cpu-arch = { path = "crates/l10_foundation/cpu/arch" }
 pplx-space-cpu-admission = { path = "crates/l10_foundation/cpu/admission" }
 pplx-space-oci-registry = { path = "crates/l10_foundation/oci/registry" }
