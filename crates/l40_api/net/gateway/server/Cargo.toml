@@ -77,6 +77,7 @@ pplx-space-net-gateway-client = { workspace = true }
 pplx-space-net-gateway-reserved-dns = { workspace = true }
 pplx-space-spaced-protocol = { workspace = true }
 pplx-space-spaced-client = { workspace = true }
+pplx-space-stream-relay = { workspace = true }
 pplx-space-uds-peer-auth = { workspace = true }
 pplx-space-unix-socket-bind = { workspace = true }
 

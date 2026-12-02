@@ -1,9 +1,10 @@
 //! Per-leg attribution for bidirectional relays.
 //!
 //! `copy_bidirectional` reports a single `io::Error` with no indication of
-//! which peer produced it, so a guest that hangs up mid-tunnel is otherwise
-//! indistinguishable from an origin failure. Wrapping each side records the
-//! first fault, the first end-of-stream, and the bytes each peer sent.
+//! which peer produced it, so a downstream peer that hangs up mid-tunnel is
+//! otherwise indistinguishable from an upstream failure. Wrapping each side
+//! records the first fault, the first end-of-stream, and the bytes each peer
+//! sent.
 
 use std::io;
 use std::pin::Pin;
@@ -11,62 +12,40 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
-use crate::metrics::TcpConnectionFault;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Which peer of a relay an observation came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Side {
-    Guest,
-    Origin,
+pub enum Side {
+    /// The first stream passed to [`crate::run`].
+    Downstream,
+    /// The second stream passed to [`crate::run`].
+    Upstream,
 }
 
-impl Side {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Guest => "guest",
-            Self::Origin => "origin",
-        }
-    }
-}
-
+/// The socket operation that failed on a relay leg.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Operation {
+pub enum Operation {
     Read,
     Write,
     Flush,
     Shutdown,
 }
 
-/// The first I/O failure in a relay, as a bounded `side_operation` label.
+/// The first I/O failure in a relay: which side, and which operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RelayFault {
+pub struct RelayFault {
     side: Side,
     operation: Operation,
 }
 
 impl RelayFault {
-    pub(crate) const fn side(self) -> Side {
+    pub const fn side(self) -> Side {
         self.side
     }
 
-    pub(crate) const fn as_str(self) -> &'static str {
-        self.metric().as_str()
-    }
-
-    /// The same label as the `fault` tag on `gateway.tcp.connection`, so the
-    /// log field and the metric cannot drift.
-    pub(crate) const fn metric(self) -> TcpConnectionFault {
-        match (self.side, self.operation) {
-            (Side::Guest, Operation::Read) => TcpConnectionFault::GuestRead,
-            (Side::Guest, Operation::Write) => TcpConnectionFault::GuestWrite,
-            (Side::Guest, Operation::Flush) => TcpConnectionFault::GuestFlush,
-            (Side::Guest, Operation::Shutdown) => TcpConnectionFault::GuestShutdown,
-            (Side::Origin, Operation::Read) => TcpConnectionFault::OriginRead,
-            (Side::Origin, Operation::Write) => TcpConnectionFault::OriginWrite,
-            (Side::Origin, Operation::Flush) => TcpConnectionFault::OriginFlush,
-            (Side::Origin, Operation::Shutdown) => TcpConnectionFault::OriginShutdown,
-        }
+    pub const fn operation(self) -> Operation {
+        self.operation
     }
 }
 
@@ -74,62 +53,62 @@ impl RelayFault {
 /// so EOF describes the first observation by the relay, not causal ownership
 /// of the connection close. Borrowed cells remain readable after cancellation.
 #[derive(Default)]
-pub(in crate::tcp_proxy) struct RelayWitness {
+pub(crate) struct RelayWitness {
     fault: OnceLock<RelayFault>,
     closed_by: OnceLock<Side>,
-    guest_bytes: AtomicU64,
-    origin_bytes: AtomicU64,
-    guest_written: AtomicU64,
-    origin_written: AtomicU64,
+    downstream_bytes: AtomicU64,
+    upstream_bytes: AtomicU64,
+    downstream_written: AtomicU64,
+    upstream_written: AtomicU64,
 }
 
 impl RelayWitness {
-    pub(in crate::tcp_proxy) fn fault(&self) -> Option<RelayFault> {
+    pub(crate) fn fault(&self) -> Option<RelayFault> {
         self.fault.get().copied()
     }
 
-    /// `none` until one peer reaches end-of-stream, so a relay torn down by
+    /// `None` until one peer reaches end-of-stream, so a relay torn down by
     /// shutdown is not misreported as a peer-initiated close.
-    pub(in crate::tcp_proxy) fn closed_by(&self) -> &'static str {
-        self.closed_by.get().map_or("none", |side| side.as_str())
+    pub(crate) fn closed_by(&self) -> Option<Side> {
+        self.closed_by.get().copied()
     }
 
-    pub(in crate::tcp_proxy) fn bytes(&self) -> (u64, u64) {
+    pub(crate) fn bytes(&self) -> (u64, u64) {
         (
-            self.guest_bytes.load(Ordering::Relaxed),
-            self.origin_bytes.load(Ordering::Relaxed),
+            self.downstream_bytes.load(Ordering::Relaxed),
+            self.upstream_bytes.load(Ordering::Relaxed),
         )
     }
 
-    pub(in crate::tcp_proxy) fn written(&self) -> (u64, u64) {
+    pub(crate) fn written(&self) -> (u64, u64) {
         (
-            self.origin_written.load(Ordering::Relaxed),
-            self.guest_written.load(Ordering::Relaxed),
+            self.upstream_written.load(Ordering::Relaxed),
+            self.downstream_written.load(Ordering::Relaxed),
         )
     }
 
-    pub(in crate::tcp_proxy) fn guest<T>(&self, inner: T) -> RelayLeg<'_, T> {
+    pub(crate) fn downstream<T>(&self, inner: T) -> RelayLeg<'_, T> {
         RelayLeg {
             inner,
-            side: Side::Guest,
-            bytes: &self.guest_bytes,
-            written: &self.guest_written,
+            side: Side::Downstream,
+            bytes: &self.downstream_bytes,
+            written: &self.downstream_written,
             witness: self,
         }
     }
 
-    pub(in crate::tcp_proxy) fn origin<T>(&self, inner: T) -> RelayLeg<'_, T> {
+    pub(crate) fn upstream<T>(&self, inner: T) -> RelayLeg<'_, T> {
         RelayLeg {
             inner,
-            side: Side::Origin,
-            bytes: &self.origin_bytes,
-            written: &self.origin_written,
+            side: Side::Upstream,
+            bytes: &self.upstream_bytes,
+            written: &self.upstream_written,
             witness: self,
         }
     }
 }
 
-pub(in crate::tcp_proxy) struct RelayLeg<'a, T> {
+pub(crate) struct RelayLeg<'a, T> {
     inner: T,
     side: Side,
     bytes: &'a AtomicU64,
