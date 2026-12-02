@@ -364,7 +364,9 @@ async fn preview_within(
     let refusals = super::drain_v2_node_refusals(target.managed_by, target.role, recorded_instance);
     let answer = tokio::time::timeout_at(
         until,
-        state.v2_drain_probe.preview_readiness(state, &target),
+        state
+            .v2_drain_probe
+            .preview_readiness(state.sandbox_controller.substrate(), &target),
     )
     .await
     .unwrap_or_else(|_| {

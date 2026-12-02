@@ -3,6 +3,7 @@
 //! preview call the admin API makes of a node.
 
 use super::*;
+use crate::controllers::substrate::Substrate;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::drain_v2::StoredV2Status;
 use pplx_space_postgres_pool::Db;
@@ -382,7 +383,9 @@ pub(super) async fn v2_start_stopped_refusal(
     };
     let report = match tokio::time::timeout(
         STOPPED_CHECK_DEADLINE,
-        state.v2_drain_probe.preview(state, &target),
+        state
+            .v2_drain_probe
+            .preview(state.sandbox_controller.substrate(), &target),
     )
     .await
     {
@@ -646,17 +649,17 @@ pub trait V2DrainProbe: Send + Sync {
     /// `nodes/drain_preview.rs`).
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        substrate: &'a Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a>;
 
     /// The readiness GET needs a complete inventory; drain-start does not.
     fn preview_readiness<'a>(
         &'a self,
-        state: &'a AppState,
+        substrate: &'a Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
-        self.preview(state, target)
+        self.preview(substrate, target)
     }
 }
 
@@ -670,28 +673,28 @@ pub(super) const DRAIN_NODE_PROBE_TIMEOUT: std::time::Duration = std::time::Dura
 impl V2DrainProbe for NodeApiV2DrainProbe {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        substrate: &'a Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
-        Box::pin(probe_preview(state, target, false))
+        Box::pin(probe_preview(substrate, target, false))
     }
 
     fn preview_readiness<'a>(
         &'a self,
-        state: &'a AppState,
+        substrate: &'a Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
-        Box::pin(probe_preview(state, target, true))
+        Box::pin(probe_preview(substrate, target, true))
     }
 }
 
 async fn probe_preview(
-    state: &AppState,
+    substrate: &Substrate,
     target: &crate::controllers::substrate::OwnedNodeApiTarget,
     include_orphan_inventory: bool,
 ) -> Result<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse, DrainPreviewError> {
     let mut client = crate::controllers::substrate::connect_internal_node_api_client_for_target(
-        state.sandbox_controller.substrate(),
+        substrate,
         &target.as_target(),
         DRAIN_NODE_PROBE_TIMEOUT,
     )

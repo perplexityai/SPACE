@@ -105,7 +105,7 @@ struct NoPreview;
 impl V2DrainProbe for NoPreview {
     fn preview<'a>(
         &'a self,
-        _state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(std::future::ready(Err(DrainPreviewError::Unreachable(
@@ -2034,7 +2034,7 @@ impl CountedPreview {
 impl V2DrainProbe for CountedPreview {
     fn preview<'a>(
         &'a self,
-        _state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         use pplx_space_sbx_mgr_client::proto::{
@@ -2070,13 +2070,14 @@ impl V2DrainProbe for CountedPreview {
 /// A [`V2DrainProbe`] whose preview lists `pending` pending after hiding the
 /// `sandboxes` table, so the handler's read of which are stopped fails.
 struct PreviewThenHideSandboxes {
+    pool: PgPool,
     pending: String,
 }
 
 impl V2DrainProbe for PreviewThenHideSandboxes {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         use pplx_space_sbx_mgr_client::proto::{
@@ -2084,7 +2085,7 @@ impl V2DrainProbe for PreviewThenHideSandboxes {
         };
         Box::pin(async move {
             sqlx::query(sql!("ALTER TABLE sandboxes RENAME TO sandboxes_hidden"))
-                .execute(&state.pool)
+                .execute(&self.pool)
                 .await
                 .expect("hide sandboxes");
             Ok(PreviewDrainNodeResponse {
@@ -2355,6 +2356,7 @@ async fn a_failed_stopped_read_is_not_a_stopped_refusal() -> TestResult {
     let mut state = kubernetes_state(&db.pool).await?;
     state.drain_v2_enabled = true;
     state.v2_drain_probe = std::sync::Arc::new(PreviewThenHideSandboxes {
+        pool: state.pool.clone(),
         pending: pplx_space_sandbox_model::SandboxId::new().to_string(),
     });
     let actor = managing_org_admin(&db.pool).await?;
