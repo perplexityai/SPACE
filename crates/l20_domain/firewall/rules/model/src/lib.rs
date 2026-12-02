@@ -6,9 +6,11 @@
 //! The caller supplies the comparisons; SPACE owns placement, the interface
 //! guard and the verdict, and must render nft input as structured JSON with
 //! namespaced rule IDs in comments. A revision that decodes may still be one
-//! Linux cannot install or enforce.
+//! Linux cannot install or enforce. [`Enrollment`] is the switch that says
+//! which workers take part in delivery.
 
 mod diff;
+mod enrollment;
 mod model;
 mod shape;
 
@@ -16,6 +18,7 @@ mod shape;
 mod test_fixtures;
 
 pub use diff::{RuleChange, RuleRevisionDiff, diff};
+pub use enrollment::Enrollment;
 
 /// The manager epoch every node-manager reports, and the controller checks
 /// with, until the epoch is made durable. A node-manager restart keeps it, so

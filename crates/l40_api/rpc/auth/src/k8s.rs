@@ -46,6 +46,10 @@ const SPACE_NODE_API_INTERNAL_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_INTERNAL_AUTH_ALLOWED_SERVICE_ACCOUNTS";
 const SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS";
+const SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS";
+const SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS";
 
 const DEFAULT_NODE_API_AUDIENCE: &str = "space-node-api";
 const DEFAULT_NODE_API_INTERNAL_AUDIENCE: &str = "space-node-api-internal";
@@ -404,9 +408,10 @@ pub(super) struct K8sTokenAuthConfig {
     template_transfer_usernames: BTreeSet<String>,
     node_api_internal_allowed_usernames: BTreeSet<String>,
     cluster_api_allowed_usernames: BTreeSet<String>,
-    /// Empty outside tests: no node-ctl principal is approved.
+    /// Empty unless configured: no node-ctl principal is approved by default.
     firewall_rules_fetch_usernames: BTreeSet<String>,
-    /// Empty outside tests, like the fetch grant, and independent of it.
+    /// Configured apart from the fetch grant, so fetching never permits a
+    /// report.
     firewall_rules_report_usernames: BTreeSet<String>,
     pub(super) cache_ttl: Duration,
     negative_cache_ttl: Duration,
@@ -475,8 +480,12 @@ impl K8sTokenAuthConfig {
             cluster_api_allowed_usernames: qualified_env_set(
                 SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV,
             ),
-            firewall_rules_fetch_usernames: BTreeSet::new(),
-            firewall_rules_report_usernames: BTreeSet::new(),
+            firewall_rules_fetch_usernames: qualified_env_set(
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV,
+            ),
+            firewall_rules_report_usernames: qualified_env_set(
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV,
+            ),
             cache_ttl: Duration::from_secs(DEFAULT_TOKEN_REVIEW_CACHE_TTL_SECS),
             negative_cache_ttl: Duration::from_secs(DEFAULT_TOKEN_REVIEW_NEGATIVE_CACHE_TTL_SECS),
             cache_max_entries: DEFAULT_TOKEN_REVIEW_CACHE_MAX_ENTRIES,
@@ -490,16 +499,27 @@ impl K8sTokenAuthConfig {
         }))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn grant_firewall_rules_fetch(&mut self, service_account: &str) {
-        self.firewall_rules_fetch_usernames
-            .insert(service_account_username(&self.namespace, service_account));
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn grant_firewall_rules_report(&mut self, service_account: &str) {
-        self.firewall_rules_report_usernames
-            .insert(service_account_username(&self.namespace, service_account));
+    /// Log each firewall rules grant as read and as qualified, once at the
+    /// startup of a service that serves ClusterApi.
+    pub(super) fn log_firewall_rules_grants(&self, env: &dyn pplx_space_env_vars::Environment) {
+        for (setting, granted) in [
+            (
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV,
+                &self.firewall_rules_fetch_usernames,
+            ),
+            (
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV,
+                &self.firewall_rules_report_usernames,
+            ),
+        ] {
+            let raw = env.var(setting).ok();
+            tracing::info!(
+                setting,
+                raw = raw.as_deref().unwrap_or("<unset>"),
+                ?granted,
+                "firewall rules grant"
+            );
+        }
     }
 
     pub(super) fn validate_for_role(&self, role: NodeRole) -> Result<(), AuthConfigError> {

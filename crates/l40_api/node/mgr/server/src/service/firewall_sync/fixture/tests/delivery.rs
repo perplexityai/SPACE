@@ -142,12 +142,9 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
         let node_ctl = "system:serviceaccount:space:space-node-ctl";
         pod_bound_service_account_status("space-cluster-api", node_ctl, "worker-a", "uid-a")
     };
-    let cluster = pplx_space_internal_api_server::test_support::serve_firewall_rules(
-        pool.clone(),
-        vec![NODE],
-        review,
-    )
-    .await;
+    let cluster =
+        pplx_space_internal_api_server::test_support::serve_firewall_rules(pool.clone(), review)
+            .await;
     let shutdown = CancellationToken::new();
     let ctl = tokio::net::UnixListener::bind(dir.path().join("node-ctl.sock")).unwrap();
     let node_ctl = pplx_space_node_ctl_server::serve_firewall_wake_for_test(
