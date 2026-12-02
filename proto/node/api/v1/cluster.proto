@@ -251,6 +251,14 @@ service ClusterApi {
   // is EXPIRED for a round issued too long ago.
   rpc ReportFirewallRules(ReportFirewallRulesRequest) returns (ReportFirewallRulesResponse);
 
+  // Whether the calling node may remove each local leftover it names, for up
+  // to 64 candidates. Read-only: asking changes nothing. The server resolves
+  // the caller from its registered node identity; the request names no node.
+  // Every decision but DROP means keep: an unknown, missing, duplicate or
+  // malformed candidate, and one whose disposition can't be proven, answers
+  // KEEP, and a caller that gets no answer keeps the leftover too.
+  rpc CheckNodeCleanupDisposition(CheckNodeCleanupDispositionRequest) returns (CheckNodeCleanupDispositionResponse);
+
   // BYOK volume encryption (per-sandbox DEK gate, KEK resolution, and wrap
   // storage) is owned end to end by the credential manager
   // (credmgr GetOrIssueSandboxVolumeDek), so
@@ -1462,6 +1470,47 @@ enum ExecutionCurrency {
   EXECUTION_CURRENCY_CURRENT = 1;
   // The control plane retired the execution; its runtime must not run.
   EXECUTION_CURRENCY_RETIRED = 2;
+}
+
+message CheckNodeCleanupDispositionRequest {
+  // At most 64.
+  repeated NodeCleanupCandidate candidates = 1;
+}
+
+message NodeCleanupCandidate {
+  // Chosen by the caller to match a decision to its candidate.
+  string candidate_id = 1;
+  string sandbox_id = 2;
+  oneof kind {
+    AbandonedRemoteRestoreCandidate abandoned_remote_restore = 3;
+  }
+}
+
+// A node row left by a remote restore that never completed, holding no
+// bytes that are the sandbox's only copy.
+message AbandonedRemoteRestoreCandidate {
+  // The snapshot the restore loaded, taken from its exact persisted remote
+  // source; never the source URI itself.
+  string snapshot_id = 1;
+}
+
+message CheckNodeCleanupDispositionResponse {
+  repeated NodeCleanupDecision decisions = 1;
+}
+
+message NodeCleanupDecision {
+  string candidate_id = 1;
+  NodeCleanupDisposition disposition = 2;
+}
+
+enum NodeCleanupDisposition {
+  // Unknown to the caller: keep.
+  NODE_CLEANUP_DISPOSITION_UNSPECIFIED = 0;
+  NODE_CLEANUP_DISPOSITION_KEEP = 1;
+  // The control plane no longer needs the leftover.
+  NODE_CLEANUP_DISPOSITION_DROP = 2;
+  // Declared only: no server answers it yet.
+  NODE_CLEANUP_DISPOSITION_ALREADY_UPLOADED = 3;
 }
 
 message GetExecutionCurrencyRequest {

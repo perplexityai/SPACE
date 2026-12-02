@@ -2387,7 +2387,10 @@ const HOLD: bool = false;
 fn drain_request(generation: u64, evacuate: bool) -> Request<DrainNodeRequest> {
     crate::service::activation_support::internal_request(DrainNodeRequest {
         generation,
-        op: Some(Op::Drain(Drain { evacuate })),
+        op: Some(Op::Drain(Drain {
+            evacuate,
+            report_abandoned_restores_separately: false,
+        })),
     })
 }
 
@@ -2530,7 +2533,10 @@ async fn only_root_and_node_api_drain_the_node() {
     let service = service_with_node_manager(crate::db::test_conn(), &clean);
     let request = DrainNodeRequest {
         generation: 7,
-        op: Some(Op::Drain(Drain { evacuate: true })),
+        op: Some(Op::Drain(Drain {
+            evacuate: true,
+            report_abandoned_restores_separately: false,
+        })),
     };
     let refused = service
         .drain_node(crate::service::tests::service_tests::node_ctl_request(

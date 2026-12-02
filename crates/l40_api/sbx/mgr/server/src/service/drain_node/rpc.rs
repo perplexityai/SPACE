@@ -126,7 +126,7 @@ impl SandboxManagerService {
         let timeout = self.drain_actions.call_timeout;
         let answer = tokio::time::timeout(timeout, async {
             match op {
-                Op::Drain(Drain { evacuate }) => {
+                Op::Drain(Drain { evacuate, .. }) => {
                     let first = self.begin_drain(generation, evacuate)?;
                     let scans = self.read_drain_scans().await;
                     let work = self.read_drain_work().await;
@@ -996,6 +996,7 @@ pub(super) fn report(
             .into_iter()
             .map(|reason| DrainBlocked { reason })
             .collect(),
+        abandoned_restores: Vec::new(),
     }
 }
 

@@ -1643,6 +1643,16 @@ impl ClusterApi for ClusterApiService {
     ) -> Result<Response<crate::proto::ReportFirewallRulesResponse>, Status> {
         ClusterApiService::report_firewall_rules(self, request).await
     }
+
+    /// Not answered yet: a caller reads an error as keeping every leftover.
+    async fn check_node_cleanup_disposition(
+        &self,
+        _request: Request<crate::proto::CheckNodeCleanupDispositionRequest>,
+    ) -> Result<Response<crate::proto::CheckNodeCleanupDispositionResponse>, Status> {
+        Err(Status::unimplemented(
+            "CheckNodeCleanupDisposition is not answered by this server",
+        ))
+    }
 }
 
 /// The node cache partition a release's stored binding puts its build in:

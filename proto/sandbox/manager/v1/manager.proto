@@ -2343,6 +2343,9 @@ message DrainNodeRequest {
     // a generation, the node keeps evacuating for it (in memory; after a restart it holds
     // until the next call).
     bool evacuate = 1;
+    // true: report a row left by an abandoned remote restore in `abandoned_restores` rather
+    // than as an ordinary pending entry. A node that doesn't know the field reports it pending.
+    bool report_abandoned_restores_separately = 2;
   }
   message Cancel {}        // unseal; remember `generation`; start, stop and hand back nothing
 }
@@ -2361,6 +2364,15 @@ message DrainReport {
   repeated DrainEvacuated evacuated = 1;
   repeated DrainPending pending = 2;
   repeated DrainBlocked blocked = 3;
+  // Only when the call asked (`Drain.report_abandoned_restores_separately`); each is still a
+  // reason the node isn't finished.
+  repeated DrainAbandonedRestore abandoned_restores = 4;
+}
+// A node row left by a remote restore that never completed: it holds no bytes that are the
+// sandbox's only copy. Evidence of that, not permission to repair the control plane's row.
+message DrainAbandonedRestore {
+  string sandbox_id = 1;
+  string snapshot_id = 2;   // from the restore's exact persisted remote source; never the URI
 }
 message CancelResult {}
 message DrainEvacuated {                // durable elsewhere, whatever suspended or stopped it

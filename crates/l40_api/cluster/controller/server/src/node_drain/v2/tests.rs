@@ -2014,6 +2014,7 @@ fn the_stored_report_names_the_evacuations_not_yet_recorded() {
             ..pending("c", DrainWait::Moving)
         }],
         blocked: vec![blocked("scan failed")],
+        abandoned_restores: Vec::new(),
     };
     let stored = stored_report(
         &report,
@@ -2072,7 +2073,8 @@ async fn a_drain_call_evacuates_from_the_deadline() {
         assert_eq!(
             drain_request(5, evacuate).op,
             Some(drain_node_request::Op::Drain(drain_node_request::Drain {
-                evacuate
+                evacuate,
+                report_abandoned_restores_separately: false,
             }))
         );
     }
@@ -2360,6 +2362,7 @@ fn a_row_is_counted_once_however_many_entries_name_it() {
             blocked("orphan inventory scan failed"),
             blocked("untracked runtime process 42"),
         ],
+        abandoned_restores: Vec::new(),
     };
     let recording = Recording {
         records: vec![(
@@ -3251,6 +3254,7 @@ async fn a_refused_terminate_publishes_what_its_return_did() {
                     pending("c", DrainWait::Moving),
                 ],
                 blocked: vec![blocked("scan failed")],
+                abandoned_restores: Vec::new(),
             },
         ))
     };

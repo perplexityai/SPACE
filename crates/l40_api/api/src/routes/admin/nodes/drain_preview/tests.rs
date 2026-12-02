@@ -54,6 +54,7 @@ fn report() -> PreviewDrainNodeResponse {
             blocked: vec![DrainBlocked {
                 reason: "orphan inventory scan failed".into(),
             }],
+            abandoned_restores: Vec::new(),
         }),
     }
 }

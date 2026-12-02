@@ -551,7 +551,10 @@ async fn the_internal_drain_is_forwarded_only_for_the_control_plane() {
             generation: 7,
             // Suspend the running sandboxes now.
             op: Some(proto::drain_node_request::Op::Drain(
-                proto::drain_node_request::Drain { evacuate: true },
+                proto::drain_node_request::Drain {
+                    evacuate: true,
+                    report_abandoned_restores_separately: false,
+                },
             )),
         })
     };

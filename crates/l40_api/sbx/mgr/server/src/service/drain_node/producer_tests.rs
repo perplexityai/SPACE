@@ -792,7 +792,10 @@ async fn an_unreadable_seal_admits_a_producer_the_next_call_reports() {
         internal_request(crate::proto::DrainNodeRequest {
             generation,
             op: Some(crate::proto::drain_node_request::Op::Drain(
-                crate::proto::drain_node_request::Drain { evacuate: false },
+                crate::proto::drain_node_request::Drain {
+                    evacuate: false,
+                    report_abandoned_restores_separately: false,
+                },
             )),
         })
     };
