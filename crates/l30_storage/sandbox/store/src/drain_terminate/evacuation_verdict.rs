@@ -10,12 +10,15 @@
 //! build doesn't know among them.
 //!
 //! A `suspended` row is released only when a user wake would restore exactly
-//! the artifact the node reported, from the catalog
-//! ([`wake_selected_storage_uri`]): a ready full snapshot of it with a live
-//! storage location that parses as a storage URI, the row's marked artifact
-//! if it marks one, taken at or after its placement clock, and its newest
-//! full snapshot. A ready copy of
-//! another artifact never stands in for the reported one: the node may hold
+//! the artifact the node reported, from the catalog: the facts read carry
+//! what each suspend restore selector would load for the row, by the real
+//! selection ([`crate::restore_source::suspend_restore_candidate`], newest by
+//! snapshot timestamp), the placement-fresh one on the row as it is and the
+//! restore-retry one as a user wake's claim leaves it. Both must pick the
+//! reported artifact, with no other candidate tied at the same timestamp,
+//! at a location that parses as a storage URI. The pick is compared with the
+//! report after it is made: a ready copy of another artifact never stands
+//! in for the reported one, since the node may hold
 //! a newer capture than the catalog's. Any other row is released only when
 //! it is gone or terminal, or when an active execution of it is bound to
 //! another node by name; a placement elsewhere alone doesn't prove the
@@ -27,11 +30,12 @@ use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::StorageUri;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
-use pplx_space_sandbox_portability::{full_artifact_restorable, wake_selected_storage_uri};
+use pplx_space_sandbox_portability::full_artifact_restorable;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use crate::StoredSandboxLifecycle;
+use crate::restore_source::{SuspendRestoreSnapshot, suspend_restore_candidate};
 
 /// One evacuation a sealed node's `DrainNode` answer lists: the sandbox and
 /// the full local artifact the node names for it.
@@ -66,16 +70,31 @@ pub enum ReleaseReason {
     Durable,
 }
 
-/// The row's marked artifact (`current_local_artifact_id`) beside the
-/// reported one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pin {
-    /// The row marks no artifact.
-    None,
-    /// The row marks the reported artifact.
-    Reported,
-    /// The row marks this other artifact.
-    Other(Uuid),
+/// What one suspend restore selector would load for the row, as the real
+/// selection picks it ([`crate::restore_source::suspend_restore_candidate`],
+/// newest by snapshot timestamp).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WakePick {
+    /// The picked snapshot's local artifact, and its kind.
+    artifact_id: Option<Uuid>,
+    artifact_kind: Option<String>,
+    /// Its storage connection string, unvalidated.
+    storage_uri: String,
+    /// Another candidate shares its timestamp with another artifact, kind
+    /// or location: the selection's order can't say which a wake loads.
+    tied: bool,
+}
+
+impl WakePick {
+    /// The pick is exactly the reported full artifact, unambiguous, at a
+    /// location that parses as a storage URI, as the wake requires before
+    /// it hands the location to a node.
+    fn restores(&self, reported: Uuid) -> bool {
+        !self.tied
+            && self.artifact_id == Some(reported)
+            && self.artifact_kind.as_deref() == Some("full")
+            && StorageUri::parse(&self.storage_uri).is_ok()
+    }
 }
 
 /// The facts of one row [`decide`] answers from, as [`read_facts`] reads
@@ -86,7 +105,6 @@ struct EvacuationFacts {
     lifecycle: Result<StoredSandboxLifecycle, SandboxLifecycleParseError>,
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
-    pin: Pin,
     /// An active execution of the row is bound to a node by name, and that
     /// name isn't the draining node's. An execution no node is bound to yet
     /// doesn't count, and neither does any execution while the draining
@@ -98,20 +116,21 @@ struct EvacuationFacts {
     /// Such a snapshot was taken at or after the row's placement clock, or
     /// the row has none.
     reported_after_placement: bool,
-    /// The storage connection string a user wake would load, unvalidated,
-    /// when it would restore exactly the reported artifact
-    /// ([`wake_selected_storage_uri`]).
-    selected_storage_uri: Option<String>,
+    /// What the placement-fresh selector would load for the row as it is.
+    fresh_pick: Option<WakePick>,
+    /// What the restore-retry selector would load once a user wake claims
+    /// the row: `restoring`, its `lifecycle_changed_at` now, its placement
+    /// clock left as it is.
+    retry_pick: Option<WakePick>,
 }
 
 impl EvacuationFacts {
-    /// A user wake would restore exactly the reported artifact: it selects
-    /// it, and the location it would load parses as a storage URI, as the
-    /// wake requires before it hands the location to a node.
-    fn wake_selects_reported(&self) -> bool {
-        self.selected_storage_uri
-            .as_deref()
-            .is_some_and(|uri| StorageUri::parse(uri).is_ok())
+    /// A user wake would restore exactly `reported`, whichever selector its
+    /// path asks: both pick it, unambiguously, at a location a wake accepts.
+    fn wake_restores(&self, reported: Uuid) -> bool {
+        [&self.fresh_pick, &self.retry_pick]
+            .iter()
+            .all(|pick| pick.as_ref().is_some_and(|pick| pick.restores(reported)))
     }
 }
 
@@ -206,10 +225,34 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
 /// doing so.
 fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     use EvacuationVerdict::{Holds, Released};
-    if facts.wake_selects_reported() {
+    if facts.wake_restores(reported) {
         return Released(ReleaseReason::Durable);
     }
-    Holds(if facts.selected_storage_uri.is_some() {
+    let picks = [&facts.fresh_pick, &facts.retry_pick];
+    let tied = picks
+        .iter()
+        .any(|pick| pick.as_ref().is_some_and(|pick| pick.tied));
+    let other = picks.iter().filter_map(|pick| pick.as_ref()).find(|pick| {
+        pick.artifact_id != Some(reported) || pick.artifact_kind.as_deref() != Some("full")
+    });
+    Holds(if tied {
+        format!(
+            "a wake could load more than one capture taken at the same time, so it may not \
+             restore the reported artifact {reported}"
+        )
+    } else if let Some(other) = other {
+        match other.artifact_id {
+            Some(artifact) => format!(
+                "a wake would restore artifact {artifact}, not the reported artifact {reported}"
+            ),
+            None => format!(
+                "a wake would restore a snapshot with no artifact identity, not the reported \
+                 artifact {reported}"
+            ),
+        }
+    } else if picks.iter().any(|pick| pick.is_some()) && picks.iter().any(|pick| pick.is_none()) {
+        format!("the wake's selectors disagree on what to restore (reported artifact {reported})")
+    } else if picks.iter().any(|pick| pick.is_some()) {
         format!(
             "a wake would select the reported artifact {reported}, but its storage location \
              isn't a storage URI a wake accepts"
@@ -219,8 +262,6 @@ fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
             "the catalog holds no ready full snapshot of the reported artifact {reported} with \
              a live storage location yet"
         )
-    } else if let Pin::Other(marked) = facts.pin {
-        format!("the row marks artifact {marked}, not the reported artifact {reported}")
     } else if !facts.reported_after_placement {
         format!(
             "the reported artifact {reported} was captured before the row's last placement: a \
@@ -228,8 +269,8 @@ fn suspended(reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
         )
     } else {
         format!(
-            "a newer full snapshot than the reported artifact {reported} exists: a wake \
-             wouldn't restore it"
+            "a wake would load no snapshot from the catalog for the row (reported artifact \
+             {reported})"
         )
     })
 }
@@ -241,11 +282,65 @@ struct FactsRow {
     lifecycle: Option<String>,
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
-    current_local_artifact_id: Option<Uuid>,
     runs_on_named_other_node: bool,
     reported_restorable: bool,
     reported_after_placement: bool,
-    selected_storage_uri: Option<String>,
+    fresh_artifact_id: Option<Uuid>,
+    fresh_artifact_kind: Option<String>,
+    fresh_uri: Option<String>,
+    fresh_tied: Option<bool>,
+    retry_artifact_id: Option<Uuid>,
+    retry_artifact_kind: Option<String>,
+    retry_uri: Option<String>,
+    retry_tied: Option<bool>,
+}
+
+/// One selector's pick from its four columns: none when it picks nothing.
+fn pick(
+    artifact_id: Option<Uuid>,
+    artifact_kind: Option<String>,
+    uri: Option<String>,
+    tied: Option<bool>,
+) -> Option<WakePick> {
+    uri.map(|storage_uri| WakePick {
+        artifact_id,
+        artifact_kind,
+        storage_uri,
+        tied: tied.unwrap_or(true),
+    })
+}
+
+/// A `LEFT JOIN LATERAL` named `name` that runs `selector`'s real selection
+/// for the `sandboxes`-shaped row aliased `sandbox`: its newest candidate by
+/// snapshot timestamp, and whether another candidate ties it with another
+/// artifact, kind or location.
+fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
+    let candidate = suspend_restore_candidate(selector, sandbox, "sn", "ssl");
+    format!(
+        "LEFT JOIN LATERAL (
+             SELECT top.local_artifact_id, top.artifact_kind, top.uri,
+                    EXISTS (
+                      SELECT 1
+                        FROM snapshots sn
+                        JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+                       WHERE sn.sandbox_id = {sandbox}.id
+                         AND {candidate}
+                         AND sn.timestamp = top.timestamp
+                         AND (sn.local_artifact_id, sn.artifact_kind, ssl.storage_connection_string)
+                             IS DISTINCT FROM (top.local_artifact_id, top.artifact_kind, top.uri)
+                    ) AS tied
+               FROM (
+                 SELECT sn.timestamp, sn.local_artifact_id, sn.artifact_kind,
+                        ssl.storage_connection_string AS uri
+                   FROM snapshots sn
+                   JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+                  WHERE sn.sandbox_id = {sandbox}.id
+                    AND {candidate}
+                  ORDER BY sn.timestamp DESC
+                  LIMIT 1
+               ) top
+         ) {name} ON TRUE"
+    )
 }
 
 /// The facts [`decide`] needs of each of `reported`, which `node_id`
@@ -276,10 +371,14 @@ async fn read_facts(
                     AND (s.placement_changed_at IS NULL
                          OR placed.timestamp >= s.placement_changed_at)
              )";
-        let selected_uri = wake_selected_storage_uri("s", "r.artifact_id");
+        let fresh = selection("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
+        let retry = selection(
+            "retry",
+            "claimed",
+            SuspendRestoreSnapshot::RestoreRetrySource,
+        );
         sql!(format!(
             "SELECT s.lifecycle, s.active_node_id, s.target_node_id,
-                    s.current_local_artifact_id,
                     COALESCE(EXISTS (
                       SELECT 1 FROM sandbox_k8s_executions e
                        WHERE e.sandbox_id = s.id
@@ -290,10 +389,25 @@ async fn read_facts(
                     ), FALSE) AS runs_on_named_other_node,
                     COALESCE({restorable}, FALSE) AS reported_restorable,
                     COALESCE({after_placement}, FALSE) AS reported_after_placement,
-                    {selected_uri} AS selected_storage_uri
+                    fresh.local_artifact_id AS fresh_artifact_id,
+                    fresh.artifact_kind AS fresh_artifact_kind,
+                    fresh.uri AS fresh_uri,
+                    fresh.tied AS fresh_tied,
+                    retry.local_artifact_id AS retry_artifact_id,
+                    retry.artifact_kind AS retry_artifact_kind,
+                    retry.uri AS retry_uri,
+                    retry.tied AS retry_tied
                FROM UNNEST($1::UUID[], $2::UUID[]) WITH ORDINALITY
                     AS r(sandbox_id, artifact_id, n)
                LEFT JOIN sandboxes s ON s.id = r.sandbox_id
+               LEFT JOIN LATERAL (
+                 SELECT s.id, 'restoring'::TEXT AS lifecycle, NOW() AS lifecycle_changed_at,
+                        s.placement_changed_at, s.current_local_artifact_id,
+                        s.current_local_artifact_kind
+                  WHERE s.id IS NOT NULL
+               ) claimed ON TRUE
+               {fresh}
+               {retry}
               ORDER BY r.n"
         ))
     });
@@ -312,22 +426,27 @@ async fn read_facts(
         .await?;
     Ok(rows
         .into_iter()
-        .zip(reported)
-        .map(|(row, entry)| {
+        .map(|row| {
             let lifecycle = row.lifecycle?;
             Some(EvacuationFacts {
                 lifecycle: lifecycle.parse(),
                 active_node_id: row.active_node_id,
                 target_node_id: row.target_node_id,
-                pin: match row.current_local_artifact_id {
-                    None => Pin::None,
-                    Some(pin) if pin == entry.artifact_id => Pin::Reported,
-                    Some(pin) => Pin::Other(pin),
-                },
                 runs_on_named_other_node: row.runs_on_named_other_node,
                 reported_restorable: row.reported_restorable,
                 reported_after_placement: row.reported_after_placement,
-                selected_storage_uri: row.selected_storage_uri,
+                fresh_pick: pick(
+                    row.fresh_artifact_id,
+                    row.fresh_artifact_kind,
+                    row.fresh_uri,
+                    row.fresh_tied,
+                ),
+                retry_pick: pick(
+                    row.retry_artifact_id,
+                    row.retry_artifact_kind,
+                    row.retry_uri,
+                    row.retry_tied,
+                ),
             })
         })
         .collect())

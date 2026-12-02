@@ -587,9 +587,6 @@ async fn a_finished_sandbox_is_recorded_once_a_wake_restores_its_reported_artifa
         .chain([&gone])
         .map(|id| evacuated(*id, Kind::Full, artifact))
         .collect();
-    // The uploading, other-kind and marks-another entries share one reason:
-    // the catalog holds no ready full snapshot of the reported artifact, the
-    // first thing the verdict checks once no wake would restore it.
     let no_ready_full = format!(
         "the catalog holds no ready full snapshot of the reported artifact {artifact} with a \
          live storage location yet"
@@ -603,12 +600,21 @@ async fn a_finished_sandbox_is_recorded_once_a_wake_restores_its_reported_artifa
                  {artifact})"
             )),
         ),
-        ("uploading", EvacuationRecord::NotYet(no_ready_full.clone())),
+        ("uploading", EvacuationRecord::NotYet(no_ready_full)),
+        // The wake picks the reported id, but as a disk artifact: the reason
+        // names the same id twice.
         (
             "other kind",
-            EvacuationRecord::NotYet(no_ready_full.clone()),
+            EvacuationRecord::NotYet(format!(
+                "a wake would restore artifact {artifact}, not the reported artifact {artifact}"
+            )),
         ),
-        ("marks another", EvacuationRecord::NotYet(no_ready_full)),
+        (
+            "marks another",
+            EvacuationRecord::NotYet(format!(
+                "a wake would restore artifact {marked}, not the reported artifact {artifact}"
+            )),
+        ),
         ("runs on a named other node", EvacuationRecord::Recorded),
         (
             "restoring, placed nowhere",
