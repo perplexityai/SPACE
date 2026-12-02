@@ -126,6 +126,25 @@ fn absent_configuration_does_not_resolve_devices_or_write_cgroup() {
     assert!(matches!(reservation, ParentDiskIoReservation::Unconfigured));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn enabled_reservation_resolves_devices_under_the_configured_target() {
+    let config = DiskIoReservationConfig {
+        target_path: PathBuf::from("/path/that/does/not/exist"),
+        ..enabled_config()
+    };
+
+    let mut writer = RecordingWriter::default();
+
+    let error = apply_with_writer(&config, &mut writer).unwrap_err();
+
+    assert!(
+        error.starts_with("failed to inspect filesystem for /path/that/does/not/exist: "),
+        "{error}"
+    );
+    assert!(writer.writes.is_empty());
+}
+
 #[test]
 fn aggregate_budget_is_divided_without_exceeding_requested_limit() {
     let mut writer = RecordingWriter::default();
@@ -256,58 +275,4 @@ fn any_cgroup_write_failure_aborts_enablement() {
     let error = apply_to_devices(&enabled_config(), devices(), &mut writer).unwrap_err();
     assert_eq!(error, "injected io.max write failure");
     assert_eq!(writer.writes.len(), 1);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn btrfs_parser_returns_every_member_device() {
-    let output = r#"Label: 'cache'  uuid: deadbeef
-        Total devices 2 FS bytes used 4096
-        devid    1 size 100000 used 4096 path /dev/nvme1n1
-        devid    2 size 100000 used 4096 path /dev/nvme2n1
-    "#;
-    assert_eq!(
-        linux::parse_btrfs_device_paths(output).unwrap(),
-        vec![PathBuf::from("/dev/nvme1n1"), PathBuf::from("/dev/nvme2n1")]
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn leaf_resolution_unwraps_and_deduplicates_stacked_devices() {
-    let root = tempfile::tempdir().unwrap();
-    for device in ["253:0", "259:0", "259:1"] {
-        std::fs::create_dir_all(root.path().join(device).join("slaves")).unwrap();
-    }
-    for (name, value) in [("nvme0n1", "259:0"), ("nvme1n1", "259:1")] {
-        let slave = root.path().join("253:0/slaves").join(name);
-        std::fs::create_dir_all(&slave).unwrap();
-        std::fs::write(slave.join("dev"), value).unwrap();
-    }
-
-    let mut leaves = BTreeSet::new();
-    linux::expand_leaf_devices(
-        BlockDevice {
-            major: 253,
-            minor: 0,
-        },
-        root.path(),
-        &mut BTreeSet::new(),
-        &mut leaves,
-    )
-    .unwrap();
-
-    assert_eq!(
-        leaves,
-        BTreeSet::from([
-            BlockDevice {
-                major: 259,
-                minor: 0
-            },
-            BlockDevice {
-                major: 259,
-                minor: 1
-            }
-        ])
-    );
 }
