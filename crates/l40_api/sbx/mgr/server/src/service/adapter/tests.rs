@@ -147,16 +147,16 @@ async fn guest_update_handlers_admit_only_local_operators() {
     }
     let mut service = test_service();
     service.peer_authorizer = UdsPeerAuthorizer::new(
-        "artifact-test",
+        "local-operator-test",
         [
             UdsPeerAccount::with_fallback_uid(users::SPACE_NODEAPI.name, users::SPACE_NODEAPI.uid),
             UdsPeerAccount::role_with_fallback_uid(
-                "artifact-test-operator",
+                "local-operator-test-operator",
                 LocalRole::Operator,
                 16001,
             ),
             UdsPeerAccount::role_with_fallback_uid(
-                "artifact-test-observer",
+                "local-operator-test-observer",
                 LocalRole::Observer,
                 16002,
             ),
