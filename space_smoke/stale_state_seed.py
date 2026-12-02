@@ -241,9 +241,9 @@ SELECT lifecycle, COALESCE(active_node_id::text, ''), COALESCE(target_node_id::t
 """
 
 # Each full snapshot of the sandbox as a restore would pick its source: its
-# artifact, state, source node and live storage URIs.
+# row id, artifact, state, source node and live storage URIs.
 _SNAPSHOT_SOURCES_SQL = """\
-SELECT COALESCE(sn.local_artifact_id::text, ''), sn.state, COALESCE(sn.source_node_id::text, ''),
+SELECT sn.id::text, COALESCE(sn.local_artifact_id::text, ''), sn.state, COALESCE(sn.source_node_id::text, ''),
        COALESCE((SELECT string_agg(l.storage_connection_string, ' ') FROM snapshot_storage_locations l
                   WHERE l.snapshot_id = sn.id AND l.orphaned_at IS NULL), '')
   FROM snapshots sn WHERE sn.sandbox_id = '{sandbox_id}' AND sn.type = 'full'
@@ -499,8 +499,8 @@ class StaleStateSeed:
         return [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
 
     def snapshot_sources(self, sandbox_id: str) -> list[dict[str, Any]]:
-        """Each full snapshot's artifact, state, source node and live URIs,
-        oldest first."""
+        """Each full snapshot's row id, artifact, state, source node and live
+        URIs, oldest first."""
 
         out = self._psql(
             _SNAPSHOT_SOURCES_SQL.format(sandbox_id=_uuid(sandbox_id)), "read a sandbox's snapshot sources"
@@ -508,10 +508,10 @@ class StaleStateSeed:
         sources = []
         for line in out.splitlines():
             if "|" in line:
-                artifact, state, source, uris = line.split("|", 3)
+                snapshot_id, artifact, state, source, uris = line.split("|", 4)
                 sources.append(
-                    {"artifact": artifact or None, "state": state, "source_node_id": source or None,
-                     "live_uris": uris.split() if uris else []}
+                    {"id": snapshot_id, "artifact": artifact or None, "state": state,
+                     "source_node_id": source or None, "live_uris": uris.split() if uris else []}
                 )
         return sources
 

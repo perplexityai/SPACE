@@ -33,12 +33,15 @@ _TERMINAL = ("succeeded", "failed", "canceled", "expired")
 # deleted worker, and that worker's Node must be gone; else the run is
 # inconclusive. Every restore pod is seen through a watch and grouped by
 # uid; a watch that failed or saw no new pod makes the run inconclusive,
-# and so does a first pod that names the deleted worker in neither its
-# source-node annotation nor its required affinity, since the hard pin's
-# path then never ran. The wake must succeed within `WAKE_DEADLINE_SECONDS`
-# with no pod left unschedulable, the sandbox started on a node that isn't
-# the deleted one, its running pod's restore storage URI one of the marked
-# capture's, and its file read back. The outcome is recorded as `10-first`
+# and so does a first pod whose required node affinity has no non-empty
+# `matchFields: metadata.name In [...]` requirement naming the deleted
+# worker, since the hard pin's renderer then never ran: the source-node
+# annotation and a preferred term, which the renderer without the hard pin
+# also writes, don't count. That first pod's restore storage URI must be
+# one of the marked capture's. The wake must succeed within
+# `WAKE_DEADLINE_SECONDS` with no pod left unschedulable, the sandbox
+# started on a node that isn't the deleted one, its running pod's restore
+# storage URI one of the marked capture's, and its file read back. The outcome is recorded as `10-first`
 # (one restore pod) or `10-redrive` (more, each given up and re-driven,
 # counted apart), with the first pod's source-node annotation and affinity.
 # The worker comes back as a same-name replacement after. A wake started
@@ -57,9 +60,10 @@ def v2_wake_restores_from_a_deleted_source_node(test: smoke.CommandSandboxFixtur
     """A resident suspended durably on a worker under a fake instance; the
     worker is drained, terminated, its node row and Kubernetes Node deleted.
     With the restore-source hard pin on, a wake from the marked capture whose
-    source names the deleted worker, its first restore pod naming that
-    worker, lands on another node from that capture's storage URI and
-    doesn't strand; its restore pods are recorded by uid, a re-drive apart."""
+    source names the deleted worker, its first restore pod required to that
+    worker by a `metadata.name In` term and restoring from that capture's
+    storage URI, lands on another node from it and doesn't strand; its
+    restore pods are recorded by uid, a re-drive apart."""
 
     stale = test.drain_v2_stale
     drain = stale.drain
@@ -133,9 +137,7 @@ def v2_wake_restores_from_a_deleted_source_node(test: smoke.CommandSandboxFixtur
                         f"the pod watch failed or saw no new pod uid, so the restore pods are unknown: {failure}"
                     )
                 first_uid, first = next(iter(pods.items()))
-                names_source = (
-                    first["restore_source_node"] == drain.node_name or drain.node_name in first["required_nodes"]
-                )
+                names_source = drain.node_name in first["required_nodes"]
                 succeeded = operation.get("state") == "succeeded"
                 left_unschedulable = [
                     uid for uid, pod in pods.items()
@@ -172,9 +174,15 @@ def v2_wake_restores_from_a_deleted_source_node(test: smoke.CommandSandboxFixtur
                 )
                 if not names_source:
                     raise InconclusiveSmoke(
-                        "the first restore pod names the deleted worker in neither its source-node annotation "
-                        f"nor its required affinity, so the hard pin's path never ran: {first}"
+                        "the first restore pod has no required `metadata.name In` term naming the deleted "
+                        f"worker, so the hard pin's renderer never ran: {first}"
                     )
+                test.verify(
+                    first["restore_storage_uri"] in marked["live_uris"],
+                    "the first restore pod doesn't restore from the marked capture's storage URI",
+                    first_pod_uri=first["restore_storage_uri"],
+                    marked_uris=marked["live_uris"],
+                )
                 test.verify(
                     len(running) == 1 and running[0]["restore_storage_uri"] in marked["live_uris"],
                     "the woken sandbox's pod doesn't restore from the marked capture's storage URI",

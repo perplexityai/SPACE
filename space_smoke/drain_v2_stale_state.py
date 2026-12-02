@@ -175,7 +175,10 @@ def _parsed(stamp: str) -> datetime:
 
 
 def required_nodes(document: Mapping[str, Any]) -> list[str]:
-    """The node names a pod's required node affinity matches by name."""
+    """The node names a pod's required node affinity pins it to: every value
+    of a non-empty `matchFields: metadata.name In [...]` requirement, as the
+    restore-source hard pin renders its shortlist. Exclusions (`NotIn`) and
+    preferred terms don't count."""
 
     spec = document.get("spec") if isinstance(document, dict) else None
     affinity = (spec or {}).get("affinity") if isinstance(spec, dict) else None
@@ -185,7 +188,7 @@ def required_nodes(document: Mapping[str, Any]) -> list[str]:
         value
         for term in required.get("nodeSelectorTerms") or []
         for match in term.get("matchFields") or []
-        if match.get("key") == "metadata.name"
+        if match.get("key") == "metadata.name" and match.get("operator") == "In"
         for value in match.get("values") or []
     ]
 

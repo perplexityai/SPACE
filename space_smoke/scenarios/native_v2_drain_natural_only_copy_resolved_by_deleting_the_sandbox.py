@@ -15,10 +15,14 @@ DELETE_DEADLINE_SECONDS = 900
 # How long one delete operation may take to end: the executor's retries of
 # a deferred node-local delete (about 300 s measured on Kind), with margin.
 DELETE_OPERATION_SECONDS = 600
-# The typed refusal of a delete while the sandbox's suspend snapshot upload
-# is in flight (`terminal_error_code`); its message is display text and is
-# not read.
+# A delete refused while the sandbox's suspend snapshot upload is in
+# flight: its `terminal_error_code`, which other conflicts share, and its
+# canonical `terminal_error.message`, which the API's own tests pin and
+# which only this refusal carries.
 UPLOAD_IN_FLIGHT_REFUSAL = "conflict"
+UPLOAD_IN_FLIGHT_MESSAGE = (
+    "sandbox has a suspend-snapshot upload in flight; retry the DELETE after the snapshot finalizes"
+)
 # How long the node's own cleanup of the deleted sandbox is watched for: the
 # product's cluster-deleted quiescence (600 s), a sync and the retry slack,
 # with margin.
@@ -38,11 +42,11 @@ _TERMINAL = ("succeeded", "failed", "canceled", "expired")
 # sandbox's snapshot attempts, the control plane's row (none, or a
 # tombstone), the node's own cleanup while sealed and draining beside its
 # upload jobs, the drain finishing, its terminate, and a wake answering not
-# found. A delete refused with `UPLOAD_IN_FLIGHT_REFUSAL` counts as the
-# in-flight-upload blocker exercised only if the same `creating` snapshot
-# attempt was open both before the call and once it ended; otherwise that
-# refusal is recorded inconclusive, and with none the blocker is recorded
-# unexercised. Any other HTTP answer or terminal error ends the deletes and
+# found. A delete refused with `UPLOAD_IN_FLIGHT_REFUSAL` and
+# `UPLOAD_IN_FLIGHT_MESSAGE` counts as the in-flight-upload blocker
+# exercised only if the same `creating` snapshot row, by id, was open both
+# before the call and once it ended; otherwise that refusal is recorded
+# inconclusive, and with none the blocker is recorded unexercised. Any other HTTP answer or terminal error ends the deletes and
 # fails the run. Whether an upload was in flight during the node's cleanup
 # is a diagnostic, recorded and not judged. Each check is judged on its
 # own. The node's cluster-deleted quiescence is whatever the bench runs. It
@@ -94,13 +98,12 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
             test.record("pending_before_delete", drain.stored_report().get("pending"))
 
         def creating_now() -> list[str]:
-            """The artifacts of the sandbox's snapshot attempts still `creating`."""
+            """The row ids of the sandbox's snapshot attempts still `creating`."""
 
             if sandbox_id not in drain.placements([sandbox_id]):
                 return []
             return sorted(
-                str(src["artifact"]) for src in seed.snapshot_sources(sandbox_id)
-                if src["state"] == "creating" and src["artifact"]
+                str(src["id"]) for src in seed.snapshot_sources(sandbox_id) if src["state"] == "creating"
             )
 
         with test.phase("an admin force-delete of the sandbox, the upload fault kept"):
@@ -135,7 +138,10 @@ def v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox(test: smoke.Comm
                 if state == "succeeded":
                     deleted = True
                     attempt["judged"] = "deleted"
-                elif state == "failed" and code == UPLOAD_IN_FLIGHT_REFUSAL:
+                elif (
+                    state == "failed" and code == UPLOAD_IN_FLIGHT_REFUSAL
+                    and (operation.get("terminal_error") or {}).get("message") == UPLOAD_IN_FLIGHT_MESSAGE
+                ):
                     attempt["creating_after"] = creating_now()
                     same = sorted(set(creating_before) & set(attempt["creating_after"]))
                     attempt["judged"] = (
