@@ -2,13 +2,14 @@
 //! fingerprint.
 //!
 //! `fork-v1-phases.json` and `fork-federated.json` hold the payloads this
-//! release writes into the `jsonb` column `public_operations.payload_json`;
-//! old and new binaries read each other's rows during a deploy or rollback.
+//! release writes, and the older forms it still reads, in the `jsonb` column
+//! `public_operations.payload_json`; old and new binaries read each other's
+//! rows during a deploy or rollback.
 //! V2 is the envelope this release decodes for a fork with an explicit
 //! storage class. No release writes it yet: only tests set a class
 //! (`ForkRequest::with_disk_storage_class` is `#[cfg(test)]`), so
-//! `fork-v2-phases.json` pins what a later writer must produce, in the two
-//! phases a classed fork can reach. The expected values are built field by
+//! `fork-v2-phases.json` pins what a later writer must produce, in each
+//! phase a classed fork can reach. The expected values are built field by
 //! field here, not through the payload's own transitions.
 //!
 //! Payloads compare as JSON values, because `jsonb` keeps no key order. A
@@ -181,8 +182,9 @@ fn every_phase() -> TestResult<Vec<(&'static str, ForkSandboxPayloadV1)>> {
 
 /// The variants of the workflow, its artifact progress, its outcome and the
 /// frozen source's lifecycle that `payload` carries. Each `match` names every
-/// variant, so a new one fails to compile here until it has a label, and the
-/// V1 test then fails until [`every_phase`] has a case for it.
+/// variant, so a new one fails to compile here until it has a label. Add that
+/// label to [`EVERY_VARIANT`], and the V1 test then fails until
+/// [`every_phase`] has a case for it.
 fn variants(payload: &ForkSandboxPayloadV1) -> Vec<&'static str> {
     let lifecycle = |source: &ForkFrozenSource| match source.lifecycle {
         ForkSourceLifecycle::Started => "source started",
@@ -337,10 +339,23 @@ fn v1_fork_payload_fixture_decodes_and_re_encodes_in_every_phase() -> TestResult
 }
 
 /// The executor refuses a classed fork unless its source is suspended, so a
-/// V2 payload reaches only these two phases.
+/// V2 payload never carries a live capture, a refreeze, or a started or
+/// paused source.
 #[test]
 fn v2_fork_payload_fixture_decodes_and_re_encodes_for_a_suspended_source() -> TestResult {
     let base = base_payload()?;
+    let restoring = || -> TestResult<ForkRestoringTarget> {
+        Ok(ForkRestoringTarget {
+            source: frozen(ForkSourceLifecycle::Suspended)?,
+            fork_snapshot_id: FORK_SNAPSHOT,
+            fork_snapshot_storage_location_id: FORK_SNAPSHOT_LOCATION,
+        })
+    };
+    let classed = |workflow| ForkSandboxPayloadV1 {
+        disk_storage_class: Some(ForkDiskStorageClass::Cold),
+        workflow,
+        ..base.clone()
+    };
     let expected = [
         (
             "awaiting_source",
@@ -361,8 +376,34 @@ fn v2_fork_payload_fixture_decodes_and_re_encodes_for_a_suspended_source() -> Te
                         source_snapshot_storage_location_id: SOURCE_SNAPSHOT_LOCATION,
                     }),
                 }),
-                ..base
+                ..base.clone()
             },
+        ),
+        (
+            "restoring_target, suspended source",
+            classed(ForkWorkflowState::RestoringTarget(restoring()?)),
+        ),
+        (
+            "target_completed, succeeded",
+            classed(ForkWorkflowState::TargetCompleted(ForkCompletedTarget {
+                restore: restoring()?,
+                result: ForkTargetOutcome::Succeeded {
+                    sandbox_id: TARGET,
+                    template_id: "tpl-seed".to_string(),
+                    ecw_host_domain: Some("e2b.example.test".to_string()),
+                    credential_epoch: EcwCredentialEpoch::new(3)?,
+                },
+            })),
+        ),
+        (
+            "target_completed, failed",
+            classed(ForkWorkflowState::TargetCompleted(ForkCompletedTarget {
+                restore: restoring()?,
+                result: ForkTargetOutcome::Failed {
+                    code: 500,
+                    message: "restore failed".to_string(),
+                },
+            })),
         ),
     ];
     assert_fork_fixture(

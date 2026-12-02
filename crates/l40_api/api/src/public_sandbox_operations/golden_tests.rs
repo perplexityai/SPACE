@@ -182,6 +182,7 @@ fn lifecycle_cases(
         SandboxLifecycleAction::Suspend => plain("suspend"),
         SandboxLifecycleAction::Restore => plain("restore"),
         SandboxLifecycleAction::Wake => vec![
+            ("wake", None, None),
             (
                 "implicit wake for a command",
                 None,

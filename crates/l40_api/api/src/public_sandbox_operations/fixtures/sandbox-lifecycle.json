@@ -25,6 +25,10 @@
   },
   {
     "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "wake"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
     "action": "wake",
     "wake_activity": "command"
   },
