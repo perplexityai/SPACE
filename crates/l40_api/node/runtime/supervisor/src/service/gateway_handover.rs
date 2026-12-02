@@ -31,7 +31,12 @@ pub(super) fn duplicate_listening_sockets(
         .iter()
         .map(|socket| {
             process
-                .duplicate_listening_socket(socket, namespace)
+                .duplicate_listening_socket(
+                    socket.bind_addr,
+                    socket.tcp,
+                    socket.transparent,
+                    namespace,
+                )
                 .map_err(|error| format!("duplicate {} socket: {error}", socket.bind_addr))?
                 .ok_or_else(|| {
                     format!(

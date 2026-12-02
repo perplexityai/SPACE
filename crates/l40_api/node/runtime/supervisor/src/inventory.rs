@@ -84,8 +84,7 @@ pub(crate) fn live_sidecar_pid_from_cgroup(
         {
             continue;
         }
-        match handle
-            .sandbox_ownership(&sandbox_id_str)
+        match launch::sandbox_ownership(&handle, &sandbox_id_str)
             .map_err(|error| Status::unavailable(format!("inspect sidecar ownership: {error}")))?
         {
             launch::ProcessOwnership::Owned => return Ok(Some(pid)),

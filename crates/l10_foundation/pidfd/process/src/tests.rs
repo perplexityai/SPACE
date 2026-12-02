@@ -38,7 +38,7 @@ fn pinned_process_checks_program_and_exact_unified_cgroup() {
     let actual = std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
     assert_eq!(process.cgroup_matches(&actual).unwrap(), Some(true));
     assert_eq!(
-        process.cgroup_matches(&actual.join("sidecar")).unwrap(),
+        process.cgroup_matches(&actual.join("child")).unwrap(),
         Some(false)
     );
     assert_eq!(

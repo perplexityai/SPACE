@@ -119,7 +119,7 @@ pub(crate) fn signal_sandbox_pids(
                 continue;
             }
         };
-        match handle.signal_if_owned(&sandbox_id_str, signal) {
+        match launch::signal_if_owned(&handle, &sandbox_id_str, signal) {
             Ok(true) => actions.push(format!("Sent signal {signal} to {name} PID {pid}")),
             Ok(false) => {}
             Err(error) => actions.push(format!("Failed to signal {name} PID {pid}: {error}")),

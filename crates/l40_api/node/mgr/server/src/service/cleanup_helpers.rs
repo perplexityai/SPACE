@@ -1745,7 +1745,7 @@ pub(super) async fn kill_launched_process_after_pid_persist_failure(
         );
     }
     if let Some(handle) = handle {
-        match handle.signal_if_owned(sandbox_id, libc::SIGKILL) {
+        match launch::signal_if_owned(&handle, sandbox_id, libc::SIGKILL) {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 sandbox_id,
