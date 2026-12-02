@@ -132,12 +132,17 @@ pub(super) struct DrainRow {
     /// What a suspend's snapshot would take of the cache disk: the guest's
     /// memory, for a started or paused row.
     pub(super) snapshot_bytes: u64,
-    /// A `restoring` row a failed restore from a remote copy left, which
-    /// nothing on the node owns or holds bytes for: no row the database
-    /// links to it, no directory of its, and no operation holding its
-    /// staging lock ([`crate::db::scan::abandoned_remote_restores`]). Nothing
-    /// drives it on, and the node has nothing of it to keep.
-    pub(super) abandoned_restore: bool,
+    /// For a `restoring` row a failed restore from a remote copy left, which
+    /// nothing on the node owns or holds bytes for (no row the database links
+    /// to it, no directory of its on one unchanged btrfs cache mount, no
+    /// operation holding its staging lock:
+    /// [`crate::db::scan::abandoned_remote_restores`]), the snapshot its
+    /// exact persisted remote source names
+    /// ([`pplx_space_artifact_model::canonical_suspend_snapshot_id`]). `None`
+    /// for any other row, and for one whose source names no canonical
+    /// attempt of its own. A pass that reports abandoned restores separately
+    /// ([`PlanInputs::report_abandoned_restores`]) lists it among them.
+    pub(super) abandoned_restore: Option<pplx_space_snapshot_model::SnapshotId>,
 }
 
 impl DrainRow {
@@ -359,6 +364,10 @@ pub(super) struct DrainPlan {
     /// from; a paused one isn't. A report marks each of their pending
     /// entries `running`.
     pub(super) started: BTreeSet<String>,
+    /// The abandoned remote restores reported in their own list, with the
+    /// snapshot each one's source names: each is still a reason the node
+    /// isn't finished, for the control plane to settle.
+    pub(super) abandoned_restores: Vec<(String, pplx_space_snapshot_model::SnapshotId)>,
 }
 
 /// Whether a row in `status` may hold a VM. A cleanup-owned row may, failed
@@ -400,6 +409,12 @@ pub(super) struct PlanInputs {
     pub(super) active_uploads: BTreeSet<String>,
     /// The drain holds: keep every sandbox in `started` running.
     pub(super) hold_running: bool,
+    /// The call asked for abandoned remote restores in their own list
+    /// (`DrainNodeRequest.Drain.report_abandoned_restores_separately`): a
+    /// row with a verified snapshot ([`DrainRow::abandoned_restore`]) is
+    /// listed there, not pending. Otherwise, and in every preview, it is
+    /// pending as any restore that hasn't settled.
+    pub(super) report_abandoned_restores: bool,
 }
 
 impl Default for PlanInputs {
@@ -413,6 +428,7 @@ impl Default for PlanInputs {
             disk_headroom: None,
             active_uploads: BTreeSet::new(),
             hold_running: false,
+            report_abandoned_restores: false,
         }
     }
 }
@@ -641,9 +657,6 @@ impl Stage {
                     Some("nothing on the node moves it on".to_owned()),
                 );
             }
-            // Its copy is the remote one the restore failed to stage, which
-            // the control plane restores from elsewhere.
-            Unowned(S::Restoring) if row.abandoned_restore => return Step::Finished,
             Owned {
                 cleanup: CleanupState::Failed,
                 ..
@@ -951,6 +964,7 @@ impl DrainPlan {
     /// planned again, with why: it is no longer reported evacuated.
     pub(super) fn recheck(&mut self, sandbox_id: &str, why: &str) {
         self.evacuated.retain(|(id, _, _)| id != sandbox_id);
+        self.abandoned_restores.retain(|(id, _)| id != sandbox_id);
         self.wait(sandbox_id, Wait::Recheck, Some(why.to_owned()));
     }
 
@@ -1136,7 +1150,19 @@ pub(super) fn plan_with_findings(
             }
         }
     }
-    let stages: Vec<(&DrainRow, Stage)> = rows.iter().map(|row| (row, inputs.stage(row))).collect();
+    // A verified abandoned remote restore the call asked to see apart is
+    // listed apart, and planned no further: nothing is started for it.
+    let (abandoned, rows): (Vec<&DrainRow>, Vec<&DrainRow>) = rows.iter().partition(|row| {
+        inputs.report_abandoned_restores
+            && row.lifecycle.is_unowned(SandboxState::Restoring)
+            && row.abandoned_restore.is_some()
+    });
+    plan.abandoned_restores = abandoned
+        .into_iter()
+        .filter_map(|row| Some((row.sandbox_id.clone(), row.abandoned_restore?)))
+        .collect();
+    let stages: Vec<(&DrainRow, Stage)> =
+        rows.iter().map(|row| (*row, inputs.stage(row))).collect();
     let rowless: Vec<Stage> = inputs
         .running
         .iter()

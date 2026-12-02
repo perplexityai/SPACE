@@ -8,8 +8,9 @@ use crate::activation_seal::ActivationSealStatus;
 use crate::proto::drain_node_request::{Cancel, Drain, Op};
 use crate::proto::drain_node_response::Result as DrainResult;
 use crate::proto::{
-    DrainBlocked, DrainEvacuated, DrainNodeRequest, DrainNodeResponse, DrainPending, DrainReport,
-    DrainWait as WireWait, PreviewDrainNodeRequest, PreviewDrainNodeResponse,
+    DrainAbandonedRestore, DrainBlocked, DrainEvacuated, DrainNodeRequest, DrainNodeResponse,
+    DrainPending, DrainReport, DrainWait as WireWait, PreviewDrainNodeRequest,
+    PreviewDrainNodeResponse,
 };
 use crate::service::start_support::ActivationAdmissionKind;
 use crate::service::*;
@@ -26,7 +27,7 @@ fn row(id: &str, lifecycle: impl Into<SandboxStatus>) -> DrainRow {
         pin: None,
         suspend_refusal: None,
         snapshot_bytes: 0,
-        abandoned_restore: false,
+        abandoned_restore: None,
     }
 }
 
@@ -1795,7 +1796,7 @@ fn started_sandbox(conn: &crate::db::Connection) -> String {
 /// Whether the drain `report` describes is finished: nothing pending or
 /// blocked.
 fn finished(report: &DrainReport) -> bool {
-    report.pending.is_empty() && report.blocked.is_empty()
+    report.pending.is_empty() && report.blocked.is_empty() && report.abandoned_restores.is_empty()
 }
 
 /// Each pending entry as `(sandbox, kind, running)`, what the tests compare
@@ -1837,47 +1838,98 @@ async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
 }
 
 /// A `restoring` row a failed restore from a remote copy left, which nothing
-/// owns and the node holds no file of, holds no drain: the node has nothing
-/// of it to keep. While its cache root is on the cache, or the cache can't
-/// be listed or isn't mounted, it is pending as before. The row's other
-/// evidence is in
-/// `only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_deleted_by_default`.
+/// owns and the node holds no file of, is listed apart, with the snapshot its
+/// exact source names, only by a drain call that asks; a preview, and a call
+/// that doesn't ask, list it pending as `main` does. Listed apart, it still
+/// keeps the node from finished. A row whose source names no canonical
+/// attempt of its own (here a legacy unsharded path) stays pending, as does
+/// one whose cache root is on the cache, or under a cache that can't be
+/// listed, isn't mounted or changed its mount while the pass read it. The
+/// row's other evidence is in
+/// `only_a_zero_byte_abandoned_remote_restore_is_listed_apart_and_none_is_deleted_by_default`.
 #[tokio::test]
-async fn an_abandoned_remote_restore_holds_no_drain() {
+async fn an_abandoned_remote_restore_is_listed_apart_only_when_asked() {
     let scratch = tempfile::tempdir().unwrap();
     let cache = scratch.path().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
     let conn = crate::db::test_conn();
-    let abandoned = crate::db::fixture::insert_abandoned_remote_restore(&conn);
-    let service = SandboxManagerService::new_with_options(
+    let (abandoned, snapshot) =
+        crate::db::fixture::insert_canonical_abandoned_remote_restore(&conn);
+    let legacy = crate::db::fixture::insert_abandoned_remote_restore(&conn);
+    let mut service = SandboxManagerService::new_with_options(
         conn,
         SandboxManagerServiceOptions::for_test_in(scratch.path()),
     );
-    let first = service.begin_drain(7, EVACUATE).unwrap();
-    let report = || service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
-    let restoring = [kind(&abandoned, WireWait::External, false)];
+    let both_pending = {
+        let mut both = vec![
+            kind(&abandoned, WireWait::External, false),
+            kind(&legacy, WireWait::External, false),
+        ];
+        both.sort();
+        both
+    };
+    let sorted = |report: &DrainReport| {
+        let mut pending = kinds(&report.pending);
+        pending.sort();
+        pending
+    };
+    let apart = vec![DrainAbandonedRestore {
+        sandbox_id: abandoned.clone(),
+        snapshot_id: snapshot.to_string(),
+    }];
 
-    let done = report();
-    assert!(finished(&done), "{done:?}");
+    let preview = service
+        .finish_preview(DrainScans::default(), work_of(&service))
+        .unwrap();
+    assert_eq!(sorted(&preview), both_pending, "preview");
+    assert!(
+        preview.abandoned_restores.is_empty(),
+        "preview: {preview:?}"
+    );
+
+    let first = service.begin_drain(7, EVACUATE).unwrap();
+    let report = |service: &SandboxManagerService, apart: bool| {
+        service.finish_drain_reporting(7, &first, DrainScans::default(), work_of(service), apart)
+    };
+    let unasked = report(&service, false);
+    assert_eq!(sorted(&unasked), both_pending, "not asked");
+    assert!(
+        unasked.abandoned_restores.is_empty(),
+        "not asked: {unasked:?}"
+    );
+
+    let asked = report(&service, true);
+    assert_eq!(
+        kinds(&asked.pending),
+        [kind(&legacy, WireWait::External, false)],
+        "asked"
+    );
+    assert_eq!(asked.abandoned_restores, apart, "asked");
+    assert!(!finished(&asked), "listed apart, still unfinished");
 
     let own = cache.join(&abandoned);
     std::fs::create_dir(&own).unwrap();
-    assert_eq!(kinds(&report().pending), restoring, "its cache root");
+    let held = report(&service, true);
+    assert_eq!(sorted(&held), both_pending, "its cache root");
+    assert!(held.abandoned_restores.is_empty());
     std::fs::remove_dir(&own).unwrap();
 
     std::fs::remove_dir(&cache).unwrap();
-    assert_eq!(kinds(&report().pending), restoring, "cache unlisted");
+    assert_eq!(
+        sorted(&report(&service, true)),
+        both_pending,
+        "cache unlisted"
+    );
 
     // An empty directory where the cache filesystem would be mounted, a
     // mounted cache, and one whose mount changes while the pass reads it.
     std::fs::create_dir_all(&cache).unwrap();
     let mounted = crate::service::cache_cleanup::btrfs_mount_table(&cache, 41);
-    let mut service = service;
-    for (table, pending, label) in [
+    for (table, expect_apart, label) in [
         (
             Arc::new(|| Some(crate::service::cache_cleanup::UNMOUNTED_CACHE_TABLE.to_owned()))
                 as crate::service::TestMountTable,
-            restoring.to_vec(),
+            false,
             "cache unmounted",
         ),
         (
@@ -1885,7 +1937,7 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
                 let mounted = mounted.clone();
                 Arc::new(move || Some(mounted.clone()))
             },
-            Vec::new(),
+            true,
             "cache mounted",
         ),
         (
@@ -1893,24 +1945,30 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
                 mounted.clone(),
                 crate::service::cache_cleanup::btrfs_mount_table(&cache, 42),
             ),
-            restoring.to_vec(),
+            false,
             "cache mount changed mid-enumeration",
         ),
     ] {
         service.cache_mount_table = Some(table);
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
-        assert_eq!(kinds(&report.pending), pending, "{label}");
+        let report = report(&service, true);
+        if expect_apart {
+            assert_eq!(report.abandoned_restores, apart, "{label}");
+        } else {
+            assert_eq!(sorted(&report), both_pending, "{label}");
+            assert!(report.abandoned_restores.is_empty(), "{label}");
+        }
     }
 }
 
 /// With the cleanup switch at its default, off, inventory deletes no
-/// `restoring` row, and the planner finishes only a truly zero-byte
-/// abandoned remote restore: one that holds a local artifact row, a restore
-/// of a local copy, one with runtime fields, one with staging on disk, and
-/// one whose staging lock is held each stay pending as a restore that hasn't
-/// settled.
+/// `restoring` row, and a drain call that asks lists apart only a truly
+/// zero-byte abandoned remote restore: one that holds a local artifact row,
+/// a restore of a local copy, one with runtime fields, one with staging on
+/// disk, and one whose staging lock is held each stay pending as a restore
+/// that hasn't settled.
 #[tokio::test]
-async fn only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_deleted_by_default() {
+async fn only_a_zero_byte_abandoned_remote_restore_is_listed_apart_and_none_is_deleted_by_default()
+{
     #[derive(Clone, Copy, Debug)]
     enum Case {
         ZeroBytes,
@@ -1947,7 +2005,7 @@ async fn only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_delet
                 .unwrap();
                 id
             }
-            _ => crate::db::fixture::insert_abandoned_remote_restore(&conn),
+            _ => crate::db::fixture::insert_canonical_abandoned_remote_restore(&conn).0,
         };
         match case {
             Case::LocalArtifact => {
@@ -1985,11 +2043,30 @@ async fn only_a_zero_byte_abandoned_remote_restore_is_finished_and_none_is_delet
 
         // A local artifact without a durable copy is also pending as an
         // upload of the drain's.
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service.finish_drain_reporting(
+            7,
+            &first,
+            DrainScans::default(),
+            work_of(&service),
+            true,
+        );
         let settling = kinds(&report.pending).contains(&kind(&id, WireWait::External, false));
+        let apart: Vec<&str> = report
+            .abandoned_restores
+            .iter()
+            .map(|entry| entry.sandbox_id.as_str())
+            .collect();
         match case {
-            Case::ZeroBytes => assert!(finished(&report), "{case:?}: {report:?}"),
-            _ => assert!(settling, "{case:?}: {report:?}"),
+            Case::ZeroBytes => assert_eq!(
+                (settling, apart),
+                (false, vec![id.as_str()]),
+                "{case:?}: {report:?}"
+            ),
+            _ => assert_eq!(
+                (settling, apart),
+                (true, Vec::new()),
+                "{case:?}: {report:?}"
+            ),
         }
         drop(staging);
         service.drain_actions.wait_idle().await;
@@ -2611,6 +2688,52 @@ fn cancelled(response: Response<DrainNodeResponse>) -> u64 {
         "{response:?}"
     );
     response.generation
+}
+
+/// The whole call carries its ask: `report_abandoned_restores_separately`
+/// lists a verified abandoned remote restore apart, and a call without it
+/// gets the row pending, as a node that predates the field reports it.
+#[tokio::test]
+async fn drain_node_lists_an_abandoned_restore_apart_only_when_the_call_asks() {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(scratch.path().join("cache")).unwrap();
+    let conn = crate::db::test_conn();
+    let (abandoned, snapshot) =
+        crate::db::fixture::insert_canonical_abandoned_remote_restore(&conn);
+    let clean = orphan_inventory(Default::default());
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: clean.connector(),
+            ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    let call = |apart: bool| {
+        crate::service::activation_support::internal_request(DrainNodeRequest {
+            generation: 7,
+            op: Some(Op::Drain(Drain {
+                evacuate: EVACUATE,
+                report_abandoned_restores_separately: apart,
+            })),
+        })
+    };
+
+    let unasked = drained(service.drain_node(call(false)).await.unwrap(), 7);
+    assert_eq!(
+        kinds(&unasked.pending),
+        [kind(&abandoned, WireWait::External, false)]
+    );
+    assert!(unasked.abandoned_restores.is_empty(), "{unasked:?}");
+
+    let asked = drained(service.drain_node(call(true)).await.unwrap(), 7);
+    assert!(asked.pending.is_empty(), "{asked:?}");
+    assert_eq!(
+        asked.abandoned_restores,
+        [DrainAbandonedRestore {
+            sandbox_id: abandoned,
+            snapshot_id: snapshot.to_string(),
+        }]
+    );
 }
 
 /// The whole call, through node-manager's inventory: a node with nothing on

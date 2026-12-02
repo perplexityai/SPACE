@@ -122,8 +122,7 @@ pub(super) fn sandbox_state_may_lack_cache_root(state: impl Into<SandboxStatus>)
 /// periodic batch (a page of 128 rows, every 60 s) or one startup or cleanup
 /// reconcile. A backlog of dozens in one page clears in a few minutes, and
 /// one spread across pages in one sweep of the rows, while each pass's write
-/// transactions stay few. The drain never waits for this removal: it treats
-/// such a row as finished whether or not it is gone.
+/// transactions stay few.
 const ABANDONED_RESTORE_REMOVALS_PER_PASS: usize = 16;
 
 /// Whether inventory may offer `row` to the abandoned-restore removal: a

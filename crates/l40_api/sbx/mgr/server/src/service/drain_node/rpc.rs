@@ -8,8 +8,9 @@ use crate::activation_seal::ActivationSealStatus;
 use crate::proto::drain_node_request::{Cancel, Drain, Op};
 use crate::proto::drain_node_response::Result as DrainResult;
 use crate::proto::{
-    CancelResult, DrainBlocked, DrainEvacuated, DrainNodeRequest, DrainNodeResponse, DrainPending,
-    DrainReport, PreviewDrainNodeRequest, PreviewDrainNodeResponse,
+    CancelResult, DrainAbandonedRestore, DrainBlocked, DrainEvacuated, DrainNodeRequest,
+    DrainNodeResponse, DrainPending, DrainReport, PreviewDrainNodeRequest,
+    PreviewDrainNodeResponse,
 };
 use crate::service::*;
 
@@ -130,15 +131,22 @@ impl SandboxManagerService {
         let timeout = self.drain_actions.call_timeout;
         let answer = tokio::time::timeout(timeout, async {
             match op {
-                Op::Drain(Drain { evacuate, .. }) => {
+                Op::Drain(Drain {
+                    evacuate,
+                    report_abandoned_restores_separately,
+                }) => {
                     let first = self.begin_drain(generation, evacuate)?;
                     let scans = self.read_drain_scans().await;
                     let work = self.read_drain_work().await;
                     Ok(DrainNodeResponse {
                         generation,
-                        result: Some(DrainResult::Drain(
-                            self.finish_drain(generation, &first, scans, work),
-                        )),
+                        result: Some(DrainResult::Drain(self.finish_drain_reporting(
+                            generation,
+                            &first,
+                            scans,
+                            work,
+                            report_abandoned_restores_separately,
+                        ))),
                     })
                 }
                 Op::Cancel(Cancel {}) => Ok(DrainNodeResponse {
@@ -406,6 +414,7 @@ impl SandboxManagerService {
     /// sealing, before its scans; `scans` are what the scans that ran
     /// outside the rows found. Every reason the drain isn't finished is an
     /// entry, so it is finished exactly when nothing is pending or blocked.
+    #[cfg(test)]
     pub(super) fn finish_drain(
         &self,
         generation: u64,
@@ -413,13 +422,29 @@ impl SandboxManagerService {
         scans: DrainScans,
         work: DrainWork,
     ) -> DrainReport {
+        self.finish_drain_reporting(generation, first, scans, work, false)
+    }
+
+    /// The pass [`Self::finish_drain`] describes, for a call that may ask for
+    /// abandoned remote restores in their own list
+    /// (`report_abandoned_restores`, [`PlanInputs::report_abandoned_restores`]);
+    /// a call that doesn't gets them pending, as a node that predates the
+    /// field reports them.
+    pub(super) fn finish_drain_reporting(
+        &self,
+        generation: u64,
+        first: &ActivationSealStatus,
+        scans: DrainScans,
+        work: DrainWork,
+        report_abandoned_restores: bool,
+    ) -> DrainReport {
         let DrainPass {
             mut plan,
             rows,
             entered,
             pool_members,
         } = self
-            .run_drain_pass(generation, work)
+            .run_drain_pass(generation, work, report_abandoned_restores)
             .unwrap_or_else(read_failed);
         fold_scans(&mut plan, &rows, scans, first);
         // A cancelled generation is never sealed again, so the same
@@ -516,6 +541,7 @@ impl SandboxManagerService {
         &self,
         generation: u64,
         work: DrainWork,
+        report_abandoned_restores: bool,
     ) -> Result<DrainPass, String> {
         let sealed = self.activation_seal.status().sealed_generation == Some(generation);
         let PlanReads {
@@ -528,6 +554,7 @@ impl SandboxManagerService {
             report_unheld_pins(&unheld_pins);
         }
         inputs.hold_running = !(sealed && self.drain_actions.evacuating(generation));
+        inputs.report_abandoned_restores = report_abandoned_restores;
         if sealed {
             // Read after the work's running actions: `DrainActions::finish`
             // records a failure before its action leaves `running`, and
@@ -771,7 +798,7 @@ impl SandboxManagerService {
                 abandoned,
             )
         };
-        let abandoned = self.abandoned_restores(abandoned);
+        let abandoned = self.abandoned_restores(abandoned, &sandboxes);
         let mut local_only = LocalOnlyArtifacts::new();
         for artifact in local_only_rows {
             local_only.entry(artifact.sandbox_id).or_default().push((
@@ -832,7 +859,7 @@ impl SandboxManagerService {
                 } else {
                     0
                 },
-                abandoned_restore: abandoned.contains(&row.id),
+                abandoned_restore: abandoned.get(&row.id).copied(),
             })
             .collect();
         let inputs = PlanInputs {
@@ -881,15 +908,28 @@ impl SandboxManagerService {
 
     /// The rows among `candidates`, which the database finds abandoned by a
     /// failed restore from a remote copy, that the node holds no file of and
-    /// that no operation holds the staging lock of. Files first, then the
+    /// that no operation holds the staging lock of, each with the snapshot
+    /// its row's exact persisted remote source names. Files first, then the
     /// lock: a restore takes the lock before it writes, so one that starts
-    /// between the two reads is seen holding it.
-    fn abandoned_restores(&self, candidates: Vec<String>) -> BTreeSet<String> {
+    /// between the two reads is seen holding it. A row whose source names no
+    /// canonical attempt of its own
+    /// ([`pplx_space_artifact_model::canonical_suspend_snapshot_id`]) is left
+    /// out, so it stays pending.
+    fn abandoned_restores(
+        &self,
+        candidates: Vec<String>,
+        rows: &[crate::db::SandboxRow],
+    ) -> BTreeMap<String, pplx_space_snapshot_model::SnapshotId> {
         crate::service::cache_cleanup::sandboxes_without_files(self.inventory_paths(), candidates)
             .map(|(without_files, _)| without_files)
             .unwrap_or_default()
             .into_iter()
             .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())
+            .filter_map(|id| {
+                let row = rows.iter().find(|row| row.id == id)?;
+                let snapshot = abandoned_restore_snapshot(row)?;
+                Some((id, snapshot))
+            })
             .collect()
     }
 
@@ -976,6 +1016,15 @@ fn report_unheld_pins(pins: &[crate::db::local_artifact_leases::PendingBackup]) 
              of it; the drain doesn't wait for its upload"
         );
     }
+}
+
+/// The snapshot `row`'s persisted remote restore source names, when that
+/// source is the canonical attempt directory of the row's own sandbox.
+pub(in crate::service) fn abandoned_restore_snapshot(
+    row: &crate::db::SandboxRow,
+) -> Option<pplx_space_snapshot_model::SnapshotId> {
+    let source = row.restore_operation.as_ref()?.remote_source()?.as_wire();
+    pplx_space_artifact_model::canonical_suspend_snapshot_id(source, row.id.parse().ok()?)
 }
 
 /// The pass of a call whose read of the rows failed with `reason`.
@@ -1089,7 +1138,14 @@ pub(super) fn report(
             .into_iter()
             .map(|reason| DrainBlocked { reason })
             .collect(),
-        abandoned_restores: Vec::new(),
+        abandoned_restores: plan
+            .abandoned_restores
+            .into_iter()
+            .map(|(sandbox_id, snapshot_id)| DrainAbandonedRestore {
+                sandbox_id,
+                snapshot_id: snapshot_id.to_string(),
+            })
+            .collect(),
     }
 }
 

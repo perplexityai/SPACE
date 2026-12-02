@@ -882,19 +882,53 @@ pub mod fixture {
     /// A `restoring` row as a cross-node restore leaves it once its artifact
     /// staging failed: inserted for a remote source, moved to artifact
     /// staging, and its failure recorded while it stays `restoring`. Its id.
+    /// Its source is a legacy unsharded path, which names no canonical
+    /// attempt ([`insert_canonical_abandoned_remote_restore`] names one).
     pub fn insert_abandoned_remote_restore(conn: &crate::db::Connection) -> String {
         let id = SandboxId::new().to_string();
+        insert_abandoned_remote_restore_from(
+            conn,
+            &id,
+            "s3://test-bucket/suspend_snapshots/source?region=us-east-1",
+        );
+        id
+    }
+
+    /// [`insert_abandoned_remote_restore`] whose source is the canonical
+    /// attempt directory of a fresh snapshot of the row's own sandbox: its id
+    /// and that snapshot's.
+    pub fn insert_canonical_abandoned_remote_restore(
+        conn: &crate::db::Connection,
+    ) -> (String, pplx_space_snapshot_model::SnapshotId) {
+        let id = SandboxId::new().to_string();
+        let snapshot = pplx_space_snapshot_model::SnapshotId::new();
+        let source = format!(
+            "s3://test-bucket/{}?region=us-east-1",
+            pplx_space_artifact_model::snapshot_attempt_key_prefix(
+                "clusters/test-cluster",
+                &id,
+                &snapshot.to_string()
+            )
+        );
+        insert_abandoned_remote_restore_from(conn, &id, &source);
+        (id, snapshot)
+    }
+
+    /// The row [`insert_abandoned_remote_restore`] describes, as `id`,
+    /// restoring from `source`.
+    pub fn insert_abandoned_remote_restore_from(
+        conn: &crate::db::Connection,
+        id: &str,
+        source: &str,
+    ) {
         let uuid8 = SandboxRuntimeLabel::parse("sandbox1").unwrap();
         let user = SandboxOwner::parse("user").unwrap();
-        let source: pplx_space_artifact_model::ExactStorageUri =
-            "s3://test-bucket/suspend_snapshots/source?region=us-east-1"
-                .parse()
-                .unwrap();
+        let source: pplx_space_artifact_model::ExactStorageUri = source.parse().unwrap();
         crate::db::restore_adopt_orphan_or_insert_sandbox_in_transaction(
             conn,
             crate::db::InsertSandboxParams {
                 guest_image: Default::default(),
-                id: &id,
+                id,
                 uuid8: &uuid8,
                 state: crate::state::SandboxState::Restoring.into(),
                 template: "seed",
@@ -916,16 +950,15 @@ pub mod fixture {
             &crate::restore_operation::RemoteRestoreOperation::metadata_staging(source),
         )
         .unwrap();
-        assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
+        assert!(crate::db::record_remote_restore_artifact_staging(conn, id).unwrap());
         assert!(
             crate::db::mark_cross_node_restore_staging_failed(
                 conn,
-                &id,
+                id,
                 "cross-node restore artifact staging failed: synthetic"
             )
             .unwrap()
         );
-        id
     }
 
     /// Insert a row with `state`.

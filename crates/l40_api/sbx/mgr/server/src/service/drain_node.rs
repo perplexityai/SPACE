@@ -16,8 +16,13 @@
 //! doesn't drive ([`planner::STOPPED_REASON`]), and nothing is started for
 //! it, so a node that holds one is never finished. A `restoring` row a
 //! failed restore from a remote copy left, which nothing on the node owns
-//! and the node holds no file of, is finished: its copy is the remote one
-//! ([`planner::DrainRow::abandoned_restore`]). Each runs as a detached state writer and checks the seal
+//! and the node holds no file of, is pending as any restore that hasn't
+//! settled, unless the call asks for such rows apart
+//! (`report_abandoned_restores_separately`): then one whose exact source
+//! names a canonical snapshot of its own is listed in `abandoned_restores`
+//! with that snapshot ([`planner::DrainRow::abandoned_restore`]), still a
+//! reason the node isn't finished, for the control plane to settle. A
+//! preview never asks. Each runs as a detached state writer and checks the seal
 //! again first. The control plane learns of each artifact as it always
 //! does, through the backup it registers.
 //!
