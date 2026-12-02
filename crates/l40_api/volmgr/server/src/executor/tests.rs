@@ -1921,25 +1921,75 @@ async fn legacy_pull_overwrite_invalidates_stale_verified_provenance() {
 async fn same_destination_pull_lock_serializes_legacy_and_verified_paths() {
     let dir = tempfile::tempdir().unwrap();
     let local_path = dir.path().join("snapshot.luks");
+    let payload = verified_payload(&local_path);
     let store = Arc::new(MockObjectStore::new([], b""));
     let executor = test_executor(store);
 
-    let first = executor.lock_pull_destination(&local_path).await;
+    let first_gate = executor.destination_pull_locks.gate(&local_path);
+    let first = first_gate.lock().await;
     let blocked = tokio::time::timeout(
         Duration::from_millis(10),
-        executor.lock_pull_destination(&local_path),
+        executor.execute_pull(
+            &test_job("pull"),
+            &payload,
+            &test_creds(),
+            test_target(),
+            None,
+            PullExistingPolicy::LegacySkipPresent,
+        ),
     )
     .await;
     assert!(blocked.is_err(), "second pull to same path must wait");
+    let blocked_cleanup = tokio::time::timeout(
+        Duration::from_millis(10),
+        executor.cleanup_cancelled_pull_path(&local_path),
+    )
+    .await;
+    assert!(
+        blocked_cleanup.is_err(),
+        "cancelled-pull cleanup of the same path must wait"
+    );
 
     drop(first);
+    drop(first_gate);
     let second = tokio::time::timeout(
         Duration::from_secs(1),
-        executor.lock_pull_destination(&local_path),
+        executor.cleanup_cancelled_pull_path(&local_path),
     )
     .await
-    .expect("second pull should acquire after first guard drops");
-    drop(second);
+    .expect("cancelled-pull cleanup should acquire after first guard drops");
+    second.unwrap();
+    assert!(executor.destination_pull_locks.is_empty());
+}
+
+#[tokio::test]
+async fn dropped_pull_waiter_leaves_no_destination_lock_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("snapshot.luks");
+    let payload = verified_payload(&local_path);
+    let store = Arc::new(MockObjectStore::new([], b""));
+    let executor = test_executor(store);
+    let job = test_job("pull");
+    let creds = test_creds();
+
+    let holder_gate = executor.destination_pull_locks.gate(&local_path);
+    let holder = holder_gate.lock().await;
+    let mut waiter = Box::pin(executor.execute_pull(
+        &job,
+        &payload,
+        &creds,
+        test_target(),
+        None,
+        PullExistingPolicy::LegacySkipPresent,
+    ));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+
+    // The holder leaves first, so only the waiter's own drop can retire it.
+    drop(holder);
+    drop(holder_gate);
+    assert_eq!(executor.destination_pull_locks.len(), 1);
+
+    drop(waiter);
     assert!(executor.destination_pull_locks.is_empty());
 }
 

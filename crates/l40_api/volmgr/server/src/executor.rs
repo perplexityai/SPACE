@@ -31,10 +31,10 @@ use crate::credentials::{
 };
 use crate::crypto::{self, CryptoError, decrypted_sibling, encrypted_sibling};
 use crate::materialization::{MaterializationLayout, MaterializationMode};
-use dashmap::DashMap;
 use pplx_space_accounts::OrgId;
 use pplx_space_artifact_model::{SnapshotArtifact, StorageUri};
 use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier};
+use pplx_space_keyed_lock::KeyedLock;
 use pplx_space_object_store::{
     ObjectMeta, ObjectStore, ObjectStoreError, ObjectTarget, S3ObjectStore,
 };
@@ -120,7 +120,7 @@ async fn frame_content_size(path: &Path) -> Option<u64> {
         .and_then(|h| zstd::zstd_safe::get_frame_content_size(h).ok().flatten())
 }
 
-type DestinationPullLocks = Arc<DashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+type DestinationPullLocks = Arc<KeyedLock<PathBuf>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileModeError {
@@ -1126,7 +1126,7 @@ impl TransferExecutor {
             stream_push: StreamPushConfig::new(&config.snapshot_upload_mode, total),
             store,
             config,
-            destination_pull_locks: Arc::new(DashMap::new()),
+            destination_pull_locks: Arc::new(KeyedLock::new()),
             codec,
             codec_priority_threshold,
             stream_writeback: StreamWritebackCoordinator::new(
