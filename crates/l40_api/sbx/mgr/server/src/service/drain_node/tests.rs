@@ -15,6 +15,8 @@ use crate::service::start_support::ActivationAdmissionKind;
 use crate::service::*;
 use pplx_space_snapshot_model::ArtifactKind;
 
+mod retry_backoff;
+
 const FULL_ARTIFACT: &str = "01939e3e-9001-7000-8000-000000000001";
 const DISK_ARTIFACT: &str = "01939e3e-9002-7000-8000-000000000001";
 
@@ -80,6 +82,8 @@ fn failed(reason: &str) -> DrainFailure {
     DrainFailure {
         reason: reason.to_owned(),
         artifact: None,
+        attempts: 1,
+        retry_at: std::time::Instant::now(),
     }
 }
 
@@ -1017,6 +1021,8 @@ fn each_sandbox_has_one_stage_its_slot_action_and_wait_come_from() {
                                                     }
                                                     .to_owned(),
                                                 ),
+                                                attempts: 1,
+                                                retry_at: std::time::Instant::now(),
                                             },
                                         )
                                     })
@@ -1205,7 +1211,8 @@ fn a_pin_upload_retry_waits_for_a_window_slot() {
 }
 
 /// Work whose last attempt failed fast, holding no slot by the next pass,
-/// waits behind its tier's work with no failure recorded rather than taking
+/// waits, once its retry backoff has passed, behind its tier's work with no
+/// failure recorded rather than taking
 /// the one free slot again on every pass: a pin's upload whose enqueue fails
 /// behind a snapshot's publication, a paused VM whose suspend fails behind
 /// another paused VM. Ties among the failed go by sandbox id, and a failed
@@ -1241,6 +1248,7 @@ fn work_that_failed_fast_waits_behind_its_tier_for_the_last_slot() {
                     window: 1,
                     pending_backups: pending_backups.clone(),
                     failures: actions.failures(generation),
+                    now: actions.now(),
                     ..PlanInputs::default()
                 },
             );
@@ -1254,6 +1262,7 @@ fn work_that_failed_fast_waits_behind_its_tier_for_the_last_slot() {
             let id = admitted.target().0;
             assert!(actions.start(id, admitted.running()));
             actions.finish(generation, id, Some("refused at once".into()));
+            actions.advance(super::actions::DRAIN_RETRY_BACKOFF_BASE);
         }
     }
 }
@@ -1408,6 +1417,9 @@ fn while_holding_a_suspend_waiting_for_disk_has_its_pin_uploaded_after_the_vms()
                 DrainFailure {
                     reason: "the control plane refused it".to_owned(),
                     artifact: Some(FULL_ARTIFACT.to_owned()),
+                    attempts: 1,
+                    // Due: its retry backoff has passed.
+                    retry_at: inputs.now,
                 },
             )]),
             ..inputs.clone()
@@ -1650,6 +1662,8 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
             DrainFailure {
                 reason: "connection reset".to_owned(),
                 artifact: Some(FULL_ARTIFACT.to_owned()),
+                attempts: 1,
+                retry_at: std::time::Instant::now(),
             },
         )]),
         ..PlanInputs::default()
@@ -1704,6 +1718,8 @@ fn a_held_started_sandbox_still_has_its_pending_pin_uploaded() {
                 DrainFailure {
                     reason: "connection reset".to_owned(),
                     artifact: Some(NAMED_ARTIFACT.to_owned()),
+                    attempts: 1,
+                    retry_at: std::time::Instant::now(),
                 },
             )]),
             ..inputs.clone()
@@ -2330,13 +2346,16 @@ fn a_new_generation_forgets_the_old_failures() {
     assert!(actions.failures(7).is_empty());
     assert!(actions.start("a", runs(DrainAction::Upload)));
     actions.finish(7, "a", Some("no space".into()));
+    let recorded = actions.failures(7);
     assert_eq!(
-        actions.failures(7),
+        recorded,
         BTreeMap::from([(
             ("a".to_owned(), DrainAction::Upload),
             DrainFailure {
                 reason: "no space".to_owned(),
                 artifact: Some(UNPINNED_ARTIFACT.to_owned()),
+                attempts: 1,
+                retry_at: recorded[&("a".to_owned(), DrainAction::Upload)].retry_at,
             }
         )])
     );
@@ -2753,6 +2772,7 @@ fn a_failed_upload_is_named_the_last_uploads_failure_once() {
     assert!(actions.start("a", runs_upload_of(FULL_ARTIFACT)));
     let answered = upload_gave_up("the store refused it".to_owned());
     actions.finish(7, "a", Some(answered.message().to_owned()));
+    actions.advance(super::actions::DRAIN_RETRY_BACKOFF_BASE);
     let mut suspended = row("a", SandboxState::Suspended);
     suspended.pin = Some((FULL_ARTIFACT.into(), ArtifactKind::Full));
     let planned = plan(
@@ -2760,6 +2780,7 @@ fn a_failed_upload_is_named_the_last_uploads_failure_once() {
         &PlanInputs {
             pending_backups: pending("a", FULL_ARTIFACT),
             failures: actions.failures(7),
+            now: actions.now(),
             ..PlanInputs::default()
         },
     );
@@ -2789,6 +2810,8 @@ fn an_upload_failure_is_the_reason_only_of_its_own_artifacts_wait() {
             DrainFailure {
                 reason: "connection reset".to_owned(),
                 artifact: Some(artifact.to_owned()),
+                attempts: 1,
+                retry_at: std::time::Instant::now(),
             },
         )])
     };

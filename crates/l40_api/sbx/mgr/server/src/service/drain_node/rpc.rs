@@ -561,6 +561,7 @@ impl SandboxManagerService {
             // records a failure before its action leaves `running`, and
             // relies on that order.
             inputs.failures = self.drain_actions.failures(generation);
+            inputs.now = self.drain_actions.now();
         }
         let mut plan = plan(&rows, &inputs);
         self.confirm_finished_rows(&mut plan, &rows, &inputs);
