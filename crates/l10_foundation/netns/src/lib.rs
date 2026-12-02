@@ -32,7 +32,10 @@ impl<'a> Netns<'a> {
 
     /// The entry, unchecked: open, create or remove it only once the name
     /// is known to be one normal path component.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the Linux operations open an entry")
+    )]
     fn entry(self) -> String {
         format!("{}/{}", self.dir, self.name)
     }
