@@ -301,6 +301,7 @@ async fn a_native_start_requeues_an_exhausted_route_publication_race_and_converg
             action: SandboxLifecycleAction::Start,
             rollback: None,
             wake_activity: None,
+            delete_if_idle: None,
         }
         .into_json(),
         attempts,

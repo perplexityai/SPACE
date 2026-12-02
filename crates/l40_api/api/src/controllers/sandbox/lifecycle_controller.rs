@@ -5,7 +5,8 @@
 //!
 //! - `lifecycle`: `action` and `untracked_action` (start, stop, pause,
 //!   resume, suspend, restore and the other actions), `delete`,
-//!   `delete_control_plane` and `delete_observed_sandbox`, the cluster
+//!   `delete_control_plane`, `delete_control_plane_with_guard` and
+//!   `delete_observed_sandbox`, the cluster
 //!   admission (`admit_cluster_activation`, `admit_cluster_cold_create`,
 //!   `admit_action_cluster_activation`, `action_charge`), the live-cap
 //!   bookkeeping (`live_teardown`, `forget_live_sandbox`,

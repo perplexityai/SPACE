@@ -100,9 +100,9 @@ pub struct DueClaimed {
 /// per sandbox start: none while one runs under a live claim; otherwise a
 /// stale claim first, so its token is rotated before anything else on the
 /// sandbox can start beside its old execution; otherwise the
-/// earliest-requested one if it is due; otherwise the earliest due delete
-/// with no create requested before it, so a delete is not stuck behind
-/// work in retry backoff but never overtakes a create. Only sandboxes with
+/// earliest-requested one if it is due; otherwise the earliest due
+/// unconditional delete with no create requested before it, so it is not
+/// stuck behind work in retry backoff but never overtakes a create. Only sandboxes with
 /// more than one active operation can hold anything back, so the window
 /// pass reads just those, in one sort. Kinds outside a sandbox's queue
 /// (`$8`, `outside_queue_kinds`) stay outside the key.
@@ -168,6 +168,7 @@ where
                     op.target_id,
                     requested_at,
                     kind,
+                    kind = $9 AND NOT (op.payload_json ? 'delete_if_idle') AS free_delete,
                     next_attempt_at <= NOW() AS due,
                     state = $5 AND claim_token <> ''
                         AND claimed_at > NOW() - make_interval(secs => $2::BIGINT) AS live,
@@ -189,10 +190,10 @@ where
                     BOOL_OR(live) OVER whole AS sandbox_live,
                     BOOL_OR(stale) OVER whole AS sandbox_stale,
                     stale AND NOT COALESCE(BOOL_OR(stale) OVER earlier, FALSE) AS first_stale,
-                    kind = $9
+                    free_delete
                         AND due
                         AND NOT COALESCE(BOOL_OR(kind = $10) OVER earlier, FALSE)
-                        AND NOT COALESCE(BOOL_OR(kind = $9 AND due) OVER earlier, FALSE)
+                        AND NOT COALESCE(BOOL_OR(free_delete AND due) OVER earlier, FALSE)
                         AS first_free_delete
              FROM active
              WINDOW queue AS (
