@@ -63,7 +63,7 @@ pplx-space-spaced-guest-protocol = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 hyper-util = { workspace = true, features = ["tokio"] }
-nix = { workspace = true, features = ["signal", "process", "user", "net", "fs", "term", "time"] }
+nix = { workspace = true, features = ["signal", "process", "user", "fs", "term", "time"] }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 tokio-stream = { workspace = true, features = ["net"] }
@@ -76,6 +76,7 @@ pplx-space-guest-process = { workspace = true }
 pplx-space-service-host = { workspace = true, optional = true }
 pplx-space-service-lifecycle = { workspace = true, optional = true }
 pplx-space-spaced-guest-execution = { workspace = true }
+pplx-space-spaced-guest-port-forward = { workspace = true }
 pplx-space-connection-admission = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-grpc-metrics = { workspace = true }
@@ -101,8 +102,8 @@ pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# `test-util` enables `#[tokio::test(start_paused = true)]` so the
-# port-forward bind-retry/backoff tests run on virtual time.
+# `test-util` enables `#[tokio::test(start_paused = true)]` so the service's
+# admission, shutdown and memory-read tests run on virtual time.
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]

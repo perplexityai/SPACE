@@ -126,6 +126,9 @@ crates/l40_api/spaced/guest/execution/**
 crates/l40_api/spaced/guest/file/watch/**
 crates/l40_api/spaced/guest/rpc/status/**
 crates/l40_api/spaced/guest/server/**
+# The guest server's loopback port forwarder, which every exposed port that a
+# guest app binds only on loopback runs through.
+crates/l40_api/spaced/guest/port/forward/**
 crates/l40_api/spaced/host/client/**
 crates/l40_api/spaced/host/server/**
 crates/l40_api/spaced/AGENTS.md

@@ -109,6 +109,8 @@
 //! dial recovers as soon as the user's loopback listener appears, no
 //! sandbox-internal polling required.
 
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -244,7 +246,7 @@ struct AuthorizedPort {
 }
 
 impl LoopbackBridgeManager {
-    pub(crate) async fn authorized_ports(&self) -> Vec<u32> {
+    pub async fn authorized_ports(&self) -> Vec<u32> {
         self.state
             .ports
             .lock()
@@ -255,7 +257,11 @@ impl LoopbackBridgeManager {
             .collect()
     }
 
-    pub(crate) async fn replace_ports(&self, ports: &[u16]) -> Result<(), tonic::Status> {
+    /// Makes `ports` the authorized set: closes every other port, then opens
+    /// each of `ports` without waiting for its bind. Fails with
+    /// `FailedPrecondition` and the status detail at the first port that
+    /// `open` reports `BindConflict` or `Failed` for; later ports are not opened.
+    pub async fn replace_ports(&self, ports: &[u16]) -> Result<(), tonic::Status> {
         let previous: Vec<_> = self.state.ports.lock().await.keys().copied().collect();
         for port in previous {
             if !ports.contains(&port) {
@@ -278,7 +284,10 @@ impl LoopbackBridgeManager {
         Ok(())
     }
 
-    pub(crate) fn set_execution_admission(
+    /// Admits each forwarded connection through `execution`. Call it once,
+    /// before the first `open`: a listener started earlier forwards without
+    /// admission, and a second call panics.
+    pub fn set_execution_admission(
         &self,
         execution: pplx_space_spaced_guest_execution::ExecutionService,
     ) {
@@ -286,7 +295,9 @@ impl LoopbackBridgeManager {
         assert!(self.state.execution.set(execution).is_ok());
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Cancels the token passed to [`new`](Self::new) itself, not a child of
+    /// it, then waits for every authorized port's task to finish.
+    pub async fn shutdown(&self) {
         self.state.shutdown_token.cancel();
         let ports = std::mem::take(&mut *self.state.ports.lock().await);
         for (_, port) in ports {
@@ -343,7 +354,7 @@ impl LoopbackBridgeManager {
     /// request path would push worst-case RPC latency past
     /// [`MAX_OPEN_WAIT`]; warming on service start keeps the first call
     /// in line with the documented cap.
-    pub(crate) fn spawn_warm(&self) {
+    pub fn spawn_warm(&self) {
         let state = self.state.clone();
         tokio::spawn(async move {
             tokio::select! {
