@@ -206,6 +206,27 @@ async fn only_the_control_planes_drop_removes_an_abandoned_restore() {
             D::ErrorKeep,
         ),
         (
+            "an RPC timeout",
+            Box::new(|_| {
+                Err(Status::deadline_exceeded(
+                    "CheckNodeCleanupDisposition timed out",
+                ))
+            }),
+            D::ErrorKeep,
+        ),
+        (
+            "an unknown disposition",
+            Box::new(|request| {
+                Ok(CheckNodeCleanupDispositionResponse {
+                    decisions: vec![NodeCleanupDecision {
+                        candidate_id: request.candidates[0].candidate_id.clone(),
+                        disposition: 99,
+                    }],
+                })
+            }),
+            D::UnknownKeep,
+        ),
+        (
             "a missing decision",
             Box::new(|_| Ok(CheckNodeCleanupDispositionResponse::default())),
             D::MissingKeep,
