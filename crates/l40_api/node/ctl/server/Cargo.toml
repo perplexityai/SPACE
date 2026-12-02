@@ -28,22 +28,11 @@ datadog = [
 ]
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
-kubernetes = [
-    "dep:k8s-openapi",
-    "dep:kube",
-    "dep:pplx-space-sandbox-pod",
-    "pplx-space-content-digest/serde",
-    "pplx-space-cpu-arch/serde",
-    "pplx-space-semver/serde",
-    "pplx-space-execution-spec/serde",
-    "dep:pplx-space-kube-client",
-]
+kubernetes = ["dep:pplx-space-node-ctl-kubernetes"]
 
 [dependencies]
 dashmap = { workspace = true }
 futures-util = { workspace = true }
-k8s-openapi = { workspace = true, features = ["v1_32"], optional = true }
-kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls"], optional = true }
 libc = { workspace = true, optional = true }
 pplx-space-accounts = { workspace = true }
 pplx-space-bearer-token = { workspace = true }
@@ -55,9 +44,7 @@ pplx-space-cpu-arch = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-grpc-rate-limiter = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
-pplx-space-kube-client = { workspace = true, optional = true }
 pplx-space-rpc-contracts = { workspace = true }
-pplx-space-sandbox-pod = { workspace = true, optional = true }
 pplx-space-local-health = { workspace = true }
 pplx-space-observability = { workspace = true }
 pplx-space-semver = { workspace = true }
@@ -69,6 +56,7 @@ pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-reconcile-metrics = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
+pplx-space-node-ctl-kubernetes = { workspace = true, optional = true }
 pplx-space-node-ctl-store = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
 pplx-space-node-runtime-core = { workspace = true }
@@ -83,7 +71,6 @@ pplx-space-unix-socket-bind = { workspace = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
@@ -98,8 +85,6 @@ bytes = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 insta = { workspace = true }
-# `serde` reads the E0 fixture document the environment-label tests build on.
-pplx-space-execution-common = { workspace = true, features = ["serde"] }
 # `test-support` lets the tests seed and inspect node-ctl's database through
 # the store's raw connection, and serve on an in-memory one.
 pplx-space-node-ctl-store = { workspace = true, features = ["test-support"] }

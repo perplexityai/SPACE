@@ -29,8 +29,7 @@ use pplx_space_sandbox_pod::{
     ENVIRONMENT_USABLE_LABEL_VALUE, environment_label_key, is_environment_label_key,
 };
 
-use super::node_watch;
-use crate::facets::execution_inventory::CollectedExecutionInventory;
+use super::{ReadExecutionInventory, node_watch};
 
 const ENVIRONMENT_LABELS_FIELD_MANAGER: &str = "space-node-ctl-environments";
 
@@ -50,6 +49,7 @@ pub async fn reconcile_environment_labels(
     kube: &Client,
     node_cache: &node_watch::NodeMetadataCache,
     node_name: &str,
+    read_inventory: ReadExecutionInventory,
 ) -> Result<(), EnvironmentLabelsReconcileError> {
     let Some(inventory) = read_inventory().await else {
         tracing::debug!(%node_name, "execution inventory unavailable; environment labels unchanged");
@@ -79,15 +79,6 @@ pub async fn reconcile_environment_labels(
         })?;
     tracing::info!(%node_name, environments = desired.len(), "environment labels reconciled");
     Ok(())
-}
-
-/// The node-status facet's bounded read
-/// (`facets::execution_inventory::collect`): `None` when it's unavailable.
-async fn read_inventory() -> Option<NodeExecutionInventory> {
-    match crate::facets::execution_inventory::collect(None).await {
-        Some(CollectedExecutionInventory::Complete(inventory)) => Some(inventory),
-        Some(CollectedExecutionInventory::Unavailable) | None => None,
-    }
 }
 
 /// The label keys `inventory` calls for: its observation's usable

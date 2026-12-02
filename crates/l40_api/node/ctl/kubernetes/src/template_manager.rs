@@ -138,7 +138,7 @@ pub(super) fn template_presence(
     let mut presence = BTreeMap::new();
     for template in templates {
         // Before the content hash moves out of `template`.
-        let adopted = crate::facets::adopted_partition(&template);
+        let adopted = adopted_partition(&template);
         let Some(content_hash) = template.content_hash else {
             continue;
         };
@@ -172,6 +172,24 @@ pub(super) fn template_presence(
         );
     }
     presence
+}
+
+/// The partition a legacy-partition build's binding maps to, when that isn't
+/// the legacy one: an adopted legacy-layout build. `None` for an unbound or
+/// initial-environment build, and for a binding that doesn't parse. Only the
+/// Kubernetes controller reads it.
+fn adopted_partition(
+    template: &pplx_space_template_mgr_client::proto::TemplateFullInfo,
+) -> Option<pplx_space_template_model::TemplateCachePartition> {
+    let environment = template
+        .execution
+        .as_ref()?
+        .environment
+        .as_deref()?
+        .parse()
+        .ok()?;
+    Some(pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment)))
+        .filter(|partition| *partition != pplx_space_template_model::TemplateCachePartition::Legacy)
 }
 
 /// The lookup a template write sends. One naming an environment requires that
