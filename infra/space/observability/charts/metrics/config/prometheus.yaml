@@ -1,6 +1,9 @@
 global:
   scrape_interval: 10s
   scrape_timeout: 3s
+  evaluation_interval: 10s
+rule_files:
+  - /etc/space/recording-rules.yaml
 otlp:
   translation_strategy: UnderscoreEscapingWithSuffixes
   promote_resource_attributes:

@@ -279,7 +279,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (surface,template_name) (histogram_count(increase(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"}[$window])))",
+          "expr": "sum by (surface,template_name) (space:sandbox_api_latency_milliseconds:count_increase{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"})",
           "legendFormat": "{{surface}} {{template_name}}",
           "datasource": {
             "type": "prometheus",
@@ -349,7 +349,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.9, sum by (template_name) (rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\",result=\"success\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (template_name,le) (space:sandbox_api_latency_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\",result=\"success\"}))",
           "legendFormat": "{{template_name}} p90",
           "datasource": {
             "type": "prometheus",
@@ -405,7 +405,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (sum (histogram_count(rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\",result=\"error\"}[$window])))) / (sum (histogram_count(rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"}[$window]))) > 0)",
+          "expr": "100 * (sum (space:sandbox_api_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\",result=\"error\"})) / (sum (space:sandbox_api_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"}) > 0)",
           "legendFormat": "error %",
           "datasource": {
             "type": "prometheus",
@@ -513,7 +513,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum (rate(space_sandbox_reconnect_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (space:sandbox_reconnect_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "p99",
           "datasource": {
             "type": "prometheus",
@@ -525,7 +525,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum (rate(space_sandbox_reconnect_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (space:sandbox_reconnect_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "p95",
           "datasource": {
             "type": "prometheus",
@@ -537,7 +537,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum (rate(space_sandbox_reconnect_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (space:sandbox_reconnect_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "p90",
           "datasource": {
             "type": "prometheus",
@@ -549,7 +549,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.75, sum (rate(space_sandbox_reconnect_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.75, sum by (le) (space:sandbox_reconnect_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "p75",
           "datasource": {
             "type": "prometheus",
@@ -561,7 +561,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.5, sum (rate(space_sandbox_reconnect_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (space:sandbox_reconnect_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "p50",
           "datasource": {
             "type": "prometheus",
@@ -792,7 +792,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (surface,op) (histogram_count(rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "sum by (surface,op) (space:sandbox_api_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
           "legendFormat": "{{surface}} {{op}}",
           "datasource": {
             "type": "prometheus",
@@ -846,7 +846,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (surface,op) (rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (surface,op,le) (space:sandbox_api_latency_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "{{surface}} {{op}}",
           "datasource": {
             "type": "prometheus",
@@ -900,7 +900,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.9, sum by (surface,op) (rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (surface,op,le) (space:sandbox_api_latency_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}))",
           "legendFormat": "{{surface}} {{op}}",
           "datasource": {
             "type": "prometheus",
@@ -956,7 +956,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (sum by (surface,op) (histogram_count(rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",result=\"error\"}[$window])))) / (sum by (surface,op) (histogram_count(rate(space_sandbox_api_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}[$window]))) > 0)",
+          "expr": "100 * (sum by (surface,op) (space:sandbox_api_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",result=\"error\"})) / (sum by (surface,op) (space:sandbox_api_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"}) > 0)",
           "legendFormat": "{{surface}} {{op}}",
           "datasource": {
             "type": "prometheus",
@@ -1080,7 +1080,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (step) (rate(space_sandbox_api_step_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (step,le) (space:sandbox_api_step_latency_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"create\"}))",
           "legendFormat": "{{step}}",
           "datasource": {
             "type": "prometheus",
@@ -1192,7 +1192,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (sum by (template) (histogram_count(rate(space_warm_pool_acquire_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",outcome=\"hit\"}[$window])))) / (sum by (template) (histogram_count(rate(space_warm_pool_acquire_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",outcome=~\"hit|miss\"}[$window]))) > 0)",
+          "expr": "100 * (sum by (template) (space:warm_pool_acquire_duration_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",outcome=\"hit\"})) / (sum by (template) (space:warm_pool_acquire_duration_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",outcome=~\"hit|miss\"}) > 0)",
           "legendFormat": "{{template}}",
           "datasource": {
             "type": "prometheus",
@@ -1479,7 +1479,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum (rate(space_snapshot_restore_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"in_place\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (space:snapshot_restore_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"in_place\"}))",
           "legendFormat": "p50",
           "datasource": {
             "type": "prometheus",
@@ -1491,7 +1491,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.9, sum (rate(space_snapshot_restore_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"in_place\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (space:snapshot_restore_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"in_place\"}))",
           "legendFormat": "p90",
           "datasource": {
             "type": "prometheus",
@@ -1545,7 +1545,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum (rate(space_snapshot_restore_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (space:snapshot_restore_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}))",
           "legendFormat": "p50",
           "datasource": {
             "type": "prometheus",
@@ -1557,7 +1557,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.9, sum (rate(space_snapshot_restore_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (space:snapshot_restore_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}))",
           "legendFormat": "p90",
           "datasource": {
             "type": "prometheus",
@@ -1569,7 +1569,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.95, sum (rate(space_snapshot_restore_duration_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (space:snapshot_restore_duration_milliseconds:rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",kind=\"cross_node\"}))",
           "legendFormat": "p95",
           "datasource": {
             "type": "prometheus",
@@ -1636,7 +1636,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (histogram_count(increase(space_template_build_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\"}[$window])))",
+          "expr": "sum by (result) (space:template_build_latency_milliseconds:count_increase{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\"})",
           "legendFormat": "{{result}}",
           "datasource": {
             "type": "prometheus",
@@ -1690,7 +1690,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum (histogram_count(increase(space_template_build_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\",result!=\"success\"}[$window])))",
+          "expr": "sum (space:template_build_latency_milliseconds:count_increase{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\",result!=\"success\"})",
           "legendFormat": "non-success build completions",
           "datasource": {
             "type": "prometheus",
@@ -1756,7 +1756,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_avg(sum by (template) (rate(space_template_build_latency_milliseconds{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\"}[$window])))",
+          "expr": "sum by (template) (space:template_build_latency_milliseconds:sum_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\"}) / (sum by (template) (space:template_build_latency_milliseconds:count_rate{window=\"$window\",deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\",op=\"build\"}) > 0)",
           "legendFormat": "{{template}}",
           "datasource": {
             "type": "prometheus",
