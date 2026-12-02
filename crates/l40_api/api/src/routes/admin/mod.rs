@@ -175,7 +175,7 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
         )
         .route(
             "/firewall-rollouts/{spec}",
-            get(firewall_rules::get_rollout),
+            get(firewall_rules::get_rollout).post(firewall_rules::dispatch_rollout_action),
         )
         .route(
             "/firewall-rollouts/{spec}/items",

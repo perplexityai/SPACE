@@ -23,6 +23,15 @@ expression: paths_by_method
   "/firewall-rollouts/{rollout_id}/items": [
     "get"
   ],
+  "/firewall-rollouts/{rollout_id}:pause": [
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}:promote": [
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}:resume": [
+    "post"
+  ],
   "/firewall-rules": [
     "get"
   ],

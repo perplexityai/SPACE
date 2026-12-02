@@ -582,3 +582,30 @@ pub(super) fn record_runtime_upgrade_campaign(entry: AdminRuntimeUpgradeCampaign
         error = entry.error.unwrap_or(""),
     );
 }
+
+/// Parameters for a firewall rules rollout phase change's audit entry.
+pub(super) struct AdminFirewallRolloutAuditEntry<'a> {
+    pub actor: &'a User,
+    pub action: &'a str,
+    pub rollout_id: &'a str,
+    pub reason: &'a str,
+    /// The generation the change left; `None` when it was refused.
+    pub generation: Option<u64>,
+    pub success: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn record_firewall_rollout(entry: AdminFirewallRolloutAuditEntry<'_>) {
+    tracing::info!(
+        target: "space.admin.audit",
+        event = "admin_audit",
+        actor_user_id = %entry.actor.id,
+        actor_email = %entry.actor.email,
+        action = entry.action,
+        rollout_id = entry.rollout_id,
+        reason = entry.reason,
+        generation = entry.generation,
+        success = entry.success,
+        error = entry.error.unwrap_or(""),
+    );
+}

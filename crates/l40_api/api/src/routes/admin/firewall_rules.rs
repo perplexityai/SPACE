@@ -1,30 +1,42 @@
 //! `/firewall-rules` and `/firewall-rollouts`: read the adopted firewall
-//! revision, and start a rollout of a reviewed candidate against it.
+//! revision, start a rollout of a reviewed candidate against it, and pause,
+//! resume or promote that rollout.
 //!
 //! `pplx_space_firewall_rules_store` compares the precondition under its lock
 //! and owns every write. A started rollout adopts nothing.
+//!
+//! A phase change needs `If-Match` with the generation the operator read
+//! (428 without one) and a reason, which its own `space.admin.audit` entry
+//! carries. Every refusal answers the rollout's phase and generation as
+//! locked: 409 for the phase's own refusal, which comes before a stale
+//! generation's 412, and 409 for a canary that can't be promoted, which comes
+//! after it. Promotion trusts the canary's done item and confirms only its
+//! node's assignment.
 
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::State,
-    http::StatusCode,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use pplx_space_firewall_rules_model::RuleChange;
 use pplx_space_firewall_rules_protocol::{decode_revision, encode_revision};
 use pplx_space_firewall_rules_store::{
-    self as store, AdoptedRevision, Review, RevisionId, StartError, StartRollout, StartedRollout,
-    StoredStateError,
+    self as store, AdoptedRevision, ChangePhaseError, PhaseChange, PhaseRefusal, Review,
+    RevisionId, RolloutId, StartError, StartRollout, StartedRollout, StoredStateError,
 };
 use pplx_space_postgres_pool::{Db, DbError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
+use super::audit::{self, AdminFirewallRolloutAuditEntry};
 use super::support::{
-    api_error, db_error, parse_json_body, read_db_error, require_managing_org_admin,
+    ApiError, api_error, db_error, parse_if_match_generation, parse_json_body, read_db_error,
+    require_managing_org_admin,
 };
 use crate::middleware::auth::AuthUser;
+use crate::models::User;
 use crate::routes::AppState;
 
 mod status;
@@ -205,6 +217,218 @@ fn stored_state_error(error: StoredStateError, db: impl FnOnce(DbError) -> Respo
 fn internal(error: &dyn std::error::Error) -> Response {
     tracing::error!(error = %error, "firewall rules admin route fault");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReasonRequest {
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseResponse {
+    id: uuid::Uuid,
+    phase: &'static str,
+    generation: u64,
+}
+
+/// The phase changes: `{rollout_id}:pause`, `:resume` and `:promote`.
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Pause,
+    Resume,
+    Promote,
+}
+
+impl Action {
+    const ALL: [Self; 3] = [Self::Pause, Self::Resume, Self::Promote];
+
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Promote => "promote",
+        }
+    }
+
+    const fn audit_action(self) -> &'static str {
+        match self {
+            Self::Pause => "firewall-rollout-pause",
+            Self::Resume => "firewall-rollout-resume",
+            Self::Promote => "firewall-rollout-promote",
+        }
+    }
+}
+
+fn parse_action(spec: &str) -> Result<(RolloutId, Action), ApiError> {
+    let usage = "rollout action path must be /firewall-rollouts/{rollout_id}:pause, :resume or \
+                 :promote";
+    let Some((rollout_id, verb)) = spec.rsplit_once(':') else {
+        return Err(api_error(StatusCode::BAD_REQUEST, usage));
+    };
+    let rollout_id = uuid::Uuid::parse_str(rollout_id)
+        .map(RolloutId)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, usage))?;
+    let action = Action::ALL
+        .into_iter()
+        .find(|action| action.verb() == verb)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                format!("unknown rollout action {verb:?}; expected pause, resume or promote"),
+            )
+        })?;
+    Ok((rollout_id, action))
+}
+
+/// What a phase change's audit entry needs besides its outcome.
+struct AuditContext<'a> {
+    actor: &'a User,
+    action: Action,
+    rollout_id: RolloutId,
+    reason: &'a str,
+}
+
+impl AuditContext<'_> {
+    fn record(&self, generation: Option<u64>, error: Option<&str>) {
+        audit::record_firewall_rollout(AdminFirewallRolloutAuditEntry {
+            actor: self.actor,
+            action: self.action.audit_action(),
+            rollout_id: &self.rollout_id.to_string(),
+            reason: self.reason,
+            generation,
+            success: error.is_none(),
+            error,
+        });
+    }
+
+    fn refuse(&self, status: StatusCode, error: &str, body: serde_json::Value) -> Response {
+        self.record(None, Some(error));
+        (status, Json(body)).into_response()
+    }
+}
+
+/// The name a refusal answers with, for callers that branch on it.
+const fn refusal_name(refusal: PhaseRefusal) -> &'static str {
+    match refusal {
+        PhaseRefusal::Finished => "finished",
+        PhaseRefusal::AlreadyPaused => "already_paused",
+        PhaseRefusal::NotResumable => "not_resumable",
+        PhaseRefusal::NotCanary => "not_canary",
+        PhaseRefusal::Stale { .. } => "stale",
+        PhaseRefusal::CanaryNotDone => "canary_not_done",
+        PhaseRefusal::Superseded => "superseded",
+    }
+}
+
+/// 412 only for a stale generation, which the store reports once the phase
+/// allowed the change; every other refusal is the rollout's own, 409.
+const fn refusal_status(refusal: PhaseRefusal) -> StatusCode {
+    match refusal {
+        PhaseRefusal::Stale { .. } => StatusCode::PRECONDITION_FAILED,
+        _ => StatusCode::CONFLICT,
+    }
+}
+
+fn change_error(audit: &AuditContext<'_>, error: ChangePhaseError) -> Response {
+    match error {
+        ChangePhaseError::NotFound => {
+            let message = format!("no firewall rules rollout {}", audit.rollout_id);
+            audit.refuse(StatusCode::NOT_FOUND, &message, json!({ "error": message }))
+        }
+        ChangePhaseError::Refused {
+            refusal,
+            phase,
+            generation,
+        } => {
+            let message = format!("{}: {error}", refusal_name(refusal));
+            audit.refuse(
+                refusal_status(refusal),
+                &message,
+                json!({
+                    "error": message,
+                    "refusal": refusal_name(refusal),
+                    "phase": store::rollout_phase(phase),
+                    "generation": generation,
+                }),
+            )
+        }
+        ChangePhaseError::Database(err) => {
+            audit.record(None, Some("the write failed"));
+            db_error(err).into_response()
+        }
+    }
+}
+
+/// `POST /firewall-rollouts/{rollout_id}:pause`, `:resume` and `:promote`.
+pub(super) async fn dispatch_rollout_action(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    Path(spec): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let db = Db::from(state.pool.clone());
+    if let Err(err) = require_managing_org_admin(&db, &actor).await {
+        return err.into_response();
+    }
+    let (rollout_id, action) = match parse_action(&spec) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response(),
+    };
+    let expected_generation = match parse_if_match_generation(&headers) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => {
+            return api_error(
+                StatusCode::PRECONDITION_REQUIRED,
+                "If-Match is required: the rollout generation the change was decided on",
+            )
+            .into_response();
+        }
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    let what = format!("rollout {}", action.verb());
+    let request: ReasonRequest = match parse_json_body(&body, &what) {
+        Ok(request) => request,
+        Err(err) => return err.into_response(),
+    };
+    if !store::valid_reason(&request.reason) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the reason must be 1 to {} characters with no NUL",
+                store::REASON_MAX_CHARS
+            ),
+        )
+        .into_response();
+    }
+    let audit = AuditContext {
+        actor: &actor,
+        action,
+        rollout_id,
+        reason: &request.reason,
+    };
+    let change = PhaseChange {
+        actor: Some(actor.id),
+        expected_generation,
+    };
+    let changed = match action {
+        Action::Pause => store::pause_rollout(&db, rollout_id, &change).await,
+        Action::Resume => store::resume_rollout(&db, rollout_id, &change).await,
+        Action::Promote => store::promote_rollout(&db, rollout_id, &change).await,
+    };
+    match changed {
+        Ok(changed) => {
+            audit.record(Some(changed.generation), None);
+            Json(PhaseResponse {
+                id: rollout_id.0,
+                phase: store::rollout_phase(changed.phase),
+                generation: changed.generation,
+            })
+            .into_response()
+        }
+        Err(error) => change_error(&audit, error),
+    }
 }
 
 #[cfg(test)]

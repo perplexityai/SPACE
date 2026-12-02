@@ -1065,6 +1065,10 @@ fn environment_ref_schema() -> Value {
     })
 }
 
+/// What `support::parse_if_match_generation` accepts: a generation, bare or
+/// in one balanced pair of quotes.
+const IF_MATCH_GENERATION_PATTERN: &str = r#"^([0-9]+|"[0-9]+")$"#;
+
 /// An optional `If-Match` header carrying a generation, optionally quoted,
 /// described by `description`.
 fn if_match_param(description: &str) -> Value {
@@ -1072,7 +1076,7 @@ fn if_match_param(description: &str) -> Value {
         "name": "If-Match",
         "in": "header",
         "required": false,
-        "schema": { "type": "string", "pattern": "^\"?[0-9]+\"?$" },
+        "schema": { "type": "string", "pattern": IF_MATCH_GENERATION_PATTERN },
         "description": description
     })
 }
