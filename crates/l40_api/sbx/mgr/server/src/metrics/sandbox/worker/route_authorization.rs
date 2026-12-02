@@ -13,7 +13,6 @@ pub enum SpaceApiRouteTokenAuthorizationResult {
     SandboxMismatch,
     PurposeMismatch,
     InvalidSandboxId,
-    IdentityCheckDisabled,
     LocalIdentityIncomplete,
     RouteGenerationMismatch,
     NodeMismatch,
@@ -35,7 +34,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
             Self::SandboxMismatch => "sandbox_mismatch",
             Self::PurposeMismatch => "purpose_mismatch",
             Self::InvalidSandboxId => "invalid_sandbox_id",
-            Self::IdentityCheckDisabled => "identity_check_disabled",
             Self::LocalIdentityIncomplete => "local_identity_incomplete",
             Self::RouteGenerationMismatch => "route_generation_mismatch",
             Self::NodeMismatch => "node_mismatch",
@@ -50,9 +48,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
     pub(super) const fn disposition(self) -> SpaceApiRouteTokenAuthorizationDisposition {
         match self {
             Self::Ok => SpaceApiRouteTokenAuthorizationDisposition::Allowed,
-            Self::IdentityCheckDisabled => {
-                SpaceApiRouteTokenAuthorizationDisposition::AllowedUnchecked
-            }
             Self::RouteGenerationMismatch
             | Self::NodeMismatch
             | Self::SubstrateMismatch
@@ -79,7 +74,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpaceApiRouteTokenAuthorizationDisposition {
     Allowed,
-    AllowedUnchecked,
     TerminalRejected,
     RefreshableRejected,
 }
@@ -88,7 +82,6 @@ impl SpaceApiRouteTokenAuthorizationDisposition {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Allowed => "allowed",
-            Self::AllowedUnchecked => "allowed_unchecked",
             Self::TerminalRejected => "terminal_rejected",
             Self::RefreshableRejected => "refreshable_rejected",
         }
