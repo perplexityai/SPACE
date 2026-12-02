@@ -219,8 +219,10 @@ fn selection_preserves_defaults_and_rejects_invalid_requests() {
     ] {
         assert!(configured.select(Some(header), true).is_err(), "{header}");
     }
-    // A malformed token fails before any name is looked up, and every name is
-    // looked up, not only the first.
+    // Each token is checked in order, syntax before configuration, so the
+    // first bad token decides the error: `+Sensor +missing` is invalid syntax
+    // and `+sensor +missing` names `missing`. Every name is looked up, not only
+    // the first.
     for header in ["sensor", "+Sensor +missing"] {
         assert!(
             matches!(

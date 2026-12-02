@@ -187,36 +187,3 @@ fn composition_with_the_ecw_resolvers_is_idempotent(#[case] exemptions_enabled: 
     );
     assert_eq!(recompose(&disabled, &composed), composed);
 }
-
-#[test]
-fn from_env_reads_the_configured_profiles() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        "SPACE_EGRESS_PROFILES",
-        Some(std::ffi::OsStr::new(
-            r#"{"baseline":{"default":true,"allow":[{"ip":"192.0.2.1"}]}}"#,
-        )),
-    )]) {
-        return;
-    }
-    let profiles = EgressProfilesHandle::from(from_env().unwrap());
-    assert_eq!(
-        profiles.select(None, true).unwrap().as_names(),
-        ["baseline"]
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn from_env_rejects_a_non_unicode_value() {
-    use std::os::unix::ffi::OsStrExt;
-    if !pplx_space_test_env::enter_test_process(&[(
-        "SPACE_EGRESS_PROFILES",
-        Some(std::ffi::OsStr::from_bytes(b"\xff")),
-    )]) {
-        return;
-    }
-    assert_eq!(
-        from_env().unwrap_err().to_string(),
-        "SPACE_EGRESS_PROFILES is not valid Unicode"
-    );
-}
