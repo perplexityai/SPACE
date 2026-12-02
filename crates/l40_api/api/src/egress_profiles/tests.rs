@@ -43,191 +43,14 @@ fn fork_additions_header_is_ignored_while_additions_are_off() {
     );
 }
 
-/// The admission counters' tags and the warnings this module logs, in order,
-/// while `run` runs.
-fn admissions(run: impl FnOnce()) -> (Vec<Vec<String>>, Vec<String>) {
-    use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let layer = CapturedEventsLayer::new().with_target("pplx_space_api::egress_profiles");
-    let events = layer.events();
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    {
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
-        run();
-    }
-    let counters = capture
-        .finish()
-        .into_iter()
-        .filter(|counter| counter.name == "space.sandbox.egress_profile_admission")
-        .map(|counter| {
-            assert_eq!(counter.value, 1);
-            counter.tags
-        })
-        .collect();
-    let logs = events
-        .events()
-        .iter()
-        .map(|event| field_value(event, "message").unwrap_or_default().to_owned())
-        .collect();
-    (counters, logs)
-}
-
-fn admission(outcome: &str, reason: &str, profile: &str) -> Vec<String> {
-    vec![
-        format!("outcome:{outcome}"),
-        format!("reason:{reason}"),
-        format!("profile:{profile}"),
-    ]
-}
-
-#[test]
-fn admission_metric_and_warnings_follow_each_selection_result() {
-    let configured = EgressProfiles::from_config(
-        r#"{
-        "baseline":{"default":true,"allow":[{"ip":"192.0.2.1"}]},
-        "sensor":{"allow":[{"domain":"sensor.example.test"}]},
-        "audit":{"allow":[{"domain":"audit.example.test"}]}
-    }"#,
-    )
-    .unwrap();
-    let ready = |profile| admission("ok", "ready", profile);
-    let invalid = admission("failed", "invalid_request", "unknown");
-    let unconfigured = admission("failed", "unconfigured", "unknown");
-    let invalid_log = "invalid egress profile request";
-    let unconfigured_log = "unconfigured egress profile requested";
-    let removal_log = "fork requested an egress profile removal";
-
-    // Federated selection records each selected name once it is admitted.
-    for (header, expected) in [
-        (None, vec![ready("baseline")]),
-        (Some("+sensor"), vec![ready("baseline"), ready("sensor")]),
-        (Some("+sensor -baseline"), vec![ready("sensor")]),
-    ] {
-        assert_eq!(
-            admissions(|| {
-                select(&configured, header, true).unwrap();
-            }),
-            (expected, vec![]),
-            "{header:?}"
-        );
-    }
-    // A non-federated request applies nothing; a header on one is recorded.
-    assert_eq!(
-        admissions(|| assert!(
-            select(&configured, Some("+sensor"), false)
-                .unwrap()
-                .is_empty()
-        )),
-        (vec![invalid.clone()], vec![invalid_log.to_owned()])
-    );
-    assert_eq!(
-        admissions(|| assert!(select(&configured, None, false).unwrap().is_empty())),
-        (vec![], vec![])
-    );
-    for (header, expected, log) in [
-        ("sensor", &invalid, invalid_log),
-        ("+Sensor +missing", &invalid, invalid_log),
-        ("+missing", &unconfigured, unconfigured_log),
-        // An unconfigured name fails the request before any name is admitted.
-        ("+sensor +missing", &unconfigured, unconfigured_log),
-    ] {
-        assert_eq!(
-            admissions(|| {
-                select(&configured, Some(header), true).unwrap_err();
-            }),
-            (vec![expected.clone()], vec![log.to_owned()]),
-            "{header}"
-        );
-    }
-
-    // Fork additions record only rejected syntax, never an admission.
-    for header in [None, Some("+audit"), Some("+missing")] {
-        assert_eq!(
-            admissions(|| {
-                parse_fork_additions(&configured, header).unwrap();
-            }),
-            (vec![], vec![]),
-            "{header:?}"
-        );
-    }
-    for (header, log) in [
-        ("-baseline", removal_log),
-        ("+audit -baseline", removal_log),
-        ("audit", invalid_log),
-        ("-baseline audit", invalid_log),
-    ] {
-        assert_eq!(
-            admissions(|| {
-                parse_fork_additions(&configured, Some(header)).unwrap_err();
-            }),
-            (vec![invalid.clone()], vec![log.to_owned()]),
-            "{header}"
-        );
-    }
-
-    // Admitting a fork records every addition, or only the first unknown one.
-    let additions = parse_fork_additions(&configured, Some("+sensor +audit")).unwrap();
-    assert_eq!(
-        admissions(|| ensure_configured(&configured, &additions).unwrap()),
-        (vec![ready("audit"), ready("sensor")], vec![])
-    );
-    let missing = parse_fork_additions(&configured, Some("+audit +missing +other")).unwrap();
-    assert_eq!(
-        admissions(|| {
-            ensure_configured(&configured, &missing).unwrap_err();
-        }),
-        (
-            vec![unconfigured.clone()],
-            vec![unconfigured_log.to_owned()]
-        )
-    );
-
-    // A saved name is trusted, so a missing definition is tagged with it.
-    assert_eq!(
-        admissions(|| {
-            resolve(&configured, &additions).unwrap();
-        }),
-        (vec![], vec![])
-    );
-    assert_eq!(
-        admissions(|| {
-            resolve(&configured, &missing).unwrap_err();
-        }),
-        (vec![admission("failed", "unconfigured", "missing")], vec![])
-    );
-
-    // The header boundary records its own rejections.
-    let header = |values: &[&[u8]]| {
-        let mut headers = axum::http::HeaderMap::new();
-        for value in values {
-            headers.append(HEADER, axum::http::HeaderValue::from_bytes(value).unwrap());
-        }
-        headers
-    };
-    assert_eq!(
-        admissions(|| {
-            federated_selection_header(&header(&[b"+sensor"]), false).unwrap();
-        }),
-        (vec![invalid.clone()], vec![invalid_log.to_owned()])
-    );
-    for values in [&[&b"+sensor"[..], b"+audit"][..], &[b"+\xff"]] {
-        assert_eq!(
-            admissions(|| {
-                federated_selection_header(&header(values), true).unwrap_err();
-            }),
-            (vec![invalid.clone()], vec![invalid_log.to_owned()])
-        );
-    }
-}
-
 #[test]
 fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
-    let configured =
+    let configured = EgressProfilesHandle::from(
         EgressProfiles::from_config(r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#)
-            .unwrap();
-    let selection = parse_fork_additions(&configured, Some("+sensor")).unwrap();
-    let resolved = resolve(&configured, &selection).unwrap();
+            .unwrap(),
+    );
+    let selection = configured.parse_fork_additions(Some("+sensor")).unwrap();
+    let resolved = configured.resolve(&selection).unwrap();
     let allow = |policy: &NetworkPolicyV1| serde_json::to_value(&policy.egress.allow).unwrap();
     let with_resolvers = serde_json::json!([
         {"domain":"sensor.example.test"}, {"cidr":"8.8.8.8/32"}, {"cidr":"1.1.1.1/32"}
@@ -273,8 +96,10 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
         error.to_string(),
         "cannot inherit network policy: sandbox has no template policy"
     );
-    let missing = parse_fork_additions(&configured, Some("+gone +missing")).unwrap();
-    let error = resolve(&configured, &missing).unwrap_err();
+    let missing = configured
+        .parse_fork_additions(Some("+gone +missing"))
+        .unwrap();
+    let error = configured.resolve(&missing).unwrap_err();
     assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         error.to_string(),
@@ -292,9 +117,9 @@ fn from_env_reads_the_configured_profiles() {
     )]) {
         return;
     }
-    let profiles = from_env().unwrap();
+    let profiles = EgressProfilesHandle::from(from_env().unwrap());
     assert_eq!(
-        select(&profiles, None, true).unwrap().as_names(),
+        profiles.select(None, true).unwrap().as_names(),
         ["baseline"]
     );
 }

@@ -145,7 +145,7 @@ impl SandboxController {
         };
         let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
         let policy_override = crate::egress_profiles::compose_override(
-            &crate::egress_profiles::resolve(&self.egress_profiles, &profiles)?,
+            &self.egress_profiles.resolve(&profiles)?,
             policy_override,
             sandbox.template_network_policy.as_ref(),
         )?;

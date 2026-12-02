@@ -1,9 +1,12 @@
 //! Operator-owned additions selected only by authenticated federated creates.
 //! Selected names are durable; fresh policy composition uses current definitions.
 //!
-//! [`selection`] holds the profiles and their rules. This module reads the
-//! environment, the request header and the saved selection, records each
-//! result's admission metric and warning, and maps errors to responses.
+//! The profiles and their rules are in the private `selection` submodule. This
+//! module reads the environment, the request header and the saved selection,
+//! and records each result's admission metric and warning. The controller holds
+//! the profiles as `EgressProfilesHandle`, whose methods are the recording
+//! wrappers. `resolve` and `compose_override` return their errors as
+//! `ControllerError`s; callers map the other selection errors to responses.
 
 mod selection;
 
@@ -29,47 +32,60 @@ pub fn from_env() -> Result<EgressProfiles, EgressProfilesConfigError> {
     EgressProfiles::from_environment(std::env::var(ENV_VAR))
 }
 
-/// [`EgressProfiles::select`], recording an admission for each selected name.
-pub(crate) fn select(
-    profiles: &EgressProfiles,
-    header: Option<&str>,
-    federated: bool,
-) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
-    if !federated && header.is_some() {
-        invalid_request();
+/// The configured profiles as the controller holds them. Its methods record
+/// each result's admission, so a selection cannot skip the metric.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EgressProfilesHandle(EgressProfiles);
+
+impl From<EgressProfiles> for EgressProfilesHandle {
+    fn from(profiles: EgressProfiles) -> Self {
+        Self(profiles)
     }
-    let selection = profiles.select(header, federated).map_err(rejected)?;
-    record_ready(&selection);
-    Ok(selection)
 }
 
-/// [`EgressProfiles::parse_fork_additions`]. Parsed additions are not
-/// admitted yet, so only a rejection is recorded.
-pub(crate) fn parse_fork_additions(
-    profiles: &EgressProfiles,
-    header: Option<&str>,
-) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
-    profiles.parse_fork_additions(header).map_err(rejected)
-}
+impl EgressProfilesHandle {
+    /// [`EgressProfiles::select`], recording an admission for each selected name.
+    pub(crate) fn select(
+        &self,
+        header: Option<&str>,
+        federated: bool,
+    ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
+        if !federated && header.is_some() {
+            invalid_request();
+        }
+        let selection = self.0.select(header, federated).map_err(rejected)?;
+        record_ready(&selection);
+        Ok(selection)
+    }
 
-/// [`EgressProfiles::ensure_configured`], recording an admission for each name.
-pub(crate) fn ensure_configured(
-    profiles: &EgressProfiles,
-    selection: &EgressProfileSelection,
-) -> Result<(), EgressProfileSelectionError> {
-    profiles.ensure_configured(selection).map_err(rejected)?;
-    record_ready(selection);
-    Ok(())
-}
+    /// [`EgressProfiles::parse_fork_additions`]. Parsed additions are not
+    /// admitted yet, so only a rejection is recorded.
+    pub(crate) fn parse_fork_additions(
+        &self,
+        header: Option<&str>,
+    ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
+        self.0.parse_fork_additions(header).map_err(rejected)
+    }
 
-pub(crate) fn resolve(
-    profiles: &EgressProfiles,
-    selection: &EgressProfileSelection,
-) -> Result<EgressProfiles, ControllerError> {
-    profiles.resolve(selection).map_err(|error| {
-        egress_profile(&error.0, EgressProfileOutcome::Unconfigured);
-        ControllerError::service_unavailable(error.to_string())
-    })
+    /// [`EgressProfiles::ensure_configured`], recording an admission for each name.
+    pub(crate) fn ensure_configured(
+        &self,
+        selection: &EgressProfileSelection,
+    ) -> Result<(), EgressProfileSelectionError> {
+        self.0.ensure_configured(selection).map_err(rejected)?;
+        record_ready(selection);
+        Ok(())
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        selection: &EgressProfileSelection,
+    ) -> Result<EgressProfiles, ControllerError> {
+        self.0.resolve(selection).map_err(|error| {
+            egress_profile(&error.0, EgressProfileOutcome::Unconfigured);
+            ControllerError::service_unavailable(error.to_string())
+        })
+    }
 }
 
 /// [`EgressProfiles::compose_override`] with the ECW resolvers.
@@ -180,7 +196,7 @@ impl crate::controllers::sandbox::SandboxController {
         federated: bool,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
         match federated_selection_header(headers, federated)? {
-            Some(header) => select(&self.egress_profiles, header, true),
+            Some(header) => self.egress_profiles.select(header, true),
             None => Ok(EgressProfileSelection::default()),
         }
     }
@@ -194,7 +210,7 @@ impl crate::controllers::sandbox::SandboxController {
         federated: bool,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
         match fork_additions_header(headers, federated, self.fork_egress_profile_additions)? {
-            Some(header) => parse_fork_additions(&self.egress_profiles, header),
+            Some(header) => self.egress_profiles.parse_fork_additions(header),
             None => Ok(EgressProfileSelection::default()),
         }
     }
@@ -203,6 +219,6 @@ impl crate::controllers::sandbox::SandboxController {
         &self,
         selection: &EgressProfileSelection,
     ) -> Result<(), EgressProfileSelectionError> {
-        ensure_configured(&self.egress_profiles, selection)
+        self.egress_profiles.ensure_configured(selection)
     }
 }

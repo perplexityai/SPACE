@@ -1228,7 +1228,8 @@ impl SandboxController {
                 "fork restore requires an explicit egress profile selection",
             ));
         } else {
-            crate::egress_profiles::select(&self.egress_profiles, None, federated.owner.is_some())
+            self.egress_profiles
+                .select(None, federated.owner.is_some())
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?
         };
         if restore_from.is_some() && req.node_pool.is_some() {
@@ -1289,14 +1290,14 @@ impl SandboxController {
                 req.network_policy.clone()
             } else {
                 crate::egress_profiles::compose_override(
-                    &crate::egress_profiles::resolve(&self.egress_profiles, added)?,
+                    &self.egress_profiles.resolve(added)?,
                     req.network_policy.clone(),
                     Some(&template_network_policy),
                 )?
             }
         } else {
             crate::egress_profiles::compose_override(
-                &crate::egress_profiles::resolve(&self.egress_profiles, &egress_profiles)?,
+                &self.egress_profiles.resolve(&egress_profiles)?,
                 req.network_policy.clone(),
                 Some(&template_network_policy),
             )?
