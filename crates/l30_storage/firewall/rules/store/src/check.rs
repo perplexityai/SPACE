@@ -21,9 +21,10 @@ use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 
 use crate::fetch::{PendingRound, non_negative};
+use crate::issue::wake_one;
 use crate::lease::{requeue_item, stored_error};
 use crate::report::{CensusV1, ReportV1, SlotV1};
-use crate::round::{Locked, Pending, Unasked, ask, lock_question};
+use crate::round::{Locked, Pending, Unasked, lock_question, open_asked};
 use crate::{
     CensusGap, ItemPhase, LeasedTarget, OpenRefusal, REPORT_MAX_AGE, Requeue, UnknownReason,
     Wakeup, roll_back,
@@ -53,7 +54,8 @@ pub trait RecheckWakeup: Wakeup {
     /// `attempts` above 0, which queueing would revive or reset. Locks an
     /// existing row `FOR UPDATE` until `tx` ends, so the wakeup takes no
     /// stronger lock. A missing row locks nothing, so the wakeup must leave a
-    /// row created held meanwhile as it is.
+    /// row created held meanwhile as it is; [`check_target`] calls this again
+    /// after waking, and held then means the wakeup queued nothing.
     fn held<C>(
         &mut self,
         tx: &mut C,
@@ -286,31 +288,23 @@ async fn check(
     {
         return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
     }
+    let unasked = again.map_or(Unproven::WakeHeld, |round| Unproven::NoProof { round });
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // A row with no round would refuse the next caller's epoch.
-        if locked.created {
-            sqlx::query(sql!(
-                "DELETE FROM firewall_rules_node_observations WHERE node_id = $1"
-            ))
-            .bind(target.node_id)
-            .execute(&mut **tx)
-            .await?;
-        }
-        // `held` may have waited past the deadline.
-        if past_deadline(tx, target, policy).await? {
-            let unproven = again.map_or(Unproven::WakeHeld, |round| Unproven::NoProof { round });
-            return charge_unasked(tx, &judged, policy, unproven).await;
-        }
-        return wait(tx, target, policy, Wait::WakeHeld).await;
+        return held_back(tx, &judged, policy, unasked).await;
     }
     // The savepoint keeps a wakeup that waited past the deadline out of the
     // charge.
     let deadline = again.map(|_| policy.attempt_deadline);
     let generation = locked.assignment_generation;
     let mut asking = tx.begin().await?;
-    let asked = ask(&mut asking, target, generation, deadline, wakeup).await?;
+    let asked = ask_unheld(&mut asking, target, generation, deadline, wakeup).await?;
     let question = match (asked, again) {
         (Ok(question), _) => question,
+        (Err(Unasked::Held), _) => {
+            // Unlocks the trigger row again; held_back writes only the item.
+            asking.rollback().await?;
+            return held_back(tx, &judged, policy, unasked).await;
+        }
         (Err(Unasked::Overdue), Some(round)) => {
             asking.rollback().await?;
             return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
@@ -383,17 +377,19 @@ async fn charge(
     if judged.attempts >= policy.max_attempts {
         return finish(tx, judged, Outcome::Failed(unproven)).await;
     }
+    // Held, it waits until the deadline: the next lease would charge the same
+    // evidence.
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // Before the deadline, the next lease would charge the same evidence.
-        if !past_deadline(tx, target, policy).await? {
-            return wait(tx, target, policy, Wait::WakeHeld).await;
-        }
-        return charge_unasked(tx, judged, policy, unproven).await;
+        return held_back(tx, judged, policy, unproven).await;
     }
     let generation = judged.locked.assignment_generation;
     // Charged, so past any deadline.
-    let Ok(asked) = ask(tx, target, generation, None, wakeup).await? else {
-        return Ok(Check::Refused(OpenRefusal::Lapsed));
+    let asked = match ask_unheld(tx, target, generation, None, wakeup).await? {
+        Ok(asked) => asked,
+        Err(Unasked::Held) => return held_back(tx, judged, policy, unproven).await,
+        Err(Unasked::Lapsed | Unasked::Overdue) => {
+            return Ok(Check::Refused(OpenRefusal::Lapsed));
+        }
     };
     let retry = Requeue::Retry {
         next_check_in: policy.revisit_in,
@@ -405,6 +401,49 @@ async fn charge(
         attempts: judged.attempts,
     };
     end_lease(tx, target, &retry, retried).await
+}
+
+/// Queue the wakeup and open the round as [`ask`](crate::round::ask) does,
+/// unless the wakeup left the node's trigger held: one created held after
+/// [`RecheckWakeup::held`] found no row. A round then would wait on a wakeup
+/// nobody queued.
+async fn ask_unheld(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    assignment_generation: u64,
+    deadline: Option<Duration>,
+    wakeup: &mut impl RecheckWakeup,
+) -> Result<Result<PendingRound, Unasked>, sqlx::Error> {
+    wake_one(tx, wakeup, target.node_id).await?;
+    if wakeup.held(&mut **tx, target.node_id).await? {
+        return Ok(Err(Unasked::Held));
+    }
+    open_asked(tx, target, assignment_generation, deadline).await
+}
+
+/// Ask nothing while the node's trigger is held: wait until the attempt
+/// deadline, then charge `unproven` without asking.
+async fn held_back(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    judged: &Judged<'_>,
+    policy: &CheckPolicy,
+    unproven: Unproven,
+) -> Result<Check, sqlx::Error> {
+    let target = judged.target;
+    // A row with no round would refuse the next caller's epoch.
+    if judged.locked.created {
+        sqlx::query(sql!(
+            "DELETE FROM firewall_rules_node_observations WHERE node_id = $1"
+        ))
+        .bind(target.node_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    // `held` may have waited past the deadline.
+    if past_deadline(tx, target, policy).await? {
+        return charge_unasked(tx, judged, policy, unproven).await;
+    }
+    wait(tx, target, policy, Wait::WakeHeld).await
 }
 
 /// Charge `unproven` without asking, as asking would revive or reset the

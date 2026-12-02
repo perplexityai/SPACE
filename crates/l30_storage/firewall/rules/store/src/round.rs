@@ -246,6 +246,8 @@ pub(crate) enum Unasked {
     /// The deadline passed meanwhile. The wakeup stays queued in `tx`, for
     /// the caller to roll back.
     Overdue,
+    /// The wakeup left the node's trigger held, so it queued nothing.
+    Held,
 }
 
 /// Queue the wakeup and open the round, under [`lock_question`]'s locks,
@@ -259,6 +261,16 @@ pub(crate) async fn ask(
     wakeup: &mut impl Wakeup,
 ) -> Result<Result<PendingRound, Unasked>, sqlx::Error> {
     wake_one(tx, wakeup, target.node_id).await?;
+    open_asked(tx, target, assignment_generation, deadline).await
+}
+
+/// [`ask`]'s round, once its wakeup is queued.
+pub(crate) async fn open_asked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    assignment_generation: u64,
+    deadline: Option<Duration>,
+) -> Result<Result<PendingRound, Unasked>, sqlx::Error> {
     // After the wakeup, which may have waited, on one clock reading. The item
     // lock, held since the item was read, keeps its token and stamp as
     // checked.

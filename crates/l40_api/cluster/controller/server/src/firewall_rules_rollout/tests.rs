@@ -499,9 +499,10 @@ async fn the_canary_is_issued_then_asked_and_proved() -> TestResult {
 }
 
 /// Catches more than `active_limit` issued at once, a lease kept after its
-/// issuance, and a freed slot left unused while issued targets await proof.
+/// issuance, and a slot freed while its target awaits proof, which spreads an
+/// unproven revision to every target.
 #[tokio::test(flavor = "current_thread")]
-async fn rolling_issues_within_the_limit_and_reuses_freed_slots() -> TestResult {
+async fn rolling_issues_within_the_limit_until_targets_prove() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -518,21 +519,7 @@ async fn rolling_issues_within_the_limit_and_reuses_freed_slots() -> TestResult 
     assert_eq!(issued(tick_once(&db.pool).await?), nodes[..2]);
     let after = snapshot(&db.pool).await?;
     assert!(after.items.iter().all(|item| item.lease_token.is_none()));
-    assert_eq!(issued(tick_once(&db.pool).await?), nodes[2..3]);
     assert_eq!(tick_once(&db.pool).await?, []);
-    let assigned: Vec<_> = snapshot(&db.pool)
-        .await?
-        .assignments
-        .iter()
-        .map(|a| a.0)
-        .collect();
-    assert_eq!(
-        assigned,
-        nodes[..3]
-            .iter()
-            .map(|node| node.as_uuid())
-            .collect::<Vec<_>>()
-    );
     Ok(())
 }
 
@@ -569,13 +556,59 @@ async fn a_node_gone_offline_during_issuance_is_released_uncharged() -> TestResu
     Ok(())
 }
 
-/// Catches a paused rollout that's redriven or leased, a lapsed claim of a
-/// controller that died before issuing that's never taken back, and a
-/// target issued twice after one died after issuing.
+/// Catches a check that asks through a trigger created held after the check
+/// found no row: the wakeup leaves it held, and a committed round would wait
+/// on a wakeup nobody queued.
+#[tokio::test(flavor = "current_thread")]
+async fn a_trigger_held_while_a_check_asks_is_waited_on() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
+        return Ok(());
+    };
+    let (rollout, nodes) = targets(&db.pool, "canary", 1).await?;
+    let node = nodes[0];
+    tick_once(&db.pool).await?;
+    let claim = claim_triggers(&db.pool, 10).await?;
+    complete_claim(&Db::from(db.pool.clone()), &claim.claim_token, &[node], &[]).await?;
+    assert_eq!(snapshot(&db.pool).await?.triggers, [], "drained");
+    make_checks_due(&db.pool, rollout).await?;
+    // Uncommitted, so the check's `held` sees no row; its wakeup waits on it.
+    let mut holder = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_reconcile_triggers (node_id, attempts) VALUES ($1, 1)"
+    ))
+    .bind(node)
+    .execute(&mut *holder)
+    .await?;
+    let racing = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { tick(&pool, &CONFIG).await }
+    });
+    wait_for_lock_waiters(&db.pool, 1).await?;
+    holder.commit().await?;
+    assert_eq!(
+        steps(&tokio::time::timeout(WAIT, racing).await???),
+        [(node, Step::Check(Check::Waiting(Wait::WakeHeld)))]
+    );
+    assert_eq!(snapshot(&db.pool).await?.observations, 0);
+    Ok(())
+}
+
+/// Catches a paused rollout that's redriven or leased; a lapsed claim of a
+/// controller that died before issuing that's never taken back, or charged,
+/// which at `max_attempts` fails a target never issued and holds the rest;
+/// a target issued twice after one died after issuing; and a lapsed check
+/// not failed at the config's `max_attempts`.
 #[tokio::test(flavor = "current_thread")]
 async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
+    };
+    let config = Config {
+        policy: CheckPolicy {
+            max_attempts: 1,
+            ..CONFIG.policy
+        },
+        ..CONFIG
     };
     let (rollout, nodes) = targets(&db.pool, "rolling", 2).await?;
     let (unissued, issued) = (nodes[0], nodes[1]);
@@ -598,15 +631,15 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
 
     set_phase(&db.pool, rollout, "paused").await?;
     let paused = snapshot(&db.pool).await?;
-    assert_eq!(tick_once(&db.pool).await?, [], "paused");
+    assert_eq!(tick_with(&db.pool, &config).await?, [], "paused");
     assert_eq!(snapshot(&db.pool).await?, paused);
 
     set_phase(&db.pool, rollout, "rolling").await?;
-    match steps(&tick_once(&db.pool).await?).as_slice() {
+    match steps(&tick_with(&db.pool, &config).await?).as_slice() {
         [(node, Step::Issue(Issuance::Issued(_)))] if *node == unissued => {}
         other => panic!("the lapsed claim wasn't issued: {other:?}"),
     }
-    assert_eq!(tick_once(&db.pool).await?, []);
+    assert_eq!(tick_with(&db.pool, &config).await?, []);
     let after = snapshot(&db.pool).await?;
     let generations: Vec<_> = after.assignments.iter().map(|a| (a.0, a.1)).collect();
     assert_eq!(
@@ -614,6 +647,29 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
         [(unissued.as_uuid(), 1), (issued.as_uuid(), 1)]
     );
     assert!(after.items.iter().all(|item| item.lease_token.is_none()));
+    assert_eq!(after.items[0].attempts, 0, "{unissued} kept a charge");
+
+    // The dead controller's checks, lapsed on their first attempt.
+    make_checks_due(&db.pool, rollout).await?;
+    let leased = lease_targets(
+        &mut *db.pool.acquire().await?,
+        rollout,
+        2,
+        CONFIG.lease,
+        LEASE_SCAN,
+    )
+    .await?;
+    assert_eq!(leased.len(), 2, "{leased:?}");
+    for node in [unissued, issued] {
+        lapse(&db.pool, rollout, node).await?;
+    }
+    assert_eq!(tick_with(&db.pool, &config).await?, []);
+    for node in [unissued, issued] {
+        assert_eq!(
+            schedule(&db.pool, node).await?,
+            ("failed".to_owned(), 1, false, true)
+        );
+    }
     Ok(())
 }
 
@@ -696,8 +752,7 @@ async fn blocked_checks_are_charged_until_they_fail_and_controller_faults_wait()
 }
 
 /// Catches the failure hold ignored: a first assignment issued in the tick
-/// whose check failed, or in a later one while the item stays failed; and a
-/// redrive that doesn't fail a lapsed claim at the config's `max_attempts`.
+/// whose check failed, or in a later one while the item stays failed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_item_holds_new_first_assignments() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -739,23 +794,5 @@ async fn a_failed_item_holds_new_first_assignments() -> TestResult {
         ("pending".to_owned(), 0, false, false)
     );
     assert_eq!(tick_with(&db.pool, &config).await?, []);
-
-    // A dead controller's claim, lapsed on its first attempt.
-    let leased = lease_targets(
-        &mut *db.pool.acquire().await?,
-        rollout,
-        2,
-        CONFIG.lease,
-        LEASE_SCAN,
-    )
-    .await?;
-    assert_eq!(leased.len(), 1, "{leased:?}");
-    lapse(&db.pool, rollout, held).await?;
-    assert_eq!(tick_with(&db.pool, &config).await?, []);
-    assert_eq!(
-        schedule(&db.pool, held).await?,
-        ("failed".to_owned(), 1, false, true)
-    );
-    assert_eq!(snapshot(&db.pool).await?.assignments.len(), 1);
     Ok(())
 }

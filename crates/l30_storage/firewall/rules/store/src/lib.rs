@@ -20,9 +20,10 @@
 //!
 //! [`unfinished_rollout`] finds the rollout a controller drives.
 //! [`lease_targets`] leases its saved targets to the controller under the
-//! shared queue's rules ([`pplx_space_rollout_queue`]); [`lease_checks`]
-//! leases only their due checks, while [`rollout_has_failed`]. [`renew_lease`],
-//! [`requeue`], [`fail_target`] and [`redrive_expired`] keep or end the lease.
+//! shared queue's rules ([`pplx_space_rollout_queue`]), each holding a slot
+//! until its check passes; [`lease_checks`] leases only their due checks,
+//! while [`rollout_has_failed`]. [`renew_lease`], [`requeue`], [`fail_target`]
+//! and [`redrive_expired`] keep or end the lease.
 //! [`issue_first_assignment`] issues a leased target's first assignment with
 //! its node's wakeup. [`lease_first_canary`] and [`issue_canary_and_release`]
 //! do both for a canary's one target, leaving it pending once issued;

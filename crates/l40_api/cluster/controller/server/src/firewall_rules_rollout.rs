@@ -10,19 +10,23 @@
 //! checks and, in rolling, first assignments up to `active_limit`, and
 //! handles them one at a time, checks first.
 //!
+//! A target holds one of `active_limit`'s slots from its first lease until its
+//! check passes, so issuance stops while checks stall, for whatever reason:
+//! the operator sees `awaiting_proof` hold while `unissued` stops falling, and
+//! pauses or aborts. A node that never comes back holds its slot until the
+//! rollout is aborted: its check is never leased, so never failed.
+//!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
-//! assignments it leased with it unissued. This holds failures, not proof:
-//! until one is judged, unproven assignments spread as fast as leases turn
-//! over. A check whose node's trigger is held waits uncharged until its
-//! attempt deadline; after that each lease is charged without asking, so the
-//! check fails at `max_attempts` and the gate counts it even if the hold never
-//! clears.
+//! assignments it leased with it unissued. A check whose node's trigger is
+//! held waits uncharged until its attempt deadline; after that each lease is
+//! charged without asking, so the check fails at `max_attempts` and the gate
+//! counts it even if the hold never clears.
 //!
 //! Every lease a tick takes ends before the tick returns ([`ending`]),
 //! unless the store can't be reached to end it or the tick is dropped on
 //! shutdown; that lease lapses within `lease`, and a later redrive charges
-//! it.
+//! it if it was issued and takes it back uncharged if not.
 //!
 //! Promotion, pause and resume are an operator's: the controller never
 //! writes the rollout's phase.
@@ -61,7 +65,8 @@ const LEASE_SCAN: u32 = 16;
 /// Queues the node's reconcile trigger with `FirewallRulesChanged`, coalescing
 /// with any it already has. A held trigger is left as it is, without the
 /// reason, and counts as woken: the node learns of the change from the first
-/// check that asks once the trigger is no longer held.
+/// check that asks once the trigger is no longer held. A check sees it held
+/// after waking and asks nothing.
 pub(crate) struct FirewallWakeup;
 
 impl Wakeup for FirewallWakeup {
@@ -95,7 +100,8 @@ pub(crate) struct Config {
     pub(crate) lease: Duration,
     /// When an issued target's first check falls due.
     pub(crate) first_check_in: Duration,
-    /// The live leases a rolling rollout may hold.
+    /// The targets a rolling rollout may have leased, or issued and not yet
+    /// proved.
     pub(crate) active_limit: u64,
     pub(crate) policy: CheckPolicy,
     /// The epoch checks judge answers by: a fixture's, as nothing owns one
