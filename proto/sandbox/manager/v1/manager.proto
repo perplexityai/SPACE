@@ -2232,13 +2232,23 @@ message DrainPreviewEvidence {
   // Required for a new full preview; old peers may omit this evidence.
   DrainOrphanInventoryCoverage orphan_inventory_coverage = 3;
 }
+// Whether the diagnostic walk reached each container: walked (ENUMERATED) or
+// proven absent (ABSENT). Coverage is not an inventory of a container's
+// contents, and ENUMERATED does not mean clean. The receipt carries no findings
+// for some of what node-manager scans: the gateway run directories and the root
+// network namespace's forward-chain rules covered here, and the network
+// namespaces and cgroups it also walks. Findings for those would need new
+// DrainFindingCode values, so a consumer must treat a code it doesn't know as
+// invalid evidence, and must not infer clean contents from coverage.
 message DrainOrphanInventoryCoverage {
   DrainOrphanResourceState gateway_run_dirs = 1;
-  DrainOrphanResourceState root_forward_chain = 2;
+  DrainOrphanResourceState root_forward_chain = 2;  // root network namespace only
 }
 enum DrainOrphanResourceState {
-  DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED = 0;
+  DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED = 0;  // not set: no coverage
+  // The container was walked; it may hold resources the receipt does not list.
   DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED = 1;
+  // The container itself was proven absent, not inferred empty on an error.
   DRAIN_ORPHAN_RESOURCE_STATE_ABSENT = 2;
 }
 message DrainPreviewRow {

@@ -1721,9 +1721,11 @@ func (DrainWait) EnumDescriptor() ([]byte, []int) {
 type DrainOrphanResourceState int32
 
 const (
-	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED DrainOrphanResourceState = 0
-	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED  DrainOrphanResourceState = 1
-	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ABSENT      DrainOrphanResourceState = 2
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED DrainOrphanResourceState = 0 // not set: no coverage
+	// The container was walked; it may hold resources the receipt does not list.
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED DrainOrphanResourceState = 1
+	// The container itself was proven absent, not inferred empty on an error.
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ABSENT DrainOrphanResourceState = 2
 )
 
 // Enum value maps for DrainOrphanResourceState.
@@ -13504,10 +13506,18 @@ func (x *DrainPreviewEvidence) GetOrphanInventoryCoverage() *DrainOrphanInventor
 	return nil
 }
 
+// Whether the diagnostic walk reached each container: walked (ENUMERATED) or
+// proven absent (ABSENT). Coverage is not an inventory of a container's
+// contents, and ENUMERATED does not mean clean. The receipt carries no findings
+// for some of what node-manager scans: the gateway run directories and the root
+// network namespace's forward-chain rules covered here, and the network
+// namespaces and cgroups it also walks. Findings for those would need new
+// DrainFindingCode values, so a consumer must treat a code it doesn't know as
+// invalid evidence, and must not infer clean contents from coverage.
 type DrainOrphanInventoryCoverage struct {
 	state            protoimpl.MessageState   `protogen:"open.v1"`
 	GatewayRunDirs   DrainOrphanResourceState `protobuf:"varint,1,opt,name=gateway_run_dirs,json=gatewayRunDirs,proto3,enum=space.sandbox.manager.v1.DrainOrphanResourceState" json:"gateway_run_dirs,omitempty"`
-	RootForwardChain DrainOrphanResourceState `protobuf:"varint,2,opt,name=root_forward_chain,json=rootForwardChain,proto3,enum=space.sandbox.manager.v1.DrainOrphanResourceState" json:"root_forward_chain,omitempty"`
+	RootForwardChain DrainOrphanResourceState `protobuf:"varint,2,opt,name=root_forward_chain,json=rootForwardChain,proto3,enum=space.sandbox.manager.v1.DrainOrphanResourceState" json:"root_forward_chain,omitempty"` // root network namespace only
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
