@@ -1,0 +1,153 @@
+[
+  {
+    "version": "1",
+    "payload": {
+      "source_sandbox_id": "01930000-0000-7000-8000-000000000001",
+      "requested_timeout_seconds": 300,
+      "requested_count": 1,
+      "hard_deadline_seconds": 240,
+      "ecw_host_domain": "e2b.example.test",
+      "federated_create": {
+        "egress_profiles": [
+          "sensor"
+        ],
+        "issuer": "example-issuer",
+        "org_id": "upstream-org",
+        "subject_id": "upstream-user",
+        "service_grant_base64": "b3BhcXVlLWdyYW50",
+        "service_grant_expires_at_unix": 1797120000,
+        "service_grant_issued_at_unix": 1796515200
+      },
+      "target_sandbox_id": "01930000-0000-7000-8000-000000000002",
+      "workflow": {
+        "phase": "materializing_artifact",
+        "state": {
+          "source": {
+            "execution_generation": 7,
+            "lifecycle": "started",
+            "target_config": {
+              "volume_encryption": true,
+              "egress_profiles": [
+                "alpha",
+                "sensor"
+              ],
+              "added_egress_profiles": [
+                "sensor"
+              ],
+              "template": "seed:latest",
+              "source_template_id": "tpl-seed",
+              "runtime": null,
+              "env": {
+                "GREETING": "hello"
+              },
+              "metadata": {},
+              "vcpu": 2,
+              "memory_mib": 2048,
+              "disk_mib": null,
+              "auto_lifecycle": {
+                "wake": {
+                  "on": []
+                },
+                "condition_sets": {},
+                "stages": []
+              },
+              "network_policy": null
+            }
+          },
+          "capture_id": "01930000-0000-7000-8000-000000000003",
+          "progress": {
+            "kind": "live",
+            "progress": {}
+          }
+        }
+      },
+      "client_id": "example-client"
+    }
+  },
+  {
+    "version": "1",
+    "payload": {
+      "source_sandbox_id": "01930000-0000-7000-8000-000000000001",
+      "requested_timeout_seconds": 300,
+      "requested_count": 1,
+      "hard_deadline_seconds": 240,
+      "ecw_host_domain": "e2b.example.test",
+      "federated_create": {
+        "issuer": "example-issuer",
+        "org_id": "upstream-org",
+        "subject_id": "upstream-user",
+        "service_grant_base64": "b3BhcXVlLWdyYW50",
+        "service_grant_expires_at_unix": 1797120000
+      },
+      "target_sandbox_id": "01930000-0000-7000-8000-000000000002",
+      "workflow": {
+        "phase": "awaiting_source"
+      },
+      "client_id": "example-client"
+    }
+  },
+  {
+    "version": "1",
+    "payload": {
+      "source_sandbox_id": "01930000-0000-7000-8000-000000000001",
+      "requested_timeout_seconds": 300,
+      "requested_count": 1,
+      "hard_deadline_seconds": 240,
+      "ecw_host_domain": "e2b.example.test",
+      "federated_create": {
+        "egress_profiles": [
+          "sensor"
+        ],
+        "issuer": "example-issuer",
+        "org_id": "upstream-org",
+        "subject_id": "upstream-user",
+        "service_grant_expires_at_unix": 1797120000,
+        "service_grant_issued_at_unix": 1796515200
+      },
+      "target_sandbox_id": "01930000-0000-7000-8000-000000000002",
+      "workflow": {
+        "phase": "materializing_artifact",
+        "state": {
+          "source": {
+            "execution_generation": 7,
+            "lifecycle": "started",
+            "target_config": {
+              "volume_encryption": true,
+              "egress_profiles": [
+                "alpha",
+                "sensor"
+              ],
+              "added_egress_profiles": [
+                "sensor"
+              ],
+              "template": "seed:latest",
+              "source_template_id": "tpl-seed",
+              "runtime": null,
+              "env": {
+                "GREETING": "hello"
+              },
+              "metadata": {},
+              "vcpu": 2,
+              "memory_mib": 2048,
+              "disk_mib": null,
+              "auto_lifecycle": {
+                "wake": {
+                  "on": []
+                },
+                "condition_sets": {},
+                "stages": []
+              },
+              "network_policy": null
+            }
+          },
+          "capture_id": "01930000-0000-7000-8000-000000000003",
+          "progress": {
+            "kind": "live",
+            "progress": {}
+          }
+        }
+      },
+      "client_id": "example-client"
+    }
+  }
+]

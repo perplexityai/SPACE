@@ -1,0 +1,262 @@
+//! Golden fixtures for the create, lifecycle and update operation payloads.
+//!
+//! Each file under `fixtures/` holds the bytes a released binary writes into
+//! `public_operations.payload_json`; the executor of another release reads
+//! them during a deploy or rollback. A failure means the stored format
+//! changed: do not regenerate the file. Keep the old fixture decoding, and add
+//! the new form beside it with a mixed-version plan.
+
+use pplx_space_public_api::{CreateSandboxRequest, PublicSandboxMetadataValue, SandboxResources};
+use pplx_space_test_env::TestResult;
+use uuid::Uuid;
+
+use super::*;
+
+const SANDBOX: PublicSandboxId =
+    PublicSandboxId::from_uuid(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0021));
+
+/// Decodes each element of `fixture` the way the executor reads a payload,
+/// hands it to `check` beside the expected value, and requires the decoded
+/// payloads to re-encode to the fixture's bytes.
+fn assert_payload_fixture<T>(
+    name: &str,
+    fixture: &str,
+    expected: &[(&str, T)],
+    check: impl Fn(&str, &T, &T),
+) -> TestResult
+where
+    T: Serialize + serde::de::DeserializeOwned,
+{
+    let stored: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
+    assert_eq!(stored.len(), expected.len(), "{name}: case count");
+    let mut decoded = Vec::new();
+    for (value, (case, want)) in stored.into_iter().zip(expected) {
+        let payload: T = serde_json::from_value(value)?;
+        check(&format!("{name}: {case}"), &payload, want);
+        decoded.push(payload);
+    }
+    assert_eq!(
+        serde_json::to_string_pretty(&decoded)? + "\n",
+        fixture,
+        "{name}: re-encoded bytes"
+    );
+    Ok(())
+}
+
+fn assert_same_create(
+    case: &str,
+    got: &CreateSandboxOperationPayload,
+    want: &CreateSandboxOperationPayload,
+) {
+    let CreateSandboxOperationPayload {
+        sandbox_id,
+        request,
+        metric_client_id,
+        node_pool,
+        federated_create,
+        pool_claim,
+        requested_by_user_id,
+    } = got;
+    assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
+    assert_eq!(request, &want.request, "{case}: request");
+    assert_eq!(
+        metric_client_id, &want.metric_client_id,
+        "{case}: metric_client_id"
+    );
+    assert_eq!(node_pool, &want.node_pool, "{case}: node_pool");
+    assert_eq!(
+        federated_create, &want.federated_create,
+        "{case}: federated_create"
+    );
+    assert_eq!(pool_claim, &want.pool_claim, "{case}: pool_claim");
+    assert_eq!(
+        requested_by_user_id, &want.requested_by_user_id,
+        "{case}: requested_by_user_id"
+    );
+}
+
+fn create_request() -> TestResult<CreateSandboxRequest> {
+    Ok(CreateSandboxRequest {
+        template: "seed:latest".parse()?,
+        runtime: None,
+        name: None,
+        env: Default::default(),
+        metadata: Default::default(),
+        resources: None,
+        network_policy: None,
+        auto_lifecycle: None,
+        idle_timeout: None,
+        idle_action: None,
+    })
+}
+
+fn federated_create() -> TestResult<crate::fork_operations::ForkFederatedCreateContext> {
+    let owner = crate::federated_identity::FederatedOwner {
+        issuer: pplx_space_accounts::UpstreamIssuer::parse("example-issuer")?,
+        org_id: pplx_space_accounts::UpstreamOrgId::parse("upstream-org")?,
+        subject_id: pplx_space_accounts::UpstreamSubjectId::parse("upstream-user")?,
+    };
+    let grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
+        b"opaque-grant".to_vec(),
+        1_797_120_000,
+    )?
+    .with_issued_at_unix(1_796_515_200)?;
+    let mut context =
+        crate::fork_operations::ForkFederatedCreateContext::from_request(&owner, &grant);
+    // A native create stores its full selection here.
+    context.egress_profiles = Some(
+        crate::egress_profiles::EgressProfiles::from_config(
+            r#"{"sensor":{"default":true,"allow":[{"domain":"sensor.example.test"}]}}"#,
+        )?
+        .select(None, true)?,
+    );
+    Ok(context)
+}
+
+#[test]
+fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
+    let minimal = CreateSandboxOperationPayload {
+        sandbox_id: SANDBOX,
+        request: create_request()?,
+        metric_client_id: None,
+        node_pool: None,
+        federated_create: None,
+        pool_claim: None,
+        requested_by_user_id: None,
+    };
+    let full = CreateSandboxOperationPayload {
+        sandbox_id: SANDBOX,
+        request: create_request()?,
+        metric_client_id: Some("example-client".to_string()),
+        node_pool: Some(NodePoolName::parse("isolated")?),
+        federated_create: Some(federated_create()?),
+        pool_claim: Some(CreateSandboxPoolClaim {
+            claim_id: Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0022),
+            pool_slot_id: Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0023),
+        }),
+        requested_by_user_id: Some(UserId::from_uuid(Uuid::from_u128(
+            0x0193_0000_0000_7000_8000_0000_0000_0024,
+        ))),
+    };
+    assert_payload_fixture(
+        "create-sandbox.json",
+        include_str!("fixtures/create-sandbox.json"),
+        &[("minimal", minimal), ("every optional field", full)],
+        assert_same_create,
+    )
+}
+
+#[test]
+fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
+    let lifecycle = |action, rollback, wake_activity| SandboxLifecycleOperationPayload {
+        sandbox_id: SANDBOX,
+        action,
+        rollback,
+        wake_activity,
+    };
+    assert_payload_fixture(
+        "sandbox-lifecycle.json",
+        include_str!("fixtures/sandbox-lifecycle.json"),
+        &[
+            (
+                "delete",
+                lifecycle(SandboxLifecycleAction::Delete, None, None),
+            ),
+            (
+                "rollback",
+                lifecycle(
+                    SandboxLifecycleAction::Rollback,
+                    Some(RollbackSandboxRequest {
+                        snapshot_name: "before-upgrade".to_string(),
+                        auto_restart: true,
+                    }),
+                    None,
+                ),
+            ),
+            (
+                "implicit wake for a command",
+                lifecycle(
+                    SandboxLifecycleAction::Wake,
+                    None,
+                    Some(ImplicitWakeActivity::Command),
+                ),
+            ),
+            (
+                "implicit wake for access",
+                lifecycle(
+                    SandboxLifecycleAction::Wake,
+                    None,
+                    Some(ImplicitWakeActivity::Access),
+                ),
+            ),
+        ],
+        |case, got, want| {
+            let SandboxLifecycleOperationPayload {
+                sandbox_id,
+                action,
+                rollback,
+                wake_activity,
+            } = got;
+            assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
+            assert_eq!(action, &want.action, "{case}: action");
+            assert_eq!(rollback, &want.rollback, "{case}: rollback");
+            assert_eq!(wake_activity, &want.wake_activity, "{case}: wake_activity");
+        },
+    )
+}
+
+#[test]
+fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
+    let update = |request| UpdateSandboxOperationPayload {
+        sandbox_id: SANDBOX,
+        request,
+    };
+    assert_payload_fixture(
+        "update-sandbox.json",
+        include_str!("fixtures/update-sandbox.json"),
+        &[
+            (
+                "metadata and resources",
+                update(PublicUpdateSandboxRequest {
+                    metadata: Some(
+                        [
+                            (
+                                "owner".to_string(),
+                                PublicSandboxMetadataValue::String("team-a".to_string()),
+                            ),
+                            (
+                                "replicas".to_string(),
+                                PublicSandboxMetadataValue::Number(2),
+                            ),
+                        ]
+                        .into(),
+                    ),
+                    resources: Some(SandboxResources {
+                        vcpu: Some(4),
+                        memory_mib: Some(4096),
+                        disk_mib: None,
+                    }),
+                    network_policy: None,
+                    auto_lifecycle: None,
+                }),
+            ),
+            (
+                "network policy inherits the template default",
+                update(PublicUpdateSandboxRequest {
+                    metadata: None,
+                    resources: None,
+                    network_policy: Some(PublicSandboxNetworkPolicyPatch::InheritTemplateDefault),
+                    auto_lifecycle: None,
+                }),
+            ),
+        ],
+        |case, got, want| {
+            let UpdateSandboxOperationPayload {
+                sandbox_id,
+                request,
+            } = got;
+            assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
+            assert_eq!(request, &want.request, "{case}: request");
+        },
+    )
+}

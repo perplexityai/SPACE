@@ -1567,4 +1567,6 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
 mod inline;
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
 mod tests;
