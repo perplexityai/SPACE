@@ -1,8 +1,22 @@
 //! Optional node-local work. Only receipts are durable: discovery hints and the
 //! three-failure target cutoff deliberately reset with the manager process.
-use super::*;
+use super::{OPERATION_BUDGET, RPC_BUDGET, internal, policy, qualify, request};
+use crate::auto_lifecycle::now_secs;
+use crate::db::guest_updates::{Action, Intent, Outcome, Phase, Record};
+use crate::service::SandboxManagerService;
+use crate::state::SandboxState;
+use pplx_space_accounts::SandboxOwnerKind;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
+use pplx_space_spaced_guest_protocol::proto::update as wire;
+use pplx_space_spaced_update as model;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tonic::Status;
+use uuid::Uuid;
 
 const PASS: Duration = Duration::from_secs(60);
 const QUIET: u64 = 120;

@@ -1,16 +1,24 @@
 //! Manual guest maintenance is owned here, behind the same execution and
 //! lifecycle fences as suspend/delete. A host socket executes a decision; it
 //! does not authorize one. Recovery never wakes a dormant execution.
-use super::*;
+use crate::auto_lifecycle::now_secs;
 use crate::db::guest_updates::{
     self as store, Action, Admission, GuestIdentity, Intent, Outcome, Phase, Record,
 };
 use crate::service::cleanup_support::CleanupLockTryResult;
 use crate::service::write_gate::DrainCompatible;
+use crate::service::{ALLOW_LOCAL_OPERATOR, SandboxManagerService, cleanup_support};
+use crate::state::SandboxState;
+use pplx_space_accounts::SandboxOwnerKind;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_spaced_guest_protocol::proto::update as wire;
 use pplx_space_spaced_host_client::RawSpacedHostGuestUpdateClient as Client;
 use pplx_space_spaced_update as model;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 pub(super) mod automatic;
 mod observation;
