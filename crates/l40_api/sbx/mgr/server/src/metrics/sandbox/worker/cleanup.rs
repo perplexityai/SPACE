@@ -26,9 +26,6 @@ pub fn cleanup_retry() {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationCleanupOutcome {
     Requested,
-    Completed,
-    AttemptFailed,
-    UnsafeEvidenceQuarantined,
     Superseded,
 }
 
@@ -36,9 +33,6 @@ impl ActivationCleanupOutcome {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Requested => "requested",
-            Self::Completed => "completed",
-            Self::AttemptFailed => "attempt_failed",
-            Self::UnsafeEvidenceQuarantined => "unsafe_evidence_quarantined",
             Self::Superseded => "superseded",
         }
     }
