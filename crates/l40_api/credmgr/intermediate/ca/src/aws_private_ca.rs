@@ -24,7 +24,7 @@ use aws_sdk_acmpca::types::{
 use jiff::Timestamp;
 
 use super::{IntermediateCaIssuer, IntermediateCertificateRequest, IssueIntermediateError};
-use crate::intermediate_ca::certificate::certificate_der_from_pem;
+use crate::certificate::certificate_der_from_pem;
 
 /// The certificate template every node intermediate is issued under.
 ///
@@ -35,7 +35,7 @@ use crate::intermediate_ca::certificate::certificate_der_from_pem;
 /// - `APIPassthrough` takes extensions from the API call and copies none from
 ///   the CSR, unlike `_CSRPassthrough` and `_APICSRPassthrough`. The CSR is the
 ///   node's, so a template that honored it would be honoring caller input —
-///   which is also why [`csr`](crate::intermediate_ca::csr) refuses a request
+///   which is also why [`csr`](crate::csr) refuses a request
 ///   carrying any attribute rather than relying on this alone.
 /// - `Blank` asserts no key usage, so [`intermediate_passthrough`] must set
 ///   them all.

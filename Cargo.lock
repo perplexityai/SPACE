@@ -5825,7 +5825,6 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-runtime",
- "aws-sdk-acmpca",
  "aws-sdk-secretsmanager",
  "aws-sdk-sts",
  "aws-smithy-http-client",
@@ -5836,7 +5835,6 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures-util",
- "hex",
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
@@ -5860,6 +5858,7 @@ dependencies = [
  "pplx-space-credential-injection-store",
  "pplx-space-credential-provider-client",
  "pplx-space-credmgr-client",
+ "pplx-space-credmgr-intermediate-ca",
  "pplx-space-db-test-fixtures",
  "pplx-space-env-vars",
  "pplx-space-execution-spec",
@@ -5903,7 +5902,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "sqlx",
  "subtle",
  "tempfile",
@@ -5944,6 +5942,26 @@ dependencies = [
  "tonic-prost-build",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "pplx-space-credmgr-intermediate-ca"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-acmpca",
+ "base64 0.23.1",
+ "hex",
+ "jiff",
+ "pplx-space-credmgr-client",
+ "pplx-space-grpc-rate-limiter",
+ "rcgen",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "x509-parser",
 ]
 
 [[package]]
