@@ -712,3 +712,38 @@ async fn unavailable_endpoint_proof_keeps_reconnecting() {
         .await
         .expect("transient failures retry within a second");
 }
+
+#[tokio::test]
+async fn apply_checks_its_promotion_before_it_looks_up_the_sandbox() {
+    use crate::service::activation_support::internal_request;
+    let service = SandboxManagerService::for_test(crate::db::test_conn());
+    let unknown = SandboxId::new().to_string();
+    let operation = Uuid::now_v7().to_string();
+    let execution = SandboxActivationAttemptId::new().to_string();
+    let apply = service
+        .apply_guest_update_rpc(internal_request(crate::proto::ApplyGuestUpdateRequest {
+            sandbox_id: unknown.clone(),
+            operation_id: operation.clone(),
+            expected_execution_id: execution.clone(),
+            force: false,
+            promotion: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(apply.code(), tonic::Code::InvalidArgument, "{apply}");
+    let restart = service
+        .restart_guest_rpc(internal_request(crate::proto::RestartGuestRequest {
+            sandbox_id: unknown,
+            operation_id: operation,
+            expected_execution_id: execution,
+            force: false,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(restart.code(), tonic::Code::NotFound, "{restart}");
+}
+
+#[cfg(target_os = "linux")]
+mod driver;
+#[cfg(target_os = "linux")]
+mod fake_guest;

@@ -144,6 +144,7 @@ pplx-space-bearer-token = { workspace = true }
 pplx-space-sbx-mgr-store = { workspace = true, features = ["test-support"] }
 pplx-space-common-jobs = { workspace = true, features = ["test-support"] }
 pplx-space-net-gateway = { workspace = true, features = ["test-support"] }
+nix = { workspace = true, features = ["mount", "sched"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic", "metrics"] }
 pplx-space-credmgr = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
