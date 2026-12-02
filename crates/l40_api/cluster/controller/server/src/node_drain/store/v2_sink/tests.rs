@@ -3247,3 +3247,197 @@ async fn a_listed_older_capture_is_recorded_and_the_fence_still_checks_reference
     }
     Ok(())
 }
+
+/// `count` [`suspended`] rows of `node`, each with a [`durable`] capture the
+/// repair proves, by id.
+async fn durable_pins(pool: &PgPool, node: NodeId, count: usize) -> TestResult<Vec<SandboxId>> {
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = suspended(pool, node).await?;
+        durable(pool, id).await?;
+        ids.push(id);
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// That each of `released` is placed nowhere, still `suspended`, and each
+/// of `retired`'s one execution is `forgotten`, inactive and terminated;
+/// then the rows' [`holds_fingerprint`].
+async fn released_and_retired(
+    pool: &PgPool,
+    released: &[SandboxId],
+    retired: &[SandboxId],
+) -> TestResult<String> {
+    for id in released {
+        assert_eq!(homes(pool, *id).await?, (None, None), "{id}");
+        let (lifecycle, placement, ..) = lifecycle_and_marker(pool, *id).await?;
+        assert_eq!(
+            (lifecycle.as_str(), placement.as_str()),
+            ("suspended", "unplaced"),
+            "{id}"
+        );
+    }
+    for id in retired {
+        let executions = executions_of(pool, *id).await?;
+        let [(_, _, _, _, state, active, terminated)] = executions.as_slice() else {
+            return Err(format!("{id}: one execution").into());
+        };
+        assert_eq!(
+            (state.as_str(), *active, *terminated),
+            ("forgotten", false, true),
+            "{id}"
+        );
+    }
+    holds_fingerprint(pool, released).await
+}
+
+/// An undrain between committed repair batches and the fence. Seeded: a
+/// `terminating` drain whose stored report is clean, and more than two
+/// batches of `suspended` rows pinned to it, each with a capture the repair
+/// proves; the first row of each of the first two batches has a stale
+/// execution on the node's name. Two target-keyset batches
+/// ([`repair_v2_pins`]) commit: their rows are placed nowhere and their
+/// executions retired. Then the operator undrains the node, with the drain
+/// write `:undrain` makes (a terminating v2 node before its fence). A third
+/// batch from the stale listing is refused as moved and leaves the rows it
+/// would have taken byte for byte as they were; so is the fence. The
+/// committed releases stay: nothing rolls them back.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undrain_before_the_fence_refuses_the_next_batch_and_keeps_the_committed_ones()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    let name = identity(pool, node_id, Some(INSTANCE)).await?;
+    let page = MAX_REPAIR_BATCH as usize;
+    let ids = durable_pins(pool, node_id, 2 * page + 3).await?;
+    let (first, rest) = ids.split_at(page);
+    let (second, untouched) = rest.split_at(page);
+    let mut stale = Vec::new();
+    for id in [first[0], second[0]] {
+        let pod = format!("space-sbx-undrain-{}", id.as_uuid().simple());
+        first_generation(pool, id, &pod, "sandboxes", &name).await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET state = 'running', updated_at = NOW() - INTERVAL '1 day'
+              WHERE sandbox_id = $1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await?;
+        stale.push(id);
+    }
+    let node = listed(pool, node_id).await?;
+    let reported_at = finished().reported_at;
+    let none = HashMap::new();
+
+    let mut after = None;
+    for expected in [first, second] {
+        let PinRepair::Batch(batch) = repair_v2_pins(
+            pool,
+            &node,
+            generation,
+            reported_at,
+            &none,
+            RepairWork::Target { after },
+        )
+        .await?
+        else {
+            return Err("a committed batch".into());
+        };
+        assert_eq!(batch.released, expected);
+        assert!(batch.held.is_empty(), "{:?}", batch.held);
+        assert!(!batch.end);
+        after = batch.last;
+    }
+    let committed: Vec<SandboxId> = first.iter().chain(second).copied().collect();
+    let committed_image = released_and_retired(pool, &committed, &stale).await?;
+    let untouched_image = holds_fingerprint(pool, untouched).await?;
+
+    move_on(pool, node_id, MoveOn::Undrained).await?;
+    let stale_batch = repair_v2_pins(
+        pool,
+        &node,
+        generation,
+        reported_at,
+        &none,
+        RepairWork::Target { after },
+    )
+    .await?;
+    assert_eq!(stale_batch, PinRepair::Moved);
+    assert_eq!(holds_fingerprint(pool, untouched).await?, untouched_image);
+    for id in untouched {
+        assert_eq!(homes(pool, *id).await?, (Some(node_id), Some(node_id)));
+    }
+    let fence = fence_v2_node(pool, &node, generation, reported_at, &[]).await?;
+    assert_eq!(fence, Fence::Moved);
+    let (phase, _, status, _) = columns(pool, node_id).await?;
+    assert_eq!(phase, None, "undrained");
+    let status = StoredV2Status::from_column(status.as_ref())?.ok_or("status")?;
+    assert!(!status.fenced(), "nothing fenced");
+    assert!(status.evacuated_total.is_empty(), "nothing counted");
+    assert_eq!(
+        released_and_retired(pool, &committed, &stale).await?,
+        committed_image,
+        "the committed releases stay"
+    );
+    Ok(())
+}
+
+/// A restart-state simulation, not a process restart: the repair pass keeps
+/// its cursor in memory only, so a restarted or new leader starts it again
+/// from an empty cursor. Seeded: a `terminating` drain whose stored report
+/// is clean and more than a batch of `suspended` rows pinned to it, each
+/// with a capture the repair proves. One target-keyset batch
+/// ([`repair_v2_pins`]) commits; then more such rows are seeded, the work
+/// left. A pass from the empty cursor ([`repair_pass`], as the loop runs it
+/// after a restart) releases exactly the rows left, never takes a row the
+/// first batch released (byte for byte as the commit left it), and the
+/// normal fence follows.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_from_an_empty_cursor_after_a_committed_batch_releases_only_what_is_left()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    let page = MAX_REPAIR_BATCH as usize;
+    let ids = durable_pins(pool, node_id, page + 5).await?;
+    let (first, left) = ids.split_at(page);
+    let node = listed(pool, node_id).await?;
+    let PinRepair::Batch(batch) = repair_v2_pins(
+        pool,
+        &node,
+        generation,
+        finished().reported_at,
+        &HashMap::new(),
+        TARGET_START,
+    )
+    .await?
+    else {
+        return Err("a committed batch".into());
+    };
+    assert_eq!(batch.released, first);
+    assert!(!batch.end);
+    let committed_image = holds_fingerprint(pool, first).await?;
+
+    let mut remaining = left.to_vec();
+    remaining.extend(durable_pins(pool, node_id, 3).await?);
+    remaining.sort();
+    let (released, held, _) = repair_pass(pool, &node, generation).await?;
+    assert_eq!(released, remaining, "only the work left");
+    assert!(held.is_empty(), "{held:?}");
+    assert!(
+        released.iter().all(|id| !first.contains(id)),
+        "no released row again"
+    );
+    assert_eq!(holds_fingerprint(pool, first).await?, committed_image);
+    let fence = fence_v2_node(pool, &node, generation, finished().reported_at, &[]).await?;
+    assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()));
+    Ok(())
+}
