@@ -14,14 +14,15 @@ use pplx_space_sandbox_teardown::observed_states::publish_carries_execution;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, SnapshotState};
 use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
-
+#[cfg(test)]
+pub(crate) use self::pending_target::STARTED_PENDING_TARGET;
 pub use self::pending_target::{
     StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
     stopped_pending_target_sandboxes,
 };
 use crate::{CampaignId, ItemPhase, SubjectKind};
 
-pub(super) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
+pub(crate) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
     match after {
         None => Some(uuid::Uuid::nil()),
         Some(id) => id.as_u128().checked_add(1).map(uuid::Uuid::from_u128),

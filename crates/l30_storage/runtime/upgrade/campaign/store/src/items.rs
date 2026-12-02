@@ -19,13 +19,17 @@ pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
 use pplx_space_sql_locator::sql;
 
-pub(crate) use receipts::{RUN_STARTED, STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
-use receipts::{
-    NODELESS_RECEIPT_EXACT, NODELESS_RECEIPT_PREFIXES, STARTING_RECEIPT_EXACT,
-    STARTING_RECEIPT_PREFIXES, TARGET_RECEIPT_EXACT, TARGET_RECEIPT_PREFIXES, partial_move_error,
-    sanitized_outcome_str, unstarted_release_error,
+pub(crate) use receipts::{
+    RUN_STARTED, STARTED_HOLD_PREFIX, TARGET_RECEIPT_EXACT, TARGET_RECEIPT_PREFIXES,
+    TARGET_START_FAILED_CLEANUP_PREFIX, TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX,
+    TARGET_START_SETTLED, TARGET_START_SETTLED_PREFIX, TARGET_STARTING, TARGET_STARTING_PREFIX,
+    UNSTARTED_PREFIX,
 };
 pub use receipts::{leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move};
+use receipts::{
+    NODELESS_RECEIPT_EXACT, NODELESS_RECEIPT_PREFIXES, STARTING_RECEIPT_EXACT,
+    STARTING_RECEIPT_PREFIXES, partial_move_error, sanitized_outcome_str, unstarted_release_error,
+};
 
 /// What re-driving lapsed leases did.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,10 +42,6 @@ pub struct RedriveReport {
     pub done: u64,
 }
 
-pub(crate) use crate::sandboxes::{
-    TARGET_START_FAILED_CLEANUP_PREFIX, TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX,
-    TARGET_START_SETTLED, TARGET_START_SETTLED_PREFIX, TARGET_STARTING, TARGET_STARTING_PREFIX,
-};
 use crate::{
     CampaignId, CampaignKind, CampaignPhase, ItemError, ItemPhase, SubjectKind, end_transaction,
 };
@@ -239,11 +239,12 @@ pub async fn lease_items(
 /// Like [`lease_items`], but scans from `after` around the `subject_id` ring
 /// (wrapping back to the start when fewer than `scan_limit` pending items
 /// follow `after`) and advances `after` across the scanned window so items
-/// released back to `pending` or parked on an unreachable node don't starve
-/// eligible items behind `scan_limit`. When a candidate is skipped on a
-/// saturated node, `after` stops at the last item claimed before that skip (or
-/// stays unchanged when the first candidate was skipped); when leasing is
-/// refused by the cluster cap or failure budget, `after` stays unchanged.
+/// released back to `pending` or parked on an unreachable or saturated node
+/// don't starve eligible items behind `scan_limit`. When a candidate is skipped
+/// on a saturated node, `after` stops at the last item claimed before that skip,
+/// else at the last item claimed after it, else past a full `scan_limit` page
+/// when cluster capacity remained open (staying unchanged on a partial skipped
+/// page or when the cluster cap or failure budget refused leasing).
 pub async fn lease_items_after(
     db: &Db,
     campaign_id: CampaignId,
@@ -279,13 +280,21 @@ async fn lease_in(
         failure_budget: 0,
         in_cluster: 0,
         can_advance_cursor: false,
+        examined_full_page: false,
         last_scanned: None,
         skipped_on_saturated_node: false,
         cursor_before_saturated_skip: None,
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
     let next_cursor = match &leased {
-        Ok(_) if claiming.skipped_on_saturated_node => claiming.cursor_before_saturated_skip,
+        Ok(items) if claiming.skipped_on_saturated_node => claiming
+            .cursor_before_saturated_skip
+            .or_else(|| items.last().map(|item| item.subject_id))
+            .or_else(|| {
+                (claiming.can_advance_cursor && claiming.examined_full_page)
+                    .then_some(claiming.last_scanned)
+                    .flatten()
+            }),
         Ok(items) => items.last().map(|item| item.subject_id).or(claiming
             .can_advance_cursor
             .then_some(claiming.last_scanned)
@@ -333,6 +342,7 @@ struct Claiming<'c, 't, 's> {
     failure_budget: u64,
     in_cluster: u64,
     can_advance_cursor: bool,
+    examined_full_page: bool,
     last_scanned: Option<uuid::Uuid>,
     skipped_on_saturated_node: bool,
     cursor_before_saturated_skip: Option<uuid::Uuid>,
@@ -452,7 +462,8 @@ impl ClaimStore for Claiming<'_, '_, '_> {
         header: &LeaseHeader,
         scan_limit: u32,
     ) -> Result<Candidates<uuid::Uuid, Option<NodeId>>, LeaseError> {
-        let (in_flight, pending, last_scanned) = if header.kind.paces_per_node() {
+        let (in_flight, pending, last_scanned, examined_full_page) = if header.kind.paces_per_node()
+        {
             candidates::node_bound_candidates(
                 self.tx,
                 self.campaign_id,
@@ -483,6 +494,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             }
         }
         self.in_cluster = in_cluster;
+        self.examined_full_page = examined_full_page;
         if in_cluster < self.per_cluster {
             self.last_scanned = last_scanned;
         }

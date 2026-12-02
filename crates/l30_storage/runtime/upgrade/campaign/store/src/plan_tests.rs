@@ -7,7 +7,7 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db_with_max_connections, };
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db_with_max_connections};
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
@@ -19,7 +19,7 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::items::candidates::*;
-use crate::items::*;
+use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
 use crate::sandboxes::*;
 use crate::test_support::{CampaignSeed, insert_campaign};
 use crate::{
@@ -218,20 +218,17 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
     let r5 = "uuid, text, bigint, text, bigint";
     let c6 = "uuid, text, bigint, text, bigint, text";
     let c7 = "uuid, text, bigint, text, bigint, boolean, text";
-    let tg_tl = "boolean, text[], text, text, text[]";
+    let tg_tl = "boolean, text[], text, text, text[], uuid, boolean";
     let (nbr_f, nbr_a) = (&*NODE_BOUND_ROLLING_FIRST, &*NODE_BOUND_ROLLING_AFTER);
     let (nbc_f, nbc_a) = (&*NODE_BOUND_CANARY_FIRST, &*NODE_BOUND_CANARY_AFTER);
-    let (spt_f, spt_a) = (
-        &*STARTED_PENDING_TARGET_FIRST,
-        &*STARTED_PENDING_TARGET_AFTER,
-    );
+    let spt = &*STARTED_PENDING_TARGET;
     let sql_f = [
         (r5, "", NODELESS_ROLLING_FIRST, NODELESS_ROLLING_AFTER),
         (r5, &*nbr_t, nbr_f, nbr_a),
         (c6, "text", NODELESS_CANARY_FIRST, NODELESS_CANARY_AFTER),
         (c7, &*nbc_t, nbc_f, nbc_a),
-        (tt, tg_tl, spt_f, spt_a),
-        (tt, tg_tl, spt_f, spt_a),
+        (tt, tg_tl, spt, spt),
+        (tt, tg_tl, spt, spt),
     ];
     let a0 = format!("'{}', '{p}', {lim}, '{inf}', 32", rt_id.0);
     let a1 = format!("'{}', '{p}', {lim}, '{inf}', 32", rs.0.0);
@@ -267,12 +264,26 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
     specs
         .into_iter()
         .map(|(lbl, fi, cur)| {
-            let pid = fi.min(4) * 2 + usize::from(cur.is_some());
+            let is_tgt = fi >= 4;
+            let pid = if is_tgt {
+                8
+            } else {
+                fi * 2 + usize::from(cur.is_some())
+            };
             let (ht, tt_s, f_sql, a_sql) = sql_f[fi];
             let (ha, ta, can, mr) = arg_f[fi];
-            let c_s = cur.map(|c| format!("'{c}'")).unwrap_or_default();
-            let (u_t, body) = cur.map_or(("", f_sql), |_| ("uuid", a_sql));
-            let (types, args) = (join_csv(&[ht, u_t, tt_s]), join_csv(&[ha, &c_s, ta]));
+            let (types, args, body) = if is_tgt {
+                let min_id = min_uuid_after(cur).unwrap();
+                (
+                    join_csv(&[ht, tt_s]),
+                    format!("{ha}, {ta}, '{min_id}', true"),
+                    f_sql,
+                )
+            } else {
+                let c_s = cur.map(|c| format!("'{c}'")).unwrap_or_default();
+                let (u_t, b) = cur.map_or(("", f_sql), |_| ("uuid", a_sql));
+                (join_csv(&[ht, u_t, tt_s]), join_csv(&[ha, &c_s, ta]), b)
+            };
             let mg = [MAX_BOUNDED_GROWTH, MAX_CANARY_GROWTH][usize::from(can)];
             let pr = format!("PREPARE p_{pid}({types}) AS {body}");
             let ex = format!(

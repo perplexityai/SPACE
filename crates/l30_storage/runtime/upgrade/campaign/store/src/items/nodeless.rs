@@ -75,10 +75,11 @@ pub(crate) const NODELESS_CANARY_AFTER: &str = sql!(
          ) c ORDER BY c.p, c.w, c.subject_id LIMIT $3)"
 );
 
-fn pack(inf: i64, p: Vec<Uuid>) -> NodeCandidates {
+fn pack(inf: i64, p: Vec<Uuid>, lim: u32) -> NodeCandidates {
+    let full = lim > 0 && p.len() >= lim as usize;
     let last = p.last().copied();
     let v = p.into_iter().map(|id| (id, None)).collect();
-    (vec![(None, inf)], v, last)
+    (vec![(None, inf)], v, last, full)
 }
 
 pub(super) async fn nodeless_candidates(
@@ -117,5 +118,5 @@ pub(super) async fn nodeless_candidates(
         }
     };
     let (inf, p) = q.fetch_one((&mut *tx).into_sqlx()).await?;
-    Ok(pack(inf, p))
+    Ok(pack(inf, p, lim))
 }
