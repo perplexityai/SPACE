@@ -21,6 +21,7 @@ use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
 use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::drain_terminate::pin_repair::MAX_ACTIVE_DISCOVERY;
 use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
@@ -1223,8 +1224,15 @@ async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() ->
             finished().reported_at
         };
         let listed_captures = HashMap::from([(listed_other, Uuid::now_v7())]);
-        let batch =
-            repair_v2_pins(pool, &node, generation, reported_at, &listed_captures, None).await?;
+        let batch = repair_v2_pins(
+            pool,
+            &node,
+            generation,
+            reported_at,
+            &listed_captures,
+            TARGET_START,
+        )
+        .await?;
         let status = StoredV2Status::from_column(columns(pool, node_id).await?.2.as_ref())?
             .ok_or("status")?;
         assert!(status.evacuated_total.is_empty(), "{case}: nothing counted");
@@ -1278,12 +1286,27 @@ async fn a_contended_repair_batch_changes_nothing_and_the_next_resumes() -> Test
         .execute(&mut *holder)
         .await?;
     let reported_at = finished().reported_at;
-    let batch = repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), None).await?;
+    let batch = repair_v2_pins(
+        pool,
+        &node,
+        generation,
+        reported_at,
+        &HashMap::new(),
+        TARGET_START,
+    )
+    .await?;
     assert_eq!(batch, PinRepair::Contended);
     assert_eq!(homes(pool, id).await?, (Some(node_id), Some(node_id)));
     holder.rollback().await?;
-    let PinRepair::Batch(batch) =
-        repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), None).await?
+    let PinRepair::Batch(batch) = repair_v2_pins(
+        pool,
+        &node,
+        generation,
+        reported_at,
+        &HashMap::new(),
+        TARGET_START,
+    )
+    .await?
     else {
         panic!("a batch");
     };
@@ -2013,20 +2036,32 @@ async fn retention_keeps_the_source_the_verdict_accepted() -> TestResult {
     Ok(())
 }
 
-/// The pin repair's wall time on a synthetic shape of 200,000 pins (each a
-/// suspended row pinned to the node by `target_node_id`, with a marked ready
-/// full capture at a parseable location and a stale active execution on the
-/// node's name), 2,000 held rows (no capture) and 200,000 started rows on
-/// another node: every batch of the production transaction
-/// ([`repair_v2_pins`]) of a pass, timed, and the batches grouped into the
-/// step's budget ([`crate::node_drain::v2`]'s 3 s) as ticks would run them;
-/// then the fence on what the pass held. Ignored: run with
-/// `--ignored --nocapture` to measure. Synthetic inputs only.
+/// The pin repair's pass on a synthetic mixed shape of 200,000 `suspended`
+/// rows naming the node: 167,400 by `target_node_id` alone, 23,400 by
+/// `active_node_id` alone and 8,000 by both, each with a marked ready full
+/// capture at a parseable location and a stale active execution on the
+/// node's name, random ids; below every other id, 600 held rows (no
+/// capture) by `target_node_id` alone, then 600 by `active_node_id` alone;
+/// 16,000 started rows the node runs, sharing its active pointer's bucket;
+/// 200,000 started rows on another node, interleaved by id. The production
+/// batch transaction ([`repair_v2_pins`]) and discovery
+/// ([`discover_v2_active_pins`]) paced as the loop paces a step
+/// ([`crate::node_drain::v2`]'s 3 s budget, one discovery per step, at most
+/// its cap of ids, a step that went through a cut discovery stopping), each
+/// call timed; then the fence on what the pass held. A batch's time bounds
+/// how long it holds the node's row lock, which it takes first and keeps
+/// to its commit; the discovery takes no lock, and its time is apart.
+/// Ignored: run with `--ignored --nocapture` to measure. Synthetic inputs
+/// only.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "a measurement on a 400,000-row synthetic shape"]
+#[ignore = "a measurement on a 416,000-row synthetic shape"]
 async fn the_repair_pass_on_the_synthetic_pin_shape() -> TestResult {
-    const PINS: i64 = 200_000;
-    const HELD: i64 = 2_000;
+    const TARGET_ONLY: i64 = 167_400;
+    const ACTIVE_ONLY: i64 = 23_400;
+    const BOTH: i64 = 8_000;
+    const TARGET_HELD: i64 = 600;
+    const ACTIVE_HELD: i64 = 600;
+    const RUNNING: i64 = 16_000;
     const BACKGROUND: i64 = 200_000;
     const BUDGET: Duration = Duration::from_secs(3);
     let Some(db) = try_pg_test_db().await? else {
@@ -2036,40 +2071,75 @@ async fn the_repair_pass_on_the_synthetic_pin_shape() -> TestResult {
     let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
     let name = identity(pool, node_id, Some(INSTANCE)).await?;
     let other = worker(pool).await?;
+    let other_name = identity(pool, other, Some("i-0000000000000b0b0")).await?;
+    let org = Uuid::parse_str(ORG)?;
     let seeded = std::time::Instant::now();
-    for statement in [
-        sql!(
+    for (count, active, target) in [
+        (TARGET_ONLY, false, true),
+        (ACTIVE_ONLY, true, false),
+        (BOTH, true, true),
+    ] {
+        sqlx::query(sql!(
             "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
-                 network_policy_generation, placement_changed_at, current_local_artifact_id,
-                 current_local_artifact_kind, current_local_artifact_origin)
-             SELECT id, $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced', $3, 1,
+                (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                 target_node_id, network_policy_generation, placement_changed_at,
+                 current_local_artifact_id, current_local_artifact_kind,
+                 current_local_artifact_origin)
+             SELECT id, $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced',
+                    CASE WHEN $5 THEN $3::UUID END, CASE WHEN $6 THEN $3::UUID END, 1,
                     NOW() - INTERVAL '1 hour', id, 'full', 'suspend'
                FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, $4)) pins"
-        ),
-        sql!(
-            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
-                                    artifact_kind, artifact_origin, org_id)
-             SELECT gen_random_uuid(), id, 'full', 'ready', NOW() - INTERVAL '1 minute', id,
-                    'full', 'suspend', org_id
-               FROM sandboxes WHERE target_node_id = $3 AND $4 > 0 AND $1::UUID IS NOT NULL
-                AND $2::UUID IS NOT NULL"
-        ),
-    ] {
-        sqlx::query(statement)
-            .bind(SEED_USER_ID)
-            .bind(Uuid::parse_str(ORG)?)
-            .bind(node_id)
-            .bind(PINS)
-            .execute(pool)
-            .await?;
+        ))
+        .bind(SEED_USER_ID)
+        .bind(org)
+        .bind(node_id)
+        .bind(count)
+        .bind(active)
+        .bind(target)
+        .execute(pool)
+        .await?;
     }
+    for (count, arm, active, target) in
+        [(TARGET_HELD, 1, false, true), (ACTIVE_HELD, 2, true, false)]
+    {
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes
+                (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                 target_node_id, network_policy_generation, placement_changed_at)
+             SELECT ('00000000-0000-7000-800' || $5::INT || '-' || lpad(to_hex(n), 12, '0'))::UUID,
+                    $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced',
+                    CASE WHEN $6 THEN $3::UUID END, CASE WHEN $7 THEN $3::UUID END, 1,
+                    NOW() - INTERVAL '1 hour'
+               FROM generate_series(1, $4) n"
+        ))
+        .bind(SEED_USER_ID)
+        .bind(org)
+        .bind(node_id)
+        .bind(count)
+        .bind(arm)
+        .bind(active)
+        .bind(target)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                artifact_kind, artifact_origin, org_id)
+         SELECT gen_random_uuid(), id, 'full', 'ready', NOW() - INTERVAL '1 minute', id,
+                'full', 'suspend', org_id
+           FROM sandboxes
+          WHERE (target_node_id = $1 OR active_node_id = $1)
+            AND current_local_artifact_id IS NOT NULL"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
          SELECT gen_random_uuid(), sn.id,
                 's3://test-bucket/pin-shape/' || sn.sandbox_id || '?region=us-east-1', sn.org_id
            FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
-          WHERE s.target_node_id = $1"
+          WHERE s.target_node_id = $1 OR s.active_node_id = $1"
     ))
     .bind(node_id)
     .execute(pool)
@@ -2079,40 +2149,37 @@ async fn the_repair_pass_on_the_synthetic_pin_shape() -> TestResult {
             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
          SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $2, 'suspended',
                 TRUE
-           FROM sandboxes WHERE target_node_id = $1"
+           FROM sandboxes WHERE target_node_id = $1 OR active_node_id = $1"
     ))
     .bind(node_id)
     .bind(&name)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, placement, target_node_id,
-             network_policy_generation, placement_changed_at)
-         SELECT gen_random_uuid(), $1::UUID, $2::UUID, 'k8s', 'suspended', 'unplaced', $3, 1,
-                NOW() - INTERVAL '1 hour'
-           FROM generate_series(1, $4)"
-    ))
-    .bind(SEED_USER_ID)
-    .bind(Uuid::parse_str(ORG)?)
-    .bind(node_id)
-    .bind(HELD)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-             target_node_id, network_policy_generation, placement_changed_at)
-         SELECT gen_random_uuid(), $1::UUID, $2::UUID, 'k8s', 'started', 'on_node', $3, $3, 1,
-                NOW() - INTERVAL '1 hour'
-           FROM generate_series(1, $4)"
-    ))
-    .bind(SEED_USER_ID)
-    .bind(Uuid::parse_str(ORG)?)
-    .bind(other)
-    .bind(BACKGROUND)
-    .execute(pool)
-    .await?;
+    for (count, on, on_name) in [(RUNNING, node_id, &name), (BACKGROUND, other, &other_name)] {
+        sqlx::query(sql!(
+            "WITH started AS (
+                 INSERT INTO sandboxes
+                    (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                     target_node_id, network_policy_generation, placement_changed_at)
+                 SELECT gen_random_uuid(), $1::UUID, $2::UUID, 'k8s', 'started', 'on_node', $3,
+                        $3, 1, NOW() - INTERVAL '1 hour'
+                   FROM generate_series(1, $4)
+                 RETURNING id
+             )
+             INSERT INTO sandbox_k8s_executions
+                (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $5,
+                    'running', TRUE
+               FROM started"
+        ))
+        .bind(SEED_USER_ID)
+        .bind(org)
+        .bind(on)
+        .bind(count)
+        .bind(on_name)
+        .execute(pool)
+        .await?;
+    }
     for table in [
         "sandboxes",
         "snapshots",
@@ -2124,74 +2191,222 @@ async fn the_repair_pass_on_the_synthetic_pin_shape() -> TestResult {
             .await?;
     }
     println!("seeded in {:?}", seeded.elapsed());
+    let shape: Vec<(String, i64)> = sqlx::query_as(sql!(
+        "SELECT label, count(*) FROM (
+             SELECT CASE
+                      WHEN lifecycle <> 'suspended' AND active_node_id = $1 THEN 'running on node'
+                      WHEN lifecycle <> 'suspended' THEN 'started elsewhere'
+                      WHEN target_node_id = $1 AND active_node_id = $1 THEN 'both'
+                      WHEN target_node_id = $1 THEN 'target only'
+                      WHEN active_node_id = $1 THEN 'active only'
+                      ELSE 'naming no node'
+                    END
+                    || CASE WHEN lifecycle = 'suspended' AND current_local_artifact_id IS NULL
+                            THEN ', held' ELSE '' END AS label
+               FROM sandboxes
+         ) shape GROUP BY label ORDER BY label"
+    ))
+    .bind(node_id)
+    .fetch_all(pool)
+    .await?;
+    for (label, rows) in &shape {
+        println!("shape: {label}: {rows}");
+    }
 
     let node = listed(pool, node_id).await?;
     let reported_at = finished().reported_at;
-    let mut after = None;
-    let mut times = Vec::new();
-    let mut released = 0;
-    let mut held = Vec::new();
-    let pass = std::time::Instant::now();
-    loop {
+    let listed_captures = HashMap::new();
+    // The node's lock and the drain's re-check alone, uncontended, as each
+    // batch takes them first.
+    let mut lock_times = Vec::new();
+    for _ in 0..20 {
         let started = std::time::Instant::now();
-        let PinRepair::Batch(batch) =
-            repair_v2_pins(pool, &node, generation, reported_at, &HashMap::new(), after).await?
-        else {
-            return Err("a batch".into());
-        };
-        times.push(started.elapsed());
-        released += batch.released.len();
-        held.extend(
-            batch
-                .held
-                .into_iter()
-                .take(3usize.saturating_sub(held.len())),
-        );
-        if batch.end {
-            break;
+        let mut tx = pool.begin().await?;
+        tx.set_local_lock_timeout(REPAIR_LOCK_TIMEOUT).await?;
+        let locked = lock_v2_node(&mut tx, node_id).await?.ok_or("locked")?;
+        assert!(locked_as_listed(
+            &locked,
+            &node,
+            "terminating",
+            generation,
+            reported_at
+        ));
+        tx.commit().await?;
+        lock_times.push(started.elapsed());
+    }
+
+    let mut target_times = Vec::new();
+    let mut active_times = Vec::new();
+    let mut discoveries = Vec::new();
+    let mut steps = Vec::new();
+    let mut released = Vec::new();
+    let mut held = Vec::new();
+    let mut after_target = None;
+    let mut after_active = None;
+    let mut active_phase = false;
+    let pass = std::time::Instant::now();
+    'pass: loop {
+        let step = std::time::Instant::now();
+        let deadline = step + BUDGET;
+        let (mut target_batches, mut active_batches) = (0, 0);
+        let mut found: Option<(ActivePins, usize)> = None;
+        let mut ended = false;
+        loop {
+            let started = std::time::Instant::now();
+            let work = if active_phase {
+                if found.is_none() {
+                    let discovery =
+                        discover_v2_active_pins(pool, node_id, after_active, MAX_ACTIVE_DISCOVERY)
+                            .await?;
+                    discoveries.push((
+                        steps.len(),
+                        started.elapsed(),
+                        discovery.ids.len(),
+                        discovery.overflow,
+                    ));
+                    found = Some((discovery, 0));
+                }
+                let (discovery, done) = found.as_ref().ok_or("found")?;
+                if *done >= discovery.ids.len() {
+                    ended = !discovery.overflow;
+                    break;
+                }
+                let end = (*done + MAX_REPAIR_BATCH as usize).min(discovery.ids.len());
+                RepairWork::Ids(&discovery.ids[*done..end])
+            } else {
+                RepairWork::Target {
+                    after: after_target,
+                }
+            };
+            let started = std::time::Instant::now();
+            let PinRepair::Batch(batch) =
+                repair_v2_pins(pool, &node, generation, reported_at, &listed_captures, work)
+                    .await?
+            else {
+                return Err("a batch".into());
+            };
+            let took = started.elapsed();
+            released.extend(batch.released);
+            held.extend(batch.held);
+            if active_phase {
+                active_times.push(took);
+                active_batches += 1;
+                let (discovery, done) = found.as_mut().ok_or("found")?;
+                let end = (*done + MAX_REPAIR_BATCH as usize).min(discovery.ids.len());
+                after_active = discovery.ids[..end].last().copied().or(after_active);
+                *done = end;
+            } else {
+                target_times.push(took);
+                target_batches += 1;
+                if batch.end {
+                    active_phase = true;
+                } else {
+                    after_target = batch.last;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
         }
-        after = batch.last;
+        steps.push((target_batches, active_batches, step.elapsed()));
+        if ended {
+            break 'pass;
+        }
     }
     let total = pass.elapsed();
-    let mut ticks = 0;
-    let mut spent = Duration::ZERO;
-    for time in &times {
-        if spent.is_zero() {
-            ticks += 1;
-        }
-        spent += *time;
-        if spent >= BUDGET {
-            spent = Duration::ZERO;
-        }
-    }
-    let mut sorted = times.clone();
-    sorted.sort();
-    let at = |percent: usize| sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)];
-    println!(
-        "=== pass: {} batches, {released} released, {} held sample, total {total:?}, \
-         batch p50 {:?} p95 {:?} max {:?}, first {:?}, last {:?}, {ticks} budget slices of {BUDGET:?}",
-        times.len(),
-        held.len(),
-        at(50),
-        at(95),
-        sorted.last().copied().unwrap_or_default(),
-        times.first().copied().unwrap_or_default(),
-        times.last().copied().unwrap_or_default(),
-    );
-    for (n, chunk) in times.chunks(100).enumerate() {
+
+    let stats = |label: &str, times: &[Duration]| {
+        let mut sorted = times.to_vec();
+        sorted.sort();
+        let at = |percent: usize| {
+            sorted
+                .get((sorted.len() * percent / 100).min(sorted.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or_default()
+        };
+        println!(
+            "=== {label}: {} calls, p50 {:?} p95 {:?} max {:?}, first {:?}, last {:?}, sum {:?}",
+            times.len(),
+            at(50),
+            at(95),
+            sorted.last().copied().unwrap_or_default(),
+            times.first().copied().unwrap_or_default(),
+            times.last().copied().unwrap_or_default(),
+            times.iter().sum::<Duration>(),
+        );
+    };
+    stats("node lock + re-check (uncontended, alone)", &lock_times);
+    stats("target batches (node lock held)", &target_times);
+    stats("active-only batches (node lock held)", &active_times);
+    let discovery_times: Vec<Duration> = discoveries.iter().map(|d| d.1).collect();
+    stats("active-only discoveries (no lock)", &discovery_times);
+    for (n, chunk) in target_times.chunks(100).enumerate() {
         let sum: Duration = chunk.iter().sum();
         println!(
-            "batches {}..{}: mean {:?}",
+            "target batches {}..{}: mean {:?}",
             n * 100,
             n * 100 + chunk.len(),
             sum / u32::try_from(chunk.len())?
         );
     }
+    for (n, chunk) in active_times.chunks(16).enumerate() {
+        let sum: Duration = chunk.iter().sum();
+        println!(
+            "active-only batches {}..{}: mean {:?}",
+            n * 16,
+            n * 16 + chunk.len(),
+            sum / u32::try_from(chunk.len())?
+        );
+    }
+    for (step, took, ids, overflow) in &discoveries {
+        println!("discovery in step {step}: {took:?}, {ids} ids, overflow {overflow}");
+    }
+    for (n, (target, active, wall)) in steps.iter().enumerate() {
+        println!("step {n}: {target} target batches, {active} active-only batches, {wall:?}");
+    }
+    let held_target = held
+        .iter()
+        .filter(|(id, _)| id.to_string().starts_with("00000000-0000-7000-8001-"))
+        .count();
+    let held_active = held
+        .iter()
+        .filter(|(id, _)| id.to_string().starts_with("00000000-0000-7000-8002-"))
+        .count();
+    println!(
+        "=== pass: {} steps, {} target + {} active-only batches, {} discoveries, {} released,          {} held ({held_target} target prefix, {held_active} active-only prefix), total {total:?}",
+        steps.len(),
+        target_times.len(),
+        active_times.len(),
+        discoveries.len(),
+        released.len(),
+        held.len(),
+    );
+    println!("first held: {:?}", held.first());
+    let sample: Vec<_> = held.iter().take(3).cloned().collect();
     let started = std::time::Instant::now();
-    let fence = fence_v2_node(pool, &node, generation, reported_at, &held).await?;
-    println!("=== fence {:?}: {fence:?}", started.elapsed());
+    let fence = fence_v2_node(pool, &node, generation, reported_at, &sample).await?;
+    let text = match &fence {
+        Fence::Held(text) => text.chars().take(600).collect::<String>(),
+        other => format!("{other:?}"),
+    };
+    println!("=== fence {:?}: {text}", started.elapsed());
+    let left: i64 = sqlx::query_scalar(sql!(
+        "SELECT count(*) FROM sandboxes
+          WHERE lifecycle = 'suspended' AND (target_node_id = $1 OR active_node_id = $1)"
+    ))
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?;
+    println!("suspended rows still naming the node: {left}");
     assert!(matches!(fence, Fence::Held(_)));
-    assert_eq!(released, usize::try_from(PINS)?);
+    assert_eq!(
+        released.len(),
+        usize::try_from(TARGET_ONLY + ACTIVE_ONLY + BOTH)?
+    );
+    assert_eq!(held_target, usize::try_from(TARGET_HELD)?);
+    assert_eq!(held_active, usize::try_from(ACTIVE_HELD)?);
+    assert_eq!(held.len(), held_target + held_active);
+    assert_eq!(left, TARGET_HELD + ACTIVE_HELD);
     Ok(())
 }
 
@@ -2288,38 +2503,92 @@ async fn holds_fingerprint(pool: &PgPool, ids: &[SandboxId]) -> TestResult<Strin
     .await?)
 }
 
-/// One whole repair pass of `node`: every batch until the last row, as the
-/// loop runs them. Returns what it released and what it held, each by id.
+/// The target keyset's first batch.
+const TARGET_START: RepairWork<'static> = RepairWork::Target { after: None };
+
+/// One whole repair pass of `node`, both phases, as the loop runs them:
+/// every target batch until the keyset's last, then active-only discoveries
+/// of up to `cap` ids each, every id handed to a batch of at most
+/// [`MAX_REPAIR_BATCH`], each next discovery past the last id handed, until
+/// one comes back under its cap. `listed`: the captures the node listed.
+/// Returns what it released and what it held, each in batch order, the
+/// batches, and the discoveries.
+async fn repair_pass_listing(
+    pool: &PgPool,
+    node: &V2Node,
+    generation: i64,
+    listed: &HashMap<SandboxId, Uuid>,
+    cap: u32,
+) -> TestResult<PassOutcome> {
+    let mut outcome = PassOutcome::default();
+    let mut after = None;
+    loop {
+        let work = RepairWork::Target { after };
+        let PinRepair::Batch(batch) =
+            repair_v2_pins(pool, node, generation, finished().reported_at, listed, work).await?
+        else {
+            return Err("a target batch".into());
+        };
+        outcome.add(batch.released, batch.held);
+        if batch.end {
+            break;
+        }
+        after = batch.last;
+    }
+    let mut after = None;
+    loop {
+        let found = discover_v2_active_pins(pool, node.id, after, cap).await?;
+        outcome.discoveries += 1;
+        for chunk in found.ids.chunks(MAX_REPAIR_BATCH as usize) {
+            let work = RepairWork::Ids(chunk);
+            let PinRepair::Batch(batch) =
+                repair_v2_pins(pool, node, generation, finished().reported_at, listed, work)
+                    .await?
+            else {
+                return Err("an active-only batch".into());
+            };
+            assert!(!batch.end, "an active-only batch never ends the pass");
+            outcome.add(batch.released, batch.held);
+            after = chunk.last().copied();
+        }
+        if !found.overflow {
+            return Ok(outcome);
+        }
+    }
+}
+
+/// What [`repair_pass_listing`] did.
+#[derive(Debug, Default)]
+struct PassOutcome {
+    released: Vec<SandboxId>,
+    held: Vec<(SandboxId, String)>,
+    batches: usize,
+    discoveries: usize,
+}
+
+impl PassOutcome {
+    fn add(&mut self, released: Vec<SandboxId>, held: Vec<(SandboxId, String)>) {
+        self.batches += 1;
+        self.released.extend(released);
+        self.held.extend(held);
+    }
+}
+
+/// [`repair_pass_listing`] with nothing listed and the loop's cap.
 async fn repair_pass(
     pool: &PgPool,
     node: &V2Node,
     generation: i64,
 ) -> TestResult<(Vec<SandboxId>, Vec<(SandboxId, String)>, usize)> {
-    let mut after = None;
-    let mut released = Vec::new();
-    let mut held = Vec::new();
-    let mut batches = 0;
-    loop {
-        let PinRepair::Batch(batch) = repair_v2_pins(
-            pool,
-            node,
-            generation,
-            finished().reported_at,
-            &HashMap::new(),
-            after,
-        )
-        .await?
-        else {
-            return Err("a batch".into());
-        };
-        batches += 1;
-        released.extend(batch.released);
-        held.extend(batch.held);
-        if batch.end {
-            return Ok((released, held, batches));
-        }
-        after = batch.last;
-    }
+    let outcome = repair_pass_listing(
+        pool,
+        node,
+        generation,
+        &HashMap::new(),
+        MAX_ACTIVE_DISCOVERY,
+    )
+    .await?;
+    Ok((outcome.released, outcome.held, outcome.batches))
 }
 
 /// More than a batch of the lowest-id rows naming the node are stale holds:
@@ -2523,5 +2792,356 @@ async fn another_workers_rows_neither_repair_nor_unblock_a_drain() -> TestResult
             }
         }
     }
+    Ok(())
+}
+
+/// The row's `(lifecycle, placement, current_local_artifact_id,
+/// current_local_artifact_kind, current_local_artifact_origin)`.
+async fn lifecycle_and_marker(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestResult<(String, String, Option<Uuid>, Option<String>, Option<String>)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT lifecycle, placement, current_local_artifact_id, current_local_artifact_kind,
+                current_local_artifact_origin
+           FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Every execution of `id`, by id: `(id, generation, pod_name,
+/// k8s_node_name, state, active, terminated)`.
+async fn executions_of(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestResult<Vec<(Uuid, i64, String, Option<String>, String, bool, bool)>> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT id, generation::BIGINT, pod_name, k8s_node_name, state, active,
+                terminated_at IS NOT NULL
+           FROM sandbox_k8s_executions WHERE sandbox_id = $1 ORDER BY id"
+    ))
+    .bind(id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The mandatory positive case, on each arm of the pass. Seeded, per case:
+/// a `terminating` drain whose stored clean report lists no evacuation (so
+/// the row is absent from it); a `suspended` row ([`suspended`]: both
+/// pointers name the drained node), its `target_node_id` cleared for the
+/// active-only case; one ready full capture in the catalog
+/// ([`catalog`]) marked as the row's current artifact ([`pin_full`]),
+/// placement an hour before it; an active `running` execution of the row on
+/// the node's Kubernetes name ([`first_generation`]) last updated a day ago,
+/// which no pod tracks. Beside it, untouched: a row of another worker with
+/// its own capture and stale execution there. Exercised: the production
+/// batch transaction ([`repair_v2_pins`]: lock timeout, node lock, drain
+/// re-check, candidates or handed ids, row locks, proof, release, retire),
+/// fed by the target keyset, or by the active-only discovery
+/// ([`discover_v2_active_pins`]), whichever owns the row. Before any fence:
+/// both pointers are clear, the row is still `suspended` with its marker,
+/// placed nowhere; its execution on the node's name is the same row,
+/// generation, pod and node name, now inactive, `forgotten` and terminated;
+/// nothing is counted; the other worker's row and execution are byte for
+/// byte as they were. Then the fence goes through.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unlisted_both_or_active_pointer_row_with_a_stale_execution_is_released() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for case in ["both pointers", "active pointer only"] {
+        let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+        let name = identity(pool, node_id, Some(INSTANCE)).await?;
+        let other = worker(pool).await?;
+        let other_name = identity(pool, other, Some("i-0000000000000b0b0")).await?;
+
+        let row = suspended(pool, node_id).await?;
+        if case == "active pointer only" {
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+            ))
+            .bind(row)
+            .execute(pool)
+            .await?;
+        }
+        let artifact = Uuid::now_v7();
+        catalog(pool, row, artifact, "full", "ready").await?;
+        pin_full(pool, row, artifact).await?;
+        let pod = format!("space-sbx-stale-{}", row.as_uuid().simple());
+        first_generation(pool, row, &pod, "sandboxes", &name).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+        ))
+        .bind(row)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '1 day'
+              WHERE sandbox_id = $1"
+        ))
+        .bind(row)
+        .execute(pool)
+        .await?;
+        let expected_homes = match case {
+            "both pointers" => (Some(node_id), Some(node_id)),
+            _ => (Some(node_id), None),
+        };
+        assert_eq!(homes(pool, row).await?, expected_homes, "{case}: seeded");
+        let [(execution, 1, seeded_pod, Some(seeded_on), state, true, false)] =
+            &executions_of(pool, row).await?[..]
+        else {
+            panic!("{case}: one active execution seeded");
+        };
+        assert_eq!(
+            (seeded_pod, seeded_on, state.as_str()),
+            (&pod, &name, "running"),
+            "{case}: seeded"
+        );
+
+        let unrelated = suspended(pool, other).await?;
+        durable(pool, unrelated).await?;
+        first_generation(
+            pool,
+            unrelated,
+            &format!("space-sbx-other-{}", unrelated.as_uuid().simple()),
+            "sandboxes",
+            &other_name,
+        )
+        .await?;
+        let unrelated_before = holds_fingerprint(pool, &[unrelated]).await?;
+
+        let node = listed(pool, node_id).await?;
+        let reported_at = finished().reported_at;
+        assert!(
+            node.report.as_ref().is_some_and(|report| report
+                .evacuated
+                .iter()
+                .all(|entry| entry.sandbox_id != row.to_string())),
+            "{case}: the stored report doesn't list the row"
+        );
+        let listed_captures = HashMap::new();
+        let PinRepair::Batch(target) = repair_v2_pins(
+            pool,
+            &node,
+            generation,
+            reported_at,
+            &listed_captures,
+            TARGET_START,
+        )
+        .await?
+        else {
+            panic!("{case}: a target batch");
+        };
+        assert!(target.end, "{case}");
+        assert!(target.held.is_empty(), "{case}: {:?}", target.held);
+        let found = discover_v2_active_pins(pool, node_id, None, MAX_ACTIVE_DISCOVERY).await?;
+        assert!(!found.overflow, "{case}");
+        match case {
+            "both pointers" => {
+                assert_eq!(target.released, [row], "{case}: the target keyset's");
+                assert!(found.ids.is_empty(), "{case}: {:?}", found.ids);
+            }
+            _ => {
+                assert!(target.released.is_empty(), "{case}");
+                assert_eq!(found.ids, [row], "{case}: the discovery's");
+                let PinRepair::Batch(active) = repair_v2_pins(
+                    pool,
+                    &node,
+                    generation,
+                    reported_at,
+                    &listed_captures,
+                    RepairWork::Ids(&found.ids),
+                )
+                .await?
+                else {
+                    panic!("{case}: an active-only batch");
+                };
+                assert_eq!(active.released, [row], "{case}");
+                assert!(active.held.is_empty(), "{case}: {:?}", active.held);
+                assert!(!active.end, "{case}");
+            }
+        }
+
+        assert_eq!(homes(pool, row).await?, (None, None), "{case}");
+        assert_eq!(
+            lifecycle_and_marker(pool, row).await?,
+            (
+                "suspended".to_owned(),
+                "unplaced".to_owned(),
+                Some(artifact),
+                Some("full".to_owned()),
+                Some("suspend".to_owned()),
+            ),
+            "{case}: lifecycle and marker as they were, placed nowhere"
+        );
+        assert_eq!(
+            executions_of(pool, row).await?,
+            [(
+                *execution,
+                1,
+                pod.clone(),
+                Some(name.clone()),
+                "forgotten".to_owned(),
+                false,
+                true
+            )],
+            "{case}: the same execution, inactive and forgotten, its history kept"
+        );
+        let status = StoredV2Status::from_column(columns(pool, node_id).await?.2.as_ref())?
+            .ok_or("status")?;
+        assert!(status.evacuated_total.is_empty(), "{case}: nothing counted");
+        assert_eq!(
+            holds_fingerprint(pool, &[unrelated]).await?,
+            unrelated_before,
+            "{case}: the other worker's row and execution as they were"
+        );
+        assert_eq!(
+            homes(pool, unrelated).await?,
+            (Some(other), Some(other)),
+            "{case}"
+        );
+
+        let fence = fence_v2_node(pool, &node, generation, reported_at, &[]).await?;
+        assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
+    }
+    Ok(())
+}
+
+/// More active-only rows than one discovery returns, a both-pointer row, a
+/// row the target alone names, and an unsupported `started` row sharing the
+/// active pointer. The target keyset takes the target and both-pointer rows;
+/// the active-only discovery, cut at its cap, never takes those nor the
+/// started row, and each next discovery resumes past the last id handed to a
+/// batch, until one comes back under its cap. The lowest active-only rows
+/// have no copy: held, named, as they were; the active tail above them is
+/// released. The fence is then held by the held rows and the started row,
+/// never by a released one.
+#[tokio::test(flavor = "current_thread")]
+async fn the_active_only_discovery_pages_past_its_cap_to_a_releasable_tail() -> TestResult {
+    const CAP: u32 = 2;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    let mut active_held = Vec::new();
+    let mut active_tail = Vec::new();
+    for n in 1..=7u128 {
+        // Ids in order, so the held rows come first.
+        let id = SandboxId::from_uuid(Uuid::from_u128(
+            0x0000_0000_0000_7000_8a00_0000_0000_0000 + n,
+        ));
+        suspended_with_id(pool, id, node_id).await?;
+        if n > 2 {
+            durable(pool, id).await?;
+            active_tail.push(id);
+        } else {
+            active_held.push(id);
+        }
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
+    let both = suspended(pool, node_id).await?;
+    durable(pool, both).await?;
+    let target_only = suspended(pool, node_id).await?;
+    durable(pool, target_only).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = NULL WHERE id = $1"
+    ))
+    .bind(target_only)
+    .execute(pool)
+    .await?;
+    let started = started(pool, Some(node_id)).await?;
+    let held_before = holds_fingerprint(pool, &active_held).await?;
+
+    let node = listed(pool, node_id).await?;
+    let outcome = repair_pass_listing(pool, &node, generation, &HashMap::new(), CAP).await?;
+    // 7 active-only ids at 2 a discovery: 4 discoveries, the last under the
+    // cap; 1 target batch, then a batch per discovery.
+    assert_eq!(outcome.discoveries, 4, "{outcome:?}");
+    assert_eq!(outcome.batches, 5, "{outcome:?}");
+    let mut target_released = [both, target_only];
+    target_released.sort();
+    let released: Vec<SandboxId> = target_released
+        .iter()
+        .chain(&active_tail)
+        .copied()
+        .collect();
+    assert_eq!(outcome.released, released);
+    let held: Vec<SandboxId> = outcome.held.iter().map(|(id, _)| *id).collect();
+    assert_eq!(held, active_held);
+    for (id, why) in &outcome.held {
+        assert!(why.contains("loads no ready full snapshot"), "{id}: {why}");
+    }
+    assert_eq!(holds_fingerprint(pool, &active_held).await?, held_before);
+    assert_eq!(homes(pool, started).await?, (Some(node_id), Some(node_id)));
+
+    let fence = fence_v2_node(
+        pool,
+        &node,
+        generation,
+        finished().reported_at,
+        &outcome.held,
+    )
+    .await?;
+    let Fence::Held(text) = fence else {
+        panic!("{fence:?}");
+    };
+    for id in active_held.iter().chain([&started]) {
+        assert!(text.contains(&id.to_string()), "{id}: {text}");
+    }
+    for id in &released {
+        assert!(!text.contains(&id.to_string()), "{id}: {text}");
+    }
+    Ok(())
+}
+
+/// A row that comes to name the node behind the pass's cursor, here once
+/// the target keyset's pass is over, is no batch's: the pass ends without
+/// it, and the fence's reference check, unchanged, refuses the node and
+/// names it. The next pass, from the first row, releases it, and the fence
+/// goes through.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_behind_the_cursor_holds_the_fence_until_the_next_pass() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    let early = suspended(pool, node_id).await?;
+    durable(pool, early).await?;
+    let node = listed(pool, node_id).await?;
+    let (released, held, _) = repair_pass(pool, &node, generation).await?;
+    assert_eq!(released, [early]);
+    assert!(held.is_empty(), "{held:?}");
+
+    let late = SandboxId::from_uuid(Uuid::from_u128(0x0000_0000_0000_7000_8b00_0000_0000_0001));
+    suspended_with_id(pool, late, node_id).await?;
+    durable(pool, late).await?;
+    assert!(late < early, "the late row sorts behind the cursor");
+    let fence = fence_v2_node(pool, &node, generation, finished().reported_at, &[]).await?;
+    let Fence::Held(text) = fence else {
+        panic!("{fence:?}");
+    };
+    assert!(
+        text.contains(&format!("target_node_id held by {late}")),
+        "{text}"
+    );
+    assert_eq!(homes(pool, late).await?, (Some(node_id), Some(node_id)));
+
+    let (released, held, _) = repair_pass(pool, &node, generation).await?;
+    assert_eq!(released, [late]);
+    assert!(held.is_empty(), "{held:?}");
+    let fence = fence_v2_node(pool, &node, generation, finished().reported_at, &[]).await?;
+    assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()));
     Ok(())
 }

@@ -1,6 +1,18 @@
 //! The pin repair's pacing: how one node step runs batches of the sink's
 //! pin repair ([`DrainV2Sink::repair_pins`]) under a fixed time budget, and
 //! where the next step resumes.
+//!
+//! A pass has two phases. The target phase walks the node's ordered target
+//! keyset, a batch at a time, which also covers the rows naming the node by
+//! both pointers. The active phase then takes the rows naming it by
+//! `active_node_id` alone: once per step, outside any lock, a capped
+//! discovery ([`DrainV2Sink::discover_active_pins`]) reads their ids past the
+//! phase's cursor, and the step feeds them, a batch at a time, to the same
+//! locked, re-checked, proving batch. The pass keeps only each phase's
+//! cursor, the last id it went through, never the ids it fetched: a step
+//! that stops early leaves the rest to the next step's own discovery. The
+//! pass ends only when a discovery past the cursor came back under its cap
+//! and the step went through every id it returned.
 
 use super::*;
 
@@ -17,14 +29,40 @@ pub(super) const PIN_REPAIR_STEP_BUDGET: Duration = Duration::from_secs(3);
 /// How many held rows a pass keeps, to name them when the fence refuses.
 const HOLD_SAMPLE: usize = 3;
 
+/// The most active-only ids one step's discovery returns, the store's own
+/// cap (`MAX_ACTIVE_DISCOVERY`, 16 bytes an id, 64 KiB). Above it the step
+/// works through those, and the next step's discovery resumes after the last
+/// one: the pass can't end, nor the node move on, while it is cut.
+pub(super) const ACTIVE_DISCOVERY_CAP: u32 =
+    pplx_space_sandbox_store::drain_terminate::pin_repair::MAX_ACTIVE_DISCOVERY;
+
+/// How many ids one batch of the active phase takes: the store's batch.
+const ACTIVE_BATCH: usize =
+    pplx_space_sandbox_store::drain_terminate::pin_repair::MAX_REPAIR_BATCH as usize;
+
+/// Which phase a pass is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// The target keyset, after the cursor.
+    #[default]
+    Target,
+    /// The active-only rows, after the cursor.
+    Active,
+}
+
 /// A node's repair pass, as far as it got: in memory only, so a controller
 /// that restarts, or takes over from another, starts the pass again from
 /// the first row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Pass {
     generation: u64,
-    /// The last candidate the pass has been through; none at its start.
-    after: Option<SandboxId>,
+    phase: Phase,
+    /// The last target candidate the pass has been through; none at its
+    /// start.
+    after_target: Option<SandboxId>,
+    /// The last active-only id the pass has been through; none before the
+    /// active phase's first batch.
+    after_active: Option<SandboxId>,
     released: u64,
     batches: u64,
     /// The first held rows, each with why: at most [`HOLD_SAMPLE`].
@@ -106,10 +144,10 @@ fn listed(report: &StoredV2Report) -> HashMap<SandboxId, Uuid> {
 }
 
 /// Run `node`'s pin repair under `generation`, bound to `report`, the clean
-/// report this tick stored: batches resuming its pass, until the pass
-/// reaches the last row, [`PIN_REPAIR_STEP_BUDGET`] runs out, `shutdown`
-/// begins, or a batch can't go on. Each batch is logged; nothing about the
-/// pass is stored.
+/// report this tick stored: batches resuming its pass, until the pass ends,
+/// [`PIN_REPAIR_STEP_BUDGET`] runs out, `shutdown` begins, or a batch can't
+/// go on. Each batch and discovery is logged; nothing about the pass is
+/// stored.
 pub(super) async fn repair_pins<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -121,13 +159,68 @@ pub(super) async fn repair_pins<S: DrainV2Sink>(
     let listed = listed(report);
     let deadline = Instant::now() + PIN_REPAIR_STEP_BUDGET;
     let mut pass = repairs.resume(node.id, generation);
+    // This step's discovery: the ids it returned, how far the step got
+    // through them, and whether more follow. Never kept past the step.
+    let mut discovered: Option<(ActivePins, usize)> = None;
     loop {
         if shutdown.is_cancelled() {
             repairs.save(node.id, pass);
             return Repaired::Paused { contended: false };
         }
+        // The active-only ids this batch is handed, and how far through the
+        // step's discovery they reach.
+        let mut chunk: Vec<SandboxId> = Vec::new();
+        let mut reached = 0;
+        let work = match pass.phase {
+            Phase::Target => RepairWork::Target {
+                after: pass.after_target,
+            },
+            Phase::Active => {
+                let (found, done) = match discovered.take() {
+                    Some(step) => step,
+                    None => {
+                        let started = Instant::now();
+                        match sink
+                            .discover_active_pins(node.id, pass.after_active, ACTIVE_DISCOVERY_CAP)
+                            .await
+                        {
+                            Ok(found) => {
+                                tracing::info!(
+                                    node_id = %node.id,
+                                    generation,
+                                    after = ?pass.after_active,
+                                    ids = found.ids.len(),
+                                    overflow = found.overflow,
+                                    elapsed_ms = started.elapsed().as_millis() as u64,
+                                    "node_drain v2: pin repair active-only discovery"
+                                );
+                                (found, 0)
+                            }
+                            Err(error) => {
+                                repairs.save(node.id, pass);
+                                return Repaired::Failed(error);
+                            }
+                        }
+                    }
+                };
+                if done >= found.ids.len() {
+                    if found.overflow {
+                        // Cut at its cap: the next step's discovery resumes
+                        // after the last id this one went through.
+                        repairs.save(node.id, pass);
+                        return Repaired::Paused { contended: false };
+                    }
+                    repairs.end(node.id);
+                    return Repaired::Done(pass.held);
+                }
+                reached = (done + ACTIVE_BATCH).min(found.ids.len());
+                chunk = found.ids.get(done..reached).unwrap_or_default().to_vec();
+                discovered = Some((found, done));
+                RepairWork::Ids(&chunk)
+            }
+        };
         let batch = match sink
-            .repair_pins(node, generation, report.reported_at, &listed, pass.after)
+            .repair_pins(node, generation, report.reported_at, &listed, work)
             .await
         {
             Ok(PinRepair::Batch(batch)) => batch,
@@ -139,7 +232,7 @@ pub(super) async fn repair_pins<S: DrainV2Sink>(
                 tracing::info!(
                     node_id = %node.id,
                     generation,
-                    after = ?pass.after,
+                    phase = ?pass.phase,
                     "node_drain v2: a pin repair batch found a row locked; the next tick resumes"
                 );
                 repairs.save(node.id, pass);
@@ -157,6 +250,7 @@ pub(super) async fn repair_pins<S: DrainV2Sink>(
         tracing::info!(
             node_id = %node.id,
             generation,
+            phase = ?pass.phase,
             batch = pass.batches,
             released = batch.released.len(),
             held = batch.held.len(),
@@ -165,11 +259,18 @@ pub(super) async fn repair_pins<S: DrainV2Sink>(
             end = batch.end,
             "node_drain v2: pin repair batch"
         );
-        if batch.end {
-            repairs.end(node.id);
-            return Repaired::Done(pass.held);
+        match pass.phase {
+            Phase::Target if batch.end => pass.phase = Phase::Active,
+            Phase::Target => pass.after_target = batch.last,
+            Phase::Active => {
+                // The last id this batch was handed, whatever it did with
+                // it: the cursor is what the step attempted.
+                pass.after_active = chunk.last().copied().or(pass.after_active);
+                if let Some((_, done)) = discovered.as_mut() {
+                    *done = reached;
+                }
+            }
         }
-        pass.after = batch.last;
         if Instant::now() >= deadline {
             repairs.save(node.id, pass);
             return Repaired::Paused { contended: false };

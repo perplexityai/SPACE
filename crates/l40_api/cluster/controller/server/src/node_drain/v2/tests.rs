@@ -15,8 +15,21 @@ use super::cleanup::NO_INSTANCE_TO_TERMINATE;
 use super::*;
 
 /// One pin repair batch the fake sink was asked for: the node, the
-/// generation, the report it is bound to, and where it resumes.
-type Repaired = (NodeId, u64, i64, Option<SandboxId>);
+/// generation, the report it is bound to, and which rows it takes up.
+type Repaired = (NodeId, u64, i64, Work);
+
+/// The rows a pin repair batch was asked to take up ([`RepairWork`], owned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Work {
+    /// The target keyset after this cursor.
+    Target(Option<SandboxId>),
+    /// These active-only ids.
+    Ids(Vec<SandboxId>),
+}
+
+/// One active-only discovery the fake sink was asked for: the node, the
+/// cursor and the cap.
+type Discovered = (NodeId, Option<SandboxId>, u32);
 
 #[derive(Default)]
 struct FakeSink {
@@ -92,6 +105,11 @@ struct FakeSink {
     /// the report it is bound to, and where it resumes. Kept out of
     /// `calls`, since every clean report asks at least one.
     repaired: Mutex<Vec<Repaired>>,
+    /// The active-only discoveries' answers, in order; once they run out,
+    /// each finds nothing more.
+    discoveries: Mutex<std::collections::VecDeque<Result<ActivePins, String>>>,
+    /// Every active-only discovery asked, in order.
+    discovered: Mutex<Vec<Discovered>>,
     /// What each fence was handed as the repair's held rows, in order.
     fence_held: Mutex<Vec<Vec<(SandboxId, String)>>>,
     /// When set, each `DrainNode` call reports its arrival on the sender,
@@ -309,18 +327,36 @@ impl DrainV2Sink for FakeSink {
         generation: u64,
         reported_at: i64,
         _listed: &HashMap<SandboxId, Uuid>,
-        after: Option<SandboxId>,
+        work: RepairWork<'_>,
     ) -> Result<PinRepair, String> {
+        let work = match work {
+            RepairWork::Target { after } => Work::Target(after),
+            RepairWork::Ids(ids) => Work::Ids(ids.to_vec()),
+        };
         self.repaired
             .lock()
             .unwrap()
-            .push((node.id, generation, reported_at, after));
+            .push((node.id, generation, reported_at, work));
         self.repairs.lock().unwrap().pop_front().unwrap_or_else(|| {
             Ok(PinRepair::Batch(RepairBatch {
                 end: true,
                 ..RepairBatch::default()
             }))
         })
+    }
+
+    async fn discover_active_pins(
+        &self,
+        node_id: NodeId,
+        after: Option<SandboxId>,
+        cap: u32,
+    ) -> Result<ActivePins, String> {
+        self.discovered.lock().unwrap().push((node_id, after, cap));
+        self.discoveries
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(ActivePins::default()))
     }
 
     async fn fence(
@@ -3866,8 +3902,8 @@ async fn a_draining_node_repairs_its_pins_before_it_moves_to_drained() {
     assert_eq!(
         *sink.repaired.lock().unwrap(),
         [
-            (draining.id, 5, reported_at, None),
-            (draining.id, 5, reported_at, Some(first)),
+            (draining.id, 5, reported_at, Work::Target(None)),
+            (draining.id, 5, reported_at, Work::Target(Some(first))),
         ]
     );
 
@@ -3877,8 +3913,8 @@ async fn a_draining_node_repairs_its_pins_before_it_moves_to_drained() {
     assert_eq!(
         repaired[2..],
         [
-            (draining.id, 5, reported_at, Some(first)),
-            (draining.id, 5, reported_at, Some(second)),
+            (draining.id, 5, reported_at, Work::Target(Some(first))),
+            (draining.id, 5, reported_at, Work::Target(Some(second))),
         ]
     );
 }
@@ -4004,5 +4040,222 @@ async fn a_new_generation_starts_its_pass_from_the_first_row() {
         ..FakeSink::default()
     };
     tick(&sink, &FakeAuthority::ok(), &state).await;
-    assert_eq!(sink.repaired.lock().unwrap()[0].3, None);
+    assert_eq!(sink.repaired.lock().unwrap()[0].3, Work::Target(None));
+}
+
+/// `count` new ids, by id.
+fn sorted_ids(count: usize) -> Vec<SandboxId> {
+    let mut ids: Vec<SandboxId> = (0..count).map(|_| SandboxId::new()).collect();
+    ids.sort();
+    ids
+}
+
+/// After the target keyset's last batch, the pass takes the active-only
+/// rows: one discovery per step, outside any batch, past the phase's cursor,
+/// whose ids the step hands to batches of at most a store batch each. A
+/// discovery cut at its cap never ends the pass: once the step went through
+/// every id it returned, the node stays `draining` with a progress line, and
+/// the next step's own discovery resumes after the last id handed to a
+/// batch, with no target batch again. Only a step that went through a
+/// discovery under its cap ends the pass, and the node moves to `drained`.
+#[tokio::test]
+async fn the_active_phase_discovers_once_per_step_and_resumes_past_its_cap() {
+    let draining = node(Some("draining"), Some(5));
+    let first = sorted_ids(300);
+    let rest = sorted_ids(10);
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+        discoveries: Mutex::new(
+            [
+                Ok(ActivePins {
+                    ids: first.clone(),
+                    overflow: true,
+                }),
+                Ok(ActivePins {
+                    ids: rest.clone(),
+                    overflow: false,
+                }),
+            ]
+            .into(),
+        ),
+        ..FakeSink::default()
+    };
+    let state = V2LoopState::default();
+    let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+    assert!(report.drained.is_empty(), "{report:?}");
+    let progress = repair::repair_progress("the node moves to drained", false);
+    assert!(
+        sink.calls()
+            .contains(&format!("error {} {progress}", draining.id)),
+        "{:?}",
+        sink.calls()
+    );
+    let reported_at = sink.stored().reported_at;
+    let cap = repair::ACTIVE_DISCOVERY_CAP;
+    assert_eq!(*sink.discovered.lock().unwrap(), [(draining.id, None, cap)]);
+    assert_eq!(
+        *sink.repaired.lock().unwrap(),
+        [
+            (draining.id, 5, reported_at, Work::Target(None)),
+            (
+                draining.id,
+                5,
+                reported_at,
+                Work::Ids(first[..256].to_vec())
+            ),
+            (
+                draining.id,
+                5,
+                reported_at,
+                Work::Ids(first[256..].to_vec())
+            ),
+        ]
+    );
+
+    let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+    assert_eq!(report.drained, [draining.id]);
+    assert_eq!(
+        sink.discovered.lock().unwrap()[1..],
+        [(draining.id, first.last().copied(), cap)]
+    );
+    assert_eq!(
+        sink.repaired.lock().unwrap()[3..],
+        [(draining.id, 5, reported_at, Work::Ids(rest.clone()))]
+    );
+}
+
+/// An active-only batch whose lock wait was cut off, or a discovery that
+/// failed, changes nothing about the pass: the step stops, and the next one
+/// discovers again from the same cursor and hands the same ids to a batch.
+#[tokio::test]
+async fn a_cut_off_active_batch_or_discovery_resumes_from_the_same_cursor() {
+    for case in ["contended", "discovery failed"] {
+        let draining = node(Some("draining"), Some(5));
+        let ids = sorted_ids(3);
+        let found = || {
+            Ok(ActivePins {
+                ids: ids.clone(),
+                overflow: false,
+            })
+        };
+        let (discoveries, repairs) = match case {
+            "contended" => (
+                vec![found(), found()],
+                vec![repair_batch(0, None, true), Ok(PinRepair::Contended)],
+            ),
+            _ => (
+                vec![Err("synthetic".to_owned()), found()],
+                vec![repair_batch(0, None, true)],
+            ),
+        };
+        let sink = FakeSink {
+            nodes: vec![draining.clone()],
+            responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+            discoveries: Mutex::new(discoveries.into()),
+            repairs: Mutex::new(repairs.into()),
+            ..FakeSink::default()
+        };
+        let state = V2LoopState::default();
+        let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+        assert!(report.drained.is_empty(), "{case}: {report:?}");
+        let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+        assert_eq!(report.drained, [draining.id], "{case}");
+        let cap = repair::ACTIVE_DISCOVERY_CAP;
+        assert_eq!(
+            *sink.discovered.lock().unwrap(),
+            [(draining.id, None, cap), (draining.id, None, cap)],
+            "{case}"
+        );
+        let asked: Vec<Work> = sink
+            .repaired
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, _, work)| work.clone())
+            .collect();
+        let expected = match case {
+            "contended" => vec![
+                Work::Target(None),
+                Work::Ids(ids.clone()),
+                Work::Ids(ids.clone()),
+            ],
+            _ => vec![Work::Target(None), Work::Ids(ids.clone())],
+        };
+        assert_eq!(asked, expected, "{case}");
+    }
+}
+
+/// A terminating node whose fence the reference check holds (a row that
+/// came to name the node behind the pass's cursor, or one the pass held)
+/// starts its pass again from the first row on the next tick, both phases,
+/// so the row is proven again before the next fence.
+#[tokio::test]
+async fn a_held_fence_restarts_the_pass_from_the_first_row() {
+    let terminating = node(Some("terminating"), Some(5));
+    let active = sorted_ids(2);
+    let sink = FakeSink {
+        nodes: vec![terminating.clone()],
+        responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
+        discoveries: Mutex::new(
+            [Ok(ActivePins {
+                ids: active.clone(),
+                overflow: false,
+            })]
+            .into(),
+        ),
+        fence: Some(Fence::Held(
+            "terminate held: references: synthetic".to_owned(),
+        )),
+        ..FakeSink::default()
+    };
+    let state = V2LoopState::default();
+    for _ in 0..2 {
+        let report = tick(&sink, &FakeAuthority::ok(), &state).await;
+        assert!(report.fenced.is_empty(), "{report:?}");
+    }
+    let asked: Vec<Work> = sink
+        .repaired
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, _, work)| work.clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            Work::Target(None),
+            Work::Ids(active.clone()),
+            Work::Target(None),
+        ]
+    );
+    let cap = repair::ACTIVE_DISCOVERY_CAP;
+    assert_eq!(
+        *sink.discovered.lock().unwrap(),
+        [(terminating.id, None, cap), (terminating.id, None, cap)]
+    );
+    assert_eq!(sink.fence_held.lock().unwrap().len(), 2);
+}
+
+/// A step that starts after shutdown began runs no batch and no discovery,
+/// and leaves its pass where it was.
+#[tokio::test]
+async fn a_step_after_shutdown_runs_no_batch_or_discovery() {
+    let draining = node(Some("draining"), Some(5));
+    let sink = FakeSink::default();
+    let repairs = repair::PinRepairs::default();
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let repaired = repair::repair_pins(
+        &sink,
+        &draining,
+        5,
+        &StoredV2Report::default(),
+        &repairs,
+        &shutdown,
+    )
+    .await;
+    assert_eq!(repaired, repair::Repaired::Paused { contended: false });
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(sink.discovered.lock().unwrap().is_empty());
 }

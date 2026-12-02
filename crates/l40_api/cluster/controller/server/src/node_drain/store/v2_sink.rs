@@ -11,7 +11,7 @@ use pplx_space_api::controllers::substrate::connect_internal_node_api_client_for
 use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::ReportedEvacuation;
 use pplx_space_sandbox_store::drain_terminate::pin_repair::{
-    MAX_REPAIR_BATCH, pin_repair_candidates, repair_pins,
+    MAX_REPAIR_BATCH, active_only_candidates, pin_repair_candidates, repair_pins,
 };
 use pplx_space_sbx_mgr_client::proto::{DrainEvacuated, DrainNodeRequest, DrainNodeResponse};
 use uuid::Uuid;
@@ -26,8 +26,8 @@ use pplx_space_node_registration_store::drain_v2::{
 use super::*;
 use crate::node_drain::guarded_delete::{self, GuardedDelete, NodeIdentity};
 use crate::node_drain::v2::{
-    CordonFailure, DrainCallError, DrainV2Sink, EvacuationRecord, Fence, NodeMachine, PinRepair,
-    RepairBatch, TerminatedDelete, V2Node,
+    ActivePins, CordonFailure, DrainCallError, DrainV2Sink, EvacuationRecord, Fence, NodeMachine,
+    PinRepair, RepairBatch, RepairWork, TerminatedDelete, V2Node,
 };
 
 /// How long one `DrainNode` call may take; the node answers without waiting.
@@ -271,8 +271,9 @@ fn locked_as_listed(
 /// whose lock waits [`REPAIR_LOCK_TIMEOUT`] bounds: lock the node's row
 /// first, re-check under it that the row is still the unfenced drain the
 /// tick listed, holding the clean report it stored at `reported_at`
-/// ([`locked_as_listed`]), and only then take up to [`MAX_REPAIR_BATCH`]
-/// candidates after `after`, lock them and release the proven ones
+/// ([`locked_as_listed`]), and only then take `work`'s rows (up to
+/// [`MAX_REPAIR_BATCH`] target candidates after its cursor, or its ids from
+/// an active-only discovery), lock them and release the proven ones
 /// ([`pplx_space_sandbox_store::drain_terminate::pin_repair::repair_pins`]),
 /// retiring their executions on the node's name. `listed` maps the rows the
 /// report lists evacuated to the full capture listed. The commit releases
@@ -285,9 +286,9 @@ pub(crate) async fn repair_v2_pins(
     generation: i64,
     reported_at: i64,
     listed: &HashMap<SandboxId, Uuid>,
-    after: Option<SandboxId>,
+    work: RepairWork<'_>,
 ) -> Result<PinRepair, sqlx::Error> {
-    match repair_v2_pins_once(pool, node, generation, reported_at, listed, after).await {
+    match repair_v2_pins_once(pool, node, generation, reported_at, listed, work).await {
         Err(error) if pplx_space_postgres_pool::contention::is_lock_contention(&error) => {
             Ok(PinRepair::Contended)
         }
@@ -301,7 +302,7 @@ async fn repair_v2_pins_once(
     generation: i64,
     reported_at: i64,
     listed: &HashMap<SandboxId, Uuid>,
-    after: Option<SandboxId>,
+    work: RepairWork<'_>,
 ) -> Result<PinRepair, sqlx::Error> {
     let Some(phase) = node
         .phase
@@ -318,7 +319,19 @@ async fn repair_v2_pins_once(
     if !locked_as_listed(&locked, node, phase, generation, reported_at) {
         return Ok(PinRepair::Moved);
     }
-    let candidates = pin_repair_candidates(&mut *tx, node.id, after, MAX_REPAIR_BATCH).await?;
+    let (candidates, keyset) = match work {
+        RepairWork::Target { after } => (
+            pin_repair_candidates(&mut *tx, node.id, after, MAX_REPAIR_BATCH).await?,
+            true,
+        ),
+        RepairWork::Ids(ids) => (
+            ids.iter()
+                .take(MAX_REPAIR_BATCH as usize)
+                .copied()
+                .collect(),
+            false,
+        ),
+    };
     let batch = repair_pins(
         &mut *tx,
         node.id,
@@ -333,8 +346,29 @@ async fn repair_v2_pins_once(
         released: batch.released,
         held: batch.held,
         last: candidates.last().copied(),
-        end: candidates.len() < MAX_REPAIR_BATCH as usize,
+        end: keyset && candidates.len() < MAX_REPAIR_BATCH as usize,
     }))
+}
+
+/// Up to `cap` ids of the `suspended` rows that name `node_id` by
+/// `active_node_id` alone, after `after`, by id, and whether more follow
+/// ([`pplx_space_sandbox_store::drain_terminate::pin_repair::active_only_candidates`]):
+/// a read in a short transaction of its own that takes no lock, outside the
+/// node's lock. It authorizes nothing: each id goes through a
+/// [`repair_v2_pins`] batch.
+pub(crate) async fn discover_v2_active_pins(
+    pool: &PgPool,
+    node_id: NodeId,
+    after: Option<SandboxId>,
+    cap: u32,
+) -> Result<ActivePins, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let found = active_only_candidates(&mut *tx, node_id, after, cap).await?;
+    tx.commit().await?;
+    Ok(ActivePins {
+        ids: found.ids,
+        overflow: found.overflow,
+    })
 }
 
 /// How many of the rows the pin repair held a refused fence names.
@@ -822,7 +856,7 @@ impl DrainV2Sink for V2Sink {
         generation: u64,
         reported_at: i64,
         listed: &HashMap<SandboxId, Uuid>,
-        after: Option<SandboxId>,
+        work: RepairWork<'_>,
     ) -> Result<PinRepair, String> {
         repair_v2_pins(
             &self.pool,
@@ -830,10 +864,21 @@ impl DrainV2Sink for V2Sink {
             generation_i64(generation)?,
             reported_at,
             listed,
-            after,
+            work,
         )
         .await
         .map_err(|error| error.to_string())
+    }
+
+    async fn discover_active_pins(
+        &self,
+        node_id: NodeId,
+        after: Option<SandboxId>,
+        cap: u32,
+    ) -> Result<ActivePins, String> {
+        discover_v2_active_pins(&self.pool, node_id, after, cap)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn fence(
