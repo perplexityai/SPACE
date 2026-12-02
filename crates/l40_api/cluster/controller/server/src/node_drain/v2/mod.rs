@@ -58,7 +58,8 @@
 //!    `Cancel` under the generation, every tick until the node answers it.
 //!    The node unseals and hands nothing back: a sandbox the drain suspended
 //!    stays suspended until a call wakes it, and a row a committed pin
-//!    repair batch released stays released: nothing rolls it back. Then
+//!    repair batch released stays released, its execution on the node
+//!    retired: nothing rolls either back. Then
 //!    lift the cordon, which `:undrain` leaves on a v2 node so nothing
 //!    places on a node still
 //!    sealed, and once it is lifted clear the engine, `drain_status` and

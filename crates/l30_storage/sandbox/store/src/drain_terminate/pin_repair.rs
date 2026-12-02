@@ -28,7 +28,8 @@
 //!    three pick the same full capture, none tied with another at its
 //!    timestamp, at a location that parses as a storage URI; for a row the
 //!    node listed evacuated, that capture is the one it listed. So the
-//!    release never rewinds what a wake restores;
+//!    release never rewinds the capture a wake selects (but see below for
+//!    the node's own copy);
 //! 4. retires each released row's active execution on the node's name (the
 //!    pod dies with the machine), and nothing else of it.
 //!
@@ -37,13 +38,25 @@
 //! empty batch, or one whose locks the caller couldn't get, never stands for
 //! "nothing names the node": only that check does.
 //!
-//! A released row keeps its lifecycle and is placed nowhere; its next wake
-//! restores it on any node. An undrain doesn't undo a release: once a batch
-//! has committed, an undrain before the fence (of a draining node, or of a
-//! terminating one after `:terminate`) leaves its rows released, and nothing
-//! rolls them back. Their state is in the catalog, and a wake places them
-//! anywhere. The repair writes no drain accounting: a pin it clears is not
-//! an evacuation.
+//! The drain alone does this: a draining node's clean report runs the repair
+//! before the node moves to `drained`, with no `:terminate`. A released row
+//! keeps its lifecycle and is placed nowhere. An undrain doesn't undo a
+//! release: once a batch has committed, an undrain before the fence (of a
+//! draining node, or of a terminating one after `:terminate`) leaves its
+//! rows released and their executions retired, and nothing rolls them back.
+//!
+//! The row's next wake restores the capture its selection picks from the
+//! catalog's storage URI on any node, not through a retired execution's
+//! placement. The retire keeps that execution's node name, though, so the
+//! wake still names the node as the restore's preferred source (a weighted
+//! scheduling preference, or, with the restore-source hard pin on, a
+//! required shortlist of the node and schedulable fallbacks). While the
+//! node is cordoned the pod lands elsewhere and stages the capture from the
+//! URI. If the node was undrained and the pod lands on it, sandbox-manager
+//! restores from the suspend snapshot files still in its cache when they
+//! are there, without staging the URI and without checking them against the
+//! selected capture; without them it stages the URI. The repair writes no
+//! drain accounting: a pin it clears is not an evacuation.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
