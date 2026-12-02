@@ -1159,7 +1159,8 @@ pub enum NodeAddressing {
 /// Static facts about the substrate. A new field states an infrastructure
 /// fact, never that a SPACE feature is off here: a missing feature is a gap
 /// row in the substrate's module doc, and an existing field that gates one is
-/// debt, not precedent (see this directory's `AGENTS.md`). Shared code reads
+/// debt, not precedent (see the substrate contract in
+/// `crates/l40_api/api/src/controllers/substrate/AGENTS.md`). Shared code reads
 /// these instead of matching on which substrate is active. Each substrate
 /// returns one of the constants below; behavior that needs the substrate to
 /// act stays a [`SubstrateAdapter`] method.
