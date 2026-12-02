@@ -21,10 +21,12 @@
 //!
 //! Locks, in order: the rollout row, for update, which checks, issuance,
 //! claims and renewals take before any other row, so they serialize with
-//! these changes; then resume's restarted items, in node order, or
-//! promotion's: the issued items and the canary node's assignment row, each
+//! these changes; then resume's restarted items, for update in node order,
+//! or promotion's issued items and the canary node's assignment row, each
 //! shared, in the order the check takes them. Report acceptance shares only
-//! the assignment lock, and requeues and redrives write only in-flight items.
+//! the assignment lock. Requeues, failures and redrives write items without
+//! the rollout row; a redrive's rows aren't locked in node order, so one that
+//! deadlocks with a resume fails one of the two, to be retried.
 
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};

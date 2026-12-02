@@ -249,7 +249,8 @@ pub(crate) enum Unasked {
 }
 
 /// Queue the wakeup and open the round, under [`lock_question`]'s locks,
-/// unless the lease lapsed or `deadline` from issuance passed meanwhile.
+/// unless the lease lapsed or `deadline` from the item's issuance stamp passed
+/// meanwhile.
 pub(crate) async fn ask(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target: &LeasedTarget,

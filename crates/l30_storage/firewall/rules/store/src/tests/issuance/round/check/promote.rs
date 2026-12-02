@@ -1,5 +1,5 @@
 //! An operator's pause, resume and promotion, against canaries the check
-//! proved done.
+//! proved done or left unproven.
 
 use pplx_space_accounts::UserId;
 
