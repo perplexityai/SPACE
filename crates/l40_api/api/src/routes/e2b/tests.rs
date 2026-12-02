@@ -625,6 +625,29 @@ async fn connect_suspend_race_fixture(
     }
     .create(pool)
     .await?;
+    track_execution(
+        pool,
+        sandbox_id,
+        1,
+        CONNECT_SUSPEND_RACE_POD_NAME,
+        (
+            Some(&format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid")),
+            Some("127.0.0.2"),
+        ),
+        Some(&format!("node-{worker}")),
+    )
+    .await?;
+    // Kubernetes scheduled the pod on the worker. As the pod-placement path
+    // does, the node is recorded on the execution (above) and then on the
+    // row, as its active and target node; the target is what a suspend's
+    // finalize keeps for the restore. The pod is placed before the suspend
+    // upload below begins.
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        worker,
+    )
+    .await?;
     // A suspend upload that began before the sandbox's latest lifecycle
     // change, and is still in flight.
     insert_suspend_snapshot(
@@ -638,18 +661,6 @@ async fn connect_suspend_race_fixture(
     .await?;
     start_sandbox(pool, sandbox_id, Some(worker)).await?;
     set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
-    track_execution(
-        pool,
-        sandbox_id,
-        1,
-        CONNECT_SUSPEND_RACE_POD_NAME,
-        (
-            Some(&format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid")),
-            Some("127.0.0.2"),
-        ),
-        None,
-    )
-    .await?;
     insert_connect_route_observed_state(pool, sandbox_id, worker, "paused").await?;
     let org = seed_organization(&app_state.pool).await?;
     let app = e2b_api_routes()

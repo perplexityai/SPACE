@@ -46,7 +46,11 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     insert_creating(&h.db.pool, SubstrateKind::Kubernetes).await?;
     // Suspended with no artifact marker: the newest ready snapshot with a
     // storage location decides (E0), not an older one, a newer one with no
-    // location, one still uploading, or a stale observation left behind.
+    // location, one still uploading, or a stale observation left behind. No
+    // writer leaves that newer location-less snapshot: a snapshot and its
+    // location are registered together, and the admin prune detaches only a
+    // snapshot older than the newest one that has a location. The cohort's
+    // ordering on the location still reads it.
     let suspended = create_started_sandbox(&h.db.pool, node).await?;
     publish_running(&h.db.pool, suspended, node, Some(metadata(Some(e1)))).await?;
     finalize_suspended(&h.db.pool, suspended).await?;

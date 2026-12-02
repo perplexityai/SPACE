@@ -269,16 +269,21 @@ async fn store_prunes_expired_deleted_sandbox_and_its_warm_pool_receipt() -> Tes
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
+    // Direct tombstones: only the Direct census prune writes `deleted`
+    // (`ingest::prune_census_absent_sandboxes`). A receipt is keyed by its
+    // reserved sandbox id alone, with no foreign key to `sandboxes`, and the
+    // prune retires the receipts of the ids it pruned whatever their
+    // substrate.
     let old_sandbox = seed_aged_sandbox(
         &db.pool,
-        SubstrateKind::Kubernetes,
+        SubstrateKind::Space,
         StoredSandboxLifecycle::Deleted.into(),
         8 * DAY,
     )
     .await?;
     let recent_sandbox = seed_aged_sandbox(
         &db.pool,
-        SubstrateKind::Kubernetes,
+        SubstrateKind::Space,
         StoredSandboxLifecycle::Deleted.into(),
         Duration::from_secs(60 * 60),
     )
@@ -546,6 +551,10 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
     };
     let node_id = NodeId::new();
     insert_deleted_node(&db.pool, node_id, SubstrateKind::Space).await?;
+    // No release's writer sets `node_direct.deleted_at`; only tests do. The
+    // prune's target-node pin
+    // (`direct::prune_expired_direct_node_tombstones`) still reads such a
+    // row, and no other test pins a tombstone by its target node.
     sqlx::query(sql!(
         "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
          VALUES ($1, '10.0.0.13:9802', NOW() - INTERVAL '8 days')"

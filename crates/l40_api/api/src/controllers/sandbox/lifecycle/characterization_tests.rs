@@ -311,13 +311,18 @@ async fn land_lifecycle(
 /// where that writer's own verb can't run here:
 ///
 /// * `failed` on Direct over a row that isn't transient: the
-///   transient-lifecycle sweeper fails only a transient row, and Direct has no
-///   node report that fails one;
+///   transient-lifecycle sweeper's command-ready reap fails a `started` row
+///   only while its `command_ready_pending` marker is set, which these rows
+///   don't carry, and nothing fails a Direct `paused`, `suspended` or
+///   `stopped` row. The landing stays because the stamps' in-flight guard
+///   and the wake's completion CAS handle a `failed` row;
 /// * `restoring` over rows its writers' guards refuse (a restore claim takes
 ///   only a `suspended` row);
 /// * `suspended` over `stopped`, which the suspend stamp refuses; on
 ///   Kubernetes a suspend's finalize writes `suspended`, and it needs a
-///   claimed running execution these landings don't have;
+///   claimed running execution these landings don't have. No Direct writer
+///   moves a `stopped` row to `suspended`; the landing stays because the
+///   start's stamp handles a `suspended` row;
 /// * `stopping`, which only older releases wrote;
 /// * the tombstone: on Direct the census prune writes it, but it also clears
 ///   the row's node columns, and an action that then re-reads the row finds
