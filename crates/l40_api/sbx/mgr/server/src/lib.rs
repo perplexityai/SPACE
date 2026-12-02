@@ -35,7 +35,6 @@ pub mod snapshot_upload;
 pub mod snapshot_upload_jobs;
 pub mod template_resolver;
 mod transfer_directory;
-mod vm_diagnostics;
 pub mod watchdog;
 
 pub use pplx_space_sbx_mgr_client::{
@@ -45,4 +44,5 @@ pub(crate) use pplx_space_sbx_mgr_store::auto_lifecycle_delete_receipts;
 pub(crate) use pplx_space_sbx_mgr_store::{
     auto_lifecycle, db, endpoint_proof, restore_operation, state,
 };
+use pplx_space_sbx_mgr_vm_diagnostics::vm_diagnostics;
 pub use run::{RunSbxMgrError, SERVICE_NAME, SbxMgrRunConfig, run};

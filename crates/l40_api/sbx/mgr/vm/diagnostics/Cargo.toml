@@ -1,0 +1,39 @@
+[package]
+name = "pplx-space-sbx-mgr-vm-diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Exposes `VmOutputReaders::is_attached` to sbx-mgr's tests. Unit tests in
+# this crate get it under `cfg(test)`; sbx-mgr enables this feature only as a
+# dev-dependency.
+test-support = []
+
+[dependencies]
+libc = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+# internal
+pplx-space-host-layout = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-observability = { workspace = true, default-features = false }
+pplx-space-spaced-guest-protocol = { workspace = true }
+
+[dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+pplx-space-observability = { workspace = true, features = ["test-capture"] }
+tempfile = { workspace = true }
+# `test-util` lets the poll tests pause the runtime's clock.
+tokio = { workspace = true, features = ["rt", "test-util"] }
+tracing-subscriber = { workspace = true }

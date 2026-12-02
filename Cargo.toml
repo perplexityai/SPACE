@@ -66,6 +66,7 @@ members = [
     "crates/l30_storage/sbx/mgr/migrations",
     "crates/l20_domain/sbx/mgr/protocol",
     "crates/l40_api/sbx/mgr/server",
+    "crates/l40_api/sbx/mgr/vm/diagnostics",
     "crates/l30_storage/sbx/mgr/store",
     "crates/l10_foundation/rustls/provider",
     "crates/l10_foundation/sql/codec",
@@ -657,6 +658,7 @@ pplx-space-snapshot-store = { path = "crates/l30_storage/snapshot/store" }
 pplx-space-sbx-mgr-migrations = { path = "crates/l30_storage/sbx/mgr/migrations" }
 pplx-space-sbx-mgr = { path = "crates/l40_api/sbx/mgr/server" }
 pplx-space-sbx-mgr-client = { path = "crates/l40_api/sbx/mgr/client" }
+pplx-space-sbx-mgr-vm-diagnostics = { path = "crates/l40_api/sbx/mgr/vm/diagnostics" }
 pplx-space-sbx-mgr-protocol = { path = "crates/l20_domain/sbx/mgr/protocol" }
 pplx-space-sbx-mgr-store = { path = "crates/l30_storage/sbx/mgr/store" }
 pplx-space-postgres-pool = { path = "crates/l30_storage/postgres/pool" }

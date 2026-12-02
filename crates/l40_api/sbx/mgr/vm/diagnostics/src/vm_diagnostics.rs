@@ -37,7 +37,7 @@ use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::AbortOnDropHandle;
 
-pub(crate) use guest::{RestoredGuests, forward_guest_diagnostics};
+pub use guest::{RestoredGuests, forward_guest_diagnostics};
 
 /// How often the logs are tailed and a closed metrics FIFO reopened. An attach
 /// also wakes the log poll, so a new sandbox's log is read without waiting.
@@ -45,7 +45,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The per-sandbox output readers: a metrics task per running Firecracker
 /// process, and one poll of all their logs.
-pub(crate) struct VmOutputReaders {
+pub struct VmOutputReaders {
     /// Logs created before this process started were already read by the
     /// previous sandbox-manager, so tailing them starts at their end.
     started_at: SystemTime,
@@ -58,6 +58,12 @@ pub(crate) struct VmOutputReaders {
     attached: Arc<Notify>,
     _log_poll: AbortOnDropHandle<()>,
     _cancel_on_drop: DropGuard,
+}
+
+impl std::fmt::Debug for VmOutputReaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmOutputReaders").finish_non_exhaustive()
+    }
 }
 
 struct Reader {
@@ -120,7 +126,7 @@ struct VmLog {
 }
 
 impl VmOutputReaders {
-    pub(crate) fn new(shutdown: CancellationToken) -> Self {
+    pub fn new(shutdown: CancellationToken) -> Self {
         let shutdown = shutdown.child_token();
         let readers = Arc::new(Mutex::new(HashMap::new()));
         let attached = Arc::new(Notify::new());
@@ -144,7 +150,7 @@ impl VmOutputReaders {
     /// restart or a restore) gets a fresh one, and its log is read without
     /// waiting for the next tick. A sandbox with no jail on this host has
     /// nothing to read.
-    pub(crate) async fn attach(&self, sandbox_id: &str, runtime_pid: Option<u32>) {
+    pub async fn attach(&self, sandbox_id: &str, runtime_pid: Option<u32>) {
         let Some(runtime_pid) = runtime_pid else {
             return;
         };
@@ -159,7 +165,7 @@ impl VmOutputReaders {
     }
 
     /// [`Self::attach`] for a jail that exists at `jail_root`.
-    pub(crate) fn attach_at(&self, sandbox_id: &str, runtime_pid: u32, jail_root: PathBuf) {
+    pub fn attach_at(&self, sandbox_id: &str, runtime_pid: u32, jail_root: PathBuf) {
         let mut readers = lock(&self.readers);
         if readers
             .get(sandbox_id)
@@ -200,12 +206,12 @@ impl VmOutputReaders {
         Arc::clone(&lock(&self.readers)[sandbox_id].log)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_attached(&self, sandbox_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_attached(&self, sandbox_id: &str) -> bool {
         lock(&self.readers).contains_key(sandbox_id)
     }
 
-    pub(crate) fn detach(&self, sandbox_id: &str) {
+    pub fn detach(&self, sandbox_id: &str) {
         lock(&self.readers).remove(sandbox_id);
     }
 
