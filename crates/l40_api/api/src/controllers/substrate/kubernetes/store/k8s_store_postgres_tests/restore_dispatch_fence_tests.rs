@@ -64,6 +64,60 @@ async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResul
     Ok(())
 }
 
+/// A re-drive that writes no fence takes the restore over once the owner's
+/// fence, restore lease and execution-age window have all lapsed, and the
+/// execution's pod then reports its UID and IP, a write that touches no
+/// fence and restarts the execution-age window. The owner's expired fence
+/// stays on the execution under `owner_token`, which the row no longer
+/// carries; this fails if it doesn't. Returns the re-drive's restore lease
+/// token.
+async fn unfenced_redrive_takes_over(
+    fixture: &PostgresStore,
+    sandbox_id: SandboxId,
+    owner_token: Uuid,
+) -> TestResult<Uuid> {
+    let pool = &fixture.pool;
+    expire_fence(pool, sandbox_id).await?;
+    expire_restore_lease(pool, sandbox_id).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET updated_at = NOW() - INTERVAL '301 seconds'
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    let token = user_redrive_restore_token(
+        fixture
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?,
+    );
+    let generation = active_generation(pool, sandbox_id).await?;
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        generation,
+        Some("unfenced-redrive-pod-uid"),
+        Some("10.80.0.21"),
+    )
+    .await?
+    {
+        return Err("the re-drive's pod metadata wrote no execution".into());
+    }
+    if !pplx_space_sandbox_store::restore_dispatch_fence::holds_fence(
+        pool,
+        sandbox_id,
+        generation,
+        owner_token,
+    )
+    .await?
+    {
+        return Err("the re-drive left no owner's fence on the execution".into());
+    }
+    Ok(token)
+}
+
 fn assert_in_flight(result: Result<RestoreClaim, SubstrateError>, why: &str) {
     match result {
         Err(SubstrateError::RestoreInFlight { .. }) => {}
@@ -222,18 +276,10 @@ pub(super) async fn a_restore_without_its_owners_fence_keeps_its_ownership_windo
                     .await?;
             }
             Unfenced::FenceOfAnotherToken => {
-                owner_claims_restore_and_execution(&fenced(fixture), &fixture.pool, sandbox_id)
-                    .await?;
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET restore_dispatch_fence_token = $2
-                      WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .bind(Uuid::now_v7())
-                .execute(&fixture.pool)
-                .await?;
-                expire_fence(&fixture.pool, sandbox_id).await?;
+                let owner_token =
+                    owner_claims_restore_and_execution(&fenced(fixture), &fixture.pool, sandbox_id)
+                        .await?;
+                unfenced_redrive_takes_over(fixture, sandbox_id, owner_token).await?;
             }
         }
         expire_restore_lease(&fixture.pool, sandbox_id).await?;
@@ -449,8 +495,8 @@ pub(super) async fn a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_
 #[derive(Debug, Clone, Copy)]
 enum RolledBack {
     /// The fence lapsed, a re-drive that writes no fence claimed the row and
-    /// woke the execution, and then the row went back to `suspended`: the
-    /// stale fence predates the row's last lifecycle change.
+    /// its pod reported its UID and IP, and then the row went back to
+    /// `suspended`: the stale fence predates the row's last lifecycle change.
     FenceOvertakenByAnotherClaim,
     /// The owner still renews the fence it holds.
     FenceStillRenewed,
@@ -480,39 +526,26 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
             owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
         match shape {
             RolledBack::FenceOvertakenByAnotherClaim => {
-                expire_fence(&fixture.pool, sandbox_id).await?;
-                expire_restore_lease(&fixture.pool, sandbox_id).await?;
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET updated_at = NOW() - INTERVAL '301 seconds'
-                      WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .execute(&fixture.pool)
+                let unfenced_token =
+                    unfenced_redrive_takes_over(fixture, sandbox_id, owner_token).await?;
+                // The re-drive rolls its claim back to `suspended`, which
+                // moves `lifecycle_changed_at` past the expired fence.
+                let mut revert = fixture.pool.begin().await?;
+                if !pplx_space_sandbox_store::restore_lease::lock_restore_claim(
+                    &mut *revert,
+                    sandbox_id,
+                    Some(unfenced_token),
+                )
+                .await?
+                {
+                    return Err("the re-drive's rollback found its claim gone".into());
+                }
+                pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+                    &mut *revert,
+                    sandbox_id,
+                )
                 .await?;
-                let unfenced_token = user_redrive_restore_token(
-                    fixture
-                        .store
-                        .begin_restore_lifecycle(sandbox_id, false)
-                        .await?,
-                );
-                // Its Wake lands on the execution, which writes no fence.
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET updated_at = NOW()
-                      WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .execute(&fixture.pool)
-                .await?;
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle = 'suspended'
-                      WHERE id = $1 AND restore_lease_token = $2"
-                ))
-                .bind(sandbox_id)
-                .bind(unfenced_token)
-                .execute(&fixture.pool)
-                .await?;
+                revert.commit().await?;
             }
             RolledBack::FenceStillRenewed => {
                 owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
@@ -562,14 +595,17 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
             (_, Err(SubstrateError::Conflict { .. })) => {}
             (_, other) => panic!("{shape:?}: expected the guards' Conflict, got {other:?}"),
         }
-        let (lifecycle, fenced): (String, bool) = sqlx::query_as(sql!(
-            "SELECT s.lifecycle, e.restore_dispatch_fence_token IS NOT NULL
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
-              WHERE s.id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&fixture.pool)
+        let lifecycle = pplx_space_sandbox_store::get(&fixture.pool, sandbox_id)
+            .await?
+            .ok_or("the refused sandbox row exists")?
+            .lifecycle;
+        let generation = active_generation(&fixture.pool, sandbox_id).await?;
+        let fenced = pplx_space_sandbox_store::restore_dispatch_fence::holds_fence(
+            &fixture.pool,
+            sandbox_id,
+            generation,
+            owner_token,
+        )
         .await?;
         assert_eq!(
             (lifecycle.as_str(), fenced),

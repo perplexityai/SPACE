@@ -119,7 +119,7 @@ impl Recovery {
 }
 
 /// The `sandboxes` columns either recovery writes.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RecoveredColumns {
     lifecycle: String,
     placement: String,
@@ -134,21 +134,26 @@ struct RecoveredColumns {
     command_ready_pending: bool,
 }
 
-async fn recovered_columns<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+async fn recovered_columns(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
     sandbox_id: SandboxId,
 ) -> TestResult<RecoveredColumns> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle, placement, placement_changed_at, active_node_id, target_node_id,
-                current_local_artifact_id, current_local_artifact_kind,
-                current_local_artifact_origin, restore_lease_token,
-                restore_lease_expires_at, command_ready_pending
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(executor)
-    .await?)
+    let row = pplx_space_sandbox_store::get(executor, sandbox_id)
+        .await?
+        .ok_or("the recovered sandbox row exists")?;
+    Ok(RecoveredColumns {
+        lifecycle: row.lifecycle,
+        placement: row.placement,
+        placement_changed_at: row.placement_changed_at,
+        active_node_id: row.active_node_id,
+        target_node_id: row.target_node_id,
+        current_local_artifact_id: row.current_local_artifact_id,
+        current_local_artifact_kind: row.current_local_artifact_kind,
+        current_local_artifact_origin: row.current_local_artifact_origin,
+        restore_lease_token: row.restore_lease_token,
+        restore_lease_expires_at: row.restore_lease_expires_at,
+        command_ready_pending: row.command_ready_pending,
+    })
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -189,25 +194,23 @@ async fn cleanup_recoveries_revert_only_their_stored_lifecycles() -> TestResult 
             // The trigger restamps `lifecycle_changed_at` on a lifecycle
             // change; put it back so the snapshot eligibility sees the age
             // the seeded shape had.
-            let changed_at: String = sqlx::query_scalar(sql!(
-                "SELECT lifecycle_changed_at::text FROM sandboxes WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one((&mut cleanup).into_sqlx())
-            .await?;
+            let changed_at = pplx_space_sandbox_store::get(&mut cleanup, sandbox_id)
+                .await?
+                .ok_or("the cleaned-up sandbox row exists")?
+                .lifecycle_changed_at;
             sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
                 .bind(sandbox_id)
                 .bind(stored)
                 .execute((&mut cleanup).into_sqlx())
                 .await?;
             sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle_changed_at = $2::timestamptz WHERE id = $1"
+                "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
             ))
             .bind(sandbox_id)
             .bind(changed_at)
             .execute((&mut cleanup).into_sqlx())
             .await?;
-            let before = recovered_columns((&mut cleanup).into_sqlx(), sandbox_id).await?;
+            let before = recovered_columns(&mut cleanup, sandbox_id).await?;
             // Both recoveries clear the clock the cleanup just bumped, so a
             // refusal of a row already `suspended` shows only here.
             assert!(
