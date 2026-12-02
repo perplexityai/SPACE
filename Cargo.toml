@@ -114,6 +114,7 @@ members = [
     "crates/l40_api/oci/guest/bundle",
     "crates/l10_foundation/object/store",
     "crates/l10_foundation/page/cache",
+    "crates/l10_foundation/content/hasher",
     "crates/l10_foundation/upload/writer",
     "crates/l10_foundation/postgres/contention",
     "crates/l20_domain/public/api",
@@ -517,6 +518,7 @@ pplx-space-net-common = { path = "crates/l20_domain/net/common" }
 pplx-space-transparent-proxy-socket = { path = "crates/l10_foundation/transparent/proxy/socket" }
 pplx-space-object-store = { path = "crates/l10_foundation/object/store" }
 pplx-space-page-cache = { path = "crates/l10_foundation/page/cache" }
+pplx-space-content-hasher = { path = "crates/l10_foundation/content/hasher" }
 pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
 pplx-space-public-api = { path = "crates/l20_domain/public/api" }

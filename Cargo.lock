@@ -5742,6 +5742,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-content-hasher"
+version = "0.8.2"
+dependencies = [
+ "blake3",
+ "pplx-space-content-digest",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "pplx-space-cpu-arch"
 version = "0.8.2"
 dependencies = [
@@ -9320,6 +9329,7 @@ dependencies = [
  "pplx-space-btrfs",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
+ "pplx-space-content-hasher",
  "pplx-space-cpu-arch",
  "pplx-space-db-test-fixtures",
  "pplx-space-env-vars",
