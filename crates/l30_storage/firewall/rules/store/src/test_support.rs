@@ -95,6 +95,39 @@ pub async fn make_checks_due(
     Ok(())
 }
 
+/// Lapse `node`'s lease in `rollout` on the database clock, as if its
+/// controller died.
+pub async fn lapse(
+    executor: impl Executor<'_>,
+    rollout: RolloutId,
+    node: NodeId,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET lease_expires_at = now() - interval '1 second'
+         WHERE rollout_id = $1 AND node_id = $2 AND phase = 'in_flight'"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Move `node`'s assignment one generation past what its item issued, as only
+/// a hand-written row does.
+pub async fn supersede(executor: impl Executor<'_>, node: NodeId) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_node_assignments
+         SET assignment_generation = assignment_generation + 1
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Lock `rollout`'s header in an open transaction, so claims queue behind it.
 pub async fn hold_header(db: &Db, rollout: RolloutId) -> Result<Tx<'static>, DbError> {
     let mut tx = db.begin().await?;

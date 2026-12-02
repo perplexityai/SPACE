@@ -508,8 +508,8 @@ pub async fn run_reconcilers(
                 shutdown_token.child_token(),
             )
         }),
-        // Firewall rules canary issuance. Off: nothing configures it yet.
-        tokio::spawn(crate::firewall_rules_issue::run(
+        // The firewall rules rollout controller. Off: nothing configures it yet.
+        tokio::spawn(crate::firewall_rules_rollout::run(
             None,
             pool.clone(),
             shutdown_token.child_token(),

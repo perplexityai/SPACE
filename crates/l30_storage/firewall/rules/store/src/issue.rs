@@ -28,7 +28,8 @@ use crate::{LeasedTarget, Requeue, Work, requeue, roll_back};
 /// transaction.
 pub trait Wakeup {
     /// Queue `node`'s wakeup on `tx`, the verb's open transaction, returning
-    /// how many nodes it queued.
+    /// how many nodes it woke: queued, or, for a wakeup that leaves a held
+    /// trigger as it is, held, to be asked once it clears.
     fn wake<C>(
         &mut self,
         tx: &mut C,

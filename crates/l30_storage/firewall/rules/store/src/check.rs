@@ -3,8 +3,10 @@
 //!
 //! Locks: the opener's ([`open_round`](crate::open_round)), then the wakeup's.
 //!
-//! Each round is charged at most once. A retry re-observes the node; it doesn't
-//! repair a mismatched slot.
+//! Each round is charged at most once while its node can be asked. Past the
+//! attempt deadline, a check whose node's trigger is held is charged on every
+//! lease without asking, so it fails at `max_attempts` even if the hold never
+//! clears. A retry re-observes the node; it doesn't repair a mismatched slot.
 //!
 //! Done is final for its assignment generation and manager epoch: promotion and
 //! completion trust it, and only an epoch change reopens it.
@@ -33,7 +35,8 @@ pub struct CheckPolicy {
     /// How long after asking, waiting or retrying the check is next due.
     pub revisit_in: Duration,
     /// Past this long after issuance, or the rollout's last resume, each
-    /// re-ask charges an attempt.
+    /// re-ask charges an attempt, and so does each lease that finds the node's
+    /// trigger held.
     pub attempt_deadline: Duration,
     /// Charged leases after which an unproven item fails; must match
     /// [`redrive_expired`](crate::redrive_expired)'s.
@@ -49,7 +52,8 @@ pub trait RecheckWakeup: Wakeup {
     /// Whether `node`'s trigger row, claimed or not, has `dead_at` set or
     /// `attempts` above 0, which queueing would revive or reset. Locks an
     /// existing row `FOR UPDATE` until `tx` ends, so the wakeup takes no
-    /// stronger lock.
+    /// stronger lock. A missing row locks nothing, so the wakeup must leave a
+    /// row created held meanwhile as it is.
     fn held<C>(
         &mut self,
         tx: &mut C,
@@ -75,6 +79,9 @@ pub enum Check {
         asked: PendingRound,
         attempts: u64,
     },
+    /// Past the attempt deadline with the node's trigger held: charged the
+    /// attempt without asking and ended the lease to retry.
+    Charged { unproven: Unproven, attempts: u64 },
     /// The item failed. No round was asked.
     Failed { unproven: Unproven, attempts: u64 },
     /// The item's check isn't due. Nothing changed.
@@ -91,7 +98,8 @@ pub enum Wait {
     /// The answer is settling, or its verdict is too early or old to count, and
     /// is too recent to ask again.
     Settling { round: u64 },
-    /// Asking would revive or reset the node's held wakeup.
+    /// Asking would revive or reset the node's held wakeup, and the attempt
+    /// deadline hasn't passed.
     WakeHeld,
 }
 
@@ -105,6 +113,9 @@ pub enum Unproven {
     /// The host names no directory only managed namespaces occupy, so no
     /// census completes until that changes.
     CensusUnowned { round: u64 },
+    /// Past the attempt deadline, the node's trigger was held, and no round
+    /// was asked about the assignment.
+    WakeHeld,
 }
 
 impl fmt::Display for Unproven {
@@ -118,6 +129,7 @@ impl fmt::Display for Unproven {
                 "no current proof by the attempt deadline; last round {round}"
             ),
             Self::CensusUnowned { round } => write!(f, "round {round} found the census unowned"),
+            Self::WakeHeld => f.write_str("the node's trigger stayed held, so it was never asked"),
         }
     }
 }
@@ -275,15 +287,6 @@ async fn check(
         return charge(tx, &judged, policy, Unproven::NoProof { round }, wakeup).await;
     }
     if wakeup.held(&mut **tx, target.node_id).await? {
-        // `held` may have waited past the deadline. Only the last attempt can
-        // fail without a wakeup.
-        if let Some(round) = again
-            && judged.attempts >= policy.max_attempts
-            && past_deadline(tx, target, policy).await?
-        {
-            let unproven = Unproven::NoProof { round };
-            return finish(tx, &judged, Outcome::Failed(unproven)).await;
-        }
         // A row with no round would refuse the next caller's epoch.
         if locked.created {
             sqlx::query(sql!(
@@ -292,6 +295,11 @@ async fn check(
             .bind(target.node_id)
             .execute(&mut **tx)
             .await?;
+        }
+        // `held` may have waited past the deadline.
+        if past_deadline(tx, target, policy).await? {
+            let unproven = again.map_or(Unproven::WakeHeld, |round| Unproven::NoProof { round });
+            return charge_unasked(tx, &judged, policy, unproven).await;
         }
         return wait(tx, target, policy, Wait::WakeHeld).await;
     }
@@ -362,8 +370,8 @@ struct Judged<'a> {
     attempts: u64,
 }
 
-/// Charge `unproven` once, with a new round, or fail the item once its
-/// attempts are spent.
+/// Charge `unproven`, with a new round unless the node's trigger is held, or
+/// fail the item once its attempts are spent.
 async fn charge(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     judged: &Judged<'_>,
@@ -375,9 +383,12 @@ async fn charge(
     if judged.attempts >= policy.max_attempts {
         return finish(tx, judged, Outcome::Failed(unproven)).await;
     }
-    // Without a new round, the next lease would charge the same evidence.
     if wakeup.held(&mut **tx, target.node_id).await? {
-        return wait(tx, target, policy, Wait::WakeHeld).await;
+        // Before the deadline, the next lease would charge the same evidence.
+        if !past_deadline(tx, target, policy).await? {
+            return wait(tx, target, policy, Wait::WakeHeld).await;
+        }
+        return charge_unasked(tx, judged, policy, unproven).await;
     }
     let generation = judged.locked.assignment_generation;
     // Charged, so past any deadline.
@@ -394,6 +405,30 @@ async fn charge(
         attempts: judged.attempts,
     };
     end_lease(tx, target, &retry, retried).await
+}
+
+/// Charge `unproven` without asking, as asking would revive or reset the
+/// node's held trigger, or fail the item once its attempts are spent.
+async fn charge_unasked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    judged: &Judged<'_>,
+    policy: &CheckPolicy,
+    unproven: Unproven,
+) -> Result<Check, sqlx::Error> {
+    if judged.attempts >= policy.max_attempts {
+        return finish(tx, judged, Outcome::Failed(unproven)).await;
+    }
+    // Unlike `finish`, not fenced by the stamp: the item lock keeps it as
+    // judged.
+    let retry = Requeue::Retry {
+        next_check_in: policy.revisit_in,
+        error: Some(unproven.to_string()),
+    };
+    let charged = Check::Charged {
+        unproven,
+        attempts: judged.attempts,
+    };
+    end_lease(tx, judged.target, &retry, charged).await
 }
 
 enum Outcome {

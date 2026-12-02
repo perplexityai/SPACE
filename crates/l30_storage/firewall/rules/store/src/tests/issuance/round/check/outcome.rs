@@ -322,10 +322,12 @@ async fn settled_answers_take_their_outcome() -> TestResult {
     Ok(())
 }
 
-/// Catches a charge that asks over a held trigger or without its new round.
-/// Also a retry or held wait that ends a lease lapsed before its write.
+/// Catches a charge that asks over a held trigger, or before the deadline is
+/// charged or without its new round. Also a retry or held wait that ends a
+/// lease lapsed before its write, and a held charge past the deadline left
+/// uncharged or asked.
 #[tokio::test(flavor = "current_thread")]
-async fn a_held_wakeup_never_charges() -> TestResult {
+async fn a_held_wakeup_charges_only_past_the_deadline() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -375,12 +377,108 @@ async fn a_held_wakeup_never_charges() -> TestResult {
         checked(&db.pool, &target).await?,
         Check::Waiting(Wait::WakeHeld)
     );
+    let left = (before.0.trigger, before.0.observation);
     let after = effects(&db.pool, rollout, node).await?;
-    assert_eq!(
-        (after.trigger, after.observation),
-        (before.0.trigger, before.0.observation)
-    );
+    assert_eq!((after.trigger, after.observation), left);
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+
+    // Past the deadline, every lease charges the same round, never asking.
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
+    let unproven = Unproven::RulesMismatch {
+        round: question.round,
+    };
+    for attempts in 1..=2 {
+        let target = due(&db.pool, rollout).await?;
+        assert_eq!(
+            checked(&db.pool, &target).await?,
+            Check::Charged { unproven, attempts }
+        );
+        let after = effects(&db.pool, rollout, node).await?;
+        assert_eq!((after.trigger, after.observation), left);
+        assert_eq!(
+            outcome_of(&db.pool, rollout, node).await?,
+            (
+                "pending".to_owned(),
+                attempts.cast_signed(),
+                Some(unproven.to_string()),
+                true
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Catches a check held past the deadline that waits uncharged, asks, keeps
+/// the observation row it created, or fails early, with another reason or
+/// unseen by the gate.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_never_asked_is_charged_past_the_deadline_until_it_fails() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (rollout, target, _) = issued_target(&db.pool, "rolling").await?;
+    let node = target.node_id;
+    assert!(requeue(&db.pool, &target, &RELEASE).await?);
+    enqueue_triggers(&db.pool, [node], ReconcileReason::NodeUpdated).await?;
+    sqlx::query(sql!(
+        "UPDATE node_reconcile_triggers
+         SET attempts = 3, last_error = 'unreachable',
+             next_attempt_at = now() + interval '30 seconds'
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
+    let untouched = || async {
+        let effects = effects(&db.pool, rollout, node).await?;
+        TestResult::Ok((effects.assignment, effects.trigger, effects.observation))
+    };
+    let before = untouched().await?;
+    assert!(before.1.is_some());
+    assert_eq!(before.2, None);
+    let never_asked = "the node's trigger stayed held, so it was never asked";
+
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Charged {
+            unproven: Unproven::WakeHeld,
+            attempts: 1
+        }
+    );
+    assert_eq!(untouched().await?, before);
+    assert_eq!(
+        outcome_of(&db.pool, rollout, node).await?,
+        ("pending".to_owned(), 1, Some(never_asked.to_owned()), true)
+    );
+
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET attempts = $2 WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind(MAX_ATTEMPTS.cast_signed() - 1)
+    .execute(&db.pool)
+    .await?;
+    let target = due(&db.pool, rollout).await?;
+    assert_eq!(
+        checked(&db.pool, &target).await?,
+        Check::Failed {
+            unproven: Unproven::WakeHeld,
+            attempts: MAX_ATTEMPTS
+        }
+    );
+    assert_eq!(untouched().await?, before);
+    assert_eq!(
+        outcome_of(&db.pool, rollout, node).await?,
+        (
+            "failed".to_owned(),
+            MAX_ATTEMPTS.cast_signed(),
+            Some(never_asked.to_owned()),
+            false
+        )
+    );
+    assert_eq!(failed_items(&db.pool, rollout).await?, 1);
     Ok(())
 }
 
