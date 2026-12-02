@@ -502,11 +502,14 @@ async fn native_create_lifecycle_precedence() -> TestDbResult<()> {
             crate::e2b::access_idle_policy(120, true, true),
         ),
     ] {
-        assert_eq!(
-            admitted_auto_lifecycle(&db.pool, key, request).await?,
-            expected,
-            "{key}"
-        );
+        let admitted = admitted_auto_lifecycle(&db.pool, key, request).await?;
+        assert_eq!(admitted, expected, "{key}");
+        if matches!(
+            key,
+            "no-default-omitted" | "no-default-null" | "missing-template"
+        ) {
+            assert_eq!(admitted.wake, Default::default(), "{key}");
+        }
     }
     Ok(())
 }
