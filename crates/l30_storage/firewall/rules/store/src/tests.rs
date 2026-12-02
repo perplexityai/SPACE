@@ -249,7 +249,7 @@ async fn before_an_assignment_commits_the_canary_may_move() -> TestResult {
 
     let first = lease(&db.pool, rollout, 10).await?;
     assert_eq!(nodes_of(&first), [a]);
-    // Redriven, so A keeps the attempt of a lease that issued nothing.
+    // Redriven, so A gets back the attempt of a lease that issued nothing.
     lapse(&db.pool, rollout, a).await?;
     redrive_expired(&db.pool, rollout, MAX_ATTEMPTS).await?;
     set_status(&db.pool, a, false, 60.0).await?;
@@ -343,9 +343,8 @@ async fn after_an_assignment_commits_only_the_issued_canary_is_leased() -> TestR
 
 /// Catches a check treated as due while unscheduled or early, which would
 /// poll a node in a loop or before its rules could have landed; a check
-/// lease that loses the stamp of what was issued; new work scanned ahead of
-/// due checks, which could crowd out proof of existing work; and a check
-/// lease that doesn't use up its slot.
+/// lease that loses the stamp of what was issued; and new work scanned ahead
+/// of due checks, which could crowd out proof of existing work.
 #[tokio::test(flavor = "current_thread")]
 async fn issued_targets_wait_for_their_scheduled_check() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -378,11 +377,13 @@ async fn issued_targets_wait_for_their_scheduled_check() -> TestResult {
     Ok(())
 }
 
-/// Catches a slot held by an issued node awaiting its check, which would
-/// stall the rollout on a node's proof; one revoked when the leased node goes
-/// offline; and one held by a lapsed lease, which no controller can use.
+/// Catches a slot freed before its target's check passes, offline or not,
+/// which lets an unproven revision spread as fast as leases turn over; one
+/// kept once it's done; one revoked when the leased node goes offline; and
+/// one held by a lapsed lease that issued nothing, which no controller can
+/// use.
 #[tokio::test(flavor = "current_thread")]
-async fn in_rolling_only_a_live_lease_holds_a_slot() -> TestResult {
+async fn in_rolling_a_target_holds_its_slot_until_its_check_passes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -397,9 +398,19 @@ async fn in_rolling_only_a_live_lease_holds_a_slot() -> TestResult {
     assert!(lease(&db.pool, rollout, 1).await?.is_empty());
     set_status(&db.pool, a, true, 60.0).await?;
 
-    // Released before A proves anything: A stays pending and stamped.
+    // Released before A proves anything: A keeps its slot until it's done.
     issue(&db.pool, rollout, a, 1, Some(3600.0)).await?;
     assert!(requeue(&db.pool, &first[0], &RELEASE).await?);
+    set_status(&db.pool, a, false, 60.0).await?;
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty());
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET phase = 'done', next_check_at = NULL
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(a)
+    .execute(&db.pool)
+    .await?;
     let released = row(&db.pool, rollout, a).await?;
     let second = lease(&db.pool, rollout, 1).await?;
     assert_eq!(nodes_of(&second), [b]);

@@ -116,7 +116,7 @@ async fn only_an_unissued_lapsed_claim_is_taken_back() -> TestResult {
 
     set_phase(&db.pool, rollout, "canary").await?;
     let successor = claim(&db.pool).await?.expect("the lapsed claim taken back");
-    assert_eq!((successor.node_id, successor.attempts), (stale.node_id, 2));
+    assert_eq!((successor.node_id, successor.attempts), (stale.node_id, 1));
     let held = lease_of(&db.pool, rollout, successor.node_id).await?;
     assert_eq!(held.1, Some(successor.lease_token));
     assert_eq!(

@@ -20,18 +20,19 @@
 //! item's lock from that check through its stamp; the claim's canary pin
 //! relies on that.
 //!
-//! In rolling, `active_limit` bounds the live leases, first assignments and
-//! checks alike, on the database clock. A released or lapsed lease frees its
-//! slot even if its node hasn't proved its assignment; that node still awaits
-//! its check. A node's reachability doesn't end a live lease's hold.
+//! `active_limit` bounds the live leases, on the database clock, and the
+//! targets holding a slot: a target holds one from its first lease until its
+//! check passes, issued and not done, reachable or not. A first assignment is
+//! leased only into a free slot, so no more than `active_limit` targets are
+//! ever unproven; a due check uses its own. Only a claim, under the header
+//! lock, takes a slot; rolling issuance shares that lock, so no claim sees a
+//! lease lapse that a committing stamp found live.
 //!
 //! A check lease spends an attempt, so repeated lapses can redrive an issued
 //! canary to failed, as [`fail_target`] can fail it. The pin then holds the
 //! rollout in canary, and with no failure budget it never pauses on its own.
 //!
-//! Rolling has no failure budget and no bound on nodes issued but not yet
-//! proven: once the canary proves, only lease turnover limits how fast an
-//! unproven revision spreads. The rolling driver's gate is a failure hold:
+//! Rolling has no failure budget. The rolling driver's gate is a failure hold:
 //! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
 //! node is issued and issued ones are still checked. The hold changes no
 //! phase; an operator decides what follows.
@@ -54,7 +55,7 @@ use crate::{ItemPhase, RolloutId, Scope, end_transaction, leased_item, rollout_p
 
 /// Firewall rollouts don't pause on failures, and the shared claim refuses
 /// once `failed >= failure_budget`, so the budget is one no count reaches.
-/// Nothing else bounds unproven nodes in rolling; see the module docs.
+/// Slots bound unproven nodes instead; see the module docs.
 pub(crate) const NO_FAILURE_BUDGET: u64 = u64::MAX;
 
 /// Key of the advisory lock that hands a node between rollouts. Frozen:
@@ -90,8 +91,10 @@ pub enum Work {
 
 /// Lease `rollout_id`'s saved targets for `lease` (clamped by
 /// [`clamp_lease`](crate::clamp_lease)) until `active_limit` of them hold
-/// live leases, from the first `scan_limit` eligible ones, due checks first,
-/// each group in node order. Commits before it returns.
+/// live leases, and first assignments only while fewer than `active_limit`
+/// hold a slot (see the module docs), from the first `scan_limit` eligible
+/// ones, due checks first, each group in node order. Commits before it
+/// returns.
 ///
 /// A target is eligible while its node is online (reachable, with a status
 /// snapshot that isn't stale) and, once issued, while its check is due. In
@@ -187,9 +190,9 @@ pub async fn rollout_has_failed(
 /// issued. No check is leased. Commits before it returns.
 ///
 /// First, in the same transaction once the header lock finds it in canary,
-/// its unissued targets whose leases lapsed go back to pending, keeping their
-/// attempts: their claimants died before issuing. An issued one may be a
-/// check's, so it's left alone.
+/// its unissued targets whose leases lapsed go back to pending, as
+/// [`redrive_expired`] returns them: their claimants died before issuing. An
+/// issued one may be a check's, so it's left alone.
 pub async fn lease_first_canary(
     conn: &mut PgConnection,
     lease: Duration,
@@ -293,7 +296,6 @@ impl ClaimStore for Claiming<'_> {
             Scope::FirstCanary => canary,
         });
         if canary == Some(true) && self.scope == Scope::FirstCanary {
-            // Never failed, which is the later driver's call; the attempts stay.
             redrive(&mut *self.tx, self.rollout_id, u64::MAX, Scope::FirstCanary).await?;
         }
         Ok(canary.map(|canary| {
@@ -371,24 +373,31 @@ impl ClaimStore for Claiming<'_> {
         &canary: &bool,
         scan_limit: u32,
     ) -> Result<Candidates<NodeId, ()>, sqlx::Error> {
-        // One statement, so the live leases and the pending items come from
-        // one snapshot; a lapsed lease stays in flight until redriven, but
-        // isn't counted. Due checks are scanned first; `OFFSET 0` keeps the
-        // planner from walking every snapshot in node order for them. The
-        // canary pin looks at every item before any filter: an issued canary
-        // that's offline or not due still holds it. It counts: as an EXISTS,
-        // the planner scans every rollout's items. `held` is excluded before
-        // the limits, so it can't fill the scan; under the exclusive handoff
-        // lock it can only shrink. A bound flag gates off the array a scope
-        // doesn't use, checked once before its scan.
-        let (in_flight, due, first) =
-            sqlx::query_as::<_, (i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(sql!(
-                "SELECT
+        // One statement, so the live leases, the slots and the pending items
+        // come from one snapshot, and both counts from one clock reading; a
+        // lapsed lease stays in flight until redriven, but isn't counted. Due
+        // checks are scanned first; `OFFSET 0` keeps the planner from walking
+        // every snapshot in node order for them. The canary pin looks at every
+        // item before any filter: an issued canary that's offline or not due
+        // still holds it. It counts: as an EXISTS, the planner scans every
+        // rollout's items. `held` is excluded before the limits, so it can't
+        // fill the scan; under the exclusive handoff lock it can only shrink.
+        // A bound flag gates off the array a scope doesn't use, checked once
+        // before its scan.
+        let (in_flight, slots, due, first) =
+            sqlx::query_as::<_, (i64, i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(sql!(
+                "WITH clock AS (SELECT clock_timestamp() AS reading)
+                 SELECT
                      (SELECT count(*)
                       FROM firewall_rules_rollout_items i
                       WHERE i.rollout_id = $1
                         AND i.phase = $2
-                        AND i.lease_expires_at > clock_timestamp()),
+                        AND i.lease_expires_at > clock.reading),
+                     (SELECT count(*)
+                      FROM firewall_rules_rollout_items i
+                      WHERE i.rollout_id = $1
+                        AND ((i.issued_at IS NOT NULL AND i.phase <> $9)
+                             OR (i.phase = $2 AND i.lease_expires_at > clock.reading))),
                      ARRAY(SELECT node_id
                            FROM (SELECT i.node_id
                                  FROM firewall_rules_rollout_items i
@@ -420,7 +429,8 @@ impl ClaimStore for Claiming<'_> {
                              AND nss.stale_after > clock_timestamp()
                              AND i.node_id <> ALL ($6)
                            ORDER BY i.node_id
-                           LIMIT $5)"
+                           LIMIT $5)
+                 FROM clock"
             ))
             .bind(self.rollout_id)
             .bind(ItemPhase::InFlight.as_str())
@@ -432,13 +442,22 @@ impl ClaimStore for Claiming<'_> {
             // first assignments for it to crowd out.
             .bind(self.scope != Scope::FirstCanary)
             .bind(self.scope != Scope::Checks)
+            .bind(ItemPhase::Done.as_str())
             .fetch_one(&mut *self.tx)
             .await?;
+        // Checks aren't capped by it: each one's item holds its slot already.
+        let free = self
+            .active_limit
+            .saturating_sub(u64::try_from(slots).unwrap_or(0));
         Ok(Candidates {
             in_flight: u64::try_from(in_flight).unwrap_or(0),
             pending: due
                 .into_iter()
-                .chain(first)
+                .chain(
+                    first
+                        .into_iter()
+                        .take(usize::try_from(free).unwrap_or(usize::MAX)),
+                )
                 .take(scan_limit as usize)
                 .map(|node| (NodeId::from_uuid(node), ()))
                 .collect(),
@@ -758,8 +777,11 @@ pub async fn fail_target(
 }
 
 /// Return `rollout_id`'s items whose leases lapsed on the database clock to
-/// pending, or fail those leased `max_attempts` times. Their old tokens no
-/// longer hold them. Issuance and scheduling are left as they are.
+/// pending, or fail issued ones leased `max_attempts` times. An unissued one
+/// gets its attempt back, as a release does: its claimant may never have
+/// started, as when a tick stops partway through its claim, and no node was
+/// assigned. Their old tokens no longer hold them. Issuance and scheduling
+/// are left as they are.
 pub async fn redrive_expired(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
@@ -777,7 +799,9 @@ async fn redrive(
 ) -> Result<RedriveReport, sqlx::Error> {
     let phases = sqlx::query_scalar::<_, String>(sql!(
         "UPDATE firewall_rules_rollout_items
-         SET phase = CASE WHEN attempts >= $2 THEN $3 ELSE $4 END,
+         SET phase = CASE WHEN issued_at IS NOT NULL AND attempts >= $2 THEN $3 ELSE $4 END,
+             attempts = CASE WHEN issued_at IS NULL THEN GREATEST(attempts - 1, 0)
+                             ELSE attempts END,
              last_error = $5,
              lease_token = NULL,
              lease_expires_at = NULL
