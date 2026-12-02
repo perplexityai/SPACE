@@ -559,8 +559,8 @@ pub async fn target_id(
     .await?)
 }
 
-/// The earliest queued or running `kind` operation on the sandbox
-/// `target_id` of `org_id`.
+/// The earliest queued or running unconditional `kind` operation on the sandbox
+/// `target_id` of `org_id`. An unconditional caller cannot join a guarded delete.
 pub async fn earliest_active_on_sandbox(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -575,6 +575,7 @@ pub async fn earliest_active_on_sandbox(
             AND target_type = 'sandbox'
             AND target_id = $2
             AND state IN ('queued', 'running')
+            AND NOT (payload_json ? 'delete_if_idle')
           ORDER BY requested_at, operation_id
           LIMIT 1"
     ))
@@ -648,7 +649,7 @@ pub async fn sandbox_creates_in_flight(
     .await?)
 }
 
-/// The earliest delete of `create_id`'s sandbox requested after it that is
+/// The earliest unconditional delete of `create_id`'s sandbox requested after it that is
 /// still queued or running, if `create_id` is a sandbox create.
 pub async fn superseding_delete(
     executor: impl Executor<'_>,
@@ -665,6 +666,7 @@ pub async fn superseding_delete(
            AND create_op.kind = $2
            AND create_op.target_type = $3
            AND delete_op.kind = $4
+           AND NOT (delete_op.payload_json ? 'delete_if_idle')
            AND delete_op.state IN ($5, $6)
            AND (delete_op.requested_at, delete_op.operation_id)
                > (create_op.requested_at, create_op.operation_id)

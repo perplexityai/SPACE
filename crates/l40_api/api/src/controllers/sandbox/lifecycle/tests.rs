@@ -5,7 +5,7 @@ use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 
 use pplx_space_db_test_fixtures::{
@@ -13,6 +13,17 @@ use pplx_space_db_test_fixtures::{
 };
 
 use super::*;
+use crate::public_operations::{
+    ApiProduct, ClaimedPublicOperation, CreateClaimedPublicOperationResult, CreatePublicOperation,
+    PublicOperationStore,
+};
+use crate::public_sandbox_operations::{
+    DeleteIfIdle, SandboxLifecycleOperationExecutor, SandboxLifecycleOperationPayload,
+};
+use pplx_space_public_api::{
+    OperationKind, OperationState, OperationTargetType, PublicErrorCode, PublicSandboxId,
+    SandboxLifecycleAction,
+};
 
 use pplx_space_test_env::TestResult;
 
@@ -515,10 +526,181 @@ async fn delete_fork_guard_persists_delete_intent_before_runtime_teardown() -> T
     )
     .await?;
 
-    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
 
     let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "deleting");
+    Ok(())
+}
+
+async fn queue_unguarded_lifecycle_operation(
+    pool: &PgPool,
+    id: SandboxId,
+    action: SandboxLifecycleAction,
+) -> TestResult {
+    let sandbox_id = PublicSandboxId::from(id);
+    PublicOperationStore::new(pool.clone())
+        .create_operation(CreatePublicOperation {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: ApiProduct::Native,
+            kind: action.operation_kind(),
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&sandbox_id.to_string()),
+            payload_json: SandboxLifecycleOperationPayload {
+                sandbox_id,
+                action,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: None,
+            }
+            .into_json(),
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn observe_guarded_delete(
+    pool: &PgPool,
+    managed_by: &str,
+    queued_wake: bool,
+) -> TestResult<(SandboxId, ClaimedPublicOperation)> {
+    let id = SandboxId::new();
+    insert_pooled_sandbox(pool, id, managed_by, None, None, Some(ActionStamp::Suspend)).await?;
+    let idle_since: time::OffsetDateTime = sqlx::query_scalar(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = '2025-01-01T00:00:00Z'
+         WHERE id = $1 RETURNING lifecycle_changed_at"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let sandbox_id = PublicSandboxId::from(id);
+    let store = PublicOperationStore::new(pool.clone());
+    if queued_wake {
+        queue_unguarded_lifecycle_operation(pool, id, SandboxLifecycleAction::Wake).await?;
+    }
+    let CreateClaimedPublicOperationResult::Claimed { operation, .. } = store
+        .create_claimed_operation(CreatePublicOperation {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: ApiProduct::Native,
+            kind: OperationKind::DeleteSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&sandbox_id.to_string()),
+            payload_json: SandboxLifecycleOperationPayload {
+                sandbox_id,
+                action: SandboxLifecycleAction::Delete,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: Some(DeleteIfIdle { idle_since }),
+            }
+            .into_json(),
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        panic!("expected a fresh delete claim");
+    };
+    Ok((id, operation))
+}
+
+#[tokio::test]
+async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
+    let fixture = pg_test_db_with_max_connections(3).await?;
+    let pool = &fixture.pool;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        pool.clone(),
+        SandboxController::new(crate::test_support::direct_substrate(pool)),
+    );
+    for (managed_by, change) in [
+        ("k8s", "re-suspended"),
+        ("k8s", "active execution"),
+        ("k8s", "queued wake"),
+        ("k8s", "queued delete"),
+        ("space", "direct"),
+    ] {
+        let (id, operation) =
+            observe_guarded_delete(pool, managed_by, change == "queued wake").await?;
+        let expected = match change {
+            "re-suspended" => {
+                assert!(
+                    stamp_action_lifecycle(
+                        pool,
+                        id,
+                        ActionStamp::Start(StartSubstrate::LeavesSuspended)
+                    )
+                    .await?
+                );
+                assert!(stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?);
+                "suspended"
+            }
+            "active execution" => {
+                let mut tx = Db::from(pool.clone()).begin().await?;
+                lock_delete_precondition(&mut tx, id)
+                    .await?
+                    .expect("sandbox");
+                let generation =
+                    sandbox_store::k8s_executions::claim::mint_generation(&mut tx, id).await?;
+                assert!(
+                    sandbox_store::k8s_executions::claim::insert_creating_claim(
+                        &mut tx,
+                        id,
+                        generation,
+                        "guarded-delete-active-pod",
+                        "space",
+                    )
+                    .await?
+                    .is_some()
+                );
+                tx.commit().await?;
+                "suspended"
+            }
+            "queued delete" => {
+                queue_unguarded_lifecycle_operation(pool, id, SandboxLifecycleAction::Delete)
+                    .await?;
+                begin_delete_against_active_fork(&Db::from(pool.clone()), id, None).await?;
+                "deleting"
+            }
+            _ => "suspended",
+        };
+        let result = executor.execute(&operation).await;
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::FailedPrecondition),
+            "{change}: {result:?}"
+        );
+        assert_eq!(lifecycle_of(pool, id).await?, expected, "{change}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_delete_continues_a_committed_mark_and_succeeds_when_missing() -> TestResult {
+    let fixture = pg_test_db_with_max_connections(3).await?;
+    let pool = &fixture.pool;
+    let (id, operation) = observe_guarded_delete(pool, "k8s", false).await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        pool.clone(),
+        SandboxController::new(crate::test_support::direct_substrate(pool)),
+    );
+    fail_finalize_with_contention(pool).await?;
+    let failed = executor.execute(&operation).await;
+    assert_ne!(failed.state, OperationState::Succeeded, "{failed:?}");
+    assert_eq!(lifecycle_of(pool, id).await?, "deleting");
+    sqlx::query(sql!(
+        "DROP TRIGGER fail_finalize_with_contention_for_test ON sandboxes"
+    ))
+    .execute(pool)
+    .await?;
+    queue_unguarded_lifecycle_operation(pool, id, SandboxLifecycleAction::Wake).await?;
+    for _ in 0..2 {
+        let result = executor.execute(&operation).await;
+        assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
+        assert!(sandbox_store::get(pool, id).await?.is_none());
+    }
     Ok(())
 }
 
@@ -528,7 +710,8 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
-    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    let previous =
+        begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
     restore_lifecycle_after_failed_delete(
         &Db::from(db.pool.clone()),
         sandbox_id,
@@ -547,7 +730,8 @@ async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
-    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    let previous =
+        begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
     restore_lifecycle_after_failed_finalize_delete(
         &Db::from(db.pool.clone()),
         sandbox_id,
@@ -579,7 +763,8 @@ async fn delete_fork_guard_allows_observed_only_cleanup_without_a_sandbox_row() 
     let db = pg_test_db_with_max_connections(3).await?;
 
     let previous =
-        begin_delete_against_active_fork(&Db::from(db.pool.clone()), SandboxId::new()).await?;
+        begin_delete_against_active_fork(&Db::from(db.pool.clone()), SandboxId::new(), None)
+            .await?;
 
     assert_eq!(previous, None);
     Ok(())
@@ -600,7 +785,7 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
     )
     .await?;
 
-    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
 
     let source_sandbox_id = sandbox_id;
     let request = crate::fork_operations::ForkRequest::from_wire(Some(300), Some(1))?;
@@ -884,7 +1069,7 @@ async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id)
+    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None)
         .await
         .expect_err("an injected lock timeout must fail the guard");
     assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -926,28 +1111,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
     )
     .await?;
 
-    sqlx::query(sql!(
-        "CREATE FUNCTION fail_finalize_with_contention_for_test()
-         RETURNS trigger
-         LANGUAGE plpgsql
-         AS $$
-         BEGIN
-             RAISE EXCEPTION USING
-                 ERRCODE = '55P03',
-                 MESSAGE = 'injected sustained finalize contention';
-         END;
-         $$"
-    ))
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "CREATE TRIGGER fail_finalize_with_contention_for_test
-         BEFORE DELETE ON sandboxes
-         FOR EACH ROW
-         EXECUTE FUNCTION fail_finalize_with_contention_for_test()"
-    ))
-    .execute(&db.pool)
-    .await?;
+    fail_finalize_with_contention(&db.pool).await?;
 
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
         .await?
@@ -981,6 +1145,32 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
         "the exhausted error must keep its contention identity so the public \
          and ECW translators do not re-label it as a fleet condition"
     );
+    Ok(())
+}
+
+async fn fail_finalize_with_contention(pool: &PgPool) -> TestResult {
+    sqlx::query(sql!(
+        "CREATE FUNCTION fail_finalize_with_contention_for_test()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         AS $$
+         BEGIN
+             RAISE EXCEPTION USING
+                 ERRCODE = '55P03',
+                 MESSAGE = 'injected sustained finalize contention';
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER fail_finalize_with_contention_for_test
+         BEFORE DELETE ON sandboxes
+         FOR EACH ROW
+         EXECUTE FUNCTION fail_finalize_with_contention_for_test()"
+    ))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1178,7 +1368,7 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
     let sandbox_id = SandboxId::new();
     seal_for_a_memory_drop(&db.pool, sandbox_id).await?;
 
-    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id)
+    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None)
         .await
         .expect_err("a sealed row refuses the delete");
     assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -1190,7 +1380,8 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
     assert_eq!(lifecycle, "suspended");
 
     pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
-    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    let previous =
+        begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
     assert_eq!(
         previous,
         Some(pplx_space_sandbox_model::SandboxLifecycle::Suspended)

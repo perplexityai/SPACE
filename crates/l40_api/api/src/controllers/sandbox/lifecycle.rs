@@ -1,3 +1,5 @@
+use axum::http::StatusCode;
+use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 #[cfg(test)]
@@ -29,10 +31,17 @@ use pplx_space_events::{
 use pplx_space_net_common::NetworkPolicyV1;
 #[cfg(test)]
 use pplx_space_node_model::NodeDrain;
-use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
+use pplx_space_public_api::{OperationId, OperationKind, PublicSandboxId};
+use pplx_space_public_operation_store::operations::{
+    earliest_active_on_sandbox, other_active_on_sandbox,
+};
 use pplx_space_sandbox_store as sandbox_store;
-use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+use pplx_space_sandbox_store::StoredSandboxLifecycle::Live;
+use pplx_space_sandbox_store::delete::{
+    has_active_execution, lock_delete_precondition, mark_deleting, restore_lifecycle_from_deleting,
+};
 use pplx_space_sandbox_store::fork_source_lifecycle::{
     active_fork_source_operation_exists, lock_fork_source_lifecycle,
 };
@@ -202,9 +211,16 @@ fn fork_in_progress_conflict() -> ControllerError {
     )
 }
 
+pub(crate) struct IdleDeleteGuard {
+    pub(crate) idle_since: time::OffsetDateTime,
+    pub(crate) org_id: OrgId,
+    pub(crate) operation_id: OperationId,
+}
+
 async fn begin_delete_against_active_fork(
     db: &Db,
     sandbox_id: SandboxId,
+    idle_guard: Option<IdleDeleteGuard>,
 ) -> Result<Option<pplx_space_sandbox_model::SandboxLifecycle>, ControllerError> {
     let mut guard = db.begin().await.map_err(|error| {
         // Classified like the advisory-lock acquisition on the next line,
@@ -230,23 +246,71 @@ async fn begin_delete_against_active_fork(
     if active_fork {
         return Err(fork_in_progress_conflict());
     }
-    let previous_lifecycle = sandbox_store::row_locks::lock_lifecycle(&mut guard, sandbox_id)
-        .await
-        .map_err(|error| {
-            db_contention_error(
-                "failed to read sandbox lifecycle before delete",
-                &error,
-            )
-        })?
-        .map(|lifecycle| {
-            lifecycle
-                .parse::<pplx_space_sandbox_model::SandboxLifecycle>()
-                .map_err(|error| {
+    let read_error =
+        |error| db_contention_error("failed to read sandbox lifecycle before delete", &error);
+    let previous_lifecycle = if let Some(IdleDeleteGuard {
+        idle_since,
+        org_id,
+        operation_id,
+    }) = idle_guard
+    {
+        let Some(row) = lock_delete_precondition(&mut guard, sandbox_id)
+            .await
+            .map_err(read_error)?
+        else {
+            return Ok(None);
+        };
+        match (row.managed_by, row.lifecycle) {
+            // An active unconditional delete can still restore its mark.
+            (SubstrateKind::Kubernetes, Live(SandboxLifecycle::Deleting))
+                if earliest_active_on_sandbox(
+                    &mut guard,
+                    org_id,
+                    OperationKind::DeleteSandbox,
+                    &PublicSandboxId::from(sandbox_id).to_string(),
+                )
+                .await
+                .map_err(read_error)?
+                .is_none() =>
+            {
+                return Ok(Some(SandboxLifecycle::Deleting));
+            }
+            (SubstrateKind::Kubernetes, Live(SandboxLifecycle::Suspended))
+                if row.lifecycle_changed_at == idle_since
+                    && !has_active_execution(&mut guard, sandbox_id)
+                        .await
+                        .map_err(read_error)?
+                    && !other_active_on_sandbox(
+                        &mut guard,
+                        org_id,
+                        &PublicSandboxId::from(sandbox_id).to_string(),
+                        &[],
+                        operation_id,
+                    )
+                    .await
+                    .map_err(read_error)? =>
+            {
+                Some(SandboxLifecycle::Suspended)
+            }
+            _ => {
+                return Err(ControllerError::new(
+                    StatusCode::PRECONDITION_FAILED,
+                    "sandbox no longer matches an eligible suspended observation",
+                ));
+            }
+        }
+    } else {
+        sandbox_store::row_locks::lock_lifecycle(&mut guard, sandbox_id)
+            .await
+            .map_err(read_error)?
+            .map(|lifecycle| {
+                lifecycle.parse::<SandboxLifecycle>().map_err(|error| {
                     tracing::error!(%sandbox_id, %error, "sandbox has invalid lifecycle before delete");
                     ControllerError::internal("sandbox has invalid lifecycle")
                 })
-        })
-        .transpose()?;
+            })
+            .transpose()?
+    };
     // Read under the row lock just taken, so a seal can't land in between. A
     // drop's seal lapses within a minute if its drop dies, so the caller can
     // retry rather than fail the delete.
@@ -936,6 +1000,17 @@ impl super::lifecycle_controller::LifecycleController {
         id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
+        self.delete_control_plane_with_guard(db, id, sandbox, None)
+            .await
+    }
+
+    pub(crate) async fn delete_control_plane_with_guard(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        sandbox: Option<&Sandbox>,
+        idle_guard: Option<IdleDeleteGuard>,
+    ) -> Result<(), ControllerError> {
         let event_sandbox_id = id;
         let delete_started = std::time::Instant::now();
         SandboxEvent::new(
@@ -1025,9 +1100,16 @@ impl super::lifecycle_controller::LifecycleController {
         // teardown, closing the precheck/remote-delete race.
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = "started", "sandbox delete phase started");
-        let delete_intent = begin_delete_against_active_fork(db, id).await;
+        let guarded = idle_guard.is_some();
+        let delete_intent = begin_delete_against_active_fork(db, id, idle_guard).await;
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = if delete_intent.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         let previous_lifecycle = delete_intent?;
+        if guarded && previous_lifecycle.is_none() {
+            return Ok(());
+        }
+        // A guarded mark is durable intent. Only legacy unconditional deletes
+        // restore their prior lifecycle after a post-mark failure.
+        let previous_lifecycle = previous_lifecycle.filter(|_| !guarded);
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "substrate_teardown", result = "started", "sandbox delete phase started");
         let delete_result = self.delete(db, id, sandbox).await;
@@ -1060,8 +1142,7 @@ impl super::lifecycle_controller::LifecycleController {
                 // Mid-upload suspend caught at the locked check
                 // (a `BeginArtifactBackup` arrived between our
                 // pre-flight and the finalize). The runtime is gone,
-                // but the prior lifecycle is restored so the user can
-                // retry DELETE after the upload finalizes.
+                // but the user can retry DELETE after the upload finalizes.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
                     tracing::info!(
                         sandbox_id = %id,
