@@ -37,7 +37,6 @@ prost-types = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-blake3 = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -58,6 +57,7 @@ pplx-space-template-cache-permissions = { workspace = true }
 pplx-space-file-io = { workspace = true, features = ["reflink"] }
 pplx-space-lru-reaper = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-content-hasher = { workspace = true }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 pplx-space-grpc-rate-limiter = { workspace = true }
@@ -91,6 +91,7 @@ pplx-space-unix-socket-bind = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
 
 [dev-dependencies]
+blake3 = { workspace = true }
 http-body-util = { workspace = true }
 pplx-space-internal-api-server = { workspace = true }
 prost = { workspace = true }
