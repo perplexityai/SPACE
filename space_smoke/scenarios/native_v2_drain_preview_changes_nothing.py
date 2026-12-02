@@ -9,6 +9,10 @@ import space_smoke as smoke
 from space_smoke.capabilities import StoppableLifecycleSandbox
 from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 
+# The restore-ownership TTL (300 s) a just-stopped sandbox's execution row
+# counts as a restore in flight for, with room for the stop itself.
+STOP_SETTLE_SECONDS = 420
+
 
 # The preview's plan, and that it seals, starts and writes nothing, are crate
 # tests (`service/drain_node/tests.rs`); the admin endpoint's answers are
@@ -21,7 +25,9 @@ from space_smoke.drain_v2 import PENDING_RUNNING_FIELD, WAIT_HOLD
 # the preview plan and the typed reasons. A v2 drain never moves a stopped
 # sandbox: the node lists it pending on work the drain doesn't drive, and
 # readiness names it a `stopped` reason. The stopped resident joins after the
-# clean check, which it would spoil. This run never drains; stopped sandbox
+# clean check, which it would spoil, and until its execution row ages out the
+# preview answers 409 `lifecycle_settling`, which the run waits out. This run
+# never drains; stopped sandbox
 # admission is covered by `native.v2_drain_refuses_stopped_sandboxes`.
 # Read typed readiness reasons, not pending display text. The run deletes
 # the planted row and directory.
@@ -105,9 +111,9 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
             return orphan in drain.pending_entries(report)
 
     with test.phase("preview: the quarantined sandbox pending, and what an evacuating drain would find"):
-        report: dict[str, Any] = {}
+        report = drain.settled_preview(timeout=STOP_SETTLE_SECONDS)
         deadline = time.monotonic() + 60
-        while not quarantined_pending(report := drain.preview()):
+        while not quarantined_pending(report):
             test.verify(
                 time.monotonic() < deadline,
                 "the preview never reported the quarantined sandbox pending",
@@ -115,6 +121,7 @@ def v2_drain_preview_changes_nothing(test: smoke.CommandSandboxFixture) -> None:
                 quarantined=orphan,
             )
             test.wait(5)
+            report = drain.preview()
         test.record("preview", report)
         codes = {reason.get("code") for reason in report.get("reasons", [])}
         test.verify(

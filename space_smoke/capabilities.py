@@ -2250,6 +2250,16 @@ class NodeCliOutcome:
     stderr: str
 
 
+class DrainPreviewRefused(RuntimeError):
+    """A drain preview the API answered with an error status: the status,
+    and the body's `reason` (None when it has none)."""
+
+    def __init__(self, status: int, reason: str | None, detail: str) -> None:
+        super().__init__(f"admin drain preview returned HTTP {status}: {detail}")
+        self.status = status
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class DrainV2Status:
     """`nodes.drain_engine` and `nodes.drain_status` of one node; `status` is the JSON object."""
@@ -2298,7 +2308,8 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
 
     def drain_v2_preview(self, node_id: str) -> dict[str, Any]:
         """`GET /nodes/{node_id}/drain-v2-preview`: what a v2 drain would find
-        on the node, which the node answers without changing anything."""
+        on the node, which the node answers without changing anything. An
+        error status raises `DrainPreviewRefused`."""
         ...
 
     def acquire_cold_create_setup(self) -> Callable[[], None]: ...

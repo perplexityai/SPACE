@@ -94,6 +94,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from space_smoke.capabilities import (
     CallAnswer,
     CommandSandbox,
+    DrainPreviewRefused,
     DrainV2Control,
     DrainV2Status,
     DurableLifecycleSandbox,
@@ -1537,6 +1538,29 @@ class DrainV2Assertions:
         """The pinned worker's v2 drain preview, through the admin API."""
 
         return self._control.drain_v2_preview(self.node_id)
+
+    def settled_preview(self, *, timeout: float) -> dict[str, Any]:
+        """`preview` once it answers 200, waiting out only a 409
+        `lifecycle_settling`: a just-stopped sandbox's execution row counts as
+        a restore in flight until the restore-ownership TTL ages it out.
+        Records how long the wait took."""
+
+        started = time.monotonic()
+        while True:
+            try:
+                report = self.preview()
+                break
+            except DrainPreviewRefused as refusal:
+                self._fixture.verify(
+                    refusal.status == 409
+                    and refusal.reason == "lifecycle_settling"
+                    and time.monotonic() - started < timeout,
+                    "the preview answered something other than a settling sandbox, or never settled",
+                    refusal=str(refusal)[:2000],
+                )
+                self._fixture.wait(10)
+        self._fixture.record("preview_settled_after_seconds", round(time.monotonic() - started))
+        return report
 
     @contextmanager
     def readiness_warm_slot(
