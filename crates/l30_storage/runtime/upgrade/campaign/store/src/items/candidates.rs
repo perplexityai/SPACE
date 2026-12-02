@@ -33,11 +33,13 @@ use super::{
 use crate::{CampaignId, CampaignKind, ItemPhase, SubjectKind};
 
 /// In-flight counts by node, the pending items to consider with their nodes,
-/// and the last pending `subject_id` scanned in ring order (if any).
+/// the last pending `subject_id` scanned in ring order (if any), and whether
+/// the scan examined a full `scan_limit` page.
 pub(super) type NodeCandidates = (
     Vec<(Option<NodeId>, i64)>,
     Vec<(Uuid, Option<NodeId>)>,
     Option<Uuid>,
+    bool,
 );
 
 pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| {
@@ -82,6 +84,12 @@ pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| 
          in_flight_cluster AS (
              SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight
          ),
+         first_window AS MATERIALIZED (
+             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight_cluster) < $5
+               AND i.campaign_id = $1 AND i.phase = $2
+             ORDER BY i.subject_id LIMIT $3
+         ),
          pages AS (
              SELECT 1 AS page_no, step.ready_ids, step.ready_nodes,
                     cardinality(step.ready_ids)::bigint AS total_ready, step.scanned, step.max_id
@@ -91,12 +99,7 @@ pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| 
                      COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
                      count(*)::bigint AS scanned,
                      (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM (
-                     SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-                     WHERE (SELECT total FROM in_flight_cluster) < $5
-                       AND i.campaign_id = $1 AND i.phase = $2
-                     ORDER BY i.subject_id LIMIT $3 OFFSET 0
-                 ) w
+                 FROM first_window w
                  LEFT JOIN LATERAL (
                      SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
                      FROM sandbox_observed_states o
@@ -288,12 +291,13 @@ pub(crate) static NODE_BOUND_ROLLING_AFTER: LazyLock<String> = LazyLock::new(|| 
              ORDER BY w.wrap_rank, w.subject_id LIMIT $3
          ),
          cursor_advance AS (
-             SELECT CASE
-                 WHEN ew.wrap_rank = 1 THEN ew.subject_id
-                 WHEN (SELECT scanned FROM forward_stats) < $3
-                 THEN '00000000-0000-0000-0000-000000000000'::uuid
-                 ELSE ew.subject_id
-             END AS next_cursor
+             SELECT (SELECT count(*)::bigint FROM examined_window) AS examined_count,
+                    CASE
+                        WHEN ew.wrap_rank = 1 THEN ew.subject_id
+                        WHEN (SELECT scanned FROM forward_stats) < $3
+                        THEN '00000000-0000-0000-0000-000000000000'::uuid
+                        ELSE ew.subject_id
+                    END AS next_cursor
              FROM examined_window ew
              ORDER BY ew.wrap_rank DESC, ew.subject_id DESC LIMIT 1
          )
@@ -301,7 +305,7 @@ pub(crate) static NODE_BOUND_ROLLING_AFTER: LazyLock<String> = LazyLock::new(|| 
          UNION ALL
          SELECT 1::int2 AS row_kind, node_id, NULL::bigint, subject_id FROM pending
          UNION ALL
-         SELECT 2::int2 AS row_kind, NULL::uuid, NULL::bigint, next_cursor FROM cursor_advance",
+         SELECT 2::int2 AS row_kind, NULL::uuid, examined_count, next_cursor FROM cursor_advance",
     ))
 });
 
@@ -429,7 +433,7 @@ static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
                    )
                    OR NOT EXISTS (
                        SELECT 1 FROM runtime_upgrade_items started
-                       WHERE started.campaign_id = $1 AND started.phase = $2
+                       WHERE started.campaign_id = $1 AND started.phase = 'pending' AND started.phase = $2
                          AND started.last_error IS NOT NULL
                          AND CASE
                              WHEN $9 THEN NOT starts_with(started.last_error, $10)
@@ -491,7 +495,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
          started_pending AS MATERIALIZED (
              SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
              WHERE (SELECT total FROM in_flight_cluster) < $5
-               AND i.campaign_id = $1 AND i.phase = $2 AND i.last_error IS NOT NULL
+               AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2 AND i.last_error IS NOT NULL
                AND CASE
                    WHEN $6 THEN NOT starts_with(i.last_error, $7)
                    ELSE NOT starts_with(i.last_error, $7)
@@ -538,6 +542,13 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
              WHERE obs.node_id IS NULL OR obs.node_ready
              ORDER BY sp.subject_id LIMIT $3
          ),
+         first_untouched AS MATERIALIZED (
+             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
+             WHERE NOT (SELECT yes FROM has_started)
+               AND (SELECT total FROM in_flight_cluster) < $5
+               AND i.campaign_id = $1 AND i.phase = $2
+             ORDER BY i.subject_id LIMIT $3
+         ),
          untouched_pages AS (
              SELECT 1 AS page_no, step.ready_ids, step.ready_nodes,
                     cardinality(step.ready_ids)::bigint AS total_ready, step.scanned, step.max_id
@@ -547,13 +558,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
                      COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
                      count(*)::bigint AS scanned,
                      (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM (
-                     SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-                     WHERE NOT (SELECT yes FROM has_started)
-                       AND (SELECT total FROM in_flight_cluster) < $5
-                       AND i.campaign_id = $1 AND i.phase = $2
-                     ORDER BY i.subject_id LIMIT $3 OFFSET 0
-                 ) w
+                 FROM first_untouched w
                  LEFT JOIN LATERAL (
                      SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
                      FROM sandbox_observed_states o
@@ -658,7 +663,7 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
          started_forward AS MATERIALIZED (
              SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
              WHERE (SELECT total FROM in_flight_cluster) < $5
-               AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > $8
+               AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2 AND i.subject_id > $8
                AND i.last_error IS NOT NULL
                AND CASE
                    WHEN $6 THEN NOT starts_with(i.last_error, $7)
@@ -670,7 +675,7 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
          started_wrap AS MATERIALIZED (
              SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
              WHERE (SELECT total FROM in_flight_cluster) < $5
-               AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id <= $8
+               AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2 AND i.subject_id <= $8
                AND i.last_error IS NOT NULL
                AND CASE
                    WHEN $6 THEN NOT starts_with(i.last_error, $7)
@@ -858,12 +863,13 @@ pub(super) async fn node_bound_candidates(
                 *id,
             )
         });
+        let full_page = scan_limit > 0 && pending.len() >= scan_limit as usize;
         let last_scanned = pending.last().map(|(_, id, _)| *id);
         let pending = pending
             .into_iter()
             .map(|(_, id, node_id)| (id, node_id))
             .collect();
-        return Ok((in_flight, pending, last_scanned));
+        return Ok((in_flight, pending, last_scanned, full_page));
     }
 
     if header.canary {
@@ -883,8 +889,8 @@ pub(super) async fn node_bound_candidates(
                 .fetch_all((&mut *tx).into_sqlx())
                 .await?;
             let (mut in_flight, mut pending) = (Vec::new(), Vec::new());
-            let (mut forward_scanned, mut max_forward, mut max_wrap) =
-                (None, None::<Uuid>, None::<Uuid>);
+            let (mut forward_scanned, mut untouched_count, mut max_forward, mut max_wrap) =
+                (None, 0_usize, None::<Uuid>, None::<Uuid>);
             for (row_kind, node_id, items, subject_id, aux) in rows {
                 match (row_kind, items, subject_id, aux) {
                     (0, Some(items), _, _) => in_flight.push((node_id, items)),
@@ -893,6 +899,7 @@ pub(super) async fn node_bound_candidates(
                     }
                     (2, scanned, Some(subject_id), Some(wrap_rank)) => {
                         forward_scanned = scanned;
+                        untouched_count += 1;
                         let slot = if wrap_rank == 1 {
                             &mut max_wrap
                         } else {
@@ -914,12 +921,14 @@ pub(super) async fn node_bound_candidates(
             });
             pending.sort_unstable_by_key(|(priority, id, _)| (*priority, *id <= cursor, *id));
             pending.truncate(scan_limit as usize);
+            let full_page =
+                scan_limit > 0 && untouched_count.max(pending.len()) >= scan_limit as usize;
             let last_scanned = cursor_advance.or_else(|| pending.last().map(|(_, id, _)| *id));
             let pending = pending
                 .into_iter()
                 .map(|(_, id, node_id)| (id, node_id))
                 .collect();
-            return Ok((in_flight, pending, last_scanned));
+            return Ok((in_flight, pending, last_scanned, full_page));
         }
 
         let q = bind_common_head!(
@@ -946,12 +955,13 @@ pub(super) async fn node_bound_candidates(
         }
         pending.sort_unstable_by_key(|(priority, id, _)| (*priority, *id));
         pending.truncate(scan_limit as usize);
+        let full_page = scan_limit > 0 && pending.len() >= scan_limit as usize;
         let last_scanned = pending.last().map(|(_, id, _)| *id);
         let pending = pending
             .into_iter()
             .map(|(_, id, node_id)| (id, node_id))
             .collect();
-        return Ok((in_flight, pending, last_scanned));
+        return Ok((in_flight, pending, last_scanned, full_page));
     }
 
     if let Some(cursor) = after {
@@ -967,18 +977,23 @@ pub(super) async fn node_bound_candidates(
         let rows = bind_bypass_tail!(q, header, running, terminal)
             .fetch_all((&mut *tx).into_sqlx())
             .await?;
-        let (mut in_flight, mut pending, mut cursor_advance) = (Vec::new(), Vec::new(), None);
+        let (mut in_flight, mut pending, mut cursor_advance, mut examined) =
+            (Vec::new(), Vec::new(), None, 0_u64);
         for (row_kind, node_id, items, subject_id) in rows {
             match (row_kind, items, subject_id) {
                 (0, Some(items), _) => in_flight.push((node_id, items)),
                 (1, None, Some(subject_id)) => pending.push((subject_id, node_id)),
-                (2, None, Some(next_cursor)) => cursor_advance = Some(next_cursor),
+                (2, items, Some(next_cursor)) => {
+                    examined = items.and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+                    cursor_advance = Some(next_cursor);
+                }
                 _ => {}
             }
         }
         pending.sort_unstable_by_key(|(id, _)| (*id <= cursor, *id));
+        let full_page = scan_limit > 0 && examined >= u64::from(scan_limit);
         let last_scanned = cursor_advance.or_else(|| pending.last().map(|(id, _)| *id));
-        return Ok((in_flight, pending, last_scanned));
+        return Ok((in_flight, pending, last_scanned, full_page));
     }
 
     type Row = (Option<NodeId>, Option<i64>, Option<Uuid>);
@@ -1002,6 +1017,7 @@ pub(super) async fn node_bound_candidates(
     }
     pending.sort_unstable_by_key(|(id, _)| *id);
     pending.truncate(scan_limit as usize);
+    let full_page = scan_limit > 0 && pending.len() >= scan_limit as usize;
     let last_scanned = pending.last().map(|(id, _)| *id);
-    Ok((in_flight, pending, last_scanned))
+    Ok((in_flight, pending, last_scanned, full_page))
 }

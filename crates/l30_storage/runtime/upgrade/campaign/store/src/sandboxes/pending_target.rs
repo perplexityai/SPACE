@@ -78,7 +78,7 @@ struct StartedPendingTargetRow {
 // caps the `(campaign_id, phase, subject_id)` index walk to `$19` rows before
 // running per-item joins and lateral snapshot probes, while `window_summary`
 // still returns `(gate_open, probed_count, last_probed)` when zero rows match.
-static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
     let published = publish_carries_execution("o");
     let published_row = publish_carries_execution("o_row");
     let disk_published = publish_carries_execution("disk");

@@ -196,27 +196,37 @@ async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> Te
     reset_all(pool, s_cid).await?;
     assert_eq!(sel_ids(&db, s_cid, &[s[0]], 1).await?, [s[0]]);
     let mut none_cur = None;
-    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await?.is_empty() && none_cur.is_none());
-    assert_eq!(
-        (after_ids(&db, s_cid, &mut none_cur, 3).await?, none_cur),
-        (vec![s[3]], None)
-    );
+    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await?.is_empty() && none_cur == Some(s[2]));
+    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await? == [s[3]] && none_cur == Some(s[3]));
     reset_all(pool, s_cid).await?;
     let mut live = None;
-    let first = lease_items_after(&db, s_cid, &mut live, LEASE, 1).await?;
-    assert_eq!((first[0].subject_id, live), (s[0], Some(s[0])));
-    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[0]));
-    assert_eq!(
-        (after_ids(&db, s_cid, &mut live, 3).await?, live),
-        (vec![s[3]], Some(s[0]))
+    let first = lease_items_after(&db, s_cid, &mut live, LEASE, 2).await?;
+    assert_eq!((first.len(), first[0].subject_id), (1, s[0]));
+    assert!(live == Some(s[0]) && after_ids(&db, s_cid, &mut live, 2).await?.is_empty());
+    assert_eq!(live, Some(s[2]));
+    let b_lease = lease_items_after(&db, s_cid, &mut live, LEASE, 2).await?;
+    assert_eq!((b_lease.len(), b_lease[0].subject_id), (1, s[3]));
+    assert!(live == Some(s[3]) && after_ids(&db, s_cid, &mut live, 2).await?.is_empty());
+    assert!(live == Some(s[3]) && finish_item(pool, &first[0], &ItemOutcome::Done).await?);
+    let a1_lease = lease_items_after(&db, s_cid, &mut live, LEASE, 2).await?;
+    assert_eq!((a1_lease.len(), a1_lease[0].subject_id), (1, s[1]));
+    assert!(live == Some(s[1]) && finish_item(pool, &a1_lease[0], &ItemOutcome::Done).await?);
+    let a2_lease = lease_items_after(&db, s_cid, &mut live, LEASE, 2).await?;
+    assert_eq!((a2_lease.len(), a2_lease[0].subject_id), (1, s[2]));
+    assert!(live == Some(s[2]) && finish_item(pool, &b_lease[0], &ItemOutcome::Done).await?);
+    set_mark(pool, (s_cid, s[1]), (0, None)).await?;
+    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[2]));
+    let (nc, m_cid) = (
+        node(pool).await?,
+        seed_cmp(pool, (7, 8, 1, 2), Fr, Rolling).await?,
     );
-    assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[0]));
-    assert!(after_ids(&db, s_cid, &mut none_cur, 2).await?.is_empty() && none_cur.is_none());
-    assert!(finish_item(pool, &first[0], &ItemOutcome::Done).await?);
-    assert_eq!(
-        (after_ids(&db, s_cid, &mut live, 1).await?, live),
-        (vec![s[1]], Some(s[1]))
-    );
+    let m = sorted_sbx(pool, &[na, na, nb, nc].map(|n| (n, 7, Stopped))).await?;
+    insert_pending(&db, m_cid, SubjectKind::Sandbox, &m, 4).await?;
+    let mut m_cur = Some(sel_ids(&db, m_cid, &[m[0]], 1).await?[0]);
+    let mb = lease_items_after(&db, m_cid, &mut m_cur, LEASE, 2).await?;
+    let rel = ItemOutcome::Release(ItemError::new("x"));
+    assert!(m_cur == Some(m[2]) && finish_item(pool, &mb[0], &rel).await?);
+    assert_eq!(after_ids(&db, m_cid, &mut m_cur, 2).await?, [m[3]]);
 
     for (cid, ids) in [(tpl_cid, &t[..]), (s_cid, &s[..])] {
         reset_all(pool, cid).await?;
