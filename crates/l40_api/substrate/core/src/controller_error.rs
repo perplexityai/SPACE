@@ -471,7 +471,7 @@ impl ControllerError {
 
 /// A database error pplx-space-api's and this crate's shared classification
 /// helpers accept:
-/// `db_contention_error`, [`crate::substrate_db_error`] and
+/// [`db_contention_error`], [`crate::substrate_db_error`] and
 /// [`crate::DbContext`], `routes::public::error`'s `lock_contention_error`
 /// and `database_error`, and `routes::admin::support`'s
 /// `contention_disposition`.
