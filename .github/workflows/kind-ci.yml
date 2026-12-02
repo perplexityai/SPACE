@@ -336,10 +336,6 @@ jobs:
     # must not skip the shards.
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && inputs.substrate != 'direct' }}
     name: Kind / Firecracker smoke (${{ matrix.shard }}/14)
-    permissions:
-      actions: read
-      contents: read
-      packages: read
     strategy:
       fail-fast: false
       # Fourteen shards, balanced across both API surfaces together by
