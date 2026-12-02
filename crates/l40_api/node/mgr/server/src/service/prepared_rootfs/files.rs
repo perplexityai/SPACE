@@ -8,6 +8,7 @@ use std::path::Path;
 use nix::fcntl::{OFlag, openat, renameat};
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use pplx_space_atomic_file::{self as atomic_file, Durability, WriteOptions};
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -98,24 +99,23 @@ pub(super) fn read_marker(directory: &File, name: &str) -> io::Result<Option<Str
 }
 
 pub(super) fn write_marker(directory: &File, name: &str, size: u32) -> io::Result<()> {
-    let temporary_name = format!(".{name}.{}.tmp", uuid::Uuid::now_v7());
-    let mut file = File::from(openat(
+    use atomic_file::AtomicWriteError as Failed;
+    let prefix = format!(".{name}.");
+    atomic_file::write_at_with(
         directory,
-        temporary_name.as_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o644),
-    )?);
-    let result = (|| {
-        write!(file, "{size}")?;
-        file.sync_all()?;
-        rename(directory, &temporary_name, name)
-    })();
-    if result.is_err()
-        && let Err(error) = remove(directory, temporary_name.as_ref())
-    {
-        tracing::warn!(%error, "cannot remove temporary prepared rootfs marker");
-    }
-    result
+        name.as_ref(),
+        WriteOptions::unique(&prefix, ".tmp").mode(0o644),
+        Durability::Durable,
+        |mut file| write!(file, "{size}"),
+    )
+    .map(drop)
+    .map_err(|failure| match failure {
+        Failed::CreateTemporary(error) | Failed::Rename(error) => error.into(),
+        Failed::Write(error) | Failed::SyncFile(error) | Failed::SyncDirectory(error) => error,
+        refused @ (Failed::InvalidTemporaryName | Failed::InvalidName) => {
+            io::Error::new(io::ErrorKind::InvalidInput, refused.to_string())
+        }
+    })
 }
 
 pub(super) fn rename(directory: &File, from: &str, to: &str) -> io::Result<()> {
