@@ -53,8 +53,8 @@ pub fn acquired(identity: &str) {
 /// resignation, whatever the reason — a holder that cannot confirm its lease
 /// must stop acting even when the cause is one a standby would shrug off.
 ///
-/// `reason` is the failure category (see `LeaseFailure` in the
-/// cluster-controller's leader-election store): a bounded set, safe as a tag.
+/// `reason` is the failure category (see `LeaseFailure` in
+/// `pplx_space_kube_leader_election`): a bounded set, safe as a tag.
 pub fn renew_failed(reason: &'static str) {
     counter(
         "cluster_controller.leader_election.renew_failed",

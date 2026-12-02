@@ -1,4 +1,4 @@
-//! Lease persistence for the cluster-controller leader election, backed by a
+//! Lease persistence for the leader election, backed by a
 //! native Kubernetes `coordination.k8s.io/v1` `Lease` object.
 //!
 //! Acquisition, renewal, and takeover follow `client-go`'s `LeaseLock`
@@ -17,7 +17,7 @@
 //!   a `409 Conflict`, which we map to "not the leader".
 //!
 //! This is cooperative coordination, not a fencing/consensus guarantee (see the
-//! module docs in `mod.rs`).
+//! crate docs).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ pub enum LeaseError {
 /// The distinction that matters is whether restarting the process could plausibly
 /// help. The liveness budget exists to restart a replica whose own client is
 /// wedged; spending it on a failure a restart cannot fix trades a NotReady pod
-/// for a NotReady pod that also re-LISTs every Node on a cycle.
+/// for a NotReady pod that also re-lists everything it watches on a cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseFailure {
     /// The apiserver was not reached at all, or the call outran its timeout: a
@@ -60,8 +60,8 @@ pub enum LeaseFailure {
     /// bytes move, and a fresh client reproduces them exactly.
     Unreachable,
     /// The apiserver answered, and answered that it is shedding load — 429, or
-    /// 5xx. Restarting makes that worse, because the replacement re-LISTs every
-    /// Node against the same overloaded control plane, so this does not spend the
+    /// 5xx. Restarting makes that worse, because the replacement re-lists everything
+    /// it watches against the same overloaded control plane, so this does not spend the
     /// budget.
     Overloaded,
     /// The apiserver answered definitively and will answer the same way to the
@@ -201,8 +201,7 @@ impl LeaseError {
 /// Kubernetes apiserver; the production impl is [`KubeLeaseStore`].
 ///
 /// Methods return `impl Future + Send` (rather than `async fn`) so the futures
-/// are spawnable from the renewal task, matching the reconciler sink traits in
-/// this crate.
+/// are spawnable from the renewal task.
 pub trait LeaseStore {
     /// Acquire the lease if it is free/expired, or renew it if we already hold
     /// it. Returns `Ok(true)` iff we now hold a valid lease that expires `ttl`

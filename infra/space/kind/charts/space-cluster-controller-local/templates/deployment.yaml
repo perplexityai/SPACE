@@ -192,7 +192,7 @@ spec:
             # substrate: with it off every replica would run the reconcilers.
             # In a pod the controller contends for the Lease on either
             # substrate (LeaderElectionConfig::election in
-            # crates/l40_api/cluster/controller/server/src/leader_election).
+            # crates/l10_foundation/kube/leader/election).
             - name: SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED
               value: "true"
             # Namespace of the coordination.k8s.io Lease used for leader

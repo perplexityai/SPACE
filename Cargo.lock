@@ -5492,6 +5492,7 @@ dependencies = [
  "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
  "pplx-space-kube-client",
+ "pplx-space-kube-leader-election",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
@@ -6736,6 +6737,22 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pplx-space-kube-leader-election"
+version = "0.8.2"
+dependencies = [
+ "k8s-openapi",
+ "kube",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
+ "pplx-space-test-env",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

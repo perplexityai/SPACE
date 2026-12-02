@@ -166,7 +166,7 @@ pub async fn run(
     // process outside a pod runs the reconcilers unconditionally, which
     // assumes it is the only instance; likewise the kill-switch (which then
     // assumes a single replica).
-    let le_config = leader_election::LeaderElectionConfig::from_env();
+    let le_config = leader_election::config_from_env();
     // Bound out here, not inside the branch that creates it: the readiness
     // marker's writer task lives only as long as a handle does, and a
     // branch-scoped binding would stop it the moment the branch ended.
@@ -174,7 +174,8 @@ pub async fn run(
     // immediately.
     let mut _readiness = None;
     let authority: leader_election::ReconcilerAuthority<leader_election::KubeLeaseStore> =
-        match le_config.election(
+        match leader_election::election_for(
+            &le_config,
             leader_election::ProcessHost::from_env(),
             substrate.capabilities(),
         ) {
@@ -205,9 +206,14 @@ pub async fn run(
                 // is the gap this closes. The error log that precedes it already
                 // carries the identity, the measured window and the budget, so
                 // this only has to be the exit.
-                match leader_election::campaign(store, le_config, shutdown_token.clone())
-                    .await
-                    .resolve()
+                match leader_election::campaign(
+                    store,
+                    le_config,
+                    std::sync::Arc::new(leader_election::ControllerElectionMetrics),
+                    shutdown_token.clone(),
+                )
+                .await
+                .resolve()
                 {
                     leader_election::CampaignAction::ExitZero => {
                         tracing::info!(

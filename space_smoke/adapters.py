@@ -958,7 +958,7 @@ SELECT id FROM snapshots
 
 KIND_CONTROLLER_SELECTOR = "app.kubernetes.io/name=space-cluster-controller"
 # The cluster-controller's leadership Lease, container and readiness marker
-# (crates/l40_api/cluster/controller/server/src/leader_election/mod.rs and the
+# (crates/l40_api/cluster/controller/server/src/leader_election.rs and the
 # space-cluster-controller-local chart).
 CONTROLLER_LEASE_NAME = "cluster-controller"
 CONTROLLER_CONTAINER = "cluster-controller"
@@ -969,7 +969,7 @@ LEADER_ELECTION_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED"
 LEADER_ELECTION_FALSE_VALUES = frozenset({"0", "false", "False", "FALSE"})
 # The liveness-budget and lease-TTL test hooks the brownout scenario scopes to
 # its own run (LEASE_FAILURE_GRACE_TEST_ENV and LEASE_TTL_TEST_ENV in
-# leader_election/mod.rs), the two controller env keys the leader-election
+# leader_election.rs), the two controller env keys the leader-election
 # operations write, always together. Inert unless the `test-hooks` feature is
 # compiled in.
 LIVENESS_BUDGET_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_FAILURE_GRACE_SECS"

@@ -1,7 +1,7 @@
-//! Tests for the cluster-controller leader election.
+//! Tests for the leader election.
 //!
 //! The `Lease` takeover decision (`takeable`) is unit-tested in
-//! [`super::store`]. This module exercises the substrate-agnostic election loop
+//! [`super::store`]. This module exercises the election loop
 //! and renewal/resignation wiring against an in-memory [`FakeStore`], so it runs
 //! everywhere with no apiserver.
 
@@ -14,66 +14,72 @@ mod fixtures;
 
 use fixtures::{
     FakeStore, InjectedFailure, assert_budget_near, assert_still_standing_by, budgeted_config,
-    expect_lease_unreachable, marker_path, test_config, wait_for_marker,
+    expect_lease_unreachable, marker_path, observer, test_config, wait_for_marker,
 };
 
 use super::{Campaign, LeaderElectionConfig};
 
+/// A reconciler drain window of the size the renew-deadline margin is meant to
+/// cover: callers assert theirs stays under `RENEW_DEADLINE_MARGIN`.
+const DRAIN_WINDOW: Duration = Duration::from_secs(10);
+
 /// A replica contends for the lease only while the kill-switch leaves election
 /// on, and then when the process runs in a Kubernetes pod (where an apiserver
-/// can host the `Lease` and a Deployment may run several replicas) or its
-/// substrate drives the Kubernetes API (whose client reaches the `Lease` from
-/// anywhere, beside any in-cluster replicas). So a Direct controller in a pod
-/// contends like a Kubernetes one, a Kubernetes-substrate controller contends
-/// wherever it runs, and only an off-cluster Direct controller (a systemd host)
-/// runs the reconcilers without election.
+/// can host the `Lease` and a Deployment may run several replicas) or it
+/// drives the Kubernetes API (whose client reaches the `Lease` from
+/// anywhere, beside any in-cluster replicas). So a process in a pod that does
+/// not drive the API contends like one that does, a process that drives the
+/// API contends wherever it runs, and only an off-cluster process that does
+/// not drive it (a systemd host) runs the reconcilers without election.
 #[test]
-fn contention_follows_the_process_host_the_substrate_and_the_kill_switch() {
-    use pplx_space_api::controllers::substrate::SubstrateCapabilities;
-
+fn contention_follows_the_process_host_the_api_use_and_the_kill_switch() {
     use super::{Election, ElectionSkip, ProcessHost};
 
-    const DIRECT: (&str, SubstrateCapabilities) = ("direct", SubstrateCapabilities::DIRECT);
-    const KUBERNETES: (&str, SubstrateCapabilities) =
-        ("kubernetes", SubstrateCapabilities::KUBERNETES);
+    const WITHOUT_API: (&str, bool) = ("no Kubernetes API", false);
+    const WITH_API: (&str, bool) = ("the Kubernetes API", true);
 
-    for (enabled, host, (substrate, capabilities), expected) in [
-        (true, ProcessHost::Kubernetes, DIRECT, Election::Contend),
-        (true, ProcessHost::Kubernetes, KUBERNETES, Election::Contend),
+    for (enabled, host, (api_use, drives_kubernetes_api), expected) in [
+        (
+            true,
+            ProcessHost::Kubernetes,
+            WITHOUT_API,
+            Election::Contend,
+        ),
+        (true, ProcessHost::Kubernetes, WITH_API, Election::Contend),
         (
             true,
             ProcessHost::OutsideKubernetes,
-            DIRECT,
+            WITHOUT_API,
             Election::Skip(ElectionSkip::OutsideKubernetes),
         ),
         (
             true,
             ProcessHost::OutsideKubernetes,
-            KUBERNETES,
+            WITH_API,
             Election::Contend,
         ),
         (
             false,
             ProcessHost::Kubernetes,
-            DIRECT,
+            WITHOUT_API,
             Election::Skip(ElectionSkip::Disabled),
         ),
         (
             false,
             ProcessHost::Kubernetes,
-            KUBERNETES,
+            WITH_API,
             Election::Skip(ElectionSkip::Disabled),
         ),
         (
             false,
             ProcessHost::OutsideKubernetes,
-            DIRECT,
+            WITHOUT_API,
             Election::Skip(ElectionSkip::Disabled),
         ),
         (
             false,
             ProcessHost::OutsideKubernetes,
-            KUBERNETES,
+            WITH_API,
             Election::Skip(ElectionSkip::Disabled),
         ),
     ] {
@@ -82,9 +88,9 @@ fn contention_follows_the_process_host_the_substrate_and_the_kill_switch() {
             ..test_config("replica-a")
         };
         assert_eq!(
-            config.election(host, capabilities),
+            config.election(host, drives_kubernetes_api),
             expected,
-            "election enabled: {enabled}, host: {host:?}, {substrate} substrate"
+            "election enabled: {enabled}, host: {host:?}, drives {api_use}"
         );
     }
 }
@@ -124,8 +130,13 @@ async fn campaign_elects_and_resign_releases() {
     let store = std::sync::Arc::new(FakeStore::default());
     let shutdown = CancellationToken::new();
 
-    let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), test_config("me"), shutdown.clone()).await
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        shutdown.clone(),
+    )
+    .await
     else {
         panic!("must be elected when the lease is free");
     };
@@ -150,13 +161,18 @@ async fn campaign_elects_and_resign_releases() {
 /// task. Otherwise the lease stays held by a process running no reconcilers:
 /// every standby gets a valid denial, reports Ready and resets its liveness
 /// budget, so there is no reconciler anywhere and nothing observes it — every
-/// call succeeds. `main` is correct today, but `result?` sits one line below the
-/// `relinquish` call, so the guard fails closed rather than relying on that.
+/// call succeeds. A caller's early `?` return just before the `relinquish`
+/// call would do exactly that, so the guard fails closed rather than relying on the caller.
 #[tokio::test]
 async fn dropping_leadership_stops_renewing() {
     let store = std::sync::Arc::new(FakeStore::default());
-    let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), test_config("me"), CancellationToken::new()).await
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        CancellationToken::new(),
+    )
+    .await
     else {
         panic!("a free lease must be won");
     };
@@ -192,13 +208,18 @@ async fn dropping_leadership_stops_renewing() {
 /// Releasing after an unclean drain is the dangerous direction: it makes the
 /// lease immediately acquirable while a wedged tick of ours may still be
 /// detached and running, so a standby starts its reconciler set alongside it.
-/// The two paths differ only in that one line of `main`, which has no tests, so
-/// the choice is pinned here.
+/// The two paths differ only in one line of the caller, which is rarely under
+/// test, so the choice is pinned here.
 #[tokio::test]
 async fn relinquish_releases_only_after_a_clean_drain() {
     let store = std::sync::Arc::new(FakeStore::default());
-    let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), test_config("me"), CancellationToken::new()).await
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        CancellationToken::new(),
+    )
+    .await
     else {
         panic!("a free lease must be won");
     };
@@ -208,8 +229,13 @@ async fn relinquish_releases_only_after_a_clean_drain() {
         "a clean drain must release the lease so a standby takes over at once"
     );
 
-    let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), test_config("me"), CancellationToken::new()).await
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        CancellationToken::new(),
+    )
+    .await
     else {
         panic!("the released lease must be winnable again");
     };
@@ -229,8 +255,13 @@ async fn leadership_token_cancels_when_lease_stolen() {
     let store = std::sync::Arc::new(FakeStore::default());
     let shutdown = CancellationToken::new();
 
-    let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), test_config("me"), shutdown.clone()).await
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        shutdown.clone(),
+    )
+    .await
     else {
         panic!("must be elected when the lease is free");
     };
@@ -256,7 +287,7 @@ async fn campaign_shutdown_before_elected() {
     let shutdown = CancellationToken::new();
     shutdown.cancel();
 
-    match super::campaign(store.clone(), test_config("me"), shutdown).await {
+    match super::campaign(store.clone(), test_config("me"), observer(), shutdown).await {
         Campaign::ShutdownBeforeElected => {}
         Campaign::Elected(_) => panic!("must not acquire a lease held by a peer"),
         Campaign::LeaseUnreachable => panic!("the lease was reachable and the peer answered"),
@@ -288,7 +319,8 @@ async fn leadership_resigns_when_renewal_errors_past_ttl() {
     config.renew_deadline = Duration::from_millis(150);
     config.renew_interval = Duration::from_millis(50);
 
-    let Campaign::Elected(leadership) = super::campaign(store.clone(), config, shutdown).await
+    let Campaign::Elected(leadership) =
+        super::campaign(store.clone(), config, observer(), shutdown).await
     else {
         panic!("must be elected when the lease is free");
     };
@@ -328,7 +360,8 @@ async fn a_resigning_holder_stops_reporting_ready() {
     config.renew_deadline = Duration::from_millis(150);
     config.renew_interval = Duration::from_millis(20);
 
-    let Campaign::Elected(leadership) = super::campaign(store.clone(), config, shutdown).await
+    let Campaign::Elected(leadership) =
+        super::campaign(store.clone(), config, observer(), shutdown).await
     else {
         panic!("must be elected when the lease is free");
     };
@@ -361,7 +394,8 @@ async fn leadership_resigns_when_renewal_hangs_past_ttl() {
     config.renew_deadline = Duration::from_millis(150);
     config.renew_interval = Duration::from_millis(50);
 
-    let Campaign::Elected(leadership) = super::campaign(store.clone(), config, shutdown).await
+    let Campaign::Elected(leadership) =
+        super::campaign(store.clone(), config, observer(), shutdown).await
     else {
         panic!("must be elected when the lease is free");
     };
@@ -395,7 +429,7 @@ fn derive_timings_preserves_ordering_and_margin() {
     assert!(t.renew_deadline < t.lease_ttl, "{t:?}");
     // The safety invariant: the margin between "stop acting" and "lease
     // expires" must cover the reconciler drain window.
-    // Absolute, not `lease_ttl - renew_deadline > SHUTDOWN_DRAIN_TIMEOUT`: that
+    // Absolute, not `lease_ttl - renew_deadline > DRAIN_WINDOW`: that
     // form reduces to `RENEW_DEADLINE_MARGIN - DRAIN > 0`, i.e. `2 > 0`, and so
     // passes for any margin of the form `DRAIN + k`. Verified — shrinking the
     // buffer to 1s kept the whole suite green.
@@ -443,7 +477,7 @@ async fn a_slow_readiness_write_cannot_land_after_a_newer_clear() {
     let (tx, rx) = tokio::sync::watch::channel(None);
 
     let recorder = applied.clone();
-    let task = tokio::spawn(crate::leader_election::marker_loop(rx, move |healthy| {
+    let task = tokio::spawn(crate::marker_loop(rx, move |healthy| {
         let recorder = recorder.clone();
         async move {
             // Long enough that the next desired state arrives mid-flight.
@@ -475,7 +509,7 @@ async fn a_slow_readiness_write_cannot_land_after_a_newer_clear() {
 async fn the_marker_settles_on_the_newest_requested_state() {
     let path = marker_path("ordering");
     let _ = std::fs::remove_file(&path);
-    let marker = crate::leader_election::ReadinessMarker::spawn(Some(path.clone()));
+    let marker = crate::ReadinessMarker::spawn(Some(path.clone()), "test-lease");
 
     marker.set(true);
     wait_for_marker(&path, true).await;
@@ -492,7 +526,7 @@ async fn the_marker_settles_on_the_newest_requested_state() {
 }
 
 /// The readiness marker follows recent lease contact: written after a successful
-/// call, cleared after a failed one. That is what makes the chart's
+/// call, cleared after a failed one. That is what makes a Deployment's
 /// `maxUnavailable: 0` sound — a replacement that can't reach the lease never
 /// goes Ready, so a rollout won't tear down a working pod for one that can't take
 /// over.
@@ -512,9 +546,10 @@ async fn readiness_marker_tracks_lease_contact() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(crate::leader_election::campaign(
+    let campaign = tokio::spawn(crate::campaign(
         store.clone(),
         config,
+        observer(),
         shutdown.clone(),
     ));
 
@@ -544,11 +579,7 @@ async fn a_failed_call_clears_a_marker_this_process_never_wrote() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(crate::leader_election::campaign(
-        store,
-        config,
-        shutdown.clone(),
-    ));
+    let campaign = tokio::spawn(crate::campaign(store, config, observer(), shutdown.clone()));
 
     wait_for_marker(&path, false).await;
 
@@ -570,9 +601,10 @@ async fn readiness_marker_recovers_after_the_lease_comes_back() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(crate::leader_election::campaign(
+    let campaign = tokio::spawn(crate::campaign(
         store.clone(),
         config,
+        observer(),
         shutdown.clone(),
     ));
 
@@ -600,9 +632,10 @@ async fn readiness_marker_recovers_from_a_single_failed_call() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(crate::leader_election::campaign(
+    let campaign = tokio::spawn(crate::campaign(
         store.clone(),
         config,
+        observer(),
         shutdown.clone(),
     ));
 
@@ -632,11 +665,7 @@ async fn readiness_marker_is_restored_while_the_lease_stays_reachable() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(crate::leader_election::campaign(
-        store,
-        config,
-        shutdown.clone(),
-    ));
+    let campaign = tokio::spawn(crate::campaign(store, config, observer(), shutdown.clone()));
 
     wait_for_marker(&path, true).await;
     std::fs::remove_file(&path).expect("marker was written");
@@ -663,7 +692,7 @@ async fn readiness_marker_follows_the_leaders_renewals() {
     config.renew_interval = Duration::from_secs(16);
 
     let Campaign::Elected(leadership) =
-        crate::leader_election::campaign(store.clone(), config, CancellationToken::new()).await
+        crate::campaign(store.clone(), config, observer(), CancellationToken::new()).await
     else {
         panic!("a free lease must be won");
     };
@@ -689,7 +718,8 @@ async fn readiness_marker_follows_the_leaders_renewals() {
 }
 
 /// Winning the lease reports Ready, and `signal_ready` does so for the
-/// non-election paths (kill-switch, or a Direct process outside a pod) where
+/// non-election paths (kill-switch, or a process outside a pod that does not
+/// drive the Kubernetes API) where
 /// the process runs the reconcilers unconditionally.
 #[tokio::test(start_paused = true)]
 async fn readiness_marker_written_for_leader_and_for_the_non_election_path() {
@@ -700,7 +730,7 @@ async fn readiness_marker_written_for_leader_and_for_the_non_election_path() {
     config.readiness_file = Some(path.clone());
 
     let Campaign::Elected(leadership) =
-        crate::leader_election::campaign(store, config, CancellationToken::new()).await
+        crate::campaign(store, config, observer(), CancellationToken::new()).await
     else {
         panic!("a free lease must be won");
     };
@@ -713,7 +743,7 @@ async fn readiness_marker_written_for_leader_and_for_the_non_election_path() {
     let mut config = budgeted_config("me", Duration::from_secs(600));
     config.readiness_file = Some(path.clone());
     // Held so the writer task outlives the assertion.
-    let _marker = crate::leader_election::signal_ready(&config);
+    let _marker = crate::signal_ready(&config);
     wait_for_marker(&path, true).await;
     let _ = std::fs::remove_file(&path);
 }
@@ -737,7 +767,7 @@ async fn readiness_marker_written_for_leader_and_for_the_non_election_path() {
 /// * renewals then start failing, so the deadline is what resigns the holder.
 ///
 /// The lease stamped during the 24s renewal can expire as early as 24+60 = 84s,
-/// and the reconcilers get up to `SHUTDOWN_DRAIN_TIMEOUT` after the token is
+/// and the reconcilers get up to `DRAIN_WINDOW` after the token is
 /// cancelled — so resigning any later than 74s eats into the drain window that
 /// keeps the old holder's last tick from overlapping the new one's first.
 #[tokio::test(start_paused = true)]
@@ -752,7 +782,7 @@ async fn renew_deadline_is_anchored_before_the_call_not_after_it() {
 
     let start = tokio::time::Instant::now();
     let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), config, CancellationToken::new()).await
+        super::campaign(store.clone(), config, observer(), CancellationToken::new()).await
     else {
         panic!("a free lease must be won");
     };
@@ -776,8 +806,7 @@ async fn renew_deadline_is_anchored_before_the_call_not_after_it() {
     let resigned_at = start.elapsed();
 
     let last_confirmed_renewal = Duration::from_secs(24);
-    let must_resign_by = last_confirmed_renewal + Duration::from_secs(60)
-        - crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT;
+    let must_resign_by = last_confirmed_renewal + Duration::from_secs(60) - DRAIN_WINDOW;
     assert!(
         resigned_at <= must_resign_by,
         "the holder resigned at {resigned_at:?}, past the {must_resign_by:?} that leaves a full \
@@ -799,11 +828,11 @@ async fn renew_deadline_is_anchored_before_the_call_not_after_it() {
     leadership.abandon().await;
 }
 
-/// The outcome-to-action mapping, which `main` only carries out. The one that
+/// The outcome-to-action mapping, which the caller only carries out. The one that
 /// matters is `LeaseUnreachable -> ExitNonZero`: routing it to a clean exit, or
 /// onto the run-unconditionally path, type-checks and reads plausibly, and the
 /// second would run the full singleton reconciler set concurrently with the real
-/// leader. `main` itself has no tests, so this is where that decision is pinned.
+/// leader. The caller's entry point is rarely under test, so this is where that decision is pinned.
 #[tokio::test(start_paused = true)]
 async fn campaign_outcomes_resolve_to_the_right_process_action() {
     use super::CampaignAction;
@@ -827,6 +856,7 @@ async fn campaign_outcomes_resolve_to_the_right_process_action() {
     let elected = super::campaign(
         store,
         budgeted_config("me", Duration::from_secs(600)),
+        observer(),
         CancellationToken::new(),
     )
     .await;
@@ -848,6 +878,7 @@ async fn reconciler_authority_routes_the_token_by_who_holds_the_lease() {
     let Campaign::Elected(leadership) = super::campaign(
         store,
         budgeted_config("me", Duration::from_secs(600)),
+        observer(),
         shutdown.clone(),
     )
     .await
@@ -905,6 +936,7 @@ async fn leadership_token_is_cancelled_by_process_shutdown() {
     let Campaign::Elected(leadership) = super::campaign(
         store,
         budgeted_config("me", Duration::from_secs(600)),
+        observer(),
         shutdown.clone(),
     )
     .await
@@ -934,7 +966,7 @@ async fn leadership_token_is_cancelled_by_process_shutdown() {
 /// so both arms answer at the same instant. Here the cadence (20s) deliberately
 /// straddles the deadline (48s) — ticks at 20, 40, 60 — so the outer arm resigns
 /// at 48s and its absence would resign at 60s. At 60s the reconcilers then drain
-/// for up to `SHUTDOWN_DRAIN_TIMEOUT`, finishing at 70s, past the 60s at which
+/// for up to `DRAIN_WINDOW`, finishing at 70s, past the 60s at which
 /// the lease can expire and a standby may start its own ticks.
 #[tokio::test(start_paused = true)]
 async fn the_outer_deadline_arm_bounds_overshoot_between_ticks() {
@@ -947,7 +979,7 @@ async fn the_outer_deadline_arm_bounds_overshoot_between_ticks() {
 
     let start = tokio::time::Instant::now();
     let Campaign::Elected(leadership) =
-        crate::leader_election::campaign(store.clone(), config, CancellationToken::new()).await
+        crate::campaign(store.clone(), config, observer(), CancellationToken::new()).await
     else {
         panic!("a free lease must be won");
     };
@@ -963,7 +995,7 @@ async fn the_outer_deadline_arm_bounds_overshoot_between_ticks() {
     let resigned_at = start.elapsed();
 
     assert!(
-        resigned_at + crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT <= Duration::from_secs(60),
+        resigned_at + DRAIN_WINDOW <= Duration::from_secs(60),
         "the holder resigned at {resigned_at:?}, leaving less than the drain window inside the \
          lease — its reconcilers would still be finishing when a standby may start its own"
     );
@@ -993,7 +1025,7 @@ async fn the_acquire_deadline_is_anchored_before_the_call_too() {
 
     let start = tokio::time::Instant::now();
     let Campaign::Elected(leadership) =
-        super::campaign(store.clone(), config, CancellationToken::new()).await
+        super::campaign(store.clone(), config, observer(), CancellationToken::new()).await
     else {
         panic!("a free lease must be won");
     };
@@ -1012,7 +1044,7 @@ async fn the_acquire_deadline_is_anchored_before_the_call_too() {
         .expect("the acquire's deadline must resign the holder");
     let resigned_at = start.elapsed();
 
-    let must_resign_by = Duration::from_secs(60) - crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT;
+    let must_resign_by = Duration::from_secs(60) - DRAIN_WINDOW;
     assert!(
         resigned_at <= must_resign_by,
         "the holder resigned at {resigned_at:?}, past the {must_resign_by:?} that leaves a full \
@@ -1100,7 +1132,7 @@ fn failure_budget_reset_returns_the_whole_window() {
 }
 
 /// The liveness budget end to end: a standby that fails *every* lease call for
-/// the whole grace reports [`Campaign::LeaseUnreachable`], which `main` turns
+/// the whole grace reports [`Campaign::LeaseUnreachable`], which the caller turns
 /// into a non-zero exit so kubelet restarts it. Without this the process stays
 /// alive and NotReady forever with nothing to restart it.
 #[tokio::test(start_paused = true)]
@@ -1150,6 +1182,7 @@ async fn campaign_rides_out_a_brownout_shorter_than_the_budget() {
         super::campaign(
             store.clone(),
             budgeted_config("me", Duration::from_secs(600)),
+            observer(),
             CancellationToken::new(),
         ),
     )
@@ -1191,7 +1224,7 @@ async fn campaign_resets_the_liveness_budget_on_any_successful_call() {
 }
 
 /// A control plane shedding load must not be answered with a restart: the
-/// replacement re-LISTs every Node against the same overloaded apiserver, which
+/// replacement re-lists everything it watches against the same overloaded apiserver, which
 /// is the opposite of help. So a run of 429s longer than the whole budget still
 /// ends in no decision — the replica stays up, NotReady, retrying.
 ///
@@ -1273,7 +1306,12 @@ async fn a_refused_lease_call_still_clears_readiness() {
     config.readiness_file = Some(path.clone());
 
     let shutdown = CancellationToken::new();
-    let campaign = tokio::spawn(super::campaign(store.clone(), config, shutdown.clone()));
+    let campaign = tokio::spawn(super::campaign(
+        store.clone(),
+        config,
+        observer(),
+        shutdown.clone(),
+    ));
     wait_for_marker(&path, true).await;
 
     // RBAC is revoked out from under it.
@@ -1335,6 +1373,7 @@ async fn campaign_prefers_shutdown_over_a_budget_spent_in_the_same_iteration() {
         super::campaign(
             store,
             budgeted_config("me", Duration::from_secs(600)),
+            observer(),
             shutdown,
         ),
     )
@@ -1428,95 +1467,6 @@ fn derive_timings_floors_an_operator_supplied_liveness_budget() {
     );
 }
 
-/// The test-hook budget is a request to `Timings::derive` like the default:
-/// honoured between the floor and the ceiling, clamped outside them, and an
-/// absent or unusable value leaves the default.
-#[test]
-fn the_liveness_budget_override_is_bounded_like_the_default() {
-    use super::{
-        DEFAULT_LEASE_FAILURE_GRACE, DEFAULT_LEASE_TTL, LEASE_FAILURE_GRACE_TEST_ENV,
-        LeaderElectionConfig, MAX_LEASE_FAILURE_GRACE, MIN_GRACE_LEASE_TTL_MULTIPLE,
-    };
-
-    let budget = |value: Option<&str>| {
-        let mut env = pplx_space_test_env::TestEnv::default();
-        env.set("HOSTNAME", "space-cluster-controller-abc123");
-        if let Some(value) = value {
-            env.set(LEASE_FAILURE_GRACE_TEST_ENV, value);
-        }
-        LeaderElectionConfig::from_environment(&env).lease_failure_grace
-    };
-    let floor = DEFAULT_LEASE_TTL * MIN_GRACE_LEASE_TTL_MULTIPLE;
-
-    assert_budget_near(
-        budget(Some("300")),
-        Duration::from_secs(300),
-        "a budget between the bounds is honoured",
-    );
-    assert_budget_near(
-        budget(Some("10")),
-        floor,
-        "a budget below the floor is raised to it",
-    );
-    assert_budget_near(
-        budget(Some("999999")),
-        MAX_LEASE_FAILURE_GRACE,
-        "a budget above the ceiling is lowered to it",
-    );
-    for unusable in [None, Some(""), Some("0"), Some("ten"), Some("-5")] {
-        assert_budget_near(
-            budget(unusable),
-            DEFAULT_LEASE_FAILURE_GRACE,
-            &format!("{unusable:?} leaves the default"),
-        );
-    }
-}
-
-/// The test-hook TTL is a request to `Timings::derive` like the default:
-/// clamped into the TTL's range, and the retry interval and the budget's floor
-/// follow the resolved TTL. At the TTL floor the brownout scenario's budget
-/// floor is 72 s; an absent or unusable value leaves the default TTL.
-#[test]
-fn the_lease_ttl_override_is_bounded_like_the_default() {
-    use super::{
-        DEFAULT_LEASE_TTL, LEASE_FAILURE_GRACE_TEST_ENV, LEASE_TTL_TEST_ENV, LeaderElectionConfig,
-        MAX_LEASE_TTL, MIN_LEASE_TTL,
-    };
-
-    let config = |ttl: Option<&str>, budget: Option<&str>| {
-        let mut env = pplx_space_test_env::TestEnv::default();
-        env.set("HOSTNAME", "space-cluster-controller-abc123");
-        if let Some(ttl) = ttl {
-            env.set(LEASE_TTL_TEST_ENV, ttl);
-        }
-        if let Some(budget) = budget {
-            env.set(LEASE_FAILURE_GRACE_TEST_ENV, budget);
-        }
-        LeaderElectionConfig::from_environment(&env)
-    };
-
-    let floor = config(Some("18"), Some("1"));
-    assert_eq!(floor.lease_ttl, MIN_LEASE_TTL);
-    assert_eq!(floor.renew_deadline, Duration::from_secs(6));
-    assert_eq!(floor.retry_interval, Duration::from_secs(2));
-    assert_budget_near(
-        floor.lease_failure_grace,
-        Duration::from_secs(72),
-        "the budget's floor follows the TTL floor",
-    );
-
-    assert_eq!(config(Some("30"), None).lease_ttl, Duration::from_secs(30));
-    assert_eq!(config(Some("5"), None).lease_ttl, MIN_LEASE_TTL);
-    assert_eq!(config(Some("999999"), None).lease_ttl, MAX_LEASE_TTL);
-    for unusable in [None, Some(""), Some("0"), Some("ten"), Some("-5")] {
-        assert_eq!(
-            config(unusable, None).lease_ttl,
-            DEFAULT_LEASE_TTL,
-            "{unusable:?} leaves the default"
-        );
-    }
-}
-
 /// The cadence floor must never grow so large that it disables the budget it
 /// exists to protect. A typo'd retry interval of ~1e9 seconds would otherwise
 /// saturate the floor to `Duration::MAX`, leaving the replica permanently
@@ -1604,8 +1554,8 @@ fn the_budget_is_spread_across_replica_identities() {
         super::spread_across_replicas(PositiveDuration::new_panic(base), identity).get()
     };
 
-    let a = budget("space-cluster-controller-abc123");
-    let b = budget("space-cluster-controller-def456");
+    let a = budget("leader-election-replica-abc123");
+    let b = budget("leader-election-replica-def456");
     assert_ne!(a, b, "two pods must not share a deadline");
     for (identity, value) in [("abc123", a), ("def456", b)] {
         assert!(
@@ -1614,7 +1564,7 @@ fn the_budget_is_spread_across_replica_identities() {
         );
     }
     // Stable across calls, so the resolved budget is reproducible for a pod.
-    assert_eq!(a, budget("space-cluster-controller-abc123"));
+    assert_eq!(a, budget("leader-election-replica-abc123"));
 
     // The band must actually be *used*, not merely non-zero. Capping the spread
     // at a second would satisfy an "a != b" assertion while leaving replicas
@@ -1638,7 +1588,7 @@ fn the_budget_is_spread_across_replica_identities() {
                     char::from(SUFFIX[idx])
                 })
                 .collect();
-            format!("space-cluster-controller-67dlhfgcjr-{suffix}")
+            format!("leader-election-replica-67dlhfgcjr-{suffix}")
         })
         .collect();
     assert_eq!(
@@ -1692,8 +1642,8 @@ fn the_budget_is_spread_across_replica_identities() {
         .get()
     };
     assert_ne!(
-        resolved("space-cluster-controller-abc123"),
-        resolved("space-cluster-controller-def456"),
+        resolved("leader-election-replica-abc123"),
+        resolved("leader-election-replica-def456"),
         "two replicas must not resolve the same budget"
     );
 
@@ -1713,8 +1663,8 @@ fn the_budget_is_spread_across_replica_identities() {
         .get()
     };
     assert_ne!(
-        floored("space-cluster-controller-abc123"),
-        floored("space-cluster-controller-def456"),
+        floored("leader-election-replica-abc123"),
+        floored("leader-election-replica-def456"),
         "a budget raised to the floor must still be spread across replicas"
     );
 }
@@ -1905,7 +1855,7 @@ fn configured_timings_above_coincident_floors_are_honoured_unchanged() {
         ttl,
         retry,
         PositiveDuration::new(Duration::from_secs(600)),
-        "space-cluster-controller-abc123",
+        "leader-election-replica-abc123",
     );
     assert_eq!(derived.lease_ttl, ttl, "configured TTL must not be clamped");
     assert_eq!(
@@ -1919,4 +1869,48 @@ fn configured_timings_above_coincident_floors_are_honoured_unchanged() {
         Duration::from_secs(600),
         "configured budget must be honoured, not floored",
     );
+}
+
+/// The lease name is sent as a path segment of every lease request, so `new`
+/// refuses one the apiserver would reject as an object name rather than
+/// contend under it.
+#[test]
+fn new_refuses_a_lease_name_that_is_not_an_object_name() {
+    let new = |name: &str| {
+        LeaderElectionConfig::new(
+            name.to_string(),
+            "replica-a".to_string(),
+            true,
+            super::DEFAULT_LEASE_TTL,
+            super::DEFAULT_LEASE_FAILURE_GRACE,
+            None,
+        )
+    };
+    let longest = "a".repeat(253);
+    for accepted in [
+        "test-lease",
+        "a",
+        "leases.example.com",
+        "0-lease-9",
+        &longest,
+    ] {
+        assert_eq!(new(accepted).lease_name, accepted);
+    }
+    let too_long = "a".repeat(254);
+    for refused in [
+        "",
+        "Test-lease",
+        "-lease",
+        "lease-",
+        "test_lease",
+        "a..b",
+        ".lease",
+        "lease/x",
+        &too_long,
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| new(refused)).is_err(),
+            "{refused:?} must be refused"
+        );
+    }
 }

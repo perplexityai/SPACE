@@ -1,12 +1,12 @@
-//! Kubernetes-`Lease`-backed leader election for the cluster-controller.
+//! Kubernetes-`Lease`-backed leader election.
 //!
-//! The cluster-controller hosts cluster-*singleton* reconcilers (warm-pool,
-//! sweepers, node-drain, ...). Running two copies concurrently would
-//! double-provision the warm pool and double-drive every CAS loop, so exactly
-//! one pod may run the reconciler set at a time. That invariant used to be
-//! enforced by a single-replica `Recreate` Deployment — which drops to zero
-//! replicas during a rollout, leaving a window with no reconciler at all.
-//! This module lets the Deployment run more than one replica under
+//! A process that hosts cluster-*singleton* reconcilers must not run two
+//! copies concurrently: the second would repeat every write the first makes
+//! and double-drive every CAS loop, so exactly one pod may run the reconciler
+//! set at a time. A single-replica `Recreate` Deployment enforces that
+//! invariant, but it drops to zero replicas during a rollout, leaving a window
+//! with no reconciler at all.
+//! This crate lets the Deployment run more than one replica under
 //! `RollingUpdate` (never zero) while still guaranteeing a
 //! single *active* reconciler-runner:
 //!
@@ -16,9 +16,9 @@
 //!   retrying as standbys until they win or shutdown is requested.
 //! * Only the leader runs the reconciler set, driven by [`Leadership::token`]
 //!   — a child of the process shutdown token that is *also* cancelled if the
-//!   lease is lost. (Every replica builds the substrate up front, before
-//!   contending, so a standby is a *warm* standby — readiness means it can
-//!   actually take over, and failover doesn't pay a cold start. See `main`.)
+//!   lease is lost. (A caller that builds its working state up front, before
+//!   contending, makes a standby a *warm* standby — readiness then means it can
+//!   actually take over, and failover doesn't pay a cold start.)
 //! * A background renewal task extends the lease on an interval. If it cannot
 //!   renew within the TTL, or observes another holder, it cancels the
 //!   leadership token so the reconcilers stop before a standby takes over —
@@ -27,16 +27,16 @@
 //!   lease's holder so a standby takes over within one retry interval rather
 //!   than waiting out the TTL.
 //!
-//! While the kill-switch leaves election enabled (the default), leader
+//! While the kill-switch leaves election enabled, leader
 //! election runs when the process runs in a Kubernetes pod, where an apiserver
-//! can host the `Lease` and a Deployment may run several replicas, whichever
-//! substrate places the sandboxes; and wherever a substrate that drives the
+//! can host the `Lease` and a Deployment may run several replicas, whatever
+//! else the process drives; and wherever a process that drives the
 //! Kubernetes API runs, since its client reaches the same apiserver and the
 //! process may share the cluster with in-cluster replicas (see
-//! [`LeaderElectionConfig::election`]). Otherwise (a Direct controller outside
-//! a pod, such as on a systemd host, or the kill-switch off) `main` runs the
-//! reconcilers unconditionally without contending, which assumes a single
-//! instance.
+//! [`LeaderElectionConfig::election`]). Otherwise (a process outside a pod
+//! that does not drive the API, such as on a systemd host, or the kill-switch
+//! off) the caller runs the reconcilers unconditionally without contending,
+//! which assumes a single instance.
 //!
 //! # Readiness and liveness: two different questions
 //!
@@ -59,7 +59,7 @@
 //!   [`campaign`] tracks how long it has been unable to reach the lease for
 //!   restart-fixable reasons and returns [`Campaign::LeaseUnreachable`] once
 //!   those chargeable intervals span
-//!   [`LeaderElectionConfig::lease_failure_grace`]; `main` exits non-zero and
+//!   [`LeaderElectionConfig::lease_failure_grace`]; the caller exits non-zero and
 //!   kubelet restarts the container with a fresh client. Only failures a restart
 //!   could plausibly clear are counted: every failure is classified into a
 //!   [`LeaseFailure`], and time spent receiving an overload or refusal answer is
@@ -68,8 +68,11 @@
 //! Liveness is decided here rather than by a `livenessProbe` because the
 //! readiness marker is also absent when the marker *write* fails (see
 //! [`reconcile_marker`], which logs and retries), so a probe can't tell "can't
-//! reach the apiserver" from "can't write to /tmp". The budget is charged only
-//! on restart-fixable lease failures. Grace `0` disables the exit.
+//! reach the apiserver" from "can't write the marker file". The budget is charged only
+//! on restart-fixable lease failures. A `None`
+//! [`LeaderElectionConfig::lease_failure_grace`] disables the exit;
+//! [`LeaderElectionConfig::new`] always sets a budget and panics on a zero
+//! `requested_grace`.
 //!
 //! # Failure categories
 //!
@@ -83,7 +86,7 @@
 //! | --- | --- | --- | --- |
 //! | `Unreachable` | yes | no | Transport or handshake failure, timeout, credential load, or an answer with no usable status code. A restart rebuilds the client and re-reads the projected token — this is what the budget is for. The *config-time* TLS and proxy variants are `Refused` instead, since this build's own configuration decides them. |
 //! | `Clock` | yes | yes | This replica can't reason about expiry at all. A clock may have been stepped since start, so a restart may fix it, but it also warrants a human. |
-//! | `Overloaded` | no | no | 429 or 5xx: the apiserver said it is shedding load. Restarting makes it worse, because the replacement re-LISTs every Node against the same control plane. Resolves itself. |
+//! | `Overloaded` | no | no | 429 or 5xx: the apiserver said it is shedding load. Restarting makes it worse, because the replacement re-lists everything it watches against the same control plane. Resolves itself. |
 //! | `Refused` | no | yes | 401/403/4xx, or a request this build can't form. A fresh client gets the same answer, so there is no later escalation to wait for — logged at `error` the first time it is seen. |
 //!
 //! Anything the classifier cannot place lands on `Unreachable`, not `Refused`.
@@ -99,7 +102,8 @@
 //! unreachability neither spends the budget itself nor rescues a client that is
 //! really wedged. And `Refused` deliberately does not exit. A crash-loop against
 //! a revoked RBAC binding restarts forever without ever fixing it, while a pod
-//! that stays up, NotReady, with `acquire_failed{reason:refused}` climbing is
+//! that stays up, NotReady, with its acquisition failures climbing under the
+//! `refused` reason ([`ElectionObserver::acquire_failed`]) is
 //! equally visible and doesn't add load to recover from.
 //!
 //! The categories are consumed only by [`campaign`]. [`renew_loop`] records the
@@ -110,20 +114,20 @@
 //! # What the budget doesn't cover
 //!
 //! * **The holder.** A holder that can't renew is forced out at `renew_deadline`
-//!   — `lease_ttl - 12s`, so 48s at the fixed 60s TTL — by [`renew_loop`],
+//!   — `lease_ttl - 12s`, so 48s at the default 60s TTL — by [`renew_loop`],
 //!   independently of this budget. A restarted pod re-enters [`campaign`] as a
 //!   standby and can only reach that path by *acquiring*, which a lease-path
 //!   outage prevents — so during a sustained outage that exit happens at most
 //!   once per pod and every later
 //!   exit is a `lease_failure_grace` one. Each pod therefore restarts about once
-//!   per grace window for as long as the outage lasts, paying a substrate
-//!   rebuild each time. That recurring cycle is new: before this budget a
+//!   per grace window for as long as the outage lasts, paying the caller's
+//!   start-up cost each time. That recurring cycle is new: before this budget a
 //!   standby sat NotReady indefinitely instead.
-//! * **Wedges that spare the lease.** The budget observes the substrate's shared
+//! * **Wedges that spare the lease.** The budget observes the caller's
 //!   `kube::Client` only *through* the lease path, so a fault that freezes the
-//!   pod/node reflectors while lease calls keep succeeding isn't caught.
-//! * **Restart cost.** Exiting discards the warm reflector caches `main` builds
-//!   before contending, so the replacement re-LISTs every Node against an
+//!   caller's other watches while lease calls keep succeeding isn't caught.
+//! * **Restart cost.** Exiting discards any warm caches the caller built
+//!   before contending, so the replacement re-lists them against an
 //!   apiserver that is by construction degraded.
 //! * **A slow acquisition that lands anyway.** `acquire_or_renew` is a read
 //!   followed by a write. If the pair outruns `retry_interval` but the write
@@ -159,16 +163,18 @@
 //! leader election: the holder voluntarily stops acting before the lease
 //! expires, using a renew deadline (`lease_ttl - RENEW_DEADLINE_MARGIN`) whose
 //! margin exceeds the reconciler drain window, so its ticks finish before any
-//! standby can acquire. One documented exception, accepted because the write
-//! is idempotent: `node_group_mirror`'s bulk UPDATE can still commit after the
-//! lease changes hands on a slow connection (see its `WRITE_BACKSTOP`). It
+//! standby can acquire. A caller must assert its own drain window against
+//! [`RENEW_DEADLINE_MARGIN`] at compile time; this crate cannot check it. A
+//! caller may accept documented
+//! exceptions — a write that is idempotent and can still commit after the
+//! lease changes hands on a slow connection — and names them itself. It
 //! does **not** hard-fence: if a holder's process is
 //! frozen past the TTL (e.g. `SIGSTOP`, VM suspension, total runtime
 //! starvation) a standby will acquire and, when the frozen process resumes, an
 //! already-in-flight reconciler tick could run once more before the renewal
 //! task is next polled and cancels the reconciler token. True fencing would
 //! require a fencing token threaded through every reconciler write; the
-//! reconcilers are instead written to be CAS-safe / idempotent, which bounds
+//! reconcilers must instead be written to be CAS-safe / idempotent, which bounds
 //! the damage of such a rare overlap to the same window a crash-and-restart
 //! already produces. This matches client-go's documented behavior.
 
@@ -180,23 +186,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::SubstrateCapabilities;
 use pplx_space_durations::PositiveDuration;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub use store::{KubeLeaseStore, LeaseFailure, LeaseStore};
-
-/// The single logical lease every cluster-controller replica contends for.
-const LEASE_NAME: &str = "cluster-controller";
-
-const ENABLED_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED";
+pub use store::{KubeLeaseStore, LeaseError, LeaseFailure, LeaseStore};
 
 /// How long a freshly acquired/renewed lease stays valid (the `Lease`'s
 /// `leaseDurationSeconds`) — a standby may take it over only this long after the
 /// holder's last renewal. Bounds crash-failover time.
-const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(60);
 /// How often a standby retries acquisition. Bounds the handoff gap after a
 /// graceful release.
 const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(8);
@@ -210,21 +210,7 @@ const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(8);
 /// the same cadence:
 /// `MissedTickBehavior::Delay` leaves the ticker already due when a timed-out
 /// call returns, so the next attempt starts immediately.
-const DEFAULT_LEASE_FAILURE_GRACE: Duration = Duration::from_secs(600);
-/// Test hook (`pplx_space_test_hooks::test_hook`) for the budget
-/// [`Timings::derive`] is asked for, in whole seconds; it is bounded and
-/// spread like the default. Lets a Kind scenario wait out a budget at its
-/// floor instead of this default. Inert unless the `test-hooks` feature is
-/// compiled in.
-const LEASE_FAILURE_GRACE_TEST_ENV: &str =
-    "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_FAILURE_GRACE_SECS";
-/// Test hook (`pplx_space_test_hooks::test_hook`) for the lease TTL
-/// [`Timings::derive`] is asked for, in whole seconds; it is clamped into
-/// `MIN_LEASE_TTL..MAX_LEASE_TTL` like the default, and the retry interval
-/// and the budget's floor follow the resolved TTL. Lets a Kind scenario run
-/// the election at the TTL floor, where the budget's floor is 72 s instead of
-/// 240 s. Inert unless the `test-hooks` feature is compiled in.
-const LEASE_TTL_TEST_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS";
+pub const DEFAULT_LEASE_FAILURE_GRACE: Duration = Duration::from_secs(600);
 
 /// Floor for the liveness budget as a multiple of the resolved lease TTL: a
 /// budget near the lease timings would restart the pod on exactly the transients
@@ -232,7 +218,7 @@ const LEASE_TTL_TEST_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE
 /// to avoid. An operator-supplied budget therefore gets the same treatment
 /// [`MIN_LEASE_TTL`] gives the TTL — floored with a warning — rather than being
 /// trusted.
-const MIN_GRACE_LEASE_TTL_MULTIPLE: u32 = 4;
+pub const MIN_GRACE_LEASE_TTL_MULTIPLE: u32 = 4;
 
 /// Floor for the liveness budget as a multiple of the retry interval, because
 /// the budget is spent by *sampling* the lease and the TTL says nothing about
@@ -264,7 +250,7 @@ const FIRST_RENEWAL_HEADROOM: Duration = Duration::from_secs(2);
 /// Absolute ceiling on the retry interval, on top of the deadline-room bound in
 /// [`Timings::derive`]. What it still buys, now that the deadline-room bound
 /// exists: at a 300s TTL that bound alone would allow ~190s, putting the cadence
-/// floor near 5700s — over an hour and a half, which most cluster-controller pods
+/// floor near 5700s — over an hour and a half, which most pods
 /// would not live to spend, so the exit would be quietly unreachable. 30s holds
 /// the floor at 900s and keeps the handoff gap this knob is documented to bound
 /// inside a sane range.
@@ -280,8 +266,8 @@ const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 ///
 /// An hour is comfortably above every floor this module can produce
 /// (`MAX_GRACE_FLOOR`, asserted below), so the two can never contradict each
-/// other, and comfortably below the lifetime of a cluster-controller pod.
-const MAX_LEASE_FAILURE_GRACE: Duration = Duration::from_secs(3600);
+/// other, and comfortably below the lifetime of a pod.
+pub const MAX_LEASE_FAILURE_GRACE: Duration = Duration::from_secs(3600);
 
 /// The largest floor the two rules above can produce, given the clamped TTL and
 /// retry interval. Kept as a named constant so the no-contradiction property is
@@ -308,12 +294,11 @@ const _: () = assert!(
 // assertion about them elsewhere is written in terms of the constants — so a
 // drift would be self-consistent and invisible. Pin the absolute values here.
 const _: () = assert!(MAX_LEASE_TTL.as_secs() == 300);
-// The margin and floor constrain the chart's accepted TTL range. Every
-// relative assertion about them is written in terms of the constants, so
-// `DRAIN + 2 -> DRAIN + 1` reduces to
-// `2 > 0` and passes — verified. Pin them absolutely, and pin the drain window
-// they derive from, so a change there fails the build rather than the prose.
-const _: () = assert!(crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs() == 10);
+// The margin and floor constrain the TTL range a deployment can accept. Every
+// relative assertion about them here is written in terms of the constants, so
+// shrinking the margin by a second passes them all. Pin them absolutely. The
+// drain window the margin is sized for is the caller's to pin against it, so
+// that a change on either side fails the build rather than the prose.
 const _: () = assert!(RENEW_DEADLINE_MARGIN.as_secs() == 12);
 const _: () = assert!(MIN_LEASE_TTL.as_secs() == 18);
 // The marker I/O bound must stay under the tightest renewal cadence, which is
@@ -339,11 +324,6 @@ const _: () = assert!(DEFAULT_RETRY_INTERVAL.as_secs() == 8);
 const _: () = assert!(DEFAULT_LEASE_FAILURE_GRACE.as_secs() == 600);
 const _: () = assert!(MAX_RETRY_INTERVAL.as_secs() == 30);
 const _: () = assert!(MAX_LEASE_FAILURE_GRACE.as_secs() == 3600);
-// The renew-deadline margin must *exceed* the drain window, not merely equal it:
-// at equality the old leader's last tick finishes exactly as a standby may
-// acquire, with no room for scheduling or clock skew.
-const _: () =
-    assert!(RENEW_DEADLINE_MARGIN.as_secs() > crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs());
 // The TTL clamps must not cross, or `clamp` panics.
 const _: () = assert!(MIN_LEASE_TTL.as_secs() <= MAX_LEASE_TTL.as_secs());
 // `lease_ttl - RENEW_DEADLINE_MARGIN` would underflow and panic below this.
@@ -385,14 +365,14 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Safety margin between when the holder **stops acting** (its renew deadline)
 /// and when the lease actually **expires** (and a standby may acquire). It must
-/// exceed the reconciler drain window
-/// ([`crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT`]) so the old leader's
+/// exceed the caller's reconciler drain window, which a caller must assert
+/// against this constant at compile time, so the old leader's
 /// in-flight reconciler ticks finish before any standby starts its own — the
-/// no-two-concurrent-runners guarantee, with the one documented exception
-/// the module doc names. The extra buffer covers scheduling and clock skew.
+/// no-two-concurrent-runners guarantee, with any documented exceptions
+/// the caller names. It is sized for a 10 s drain window plus a 2 s buffer for
+/// scheduling and clock skew.
 /// `renew_deadline = lease_ttl - RENEW_DEADLINE_MARGIN`.
-const RENEW_DEADLINE_MARGIN: Duration =
-    Duration::from_secs(crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs() + 2);
+pub const RENEW_DEADLINE_MARGIN: Duration = Duration::from_secs(12);
 
 /// Ceiling for the lease TTL. The TTL bounds crash-failover time, so a value
 /// beyond a few minutes is already a misconfiguration — but without a ceiling it
@@ -401,21 +381,25 @@ const RENEW_DEADLINE_MARGIN: Duration =
 /// becomes ~33 hours, so the budget is floored to a value it can never reach
 /// and the exit is silently dead. Clamping here keeps [`Timings`]'s bounds
 /// consistent for any TTL it is given.
-const MAX_LEASE_TTL: Duration = Duration::from_secs(300);
+pub const MAX_LEASE_TTL: Duration = Duration::from_secs(300);
 
 /// Floor for the lease TTL: it must leave a renew deadline
 /// (`lease_ttl - RENEW_DEADLINE_MARGIN`) big enough for at least a few renewal
 /// attempts. Requests below this are bumped up with a warning.
-const MIN_LEASE_TTL: Duration = Duration::from_secs(RENEW_DEADLINE_MARGIN.as_secs() + 6);
+pub const MIN_LEASE_TTL: Duration = Duration::from_secs(RENEW_DEADLINE_MARGIN.as_secs() + 6);
 
-/// The election's settings, resolved once from the environment, which supplies
-/// the kill-switch and the identity (`HOSTNAME`). [`Self::lease_ttl`],
-/// [`Self::retry_interval`] and [`Self::lease_failure_grace`] are this module's
-/// defaults; the TTL and the budget have test-hook overrides. The renewal cadence and deadline are
+/// The election's settings, resolved once by the caller through [`Self::new`],
+/// which takes the lease name, the kill-switch, the identity and the requested
+/// TTL and budget. [`Self::retry_interval`] is this crate's default; callers
+/// usually request [`DEFAULT_LEASE_TTL`] and [`DEFAULT_LEASE_FAILURE_GRACE`]. The renewal cadence and deadline are
 /// *derived* from the TTL, and the other two are bounded against it (see
 /// [`Timings`]), so the safety relationships hold whatever is requested.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LeaderElectionConfig {
+    /// Name of the `Lease` object every replica contends for, in the store's
+    /// namespace. Also names the contender in this crate's log messages.
+    pub lease_name: String,
     /// Stable per-replica identity written into the lease's `holder_id`
     /// (the Kubernetes pod name in production).
     pub identity: String,
@@ -424,7 +408,7 @@ pub struct LeaderElectionConfig {
     /// operators can fall back to the old single-replica behavior if the lease
     /// path ever misbehaves.
     pub enabled: bool,
-    /// Database lease validity; a standby may acquire this long after the
+    /// Lease validity; a standby may acquire this long after the
     /// holder's last renewal.
     pub lease_ttl: Duration,
     /// The holder stops acting (cancels the reconcilers) if it can't confirm a
@@ -437,7 +421,7 @@ pub struct LeaderElectionConfig {
     /// How often a standby retries acquisition.
     pub retry_interval: Duration,
     /// Readiness marker file. Touched once this replica has made contact with
-    /// the lease table (won it, or been validly denied by a peer), so a
+    /// the lease (won it, or been validly denied by a peer), so a
     /// readiness probe can gate `maxUnavailable: 0`: a replacement that can't
     /// reach the lease never becomes Ready, so a rollout won't tear down a
     /// working pod for one that can't take over. `None` disables the signal
@@ -458,33 +442,47 @@ pub struct LeaderElectionConfig {
 impl LeaderElectionConfig {
     /// Whether this replica contends for the leader lease before running the
     /// reconcilers: only while the kill-switch leaves election enabled, and
-    /// then when the process runs in a Kubernetes pod, whatever its substrate
-    /// (a Direct controller in a multi-replica Deployment needs the lease as
-    /// much as a Kubernetes one), or its substrate
-    /// [`uses_kubernetes_api`](SubstrateCapabilities::uses_kubernetes_api),
+    /// then when the process runs in a Kubernetes pod, whatever else it drives
+    /// (a process in a multi-replica Deployment needs the lease whether or not
+    /// it calls the Kubernetes API), or when `drives_kubernetes_api`,
     /// wherever it runs (a kubeconfig reaches the apiserver that in-cluster
     /// replicas contend on).
-    pub fn election(&self, host: ProcessHost, capabilities: SubstrateCapabilities) -> Election {
+    pub fn election(&self, host: ProcessHost, drives_kubernetes_api: bool) -> Election {
         if !self.enabled {
             return Election::Skip(ElectionSkip::Disabled);
         }
         match host {
             ProcessHost::Kubernetes => Election::Contend,
-            ProcessHost::OutsideKubernetes if capabilities.uses_kubernetes_api => Election::Contend,
+            ProcessHost::OutsideKubernetes if drives_kubernetes_api => Election::Contend,
             ProcessHost::OutsideKubernetes => Election::Skip(ElectionSkip::OutsideKubernetes),
         }
     }
 
-    pub fn from_env() -> Self {
-        Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
-    }
-
-    pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
-        let config = crate::env_config::EnvConfig(env);
-        let identity = election_identity(env);
-        let requested_ttl = config.test_duration_secs(LEASE_TTL_TEST_ENV, DEFAULT_LEASE_TTL);
-        let requested_grace =
-            config.test_duration_secs(LEASE_FAILURE_GRACE_TEST_ENV, DEFAULT_LEASE_FAILURE_GRACE);
+    /// Resolve the settings: the TTL and the budget are bounded against each
+    /// other and the retry cadence (see [`Timings`]), and the budget is spread
+    /// across replicas by `identity`.
+    ///
+    /// `lease_name` is the `Lease` object's name, sent as a path segment of
+    /// every lease request.
+    ///
+    /// # Panics
+    ///
+    /// If `lease_name` is not a valid Kubernetes object name (an RFC 1123
+    /// subdomain: at most 253 characters, dot-separated labels of lowercase
+    /// letters, digits and `-` that start and end with a letter or digit), or
+    /// if `requested_grace` is zero.
+    pub fn new(
+        lease_name: String,
+        identity: String,
+        enabled: bool,
+        requested_ttl: Duration,
+        requested_grace: Duration,
+        readiness_file: Option<PathBuf>,
+    ) -> Self {
+        assert!(
+            is_rfc1123_subdomain(&lease_name),
+            "leader-election lease name {lease_name:?} is not a valid Kubernetes object name"
+        );
         let timings = Timings::derive(
             requested_ttl,
             DEFAULT_RETRY_INTERVAL,
@@ -492,16 +490,30 @@ impl LeaderElectionConfig {
             &identity,
         );
         Self {
+            lease_name,
             identity,
-            enabled: config.truthy_default(ENABLED_ENV, true),
+            enabled,
             lease_ttl: timings.lease_ttl,
             renew_deadline: timings.renew_deadline,
             renew_interval: timings.renew_interval,
             retry_interval: timings.retry_interval,
-            readiness_file: Some(PathBuf::from("/tmp/space-cluster-controller-ready")),
+            readiness_file,
             lease_failure_grace: timings.lease_failure_grace,
         }
     }
+}
+
+/// Whether `name` is an RFC 1123 subdomain, the rule the apiserver applies to
+/// a `Lease`'s name.
+fn is_rfc1123_subdomain(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            let alphanumeric = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            bytes.first().is_some_and(alphanumeric)
+                && bytes.last().is_some_and(alphanumeric)
+                && bytes.iter().all(|b| alphanumeric(b) || *b == b'-')
+        })
 }
 
 /// Where this process runs, as far as the leader `Lease` is concerned.
@@ -511,8 +523,8 @@ pub enum ProcessHost {
     /// may run several replicas.
     Kubernetes,
     /// Anywhere else, such as a systemd host or a workstation with a
-    /// kubeconfig. Whether such a process contends depends on its substrate;
-    /// see [`LeaderElectionConfig::election`].
+    /// kubeconfig. Whether such a process contends depends on whether it
+    /// drives the Kubernetes API; see [`LeaderElectionConfig::election`].
     OutsideKubernetes,
 }
 
@@ -525,8 +537,8 @@ impl ProcessHost {
     /// into every container. Both must be set, the rule the kube client (after
     /// client-go) applies before it builds an in-cluster config. A kubeconfig
     /// does not count: it reaches an apiserver from anywhere, a workstation
-    /// included, and says nothing about how many replicas run. (A controller
-    /// on a substrate that drives the Kubernetes API contends outside a pod
+    /// included, and says nothing about how many replicas run. (A process
+    /// that drives the Kubernetes API contends outside a pod
     /// anyway; [`LeaderElectionConfig::election`] decides that, not this.)
     pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         if env.var_os("KUBERNETES_SERVICE_HOST").is_some()
@@ -554,7 +566,7 @@ pub enum Election {
 pub enum ElectionSkip {
     /// The kill-switch turned election off.
     Disabled,
-    /// The process does not run in a Kubernetes pod, and its substrate does
+    /// The process does not run in a Kubernetes pod, and it does
     /// not drive the Kubernetes API.
     OutsideKubernetes,
 }
@@ -646,7 +658,7 @@ impl Timings {
         //    cap alone accepts. Leaving room for one renewal attempt inside the
         //    deadline, plus `FIRST_RENEWAL_HEADROOM`, rules it out.
         //
-        // Floored at 1s as well: `env_config::duration_secs` already rejects 0,
+        // Floored at 1s as well: the caller's parser already rejects 0,
         // but `interval(Duration::ZERO)` panics, so the precondition belongs next
         // to the use rather than in another module's parser.
         // The room the first renewal needs is the deadline minus the renewal
@@ -751,18 +763,32 @@ fn spread_across_replicas(grace: PositiveDuration, identity: &str) -> PositiveDu
     PositiveDuration::new_panic(grace.get().saturating_add(added))
 }
 
-/// Resolve the election identity from the pod's `HOSTNAME` (Kubernetes sets it
-/// to the pod name), else a fresh UUID so two
-/// replicas can never accidentally share an identity and both believe they
-/// hold the lease.
-fn election_identity(env: &dyn pplx_space_env_vars::Environment) -> String {
-    if let Ok(value) = env.var("HOSTNAME") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    uuid::Uuid::now_v7().to_string()
+/// What the election reports as it runs, for the caller to record as metrics,
+/// so the metric names and tags stay the caller's. Each method is called once
+/// per event, where the event happens. Every method is called synchronously, on
+/// the task that runs [`campaign`], on the renewal task, or inside
+/// [`Leadership::resign`] and [`Leadership::abandon`], and that code waits for
+/// it to return, so an implementation must return promptly and must not panic.
+/// `reason` is a [`LeaseFailure::as_str`] value: a bounded set, safe as a tag.
+pub trait ElectionObserver: Send + Sync {
+    /// This replica's leadership state: reported after every acquisition
+    /// attempt, every confirmed renewal, and when the holder resigns or
+    /// abandons the lease. A failed renewal reports nothing here.
+    fn is_leader(&self, identity: &str, leader: bool);
+    /// The liveness budget this replica resolved, in seconds, `0` when it is
+    /// switched off. Reported once, before the first acquisition attempt.
+    fn liveness_budget(&self, identity: &str, seconds: f64);
+    /// This replica won the lease.
+    fn acquired(&self, identity: &str);
+    /// A renewal failed while this replica held the lease.
+    fn renew_failed(&self, reason: &'static str);
+    /// An acquisition failed while this replica did not hold the lease.
+    fn acquire_failed(&self, reason: &'static str);
+    /// The holder lost the lease: a peer took it, or the renew deadline passed.
+    fn lease_lost(&self, identity: &str);
+    /// The liveness budget is spent and [`campaign`] returns
+    /// [`Campaign::LeaseUnreachable`].
+    fn lease_unreachable(&self, identity: &str, reason: &'static str);
 }
 
 /// Outcome of [`campaign`].
@@ -784,7 +810,7 @@ pub enum Campaign<S: LeaseStore + Send + Sync + 'static> {
 /// What the process must do with a [`Campaign`] outcome.
 ///
 /// Exists so the decision is made once, in a tested function, rather than in
-/// `main`'s match arms where nothing observes it: routing
+/// the caller's match arms where nothing observes it: routing
 /// [`Campaign::LeaseUnreachable`] to a clean exit — or worse, onto the
 /// run-unconditionally path — type-checks and reads plausibly.
 pub enum CampaignAction<S: LeaseStore + Send + Sync + 'static> {
@@ -816,16 +842,17 @@ impl<S: LeaseStore + Send + Sync + 'static> Campaign<S> {
 /// run unconditionally" and "election ran and did not give us the lease". Under
 /// `Option`, mapping [`Campaign::LeaseUnreachable`] to `None` type-checks and
 /// reads plausibly, and the result is a replica running the full reconciler set
-/// *without* the lease, concurrently with the real leader — double-provisioning
-/// the warm pool and double-driving every CAS loop. Naming the disabled case
+/// *without* the lease, concurrently with the real leader — repeating its
+/// writes and double-driving every CAS loop. Naming the disabled case
 /// makes that mistake something you have to write on purpose.
 pub enum ReconcilerAuthority<S: LeaseStore + Send + Sync + 'static> {
     /// This replica holds the lease. Drive the reconcilers off
     /// [`Leadership::token`] and resign when they stop.
     Leader(Leadership<S>),
-    /// Election does not apply here — the kill-switch, or a Direct process
-    /// outside a pod — so the reconcilers run off the process shutdown token.
-    /// Only safe at one replica, which is what the chart enforces for this case.
+    /// Election does not apply here — the kill-switch, or a process outside a
+    /// pod that does not drive the Kubernetes API — so the reconcilers run off
+    /// the process shutdown token. Only safe at one replica, which the caller's
+    /// deployment must enforce for this case.
     ElectionDisabled,
 }
 
@@ -853,11 +880,12 @@ impl<S: LeaseStore + Send + Sync + 'static> ReconcilerAuthority<S> {
 /// Contend for leadership, returning once this replica has won (or shutdown
 /// fires first). While waiting as a standby, retries acquisition every
 /// [`LeaderElectionConfig::retry_interval`]. Call only when
-/// [`LeaderElectionConfig::election`] returns [`Election::Contend`]; `main`
-/// decides.
+/// [`LeaderElectionConfig::election`] returns [`Election::Contend`]; the
+/// caller decides. `observer` receives the election's events.
 pub async fn campaign<S>(
     store: Arc<S>,
     config: LeaderElectionConfig,
+    observer: Arc<dyn ElectionObserver>,
     shutdown: CancellationToken,
 ) -> Campaign<S>
 where
@@ -869,7 +897,7 @@ where
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // The liveness budget, or `None` when it's kill-switched off — in which case
     // the loop below simply never has one to charge.
-    let marker = ReadinessMarker::spawn(config.readiness_file.clone());
+    let marker = ReadinessMarker::spawn(config.readiness_file.clone(), &config.lease_name);
     let mut budget = config.lease_failure_grace.map(FailureBudget::new);
     // The resolved timings, once, before the first attempt. Every one of these
     // can differ from what the Deployment sets — clamped into a usable range, and
@@ -885,9 +913,10 @@ where
         lease_failure_grace_secs = config
             .lease_failure_grace
             .map_or(0.0, |grace| grace.get().as_secs_f64()),
-        "contending for cluster-controller leadership with resolved lease timings"
+        "contending for {} leadership with resolved lease timings",
+        config.lease_name
     );
-    crate::metrics::leader_election::liveness_budget(
+    observer.liveness_budget(
         &config.identity,
         config
             .lease_failure_grace
@@ -922,7 +951,7 @@ where
                 // standby's acquisition loop indefinitely.
                 let attempt = timeout(
                     config.retry_interval,
-                    store.acquire_or_renew(LEASE_NAME, &config.identity, config.lease_ttl),
+                    store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl),
                 )
                 .await;
                 // Every failure shape collapses to one `LeaseFailure`, and the
@@ -931,19 +960,26 @@ where
                 // end up applied to one shape and not the other.
                 let outcome: Option<LeaseFailure> = match attempt {
                     Ok(Ok(true)) => {
-                        leadership_change_span(&config.identity, "acquired", "lease acquired");
+                        leadership_change_span(
+                            &config.lease_name,
+                            &config.identity,
+                            "acquired",
+                            "lease acquired",
+                        );
                         tracing::info!(
                             identity = %config.identity,
-                            "won cluster-controller leadership lease"
+                            "won {} leadership lease",
+                            config.lease_name
                         );
                         marker.set(true);
-                        crate::metrics::leader_election::acquired(&config.identity);
-                        crate::metrics::leader_election::is_leader(&config.identity, true);
+                        observer.acquired(&config.identity);
+                        observer.is_leader(&config.identity, true);
                         return Campaign::Elected(Leadership::spawn(
                             store,
                             config,
                             issued_at,
                             marker.clone(),
+                            observer,
                             shutdown,
                         ));
                     }
@@ -952,7 +988,7 @@ where
                         // the lease path proves we can participate, so we're a
                         // healthy standby — signal readiness.
                         marker.set(true);
-                        crate::metrics::leader_election::is_leader(&config.identity, false);
+                        observer.is_leader(&config.identity, false);
                         None
                     }
                     Ok(Err(err)) => Some(err.classify()),
@@ -971,10 +1007,10 @@ where
                     continue;
                 };
                 marker.set(false);
-                crate::metrics::leader_election::acquire_failed(failure.as_str());
+                observer.acquire_failed(failure.as_str());
                 // Still campaigning, so certainly not the leader: say so, or a
                 // contender refused from its first attempt never has a series.
-                crate::metrics::leader_election::is_leader(&config.identity, false);
+                observer.is_leader(&config.identity, false);
                 // A failure only a human can clear is reported the first time
                 // it's seen, not after the grace window: for the categories that
                 // don't spend the budget there is no later escalation, and
@@ -1033,14 +1069,12 @@ where
                         reason = failure.as_str(),
                         failing_for_secs = failing_for.as_secs_f64(),
                         grace_secs = budget.grace.as_secs_f64(),
-                        "cluster-controller has been unable to reach the leadership lease for \
+                        "{} has been unable to reach the leadership lease for \
                          its whole liveness budget; exiting non-zero so Kubernetes restarts \
-                         this replica"
+                         this replica",
+                        config.lease_name
                     );
-                    crate::metrics::leader_election::lease_unreachable(
-                        &config.identity,
-                        failure.as_str(),
-                    );
+                    observer.lease_unreachable(&config.identity, failure.as_str());
                     return Campaign::LeaseUnreachable;
                 }
             }
@@ -1100,7 +1134,7 @@ impl FailureBudget {
     /// by a grace window of answered 429s followed by one more timeout exits
     /// immediately: the elapsed span covers the brownout, so overload time is
     /// retroactively billed as unreachability and the replica restarts — adding a
-    /// re-LIST of every Node to precisely the brownout the classification exists
+    /// re-list of everything it watches to precisely the brownout the classification exists
     /// to avoid escalating.
     fn interrupt(&mut self) {
         self.segment_started = None;
@@ -1169,16 +1203,19 @@ pub struct ReadinessMarker(Option<Arc<watch::Sender<Option<bool>>>>);
 
 impl ReadinessMarker {
     /// Start the writer task. A `None` path disables the signal entirely.
-    pub fn spawn(path: Option<PathBuf>) -> Self {
+    /// `lease_name` names the contender in the task's log messages.
+    pub fn spawn(path: Option<PathBuf>, lease_name: &str) -> Self {
         let Some(path) = path else {
             return Self(None);
         };
+        let lease_name = lease_name.to_string();
         // `None` is "no lease call has reported yet", so the task writes nothing
         // until the first real outcome — a pod is not Ready merely by starting.
         let (tx, rx) = watch::channel(None);
         tokio::spawn(marker_loop(rx, move |healthy| {
             let path = path.clone();
-            async move { reconcile_marker(&path, healthy).await }
+            let lease_name = lease_name.clone();
+            async move { reconcile_marker(&path, &lease_name, healthy).await }
         }));
         Self(Some(Arc::new(tx)))
     }
@@ -1225,7 +1262,7 @@ where
 ///
 /// Best-effort: a failed write leaves the pod NotReady, a failed removal leaves
 /// it Ready, and either is retried on the next lease call.
-async fn reconcile_marker(path: &Path, healthy: bool) {
+async fn reconcile_marker(path: &Path, lease_name: &str, healthy: bool) {
     if healthy {
         // Skip the write when the file is already there — the common case, so a
         // steady-state standby costs one `stat` per lease call. `unwrap_or(false)`
@@ -1239,7 +1276,7 @@ async fn reconcile_marker(path: &Path, healthy: bool) {
         match tokio::fs::write(path, b"ready\n").await {
             Ok(()) => tracing::info!(
                 path = %path.display(),
-                "cluster-controller readiness marker written"
+                "{lease_name} readiness marker written"
             ),
             Err(err) => tracing::warn!(
                 error = %err,
@@ -1264,14 +1301,14 @@ async fn reconcile_marker(path: &Path, healthy: bool) {
     }
 }
 
-/// Signal readiness directly, for the non-election path (`main` when it does
+/// Signal readiness directly, for the non-election path (the caller when it does
 /// not contend: see [`LeaderElectionConfig::election`]): the process runs the
 /// reconcilers unconditionally, so it is ready immediately.
 ///
 /// The returned handle must be **bound**, not discarded: dropping the last one
 /// stops the writer task. Bind it for the life of the reconcilers.
 pub fn signal_ready(config: &LeaderElectionConfig) -> ReadinessMarker {
-    let marker = ReadinessMarker::spawn(config.readiness_file.clone());
+    let marker = ReadinessMarker::spawn(config.readiness_file.clone(), &config.lease_name);
     marker.set(true);
     marker
 }
@@ -1282,7 +1319,9 @@ pub fn signal_ready(config: &LeaderElectionConfig) -> ReadinessMarker {
 /// (unclean) once it has stopped.
 pub struct Leadership<S: LeaseStore + Send + Sync + 'static> {
     store: Arc<S>,
+    lease_name: String,
     identity: String,
+    observer: Arc<dyn ElectionObserver>,
     /// Cancelled when the lease is lost *or* the process shuts down (a child of
     /// the process shutdown token). Drives the reconciler set and stops the
     /// renewal task.
@@ -1301,9 +1340,9 @@ pub struct Leadership<S: LeaseStore + Send + Sync + 'static> {
 /// the lease stays held by a process that is running no reconcilers, every
 /// standby gets a valid denial, reports Ready and resets its liveness budget — so
 /// there is no reconciler anywhere and nothing observes it, because every call
-/// succeeds. `main` is correct today, but `result?` sits one line below the
-/// `relinquish` call, and `into_leadership()` hands out an `Option` that a `let
-/// _ =` would swallow. Cancelling the token here makes the renewal stop and the
+/// succeeds. A caller can get this wrong in one line: an early `?` return just
+/// before the `relinquish` call, or a `let _ =` on the `Option` that
+/// `into_leadership()` hands out. Cancelling the token here makes the renewal stop and the
 /// lease expire at its TTL instead.
 impl<S: LeaseStore + Send + Sync + 'static> Drop for Leadership<S> {
     fn drop(&mut self) {
@@ -1321,6 +1360,7 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
         config: LeaderElectionConfig,
         acquire_issued_at: Instant,
         marker: ReadinessMarker,
+        observer: Arc<dyn ElectionObserver>,
         shutdown: CancellationToken,
     ) -> Self {
         let leader_token = shutdown.child_token();
@@ -1329,11 +1369,14 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
             config.clone(),
             acquire_issued_at,
             marker,
+            observer.clone(),
             leader_token.clone(),
         ));
         Self {
             store,
+            lease_name: config.lease_name,
             identity: config.identity,
+            observer,
             leader_token,
             renew_task: Some(renew_task),
         }
@@ -1352,8 +1395,8 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
     /// immediately acquirable, so taking it after a *timed-out* drain lets a
     /// standby start its reconciler set while a wedged tick of ours may still be
     /// detached and running — the two-concurrent-runners failure this module
-    /// exists to prevent. `main` has no tests, so the decision lives where one
-    /// can reach it.
+    /// exists to prevent. A process's entry point is rarely under test, so the
+    /// decision lives where a test can reach it.
     pub async fn relinquish(self, drained_cleanly: bool) {
         if drained_cleanly {
             self.resign().await;
@@ -1379,12 +1422,12 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
         // expire at its TTL (same as `abandon`).
         match timeout(
             RELEASE_TIMEOUT,
-            self.store.release(LEASE_NAME, &self.identity),
+            self.store.release(&self.lease_name, &self.identity),
         )
         .await
         {
             Ok(Ok(())) => {
-                tracing::info!(identity = %self.identity, "released cluster-controller leadership lease")
+                tracing::info!(identity = %self.identity, "released {} leadership lease", self.lease_name)
             }
             Ok(Err(err)) => tracing::warn!(
                 error = %err,
@@ -1395,7 +1438,7 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
                 "releasing leadership lease timed out; a standby will take over at TTL"
             ),
         }
-        crate::metrics::leader_election::is_leader(&self.identity, false);
+        self.observer.is_leader(&self.identity, false);
     }
 
     /// Stop renewing but do **not** release the lease. Use this when the
@@ -1411,10 +1454,11 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
         }
         tracing::warn!(
             identity = %self.identity,
-            "abandoning cluster-controller leadership lease without release; \
-             it will expire at its TTL after this process exits"
+            "abandoning {} leadership lease without release; \
+             it will expire at its TTL after this process exits",
+            self.lease_name
         );
-        crate::metrics::leader_election::is_leader(&self.identity, false);
+        self.observer.is_leader(&self.identity, false);
     }
 }
 
@@ -1428,7 +1472,7 @@ impl<S: LeaseStore + Send + Sync + 'static> Leadership<S> {
 /// TTL.** That margin (larger than the reconciler drain window) is what
 /// guarantees no two replicas run reconcilers at once: when this loop hits the
 /// deadline and cancels `leader_token`, the reconcilers drain for up to
-/// `SHUTDOWN_DRAIN_TIMEOUT`, and the margin ensures they finish *before* the
+/// the caller's drain window, and the margin ensures they finish *before* the
 /// lease expires and any standby can acquire it.
 ///
 /// Two layers stop us on time even if a renewal call misbehaves:
@@ -1449,6 +1493,7 @@ async fn renew_loop<S>(
     config: LeaderElectionConfig,
     acquire_issued_at: Instant,
     marker: ReadinessMarker,
+    observer: Arc<dyn ElectionObserver>,
     leader_token: CancellationToken,
 ) where
     S: LeaseStore + Send + Sync + 'static,
@@ -1475,7 +1520,14 @@ async fn renew_loop<S>(
             _ = leader_token.cancelled() => return,
             // Deadline reached between ticks without a confirmed renewal.
             _ = sleep_until(deadline) => {
-                resign_lost(&config.identity, &marker, &leader_token, "renew deadline passed");
+                resign_lost(
+                    &config.lease_name,
+                    &config.identity,
+                    &marker,
+                    observer.as_ref(),
+                    &leader_token,
+                    "renew deadline passed",
+                );
                 return;
             }
             _ = ticker.tick() => {
@@ -1487,14 +1539,16 @@ async fn renew_loop<S>(
                     _ = leader_token.cancelled() => return,
                     _ = sleep_until(deadline) => {
                         resign_lost(
+                            &config.lease_name,
                             &config.identity,
                             &marker,
+                            observer.as_ref(),
                             &leader_token,
                             "renew deadline passed mid-query",
                         );
                         return;
                     }
-                    r = store.acquire_or_renew(LEASE_NAME, &config.identity, config.lease_ttl) => r,
+                    r = store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl) => r,
                 };
                 match renewal {
                     Ok(true) => {
@@ -1502,12 +1556,14 @@ async fn renew_loop<S>(
                         // instant (conservative vs. the lease's `renewTime`).
                         deadline = issued_at + config.renew_deadline;
                         marker.set(true);
-                        crate::metrics::leader_election::is_leader(&config.identity, true);
+                        observer.is_leader(&config.identity, true);
                     }
                     Ok(false) => {
                         resign_lost(
+                            &config.lease_name,
                             &config.identity,
                             &marker,
+                            observer.as_ref(),
                             &leader_token,
                             "lease held by another replica",
                         );
@@ -1524,7 +1580,7 @@ async fn renew_loop<S>(
                         // and the counter and the log line must not.
                         let reason = err.classify().as_str();
                         marker.set(false);
-                        crate::metrics::leader_election::renew_failed(reason);
+                        observer.renew_failed(reason);
                         tracing::warn!(
                             error = %err,
                             reason,
@@ -1552,28 +1608,30 @@ async fn renew_loop<S>(
 /// the process exits shortly after, so it may not land — but it can only improve
 /// on leaving a stale `true` behind.
 fn resign_lost(
+    lease_name: &str,
     identity: &str,
     marker: &ReadinessMarker,
+    observer: &dyn ElectionObserver,
     leader_token: &CancellationToken,
     reason: &str,
 ) {
     marker.set(false);
-    leadership_change_span(identity, "lost", reason);
-    tracing::error!(%identity, reason, "resigning cluster-controller leadership");
-    crate::metrics::leader_election::lease_lost(identity);
+    leadership_change_span(lease_name, identity, "lost", reason);
+    tracing::error!(%identity, reason, "resigning {lease_name} leadership");
+    observer.lease_lost(identity);
     leader_token.cancel();
 }
 
-/// Mark a tick that changed leadership. Lease calls record spans only when they
-/// fail (the store's client is failure-traced), so renewals and standby polls,
+/// Mark a tick that changed leadership. When the caller gives the store a
+/// client that records spans only for failed calls, renewals and standby polls,
 /// the idle steady state, leave no trace and this span is what shows a change.
-fn leadership_change_span(identity: &str, change: &'static str, reason: &str) {
+fn leadership_change_span(lease_name: &str, identity: &str, change: &'static str, reason: &str) {
     let span = tracing::info_span!(
         parent: None,
         "leader_election.change",
         otel.kind = "internal",
         "operation.name" = "leader_election.change",
-        leader_election.lease = LEASE_NAME,
+        leader_election.lease = lease_name,
         leader_election.identity = %identity,
         leader_election.change = change,
         leader_election.reason = reason,

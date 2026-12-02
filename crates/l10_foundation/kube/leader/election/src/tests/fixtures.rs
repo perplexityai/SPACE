@@ -10,8 +10,8 @@ use std::time::Duration;
 use pplx_space_durations::PositiveDuration;
 use tokio_util::sync::CancellationToken;
 
-use crate::leader_election::store::{LeaseError, LeaseStore};
-use crate::leader_election::{Campaign, LeaderElectionConfig};
+use crate::store::{LeaseError, LeaseStore};
+use crate::{Campaign, ElectionObserver, LeaderElectionConfig};
 
 /// In-memory [`LeaseStore`] modelling only current ownership (expiry semantics
 /// are covered by `store::tests`). `acquire_or_renew` succeeds iff the
@@ -44,7 +44,7 @@ pub(super) struct FakeStore {
 
 /// The error shapes a lease call can fail with, as the loop sees them. Named for
 /// the wire shape rather than for the resulting
-/// [`crate::leader_election::LeaseFailure`], so a test asks for "a 429" and the
+/// [`crate::LeaseFailure`], so a test asks for "a 429" and the
 /// classifier decides what that means — a test that asked for a category
 /// directly would pass even if classification were wrong.
 #[derive(Clone, Copy, Default, Debug)]
@@ -160,8 +160,26 @@ impl LeaseStore for FakeStore {
     }
 }
 
+/// An observer that records nothing; no test here asserts on the events.
+pub(super) struct NoopObserver;
+
+impl ElectionObserver for NoopObserver {
+    fn is_leader(&self, _identity: &str, _leader: bool) {}
+    fn liveness_budget(&self, _identity: &str, _seconds: f64) {}
+    fn acquired(&self, _identity: &str) {}
+    fn renew_failed(&self, _reason: &'static str) {}
+    fn acquire_failed(&self, _reason: &'static str) {}
+    fn lease_lost(&self, _identity: &str) {}
+    fn lease_unreachable(&self, _identity: &str, _reason: &'static str) {}
+}
+
+pub(super) fn observer() -> std::sync::Arc<dyn ElectionObserver> {
+    std::sync::Arc::new(NoopObserver)
+}
+
 pub(super) fn test_config(identity: &str) -> LeaderElectionConfig {
     LeaderElectionConfig {
+        lease_name: "test-lease".to_string(),
         identity: identity.to_string(),
         enabled: true,
         lease_ttl: Duration::from_secs(30),
@@ -203,7 +221,7 @@ pub(super) async fn expect_lease_unreachable(
         .get();
     let outcome = tokio::time::timeout(
         grace * 10,
-        crate::leader_election::campaign(store, config, CancellationToken::new()),
+        crate::campaign(store, config, observer(), CancellationToken::new()),
     )
     .await
     .expect("campaign must give up once the budget is spent, not retry forever");
@@ -231,7 +249,7 @@ pub(super) async fn assert_still_standing_by(
     let retry_interval = config.retry_interval;
     let outcome = tokio::time::timeout(
         window,
-        crate::leader_election::campaign(store.clone(), config, CancellationToken::new()),
+        crate::campaign(store.clone(), config, observer(), CancellationToken::new()),
     )
     .await;
     // An explicit match rather than `assert!(outcome.is_err())`: clippy's
@@ -276,11 +294,14 @@ pub(super) async fn wait_for_marker(path: &std::path::Path, present: bool) {
 /// crate, and the readiness marker is a plain path the process creates and
 /// removes itself, so a per-test name plus an explicit cleanup is enough.
 pub(super) fn marker_path(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("space-cc-readiness-{name}-{}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "leader-election-readiness-{name}-{}",
+        std::process::id()
+    ))
 }
 
 /// The resolved budget must sit in `[base, base + spread]` — flooring picks the
-/// base, then [`crate::leader_election::spread_across_replicas`] adds up to a quarter on top, so
+/// base, then [`crate::spread_across_replicas`] adds up to a quarter on top, so
 /// nothing downstream can assert equality.
 pub(super) fn assert_budget_near(actual: Option<PositiveDuration>, base: Duration, what: &str) {
     let actual = actual.expect("budget must be set").get();
