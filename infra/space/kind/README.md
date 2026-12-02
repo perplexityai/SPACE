@@ -719,8 +719,10 @@ environment from [the first-sandbox guide](../../../docs/first-sandbox.md).
 
 `Kind Direct CI` (`.github/workflows/kind-direct-ci.yml`) runs the lane
 nightly on `main`, on demand (`workflow_dispatch`), and on pull requests that
-change a path in its `paths:` filter: the Direct substrate controller and the
-substrate core it runs on, the
+change a path in its `paths:` filter: the api's substrate module
+(`controllers/substrate`, Kubernetes code included), the Direct substrate
+controller, the substrate core it runs on and the sandbox admission model the
+core re-exports, the
 node-maintenance admin routes, the two Direct storage crates under
 `crates/l30_storage/direct/` that the substrate and those routes call, the
 internal API server and the node-id file
