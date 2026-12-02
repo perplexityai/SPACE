@@ -834,16 +834,17 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 /// Each malformation of an otherwise acceptable report, whose epoch, slot
 /// generations, extra-namespace count and first slot id are 0, whose round
 /// and generation are 1, as the opener and issuance number from 1, and whose
-/// census lists every gap kind, is INVALID_ARGUMENT and writes nothing; a
-/// round or a generation of 0, or both, is refused as another round or
-/// generation and writes nothing; and the report itself is accepted: 0 is a
-/// value, and an unset field never reads as 0. Catches a decoder that
-/// defaults an unset field or enum or refuses a round or generation of 0,
-/// alone or together, accepts an unknown enum value, a reason or gap slot
-/// that doesn't fit, a complete census with gaps or extra namespaces, or a
-/// bare census standing in for evidence, and a report the store refuses, here
-/// a duplicate slot, answered as anything but INVALID_ARGUMENT. The store's
-/// own tests cover each of its refusals.
+/// census lists every gap kind, is INVALID_ARGUMENT and writes nothing, as
+/// it is with the round and generation both 0; a round or a generation of 0,
+/// or both, is refused as another round or generation and writes nothing;
+/// and the report itself is accepted: 0 is a value, and an unset field never
+/// reads as 0. Catches a round or generation of 0 judged before the report
+/// is decoded, and a decoder that defaults an unset field or enum or refuses
+/// a round or generation of 0, alone or together, accepts an unknown enum
+/// value, a reason or gap slot that doesn't fit, a complete census with gaps
+/// or extra namespaces, or a bare census standing in for evidence, and a
+/// report the store refuses, here a duplicate slot, answered as anything but
+/// INVALID_ARGUMENT. The store's own tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
@@ -910,20 +911,29 @@ async fn malformed_reports_write_nothing() -> TestResult {
         ("duplicate slot", |q| q.slots[3].slot_id = Some(2)),
         ("node_id not a node", |q| q.node_id = "worker-a".into()),
     ];
+    // Each malformation also of the report with round and generation 0,
+    // which no round asks: malformed is judged before the round.
+    let zeroed = ReportFirewallRulesRequest {
+        round: Some(0),
+        assignment_generation: Some(0),
+        ..base.clone()
+    };
     for (label, malform) in malformations {
-        let mut request = base.clone();
-        malform(&mut request);
-        let outcome = report(client, &r.token, request).await?;
-        assert_eq!(
-            outcome.map_err(|(code, _)| code),
-            Err(Code::InvalidArgument),
-            "{label}"
-        );
-        assert_eq!(row(pool, r.node).await?, before, "{label}");
+        for (numbering, request) in [("asked", &base), ("round and generation 0", &zeroed)] {
+            let mut request = request.clone();
+            malform(&mut request);
+            let outcome = report(client, &r.token, request).await?;
+            assert_eq!(
+                outcome.map_err(|(code, _)| code),
+                Err(Code::InvalidArgument),
+                "{label}, {numbering}"
+            );
+            assert_eq!(row(pool, r.node).await?, before, "{label}, {numbering}");
+        }
     }
     // 0 is a value for the round and the generation too: each, and both, are
     // judged as another round or generation, not refused as malformed.
-    for (label, zeroed, expected) in [
+    for (label, request, expected) in [
         (
             "round 0",
             ReportFirewallRulesRequest {
@@ -940,18 +950,10 @@ async fn malformed_reports_write_nothing() -> TestResult {
             },
             Outcome::GenerationMismatch,
         ),
-        (
-            "round and generation 0",
-            ReportFirewallRulesRequest {
-                round: Some(0),
-                assignment_generation: Some(0),
-                ..base.clone()
-            },
-            Outcome::NotPending,
-        ),
+        ("round and generation 0", zeroed, Outcome::NotPending),
     ] {
         assert_eq!(
-            report(client, &r.token, zeroed).await?,
+            report(client, &r.token, request).await?,
             Ok(expected),
             "{label}"
         );
