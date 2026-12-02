@@ -720,14 +720,11 @@ async fn connect_node_ctl_channel() -> Result<Channel, tonic::transport::Error> 
     let endpoint = configure_node_ctl_endpoint(
         Endpoint::try_from(LOCAL_ENDPOINT_URI).expect("static endpoint URI is valid"),
     );
-    endpoint
-        .connect_with_connector(tower::service_fn(|_| async {
-            let stream =
-                tokio::net::UnixStream::connect(pplx_space_host_layout::paths::NODE_CTL_SOCKET)
-                    .await?;
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-        }))
-        .await
+    pplx_space_common_grpc::connect_uds_endpoint(
+        std::path::Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET),
+        endpoint,
+    )
+    .await
 }
 
 /// Connect to the node-ctl gRPC service over its node-local Unix socket.

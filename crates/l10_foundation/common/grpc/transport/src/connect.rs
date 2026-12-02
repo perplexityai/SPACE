@@ -440,6 +440,26 @@ pub async fn connect_uds_channel_with_endpoint(
     socket_path: &Path,
     endpoint: tonic::transport::Endpoint,
 ) -> Result<tonic::transport::Channel, UdsConnectError> {
+    connect_uds_endpoint(socket_path, endpoint)
+        .await
+        .map_err(|source| UdsConnectError::Transport {
+            service_name,
+            path: socket_path.to_path_buf(),
+            source,
+        })
+}
+
+/// Make one attempt to connect `endpoint` over the Unix socket at
+/// `socket_path`, and return tonic's transport error as it is. Use it where
+/// the failure is reported under the caller's own error type or message, or
+/// from a [`crate::GrpcClient`] connect closure, which names the service in
+/// its own message; [`connect_uds_channel_with_endpoint`] is the same
+/// attempt with the service name and the socket path added to the error.
+/// The endpoint's URI is not dialed: every dial opens `socket_path`.
+pub async fn connect_uds_endpoint(
+    socket_path: &Path,
+    endpoint: tonic::transport::Endpoint,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     let path = socket_path.to_path_buf();
     endpoint
         .connect_with_connector(tower::service_fn(move |_| {
@@ -450,11 +470,6 @@ pub async fn connect_uds_channel_with_endpoint(
             }
         }))
         .await
-        .map_err(|source| UdsConnectError::Transport {
-            service_name,
-            path: socket_path.to_path_buf(),
-            source,
-        })
 }
 
 /// Build a channel that opens the Unix socket when an RPC needs it.

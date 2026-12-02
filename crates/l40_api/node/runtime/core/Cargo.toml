@@ -39,7 +39,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-tower = { workspace = true }
 tracing = { workspace = true }
 zstd = { workspace = true }
 

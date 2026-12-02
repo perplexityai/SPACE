@@ -1,5 +1,6 @@
 //! Node-local notifications without importing worker, builder, or cluster APIs.
 
+use std::path::Path;
 use std::time::Duration;
 use std::{future::Future, pin::Pin, sync::LazyLock};
 
@@ -52,18 +53,16 @@ pub async fn mark_node_status_dirty() -> Result<(), tonic::Status> {
 
 fn connect() -> ConnectFuture {
     Box::pin(async {
-        Endpoint::from_static("http://[::]:50051")
+        let endpoint = Endpoint::from_static("http://[::]:50051")
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(30))
             .http2_keep_alive_interval(Duration::from_secs(10))
             .keep_alive_timeout(Duration::from_secs(5))
-            .keep_alive_while_idle(true)
-            .connect_with_connector(tower::service_fn(|_| async {
-                let stream =
-                    tokio::net::UnixStream::connect(pplx_space_host_layout::paths::NODE_CTL_SOCKET)
-                        .await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }))
-            .await
+            .keep_alive_while_idle(true);
+        pplx_space_common_grpc::connect_uds_endpoint(
+            Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET),
+            endpoint,
+        )
+        .await
     })
 }
