@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    public_operation_driver::PublicOperationExecutionResult,
     public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason},
-    public_sandbox_operations::PublicOperationExecutionResult,
     reconcile_queue::{
         NetworkPolicyTarget, ReconcileElementRef, ReconcileRef,
         enqueue_node_reconcile_refs_for_nodes,

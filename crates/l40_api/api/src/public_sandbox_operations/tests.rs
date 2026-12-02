@@ -10,7 +10,7 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
-    OperationId, OperationTargetType, PublicSandboxMetadataValue,
+    OperationId, OperationState, OperationTargetType, PublicSandboxMetadataValue,
     SandboxResources as PublicSandboxResources,
 };
 use pplx_space_snapshot_model::SnapshotId;
