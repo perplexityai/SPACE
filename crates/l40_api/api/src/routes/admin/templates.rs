@@ -185,8 +185,9 @@ fn store_contention_response(
 /// only on pool acquisition or transport, neither of which carries a SQLSTATE.
 /// It goes through the classifier anyway because exempting a statement rests on
 /// a property no reader of the call site can see, and because a transaction
-/// start that later grows a `SET LOCAL` or becomes a `Db::begin_snapshot` gets
-/// the disposition without anyone remembering to add it.
+/// start that later grows a `SET LOCAL` or a custom `BEGIN` (a different
+/// isolation level, say) gets the disposition without anyone remembering to
+/// add it.
 async fn begin_tx(
     db: &Db,
     template: Option<&TemplateName>,

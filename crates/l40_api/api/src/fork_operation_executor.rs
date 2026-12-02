@@ -150,8 +150,6 @@ fn classify_fork_attempt(
 
 #[derive(Clone)]
 pub struct ForkSandboxOperationExecutor {
-    /// The pool `store` runs on, for the sandbox reads (`fetch_sandbox`).
-    pool: PgPool,
     store: ForkOperationStore,
     substrate: Substrate,
     controller: SandboxController,
@@ -187,8 +185,7 @@ async fn failed_backup_attempt(
 impl ForkSandboxOperationExecutor {
     pub fn new(pool: PgPool, substrate: Substrate, controller: SandboxController) -> Self {
         Self {
-            store: ForkOperationStore::new(pool.clone()),
-            pool,
+            store: ForkOperationStore::new(pool),
             substrate,
             controller,
         }
@@ -331,7 +328,7 @@ impl ForkSandboxOperationExecutor {
             return Ok(());
         };
         for target_id in terminal_cleanup_target_ids(&payload) {
-            let Some(target) = fetch_sandbox(&self.pool, target_id)
+            let Some(target) = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?
             else {
@@ -454,7 +451,7 @@ impl ForkSandboxOperationExecutor {
         operation: &ClaimedPublicOperation,
         payload: &mut ForkSandboxPayloadV1,
     ) -> Result<(), ForkExecutionError> {
-        let source = fetch_sandbox(&self.pool, payload.source_sandbox_id())
+        let source = fetch_sandbox(self.store.db(), payload.source_sandbox_id())
             .await
             .map_err(ForkExecutionError::retry_error)?
             .ok_or_else(|| ForkExecutionError::not_found("source sandbox not found"))?;
@@ -837,7 +834,7 @@ impl ForkSandboxOperationExecutor {
             .await?;
 
         let copy_result = async {
-            let source = fetch_sandbox(&self.pool, payload.source_sandbox_id())
+            let source = fetch_sandbox(self.store.db(), payload.source_sandbox_id())
                 .await
                 .map_err(ForkExecutionError::retry_error)?
                 .ok_or_else(|| ForkExecutionError::not_found("source sandbox disappeared"))?;
@@ -1020,7 +1017,7 @@ impl ForkSandboxOperationExecutor {
                 results.push(result.clone());
                 continue;
             }
-            if let Some(existing) = fetch_sandbox(&self.pool, target_id)
+            if let Some(existing) = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?
             {
@@ -1133,7 +1130,7 @@ impl ForkSandboxOperationExecutor {
             .await
             {
                 Ok(Ok(Ok(_))) => {
-                    let restored = fetch_sandbox(&self.pool, target_id)
+                    let restored = fetch_sandbox(self.store.db(), target_id)
                         .await
                         .map_err(ForkExecutionError::retry_error)?
                         .ok_or_else(|| {
@@ -1279,7 +1276,7 @@ impl ForkSandboxOperationExecutor {
         target_id: SandboxId,
         operation_org_id: OrgId,
     ) -> Result<(), ForkExecutionError> {
-        let sandbox = fetch_sandbox(&self.pool, target_id)
+        let sandbox = fetch_sandbox(self.store.db(), target_id)
             .await
             .map_err(ForkExecutionError::retry_error)?;
         if let Some(sandbox) = sandbox.as_ref() {
@@ -1339,7 +1336,7 @@ impl ForkSandboxOperationExecutor {
                 results.push(result.clone());
                 continue;
             }
-            let sandbox = fetch_sandbox(&self.pool, target_id)
+            let sandbox = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
             if let Some(sandbox) = sandbox {

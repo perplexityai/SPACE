@@ -44,7 +44,7 @@ use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_admin_protocol::ListAdminNodesFilters;
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionPolicyObservation};
 use pplx_space_node_model::NodeRole;
-use pplx_space_postgres_pool::{Db, DbError, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, GetPolicyError, PolicyChange, PolicyChangeReason, RecordedChange,
     RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
@@ -1325,7 +1325,7 @@ async fn recheck_block(
     if checked_at == Some(generation) || expected.is_some_and(|expected| expected != generation) {
         return Ok(None);
     }
-    let population = read_population_in_tx(tx, boots_template_twins)
+    let population = read_population(&mut *tx, boots_template_twins)
         .await
         .map_err(|err| Box::new(read_db_error(err)))?;
     Ok(Some(Recheck {
@@ -1379,23 +1379,38 @@ fn block_at_risk(
 /// they resolve to ([`crate::controllers::substrate::Substrate::boots_template_twins`]),
 /// so a tag stops counting for a release that has one.
 ///
-/// Each read is its own statement on the pool, outside any transaction;
-/// [`read_population_in_tx`] runs both in the caller's transaction.
-async fn read_population(db: &Db, boots_template_twins: bool) -> Result<Population, DbError> {
-    let sandboxes = store::sandbox_population(db).await?;
-    let template_releases = store::template_release_population(db, boots_template_twins).await?;
+/// On `&Db` (the block check, the first-default check and the population
+/// report) each read is its own statement on the pool, outside any
+/// transaction; on `&mut Tx` (the recheck under the policy row lock) both
+/// run in the caller's transaction. One body, so the check and the recheck
+/// can't count differently.
+async fn read_population(
+    mut executor: impl PopulationExecutor,
+    boots_template_twins: bool,
+) -> Result<Population, DbError> {
+    let sandboxes = store::sandbox_population(executor.reborrow()).await?;
+    let template_releases =
+        store::template_release_population(executor.reborrow(), boots_template_twins).await?;
     Ok(Population::from_rows(sandboxes, template_releases))
 }
 
-/// [`read_population`] in the caller's transaction `tx`.
-async fn read_population_in_tx(
-    tx: &mut Tx<'_>,
-    boots_template_twins: bool,
-) -> Result<Population, DbError> {
-    let sandboxes = store::sandbox_population(&mut *tx).await?;
-    let template_releases =
-        store::template_release_population(&mut *tx, boots_template_twins).await?;
-    Ok(Population::from_rows(sandboxes, template_releases))
+/// Where [`read_population`] runs its two reads. An [`Executor`] is spent by
+/// one statement, so this hands out a fresh one per read: the pool again, or
+/// a reborrow of the same transaction.
+trait PopulationExecutor: Send {
+    fn reborrow(&mut self) -> impl Executor<'_>;
+}
+
+impl PopulationExecutor for &Db {
+    fn reborrow(&mut self) -> impl Executor<'_> {
+        &**self
+    }
+}
+
+impl PopulationExecutor for &mut Tx<'_> {
+    fn reborrow(&mut self) -> impl Executor<'_> {
+        &mut **self
+    }
 }
 
 /// The work a policy write could strand: everything bound to the
