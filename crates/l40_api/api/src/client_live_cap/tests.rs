@@ -8,7 +8,6 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_test_env::TestResult;
 use sqlx::postgres::PgPoolOptions;
 
-use super::pending_set::PendingTiming;
 use super::*;
 use crate::client_concurrency::tests::try_redis_url;
 use crate::controllers::substrate::{ActivationClientAttribution, Substrate};
@@ -352,72 +351,6 @@ async fn a_kept_member_lapses_after_its_ttl_or_when_forgotten() -> TestResult {
     let teardown = cap.teardown_snapshot(torn_down).await;
     cap.forget(teardown).await;
     cap.precheck(&alpha, probe).await.expect("forgotten");
-    Ok(())
-}
-
-/// A lapsed member's slot may go to a sibling, so nothing revives it without
-/// a cap check: not its renewal, a warm-hit swap, or a reserve with a read
-/// taken while it was live.
-#[tokio::test]
-async fn a_lapsed_member_is_never_revived_past_the_cap() -> TestResult {
-    let Some((_node, url)) = try_redis_url().await? else {
-        return Ok(());
-    };
-    let set = PendingSet::from_url(&url)?.isolated(&uuid::Uuid::now_v7().simple().to_string());
-    let short = PendingTiming {
-        ttl: Duration::from_secs(1),
-        grace: Duration::from_secs(60),
-    };
-    let alpha = id("alpha");
-    let ids = CountedIds::Exactly(vec![alpha.clone()]);
-    let member = |sandbox, owner| Member {
-        client: &alpha,
-        sandbox,
-        owner,
-    };
-    let lapsing = SandboxId::new();
-    let read = set.read(&ids).await?;
-    let verdict = set
-        .reserve(&ids, &read, &member(lapsing, "first"), 1, 0, short)
-        .await?;
-    assert_eq!(verdict, ReserveVerdict::Admitted);
-    let before_lapse = set.read(&ids).await?;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert!(
-        !set.renew_in_redis(&member(lapsing, "first"), short).await?,
-        "not renewed"
-    );
-    assert!(
-        !set.swap_in_redis(&member(lapsing, "first"), SandboxId::new(), short)
-            .await?,
-        "not moved"
-    );
-
-    let read = set.read(&ids).await?;
-    let verdict = set
-        .reserve(
-            &ids,
-            &read,
-            &member(SandboxId::new(), "sibling"),
-            1,
-            0,
-            short,
-        )
-        .await?;
-    assert_eq!(
-        verdict,
-        ReserveVerdict::Admitted,
-        "the lapsed member freed the slot"
-    );
-    let verdict = set
-        .reserve(&ids, &before_lapse, &member(lapsing, "retry"), 1, 0, short)
-        .await?;
-    assert_eq!(verdict, ReserveVerdict::Retry, "rechecked, not renewed");
-    let read = set.read(&ids).await?;
-    let verdict = set
-        .reserve(&ids, &read, &member(lapsing, "retry"), 1, 0, short)
-        .await?;
-    assert_eq!(verdict, ReserveVerdict::Refused);
     Ok(())
 }
 

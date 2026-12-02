@@ -48,7 +48,6 @@ pub mod public_sessions;
 mod public_store;
 pub mod public_template_operations;
 pub mod reconcile_queue;
-pub(crate) use pplx_space_sandbox_admission_store::redis_span as redis_otel;
 pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
 mod run;
