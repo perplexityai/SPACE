@@ -5751,6 +5751,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-cpu-admission"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-cpu-arch"
 version = "0.8.2"
 dependencies = [
@@ -9708,6 +9717,7 @@ dependencies = [
  "pplx-space-byok-model",
  "pplx-space-common-grpc",
  "pplx-space-common-jobs",
+ "pplx-space-cpu-admission",
  "pplx-space-credmgr-client",
  "pplx-space-file-io",
  "pplx-space-grpc-rate-limiter",

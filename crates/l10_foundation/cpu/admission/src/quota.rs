@@ -1,8 +1,5 @@
 //! How many codec workers to run, from the configured CPU request and the cgroup CPU quota.
 
-#[allow(unused_imports)]
-use super::*;
-
 /// How many CPU-bound zstd passes (compress or decompress) may run at
 /// once. `0` means auto-size to the CPU quota, or to the deployed CPU
 /// request when the pod has no CPU limit.
@@ -13,7 +10,7 @@ use super::*;
 /// of share-many at full speed. Bounding to the share keeps the same
 /// aggregate throughput but finishes jobs in arrival order, which is what
 /// per-job completion latency is made of.
-pub(super) fn resolved_codec_concurrency(configured: usize) -> usize {
+pub fn resolved_codec_concurrency(configured: usize) -> usize {
     if configured > 0 {
         return configured;
     }
@@ -22,7 +19,7 @@ pub(super) fn resolved_codec_concurrency(configured: usize) -> usize {
     // unless the pod is cpuset-pinned. Read the quota directly. Without a
     // quota (the pod runs limit-less), the deployed whole-core CPU request
     // arrives as WORKER_THREADS (Downward API on Kubernetes, Environment=
-    // in the direct systemd units) and is the intended share — affinity
+    // in systemd units) and is the intended share — affinity
     // would size to every core of a metal host. Affinity remains the last
     // resort for undeployed contexts.
     detect_cgroup_cpu_quota_cores()
@@ -87,3 +84,6 @@ pub(super) fn detect_cgroup_cpu_quota_cores() -> Option<usize> {
         .ok()?;
     cores_from_cfs_quota(quota, period)
 }
+
+#[cfg(test)]
+mod tests;
