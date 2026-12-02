@@ -358,6 +358,7 @@ impl SnapshotScheduler {
         })
     }
 
+    #[cfg(test)]
     pub async fn is_active(&self, sandbox_id: &str) -> bool {
         let map = self.sandboxes.lock().await;
         map.contains_key(sandbox_id)
