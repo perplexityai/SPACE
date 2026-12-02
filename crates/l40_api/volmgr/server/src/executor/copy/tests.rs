@@ -242,10 +242,9 @@ async fn cancellation_and_invalid_recovered_payloads_cannot_start_a_copy() {
 
 #[tokio::test(start_paused = true)]
 async fn copy_deadline_refuses_late_attempts_and_bounds_a_running_copy() {
-    // Without static credentials an exchange would fail as unavailable, so a
-    // permanent deadline refusal proves the check runs first.
-    let (store, _, mut job) = fixture(Some(vec![1, 2, 3]), false);
-    let executor = TransferExecutor::new_for_test(Default::default(), store.clone());
+    // A copy whose deadline has passed fails permanently and never reaches the
+    // object store, even with credentials at hand.
+    let (store, executor, mut job) = fixture(Some(vec![1, 2, 3]), false);
     let base = request();
     let mut late = base.clone();
     late.not_after_unix_ms = Some(0);
