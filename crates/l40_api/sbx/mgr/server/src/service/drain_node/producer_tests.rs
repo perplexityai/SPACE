@@ -229,7 +229,9 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
         producer_in_flight(&service, &id).await;
 
         let first = service.activation_seal.status();
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert!(!finished(&report), "{state}: {report:?}");
         let pending: Vec<_> = kinds(&report)
             .into_iter()
@@ -261,7 +263,9 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
         drop(wake);
         service.drain_actions.wait_idle().await;
         let first = service.activation_seal.status();
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert!(!finished(&report), "{state}: {report:?}");
         assert_eq!(
             report
@@ -279,7 +283,9 @@ async fn a_snapshot_in_flight_on_a_sealed_node_keeps_the_drain_pending() {
             .mark_backup_completed(published.local_artifact_id.parse().unwrap())
             .unwrap();
         let first = service.activation_seal.status();
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert!(finished(&report), "{state}: {report:?}");
         service.drain_actions.wait_idle().await;
         service.activation_seal.assert_quiesced();
@@ -392,7 +398,9 @@ async fn a_producer_admitted_before_the_seal_keeps_its_row_pending_until_its_art
         ..first
     };
 
-    let report = service.finish_drain(7, &missed, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &missed, DrainScans::default(), work_of(&service))
+        .await;
     assert!(report.evacuated.is_empty(), "{report:?}");
     assert_eq!(kinds(&report), [(id.clone(), WireWait::External, false)]);
     assert!(
@@ -411,7 +419,9 @@ async fn a_producer_admitted_before_the_seal_keeps_its_row_pending_until_its_art
         .published_artifact
         .expect("the snapshot is published");
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(kinds(&report), [(id.clone(), WireWait::Moving, false)]);
     service.drain_actions.wait_idle().await;
@@ -421,7 +431,9 @@ async fn a_producer_admitted_before_the_seal_keeps_its_row_pending_until_its_art
         .mark_backup_completed(published.local_artifact_id.parse().unwrap())
         .unwrap();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(finished(&report), "{report:?}");
     assert_eq!(
         report
@@ -529,7 +541,9 @@ async fn a_producer_ending_after_a_cancel_clears_its_entry() {
     snapshot.await.unwrap().unwrap();
     service.activation_seal.assert_quiesced();
     let first = service.begin_drain(8, HOLD).unwrap();
-    let report = service.finish_drain(8, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(8, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(
         report
             .pending
@@ -660,7 +674,9 @@ async fn a_rollback_of_a_running_sandbox_leaves_the_drain_pending() {
     );
     for _ in 0..2 {
         let first = service.activation_seal.status();
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert!(!finished(&report), "{report:?}");
         assert_eq!(kinds(&report), [(id.clone(), WireWait::External, false)]);
         assert_eq!(report.pending[0].reason, STOPPED_REASON);
@@ -708,7 +724,9 @@ async fn a_rollback_holds_its_producer_token_until_it_returns() {
     // The seal lands mid-rollback: the drain reports the rollback pending.
     service.begin_drain(7, HOLD).unwrap();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert!(
         report.pending.iter().any(|entry| entry.sandbox_id == id
@@ -724,7 +742,9 @@ async fn a_rollback_holds_its_producer_token_until_it_returns() {
     assert!(ended.message().contains("rootfs.ext4"), "{ended:?}");
     service.activation_seal.assert_quiesced();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(
         !report
             .pending
@@ -893,7 +913,9 @@ async fn an_idle_stop_holds_its_producer_token_until_its_write_commits() {
     // reports the stop pending, though the row reads evacuated.
     service.begin_drain(7, HOLD).unwrap();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(kinds(&report), [snapshot_entry(&id, false)]);
     assert_eq!(report.pending[0].reason, SNAPSHOT_REASON);
@@ -912,7 +934,9 @@ async fn an_idle_stop_holds_its_producer_token_until_its_write_commits() {
     );
     service.activation_seal.assert_quiesced();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(kinds(&report), [(id.clone(), WireWait::External, false)]);
     assert_eq!(report.pending[0].reason, STOPPED_REASON);

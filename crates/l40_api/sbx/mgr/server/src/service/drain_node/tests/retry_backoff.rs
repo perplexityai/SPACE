@@ -101,7 +101,9 @@ fn suspends(node_manager: &crate::node_manager_transport::fake::ServedNodeManage
 /// doesn't measure, once what it started has ended.
 async fn drain_call(service: &SandboxManagerService, generation: u64) -> DrainReport {
     let first = service.begin_drain(generation, EVACUATE).unwrap();
-    let report = service.finish_drain(generation, &first, DrainScans::default(), work_of(service));
+    let report = service
+        .finish_drain(generation, &first, DrainScans::default(), work_of(service))
+        .await;
     service.drain_actions.wait_idle().await;
     report
 }

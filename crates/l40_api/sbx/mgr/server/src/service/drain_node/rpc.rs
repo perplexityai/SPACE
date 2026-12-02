@@ -133,7 +133,7 @@ impl SandboxManagerService {
                     Ok(DrainNodeResponse {
                         generation,
                         result: Some(DrainResult::Drain(
-                            self.finish_drain(generation, &first, scans, work),
+                            self.finish_drain(generation, &first, scans, work).await,
                         )),
                     })
                 }
@@ -298,13 +298,15 @@ impl SandboxManagerService {
     /// The locks, the second read and its comparisons run together on a
     /// blocking thread, in the caller's span, since no await interrupts the
     /// read's SQLite scans and file reads: the call's timeout answers without
-    /// waiting for them. A confirm whose caller has gone before it starts
-    /// takes no lock and starts no read. One under way stops at its next
-    /// check, so its locks outlive the call by at most the one step in
-    /// progress, which nothing interrupts: the wait for the database
-    /// connection and the scans, one upload job's lookup, one row's files, or
-    /// the final reads of the seal, which wait while a concurrent seal is
-    /// persisted.
+    /// waiting for them. Cancellation is cooperative: the confirm asks
+    /// before each lock and inside the read ([`Self::read_plan_reads_while`]),
+    /// and once given up it drops its locks and stops. A confirm whose caller
+    /// has gone before it starts takes no lock and starts no read; one under
+    /// way keeps its locks past the call by at most the one step in progress:
+    /// the wait for the database connection and the scans, one upload job's
+    /// lookup, one row's files, the in-memory work up to the next check, or,
+    /// after the read's last check, the comparisons and the final reads of
+    /// the seal, which wait while a concurrent seal is persisted.
     pub(super) async fn finish_full_preview(
         &self,
         first: PlanReads,
@@ -335,6 +337,9 @@ impl SandboxManagerService {
                 .rows
                 .iter()
                 .map(|row| {
+                    if !wanted() {
+                        return Err(gone());
+                    }
                     service
                         .write_gate
                         .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
@@ -439,7 +444,7 @@ impl SandboxManagerService {
     /// sealing, before its scans; `scans` are what the scans that ran
     /// outside the rows found. Every reason the drain isn't finished is an
     /// entry, so it is finished exactly when nothing is pending or blocked.
-    pub(super) fn finish_drain(
+    pub(super) async fn finish_drain(
         &self,
         generation: u64,
         first: &ActivationSealStatus,
@@ -453,6 +458,7 @@ impl SandboxManagerService {
             pool_members,
         } = self
             .run_drain_pass(generation, work)
+            .await
             .unwrap_or_else(read_failed);
         fold_scans(&mut plan, &rows, scans, first);
         // A cancelled generation is never sealed again, so the same
@@ -544,7 +550,7 @@ impl SandboxManagerService {
     /// to evacuate), and starts what the plan asks for.
     /// A seal no longer under `generation` starts nothing and touches none
     /// of the drain's memory. An error is the scan that failed.
-    pub(super) fn run_drain_pass(
+    pub(super) async fn run_drain_pass(
         &self,
         generation: u64,
         work: DrainWork,
@@ -564,7 +570,7 @@ impl SandboxManagerService {
             inputs.now = self.drain_actions.now();
         }
         let mut plan = plan(&rows, &inputs);
-        self.confirm_finished_rows(&mut plan, &rows, &inputs);
+        self.confirm_finished_rows(&mut plan, &rows, &inputs).await;
         if sealed {
             // A failure counts while the drain still works on its sandbox,
             // starting it or waiting for it; one that succeeded, or moved
@@ -603,7 +609,20 @@ impl SandboxManagerService {
     /// pending backups changed since the plan's read is left pending too; the
     /// next call plans both again. The locks are dropped before the plan's
     /// work starts.
-    pub(super) fn confirm_finished_rows(
+    ///
+    /// The locks, the second read and its comparisons run together on a
+    /// blocking thread, in the caller's span, since no await interrupts the
+    /// read's SQLite scans and file reads: the call's timeout answers without
+    /// waiting for them, and a pass whose call has ended starts nothing.
+    /// Cancellation is cooperative: the confirm asks before each lock, inside
+    /// the read ([`Self::read_plan_reads_while`]) and before each row's
+    /// comparison, and once given up it drops its locks and stops. A confirm
+    /// whose caller has gone before it starts takes no lock and starts no
+    /// read; one under way keeps its locks past the call by at most the one
+    /// step in progress: the wait for the database connection and the scans,
+    /// one upload job's lookup, one row's files, or the in-memory work up to
+    /// the next check.
+    pub(super) async fn confirm_finished_rows(
         &self,
         plan: &mut DrainPlan,
         rows: &[DrainRow],
@@ -614,9 +633,72 @@ impl SandboxManagerService {
             .iter()
             .map(|wait| wait.sandbox_id.clone())
             .collect();
+        let finished = || rows.iter().filter(|row| !waiting.contains(&row.sandbox_id));
+        if finished().next().is_none() {
+            return;
+        }
+        let abandoned = tokio_util::sync::CancellationToken::new();
+        let _abandon_on_drop = abandoned.clone().drop_guard();
+        let span = tracing::Span::current();
+        let service = self.clone();
+        let candidates: Vec<DrainRow> = finished().cloned().collect();
+        let (local_only, pending_backups) =
+            (inputs.local_only.clone(), inputs.pending_backups.clone());
+        let rechecks = tokio::task::spawn_blocking(move || {
+            let _span = span.entered();
+            service.confirm_rows_while(&candidates, &local_only, &pending_backups, || {
+                !abandoned.is_cancelled()
+            })
+        })
+        .await;
+        let rechecks = match rechecks {
+            Ok(Some(rechecks)) => rechecks,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // Given up, which only a caller that has gone leaves, or never run:
+            // nothing is confirmed.
+            not_run => {
+                let why = match not_run {
+                    Err(error) => {
+                        format!("its confirm under its artifact lock didn't run: {error}")
+                    }
+                    Ok(_) => "its confirm under its artifact lock was given up".to_owned(),
+                };
+                finished()
+                    .map(|row| (row.sandbox_id.clone(), why.clone()))
+                    .collect()
+            }
+        };
+        for (id, why) in rechecks {
+            plan.recheck(&id, &why);
+        }
+    }
+
+    /// [`Self::confirm_finished_rows`]' locks, read and comparisons of the
+    /// finished `rows`, read with `local_only` and `pending_backups`, while
+    /// `wanted` answers true: each row left pending, in order, with why.
+    /// `None` once `wanted` has answered false, which is kept, as the read
+    /// keeps it: the locks taken are dropped at once and nothing is
+    /// confirmed.
+    pub(super) fn confirm_rows_while(
+        &self,
+        rows: &[DrainRow],
+        local_only: &LocalOnlyArtifacts,
+        pending_backups: &BTreeMap<String, BTreeSet<String>>,
+        wanted: impl Fn() -> bool,
+    ) -> Option<Vec<(String, String)>> {
+        let given_up = std::cell::Cell::new(false);
+        let wanted = || {
+            given_up.set(given_up.get() || !wanted());
+            !given_up.get()
+        };
+        let recheck = |row: &DrainRow, why: &str| (row.sandbox_id.clone(), why.to_owned());
+        let mut rechecks = Vec::new();
         let mut guards = Vec::new();
         let mut held = Vec::new();
-        for row in rows.iter().filter(|row| !waiting.contains(&row.sandbox_id)) {
+        for row in rows {
+            if !wanted() {
+                return None;
+            }
             match self
                 .write_gate
                 .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
@@ -625,34 +707,40 @@ impl SandboxManagerService {
                     guards.push(guard);
                     held.push(row);
                 }
-                None => plan.recheck(&row.sandbox_id, "another writer holds its artifacts"),
+                None => rechecks.push(recheck(row, "another writer holds its artifacts")),
             }
         }
         if held.is_empty() {
-            return;
+            return Some(rechecks);
         }
-        let again = match self.read_plan_reads() {
+        let again = match self.read_plan_reads_while(wanted) {
             Ok(again) => again,
+            Err(_) if !wanted() => return None,
             Err(error) => {
-                for row in held {
-                    plan.recheck(
-                        &row.sandbox_id,
-                        &format!("its read under its artifact lock failed: {error}"),
-                    );
-                }
-                return;
+                let why = format!("its read under its artifact lock failed: {error}");
+                rechecks.extend(held.into_iter().map(|row| recheck(row, &why)));
+                return Some(rechecks);
             }
         };
+        // Each id's first row, as a search of the rows in order finds it.
+        let mut read_rows = std::collections::HashMap::with_capacity(again.rows.len());
+        for read in &again.rows {
+            read_rows.entry(read.sandbox_id.as_str()).or_insert(read);
+        }
         for row in held {
+            if !wanted() {
+                return None;
+            }
             let id = &row.sandbox_id;
-            let unchanged = again.rows.iter().find(|read| read.sandbox_id == *id) == Some(row)
-                && again.inputs.local_only.get(id) == inputs.local_only.get(id)
-                && again.inputs.pending_backups.get(id) == inputs.pending_backups.get(id);
+            let unchanged = read_rows.get(id.as_str()) == Some(&row)
+                && again.inputs.local_only.get(id) == local_only.get(id)
+                && again.inputs.pending_backups.get(id) == pending_backups.get(id);
             if !unchanged {
-                plan.recheck(id, "its row changed while the drain read it");
+                rechecks.push(recheck(row, "its row changed while the drain read it"));
             }
         }
         drop(guards);
+        Some(rechecks)
     }
 
     /// Read node-manager's whole orphan inventory, one page at a time,
