@@ -28,6 +28,7 @@ use pplx_space_internal_api_server::{
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_node_registration_store::K8sNodeRegistration;
+use pplx_space_node_status_store::test_support::snapshot_stamps;
 use pplx_space_node_template_inventory_store::node_template_builds;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_postgres_pool::Db;
@@ -4999,13 +5000,11 @@ async fn only_a_pruned_inventory_stamps_the_census_timestamp() -> TestResult {
             });
         service.publish_node_state(request).await
     };
-    let pruned_at = async || {
-        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-            "SELECT sandbox_inventory_pruned_at FROM node_status_snapshots WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .fetch_one(&db.pool)
-        .await
+    let pruned_at = async || -> TestResult<Option<time::OffsetDateTime>> {
+        Ok(snapshot_stamps(&db.pool, node_id)
+            .await?
+            .ok_or("the node must have a snapshot")?
+            .sandbox_inventory_pruned_at)
     };
 
     // A complete inventory the server can parse prunes, so it stamps. Each

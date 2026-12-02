@@ -1,8 +1,9 @@
-//! Seeding `node_status_snapshots` rows for tests.
+//! Seeding and reading `node_status_snapshots` rows for tests.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
 
 /// A node status snapshot to seed, relative to the database clock. The
 /// default is reachable, fresh for another minute and observed now, with a
@@ -72,4 +73,37 @@ pub async fn upsert_snapshot(
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// The columns of a node's snapshot that production reads only inside
+/// predicates ([`crate::environment_evidence`], [`crate::environment_refusal`],
+/// the residency census and backup-inventory gates) or other stores'
+/// statements, so no production read returns them.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct SnapshotStamps {
+    pub sandbox_inventory_pruned_at: Option<OffsetDateTime>,
+    pub local_backup_inventory_reported_at: Option<OffsetDateTime>,
+    pub usable_environment_refs: Option<Vec<String>>,
+    pub known_environment_refs: Option<Vec<String>>,
+    pub environment_refs_received_at: Option<OffsetDateTime>,
+}
+
+/// `node`'s [`SnapshotStamps`], or `None` when it has no snapshot. Takes no
+/// lock.
+pub async fn snapshot_stamps(
+    executor: impl Executor<'_>,
+    node: NodeId,
+) -> Result<Option<SnapshotStamps>, DbError> {
+    Ok(sqlx::query_as::<_, SnapshotStamps>(sql!(
+        "SELECT sandbox_inventory_pruned_at,
+                local_backup_inventory_reported_at,
+                usable_environment_refs,
+                known_environment_refs,
+                environment_refs_received_at
+         FROM node_status_snapshots
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
 }

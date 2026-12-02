@@ -26,6 +26,7 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
     try_pg_test_db_with_max_connections,
 };
+use pplx_space_node_status_store::test_support::snapshot_stamps;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind as ProtoArtifactKind, PendingLocalBackup};
 use pplx_space_sql_locator::sql;
@@ -359,14 +360,10 @@ impl Mirror {
     }
 
     async fn gate(&self) -> TestResult<Option<OffsetDateTime>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT local_backup_inventory_reported_at
-               FROM node_status_snapshots
-              WHERE node_id = $1"
-        ))
-        .bind(self.node_id)
-        .fetch_one(self.pool())
-        .await?)
+        Ok(snapshot_stamps(self.pool(), self.node_id)
+            .await?
+            .ok_or("the node must have a snapshot")?
+            .local_backup_inventory_reported_at)
     }
 
     /// The gate a census just stamped. Each publication stamps at its own
