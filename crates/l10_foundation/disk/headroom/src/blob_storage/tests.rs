@@ -106,3 +106,33 @@ fn concurrent_uploads_share_available_capacity(storage_fixture: StorageFixture) 
     ));
     drop((first, second));
 }
+
+#[rstest]
+fn admission_debug_shows_root_floor_and_pending_bytes(storage_fixture: StorageFixture) {
+    let _reservation = storage_fixture
+        .admission
+        .reserve(40)
+        .expect("reserve upload");
+
+    assert_eq!(
+        format!("{:?}", storage_fixture.admission),
+        r#"BlobStorageAdmission { root: "/test/cache", min_available_bytes: 20, pending_bytes: 40, .. }"#
+    );
+    let _held = storage_fixture.admission.pending_bytes.lock().unwrap();
+    assert!(format!("{:?}", storage_fixture.admission).contains("pending_bytes: <locked>"));
+}
+
+#[rstest]
+fn reservation_debug_shows_root_floor_and_remaining_bytes(storage_fixture: StorageFixture) {
+    let reservation = storage_fixture
+        .admission
+        .reserve(40)
+        .expect("reserve upload");
+
+    assert_eq!(
+        format!("{reservation:?}"),
+        r#"BlobStorageReservation { root: "/test/cache", min_available_bytes: 20, remaining_bytes: 40, pending_bytes: 40, .. }"#
+    );
+    let _held = storage_fixture.admission.pending_bytes.lock().unwrap();
+    assert!(format!("{reservation:?}").contains("pending_bytes: <locked>"));
+}

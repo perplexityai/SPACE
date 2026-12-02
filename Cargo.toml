@@ -145,6 +145,7 @@ members = [
     "crates/l10_foundation/reflink",
     "crates/l10_foundation/nofollow/fs",
     "crates/l10_foundation/root/command",
+    "crates/l10_foundation/disk/headroom",
     "crates/l10_foundation/common/jobs",
     "crates/l10_foundation/lru/reaper",
     "crates/l10_foundation/common/proto/build",
@@ -462,6 +463,7 @@ pplx-space-sparse-file = { path = "crates/l10_foundation/sparse/file" }
 pplx-space-reflink = { path = "crates/l10_foundation/reflink" }
 pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
+pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }
 pplx-space-lru-reaper = { path = "crates/l10_foundation/lru/reaper" }
 pplx-space-common-proto-build = { path = "crates/l10_foundation/common/proto/build" }
