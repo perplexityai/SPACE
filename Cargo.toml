@@ -142,6 +142,7 @@ members = [
     "crates/l10_foundation/durations",
     "crates/l10_foundation/stopwatch",
     "crates/l10_foundation/cgroup/v2",
+    "crates/l10_foundation/pidfd/process",
     "crates/l10_foundation/common/cli",
     "crates/l10_foundation/connection/admission",
     "crates/l10_foundation/common/grpc/transport",
@@ -471,6 +472,7 @@ pplx-space-ip-cidr = { path = "crates/l10_foundation/ip/cidr" }
 pplx-space-durations = { path = "crates/l10_foundation/durations" }
 pplx-space-stopwatch = { path = "crates/l10_foundation/stopwatch" }
 pplx-space-cgroup-v2 = { path = "crates/l10_foundation/cgroup/v2" }
+pplx-space-pidfd-process = { path = "crates/l10_foundation/pidfd/process" }
 pplx-space-common-cli = { path = "crates/l10_foundation/common/cli" }
 pplx-space-connection-admission = { path = "crates/l10_foundation/connection/admission" }
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }

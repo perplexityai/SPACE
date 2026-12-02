@@ -534,11 +534,9 @@ impl RuntimeSupervisor for RuntimeSupervisorService {
                 )));
             }
         };
-        match process
-            .sandbox_ownership(&sandbox_id.to_string())
-            .map_err(|error| {
-                Status::unavailable(format!("process ownership unavailable: {error}"))
-            })? {
+        match launch::sandbox_ownership(&process, &sandbox_id.to_string()).map_err(|error| {
+            Status::unavailable(format!("process ownership unavailable: {error}"))
+        })? {
             launch::ProcessOwnership::Gone => {
                 return Ok(Response::new(StopProcessResponse { success: false }));
             }
@@ -764,7 +762,7 @@ impl RuntimeSupervisorService {
                 match launch::ProcessHandle::open(pid) {
                     Ok(handle) => {
                         if let Err(cleanup_error) =
-                            handle.signal_if_owned(&sandbox_id.to_string(), libc::SIGKILL)
+                            launch::signal_if_owned(&handle, &sandbox_id.to_string(), libc::SIGKILL)
                         {
                             tracing::warn!(%sandbox_id, pid, %cleanup_error, "failed to kill firecracker after pid publication failure");
                         }
@@ -1028,11 +1026,9 @@ impl RuntimeSupervisorService {
                 )));
             }
         };
-        match process
-            .sandbox_ownership(&sandbox_id.to_string())
-            .map_err(|error| {
-                Status::unavailable(format!("process ownership unavailable: {error}"))
-            })? {
+        match launch::sandbox_ownership(&process, &sandbox_id.to_string()).map_err(|error| {
+            Status::unavailable(format!("process ownership unavailable: {error}"))
+        })? {
             launch::ProcessOwnership::Gone => return Ok(Vec::new()),
             launch::ProcessOwnership::Foreign => {
                 return Err(Status::permission_denied(format!(

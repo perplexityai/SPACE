@@ -7768,19 +7768,18 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-network-roles",
+ "pplx-space-pidfd-process",
  "pplx-space-reflink",
  "pplx-space-sandbox-model",
  "pplx-space-template-runtime",
  "pplx-space-test-env",
  "pplx-space-transparent-proxy-socket",
- "pplx-space-uds-peer-auth",
  "prost",
  "rustix",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "socket2",
  "subtle",
  "tempfile",
  "thiserror 2.0.20",
@@ -8121,6 +8120,21 @@ version = "0.8.2"
 dependencies = [
  "nix 0.31.3",
  "tempfile",
+]
+
+[[package]]
+name = "pplx-space-pidfd-process"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-host-linux",
+ "pplx-space-linux-ids",
+ "pplx-space-uds-peer-auth",
+ "rustix",
+ "socket2",
+ "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]

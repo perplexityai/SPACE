@@ -549,7 +549,7 @@ enum StopRefusal {
 #[case::node_manager_pid(
     StopRefusal::NodeManagerPid,
     Code::FailedPrecondition,
-    "refusing to signal node-manager pid"
+    "refusing to signal own pid"
 )]
 #[case::foreign_process(
     StopRefusal::ForeignProcess,

@@ -1243,7 +1243,7 @@ impl NodeManagerService {
             }
             Err(error) => return Err(Status::unavailable(format!("open process handle: {error}"))),
         };
-        match process.sandbox_ownership(sandbox_id).map_err(|error| {
+        match launch::sandbox_ownership(&process, sandbox_id).map_err(|error| {
             Status::unavailable(format!("process ownership unavailable: {error}"))
         })? {
             launch::ProcessOwnership::Gone => {
@@ -1280,7 +1280,7 @@ impl NodeManagerService {
                     error.code(),
                     tonic::Code::PermissionDenied | tonic::Code::FailedPrecondition
                 ) && matches!(
-                    process.sandbox_ownership(sandbox_id),
+                    launch::sandbox_ownership(&process, sandbox_id),
                     Ok(launch::ProcessOwnership::Gone)
                 ) =>
             {
