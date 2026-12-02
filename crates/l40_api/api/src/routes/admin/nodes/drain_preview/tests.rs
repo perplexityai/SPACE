@@ -217,7 +217,7 @@ struct ScriptedPreviews(BTreeMap<String, Result<PreviewDrainNodeResponse, DrainP
 impl V2DrainProbe for ScriptedPreviews {
     fn preview<'a>(
         &'a self,
-        _state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         let script = target
@@ -241,7 +241,7 @@ struct LoggedPreviews {
 impl V2DrainProbe for LoggedPreviews {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        substrate: &'a crate::controllers::substrate::Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         if let Some(name) = target
@@ -251,7 +251,7 @@ impl V2DrainProbe for LoggedPreviews {
         {
             self.called.lock().expect("call log").push(name.clone());
         }
-        self.script.preview(state, target)
+        self.script.preview(substrate, target)
     }
 }
 
@@ -601,7 +601,7 @@ struct SlowPreview {
 impl V2DrainProbe for SlowPreview {
     fn preview<'a>(
         &'a self,
-        _state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
@@ -907,18 +907,19 @@ async fn the_deadline_bounds_the_reads_and_the_node_call_together() -> TestResul
 /// locking `nodes` so the preview's re-read of its drain columns waits: the
 /// lock is held until the probe is dropped.
 struct SealedWhileNodesLocked {
+    pool: sqlx::PgPool,
     lock: tokio::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
 }
 
 impl V2DrainProbe for SealedWhileNodesLocked {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            let lock = lock_nodes(&state.pool).await.expect("lock nodes");
+            let lock = lock_nodes(&self.pool).await.expect("lock nodes");
             *self.lock.lock().await = Some(lock);
             Err(DrainPreviewError::Sealed(
                 "node activations are sealed (generation 7)".to_owned(),
@@ -940,6 +941,7 @@ impl V2DrainProbe for SealedWhileNodesLocked {
 async fn the_deadline_bounds_the_sealed_answers_re_read() -> TestResult {
     let Some(harness) = admin_router_harness_with(|state| {
         state.v2_drain_probe = std::sync::Arc::new(SealedWhileNodesLocked {
+            pool: state.pool.clone(),
             lock: tokio::sync::Mutex::new(None),
         });
     })
@@ -1246,12 +1248,12 @@ async fn a_sealed_or_busy_node_answers_its_own_refusal() -> TestResult {
 
 /// A node that answers the preview as sealed once its row is gone: it
 /// deletes the node it is asked about, by its Kubernetes name, first.
-struct SealedOnceDeleted;
+struct SealedOnceDeleted(sqlx::PgPool);
 
 impl V2DrainProbe for SealedOnceDeleted {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
@@ -1261,14 +1263,12 @@ impl V2DrainProbe for SealedOnceDeleted {
                 .expect("a Kubernetes node");
             // As node drain's delete of a gone node's row: the node has no
             // heartbeat and nothing names it.
-            let node_id = pplx_space_node_registration_store::lookup::worker_for_k8s_node_name(
-                &state.pool,
-                name,
-            )
-            .await
-            .expect("look the node up")
-            .expect("the node is registered");
-            let mut tx = state.pool.begin().await.expect("begin");
+            let node_id =
+                pplx_space_node_registration_store::lookup::worker_for_k8s_node_name(&self.0, name)
+                    .await
+                    .expect("look the node up")
+                    .expect("the node is registered");
+            let mut tx = self.0.begin().await.expect("begin");
             let deleted =
                 pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node(
                     &mut *tx,
@@ -1295,7 +1295,7 @@ impl V2DrainProbe for SealedOnceDeleted {
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_gone_by_the_sealed_answers_re_read_is_not_found() -> TestResult {
     let Some(harness) = admin_router_harness_with(|state| {
-        state.v2_drain_probe = std::sync::Arc::new(SealedOnceDeleted);
+        state.v2_drain_probe = std::sync::Arc::new(SealedOnceDeleted(state.pool.clone()));
     })
     .await?
     else {
@@ -1581,17 +1581,17 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
-struct IdentityChangesDuringPreview(NodeId);
+struct IdentityChangesDuringPreview(NodeId, sqlx::PgPool);
 
 impl V2DrainProbe for IdentityChangesDuringPreview {
     fn preview<'a>(
         &'a self,
-        state: &'a AppState,
+        _substrate: &'a crate::controllers::substrate::Substrate,
         _target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
     ) -> V2DrainPreview<'a> {
         Box::pin(async move {
             // A replacement Node registers under a new UID.
-            let mut conn = state.pool.acquire().await.expect("acquire");
+            let mut conn = self.1.acquire().await.expect("acquire");
             let registered = pplx_space_node_registration_store::register_k8s_node(
                 &mut *conn,
                 pplx_space_node_registration_store::K8sNodeRegistration {
@@ -1622,7 +1622,8 @@ async fn a_replaced_identity_cannot_use_a_successful_receipt() -> TestResult {
     let node = insert_node(&harness.db.pool, "worker", "k8s", "replaced").await?;
     heartbeat(&harness.db.pool, node).await?;
     let mut state = harness.state.clone();
-    state.v2_drain_probe = std::sync::Arc::new(IdentityChangesDuringPreview(node));
+    state.v2_drain_probe =
+        std::sync::Arc::new(IdentityChangesDuringPreview(node, state.pool.clone()));
     let (status, body) =
         answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
