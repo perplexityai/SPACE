@@ -33,7 +33,7 @@ pub enum Authentication {
 pub enum AuthenticationError {
     #[error(transparent)]
     Directory(#[from] VerifyError),
-    #[error(transparent)]
+    #[error("execution artifact: {0}")]
     Verity(#[from] VerityError),
     #[error(
         "execution source must be a regular, root-owned file without group or other write access"

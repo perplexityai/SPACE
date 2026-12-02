@@ -1,10 +1,42 @@
-//! Linux file integrity for immutable execution artifacts. Expected digests
-//! belong to the trusted catalog, never to downloader-supplied metadata.
+//! Linux fs-verity integrity for immutable files: measure a file's digest,
+//! enable verity, check a digest, and hard-link the measured inode by
+//! descriptor. Expected digests belong to a trusted source, never to
+//! downloader-supplied metadata.
 
 use std::fs::File;
 use std::path::Path;
 
-pub use pplx_space_execution_catalog::verity::VerityDigest;
+use pplx_space_content_digest::{Digest, DigestParseError};
+
+/// SHA-256 fs-verity descriptor digest: 4096-byte blocks, no salt, version 1.
+/// This is distinct from SHA-256 over the file's contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct VerityDigest(Digest);
+
+impl VerityDigest {
+    pub const fn new(digest: Digest) -> Self {
+        Self(digest)
+    }
+
+    pub const fn digest(self) -> Digest {
+        self.0
+    }
+}
+
+impl std::str::FromStr for VerityDigest {
+    type Err = DigestParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+impl std::fmt::Display for VerityDigest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerityError {
@@ -12,14 +44,14 @@ pub enum VerityError {
     Unsupported,
     #[error("file does not have fs-verity enabled")]
     Unsealed,
-    #[error("fs-verity digest {actual} differs from catalog digest {expected}")]
+    #[error("fs-verity digest {actual} differs from expected digest {expected}")]
     Mismatch {
         expected: VerityDigest,
         actual: VerityDigest,
     },
     #[error("fs-verity returned an unsupported digest algorithm or length")]
     DigestFormat,
-    #[error("{operation} execution artifact: {source}")]
+    #[error("{operation} file: {source}")]
     Io {
         operation: &'static str,
         #[source]
@@ -48,10 +80,14 @@ impl SealedFile {
     }
 }
 
+/// Hard-link `file`'s own inode at `destination`, which must name a file in
+/// a parent that is not a symlink and must not exist yet. A bare relative
+/// name has an empty parent and fails with `NotFound`; on targets other than
+/// Linux this returns `Unsupported`.
 /// Linux requires CAP_DAC_READ_SEARCH for linkat(AT_EMPTY_PATH); retain it
-/// when restricting node-manager's capabilities. See linkat(2).
+/// when restricting the caller's capabilities. See linkat(2).
 #[cfg(target_os = "linux")]
-pub(crate) fn link_file(file: &File, destination: &Path) -> std::io::Result<()> {
+pub fn link_file(file: &File, destination: &Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -84,15 +120,15 @@ pub(crate) fn link_file(file: &File, destination: &Path) -> std::io::Result<()> 
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn link_file(_file: &File, _destination: &Path) -> std::io::Result<()> {
+pub fn link_file(_file: &File, _destination: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Read-only availability query on an opened execution-filesystem directory.
+/// Read-only availability query on an opened directory of the filesystem.
 /// ENODATA proves the ioctl exists, not that sealing a particular file with
 /// our parameters will succeed. Sealing failures still fail closed.
-#[cfg(any(feature = "artifact-store", test))]
-pub(crate) fn filesystem_has_verity_api(directory: &File) -> Result<bool, VerityError> {
+/// Returns `false` only when the ioctl is unsupported; other failures are errors.
+pub fn filesystem_has_verity_api(directory: &File) -> Result<bool, VerityError> {
     match measure(directory) {
         Ok(_) | Err(VerityError::Unsealed) => Ok(true),
         Err(VerityError::Unsupported) => Ok(false),
@@ -110,11 +146,10 @@ pub fn check(file: &File, expected: VerityDigest) -> Result<(), VerityError> {
 
 /// Seal in place. Existing readers and hard links retain the same inode.
 /// The caller must first verify mutable content through this descriptor, or
-/// have just published it through the verified-copy path under the namespace
-/// lock with root-only mutation authority. A post-seal mismatch cannot make
-/// this inode writable again.
-#[cfg(any(feature = "artifact-store", test))]
-pub(crate) fn seal(file: &File, expected: VerityDigest) -> Result<(), VerityError> {
+/// have just published it through a verified copy under a lock, with
+/// root-only mutation authority. A post-seal mismatch cannot make
+/// this inode writable again. An already sealed file is only checked.
+pub fn seal(file: &File, expected: VerityDigest) -> Result<(), VerityError> {
     match measure(file) {
         Ok(_) => return check(file, expected),
         Err(VerityError::Unsealed) => {}
@@ -168,9 +203,10 @@ pub fn measure(file: &File) -> Result<VerityDigest, VerityError> {
     ))
 }
 
+/// Enable fs-verity with SHA-256, 4096-byte blocks and no salt. A file that
+/// already has fs-verity succeeds; nothing checks its digest (see [`seal`]).
 #[cfg(target_os = "linux")]
-#[cfg(any(feature = "artifact-store", test))]
-pub(crate) fn enable(file: &File) -> Result<(), VerityError> {
+pub fn enable(file: &File) -> Result<(), VerityError> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
     struct Enable {
@@ -228,8 +264,7 @@ pub fn measure(_file: &File) -> Result<VerityDigest, VerityError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg(any(feature = "artifact-store", test))]
-pub(crate) fn enable(_file: &File) -> Result<(), VerityError> {
+pub fn enable(_file: &File) -> Result<(), VerityError> {
     Err(VerityError::Unsupported)
 }
 

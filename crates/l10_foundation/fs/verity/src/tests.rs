@@ -1,6 +1,25 @@
 use super::*;
 use pplx_space_content_digest::Digest;
 
+/// Sealing tests require an explicitly disposable btrfs filesystem and root
+/// for authenticated inode linking. CI must never count an unsupported skip.
+fn verity_test_directory() -> Option<tempfile::TempDir> {
+    if !pplx_space_test_env::root_or_skip("test fs-verity and authenticated inode links") {
+        return None;
+    }
+    let Some(root) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+        let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
+            .is_some_and(|value| !value.is_empty() && value != "0");
+        assert!(
+            !required,
+            "CI must provide the disposable btrfs fixture for fs-verity tests"
+        );
+        eprintln!("SKIPPED: set SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs directory");
+        return None;
+    };
+    Some(tempfile::tempdir_in(root).unwrap())
+}
+
 #[test]
 fn unsealed_files_cannot_be_used_as_authenticated_inputs() {
     let file = tempfile::tempfile().unwrap();
@@ -15,7 +34,7 @@ fn unsealed_files_cannot_be_used_as_authenticated_inputs() {
 fn sealing_preserves_links_and_checks_the_actual_inode() {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let Some(directory) = crate::tests::verity_test_directory() else {
+    let Some(directory) = verity_test_directory() else {
         return;
     };
     let filesystem = File::open(directory.path()).unwrap();
@@ -31,10 +50,10 @@ fn sealing_preserves_links_and_checks_the_actual_inode() {
         "capability detection must not create probe files"
     );
     let source = directory.path().join("source");
-    std::fs::write(&source, b"SPACE immutable execution fixture\n").unwrap();
+    std::fs::write(&source, b"immutable fixture\n").unwrap();
     let file = open_readonly(&source).unwrap();
     let expected: VerityDigest =
-        "sha256:01f42ea44ac4d8d5291c536b92a028d6dc7d957b264e7addf3d397bc45d055a3"
+        "sha256:538890f3b0728ca40aa86c811bb2e4626e4efa4fb68e9248ee4339bf4d6746d7"
             .parse()
             .unwrap();
     let inode = file.metadata().unwrap().ino();
@@ -76,7 +95,7 @@ fn sealing_preserves_links_and_checks_the_actual_inode() {
         .unwrap()
         .read_to_end(&mut content)
         .unwrap();
-    assert_eq!(content, b"SPACE immutable execution fixture\n");
+    assert_eq!(content, b"immutable fixture\n");
     let copy = directory.path().join("copy");
     std::fs::copy(moved, &copy).unwrap();
     assert!(matches!(
