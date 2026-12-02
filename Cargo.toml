@@ -71,6 +71,7 @@ members = [
     "crates/l10_foundation/sql/locator",
     "crates/l10_foundation/service/lifecycle",
     "crates/l10_foundation/service/mutex",
+    "crates/l10_foundation/keyed/lock",
     "crates/l10_foundation/sqlite",
     "crates/l10_foundation/unix/socket/path",
     "crates/l10_foundation/uds/peer/auth",
@@ -607,6 +608,7 @@ pplx-space-service-lifecycle = { path = "crates/l10_foundation/service/lifecycle
 pplx-space-state-reconciliation = { path = "crates/l20_domain/state/reconciliation" }
 pplx-space-substrate = { path = "crates/l40_api/substrate/core" }
 pplx-space-service-mutex = { path = "crates/l10_foundation/service/mutex" }
+pplx-space-keyed-lock = { path = "crates/l10_foundation/keyed/lock" }
 pplx-space-sqlite = { path = "crates/l10_foundation/sqlite" }
 pplx-space-systemd-watchdog = { path = "crates/l10_foundation/systemd/watchdog" }
 pplx-space-spaced-build = { path = "crates/l10_foundation/spaced/build" }
