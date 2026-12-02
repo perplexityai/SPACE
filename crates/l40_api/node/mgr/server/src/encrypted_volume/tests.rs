@@ -32,6 +32,9 @@ async fn fresh_and_restore_source_are_mutually_exclusive() {
         size_bytes: 1,
         dek: b"dek",
         fresh: true,
+        timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+            crate::device_prepare_timing::Method::EncryptedVolume,
+        ),
     })
     .await
     .expect_err("fresh + restore_source must be rejected");
@@ -475,6 +478,9 @@ async fn busy_close_reports_its_holders_and_recovers() {
         size_bytes: 64 * 1024 * 1024,
         dek: &dek,
         fresh,
+        timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+            crate::device_prepare_timing::Method::EncryptedVolume,
+        ),
     };
     let reports = Mutex::new(Vec::new());
     let record = |report: &busy_holders::BusyHolderReport| {
@@ -834,6 +840,9 @@ async fn snapshot_volume_uses_direct_io() {
         size_bytes: 64 * 1024 * 1024,
         dek: &dek,
         fresh,
+        timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+            crate::device_prepare_timing::Method::EncryptedVolume,
+        ),
     };
     let stack = || {
         let rdev = std::fs::metadata(format!("/dev/mapper/{mapper}"))

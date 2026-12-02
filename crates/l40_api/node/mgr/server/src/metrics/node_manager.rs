@@ -334,3 +334,211 @@ pub fn execution_policy_record_unreadable(unreadable: bool) {
 pub fn execution_consumer_fallback() {
     counter("node_mgr.execution.consumer_fallback", 1, &[]);
 }
+
+metric_vocabulary!(
+    /// The encrypted-device prepare RPC a step belongs to.
+    DevicePrepareMethod {
+        EncryptedRootfs => "PrepareEncryptedRootfs",
+        EncryptedVolume => "PrepareEncryptedVolume",
+    }
+);
+
+metric_vocabulary!(
+    /// Which branch an encrypted-device prepare took. Resolved as the prepare
+    /// runs, so a step recorded before the branch is known reports the final
+    /// branch, and a prepare that fails before choosing reports `unknown`.
+    DevicePrepareKind {
+        /// A new LUKS container was formatted.
+        Fresh => "fresh",
+        /// A downloaded backing was staged into place, then opened.
+        Restore => "restore",
+        /// A backing already at its canonical path was opened.
+        Reopen => "reopen",
+        /// A forked rootfs COW was re-encrypted for its new owner.
+        Fork => "fork",
+        /// A live device stack was verified and handed back.
+        Reuse => "reuse",
+        /// The prepare ended before choosing a branch.
+        Unknown => "unknown",
+    }
+);
+
+metric_vocabulary!(
+    /// One step of an encrypted-device prepare. Waits before the device work
+    /// starts are steps too, so the step sum accounts for the whole RPC.
+    /// `stage` contains `stage_copy`, `stage_fsync`, `stage_rename` and
+    /// `stage_old_inode_release`.
+    DevicePrepareStep {
+        /// Lifecycle admission permit (shared with every PrepareSandbox call).
+        LifecyclePermit => "lifecycle_permit",
+        /// The sandbox's cleanup/reset exclusion claim.
+        ClaimSandboxWork => "claim_sandbox_work",
+        /// The sandbox's VM cgroup launch locks.
+        CgroupLaunchLock => "cgroup_launch_lock",
+        /// The sandbox's device-stack mutation lock.
+        DeviceStackLock => "device_stack_lock",
+        /// Volume DEK fetch from credmgr.
+        DekFetch => "dek_fetch",
+        /// Fork: re-encrypting the published COW under the target key.
+        ForkStage => "fork_stage",
+        /// Opening and measuring the plaintext rootfs origin file.
+        OriginOpen => "origin_open",
+        /// `dmsetup targets` (and any modprobe) kernel-support check.
+        KernelSupport => "kernel_support",
+        /// Re-entry probe for a live device stack or mount.
+        LiveProbe => "live_probe",
+        /// Probing whether the volume's dm-crypt mapper name is taken.
+        MapperProbe => "mapper_probe",
+        /// Verifying a live stack before handing it back.
+        LiveReuse => "live_reuse",
+        /// Detaching a stale mount found at the canonical mount point.
+        StaleUnmount => "stale_unmount",
+        /// Reconciling a stale mapper that still holds the device name.
+        StaleMapperReconcile => "stale_mapper_reconcile",
+        /// Whole restore staging of the downloaded backing.
+        Stage => "stage",
+        /// Staging: `FICLONE` into the temp file (`mode` says `reflink`, or
+        /// `byte_copy` when it fell back to the hole-preserving copy).
+        StageCopy => "stage_copy",
+        /// Staging: `fsync` of the staged file.
+        StageFsync => "stage_fsync",
+        /// Staging: `renameat` into the canonical path, with the replaced
+        /// inode pinned so this is the directory update alone.
+        StageRename => "stage_rename",
+        /// Staging: dropping the last reference to the replaced inode, where
+        /// the kernel evicts it and frees its extents.
+        StageOldInodeRelease => "stage_old_inode_release",
+        /// Tearing down a partial stack left by an earlier attempt.
+        StaleRelease => "stale_release",
+        /// Attaching the origin loop device.
+        OriginLoopAttach => "origin_loop_attach",
+        /// `blockdev --getsz` on the origin loop device.
+        OriginBlockdev => "origin_blockdev",
+        /// Opening or creating (and sizing, with fsync) the encrypted backing.
+        BackingOpen => "backing_open",
+        /// Attaching the encrypted backing's loop device (`mode` says direct
+        /// or buffered I/O).
+        LoopAttach => "loop_attach",
+        /// `cryptsetup isLuks`.
+        LuksCheck => "luks_check",
+        /// `cryptsetup luksFormat` (fresh only).
+        LuksFormat => "luks_format",
+        /// `cryptsetup open`, including its udev synchronization.
+        LuksOpen => "luks_open",
+        /// Reconciling a leftover mapper after `cryptsetup open` reported it
+        /// already exists.
+        LuksOpenReconcile => "luks_open_reconcile",
+        /// The second `cryptsetup open` after that reconcile.
+        LuksOpenRetry => "luks_open_retry",
+        /// Zeroing the decrypted COW's snapshot header (`dd`, fresh only).
+        ZeroPrefix => "zero_prefix",
+        /// Linking the initialized COW into place, with fsync (fresh only).
+        CowPublish => "cow_publish",
+        /// `dmsetup create` of the snapshot composite, including its udev
+        /// synchronization.
+        SnapshotCreate => "snapshot_create",
+        /// `dmsetup mknodes` for the composite.
+        DmMknodes => "dm_mknodes",
+        /// `mkfs.btrfs` (fresh only).
+        Mkfs => "mkfs",
+        /// Mounting the volume's btrfs filesystem.
+        Mount => "mount",
+        /// Confirming the new mount is the expected device.
+        MountVerify => "mount_verify",
+        /// Unwinding a partial stack after a failed build.
+        Unwind => "unwind",
+    }
+);
+
+metric_vocabulary!(
+    /// The I/O or copy mode a step actually used.
+    DevicePrepareMode {
+        /// Loop device with direct I/O.
+        Direct => "direct",
+        /// Loop device with buffered I/O through the host page cache.
+        Buffered => "buffered",
+        /// `FICLONE` reflink copy.
+        Reflink => "reflink",
+        /// Hole-preserving byte copy, the non-CoW fallback.
+        ByteCopy => "byte_copy",
+    }
+);
+
+metric_vocabulary!(
+    /// How a prepare step, or a whole prepare, ended.
+    DevicePrepareOutcome {
+        Succeeded => "succeeded",
+        Failed => "failed",
+        /// Dropped before it finished: a wait timed out or the task ended.
+        Cancelled => "cancelled",
+    }
+);
+
+/// `node_mgr.device_prepare.step_ms`: wall time of one step of an encrypted
+/// device prepare, tagged by `method`, `kind`, `step` and `outcome`; steps
+/// with a meaningful I/O or copy mode also carry `mode`. No sandbox tag: the
+/// per-prepare INFO log carries the sandbox.
+pub fn device_prepare_step(
+    method: DevicePrepareMethod,
+    kind: DevicePrepareKind,
+    step: DevicePrepareStep,
+    mode: Option<DevicePrepareMode>,
+    outcome: DevicePrepareOutcome,
+    duration_ms: f64,
+) {
+    let mut tags = vec![
+        tag("method", method),
+        tag("kind", kind),
+        tag("step", step),
+        tag("outcome", outcome),
+    ];
+    if let Some(mode) = mode {
+        tags.push(tag("mode", mode));
+    }
+    timing_ms("node_mgr.device_prepare.step_ms", duration_ms, &tags);
+}
+
+/// `node_mgr.device_prepare.total_ms`: wall time of one encrypted device
+/// prepare RPC from arrival to completion, including every wait before the
+/// device work. Tagged by `method`, `kind` and `outcome`.
+pub fn device_prepare_total(
+    method: DevicePrepareMethod,
+    kind: DevicePrepareKind,
+    outcome: DevicePrepareOutcome,
+    duration_ms: f64,
+) {
+    timing_ms(
+        "node_mgr.device_prepare.total_ms",
+        duration_ms,
+        &[
+            tag("method", method),
+            tag("kind", kind),
+            tag("outcome", outcome),
+        ],
+    );
+}
+
+metric_vocabulary!(
+    /// Which file of a staging copy an extent count describes.
+    DevicePrepareExtentFile {
+        /// The downloaded backing being staged.
+        Source => "source",
+        /// The canonical backing the stage replaced.
+        Replaced => "replaced",
+    }
+);
+
+/// `node_mgr.device_prepare.stage_extents`: `FIEMAP` extent count of a file a
+/// restore staging copied from or replaced. A distribution, not a tag: reflink,
+/// rename eviction and the following fsync all scale with it.
+pub fn device_prepare_stage_extents(
+    method: DevicePrepareMethod,
+    file: DevicePrepareExtentFile,
+    extents: u32,
+) {
+    distribution(
+        "node_mgr.device_prepare.stage_extents",
+        f64::from(extents),
+        &[tag("method", method), tag("file", file)],
+    );
+}

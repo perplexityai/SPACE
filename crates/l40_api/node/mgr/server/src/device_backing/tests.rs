@@ -129,6 +129,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
             restore_cow_source: None,
             rootfs_size_bytes: 0,
             dek: &dek,
+            timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+                crate::device_prepare_timing::Method::EncryptedRootfs,
+            ),
         })
         .await;
         let cow_exists = cow.try_exists().unwrap();
@@ -147,6 +150,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
             restore_cow_source: None,
             rootfs_size_bytes: 0,
             dek: &dek,
+            timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+                crate::device_prepare_timing::Method::EncryptedRootfs,
+            ),
         })
         .await
         .unwrap();
@@ -171,6 +177,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
             restore_cow_source: None,
             rootfs_size_bytes: 0,
             dek: &dek,
+            timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+                crate::device_prepare_timing::Method::EncryptedRootfs,
+            ),
         })
         .await
         .unwrap();
@@ -185,6 +194,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
         restore_cow_source: None,
         rootfs_size_bytes: 0,
         dek: &dek,
+        timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+            crate::device_prepare_timing::Method::EncryptedRootfs,
+        ),
     })
     .await
     .unwrap_err();
@@ -205,6 +217,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
             size_bytes: 1,
             dek: &dek,
             fresh,
+            timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+                crate::device_prepare_timing::Method::EncryptedVolume,
+            ),
         })
         .await
         .unwrap();

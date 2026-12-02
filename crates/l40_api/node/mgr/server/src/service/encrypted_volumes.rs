@@ -35,6 +35,7 @@ use pplx_space_sandbox_model::SandboxId;
 use tonic::{Request, Response, Status};
 use zeroize::Zeroizing;
 
+use crate::device_prepare_timing::{self, Kind, PrepareTimings, Step};
 use crate::proto::{
     PrepareEncryptedRootfsRequest, PrepareEncryptedRootfsResponse, PrepareEncryptedVolumeRequest,
     PrepareEncryptedVolumeResponse, PrepareSnapshotRootfsRequest, PrepareSnapshotRootfsResponse,
@@ -63,15 +64,45 @@ impl NodeManagerService {
         method: crate::lifecycle_limiter::LifecycleMethod,
         work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<T, Status> {
+        let timings = PrepareTimings::detached(device_prepare_timing::Method::EncryptedRootfs);
+        self.run_owned_device_operation_timed(sandbox_id, method, &timings, work)
+            .await
+    }
+
+    /// [`Self::run_owned_device_operation`], timing each ownership wait as a
+    /// prepare step. The permit and every lock are held until `work` ends,
+    /// so a slow step also delays every other prepare queued behind them.
+    async fn run_owned_device_operation_timed<T: Send + 'static>(
+        &self,
+        sandbox_id: &str,
+        method: crate::lifecycle_limiter::LifecycleMethod,
+        timings: &PrepareTimings,
+        work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<T, Status> {
         let typed_sandbox_id = parse_sandbox_id(sandbox_id)?;
-        let permit = self.lifecycle_limiter.acquire(method).await?;
-        let mutation_claim = self.claim_sandbox_work(sandbox_id)?;
+        let permit = timings
+            .time(
+                Step::LifecyclePermit,
+                self.lifecycle_limiter.acquire(method),
+            )
+            .await?;
+        let mutation_claim = timings
+            .step(Step::ClaimSandboxWork)
+            .finish(self.claim_sandbox_work(sandbox_id))?;
         let (gate, device) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let gate = self.lock_sandbox_vm_cgroup_launch(sandbox_id).await;
-            let device = self
-                .sandbox_device_stack_lock(&typed_sandbox_id)
-                .await
-                .lock_owned()
+            let gate = timings
+                .time_infallible(
+                    Step::CgroupLaunchLock,
+                    self.lock_sandbox_vm_cgroup_launch(sandbox_id),
+                )
+                .await;
+            let device = timings
+                .time_infallible(Step::DeviceStackLock, async {
+                    self.sandbox_device_stack_lock(&typed_sandbox_id)
+                        .await
+                        .lock_owned()
+                        .await
+                })
                 .await;
             (gate, device)
         })
@@ -95,22 +126,47 @@ impl NodeManagerService {
         )?;
         let sandbox_id = parse_sandbox_id(&request.get_ref().sandbox_id)?;
         let service = self.clone();
-        self.run_owned_device_operation(
-            &sandbox_id.to_string(),
-            crate::lifecycle_limiter::LifecycleMethod::PrepareSandbox,
-            async move {
-                service
-                    .prepare_encrypted_rootfs_inner(sandbox_id, request.into_inner())
-                    .await
-            },
-        )
+        let timings =
+            PrepareTimings::start(device_prepare_timing::Method::EncryptedRootfs, sandbox_id);
+        let work_timings = timings.clone();
+        self.run_timed_prepare(&timings, sandbox_id, async move {
+            let result = service
+                .prepare_encrypted_rootfs_inner(sandbox_id, request.into_inner(), &work_timings)
+                .await;
+            work_timings.finish(&result);
+            result
+        })
         .await
+    }
+
+    /// Run a timed prepare under its span, recording its outcome even when
+    /// it fails before the device work starts.
+    async fn run_timed_prepare<T: Send + 'static>(
+        &self,
+        timings: &std::sync::Arc<PrepareTimings>,
+        sandbox_id: SandboxId,
+        work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<T, Status> {
+        use tracing::Instrument as _;
+        let span = timings.span().clone();
+        let result = self
+            .run_owned_device_operation_timed(
+                &sandbox_id.to_string(),
+                crate::lifecycle_limiter::LifecycleMethod::PrepareSandbox,
+                timings,
+                work,
+            )
+            .instrument(span)
+            .await;
+        timings.finish(&result);
+        result
     }
 
     async fn prepare_encrypted_rootfs_inner(
         &self,
         sandbox_id: SandboxId,
         req: PrepareEncryptedRootfsRequest,
+        timings: &PrepareTimings,
     ) -> Result<Response<PrepareEncryptedRootfsResponse>, Status> {
         // Counted before any request validation so the attempted/failed rate
         // covers parameter rejections too; the guard's drop arm records them.
@@ -152,11 +208,13 @@ impl NodeManagerService {
                 Ok(source_id)
             })
             .transpose()?;
-        let target_key = fetch_sandbox_volume_key(&sandbox_id, None)
+        let target_key = timings
+            .time(Step::DekFetch, fetch_sandbox_volume_key(&sandbox_id, None))
             .await
             .inspect_err(|_| metric.failed(crate::metrics::byok::PHASE_DEK))?;
 
         let restore_cow_source = if let Some(source_id) = fork_source {
+            timings.set_kind(Kind::Fork);
             // A published child COW is already independent of the source. Do
             // not require its old key again, or overwrite the child's writes.
             let path = cow_path.clone();
@@ -172,19 +230,28 @@ impl NodeManagerService {
                 let org_id = target_key.org_id.ok_or_else(|| {
                     Status::failed_precondition("credential authority omitted target organization")
                 })?;
-                let source_dek = fetch_sandbox_volume_dek(&source_id, Some(org_id)).await?;
+                let source_dek = timings
+                    .time(
+                        Step::DekFetch,
+                        fetch_sandbox_volume_dek(&source_id, Some(org_id)),
+                    )
+                    .await?;
                 let source_path = restore_cow_source
                     .as_ref()
                     .ok_or_else(|| Status::invalid_argument("missing fork COW"))?;
-                rootfs_dmcrypt::fork::stage(
-                    sandbox_id,
-                    source_path,
-                    &cow_path,
-                    &source_dek,
-                    &target_key.plaintext_dek,
-                )
-                .await
-                .map_err(dmcrypt_error_to_status)?;
+                timings
+                    .time(
+                        Step::ForkStage,
+                        rootfs_dmcrypt::fork::stage(
+                            sandbox_id,
+                            source_path,
+                            &cow_path,
+                            &source_dek,
+                            &target_key.plaintext_dek,
+                        ),
+                    )
+                    .await
+                    .map_err(dmcrypt_error_to_status)?;
             }
             None
         } else {
@@ -200,6 +267,7 @@ impl NodeManagerService {
             // caller-supplied size to cross-check.
             rootfs_size_bytes: 0,
             dek: &target_key.plaintext_dek,
+            timings,
         })
         .await;
         let prepared = record_outcome(&metric, prepared)?;
@@ -280,15 +348,16 @@ impl NodeManagerService {
         )?;
         let sandbox_id = parse_sandbox_id(&request.get_ref().sandbox_id)?;
         let service = self.clone();
-        self.run_owned_device_operation(
-            &sandbox_id.to_string(),
-            crate::lifecycle_limiter::LifecycleMethod::PrepareSandbox,
-            async move {
-                service
-                    .prepare_encrypted_volume_inner(sandbox_id, request.into_inner())
-                    .await
-            },
-        )
+        let timings =
+            PrepareTimings::start(device_prepare_timing::Method::EncryptedVolume, sandbox_id);
+        let work_timings = timings.clone();
+        self.run_timed_prepare(&timings, sandbox_id, async move {
+            let result = service
+                .prepare_encrypted_volume_inner(sandbox_id, request.into_inner(), &work_timings)
+                .await;
+            work_timings.finish(&result);
+            result
+        })
         .await
     }
 
@@ -296,6 +365,7 @@ impl NodeManagerService {
         &self,
         sandbox_id: SandboxId,
         req: PrepareEncryptedVolumeRequest,
+        timings: &PrepareTimings,
     ) -> Result<Response<PrepareEncryptedVolumeResponse>, Status> {
         let metric = DeviceOpMetric::prepare(crate::metrics::byok::OP_SNAPSHOT_VOLUME);
         self.check_execution(&sandbox_id.to_string(), req.execution_fence.as_ref(), false)?;
@@ -332,7 +402,8 @@ impl NodeManagerService {
         // Same single per-sandbox DEK as the rootfs COW — credmgr returns it
         // keyed by sandbox_id (already issued by the time any non-rootfs
         // volume is prepared). The caller never handles a KEK or wrap.
-        let plaintext_dek = fetch_sandbox_volume_dek(&sandbox_id, None)
+        let plaintext_dek = timings
+            .time(Step::DekFetch, fetch_sandbox_volume_dek(&sandbox_id, None))
             .await
             .inspect_err(|_| metric.failed(crate::metrics::byok::PHASE_DEK))?;
 
@@ -348,6 +419,7 @@ impl NodeManagerService {
                 size_bytes: req.size_bytes,
                 dek: &plaintext_dek,
                 fresh: req.fresh,
+                timings,
             })
             .await;
             let prepared = record_outcome(&metric, prepared)?;

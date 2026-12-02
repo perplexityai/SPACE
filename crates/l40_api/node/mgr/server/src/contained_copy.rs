@@ -46,12 +46,39 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
 
 /// Per-process counter making staging temp file names unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Wall time of each phase of one staging copy, for callers that report
+/// where a slow stage spent its time. A phase is `Some` once it has run,
+/// whether or not it succeeded; `succeeded` is set only when the staged file
+/// is in place.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StageTimings {
+    /// `FICLONE` or byte copy into the temp file.
+    pub(crate) copy: Option<Duration>,
+    /// Whether the copy was a reflink rather than a byte copy.
+    pub(crate) reflinked: bool,
+    /// `fsync` of the temp file.
+    pub(crate) fsync: Option<Duration>,
+    /// `renameat` of the temp file over the destination name. The replaced
+    /// inode is pinned across it, so this is the directory update alone.
+    pub(crate) rename: Option<Duration>,
+    /// Closing the pin on the replaced inode: its final reference, so the
+    /// kernel evicts it (and frees its extents) here rather than inside the
+    /// rename. `None` when there was no regular file to replace.
+    pub(crate) old_inode_release: Option<Duration>,
+    /// Extent count of the source, from `FIEMAP` (`None` if unavailable).
+    pub(crate) source_extents: Option<u32>,
+    /// Extent count of the replaced destination inode.
+    pub(crate) replaced_extents: Option<u32>,
+    pub(crate) succeeded: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContainedCopyError {
@@ -107,7 +134,18 @@ pub fn stage_file_contained(
     src: &Path,
     dst: &Path,
 ) -> Result<File, ContainedCopyError> {
-    stage_contained(root, src, dst, false)
+    stage_contained(root, src, dst, false, None)
+}
+
+/// [`stage_file_contained`], reporting each phase's wall time into `timings`
+/// (filled in on failure too) under per-phase tracing spans.
+pub(crate) fn stage_file_contained_timed(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    timings: &mut StageTimings,
+) -> Result<File, ContainedCopyError> {
+    stage_contained(root, src, dst, false, Some(timings))
 }
 
 /// [`stage_file_contained`] for a disk file, such as an encrypted COW, that
@@ -119,7 +157,18 @@ pub fn stage_disk_file_contained(
     src: &Path,
     dst: &Path,
 ) -> Result<File, ContainedCopyError> {
-    stage_contained(root, src, dst, true)
+    stage_contained(root, src, dst, true, None)
+}
+
+/// [`stage_disk_file_contained`], reporting each phase's wall time into
+/// `timings` (filled in on failure too) under per-phase tracing spans.
+pub(crate) fn stage_disk_file_contained_timed(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    timings: &mut StageTimings,
+) -> Result<File, ContainedCopyError> {
+    stage_contained(root, src, dst, true, Some(timings))
 }
 
 fn stage_contained(
@@ -127,6 +176,7 @@ fn stage_contained(
     src: &Path,
     dst: &Path,
     refuse_empty: bool,
+    timings: Option<&mut StageTimings>,
 ) -> Result<File, ContainedCopyError> {
     // Source: pin the parent, then open the final component O_NOFOLLOW so a
     // symlinked source file is refused. O_NONBLOCK so a planted FIFO fails the
@@ -171,8 +221,12 @@ fn stage_contained(
     // Destination: pin the parent dir; the final name is never opened for
     // writing. Write into an O_EXCL temp and rename it over the name.
     let (dst_dir, dst_name) = resolve_parent(root, dst)?;
-    stage_open_file(&src_file, &File::from(dst_dir), &dst_name)
-        .map_err(|error| ContainedCopyError::io("stage", dst, error))
+    let dst_dir = File::from(dst_dir);
+    match timings {
+        Some(timings) => stage_open_file_timed(&src_file, &dst_dir, &dst_name, timings, true),
+        None => stage_open_file(&src_file, &dst_dir, &dst_name),
+    }
+    .map_err(|error| ContainedCopyError::io("stage", dst, error))
 }
 
 /// Stage from a pinned source into a pinned destination directory. The final
@@ -183,6 +237,26 @@ pub(crate) fn stage_open_file(
     src_file: &File,
     dst_dir: &File,
     dst_name: &OsStr,
+) -> io::Result<File> {
+    stage_open_file_timed(
+        src_file,
+        dst_dir,
+        dst_name,
+        &mut StageTimings::default(),
+        false,
+    )
+}
+
+/// [`stage_open_file`], timing each phase into `timings`. With `spans`, each
+/// phase also runs under a `contained_copy.<phase>` span nested in the
+/// caller's current span; untimed callers run on blocking threads with no
+/// current span, where these would become stray root spans.
+fn stage_open_file_timed(
+    src_file: &File,
+    dst_dir: &File,
+    dst_name: &OsStr,
+    timings: &mut StageTimings,
+    spans: bool,
 ) -> io::Result<File> {
     let mut components = Path::new(dst_name).components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
@@ -210,14 +284,45 @@ pub(crate) fn stage_open_file(
     )
     .map_err(io::Error::from)?;
     let tmp_file = File::from(tmp_fd);
+    if spans {
+        timings.source_extents = extent_count(src_file);
+    }
 
     // Copy → fsync → atomic rename; on any failure remove the temp so a
-    // partial never survives.
+    // partial never survives. Each phase is timed separately: on a large
+    // backing the fsync (extent and log-tree commit) can dwarf the reflink.
     let staged = (|| -> io::Result<()> {
-        copy_on_descriptors(src_file, &tmp_file, src_meta.len())?;
-        tmp_file.sync_all()?;
-        renameat(dst_dir, &tmp_name, dst_dir, dst_name)
+        timings.reflinked = phase(spans, "contained_copy.copy", &mut timings.copy, || {
+            pplx_space_file_io::reflink::copy_on_descriptors(src_file, &tmp_file, src_meta.len())
+        })?;
+        phase(spans, "contained_copy.fsync", &mut timings.fsync, || {
+            tmp_file.sync_all()
+        })?;
+        // Pin the inode the rename replaces, so its eviction is timed on its
+        // own below instead of inside `renameat`. Timed callers only.
+        let replaced = if spans {
+            pin_replaced(dst_dir, dst_name)
+        } else {
+            None
+        };
+        timings.replaced_extents = replaced.as_ref().and_then(extent_count);
+        phase(spans, "contained_copy.rename", &mut timings.rename, || {
+            renameat(dst_dir, &tmp_name, dst_dir, dst_name)
+        })?;
+        if let Some(replaced) = replaced {
+            phase(
+                spans,
+                "contained_copy.old_inode_release",
+                &mut timings.old_inode_release,
+                || {
+                    drop(replaced);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     })();
+    timings.succeeded = staged.is_ok();
     if let Err(error) = staged {
         if let Err(cleanup_error) = unlinkat(dst_dir, &tmp_name) {
             tracing::warn!(%cleanup_error, temp = ?tmp_name, "failed to remove incomplete staging file");
@@ -225,6 +330,101 @@ pub(crate) fn stage_open_file(
         return Err(error);
     }
     Ok(tmp_file)
+}
+
+/// Pin the regular file currently named `name` in `dir`, if any, so the
+/// caller controls when its last reference drops. The name is opened
+/// `O_PATH | O_NOFOLLOW` (no open side effects, symlinks not followed), and
+/// only a verified regular file is re-opened read-only through that same
+/// descriptor. Best-effort: any failure means "nothing pinned", which only
+/// folds the eviction back into the rename's time.
+fn pin_replaced(dir: &File, name: &OsStr) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let path_fd = openat(
+            dir,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = nix::sys::stat::fstat(&path_fd).ok()?;
+        if nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode) & nix::sys::stat::SFlag::S_IFMT
+            != nix::sys::stat::SFlag::S_IFREG
+        {
+            return None;
+        }
+        // Re-open the pinned inode itself, never the (caller-writable) name.
+        let reopened = open(
+            format!("/proc/self/fd/{}", path_fd.as_raw_fd()).as_str(),
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(File::from(reopened))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, name);
+        None
+    }
+}
+
+/// The number of extents mapping `file`, via `FIEMAP` with an empty extent
+/// buffer: the kernel walks the extent tree and reports only the count. No
+/// `FIEMAP_FLAG_SYNC`, so it never forces writeback. `None` where `FIEMAP` is
+/// unsupported.
+pub(crate) fn extent_count(file: &File) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        #[derive(Default)]
+        struct Fiemap {
+            start: u64,
+            length: u64,
+            flags: u32,
+            mapped_extents: u32,
+            extent_count: u32,
+            reserved: u32,
+        }
+        const _: () = assert!(std::mem::size_of::<Fiemap>() == 32);
+        // _IOWR('f', 11, struct fiemap)
+        const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+        let mut map = Fiemap {
+            length: u64::MAX,
+            ..Fiemap::default()
+        };
+        // SAFETY: `map` is a live `struct fiemap` with `fm_extent_count = 0`,
+        // so the kernel writes only the header, never past it.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map) };
+        (rc == 0).then_some(map.mapped_extents)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Run one staging phase, storing its wall time in `elapsed` whatever the
+/// result.
+fn phase<T>(
+    spans: bool,
+    name: &'static str,
+    elapsed: &mut Option<Duration>,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let span = if spans {
+        tracing::info_span!("contained_copy.phase", otel.name = name)
+    } else {
+        tracing::Span::none()
+    };
+    let started = Instant::now();
+    let result = span.in_scope(work);
+    *elapsed = Some(started.elapsed());
+    result
 }
 
 /// A staging temp name in the destination directory. Hidden and namespaced by

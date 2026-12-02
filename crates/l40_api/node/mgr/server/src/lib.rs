@@ -5,6 +5,7 @@ mod clone_tree;
 mod config;
 mod contained_copy;
 mod device_backing;
+mod device_prepare_timing;
 pub mod disk_admission;
 pub mod disk_io_reservation;
 mod encrypted_volume;

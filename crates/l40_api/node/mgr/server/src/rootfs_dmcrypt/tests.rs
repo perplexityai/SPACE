@@ -75,6 +75,9 @@ async fn oversized_encrypted_rootfs_is_rejected_before_kernel_or_cow_work() {
         restore_cow_source: None,
         rootfs_size_bytes: 0,
         dek: b"test-dek",
+        timings: crate::device_prepare_timing::PrepareTimings::detached_for_tests(
+            crate::device_prepare_timing::Method::EncryptedRootfs,
+        ),
     })
     .await
     .unwrap_err();
