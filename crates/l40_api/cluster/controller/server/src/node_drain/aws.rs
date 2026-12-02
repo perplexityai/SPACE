@@ -4,7 +4,7 @@ use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_registration_store::drain_reads::{self, TerminateTarget};
 use std::future::Future;
 
-use sqlx::PgPool;
+use pplx_space_postgres_pool::Db;
 
 use super::InstanceTerminator;
 
@@ -76,7 +76,7 @@ impl AsgTerminateClient for pplx_space_aws_client::autoscaling::Client {
 /// from the reconciler so unit tests can swap in a fake.
 pub struct Ec2InstanceTerminator<C: AsgTerminateClient = pplx_space_aws_client::autoscaling::Client>
 {
-    pool: PgPool,
+    pool: Db,
     kube_client: kube::Client,
     autoscaling: C,
 }
@@ -94,9 +94,9 @@ pub(crate) fn parse_instance_id(provider_id: &str) -> Option<&str> {
 }
 
 impl<C: AsgTerminateClient> Ec2InstanceTerminator<C> {
-    pub fn new(pool: PgPool, kube_client: kube::Client, autoscaling: C) -> Self {
+    pub fn new(pool: impl Into<Db>, kube_client: kube::Client, autoscaling: C) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             kube_client,
             autoscaling,
         }

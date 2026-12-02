@@ -120,6 +120,7 @@ use pplx_space_cluster_pool::{PoolError, WarmPoolStore};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, SubstrateKind};
 use pplx_space_node_registration_store::locks;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::drain;
 use pplx_space_sandbox_store::k8s_executions::pod_less_giveup as giveup_executions;
@@ -483,7 +484,10 @@ pub(crate) async fn recover_pod_less_sandbox_tx(
     expected: ExecutionGeneration,
     lock_timeout: Duration,
 ) -> Result<PodLessRecovery, sqlx::Error> {
-    match recover_pod_less_sandbox_locked(pool, candidate, expected, lock_timeout).await {
+    match recover_pod_less_sandbox_locked(pool, candidate, expected, lock_timeout)
+        .await
+        .map_err(DbError::from)
+    {
         // A lock wait past the bound is contention, not a fault: the next tick
         // retries without a warning.
         // So is losing a deadlock. A node's publish can lock the observed row
@@ -493,7 +497,7 @@ pub(crate) async fn recover_pod_less_sandbox_tx(
         Err(error) if is_lock_timeout(&error) || is_deadlock(&error) => {
             Ok(PodLessRecovery::NotEligible(PodLessHold::LockContended))
         }
-        result => result,
+        result => result.map_err(sqlx::Error::from),
     }
 }
 
@@ -573,11 +577,8 @@ async fn retire_executions(
 }
 
 /// Postgres `40P01` (`deadlock_detected`).
-pub(crate) fn is_deadlock(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "40P01")
+pub(crate) fn is_deadlock(error: &DbError) -> bool {
+    error.kind() == DbErrorKind::Deadlock
 }
 
 async fn reset_open_port_exposures(

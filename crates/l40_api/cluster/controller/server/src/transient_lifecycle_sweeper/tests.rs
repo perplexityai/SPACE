@@ -494,12 +494,12 @@ impl SweepSink for FakeSink {
         &self,
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
-    ) -> Result<Vec<SweepCandidate>, sqlx::Error> {
+    ) -> Result<Vec<SweepCandidate>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.list_calls.push((lifecycle, age));
         if let Some(idx) = state.db_errors.iter().position(|l| *l == lifecycle) {
             state.db_errors.remove(idx);
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         Ok(state.candidate_queue.remove(&lifecycle).unwrap_or_default())
     }
@@ -544,7 +544,7 @@ impl SweepSink for FakeSink {
         sandbox_id: SandboxId,
         target: SandboxLifecycle,
         _age: PositiveDuration,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.converge_calls.push((sandbox_id, target));
         Ok(!state.cas_unclaimed.contains(&sandbox_id))
@@ -573,7 +573,7 @@ impl SweepSink for FakeSink {
         _lifecycle: SandboxLifecycle,
         _reverted: &RevertedToSuspended,
         _preserve_local_artifact: bool,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.undo_revert_calls.push(sandbox_id);
         Ok(true)
@@ -585,7 +585,7 @@ impl SweepSink for FakeSink {
         _lifecycle: SandboxLifecycle,
         _age: PositiveDuration,
         _fence: &RetireFence,
-    ) -> Result<Option<RevertedToSuspended>, sqlx::Error> {
+    ) -> Result<Option<RevertedToSuspended>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.revert_calls.push(sandbox_id);
         Ok(
@@ -602,7 +602,7 @@ impl SweepSink for FakeSink {
         _lifecycle: SandboxLifecycle,
         _age: PositiveDuration,
         guard: FailGuard,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.fail_calls.push(sandbox_id);
         state.fail_guards.push(guard);
@@ -614,7 +614,7 @@ impl SweepSink for FakeSink {
         sandbox_id: SandboxId,
         _lifecycle: SandboxLifecycle,
         _write_token: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.undo_fail_calls.push(sandbox_id);
         Ok(true)
@@ -623,12 +623,12 @@ impl SweepSink for FakeSink {
     async fn list_unrestorable_restoring(
         &self,
         min_placement_age: PositiveDuration,
-    ) -> Result<Vec<(SandboxId, Duration)>, sqlx::Error> {
+    ) -> Result<Vec<(SandboxId, Duration)>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.unrestorable_list_calls.push(min_placement_age);
         if state.unrestorable_list_error {
             state.unrestorable_list_error = false;
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         Ok(std::mem::take(&mut state.unrestorable_queue))
     }
@@ -637,7 +637,7 @@ impl SweepSink for FakeSink {
         &self,
         sandbox_id: SandboxId,
         _min_placement_age: PositiveDuration,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.unrestorable_fail_calls.push(sandbox_id);
         Ok(!state.cas_unclaimed.contains(&sandbox_id))
@@ -702,7 +702,7 @@ impl SweepSink for FakeSink {
     async fn list_failed_active_executions(
         &self,
         batch_size: i64,
-    ) -> Result<Vec<FailedCleanupCandidate>, sqlx::Error> {
+    ) -> Result<Vec<FailedCleanupCandidate>, DbError> {
         let state = self.0.lock().unwrap();
         let limit = usize::try_from(batch_size).unwrap_or(0);
         Ok(state
@@ -716,7 +716,7 @@ impl SweepSink for FakeSink {
     async fn first_activation(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<FirstActivation>, sqlx::Error> {
+    ) -> Result<Option<FirstActivation>, DbError> {
         let state = self.0.lock().unwrap();
         if let Some(now) = state.first_activation_now.get(&sandbox_id) {
             return Ok(*now);
@@ -728,7 +728,7 @@ impl SweepSink for FakeSink {
             .map(|candidate| candidate.first_activation))
     }
 
-    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
         let mut state = self.0.lock().unwrap();
         if let Some(idx) = state
             .failed_cleanup_queue
@@ -776,10 +776,7 @@ impl SweepSink for FakeSink {
         Ok(RetireExecutionOutcome::Retired)
     }
 
-    async fn repair_failed_active_execution(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<bool, sqlx::Error> {
+    async fn repair_failed_active_execution(&self, sandbox_id: SandboxId) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.failed_active_repair_calls.push(sandbox_id);
         Ok(!state.cas_unclaimed.contains(&sandbox_id))
@@ -788,7 +785,7 @@ impl SweepSink for FakeSink {
     async fn list_command_ready_pending(
         &self,
         _age: PositiveDuration,
-    ) -> Result<Vec<CommandReadyPendingCandidate>, sqlx::Error> {
+    ) -> Result<Vec<CommandReadyPendingCandidate>, DbError> {
         Ok(self.0.lock().unwrap().command_ready_pending_queue.clone())
     }
 
@@ -806,7 +803,7 @@ impl SweepSink for FakeSink {
             .unwrap_or(CommandReadyProbe::Wedged)
     }
 
-    async fn heal_command_ready_pending(&self, sandbox_id: SandboxId) -> Result<(), sqlx::Error> {
+    async fn heal_command_ready_pending(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
         self.0.lock().unwrap().heal_calls.push(sandbox_id);
         Ok(())
     }
@@ -814,7 +811,7 @@ impl SweepSink for FakeSink {
     async fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.reap_calls.push(sandbox_id);
         Ok((!state.reap_unclaimed.contains(&sandbox_id)).then(|| "reap-write".to_string()))
@@ -824,7 +821,7 @@ impl SweepSink for FakeSink {
         &self,
         sandbox_id: SandboxId,
         _write_token: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.undo_reap_calls.push(sandbox_id);
         Ok(true)
