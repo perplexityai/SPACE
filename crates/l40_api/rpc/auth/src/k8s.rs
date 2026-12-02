@@ -1,12 +1,12 @@
 //! Kubernetes `TokenReview` authentication path for node-api, and the
-//! reviewed-token cache ([`review_cache`]) that the build reviewers share.
+//! reviewed-token cache ([`TokenReviewCache`]) that the build reviewers share.
 //!
 //! This whole module is gated behind the `k8s` cargo feature via `mod k8s;` in
 //! the parent, so individual items here do not carry `#[cfg(feature = "k8s")]`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose};
@@ -14,9 +14,10 @@ use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenRe
 use kube::api::PostParams;
 use tonic::Status;
 
-mod review_cache;
-
-pub(super) use review_cache::{InFlightState, Lookup, TokenCacheKey, TokenReviewCache};
+pub(super) use pplx_space_token_review::cache::{
+    InFlightState, Lookup, TokenCacheKey, TokenReviewCache,
+};
+use pplx_space_token_review::rate_limit::ReviewRateLimiter;
 
 use super::{
     AuthConfigError, AuthSurface, AuthenticatedNodeIdentity, DataPlaneSessionRefreshAuthority,
@@ -68,61 +69,6 @@ const DEFAULT_TOKEN_REVIEW_TIMEOUT_SECS: u64 = 5;
 // spray. Generous enough that node restarts / token rotations don't shed.
 const DEFAULT_TOKEN_REVIEW_RATE_PER_SEC: u64 = 50;
 const TOKEN_EXPIRATION_SKEW: Duration = Duration::from_secs(5);
-
-/// Token-bucket rate limiter for apiserver TokenReview calls. The concurrency
-/// semaphore bounds how many reviews run at once but not the *rate*: fast
-/// reviews free permits immediately, so a spray of distinct invalid tokens
-/// could still drive sustained high QPS at the apiserver. This caps the
-/// per-second rate (with a short burst) regardless of review latency.
-struct ReviewRateLimiter {
-    state: Mutex<RateLimiterState>,
-    refill_per_sec: f64,
-    burst: f64,
-}
-
-struct RateLimiterState {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl ReviewRateLimiter {
-    fn new(rate_per_sec: u64) -> Self {
-        let burst = rate_per_sec.max(1) as f64;
-        Self {
-            state: Mutex::new(RateLimiterState {
-                tokens: burst,
-                last_refill: Instant::now(),
-            }),
-            refill_per_sec: burst,
-            burst,
-        }
-    }
-
-    fn try_acquire(&self) -> bool {
-        self.try_acquire_at(Instant::now())
-    }
-
-    fn try_acquire_at(&self, now: Instant) -> bool {
-        let mut state = lock_or_recover(&self.state);
-        // `now` is captured before the lock, so a thread that wins the lock late
-        // can carry an older timestamp than a thread that already refilled.
-        // `saturating_duration_since` keeps a stale `now` from over-refilling
-        // here, and clamping `last_refill` upward keeps it from regressing —
-        // otherwise the next call would compute elapsed from a stale base and
-        // mint extra tokens, weakening the rate limit.
-        let elapsed = now
-            .saturating_duration_since(state.last_refill)
-            .as_secs_f64();
-        state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.burst);
-        state.last_refill = state.last_refill.max(now);
-        if state.tokens >= 1.0 {
-            state.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct K8sTokenReviewer {
@@ -893,12 +839,6 @@ impl TokenReviewRejectReason {
             }
         }
     }
-}
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(super) fn accepted_token_cache_expiry(

@@ -7976,9 +7976,9 @@ dependencies = [
  "pplx-space-node-model",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-token-review",
  "pplx-space-uds-peer-auth",
  "serde_json",
- "sha2 0.11.0",
  "subtle",
  "tempfile",
  "thiserror 2.0.20",
@@ -9495,6 +9495,14 @@ name = "pplx-space-test-hooks"
 version = "0.8.2"
 dependencies = [
  "pplx-space-env-vars",
+]
+
+[[package]]
+name = "pplx-space-token-review"
+version = "0.8.2"
+dependencies = [
+ "sha2 0.11.0",
+ "tokio",
 ]
 
 [[package]]

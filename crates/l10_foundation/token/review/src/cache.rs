@@ -1,5 +1,5 @@
-//! The reviewed-token cache that every `TokenReview` reviewer in
-//! [`crate`] uses: node-api's surface verifier and the build reviewer.
+//! The reviewed-token cache that a `TokenReview` reviewer keeps in front of
+//! its review calls.
 //!
 //! Each reviewer keeps its own instance and decides what a verdict holds and
 //! how long it lives. This module stores verdicts by token digest and
@@ -17,13 +17,13 @@ use super::lock_or_recover;
 /// A token is cached under its SHA-256 digest, never its value, and per
 /// audience: a token reviewed for one audience is no answer for another.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct TokenCacheKey {
+pub struct TokenCacheKey {
     token_digest: [u8; 32],
     audience: String,
 }
 
 impl TokenCacheKey {
-    pub(crate) fn new(token: &str, audience: &str) -> Self {
+    pub fn new(token: &str, audience: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
         Self {
@@ -41,7 +41,7 @@ pub(crate) struct CachedTokenReview<R> {
 
 /// What a lookup found under a key.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Lookup<R> {
+pub enum Lookup<R> {
     Live(R),
     /// The verdict had expired and is now gone.
     Expired,
@@ -50,14 +50,14 @@ pub(crate) enum Lookup<R> {
 
 type InFlightReviews = Arc<Mutex<HashMap<TokenCacheKey, Vec<tokio::sync::oneshot::Sender<()>>>>>;
 
-pub(crate) struct TokenReviewCache<R> {
-    pub(super) entries: Mutex<HashMap<TokenCacheKey, CachedTokenReview<R>>>,
+pub struct TokenReviewCache<R> {
+    entries: Mutex<HashMap<TokenCacheKey, CachedTokenReview<R>>>,
     in_flight: InFlightReviews,
     max_entries: usize,
 }
 
 impl<R: Clone> TokenReviewCache<R> {
-    pub(crate) fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -65,7 +65,7 @@ impl<R: Clone> TokenReviewCache<R> {
         }
     }
 
-    pub(crate) fn lookup(&self, key: &TokenCacheKey, now: Instant) -> Lookup<R> {
+    pub fn lookup(&self, key: &TokenCacheKey, now: Instant) -> Lookup<R> {
         let mut entries = lock_or_recover(&self.entries);
         match entries.get(key) {
             Some(cached) if cached.expires_at > now => Lookup::Live(cached.result.clone()),
@@ -79,13 +79,7 @@ impl<R: Clone> TokenReviewCache<R> {
 
     /// Stores `result` until `expires_at`. Returns whether an unexpired entry
     /// was evicted to make room.
-    pub(crate) fn insert(
-        &self,
-        key: TokenCacheKey,
-        result: R,
-        expires_at: Instant,
-        now: Instant,
-    ) -> bool {
+    pub fn insert(&self, key: TokenCacheKey, result: R, expires_at: Instant, now: Instant) -> bool {
         insert_token_review(
             &mut lock_or_recover(&self.entries),
             key,
@@ -99,7 +93,11 @@ impl<R: Clone> TokenReviewCache<R> {
     /// Claims the review of `key`, or joins the review another request
     /// already claimed. A waiter is woken when that claim drops, whatever its
     /// outcome, and must look the key up again.
-    pub(crate) fn join_in_flight_or_claim(&self, key: &TokenCacheKey) -> InFlightState {
+    ///
+    /// The claimant looks the key up once more before reviewing, since another
+    /// claim may have finished in between, and inserts its verdict, if it
+    /// caches one, before dropping the claim.
+    pub fn join_in_flight_or_claim(&self, key: &TokenCacheKey) -> InFlightState {
         let mut in_flight = lock_or_recover(&self.in_flight);
         match in_flight.entry(key.clone()) {
             Entry::Occupied(mut entry) => {
@@ -118,12 +116,12 @@ impl<R: Clone> TokenReviewCache<R> {
     }
 }
 
-pub(crate) enum InFlightState {
+pub enum InFlightState {
     Claimed(InFlightClaim),
     Waiting(tokio::sync::oneshot::Receiver<()>),
 }
 
-pub(crate) struct InFlightClaim {
+pub struct InFlightClaim {
     key: TokenCacheKey,
     in_flight: InFlightReviews,
 }
@@ -185,3 +183,6 @@ pub(super) fn insert_token_review<R>(
     cache.insert(key, CachedTokenReview { result, expires_at });
     evicted_capacity
 }
+
+#[cfg(test)]
+mod tests;

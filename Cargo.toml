@@ -49,6 +49,7 @@ members = [
     "crates/l40_api/spaced/host/server",
     "crates/test_support/test/env",
     "crates/l10_foundation/bearer/token",
+    "crates/l10_foundation/token/review",
     "crates/l10_foundation/tokio/runtime",
     "crates/l30_storage/accounts/store",
     "crates/l30_storage/sandbox/store",
@@ -422,6 +423,7 @@ pplx-space-api-route = { path = "crates/l20_domain/api/route" }
 pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
 pplx-space-s3-http-client = { path = "crates/l10_foundation/s3/http/client" }
 pplx-space-bearer-token = { path = "crates/l10_foundation/bearer/token" }
+pplx-space-token-review = { path = "crates/l10_foundation/token/review" }
 pplx-space-build-mgr = { path = "crates/l40_api/build/mgr/engine" }
 pplx-space-build-mgr-client = { path = "crates/l40_api/build/mgr/client" }
 pplx-space-build-mgr-server = { path = "crates/l40_api/build/mgr/server" }
