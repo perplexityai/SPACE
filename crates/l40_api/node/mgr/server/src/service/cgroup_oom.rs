@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pplx_space_cgroup_v2::memory_events::{Counts, Sample, read_events};
 use pplx_space_node_runtime_core::cgroup_paths::CGROUP_BASE;
 use pplx_space_sandbox_model::SandboxId;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -44,46 +44,6 @@ pub(crate) fn start(shutdown: CancellationToken, tasks: &TaskTracker) {
             }
         }
     });
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Counts {
-    kills: u64,
-    group_kills: u64,
-}
-
-impl Counts {
-    fn delta(self, previous: Self) -> Self {
-        Self {
-            kills: self.kills.checked_sub(previous.kills).unwrap_or(self.kills),
-            group_kills: self
-                .group_kills
-                .checked_sub(previous.group_kills)
-                .unwrap_or(self.group_kills),
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        self.kills = self.kills.saturating_add(other.kills);
-        self.group_kills = self.group_kills.saturating_add(other.group_kills);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Sample {
-    // The file identity changes when a sandbox cgroup is recreated at the same path.
-    file_id: (u64, u64),
-    counts: Counts,
-}
-
-impl Sample {
-    fn delta(self, previous: Self) -> Counts {
-        if self.file_id == previous.file_id {
-            self.counts.delta(previous.counts)
-        } else {
-            self.counts
-        }
-    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -154,36 +114,6 @@ fn read_sample(cgroup: &Path) -> Option<Sample> {
             None
         }
     }
-}
-
-fn read_events(path: &Path) -> io::Result<Sample> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid memory.events counter");
-    let (mut kills, mut group_kills) = (None, None);
-    for line in contents.lines() {
-        let mut fields = line.split_whitespace();
-        let target = match fields.next() {
-            Some("oom_kill") => &mut kills,
-            Some("oom_group_kill") => &mut group_kills,
-            _ => continue,
-        };
-        *target = Some(
-            fields
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(invalid)?,
-        );
-    }
-    Ok(Sample {
-        file_id: (metadata.dev(), metadata.ino()),
-        counts: Counts {
-            kills: kills.ok_or_else(invalid)?,
-            group_kills: group_kills.unwrap_or(0),
-        },
-    })
 }
 
 #[cfg(test)]
