@@ -84,7 +84,8 @@ fn admin_openapi_value() -> Value {
                     "responses": {
                         "200": { "description": "Cordon accepted" },
                         "409": { "description": "Node transition conflict" },
-                        "501": { "description": "Not available on the active substrate" }
+                        "501": { "description": "Not available on the active substrate" },
+                        "503": { "description": "Either the substrate cordon change failed; the action writes nothing in the database: the body carries error, db_state (the node as re-read after the attempt) and reconciler_will_retry (true when the node-drain reconciler re-asserts the cordon: a Kubernetes-managed node already draining or terminating; this assumes the cluster runs that reconciler, SPACE_NODE_DRAIN_ENABLED). Or the database turned the request away for lock contention (a lock timeout, for example): the body carries only error, and whether the action took effect isn't known, so read the node. Never 502 or 504." }
                     }
                 }
             },
@@ -97,7 +98,8 @@ fn admin_openapi_value() -> Value {
                     "responses": {
                         "200": { "description": "Uncordon accepted" },
                         "409": { "description": "Node transition conflict: the node is draining, drained or terminating, or its v2 drain's undrain is still being cancelled on the node, which may still be sealed (code drain_v2_cancel_pending); the cluster controller uncordons it once the cancel lands" },
-                        "501": { "description": "Not available on the active substrate" }
+                        "501": { "description": "Not available on the active substrate" },
+                        "503": { "description": "Either the substrate uncordon change failed; the action writes nothing in the database: the body carries error, db_state (the node as re-read after the attempt) and reconciler_will_retry (always false: :uncordon runs only on a node with no drain phase, and nothing retries it). Or the database turned the request away for lock contention (a lock timeout, for example): the body carries only error, and whether the action took effect isn't known, so read the node. Never 502 or 504." }
                     }
                 }
             },
@@ -151,7 +153,8 @@ fn admin_openapi_value() -> Value {
                         "200": { "description": "Drain accepted, escalated in place, or already in the requested mode" },
                         "409": { "description": "Node transition conflict: the node's drain_phase does not accept :drain, the request asked to downgrade an in-flight forced drain to gentle, it carried a replace_after_terminate disagreeing with the drain already in flight, or it set require_undrained and the node already has a drain phase. A v1 drain (one that doesn't run v2) while SPACE_DRAIN_V2_ENABLED is on (code drain_v1_refused_while_v2_enabled). For engine v2: an engine other than the drain in flight's, a previous v2 drain whose undrain is still finishing on the node (under any engine), a node not managed by Kubernetes, not a worker (a builder's node-api serves no DrainNode) or without its EC2 instance recorded, a start whose node's previous v2 drain finished cancelling while it waited (with Retry-After; retry), a hold_seconds longer than the v2 drain in flight's, a node whose heartbeat is stale (code drain_v2_node_heartbeat_stale, with Retry-After 60), a node that holds stopped sandboxes by its own preview (code drain_v2_stopped_sandboxes, with stopped and stopped_sandbox_ids), or every evacuation slot held (code drain_v2_evacuation_cap, with Retry-After, evacuating and max_evacuating)" },
                         "400": { "description": "An invalid drain request: engine v2 while SPACE_DRAIN_V2_ENABLED is off, a v2 drain started without hold_seconds, a hold_seconds over 31536000 or on any drain but a v2 one, or mode forced on a v2 drain" },
-                        "501": { "description": "Not available on the active substrate" }
+                        "501": { "description": "Not available on the active substrate" },
+                        "503": { "description": "Either the substrate cordon change failed after the action's database write committed: the body carries error, db_state (the node as re-read after the commit) and reconciler_will_retry (true when the node-drain reconciler re-asserts the cordon: a Kubernetes-managed node left draining or terminating; this assumes the cluster runs that reconciler, SPACE_NODE_DRAIN_ENABLED). Or the database turned the request away for lock contention (a lock timeout, for example): the body carries only error, and whether the action took effect isn't known, so read the node. Never 502 or 504." }
                     }
                 }
             },
@@ -164,7 +167,8 @@ fn admin_openapi_value() -> Value {
                     ],
                     "responses": {
                         "200": { "description": "Undrain accepted" },
-                        "409": { "description": "Node transition conflict" }
+                        "409": { "description": "Node transition conflict" },
+                        "503": { "description": "Either the substrate cordon change failed after the action's database write committed: the body carries error, db_state (the node as re-read after the commit) and reconciler_will_retry (true when the node-drain reconciler re-asserts the cordon: a Kubernetes-managed node left draining or terminating; this assumes the cluster runs that reconciler, SPACE_NODE_DRAIN_ENABLED). Or the database turned the request away for lock contention (a lock timeout, for example): the body carries only error, and whether the action took effect isn't known, so read the node. Never 502 or 504." }
                     }
                 }
             },
@@ -496,7 +500,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "201": { "description": "Node registered" },
                     "400": { "description": "Invalid node registration" },
-                    "501": { "description": "Not available on the active substrate" }
+                    "500": { "description": "Internal error, such as a database failure or the API's own internal TLS setup for the verify probe" },
+                    "501": { "description": "Not available on the active substrate" },
+                    "503": { "description": "With verify, the node-api could not be reached, NodeInfo failed, or the node answered an unknown role or invalid node id; or a database lock timeout. Never 502 or 504." }
                 }
             }),
         );
@@ -512,7 +518,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "200": { "description": "Node" },
                     "404": { "description": "Node not found" },
-                    "501": { "description": "Not available on the active substrate" }
+                    "500": { "description": "Internal error, such as a database failure, a node with no node_api_endpoint to verify, or the API's own internal TLS setup for the verify probe" },
+                    "501": { "description": "Not available on the active substrate" },
+                    "503": { "description": "With verify, the node-api could not be reached, NodeInfo failed, or the node answered an unknown role or invalid node id; or a database lock timeout. Never 502 or 504." }
                 }
             }),
         );
@@ -611,7 +619,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "200": { "description": "Template pull result" },
                     "404": { "description": "Node not found" },
-                    "501": { "description": "Not available on the active substrate" }
+                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange), or an internal error such as a node with no node_api_endpoint" },
+                    "501": { "description": "Not available on the active substrate, or the node does not implement the RPC" },
+                    "503": { "description": "The node did not answer or may succeed later (gRPC Unavailable, DeadlineExceeded, Cancelled, Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
                 }
             }
         }),
@@ -624,7 +634,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "204": { "description": "Deleted" },
                     "404": { "description": "Node or template not found" },
-                    "501": { "description": "Not available on the active substrate" }
+                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange), or an internal error such as a node with no node_api_endpoint" },
+                    "501": { "description": "Not available on the active substrate, or the node does not implement the RPC" },
+                    "503": { "description": "The node did not answer or may succeed later (gRPC Unavailable, DeadlineExceeded, Cancelled, Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
                 }
             }
         }),

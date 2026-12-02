@@ -1342,8 +1342,8 @@ fn refuse_without_node_drain(
 /// - **Written** gates the best-effort `drain_last_error` write. A divergence is
 ///   worth recording whenever this request wrote, even when nothing will repair
 ///   it — `:undrain` is that case, and the trace is all the operator gets.
-/// - **Will re-assert** is what the 502 body promises. It depends on the phase
-///   the node is *left* in, not on whether this request wrote it, and a 502 that
+/// - **Will re-assert** is what the 503 body promises. It depends on the phase
+///   the node is *left* in, not on whether this request wrote it, and a 503 that
 ///   says a retry is coming is an instruction to wait.
 ///
 /// They disagree on three reachable shapes, which is why they are computed
@@ -1359,13 +1359,13 @@ fn refuse_without_node_drain(
 ///
 /// Every row assumes `managed_by = 'k8s'`. On a direct-managed node the
 /// re-asserts column is `no` throughout, and separately every `:drain` against
-/// one 502s for want of a `node_k8s` row.
+/// one 503s for want of a `node_k8s` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecoveryHints {
     /// Did this request write the drain columns? Gates the best-effort
     /// `drain_last_error` write.
     drain_columns_written: bool,
-    /// Will the node-drain reconciler re-assert cordon on its own? What the 502
+    /// Will the node-drain reconciler re-assert cordon on its own? What the 503
     /// body promises.
     reconciler_will_reassert: bool,
 }
@@ -1632,7 +1632,7 @@ fn in_flight_replace_conflict(
 /// disabled case explicitly; this predicate assumes it away.
 ///
 /// Extracted for the same reason as [`terminate_blocked_by_occupancy`] — this is
-/// what the 502 body promises an operator, and a 502 that says a retry is coming
+/// what the 503 body promises an operator, and a 503 that says a retry is coming
 /// is an instruction to wait. Three edges come apart here, and a predicate that
 /// asks "is a phase set?" gets two of them right:
 ///
@@ -2382,12 +2382,14 @@ async fn apply_drain_action(
     });
 
     if let Err(substrate_err) = substrate_outcome {
-        // DB transition succeeded; the substrate diverged. Surface a 502
+        // DB transition succeeded; the substrate diverged. Surface a 503
         // with the committed DB state in the body so operators can see the
         // partial progress and either retry or wait for the drain
-        // reconciler to re-assert cordon.
+        // reconciler to re-assert cordon. Not a 502: an edge proxy in front
+        // of the console may replace a 502 or 504 with its own page, and
+        // this body is what the operator needs.
         return (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": substrate_err.message,
                 "db_state": admin_node_response(refreshed, Some(occupancy), None),

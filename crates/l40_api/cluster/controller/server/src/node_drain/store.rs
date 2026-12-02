@@ -4865,7 +4865,7 @@ impl NodeDrainSink for SubstrateSink {
     /// **Why on every tick:** the admin `:drain` endpoint commits
     /// `drain_phase='draining'` in Phase 1 and patches `unschedulable`
     /// in Phase 2 as a best-effort; if Phase 2 fails it persists
-    /// `drain_last_error` and returns 502 to the caller, relying on this
+    /// `drain_last_error` and returns 503 to the caller, relying on this
     /// reconciler to converge. Without this seam, a node can sit in
     /// `draining` while still admitting new sandbox pods, then advance
     /// to `drained` once incidental residents leave — a node we'd then

@@ -675,13 +675,15 @@ class AdminApi:
                 refused_by="endpoint",
             )
             return False
-        if resp.status_code == 502 and self._drain_committed_despite_502(resp):
+        if resp.status_code in (502, 503) and self._drain_committed_despite_error(resp):
             # The endpoint commits the Postgres transition and *then* patches
             # the substrate, deliberately, so that a failed patch is
             # recoverable rather than leaving the scheduler and the DB
-            # disagreeing. A 502 from this handler therefore means the drain
-            # started — the row is `draining`, which is what `db_state` above
-            # is checked for.
+            # disagreeing. That answer is a 503; an API from before it was
+            # moved off 502 (which an edge proxy may replace with its own
+            # page) answers 502, so both are read. Either from this handler
+            # therefore means the drain started — the row is `draining`,
+            # which is what `db_state` above is checked for.
             #
             # Whether the *cordon* is then repaired is a separate and
             # conditional question, and the endpoint answers it in the same
@@ -732,15 +734,16 @@ class AdminApi:
             return None
         return payload.get(key) if isinstance(payload, dict) else None
 
-    def _drain_committed_despite_502(self, resp: Any) -> bool:
-        """Did this 502 come from the admin handler *after* its commit?
+    def _drain_committed_despite_error(self, resp: Any) -> bool:
+        """Did this 502 or 503 come from the admin handler *after* its commit?
 
-        Keyed on the body rather than the status, because the two 502s that
-        reach this client mean opposite things. The handler's own carries
-        `db_state` — the re-read row — and a non-NULL `drain_phase` in it is
-        proof the transition committed. A 502 from anything in front of the
-        api-server (load balancer, ingress, service mesh) carries no such body,
-        and for that one the drain did **not** start.
+        Keyed on the body rather than the status, because the same status from
+        elsewhere means the opposite. The handler's own carries `db_state` —
+        the re-read row — and a non-NULL `drain_phase` in it is proof the
+        transition committed. A 502 or 503 from anything in front of the
+        api-server (load balancer, ingress, service mesh), or the handler's own
+        503s before its commit, carry no such body, and for those the drain did
+        **not** start.
 
         Getting this backwards in the permissive direction is the worse error:
         booking a node whose drain never committed removes it from candidacy

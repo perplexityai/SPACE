@@ -503,6 +503,21 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
 /// withholds it. See `audit_failure_response` for the cost that leaves on the
 /// idempotency-keyed surfaces.
 ///
+/// A 503 can also follow a commit: a node action whose substrate cordon or
+/// uncordon failed after its database transition (`nodes.rs`
+/// `apply_drain_action`). Repeating it is safe: `:drain` re-asserts the drain
+/// in flight (a 409 instead if it set `require_undrained` or the node has
+/// drained since), `:undrain` is refused with a 409, and `:cordon` and
+/// `:uncordon` write nothing. The same handler's re-read after the commit goes
+/// through `db_error`, so a lock timeout there (`55P03`) is also a 503 after
+/// the commit, for those four actions and for `:terminate`. Repeating those
+/// four is safe as above. Repeating `:terminate` is safe too: while the node is
+/// `terminating` the transition check refuses it with a 409 before it writes
+/// or checks occupancy; once the node-drain reconciler has terminated the
+/// instance and deleted the row it is a 404; and if the cluster controller has
+/// returned a v2 node to `drained`, it is a fresh `drained → terminating`, the
+/// retry the operator would make.
+///
 /// Asserts `audit_failure_response` itself, not the middleware arm that calls
 /// it — reverting that one line to `PublicApiError::internal()` leaves this
 /// green, as it does for the other wrapper-level tests in this change.

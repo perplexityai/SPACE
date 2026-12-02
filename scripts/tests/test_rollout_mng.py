@@ -1861,8 +1861,8 @@ class TestAdminApiDrainBody:
         error case into the 404 case would let a fail-open on a 500 pass.
         `get_body` replaces the whole response body. `post_status` /
         `post_body` do the same for the `:drain` POST, so the
-        commit-then-substrate-patch 502 can be modelled — the response that
-        means the drain *did* start.
+        commit-then-substrate-patch 503 (502 before it) can be modelled — the
+        response that means the drain *did* start.
         """
         captured: dict[str, Any] = {}
 
@@ -2197,11 +2197,12 @@ class TestAdminApiDrainGuardFailsClosed:
 
 
 class TestDrainCommitOrdering:
-    """A 502 from the admin handler means the drain *started*.
+    """A 503 from the admin handler after its commit means the drain *started*.
 
     `apply_drain_action` commits the Postgres transition and only then patches
     the substrate, so that a failed patch is recoverable instead of leaving the
-    scheduler and the database disagreeing. The 502 it answers with therefore
+    scheduler and the database disagreeing. The 503 it answers with (502 from
+    an API before the move off 502, which this client still reads) therefore
     reports a drain that is already `draining` in the row, with the reconciler
     re-asserting cordon every tick.
 
@@ -2213,17 +2214,18 @@ class TestDrainCommitOrdering:
     asked of it.
     """
 
-    HANDLER_502 = {
+    HANDLER_BODY = {
         "error": "kube PATCH failed: node not found",
         "db_state": {"id": "n", "drain_phase": "draining"},
         "reconciler_will_retry": True,
     }
 
-    def test_a_handler_502_after_commit_counts_as_started(
-        self, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize("status", [503, 502])
+    def test_a_handler_error_after_commit_counts_as_started(
+        self, status: int, capsys: pytest.CaptureFixture[str]
     ) -> None:
         api, captured = TestAdminApiDrainBody._api_with_capture(
-            post_status=502, post_body=self.HANDLER_502
+            post_status=status, post_body=self.HANDLER_BODY
         )
         assert api.drain(
             "cccccccc-cccc-cccc-cccc-cccccccccccc", replace_after_terminate=False
@@ -2237,11 +2239,13 @@ class TestDrainCommitOrdering:
         )
         assert "kube PATCH failed" in event["error"]
 
-    def test_a_gateway_502_does_not_count_as_started(self) -> None:
-        """The other 502, which means the opposite, and must still raise.
+    @pytest.mark.parametrize("status", [503, 502])
+    def test_a_gateway_error_does_not_count_as_started(self, status: int) -> None:
+        """The other 502 or 503, which means the opposite, and must still raise.
 
         A load balancer, ingress or mesh in front of the api-server answers 502
-        with no `db_state`, and for that one the transition never committed.
+        or 503 with no `db_state`, and for that one the transition never
+        committed.
         Booking it would drop the node from candidacy for the rest of the run —
         the rollout would skip a node it never drained — so the default is to
         raise and only positive evidence of a commit opts out.
@@ -2256,7 +2260,7 @@ class TestDrainCommitOrdering:
             {"error": "x", "db_state": {"id": "n", "drain_phase": None}},
         ):
             api, _ = TestAdminApiDrainBody._api_with_capture(
-                post_status=502, post_body=body
+                post_status=status, post_body=body
             )
             with pytest.raises(RuntimeError):
                 api.drain(

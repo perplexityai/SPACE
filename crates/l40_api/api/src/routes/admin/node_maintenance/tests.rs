@@ -76,3 +76,120 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
     }
     Ok(())
 }
+
+/// A node-api RPC failure answers 400, 404 or 409 where the code has that
+/// meaning, 501 for an RPC the node doesn't implement, 500 for a definite
+/// failure on the node and 503 for one that didn't finish or may succeed
+/// later, with the error in the body. Never a 502 or 504: an edge proxy in
+/// front of the console may replace those with its own page, and the console
+/// then can't show the error.
+#[test]
+fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
+    use tonic::Code;
+
+    let cases = [
+        (Code::Ok, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Cancelled, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::Unknown, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::InvalidArgument, StatusCode::BAD_REQUEST),
+        (Code::DeadlineExceeded, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::NotFound, StatusCode::NOT_FOUND),
+        (Code::AlreadyExists, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::ResourceExhausted, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::FailedPrecondition, StatusCode::CONFLICT),
+        (Code::Aborted, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::OutOfRange, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unimplemented, StatusCode::NOT_IMPLEMENTED),
+        (Code::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::DataLoss, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unauthenticated, StatusCode::INTERNAL_SERVER_ERROR),
+    ];
+    for (code, expected) in cases {
+        let (status, Json(body)) =
+            node_rpc_error("PullTemplate", tonic::Status::new(code, "synthetic"));
+        assert!(
+            status != StatusCode::BAD_GATEWAY && status != StatusCode::GATEWAY_TIMEOUT,
+            "{code:?} answered {status}"
+        );
+        assert_eq!(status, expected, "{code:?}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            error.starts_with("PullTemplate failed: ") && error.contains("synthetic"),
+            "{code:?}: {body}"
+        );
+    }
+}
+
+/// The API's own internal transport setup failing before it dials the node is
+/// a 500: here an `https://` endpoint with no trusted CA configured, which is
+/// this process's configuration, not anything the node answered.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_500_when_the_api_cannot_set_up_tls() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+            None,
+        ),
+        (pplx_space_common_grpc::internal_transport::CA_ENV, None),
+    ]) {
+        return Ok(());
+    }
+    let Err((status, Json(body))) =
+        verify_node_endpoint("https://127.0.0.1:1", NodeRole::Worker).await
+    else {
+        return Err("a TLS endpoint with no CA configured verified".into());
+    };
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    Ok(())
+}
+
+/// An endpoint whose scheme the internal transport refuses is the caller's
+/// error, a 400: `http://` while plaintext internal RPC is off, and a scheme
+/// that is neither `http` nor `https`. Decided by the error's variant.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_400_for_a_refused_scheme() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    for endpoint in ["http://127.0.0.1:1", "ftp://127.0.0.1:1"] {
+        let Err((status, Json(body))) = verify_node_endpoint(endpoint, NodeRole::Worker).await
+        else {
+            return Err(format!("{endpoint} verified").into());
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
+    }
+    Ok(())
+}
+
+/// A node-api endpoint that refuses the connection is a 503, not a 502.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_503_when_the_node_is_unreachable() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    // A loopback port this test holds bound but never listens on, so the
+    // connect is refused on any host. Held until the probe returns: dropped
+    // earlier, another process could take the port and answer.
+    let closed = tokio::net::TcpSocket::new_v4()?;
+    closed.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = format!("http://{}", closed.local_addr()?);
+    let Err((status, Json(body))) = verify_node_endpoint(&endpoint, NodeRole::Worker).await else {
+        return Err("a closed port verified".into());
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("node-api endpoint is not reachable")),
+        "{body}"
+    );
+    Ok(())
+}

@@ -4308,7 +4308,7 @@ async fn t9_db_error_on_set_state_during_advance_to_deleted() {
 //
 // The admin :drain endpoint commits drain_phase='draining' before
 // patching spec.unschedulable. If the patch fails, the API returns
-// 502 and relies on this reconciler to converge. These cells lock
+// 503 and relies on this reconciler to converge. These cells lock
 // in the contract: cordon is ensured on every draining/terminating
 // tick, and cordon failure short-circuits subsequent work for the
 // node (no list_resident scan, no ASG call) so we never advance a

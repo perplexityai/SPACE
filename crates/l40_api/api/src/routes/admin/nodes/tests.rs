@@ -1173,10 +1173,10 @@ fn terminate_is_blocked_by_either_half_of_occupancy() {
     }
 }
 
-/// The 502 body's `reconciler_will_retry` must be true only for the phases the
+/// The 503 body's `reconciler_will_retry` must be true only for the phases the
 /// reconciler's work lists actually scan.
 ///
-/// The operator-visible property: a 502 that says a retry is coming is an
+/// The operator-visible property: a 503 that says a retry is coming is an
 /// instruction to wait. On a `drained` node nothing is coming — no reconciler
 /// re-cordons it — so waiting leaves the node schedulable until the drained-node
 /// terminator destroys it, and any sandbox placed in that window dies with the
@@ -1281,7 +1281,7 @@ fn only_an_expressed_disagreement_conflicts_with_the_drain_in_flight() {
     }
 }
 
-/// The two recovery hints the 502 body and the `drain_last_error` write read are
+/// The two recovery hints the 503 body and the `drain_last_error` write read are
 /// different questions, and each consumer has to read its own.
 ///
 /// Asserted as a pair per transition because each flag alone is a one-line
@@ -1479,7 +1479,7 @@ fn only_the_drain_starting_edge_persists_a_replacement_intent() {
 }
 
 /// The phase a transition leaves behind, which both the audit's `to_phase` and
-/// the 502's retry promise read.
+/// the 503's retry promise read.
 ///
 /// `UpdateInFlightDrain` is the case worth asserting: it re-asserts `draining`,
 /// and returning `None` there — mirroring `:undrain`, or copying `NoChange`'s

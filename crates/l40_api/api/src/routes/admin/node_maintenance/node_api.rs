@@ -84,6 +84,33 @@ pub(super) fn bearer_kind_for_role(role: NodeRole) -> SpaceBearerToken {
     }
 }
 
+/// The status for a failure to set up the internal transport before dialing
+/// a node: the endpoint's scheme is the caller's to fix, a 400; the API's own
+/// TLS configuration failing is a 500.
+///
+/// The admin routes store `node_api_endpoint` as a bare `host:port`, so only a
+/// stored endpoint that carries its own scheme reaches the 400. No wildcard
+/// arm, so a new variant fails to compile here until it is placed.
+fn transport_setup_status(
+    error: &pplx_space_common_grpc::internal_transport::TransportError,
+) -> StatusCode {
+    use pplx_space_common_grpc::internal_transport::TransportError;
+
+    match error {
+        // `http://` while plaintext internal RPC is off, or neither scheme.
+        TransportError::Plaintext | TransportError::Scheme => StatusCode::BAD_REQUEST,
+        TransportError::Missing(_) | TransportError::Read { .. } | TransportError::Tonic(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+/// Probe a node's node-api before the registry records it.
+///
+/// A node that can't be reached, or that answers unusably, is a 503, never a
+/// 502 or 504: an edge proxy in front of the console may replace those with
+/// its own page and hide the error body. Setting up the transport fails as
+/// [`transport_setup_status`] says.
 pub(super) async fn verify_node_endpoint(
     endpoint: &str,
     expected_role: NodeRole,
@@ -103,10 +130,10 @@ pub(super) async fn verify_node_endpoint(
     let endpoint =
         pplx_space_common_grpc::internal_transport::client_connect_endpoint(service, endpoint)
             .await
-            .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
+            .map_err(|error| api_error(transport_setup_status(&error), error.to_string()))?;
     let channel = endpoint.connect().await.map_err(|err| {
         api_error(
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             format!("node-api endpoint is not reachable: {err}"),
         )
     })?;
@@ -119,7 +146,7 @@ pub(super) async fn verify_node_endpoint(
         .await
         .map_err(|err| {
             api_error(
-                StatusCode::BAD_GATEWAY,
+                StatusCode::SERVICE_UNAVAILABLE,
                 format!("node-api NodeInfo probe failed: {err}"),
             )
         })?
@@ -127,7 +154,7 @@ pub(super) async fn verify_node_endpoint(
 
     let actual_role = proto_role_name(response.role).ok_or_else(|| {
         api_error(
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             format!("node-api returned unknown role {}", response.role),
         )
     })?;
@@ -140,7 +167,7 @@ pub(super) async fn verify_node_endpoint(
 
     response.node_id.parse::<NodeId>().map_err(|err| {
         api_error(
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
             format!("node-api returned invalid node_id: {err}"),
         )
     })
@@ -166,15 +193,40 @@ pub(super) fn node_api_client(
     Ok(NodeApiClient::new(endpoint))
 }
 
+/// Map a node-api RPC failure to the admin response: a node that does not
+/// implement the RPC is a 501, as the drain preview answers an old node; a
+/// definite failure on the node is a 500; one that did not finish, or that
+/// may succeed later, is a 503. Never a 502 or 504, for the reason given on
+/// [`verify_node_endpoint`].
+///
+/// No wildcard arm, so a new gRPC code fails to compile here until it is
+/// placed.
 pub(super) fn node_rpc_error(
     operation: &str,
     err: tonic::Status,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    use tonic::Code;
+
     let status = match err.code() {
-        tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
-        tonic::Code::NotFound => StatusCode::NOT_FOUND,
-        tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
-        _ => StatusCode::BAD_GATEWAY,
+        Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        Code::NotFound => StatusCode::NOT_FOUND,
+        Code::FailedPrecondition => StatusCode::CONFLICT,
+        Code::Unimplemented => StatusCode::NOT_IMPLEMENTED,
+        // `Ok` arrives only from a client that built an error from a success
+        // status; it is not a node answer anyone can retry into.
+        Code::Ok
+        | Code::Unknown
+        | Code::Internal
+        | Code::DataLoss
+        | Code::PermissionDenied
+        | Code::Unauthenticated
+        | Code::AlreadyExists
+        | Code::OutOfRange => StatusCode::INTERNAL_SERVER_ERROR,
+        Code::Unavailable
+        | Code::DeadlineExceeded
+        | Code::Cancelled
+        | Code::Aborted
+        | Code::ResourceExhausted => StatusCode::SERVICE_UNAVAILABLE,
     };
     api_error(status, format!("{operation} failed: {err}"))
 }
