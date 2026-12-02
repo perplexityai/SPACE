@@ -247,8 +247,8 @@ message GetTemplateRequest {
   // made within the grace period after that refresh skip the build, which a
   // caller reading the build relies on; a plan made before it can still evict
   // the build. Requires an exact content_hash and no caller_org_id; tag, vcpu
-  // and memory_mib are ignored. For callers that read a cached build's bytes
-  // in place, such as a delta-transfer base. A template-manager that predates
+  // and memory_mib are ignored. For callers that must not pull, such as the
+  // template-manager CLI's `get --manifest`. A template-manager that predates
   // the field ignores it and serves an ordinary lookup, which can pull and
   // doesn't make these checks; its answer leaves GetTemplateResponse's
   // cached_only false.

@@ -8537,7 +8537,6 @@ dependencies = [
  "ref-cast",
  "rstest",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sqlx",

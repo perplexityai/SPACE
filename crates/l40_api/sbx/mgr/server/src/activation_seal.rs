@@ -33,9 +33,8 @@
 //! admission against every seal: one is admitted and registered entirely
 //! before a seal lands, and counts as in flight, or is refused. A drain
 //! reports both as pending: a producer admitted before the seal may not have
-//! written what it leaves when a drain's pass reads the node, and a sandbox
-//! import or a runtime upgrade's stage has no row for the drain to find until
-//! it reserves or adopts one.
+//! written what it leaves when a drain's pass reads the node, and a runtime
+//! upgrade's stage has no row for the drain to find until it adopts one.
 //!
 //! Generations only move forward, and one drain seals the node at a time.
 //! Sealed under a generation, the node refuses a seal under any other, and a

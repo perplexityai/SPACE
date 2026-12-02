@@ -102,10 +102,6 @@ const (
 	SandboxManager_ServicePortIngress_FullMethodName                     = "/space.sandbox.manager.v1.SandboxManager/ServicePortIngress"
 	SandboxManager_AdoptPoolSandbox_FullMethodName                       = "/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox"
 	SandboxManager_CloneFromDonor_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/CloneFromDonor"
-	SandboxManager_ExportSnapshot_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/ExportSnapshot"
-	SandboxManager_ImportSnapshot_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/ImportSnapshot"
-	SandboxManager_ExportSandbox_FullMethodName                          = "/space.sandbox.manager.v1.SandboxManager/ExportSandbox"
-	SandboxManager_ImportSandbox_FullMethodName                          = "/space.sandbox.manager.v1.SandboxManager/ImportSandbox"
 	SandboxManager_ResolveSandboxMemory_FullMethodName                   = "/space.sandbox.manager.v1.SandboxManager/ResolveSandboxMemory"
 )
 
@@ -381,14 +377,6 @@ type SandboxManagerClient interface {
 	AdoptPoolSandbox(ctx context.Context, in *AdoptPoolSandboxRequest, opts ...grpc.CallOption) (*AdoptPoolSandboxResponse, error)
 	// Clone a paused donor sandbox to create a new sandbox (for pool cloning).
 	CloneFromDonor(ctx context.Context, in *CloneFromDonorRequest, opts ...grpc.CallOption) (*CloneFromDonorResponse, error)
-	// Export a sandbox snapshot for cross-node resume or external persistence.
-	ExportSnapshot(ctx context.Context, in *ExportSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExportSnapshotChunk], error)
-	// Import a snapshot bundle from another node or external storage.
-	ImportSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportSnapshotRequest, ImportSnapshotResponse], error)
-	// Export a sandbox's rootfs (instance directory) for cross-node migration.
-	ExportSandbox(ctx context.Context, in *ExportSandboxRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExportSandboxChunk], error)
-	// Import a sandbox rootfs from another node or external storage.
-	ImportSandbox(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportSandboxRequest, ImportSandboxResponse], error)
 	// Internal: resolve the effective sandbox memory policy for this node.
 	ResolveSandboxMemory(ctx context.Context, in *ResolveSandboxMemoryRequest, opts ...grpc.CallOption) (*ResolveSandboxMemoryResponse, error)
 }
@@ -1271,70 +1259,6 @@ func (c *sandboxManagerClient) CloneFromDonor(ctx context.Context, in *CloneFrom
 	return out, nil
 }
 
-func (c *sandboxManagerClient) ExportSnapshot(ctx context.Context, in *ExportSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExportSnapshotChunk], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[8], SandboxManager_ExportSnapshot_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[ExportSnapshotRequest, ExportSnapshotChunk]{ClientStream: stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ExportSnapshotClient = grpc.ServerStreamingClient[ExportSnapshotChunk]
-
-func (c *sandboxManagerClient) ImportSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportSnapshotRequest, ImportSnapshotResponse], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[9], SandboxManager_ImportSnapshot_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[ImportSnapshotRequest, ImportSnapshotResponse]{ClientStream: stream}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ImportSnapshotClient = grpc.ClientStreamingClient[ImportSnapshotRequest, ImportSnapshotResponse]
-
-func (c *sandboxManagerClient) ExportSandbox(ctx context.Context, in *ExportSandboxRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExportSandboxChunk], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[10], SandboxManager_ExportSandbox_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[ExportSandboxRequest, ExportSandboxChunk]{ClientStream: stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ExportSandboxClient = grpc.ServerStreamingClient[ExportSandboxChunk]
-
-func (c *sandboxManagerClient) ImportSandbox(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportSandboxRequest, ImportSandboxResponse], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[11], SandboxManager_ImportSandbox_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[ImportSandboxRequest, ImportSandboxResponse]{ClientStream: stream}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ImportSandboxClient = grpc.ClientStreamingClient[ImportSandboxRequest, ImportSandboxResponse]
-
 func (c *sandboxManagerClient) ResolveSandboxMemory(ctx context.Context, in *ResolveSandboxMemoryRequest, opts ...grpc.CallOption) (*ResolveSandboxMemoryResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ResolveSandboxMemoryResponse)
@@ -1617,14 +1541,6 @@ type SandboxManagerServer interface {
 	AdoptPoolSandbox(context.Context, *AdoptPoolSandboxRequest) (*AdoptPoolSandboxResponse, error)
 	// Clone a paused donor sandbox to create a new sandbox (for pool cloning).
 	CloneFromDonor(context.Context, *CloneFromDonorRequest) (*CloneFromDonorResponse, error)
-	// Export a sandbox snapshot for cross-node resume or external persistence.
-	ExportSnapshot(*ExportSnapshotRequest, grpc.ServerStreamingServer[ExportSnapshotChunk]) error
-	// Import a snapshot bundle from another node or external storage.
-	ImportSnapshot(grpc.ClientStreamingServer[ImportSnapshotRequest, ImportSnapshotResponse]) error
-	// Export a sandbox's rootfs (instance directory) for cross-node migration.
-	ExportSandbox(*ExportSandboxRequest, grpc.ServerStreamingServer[ExportSandboxChunk]) error
-	// Import a sandbox rootfs from another node or external storage.
-	ImportSandbox(grpc.ClientStreamingServer[ImportSandboxRequest, ImportSandboxResponse]) error
 	// Internal: resolve the effective sandbox memory policy for this node.
 	ResolveSandboxMemory(context.Context, *ResolveSandboxMemoryRequest) (*ResolveSandboxMemoryResponse, error)
 	mustEmbedUnimplementedSandboxManagerServer()
@@ -1879,18 +1795,6 @@ func (UnimplementedSandboxManagerServer) AdoptPoolSandbox(context.Context, *Adop
 }
 func (UnimplementedSandboxManagerServer) CloneFromDonor(context.Context, *CloneFromDonorRequest) (*CloneFromDonorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CloneFromDonor not implemented")
-}
-func (UnimplementedSandboxManagerServer) ExportSnapshot(*ExportSnapshotRequest, grpc.ServerStreamingServer[ExportSnapshotChunk]) error {
-	return status.Error(codes.Unimplemented, "method ExportSnapshot not implemented")
-}
-func (UnimplementedSandboxManagerServer) ImportSnapshot(grpc.ClientStreamingServer[ImportSnapshotRequest, ImportSnapshotResponse]) error {
-	return status.Error(codes.Unimplemented, "method ImportSnapshot not implemented")
-}
-func (UnimplementedSandboxManagerServer) ExportSandbox(*ExportSandboxRequest, grpc.ServerStreamingServer[ExportSandboxChunk]) error {
-	return status.Error(codes.Unimplemented, "method ExportSandbox not implemented")
-}
-func (UnimplementedSandboxManagerServer) ImportSandbox(grpc.ClientStreamingServer[ImportSandboxRequest, ImportSandboxResponse]) error {
-	return status.Error(codes.Unimplemented, "method ImportSandbox not implemented")
 }
 func (UnimplementedSandboxManagerServer) ResolveSandboxMemory(context.Context, *ResolveSandboxMemoryRequest) (*ResolveSandboxMemoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ResolveSandboxMemory not implemented")
@@ -3310,42 +3214,6 @@ func _SandboxManager_CloneFromDonor_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _SandboxManager_ExportSnapshot_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(ExportSnapshotRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
-	}
-	return srv.(SandboxManagerServer).ExportSnapshot(m, &grpc.GenericServerStream[ExportSnapshotRequest, ExportSnapshotChunk]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ExportSnapshotServer = grpc.ServerStreamingServer[ExportSnapshotChunk]
-
-func _SandboxManager_ImportSnapshot_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(SandboxManagerServer).ImportSnapshot(&grpc.GenericServerStream[ImportSnapshotRequest, ImportSnapshotResponse]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ImportSnapshotServer = grpc.ClientStreamingServer[ImportSnapshotRequest, ImportSnapshotResponse]
-
-func _SandboxManager_ExportSandbox_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(ExportSandboxRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
-	}
-	return srv.(SandboxManagerServer).ExportSandbox(m, &grpc.GenericServerStream[ExportSandboxRequest, ExportSandboxChunk]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ExportSandboxServer = grpc.ServerStreamingServer[ExportSandboxChunk]
-
-func _SandboxManager_ImportSandbox_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(SandboxManagerServer).ImportSandbox(&grpc.GenericServerStream[ImportSandboxRequest, ImportSandboxResponse]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type SandboxManager_ImportSandboxServer = grpc.ClientStreamingServer[ImportSandboxRequest, ImportSandboxResponse]
-
 func _SandboxManager_ResolveSandboxMemory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ResolveSandboxMemoryRequest)
 	if err := dec(in); err != nil {
@@ -3708,26 +3576,6 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 			StreamName:    "ServicePortIngress",
 			Handler:       _SandboxManager_ServicePortIngress_Handler,
 			ServerStreams: true,
-			ClientStreams: true,
-		},
-		{
-			StreamName:    "ExportSnapshot",
-			Handler:       _SandboxManager_ExportSnapshot_Handler,
-			ServerStreams: true,
-		},
-		{
-			StreamName:    "ImportSnapshot",
-			Handler:       _SandboxManager_ImportSnapshot_Handler,
-			ClientStreams: true,
-		},
-		{
-			StreamName:    "ExportSandbox",
-			Handler:       _SandboxManager_ExportSandbox_Handler,
-			ServerStreams: true,
-		},
-		{
-			StreamName:    "ImportSandbox",
-			Handler:       _SandboxManager_ImportSandbox_Handler,
 			ClientStreams: true,
 		},
 	},

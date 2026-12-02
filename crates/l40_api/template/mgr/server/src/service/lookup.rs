@@ -199,18 +199,18 @@ impl TemplateManagerService {
             // policy lookup, pull or snapshot reconcile. A build dir without
             // a row, such as one a transient recovery failure left, is
             // NOT_FOUND. This is the one authority on whether a build can be
-            // read in place as a delta base, so a ready row is still
-            // FAILED_PRECONDITION when its build records no rootfs size or its
-            // `rootfs.ext4` isn't a regular file.
+            // read in place, so a ready row is still FAILED_PRECONDITION when
+            // its build records no rootfs size or its `rootfs.ext4` isn't a
+            // regular file. Its caller is the template-manager CLI's
+            // `get --manifest`.
             //
             // The LRU touch `resolve_template` makes on a hit isn't
             // incidental: eviction plans made within the grace period after
-            // it skip the build while a transfer reads it, which is why a
-            // delta import looks its base up again just before applying.
-            // Keep it. It's best effort: a GC tick that planned the build's
-            // eviction before the touch can still remove it, and a transfer
-            // that then opens the missing file fails rather than reading a
-            // wrong base.
+            // it skip the build, so a caller can read the build it just
+            // looked up. Keep it. It's best effort: a GC tick that planned the
+            // build's eviction before the touch can still remove it, and a
+            // reader that then opens the missing file fails rather than
+            // reading other bytes.
             if req_hash.is_empty() || caller_org.is_some() {
                 return Err(Status::invalid_argument(
                     "cached_only takes an exact content_hash and no caller_org_id",

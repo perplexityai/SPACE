@@ -1279,7 +1279,7 @@ impl SandboxManagerService {
                 .map_err(Status::from)?;
         }
 
-        // Generate snapshot name with f-/d- prefix (required by list/rollback/export).
+        // Generate snapshot name with f-/d- prefix (required by list/rollback).
         // Labels are NOT embedded in the name — they go in the sidecar JSON only.
         // This preserves the {prefix}-{tier}-{timestamp} format that node-manager parses.
         let type_prefix = if snap_type == "full" { "f" } else { "d" };
@@ -1353,7 +1353,7 @@ impl SandboxManagerService {
             );
         }
 
-        // Return the snapshot name as the ID — this is what delete/rollback/export use
+        // Return the snapshot name as the ID — this is what delete/rollback use
         // Return the actual type created (not the request type, which may be UNSPECIFIED)
         let actual_type = if snap_type == "full" {
             crate::proto::SnapshotType::Full

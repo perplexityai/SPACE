@@ -43,8 +43,6 @@ impl SandboxManager for SandboxManagerService {
     type SpacedStartProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type SpacedConnectProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type ServicePortIngressStream = BoxedStatusStream<ServicePortIngressFrame>;
-    type ExportSnapshotStream = SbxExportSnapshotStream;
-    type ExportSandboxStream = SbxExportSandboxStream;
     type ScanCleanupTargetsStream = BoxedStatusStream<CleanupTargetBatch>;
 
     async fn create(
@@ -599,34 +597,6 @@ impl SandboxManager for SandboxManagerService {
         request: Request<CloneFromDonorRequest>,
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         SandboxManagerService::clone_from_donor(self, request).await
-    }
-
-    async fn export_snapshot(
-        &self,
-        request: Request<ExportSnapshotRequest>,
-    ) -> Result<Response<Self::ExportSnapshotStream>, Status> {
-        SandboxManagerService::export_snapshot(self, request).await
-    }
-
-    async fn import_snapshot(
-        &self,
-        request: Request<tonic::Streaming<ImportSnapshotRequest>>,
-    ) -> Result<Response<ImportSnapshotResponse>, Status> {
-        SandboxManagerService::import_snapshot(self, request).await
-    }
-
-    async fn export_sandbox(
-        &self,
-        request: Request<ExportSandboxRequest>,
-    ) -> Result<Response<Self::ExportSandboxStream>, Status> {
-        SandboxManagerService::export_sandbox(self, request).await
-    }
-
-    async fn import_sandbox(
-        &self,
-        request: Request<tonic::Streaming<ImportSandboxRequest>>,
-    ) -> Result<Response<ImportSandboxResponse>, Status> {
-        SandboxManagerService::import_sandbox(self, request).await
     }
 }
 

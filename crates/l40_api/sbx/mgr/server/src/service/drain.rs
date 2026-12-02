@@ -433,22 +433,8 @@ impl SandboxManagerService {
     /// closed admission meanwhile. The lease survives caller cancellation and
     /// is released only when the tracked mutation actually finishes.
     ///
-    /// For work the request awaits: the child runs in the caller's span.
-    /// Work that outlives the request uses [`Self::spawn_detached_state_writer`].
-    pub(super) fn spawn_state_writer<T: Send + 'static>(
-        &self,
-        method: &'static str,
-        future: impl Future<Output = T> + Send + 'static,
-    ) -> Result<tokio::task::JoinHandle<T>, Status> {
-        let writer = self.state_writer_lease(method)?;
-        Ok(self
-            .task_tracker
-            .spawn(with_state_writer(writer, future).in_current_span()))
-    }
-
-    /// [`Self::spawn_state_writer`] for work that outlives the request, which
-    /// runs in its own trace linked to the request's (see
-    /// [`detached_trace_span`]).
+    /// The child outlives the request and runs in its own trace, linked to the
+    /// request's (see [`detached_trace_span`]).
     pub(super) fn spawn_detached_state_writer<T: Send + 'static>(
         &self,
         method: &'static str,

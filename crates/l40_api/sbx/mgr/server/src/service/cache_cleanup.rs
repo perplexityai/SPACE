@@ -3,6 +3,7 @@ use pplx_space_snapshot_model::LocalArtifactId;
 #[cfg(test)]
 use super::cleanup_support::CleanupLockGuard;
 use super::cleanup_support::CleanupLockTryResult;
+use super::write_gate::DrainCompatible;
 use super::*;
 
 use crate::metrics::sandbox::worker::{
@@ -708,13 +709,6 @@ fn insert_orphaned_sandbox_row_in_transaction(
     })
 }
 
-fn sandbox_has_import_staging(cache_dir: &Path, sandbox_id: SandboxId) -> bool {
-    let sandbox_root = cache_dir.join(sandbox_id.to_string());
-    sandbox_root.join("instance.importing").exists()
-        || sandbox_root.join("snapshot.importing").exists()
-        || sandbox_root.join("instance.new").exists()
-}
-
 pub(super) fn reclaim_abandoned_restore_metadata_staging<StagingGuard>(
     cache_dir: &Path,
     source: ReconcileSource,
@@ -748,6 +742,56 @@ pub(super) fn reclaim_abandoned_restore_metadata_staging<StagingGuard>(
                 "failed to remove abandoned pre-row restore metadata staging"
             ),
         }
+    }
+}
+
+impl SandboxManagerService {
+    /// Removes `path` if it is the staging directory of a snapshot import
+    /// that an earlier release left behind, unless the sandbox's artifact lock
+    /// is held. An import that crashed, failed or was interrupted by a restart
+    /// left staging without exposing an incomplete canonical sandbox directory.
+    pub(super) fn reclaim_abandoned_transfer_staging_entry(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Ok(false);
+        };
+        let Some(ids) = name.strip_prefix(".snapshot-import-") else {
+            return Ok(false);
+        };
+        let Some((sandbox, transfer)) = ids.split_once('_') else {
+            return Ok(false);
+        };
+        let (Ok(sandbox), Ok(transfer)) =
+            (sandbox.parse::<SandboxId>(), transfer.parse::<uuid::Uuid>())
+        else {
+            return Ok(false);
+        };
+        if transfer.get_version_num() != 7 {
+            return Ok(false);
+        }
+        let Some(_guard) = self
+            .write_gate
+            .try_lock(&sandbox.to_string(), DrainCompatible::StagingCleanup)
+        else {
+            return Ok(false);
+        };
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            remove_transfer_directory(path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// The import staged on a btrfs subvolume when its cache was on btrfs.
+fn remove_transfer_directory(path: &Path) -> std::io::Result<()> {
+    if pplx_space_btrfs::is_subvolume(path) {
+        pplx_space_btrfs::delete_subvolume_if_present(path).map_err(std::io::Error::other)
+    } else {
+        std::fs::remove_dir_all(path)
     }
 }
 
@@ -1203,19 +1247,6 @@ where
             );
             continue;
         };
-        if sandbox_has_import_staging(paths.cache_dir, *sandbox_id) {
-            inventory_reconcile(
-                InventoryReconcileOperation::OrphanMaterialization,
-                InventoryReconcileOutcome::Deferred,
-                InventoryReconcileReason::ImportStaging,
-            );
-            tracing::debug!(
-                source = %source,
-                sandbox_id = %sandbox_id,
-                "skipping in-progress sandbox import during inventory reconcile"
-            );
-            continue;
-        }
         // Periodic DB and directory cursors advance independently: absence from
         // this DB page is not absence from SQLite. Avoid receiver RPCs for rows
         // owned by another page; recheck again in the insertion transaction.

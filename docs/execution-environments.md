@@ -1787,12 +1787,12 @@ blocking cold `Start` to run, and whether the sandbox ends started or stopped.
    memory loss when the sandbox is suspended. It then inserts a
    `sandbox_runtime_upgrades` row recording the authorization, the previous
    consumer and the suspend artifact the sandbox pins. The row is inserted under
-   the sandbox's artifact lock, which snapshot rollback, export, warm start and
+   the sandbox's artifact lock, which snapshot rollback, warm start and
    checkpoint restore hold while they check for it, so none of them can slip in
    between the check and the fence. The insert is refused if the sandbox's
    state, pin or saved consumer changed since it was inspected. Until the boot
    is verified or the old pair is back, the activation claim refuses every
-   other cold start and restore with a retryable `Unavailable`. Export, artifact
+   other cold start and restore with a retryable `Unavailable`. Artifact
    backup, snapshot rollback and snapshot deletion refuse too, and a warm start
    or checkpoint restore refuses before it stages anything into the checkpoint
    directory. Until the old checkpoint is retired, warm start, checkpoint
@@ -3210,11 +3210,7 @@ not its binding's, so an adopted build's metadata comes from its legacy
 directory. A template-manager without partitions leaves it unset, and the
 catalog reads the legacy directory.
 Every partition of one digest holds the same rootfs bytes, but only a row says
-a build directory holds them in full. Sandbox-manager's rootfs deltas, for
-sandbox and snapshot export and import, take their base from a
-`GetTemplate` lookup with `cached_only` set, which answers from a ready row
-and never pulls; with no such build, an export sends the full rootfs and a
-delta import is refused.
+a build directory holds them in full.
 Node-manager's template subvolume RPCs carry a partitioned build in
 `EnvironmentTemplateBuild` and leave the legacy `content_hash` empty, so an
 older node-manager rejects them rather than acting on the legacy build.
@@ -3263,12 +3259,7 @@ only legacy directories: it publishes the base snapshot of any build bound to
 another environment into the legacy snapshot directory, which for a twin
 overwrites the legacy build's snapshot and otherwise leaves the capture
 unrecorded, and its rootfs deltas and transfers miss builds outside the legacy
-partition. A template-manager that predates `cached_only` ignores it and
-answers without the `cached_only` mark, so until it upgrades a newer
-sandbox-manager's delta-base lookup of an uncached digest pulls it, and no
-answer yields a delta base, cached build or not: sandbox and snapshot exports
-send the full rootfs, and delta imports fail with `FAILED_PRECONDITION`, so
-transfers into that node must be full. The other way round, a new sandbox-manager publishes a capture under the
+partition. The other way round, a new sandbox-manager publishes a capture under the
 partition template-manager names, and under the legacy one when an older
 template-manager names none, which is where that template-manager looks.
 Node-manager can deploy in either order: an older one refuses partitioned

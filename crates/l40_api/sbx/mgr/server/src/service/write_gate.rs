@@ -27,12 +27,11 @@
 //! same lock, reading its row again there
 //! (`SandboxManagerService::confirm_finished_rows`), so a writer admitted
 //! before the seal either finishes before that read or keeps the row
-//! pending, and one that asks after the seal is refused by its class. Three
+//! pending, and one that asks after the seal is refused by its class. Two
 //! writers fall outside what the lock shows a drain: the idle auto-stop,
-//! which takes no artifact lock; a sandbox import, which has no row until it
-//! reserves one; and a runtime upgrade's stage of a sandbox absent from the
-//! node, which has no row until it adopts one. Each counts as an artifact
-//! producer in flight until it ends, which keeps a drain pending.
+//! which takes no artifact lock, and a runtime upgrade's stage of a sandbox
+//! absent from the node, which has no row until it adopts one. Each counts as
+//! an artifact producer in flight until it ends, which keeps a drain pending.
 //!
 //! Each class's rule is the one its call site applied before the gate, but a
 //! runtime upgrade's: the seal refused neither its stage
@@ -162,10 +161,6 @@ pub(crate) enum Producer {
     /// `CreateSnapshot` with a creation identity, once its retry of one that
     /// already completed has been answered with the earlier result.
     OperationSnapshot,
-    /// `ImportSnapshot` into a sandbox already on the node.
-    SnapshotImport,
-    /// `ImportSandbox`: a new sandbox, which has no VM.
-    SandboxImport,
     /// `EnqueueArtifactBackup`'s publication of an artifact it adopts: a
     /// named snapshot without a row, a suspended sandbox's unpinned capture,
     /// a stopped sandbox's disk.
@@ -182,11 +177,9 @@ pub(crate) enum Producer {
 
 impl Producer {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Snapshot,
         Self::OperationSnapshot,
-        Self::SnapshotImport,
-        Self::SandboxImport,
         Self::BackupPublication,
         Self::ScheduledCheckpoint,
         Self::ScheduledDiskSnapshot,
@@ -197,8 +190,6 @@ impl Producer {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Snapshot | Self::OperationSnapshot => "snapshot",
-            Self::SnapshotImport => "snapshot import",
-            Self::SandboxImport => "sandbox import",
             Self::BackupPublication => "artifact backup's publication",
             Self::ScheduledCheckpoint => "scheduled checkpoint",
             Self::ScheduledDiskSnapshot => "scheduled disk snapshot",
@@ -259,8 +250,8 @@ pub(crate) enum DrainCompatible {
     /// the stage settles, and refused, the drain would wait on it until the
     /// undrain. The resume launches nothing.
     StageResume,
-    /// The deletion of staging no artifact owns: an abandoned suspend's or
-    /// snapshot import's.
+    /// The deletion of staging no artifact owns: an abandoned suspend's, or
+    /// a snapshot import's that an earlier release left.
     StagingCleanup,
     /// The watchdog's recovery of a pause-failed quarantine whose VM it saw
     /// running.
@@ -302,14 +293,10 @@ pub(crate) enum Reader {
     /// A drain's confirmation that a sandbox is evacuated
     /// (`SandboxManagerService::confirm_finished_rows`).
     DrainConfirm,
-    /// `ExportSandbox` and `ExportSnapshot`, which stream what the lock
-    /// keeps still.
-    Export,
     /// `ListSnapshots`'s read of a sandbox's snapshots.
     Listing,
-    /// A writer's reads before it knows its class, as a snapshot's and an
-    /// import's are. It writes only once [`ArtifactReadGuard::admit`] has
-    /// admitted it.
+    /// A writer's reads before it knows its class, as a snapshot's are. It
+    /// writes only once [`ArtifactReadGuard::admit`] has admitted it.
     BeforeAdmission,
     /// A test holding the lock as another holder would.
     #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::*;
 
-use super::grpc_sandbox_transfer::receive::{ExportSender, export_channel};
+use super::bounded_stream::{BoundedStreamSender, bounded_stream_channel};
 use crate::db::cleanup_target_scan::{BATCH_SIZE, CleanupTargetScan};
 use crate::proto::{CleanupTargetBatch, CleanupTargetObservation, ScanCleanupTargetsRequest};
 
@@ -130,7 +130,7 @@ impl SandboxManagerService {
                 "cleanup target inventory is shutting down",
             ));
         }
-        let (sender, stream) = export_channel();
+        let (sender, stream) = bounded_stream_channel();
         let service = self.clone();
         self.task_tracker.spawn(async move {
             let _permit = permit;
@@ -144,7 +144,7 @@ impl SandboxManagerService {
 
     async fn stream_cleanup_targets(
         &self,
-        sender: &ExportSender<CleanupTargetBatch>,
+        sender: &BoundedStreamSender<CleanupTargetBatch>,
         deadline: tokio::time::Instant,
         cache_dir: PathBuf,
     ) -> Result<(), Status> {

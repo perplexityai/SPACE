@@ -19,20 +19,6 @@ tokio::task_local! {
     static CALLER_CANCELLED: CancellationToken;
 }
 
-/// Preserve cancellation at passive admission boundaries in an owned child.
-/// This never aborts already admitted mutation or cleanup work.
-pub(super) fn inherit_admission_cancellation<T>(
-    future: impl Future<Output = T>,
-) -> impl Future<Output = T> {
-    let cancelled = CALLER_CANCELLED.try_with(Clone::clone).ok();
-    async move {
-        match cancelled {
-            Some(cancelled) => CALLER_CANCELLED.scope(cancelled, future).await,
-            None => future.await,
-        }
-    }
-}
-
 /// Wait at a cancellation-safe activation admission boundary for at most five
 /// seconds. A disconnected caller loses its queue position immediately; a live
 /// caller gets a retryable contention error. Internal callers have the same cap.
@@ -161,8 +147,6 @@ macro_rules! restart_rpcs {
                         | Self::SandboxSpacedWatch
                         | Self::SandboxSpacedStartProcess
                         | Self::SandboxSpacedConnectProcess
-                        | Self::SandboxExportSnapshot
-                        | Self::SandboxExportSandbox
                         | Self::SandboxScanCleanupTargets
                         | Self::SandboxServicePortIngress
                 )
@@ -296,10 +280,6 @@ restart_rpcs! {
     SandboxSpacedCloseLoopbackBridge => ("/space.sandbox.manager.v1.SandboxManager/SpacedCloseLoopbackBridge", StateWriter),
     SandboxAdoptPoolSandbox => ("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox", StateWriter),
     SandboxCloneFromDonor => ("/space.sandbox.manager.v1.SandboxManager/CloneFromDonor", StateWriter),
-    SandboxExportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ExportSnapshot", ReadOnly),
-    SandboxImportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ImportSnapshot", StateWriter),
-    SandboxExportSandbox => ("/space.sandbox.manager.v1.SandboxManager/ExportSandbox", ReadOnly),
-    SandboxImportSandbox => ("/space.sandbox.manager.v1.SandboxManager/ImportSandbox", StateWriter),
     SandboxResolveSandboxMemory => ("/space.sandbox.manager.v1.SandboxManager/ResolveSandboxMemory", ReadOnly),
     SandboxServicePortIngress => ("/space.sandbox.manager.v1.SandboxManager/ServicePortIngress", ReadOnlyWithNarrowStateWrites),
     HostSetActivityState => ("/space.spaced.host.control.v1.HostControl/SetActivityState", StateWriter),

@@ -93,9 +93,9 @@ pub(crate) fn fail_snapshot_metadata(path: std::path::PathBuf) {
     SNAPSHOT_METADATA_FAULTS.lock().unwrap().push(path);
 }
 
-/// A snapshot directory users can't list, delete, roll back to, export or
-/// back up: sbx-mgr's own disk artifacts, and GC staging (logically deleted
-/// bytes that only the orphan sweep removes).
+/// A snapshot directory users can't list, delete, roll back to or back up:
+/// sbx-mgr's own disk artifacts, and GC staging (logically deleted bytes that
+/// only the orphan sweep removes).
 pub(super) fn is_internal_snapshot_name(snapshot_name: &str) -> bool {
     snapshot_name.starts_with(CURRENT_INSTANCE_DISK_ARTIFACT_PREFIX)
         || snapshot_name.starts_with(OPERATION_DISK_ARTIFACT_PREFIX)

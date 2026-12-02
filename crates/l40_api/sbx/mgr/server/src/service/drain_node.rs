@@ -91,7 +91,7 @@
 //! however it ends, and the call is bounded by a whole-call timeout, after
 //! which it answers `DeadlineExceeded`.
 //!
-//! A node-local artifact producer (a snapshot, an import, a publication)
+//! A node-local artifact producer (a snapshot or a publication)
 //! asks the seal too, under the sandbox's artifact lock, which it takes
 //! through the node's write gate ([`crate::service::write_gate`]): sealed,
 //! one for a sandbox without a VM is refused, so nothing appears after a

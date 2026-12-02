@@ -219,7 +219,7 @@ pub(super) enum Wait {
     /// that changed while the drain read it: planned again on the next
     /// call.
     Recheck,
-    /// A node-local artifact producer (a snapshot, an import, a publication)
+    /// A node-local artifact producer (a snapshot or a publication)
     /// still in flight, whose artifact the drain makes durable once it is
     /// published.
     Snapshot,

@@ -31,7 +31,7 @@ use crate::service::write_gate::{DrainCompatible, LockedWriter};
 use crate::state::SandboxState;
 
 /// How long retirement, and a failed upgrade's restore of a suspended
-/// sandbox's disk, wait for a restore, export or publication holding the
+/// sandbox's disk, wait for a restore or publication holding the
 /// sandbox's artifacts, so one busy sandbox can't stall the recovery loop.
 const ARTIFACT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -185,7 +185,7 @@ impl NodeRuntimeUpgradeEffects {
     /// Where the sandbox's `metadata.json` is kept while the instance is
     /// preserved under `name`. The boot rewrites that record of the disk's
     /// execution, and it lives outside the instance subvolume the preserved
-    /// copy holds; backup and export read it.
+    /// copy holds; backup reads it.
     fn preserved_metadata(&self, sandbox_id: &str, name: &str) -> std::path::PathBuf {
         self.service
             .cache_root()
@@ -487,7 +487,7 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
             .map(drop)
     }
 
-    /// Snapshot rollback, export and checkpoint publication take the artifact
+    /// Snapshot rollback and checkpoint publication take the artifact
     /// lock before they touch the instance or the checkpoint.
     async fn exclude_disk_mutations(&self, sandbox_id: &str) -> Result<Box<dyn Send>, Status> {
         Ok(Box::new(

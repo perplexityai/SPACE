@@ -170,23 +170,33 @@ async fn unclassified_rpc_cannot_serve_before_restart_drain() {
         }
     }));
 
-    let response = service
-        .call(
-            Request::builder()
-                .uri("/space.sandbox.manager.v1.SandboxManager/FutureMethod")
-                .body(())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    // A removed RPC is unclassified too, so an older caller gets UNIMPLEMENTED.
+    for method in [
+        "FutureMethod",
+        "ExportSnapshot",
+        "ImportSnapshot",
+        "ExportSandbox",
+        "ImportSandbox",
+    ] {
+        let response = service
+            .call(
+                Request::builder()
+                    .uri(format!("/space.sandbox.manager.v1.SandboxManager/{method}"))
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
-    assert_eq!(
-        response
-            .headers()
-            .get("grpc-status")
-            .and_then(|value| value.to_str().ok()),
-        Some("12")
-    );
+        assert_eq!(
+            response
+                .headers()
+                .get("grpc-status")
+                .and_then(|value| value.to_str().ok()),
+            Some("12"),
+            "{method}"
+        );
+    }
     assert!(!called.load(Ordering::Acquire));
 }
 
@@ -558,19 +568,6 @@ async fn activation_admission_bounds_live_waiters_and_rejects_cancelled_ready_wo
             .expect("cancelled admission must not acquire"),
     );
 
-    let child_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let cancelled = CancellationToken::new();
-    let child = CALLER_CANCELLED.sync_scope(cancelled.clone(), || {
-        tokio::spawn(inherit_admission_cancellation(async move {
-            wait_for_activation_admission("owned_child", child_lock.lock_owned()).await
-        }))
-    });
-    cancelled.cancel();
-    assert_eq!(
-        child.await.unwrap().unwrap_err().code(),
-        tonic::Code::Cancelled
-    );
-
     let held = lock.lock().await;
     let mut admission = Box::pin(wait_for_activation_admission("briefly_busy", lock.lock()));
     assert!(futures_util::poll!(&mut admission).is_pending());
@@ -629,7 +626,7 @@ async fn admitted_finalizer_inherits_ownership_after_drain_closes_admission() {
                 started.notify_one();
                 spawn_child.notified().await;
                 manager
-                    .spawn_state_writer("TestFinalizer", async move {
+                    .spawn_detached_state_writer("TestFinalizer", "test-sandbox", async move {
                         finish_child.notified().await;
                     })
                     .unwrap();

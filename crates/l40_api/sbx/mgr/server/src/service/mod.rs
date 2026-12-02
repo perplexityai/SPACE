@@ -123,11 +123,9 @@ use crate::proto::{
     DeleteRequest, DeleteResponse, DeleteSnapshotsRequest, DeleteSnapshotsResponse,
     DisableSnapshotsRequest, DisableSnapshotsResponse, EnableSnapshotsRequest,
     EnableSnapshotsResponse, EnqueueArtifactBackupRequest, EnqueueArtifactBackupResponse,
-    ExportSandboxChunk, ExportSandboxRequest, ExportSnapshotChunk, ExportSnapshotRequest,
     GetDiskUsageRequest, GetDiskUsageResponse, GetEnvRequest, GetEnvResponse,
     GetNetworkPolicyRequest, GetNetworkPolicyResponse, GetSandboxHealthRequest,
-    GetSandboxHealthResponse, ImportSandboxRequest, ImportSandboxResponse, ImportSnapshotRequest,
-    ImportSnapshotResponse, KillRequest, KillResponse, ListAutoLifecycleDeleteReceiptsRequest,
+    GetSandboxHealthResponse, KillRequest, KillResponse, ListAutoLifecycleDeleteReceiptsRequest,
     ListAutoLifecycleDeleteReceiptsResponse, ListBuildReferencingSandboxesRequest,
     ListBuildReferencingSandboxesResponse, ListPendingLocalBackupsRequest,
     ListPendingLocalBackupsResponse, ListRequest, ListResponse, ListSnapshotsRequest,
@@ -255,8 +253,8 @@ const ALLOW_SANDBOX_OBSERVER_OR_TMPLMGR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
     UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
 ];
-// Direct sandbox/snapshot import and export streams require root or a local
-// operator; node-api retains separate authority for lifecycle and backup RPCs.
+// Guest update administration requires root or a local operator; node-api
+// retains separate authority for lifecycle and backup RPCs.
 const ALLOW_LOCAL_ARTIFACT_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
@@ -352,10 +350,6 @@ const ALLOW_SANDBOX_CLUSTER_DELETED_EVICT: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
 
-type SbxExportSnapshotStream =
-    Pin<Box<dyn tokio_stream::Stream<Item = Result<ExportSnapshotChunk, Status>> + Send>>;
-type SbxExportSandboxStream =
-    Pin<Box<dyn tokio_stream::Stream<Item = Result<ExportSandboxChunk, Status>> + Send>>;
 type TeardownSuspendDrivers = Arc<dashmap::DashMap<SandboxId, tokio::sync::OwnedSemaphorePermit>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeardownSuspendDriverAdmission {
@@ -420,8 +414,6 @@ pub struct SandboxManagerService {
     cleanup_io: Arc<tokio::sync::Semaphore>,
     cleanup_target_streams: Arc<tokio::sync::Semaphore>,
     artifact_io: Arc<tokio::sync::Semaphore>,
-    /// Network-paced exports cannot consume cleanup/rollback disk-work slots.
-    export_io: Arc<tokio::sync::Semaphore>,
     cleanup_executor: Arc<cleanup_executor::CleanupExecutor>,
     /// Node-wide cap on legacy quarantine-recovery orphan restores. These run
     /// outside the serial inventory reconciler, but retain the old path's
@@ -1921,7 +1913,6 @@ impl SandboxManagerService {
                 storage::ARTIFACT_IO_CONCURRENCY,
             )),
             cleanup_executor: Arc::new(cleanup_executor::CleanupExecutor::default()),
-            export_io: Arc::new(tokio::sync::Semaphore::new(storage::EXPORT_IO_CONCURRENCY)),
             quarantine_recovery_restore_sem: Arc::new(tokio::sync::Semaphore::new(
                 recovery::QUARANTINE_RECOVERY_ORPHAN_RESTORE_PERMITS,
             )),
@@ -2212,6 +2203,7 @@ mod eviction;
 pub(crate) mod snapshot_capture;
 pub(crate) mod write_gate;
 pub(crate) use eviction::{EvictionClaim, is_unrecorded_snapshot_refusal};
+mod bounded_stream;
 mod drain_node;
 mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;
@@ -2225,8 +2217,6 @@ mod grpc_local_backup_inventory;
 mod grpc_memory_policy;
 mod grpc_net_gateway;
 mod grpc_pool_wait_clone;
-mod grpc_sandbox_transfer;
-mod grpc_snapshot_transfer;
 mod grpc_spaced_files;
 mod grpc_spaced_process_snapshots;
 mod grpc_state_snapshot;

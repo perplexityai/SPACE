@@ -60,12 +60,6 @@ pub(super) fn sandbox_guest_memory(sandbox_id: &str) -> Option<pplx_space_byte_s
         .and_then(|metadata| metadata.guest_memory)
 }
 
-pub(super) fn sandbox_execution_metadata(
-    sandbox_id: &str,
-) -> Result<pplx_space_execution_spec::ExecutionMetadata, RuntimeArtifactReadError> {
-    sandbox_execution_metadata_in(std::path::Path::new(CACHE_DIR), sandbox_id)
-}
-
 pub(super) fn sandbox_execution_metadata_in(
     cache_dir: &std::path::Path,
     sandbox_id: &str,

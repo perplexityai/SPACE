@@ -2347,18 +2347,8 @@ mod service {
     }
 
     #[tokio::test]
-    async fn the_fence_refuses_disk_mutations_and_export() {
+    async fn the_fence_refuses_disk_mutations() {
         let (service, sandbox_id, operation_id) = fenced(SandboxState::Stopped);
-        assert_fenced(
-            service
-                .export_sandbox(root(crate::proto::ExportSandboxRequest {
-                    sandbox_id: sandbox_id.clone(),
-                    use_delta: false,
-                }))
-                .await
-                .map(drop),
-            operation_id,
-        );
         assert_fenced(
             service
                 .rollback(root(crate::proto::RollbackRequest {

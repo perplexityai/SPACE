@@ -1005,3 +1005,42 @@ fn an_exited_unreaped_runtime_reads_as_gone() {
         "reaped"
     );
 }
+
+#[tokio::test]
+async fn an_older_releases_snapshot_import_staging_is_reaped_unless_locked_or_unrelated() {
+    use crate::service::tests::service_tests::service_for_teardown_test;
+    let service = service_for_teardown_test(crate::db::test_conn());
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = uuid::Uuid::now_v7().to_string();
+    let path = temp.path().join(format!(
+        ".snapshot-import-{sandbox}_{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("partial"), b"not published").unwrap();
+    let guard = service
+        .write_gate
+        .lock_for_read(&sandbox, crate::service::write_gate::Reader::Test)
+        .await;
+    assert!(
+        !service
+            .reclaim_abandoned_transfer_staging_entry(&path)
+            .unwrap()
+    );
+    assert!(path.join("partial").exists());
+    drop(guard);
+    assert!(
+        service
+            .reclaim_abandoned_transfer_staging_entry(&path)
+            .unwrap()
+    );
+    assert!(!path.exists());
+    let unrelated = temp.path().join(".snapshot-import-not-owned");
+    std::fs::create_dir(&unrelated).unwrap();
+    assert!(
+        !service
+            .reclaim_abandoned_transfer_staging_entry(&unrelated)
+            .unwrap()
+    );
+    assert!(unrelated.exists());
+}
