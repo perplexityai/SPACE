@@ -1023,6 +1023,8 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
         DirectRoute,
         CacheUnlisted,
         CacheUnmounted,
+        DeviceMismatch,
+        MountChangedMidPass,
         RemovedFromAMountedCache,
         Removed,
     }
@@ -1033,6 +1035,8 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
         Case::DirectRoute,
         Case::CacheUnlisted,
         Case::CacheUnmounted,
+        Case::DeviceMismatch,
+        Case::MountChangedMidPass,
         Case::RemovedFromAMountedCache,
         Case::Removed,
     ] {
@@ -1058,25 +1062,39 @@ fn inventory_removes_an_abandoned_remote_restore_only_when_enabled_and_holding_n
             Case::Off
             | Case::StagingLockHeld
             | Case::CacheUnmounted
+            | Case::DeviceMismatch
+            | Case::MountChangedMidPass
             | Case::RemovedFromAMountedCache
             | Case::Removed => {}
         }
         let staging_free = !matches!(case, Case::StagingLockHeld);
-        // The root filesystem, and, when mounted, the cache's btrfs mount at
-        // the cache directory, as the kernel's table lists them.
-        let mountinfo = scratch.path().join("mountinfo");
-        let mut table = "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n".to_owned();
-        if matches!(case, Case::RemovedFromAMountedCache) {
-            table.push_str(&format!(
-                "41 22 7:0 / {} rw,noatime shared:20 - btrfs /dev/loop0 rw,space_cache=v2\n",
-                cache_dir.display()
-            ));
-        }
-        std::fs::write(&mountinfo, table).unwrap();
+        let table: TestMountTable = match case {
+            Case::CacheUnmounted => Arc::new(|| Some(UNMOUNTED_CACHE_TABLE.to_owned())),
+            // A btrfs mount at the cache directory on a device it isn't on.
+            Case::DeviceMismatch => {
+                let table = format!(
+                    "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n\
+                     41 22 0:9999 / {} rw shared:20 - btrfs /dev/loop0 rw\n",
+                    cache_dir.display()
+                );
+                Arc::new(move || Some(table.clone()))
+            }
+            Case::MountChangedMidPass => changing_mount_table(
+                btrfs_mount_table(&cache_dir, 41),
+                btrfs_mount_table(&cache_dir, 42),
+            ),
+            Case::RemovedFromAMountedCache => {
+                let table = btrfs_mount_table(&cache_dir, 41);
+                Arc::new(move || Some(table.clone()))
+            }
+            // Unchecked: no table is read.
+            _ => Arc::new(|| None),
+        };
         let cache_mount = match case {
-            Case::CacheUnmounted | Case::RemovedFromAMountedCache => CacheMount::Btrfs {
-                mountinfo: &mountinfo,
-            },
+            Case::CacheUnmounted
+            | Case::DeviceMismatch
+            | Case::MountChangedMidPass
+            | Case::RemovedFromAMountedCache => CacheMount::Btrfs { table: &*table },
             _ => CacheMount::Unchecked,
         };
 

@@ -491,9 +491,9 @@ pub struct SandboxManagerService {
     cleanup_run_dir: Option<PathBuf>,
     #[cfg(test)]
     create_cache_dir: Option<PathBuf>,
-    /// See [`SandboxManagerServiceOptions::cache_mountinfo`].
+    /// See [`SandboxManagerServiceOptions::cache_mount_table`].
     #[cfg(test)]
-    cache_mountinfo: Option<PathBuf>,
+    cache_mount_table: Option<TestMountTable>,
     /// See [`SandboxManagerServiceOptions::pause_reconciliation_backoff`].
     #[cfg(test)]
     pause_reconciliation_backoff: Option<Duration>,
@@ -1111,6 +1111,10 @@ fn install_authoritative_route_epoch(
 
 pub type RuntimeLivenessProbe = Arc<dyn Fn(&str) -> std::io::Result<bool> + Send + Sync>;
 
+/// A test's reads of a mount table ([`cache_cleanup::CacheMount`]).
+#[cfg(test)]
+pub(crate) type TestMountTable = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SandboxManagerServiceOptions {
     pub automatic_guest_updates: bool,
@@ -1146,10 +1150,10 @@ pub struct SandboxManagerServiceOptions {
     /// Cache root for logical Create and checkpoint admission tests; later VM work uses its own fixtures.
     #[cfg(test)]
     pub(crate) create_cache_dir: Option<PathBuf>,
-    /// The mount table that proves the cache directory is on the cache
+    /// The mount table reads that prove the cache directory is on the cache
     /// filesystem. `None` checks nothing, for a test's scratch cache.
     #[cfg(test)]
-    pub(crate) cache_mountinfo: Option<PathBuf>,
+    pub(crate) cache_mount_table: Option<TestMountTable>,
     /// Delay between pause reconciliation attempts. `None` keeps the
     /// production delay.
     #[cfg(test)]
@@ -1191,7 +1195,7 @@ impl Default for SandboxManagerServiceOptions {
             #[cfg(test)]
             create_cache_dir: None,
             #[cfg(test)]
-            cache_mountinfo: None,
+            cache_mount_table: None,
             #[cfg(test)]
             pause_reconciliation_backoff: None,
             #[cfg(test)]
@@ -2025,7 +2029,7 @@ impl SandboxManagerService {
             #[cfg(test)]
             create_cache_dir: options.create_cache_dir,
             #[cfg(test)]
-            cache_mountinfo: options.cache_mountinfo,
+            cache_mount_table: options.cache_mount_table,
             #[cfg(test)]
             pause_reconciliation_backoff: options.pause_reconciliation_backoff,
             drain_state,

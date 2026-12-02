@@ -1868,18 +1868,39 @@ async fn an_abandoned_remote_restore_holds_no_drain() {
     std::fs::remove_dir(&cache).unwrap();
     assert_eq!(kinds(&report().pending), restoring, "cache unlisted");
 
-    // An empty directory where the cache filesystem would be mounted.
+    // An empty directory where the cache filesystem would be mounted, a
+    // mounted cache, and one whose mount changes while the pass reads it.
     std::fs::create_dir_all(&cache).unwrap();
-    let mountinfo = scratch.path().join("mountinfo");
-    std::fs::write(
-        &mountinfo,
-        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n",
-    )
-    .unwrap();
+    let mounted = crate::service::cache_cleanup::btrfs_mount_table(&cache, 41);
     let mut service = service;
-    service.cache_mountinfo = Some(mountinfo);
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
-    assert_eq!(kinds(&report.pending), restoring, "cache unmounted");
+    for (table, pending, label) in [
+        (
+            Arc::new(|| Some(crate::service::cache_cleanup::UNMOUNTED_CACHE_TABLE.to_owned()))
+                as crate::service::TestMountTable,
+            restoring.to_vec(),
+            "cache unmounted",
+        ),
+        (
+            {
+                let mounted = mounted.clone();
+                Arc::new(move || Some(mounted.clone()))
+            },
+            Vec::new(),
+            "cache mounted",
+        ),
+        (
+            crate::service::cache_cleanup::changing_mount_table(
+                mounted.clone(),
+                crate::service::cache_cleanup::btrfs_mount_table(&cache, 42),
+            ),
+            restoring.to_vec(),
+            "cache mount changed mid-enumeration",
+        ),
+    ] {
+        service.cache_mount_table = Some(table);
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        assert_eq!(kinds(&report.pending), pending, "{label}");
+    }
 }
 
 /// With the cleanup switch at its default, off, inventory deletes no
@@ -3731,19 +3752,45 @@ async fn a_pin_with_no_artifact_row_or_bytes_holds_no_drain() {
     assert_eq!(report().0, uploading, "cache unlisted");
     service.drain_actions.wait_idle().await;
 
-    // An empty directory where the cache filesystem would be mounted.
-    std::fs::create_dir_all(&cache).unwrap();
-    let mountinfo = scratch.path().join("mountinfo");
-    std::fs::write(
-        &mountinfo,
-        "22 1 259:1 / / rw shared:1 - ext4 /dev/root rw\n",
-    )
-    .unwrap();
+    // An empty directory where the cache filesystem would be mounted, a
+    // mounted cache, and one whose mount changes while the pass reads it.
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let mounted = crate::service::cache_cleanup::btrfs_mount_table(&cache, 41);
     let mut service = service;
-    service.cache_mountinfo = Some(mountinfo);
-    let unmounted = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
-    assert_eq!(kinds(&unmounted.pending), uploading, "cache unmounted");
-    assert!(unmounted.evacuated.is_empty(), "{unmounted:?}");
+    for (table, pending, label) in [
+        (
+            Arc::new(|| Some(crate::service::cache_cleanup::UNMOUNTED_CACHE_TABLE.to_owned()))
+                as crate::service::TestMountTable,
+            uploading.clone(),
+            "cache unmounted",
+        ),
+        (
+            {
+                let mounted = mounted.clone();
+                Arc::new(move || Some(mounted.clone()))
+            },
+            Vec::new(),
+            "cache mounted",
+        ),
+        (
+            crate::service::cache_cleanup::changing_mount_table(
+                mounted.clone(),
+                crate::service::cache_cleanup::btrfs_mount_table(&cache, 42),
+            ),
+            uploading.clone(),
+            "cache mount changed mid-enumeration",
+        ),
+    ] {
+        service.cache_mount_table = Some(table);
+        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        assert_eq!(kinds(&report.pending), pending, "{label}");
+        assert_eq!(
+            report.evacuated.is_empty(),
+            !pending.is_empty(),
+            "{label}: {report:?}"
+        );
+        service.drain_actions.wait_idle().await;
+    }
     service.drain_actions.wait_idle().await;
 }
 

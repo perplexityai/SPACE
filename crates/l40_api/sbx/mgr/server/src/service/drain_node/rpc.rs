@@ -851,29 +851,32 @@ impl SandboxManagerService {
     }
 
     /// The pins among `rowless`, which name no artifact row, that the node
-    /// provably holds no bytes of: the cache directory lists on the mounted
-    /// cache filesystem ([`crate::service::cache_cleanup::cache_dir_entries`]),
-    /// and nothing under the sandbox's directory may be the artifact
+    /// provably holds no bytes of: the cache directory lists on one btrfs
+    /// mount, unchanged from before the listing until after the checks below
+    /// ([`crate::service::cache_cleanup::with_cache_entries`]), and nothing
+    /// under the sandbox's directory may be the artifact
     /// ([`crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact`]).
     /// An unmounted or unreadable cache proves nothing, and then none is.
     fn unheld_pins(
         &self,
         rowless: Vec<crate::db::local_artifact_leases::PendingBackup>,
     ) -> Vec<crate::db::local_artifact_leases::PendingBackup> {
-        if rowless.is_empty()
-            || crate::service::cache_cleanup::cache_dir_entries(self.inventory_paths()).is_none()
-        {
+        if rowless.is_empty() {
             return Vec::new();
         }
-        rowless
-            .into_iter()
-            .filter(|pin| {
-                !crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact(
-                    &self.cache_root().join(&pin.sandbox_id),
-                    pin.local_artifact_id,
-                )
-            })
-            .collect()
+        crate::service::cache_cleanup::with_cache_entries(self.inventory_paths(), |_| {
+            rowless
+                .into_iter()
+                .filter(|pin| {
+                    !crate::service::suspend_snapshot_publication::sandbox_dir_may_hold_artifact(
+                        &self.cache_root().join(&pin.sandbox_id),
+                        pin.local_artifact_id,
+                    )
+                })
+                .collect()
+        })
+        .map(|(unheld, _)| unheld)
+        .unwrap_or_default()
     }
 
     /// The rows among `candidates`, which the database finds abandoned by a
@@ -883,6 +886,8 @@ impl SandboxManagerService {
     /// between the two reads is seen holding it.
     fn abandoned_restores(&self, candidates: Vec<String>) -> BTreeSet<String> {
         crate::service::cache_cleanup::sandboxes_without_files(self.inventory_paths(), candidates)
+            .map(|(without_files, _)| without_files)
+            .unwrap_or_default()
             .into_iter()
             .filter(|id| self.auto_lifecycle.try_staging_guard(id).is_some())
             .collect()
