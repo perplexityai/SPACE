@@ -729,26 +729,6 @@ impl SandboxManagerService {
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         let peer =
             self.authorize_peer(&request, "CloneFromDonor", ALLOW_SANDBOX_ADMIN_OR_TMPLMGR)?;
-        // Bound connect and capability lookup together. Reuse this channel for
-        // creation; never cache capability across a node-manager reconnect.
-        let mut node_client = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut client = connect.await?;
-            let capabilities = client
-                .get_clone_capabilities(
-                    pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {},
-                )
-                .await
-                .map_err(|error| Status::new(error.code(), "node clone capability lookup failed"))?
-                .into_inner();
-            if !capabilities.prepared_clone_disposal {
-                return Err(Status::unimplemented(
-                    "node does not support prepared clone disposal",
-                ));
-            }
-            Ok::<_, Status>(client)
-        })
-        .await
-        .map_err(|_| Status::unavailable("node clone capability lookup timed out"))??;
         let req = request.get_ref();
         let donor_id = &req.donor_sandbox_id;
         let template = &req.template;
@@ -759,6 +739,25 @@ impl SandboxManagerService {
         self.authorize_template_manager_sandbox(&peer, &donor, "CloneFromDonor")?;
         let sandbox_owner = Self::authorize_sandbox_owner_label(&peer, &req.owner)?;
         let donor_id = &donor.id;
+        // Bound the connect and one round trip together before taking the
+        // donor's wake lock and cleanup fence. The donor's first RPC after
+        // the lock may be `CaptureVmState`, whose wait is far longer, so a
+        // node-manager that accepts connections but never answers must be
+        // refused here. `GetCloneCapabilities` is the probe because every
+        // node-manager answers it; its content is ignored. Reuse this channel
+        // for creation.
+        let mut node_client = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = connect.await?;
+            client
+                .get_clone_capabilities(
+                    pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {},
+                )
+                .await
+                .map_err(|error| Status::new(error.code(), "node-manager liveness check failed"))?;
+            Ok::<_, Status>(client)
+        })
+        .await
+        .map_err(|_| Status::unavailable("node-manager connect or liveness check timed out"))??;
         let (donor, _wake, _donor_fence) = self.lock_pool_clone_donor(&peer, donor_id)?;
         let template_ref = pool_clone_template_ref(&donor, template)?;
         self.ensure_memory_state_supported(&donor, "clone pool donor")?;
@@ -803,7 +802,7 @@ impl SandboxManagerService {
         // activation, retries and upgrades; its first warm start still selects
         // a consumer from the producer record the clone copies.
         // Admission reuses the clone's channel, with its own 5 second budget
-        // like connect and capability lookup, since the donor stays fenced.
+        // like the liveness check, since the donor stays fenced.
         let execution = donor.execution_metadata.as_ref();
         if execution.is_none()
             && donor.runtime.parse::<RuntimeKind>().ok() != Some(RuntimeKind::Firecracker)

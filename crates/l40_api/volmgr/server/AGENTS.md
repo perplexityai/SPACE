@@ -30,7 +30,8 @@ Tables named here are in volume-manager's own SQLite database.
 ## Tests
 
 - New node-manager callers take the client as a parameter, so tests never
-  dial node-manager's fixed socket. Existing exceptions: `src/btrfs_push.rs`
-  and `get_push_capabilities`.
+  dial node-manager's fixed socket. Existing exception: `src/btrfs_push.rs`.
+  `get_push_capabilities` asks the service's `node_manager` when a test sets
+  it.
 - Credential paths dial credential-manager through
   `pplx_space_credmgr_client::connect_from_env()`; tests must not reach them.

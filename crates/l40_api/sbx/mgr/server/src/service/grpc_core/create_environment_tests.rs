@@ -654,10 +654,7 @@ async fn a_pool_clone_saves_and_admits_its_donors_binding() {
             build.resolver(BUILD),
             node_manager(&environment, node)
                 .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
-                    Ok(CloneCapabilitiesResponse {
-                        prepared_clone_disposal: true,
-                        staged_checkpoint_disk: false,
-                    })
+                    Ok(CloneCapabilitiesResponse::default())
                 })
                 .unary("CaptureVmState", move |request: CaptureVmStateRequest| {
                     assert_eq!(request.environment_reference, capture_environment);

@@ -79,7 +79,10 @@ rusqlite = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-test-env = { workspace = true }
 rstest = { workspace = true }
+http = { workspace = true }
 tonic-health = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the codec
 # admission tests can assert a blocked acquire without real-time sleeps.

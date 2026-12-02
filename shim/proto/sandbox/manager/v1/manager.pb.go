@@ -11260,14 +11260,8 @@ type SetNetworkPolicyResponse struct {
 	AppliedSource       v11.NetworkPolicySource        `protobuf:"varint,6,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
 	ApplyDecision       v11.NetworkPolicyApplyDecision `protobuf:"varint,7,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
 	Authority           v11.PolicyAuthority            `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
-	// True when sync_to_gateway was requested and the live net-gateway confirmed
-	// the effective policy before this response. Only pre-0.8 API servers read
-	// it; current callers rely on the call failing when sync does not complete.
-	//
-	// Deprecated: Marked as deprecated in sandbox/manager/v1/manager.proto.
-	AppliedSynchronously bool `protobuf:"varint,9,opt,name=applied_synchronously,json=appliedSynchronously,proto3" json:"applied_synchronously,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *SetNetworkPolicyResponse) Reset() {
@@ -11354,14 +11348,6 @@ func (x *SetNetworkPolicyResponse) GetAuthority() v11.PolicyAuthority {
 		return x.Authority
 	}
 	return v11.PolicyAuthority(0)
-}
-
-// Deprecated: Marked as deprecated in sandbox/manager/v1/manager.proto.
-func (x *SetNetworkPolicyResponse) GetAppliedSynchronously() bool {
-	if x != nil {
-		return x.AppliedSynchronously
-	}
-	return false
 }
 
 type TemplateNetworkPolicyUpdatedRequest struct {
@@ -16507,7 +16493,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x11policy_generation\x18\x04 \x01(\x04R\x10policyGeneration\x12B\n" +
 	"\tauthority\x18\x05 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12&\n" +
 	"\x0fsync_to_gateway\x18\x06 \x01(\bR\rsyncToGatewayB\t\n" +
-	"\a_policy\"\xba\x04\n" +
+	"\a_policy\"\x9e\x04\n" +
 	"\x18SetNetworkPolicyResponse\x12O\n" +
 	"\x10effective_policy\x18\x01 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x0feffectivePolicy\x12\x1c\n" +
 	"\tinherited\x18\x02 \x01(\bR\tinherited\x12'\n" +
@@ -16516,8 +16502,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12applied_generation\x18\x05 \x01(\x04R\x11appliedGeneration\x12O\n" +
 	"\x0eapplied_source\x18\x06 \x01(\x0e2(.space.net.policy.v1.NetworkPolicySourceR\rappliedSource\x12V\n" +
 	"\x0eapply_decision\x18\a \x01(\x0e2/.space.net.policy.v1.NetworkPolicyApplyDecisionR\rapplyDecision\x12B\n" +
-	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x127\n" +
-	"\x15applied_synchronously\x18\t \x01(\bB\x02\x18\x01R\x14appliedSynchronously\"\xe3\x01\n" +
+	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthorityJ\x04\b\t\x10\n" +
+	"R\x15applied_synchronously\"\xe3\x01\n" +
 	"#TemplateNetworkPolicyUpdatedRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12<\n" +
 	"\x06policy\x18\x02 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x06policy\x12\x1e\n" +

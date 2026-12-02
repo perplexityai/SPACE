@@ -76,6 +76,9 @@ pub struct VolumeManagerService {
     pub(crate) worker: JobWorker<TransferExecutor>,
     pub(crate) btrfs_submission: Arc<tokio::sync::Mutex<()>>,
     pub(crate) btrfs_push_enabled: bool,
+    /// The node-manager `get_push_capabilities` asks; `None` dials the
+    /// node-local socket. Tests set a served one.
+    node_manager: Option<pplx_space_node_mgr_client::NodeManagerGrpcClient>,
     shadow_comparisons: ShadowComparisonController,
     staging: StagingDir,
     transfer_admission: TransferAdmission,
@@ -270,6 +273,7 @@ impl VolumeManagerService {
             shadow_comparisons,
             btrfs_submission: Default::default(),
             btrfs_push_enabled,
+            node_manager: None,
             staging,
             transfer_admission: TransferAdmission::open(),
             peer_authorizer: UdsPeerAuthorizer::new(
@@ -1337,8 +1341,12 @@ impl VolumeManager for VolumeManagerService {
         // omits its file. Old servers and deployments without socket/peer
         // permission must keep materializing sends during rolling upgrades.
         let ready = if self.btrfs_push_enabled {
-            let probe = async {
-                pplx_space_node_mgr_client::lazy()
+            let mut node_manager = self
+                .node_manager
+                .clone()
+                .unwrap_or_else(pplx_space_node_mgr_client::lazy);
+            let probe = async move {
+                node_manager
                     .get_btrfs_send_capabilities(
                         pplx_space_node_mgr_client::proto::GetBtrfsSendCapabilitiesRequest {},
                     )

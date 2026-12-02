@@ -50,27 +50,16 @@ impl NodeManagerTransport for HostSocket {
 #[derive(Clone)]
 pub struct NodeManagerConnector {
     transport: Arc<dyn NodeManagerTransport>,
-    /// Whether this node-manager inspects retained btrfs-send sources. The
-    /// answer belongs to the node-manager the transport reaches, so it is
-    /// cached per connector and shared by its clones.
-    inspects_send_sources: Arc<crate::btrfs_via_nodemgr::CapabilityCache>,
 }
 
 impl NodeManagerConnector {
-    /// Node-manager at [`pplx_space_node_mgr_client::SOCKET_PATH`]. Every call
-    /// returns the same connector, so the process keeps one capability cache
-    /// for the host's node-manager however many places construct it.
+    /// Node-manager at [`pplx_space_node_mgr_client::SOCKET_PATH`].
     pub fn host() -> Self {
-        static HOST: std::sync::LazyLock<NodeManagerConnector> =
-            std::sync::LazyLock::new(|| NodeManagerConnector::new(Arc::new(HostSocket)));
-        HOST.clone()
+        Self::new(Arc::new(HostSocket))
     }
 
     pub fn new(transport: Arc<dyn NodeManagerTransport>) -> Self {
-        Self {
-            transport,
-            inspects_send_sources: Arc::new(crate::btrfs_via_nodemgr::CapabilityCache::new()),
-        }
+        Self { transport }
     }
 
     pub async fn connect(&self) -> Result<NodeManagerGrpcClient, ConnectError> {
@@ -83,10 +72,6 @@ impl NodeManagerConnector {
 
     pub fn lazy(&self) -> NodeManagerGrpcClient {
         self.transport.lazy()
-    }
-
-    pub(crate) fn inspects_send_sources_cache(&self) -> &crate::btrfs_via_nodemgr::CapabilityCache {
-        &self.inspects_send_sources
     }
 }
 
