@@ -20,7 +20,6 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_residency::ResidencyEvidence;
 use pplx_space_sandbox_store::{admin_occupancy, node_placements};
 use serde::Serialize;
-use sqlx::FromRow;
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -123,8 +122,12 @@ pub(super) struct NodeLiveResidents {
 /// One row of [`AdminNodeStore::occupancy_for_nodes`]'s result, named rather
 /// than positional: the five `i64` counters are adjacent and interchangeable by
 /// type, so a tuple would couple their order to a `SELECT` list in another
-/// crate, with a silent miscount as the failure mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+/// crate, with a silent miscount as the failure mode. Production builds it
+/// only from [`admin_occupancy::NodeOccupancyCounts`]; the derive is for
+/// `single_node_occupancy`'s tests, which decode the single-node and fleet
+/// statements' rows into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(sqlx::FromRow))]
 struct OccupancyRow {
     node_id: NodeId,
     active: i64,

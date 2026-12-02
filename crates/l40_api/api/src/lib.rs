@@ -16,9 +16,6 @@ pub mod cluster_admission;
 pub mod command_stream;
 pub mod controllers;
 mod credential_injection;
-// Its last users are the Kubernetes adapter's store and the substrate tests.
-#[cfg(any(test, feature = "kubernetes"))]
-mod driver_db;
 pub mod e2b;
 pub mod egress_profiles;
 pub mod external_console;

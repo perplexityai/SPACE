@@ -213,6 +213,9 @@ impl AppState {
         let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;
+        // Every holder of the app pool, the substrate first, gets this `Db`,
+        // which wraps that same pool.
+        let pool = Db::from(pool);
         // Cloned into the substrate, which consumes both, so the limiter
         // heartbeats below can still be spawned from the originals.
         let substrate = crate::controllers::substrate::Substrate::from_env_with_lifecycle(
@@ -221,10 +224,6 @@ impl AppState {
             task_tracker.clone(),
         )
         .await?;
-        // `Substrate::from_env_with_lifecycle` takes the driver pool, so the
-        // wrap comes after it. Every holder of the app pool below gets this
-        // `Db`, which wraps that same pool.
-        let pool = Db::from(pool);
         let readiness = substrate.readiness();
         let cluster_admission = crate::cluster_admission::ClusterSandboxAdmission::new(
             substrate.clone(),

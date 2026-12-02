@@ -1,6 +1,6 @@
 use crate::api_surface::ApiSurface;
 use sha2::{Digest, Sha256};
-use sqlx::types::time::OffsetDateTime;
+use time::OffsetDateTime;
 
 use crate::models::{ApiKey, ConsoleSignIn, Organization, User};
 use pplx_space_accounts_store::{api_keys, organizations, users};

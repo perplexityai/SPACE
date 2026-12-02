@@ -33,6 +33,7 @@ use pplx_space_node_api_client::{
     proto::worker_api_internal_client::WorkerApiInternalClient,
 };
 use pplx_space_node_model::NodeRole as SpaceNodeRole;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_PROXY_PORT, ForkDiskRestorePodContext,
@@ -43,7 +44,6 @@ use pplx_space_sandbox_pod::{
     build_sandbox_pod, node_group_label,
 };
 use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
-use sqlx::PgPool;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::{Code, transport::Channel};
@@ -983,7 +983,7 @@ impl KubernetesSubstrate {
     }
 
     pub async fn try_from_env(
-        pool: &PgPool,
+        pool: &Db,
         shutdown_token: CancellationToken,
         task_tracker: TaskTracker,
     ) -> Result<Option<Self>, SubstrateError> {

@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse, Sandbox};
 
-use pplx_space_postgres_pool::Executor;
+use pplx_space_postgres_pool::{Db, Executor};
 
 /// Outcome of a non-recovering guest command-readiness probe.
 ///
@@ -311,12 +311,12 @@ impl Substrate {
         })
     }
 
-    pub async fn from_env(pool: &sqlx::PgPool) -> Result<Self, SubstrateError> {
+    pub async fn from_env(pool: &Db) -> Result<Self, SubstrateError> {
         Self::from_env_with_lifecycle(pool, CancellationToken::new(), TaskTracker::new()).await
     }
 
     pub async fn from_env_with_lifecycle(
-        pool: &sqlx::PgPool,
+        pool: &Db,
         shutdown_token: CancellationToken,
         task_tracker: TaskTracker,
     ) -> Result<Self, SubstrateError> {

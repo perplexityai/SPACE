@@ -59,14 +59,10 @@ async fn require_managing_org_admin(state: &AppState, actor: &User) -> Result<()
         // Classified here or the handler's own 503 is unreachable: this
         // preflight `SELECT` on `clusters` runs before every debug request and
         // blocks behind DDL exactly like any other read.
-        Err(error) => {
-            // `is_managing_org_admin` still returns the driver's error.
-            let error = DbError::from(error);
-            Err(Box::new(contention_response(&error).unwrap_or_else(|| {
-                tracing::error!(%error, actor_id = %actor.id, "failed to authorize sandbox debug read");
-                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-            })))
-        }
+        Err(error) => Err(Box::new(contention_response(&error).unwrap_or_else(|| {
+            tracing::error!(%error, actor_id = %actor.id, "failed to authorize sandbox debug read");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        }))),
     }
 }
 

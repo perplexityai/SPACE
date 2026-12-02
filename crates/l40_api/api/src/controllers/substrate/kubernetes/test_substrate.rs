@@ -9,6 +9,7 @@
 
 use kube::runtime::{reflector, watcher::Event};
 use pplx_space_postgres_pool::Db;
+use sqlx::PgPool;
 
 use super::execution::RecoveryJoinBackoffPolicy;
 use super::*;
