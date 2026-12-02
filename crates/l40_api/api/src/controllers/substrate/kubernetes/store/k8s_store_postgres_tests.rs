@@ -2143,6 +2143,7 @@ mod k8s_store_postgres_behaviors {
         started_recovery_claim_on_lost_sandbox_mints_no_execution,
         failed_started_recovery_pod_absence_is_fenced_against_late_materialization,
         failed_started_recovery_without_current_snapshot_stays_started,
+        failed_started_recovery_with_orphaned_snapshot_stays_started,
         stale_failed_started_recovery_does_not_converge_newer_execution,
         failed_started_recovery_without_attempt_does_not_steal_owned_generation,
         failed_started_recovery_follows_owned_successor_generation,
@@ -2194,6 +2195,7 @@ mod k8s_store_postgres_behaviors {
         durable_suspend_snapshot_artifact_requires_this_suspends_snapshot,
         finish_suspended_execution_keeps_fresh_snapshot_portable,
         creating_snapshot_does_not_select_stale_remote_uri_until_ready,
+        suspend_restore_selector_ignores_orphaned_storage_locations,
         stopped_disk_selector_requires_the_pinned_ready_disk_artifact,
         stopped_disk_selector_ignores_a_full_artifact_and_a_foreign_disk_artifact,
         stopped_disk_selector_agrees_with_the_retention_never_prune_guard,
@@ -3686,6 +3688,62 @@ async fn failed_started_recovery_pod_absence_is_fenced_against_late_materializat
     insta::assert_yaml_snapshot!(
         execution_by_generation_row(&fixture.pool, sandbox_id, generation).await?
     );
+
+    Ok(())
+}
+
+async fn failed_started_recovery_with_orphaned_snapshot_stays_started(
+    fixture: &PostgresStore,
+) -> TestResult {
+    for artifact_id in [None, Some(Uuid::now_v7())] {
+        let sandbox_id = SandboxId::new();
+        let typed = sandbox_id;
+        insert_sandbox(&fixture.pool, sandbox_id, "started").await?;
+        if let Some(artifact_id) = artifact_id {
+            mark_current_local_artifact(
+                &fixture.pool,
+                sandbox_id,
+                LocalArtifactId::from_uuid(artifact_id),
+                ArtifactKind::Full,
+            )
+            .await?;
+        }
+        let snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
+            &fixture.pool,
+            sandbox_id,
+            "s3://space-test/orphaned-failed-started-recovery?region=us-east-1",
+            1,
+            artifact_id.map(LocalArtifactId::from_uuid),
+        )
+        .await?;
+        // No writer is known to leave an attached location with
+        // `orphaned_at` set: every orphaning write also detaches it. The raw
+        // seed stays because this test is the only one reaching the revert
+        // check's `ssl.orphaned_at IS NULL`, through
+        // `failed_repair_revert_eligibility`:
+        // crates/l30_storage/sandbox/portability/src/lib.rs:1214 for the
+        // marked pass and :1434 for the markerless one.
+        sqlx::query(sql!(
+            "UPDATE snapshot_storage_locations
+                SET orphaned_at = NOW()
+              WHERE snapshot_id = $1"
+        ))
+        .bind(snapshot_id)
+        .execute(&fixture.pool)
+        .await?;
+        let generation = match fixture.store.claim_started_recovery(typed).await? {
+            StartedRecoveryClaim::CreatedExecution { generation } => generation,
+            other => panic!("expected a new execution claim, got {other:?}"),
+        };
+
+        fixture
+            .store
+            .complete_started_recovery(typed, generation, None, StartedRecoveryCompletion::Failed)
+            .await?;
+
+        let lifecycle: String = stored_lifecycle(&fixture.pool, sandbox_id).await?;
+        assert_eq!(lifecycle, "started");
+    }
 
     Ok(())
 }
@@ -7662,13 +7720,14 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
     for (id, name) in [(node, "suspend-node"), (other_node, "other-node")] {
         seed_ready_k8s_node(&fixture.pool, id, name, "10.0.0.30").await?;
     }
-    // (case, snapshot node, taken before the suspend began, accepted)
+    // (case, snapshot node, taken before the suspend began, live location, accepted)
     let cases = [
-        ("this suspend's snapshot", node, false, true),
-        ("an earlier suspend's snapshot", node, true, false),
-        ("another node's snapshot", other_node, false, false),
+        ("this suspend's snapshot", node, false, true, true),
+        ("an earlier suspend's snapshot", node, true, true, false),
+        ("another node's snapshot", other_node, false, true, false),
+        ("an orphaned snapshot", node, false, false, false),
     ];
-    for (case, source_node, before_suspend, accepted) in cases {
+    for (case, source_node, before_suspend, live_location, accepted) in cases {
         let sandbox_id = SandboxId::new();
         let artifact = super::super::super::PublishedLocalArtifact {
             id: LocalArtifactId::new(),
@@ -7705,12 +7764,28 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
                 Some((artifact.id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
             )
         };
-        if before_suspend {
-            register().await?;
+        let snapshot_id = if before_suspend {
+            let snapshot_id = register().await?;
             claim_suspend(fixture, sandbox_id, generation, &pod_uid).await?;
+            snapshot_id
         } else {
             claim_suspend(fixture, sandbox_id, generation, &pod_uid).await?;
-            register().await?;
+            register().await?
+        };
+        if !live_location {
+            // No writer is known to leave an attached location with
+            // `orphaned_at` set: every orphaning write also detaches it. The
+            // raw seed stays because this case is the only test reaching the
+            // durable suspend-snapshot read's live-location check
+            // (crates/l30_storage/sandbox/store/src/suspend_reads.rs:205).
+            sqlx::query(sql!(
+                "UPDATE snapshot_storage_locations
+                    SET orphaned_at = NOW()
+                  WHERE snapshot_id = $1"
+            ))
+            .bind(snapshot_id)
+            .execute(&fixture.pool)
+            .await?;
         }
 
         let found = fixture
@@ -8146,6 +8221,83 @@ async fn restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump(
         Some("s3://space-test/restoring-suspend?region=us-east-1"),
         "restoring retries should not strand a durable snapshot just because restore placement bumped placement_changed_at"
     );
+    Ok(())
+}
+
+async fn suspend_restore_selector_ignores_orphaned_storage_locations(
+    fixture: &PostgresStore,
+) -> TestResult {
+    let sandbox_id = SandboxId::new();
+    insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+    insert_ready_full_snapshot_relative_to_lifecycle(
+        &fixture.pool,
+        sandbox_id,
+        "s3://space-test/live-older?region=us-east-1",
+        1,
+        None,
+    )
+    .await?;
+    let newer_snapshot_id = insert_ready_full_snapshot_relative_to_lifecycle(
+        &fixture.pool,
+        sandbox_id,
+        "s3://space-test/orphaned-newer?region=us-east-1",
+        2,
+        None,
+    )
+    .await?;
+    // Production orphaning also detaches snapshot_id atomically, and no
+    // writer is known to leave an attached location with `orphaned_at` set.
+    // The raw seed stays because this test is the only one reaching the
+    // suspend restore selector's `ssl.orphaned_at IS NULL`
+    // (crates/l30_storage/sandbox/store/src/restore_source.rs:255). The
+    // production detach is modeled below.
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET orphaned_at = NOW()
+          WHERE snapshot_id = $1"
+    ))
+    .bind(newer_snapshot_id)
+    .execute(&fixture.pool)
+    .await?;
+    let sandbox = fixture.store.require_sandbox(sandbox_id).await?;
+
+    let fallback = fixture
+        .store
+        .selected_suspend_restore_storage_uri(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
+        .await?;
+    assert_eq!(
+        fallback.as_deref(),
+        Some("s3://space-test/live-older?region=us-east-1"),
+        "an orphaned newer location must not hide the newest live snapshot"
+    );
+
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET snapshot_id = NULL
+          WHERE snapshot_id = $1"
+    ))
+    .bind(newer_snapshot_id)
+    .execute(&fixture.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations
+             (snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+    ))
+    .bind(newer_snapshot_id)
+    .bind("s3://space-test/live-newer?region=us-east-1")
+    .execute(&fixture.pool)
+    .await?;
+    let newest_live = fixture
+        .store
+        .selected_suspend_restore_storage_uri(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
+        .await?;
+    assert_eq!(
+        newest_live.as_deref(),
+        Some("s3://space-test/live-newer?region=us-east-1"),
+        "a replacement live location must make the newer snapshot selectable while the detached orphan remains"
+    );
+
     Ok(())
 }
 
