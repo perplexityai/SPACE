@@ -2417,6 +2417,11 @@ class DrainV2StaleStateControl(DrainV2Control, Protocol):
         (`returncode`, `detail()`)."""
         ...
 
+    def suspend_without_waiting(self, sandbox_id: str) -> str:
+        """Native `:suspend`; returns its operation id without waiting, so a
+        suspend whose upload can't land is left in flight."""
+        ...
+
     def block_node_traffic_when_restoring(
         self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
     ) -> None:

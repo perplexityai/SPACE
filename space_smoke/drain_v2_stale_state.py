@@ -12,7 +12,9 @@ decision, and judge it:
 - a failed restore's remnant on it is never terminated past while it is the
   sandbox's only usable copy, and nothing places the sandbox there again;
 - with the restore-source hard pin on, a sandbox whose exact source names a
-  drained and deleted node wakes on another node without stranding.
+  drained and deleted node wakes on another node without stranding;
+- a sandbox whose only copy a failed upload left on it holds it until the
+  upload lands, or until an admin deletes the sandbox.
 
 The shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. What has no public path is
@@ -699,6 +701,70 @@ class StaleState:
             lease.release()
 
     # --- local-only captures --------------------------------------------------------
+
+    def suspend_locally(self, sandbox_id: str, *, timeout: float = 180) -> str:
+        """With the drained worker's object store cut, suspend the sandbox
+        without waiting for its upload, until the worker holds its new
+        capture: its row `suspending` (or `suspended`) pinning an artifact it
+        didn't pin before; the control plane's row learns of it only once
+        it is durable. That capture's artifact id."""
+
+        drain = self._drain
+        bare = drain.bare_id(sandbox_id)
+        previous = self._seed.node_pin(drain.node_name, bare)
+        operation = self._control.suspend_without_waiting(bare)
+        self._fixture.record(f"local_suspend_{bare}", operation)
+        deadline = time.monotonic() + timeout
+        while True:
+            pin = self._seed.node_pin(drain.node_name, bare)
+            if (
+                pin is not None
+                and pin.state in ("suspending", "suspended")
+                and pin.artifact_id is not None
+                and (previous is None or pin.artifact_id != previous.artifact_id)
+            ):
+                self._fixture.record(f"local_capture_{bare}", pin.__dict__)
+                return pin.artifact_id
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the worker never held a new local capture of the sandbox",
+                sandbox_id=bare,
+                node_pin=pin and pin.__dict__,
+            )
+            self._fixture.wait(3)
+
+    def natural_only_copy(self, sandbox_id: str) -> tuple[str, Callable[[], str | None]]:
+        """With the drained worker's path to the object store already cut,
+        suspend the sandbox the ordinary way: its own upload fails, so the
+        worker's capture is the only copy, nothing seeded. Its precondition,
+        read and recorded: the worker's row pins the new capture, the
+        control plane's row names the worker, and no ready, live copy exists
+        anywhere; else the run ends inconclusive. The capture's artifact id,
+        and a re-read of that shape for `expect_holds`."""
+
+        drain = self._drain
+        bare = drain.bare_id(sandbox_id)
+        capture = self.suspend_locally(bare)
+        row = self._seed.control_row(bare)
+        pin = self._seed.node_pin(drain.node_name, bare)
+        live = self.live_copies(bare)
+        natural = {"control_row": row, "node_pin": pin and pin.__dict__, "live_copies": live, "capture": capture}
+        self._fixture.record("natural_only_copy", natural)
+        if not (
+            pin is not None and pin.artifact_id == capture
+            and drain.node_id in (row["active_node_id"], row["target_node_id"])
+            and not live
+        ):
+            raise InconclusiveSmoke(f"the natural only copy's precondition doesn't hold: {natural}")
+
+        def shape() -> str | None:
+            now = self._seed.node_pin(drain.node_name, bare)
+            copies = self.live_copies(bare)
+            if now is not None and now.artifact_id == capture and not copies:
+                return None
+            return f"node pin {now}, live copies {copies}"
+
+        return capture, shape
 
     def live_copies(self, sandbox_id: str) -> dict[str, int]:
         """Each ready full snapshot's artifact and its live (not orphaned)

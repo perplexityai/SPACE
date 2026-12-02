@@ -150,11 +150,13 @@ _DURATION_SECONDS = {
         # from its phases where no run went end to end; replace them with
         # medians once they have them.
         "native.v2_drain_evacuates_every_resident": 75,
+        "native.v2_drain_holds_a_natural_only_copy_until_its_upload_lands": 900,
         "native.v2_drain_holds_running_until_its_deadline": 122,
         "native.v2_drain_keeps_a_live_node_with_a_stale_instance": 289,
         "native.v2_drain_meets_user_calls": 145,
         "native.v2_drain_moves_ten_residents": 110,
         "native.v2_drain_outlived_by_a_dead_worker": 469,
+        "native.v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox": 2400,
         "native.v2_drain_paces_a_full_worker": 290,
         "native.v2_drain_preview_changes_nothing": 42,
         "native.v2_drain_refused_at_the_cap": 70,

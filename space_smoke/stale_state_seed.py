@@ -285,10 +285,28 @@ finally:
 print(json.dumps({'rows': rows, 'changed': changed}))
 """
 
+_NODE_PIN_SQL = (
+    "SELECT state, current_local_artifact_id, current_local_artifact_kind,"
+    " current_local_artifact_origin FROM sandboxes WHERE id = ?"
+)
+_NODE_UPLOAD_JOBS_SQL = (
+    "SELECT status, attempts, max_attempts, error_kind, next_attempt_at FROM jobs"
+    " WHERE kind = 'snapshot_upload' AND subject_id = ? ORDER BY created_at"
+)
 _NODE_ROW_SQL = (
     "SELECT state, failure_reason, restore_phase, restore_origin, current_local_artifact_id"
     " FROM sandboxes WHERE id = ?"
 )
+
+
+@dataclass(frozen=True)
+class NodePin:
+    """A worker's sandbox row's lifecycle and pin."""
+
+    state: str | None
+    artifact_id: str | None
+    kind: str | None
+    origin: str | None
 
 
 class StaleStateSeed:
@@ -523,6 +541,18 @@ class StaleStateSeed:
         )
         return json.loads(out.strip().splitlines()[-1])
 
+    def node_pin(self, node_name: str, sandbox_id: str) -> NodePin | None:
+        rows = self._node_sql(node_name, "read", _NODE_PIN_SQL, [_uuid(sandbox_id)])["rows"]
+        return NodePin(*rows[0]) if rows else None
+
+    def node_upload_jobs(self, node_name: str, sandbox_id: str) -> list[dict[str, Any]]:
+        """The node's `snapshot_upload` jobs of the sandbox: status, attempts,
+        their bound, the last error's kind and the next attempt's time."""
+
+        rows = self._node_sql(node_name, "read", _NODE_UPLOAD_JOBS_SQL, [_uuid(sandbox_id)])["rows"]
+        keys = ("status", "attempts", "max_attempts", "error_kind", "next_attempt_at")
+        return [dict(zip(keys, row)) for row in rows]
+
     def node_row(self, node_name: str, sandbox_id: str) -> dict[str, Any] | None:
         """The node's sandbox row: its state, failure reason, restore phase
         and origin, and pin; None without one."""
@@ -533,6 +563,13 @@ class StaleStateSeed:
         state, failure, phase, origin, pin = rows[0]
         return {"state": state, "failure_reason": failure, "restore_phase": phase,
                 "restore_origin": origin, "pin": pin}
+
+    def node_path_exists(self, node_name: str, path: str) -> bool:
+        out = self._executor.node_python(
+            node_name, "import os, sys; print(os.path.exists(sys.argv[1]))", path
+        )
+        return out.strip().endswith("True")
+
 
 def _returned_ids(out: str) -> list[str]:
     """The ids a statement's `RETURNING id` printed; psql prints its command
