@@ -4150,3 +4150,26 @@ async fn a_step_after_shutdown_runs_no_batch() {
     assert_eq!(repaired, repair::Repaired::Paused { contended: false });
     assert!(sink.repaired.lock().unwrap().is_empty());
 }
+
+/// A terminating node whose step starts once shutdown began, its fresh report
+/// finished and clean, runs no repair batch and isn't fenced, though the sink
+/// has a last batch ready: the step hands its own shutdown to the pass, which
+/// pauses before its first batch, and the node stays `terminating`, its
+/// status the repair's progress line.
+#[tokio::test]
+async fn a_terminating_step_after_shutdown_runs_no_batch_and_no_fence() {
+    let terminating = node(Some("terminating"), Some(5));
+    let sink = FakeSink {
+        nodes: vec![terminating.clone()],
+        responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
+        repairs: Mutex::new([repair_batch(0, None, true), repair_batch(0, None, true)].into()),
+        ..FakeSink::default()
+    };
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let state = V2LoopState::with_shutdown(V2LoopConfig::default(), shutdown);
+    let outcome = step(&sink, &FakeAuthority::ok(), &terminating, None, &state).await;
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(!called(&sink, "fence", &terminating), "{:?}", sink.calls());
+    assert_eq!(outcome.status, Status::Says(repair::repair_progress(false)));
+}
