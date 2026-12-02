@@ -37,9 +37,9 @@ pub const WORKER_NODE: &str = "node-a";
 /// example `WorkerApi/UpdateSandbox` or `Health/Check`), with its encoded
 /// request message.
 #[derive(Debug, Clone)]
-pub struct GrpcCall {
-    pub method: String,
-    pub message: Bytes,
+pub(crate) struct GrpcCall {
+    pub(crate) method: String,
+    pub(crate) message: Bytes,
 }
 
 type CallLog = Arc<Mutex<Vec<GrpcCall>>>;

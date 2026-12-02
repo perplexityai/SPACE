@@ -21,7 +21,7 @@ use tonic::transport::{Server, server::TcpIncoming};
 
 use crate::{SimState, SimWorkerApiService};
 
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 pub fn test_worker_node_id() -> NodeId {
     pplx_space_k8s_node_id::space_k8s_node_id("node-a", "worker")
@@ -127,10 +127,9 @@ impl WorkerApiInternal for SequencedWakeWorker {
     }
 }
 
-// `SequencedWakeWorker` is a custom `WorkerApiInternal` test double (not
-// the `pplx-space-node-api-sim` simulator), so it keeps its own minimal
-// spawn/shutdown scaffolding rather than going through
-// `SimWorkerHarness`.
+// `SequencedWakeWorker` is a custom `WorkerApiInternal` double, not the
+// simulator's `SimWorkerApiInternalService`, so it keeps its own minimal
+// spawn/shutdown scaffolding rather than going through `SimWorkerHarness`.
 pub struct SequencedWakeWorkerHandle {
     pub port: u16,
     pub received: Arc<std::sync::Mutex<Vec<pplx_space_sbx_mgr_client::proto::WakeRequest>>>,

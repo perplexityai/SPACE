@@ -22,7 +22,7 @@ pub use harness::{SimWorkerHarness, SimWorkerHarnessBuilder, SimWorkerHarnessErr
 pub use node_info::SimNodeInfoService;
 pub use processes::{SimProcessError, SimProcessSpec, SimProcessTable};
 pub use scripted_worker::{
-    CallObserver, GrpcCall, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE,
+    CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE,
     start_scripted_worker,
 };
 pub use sequenced_wake::{
