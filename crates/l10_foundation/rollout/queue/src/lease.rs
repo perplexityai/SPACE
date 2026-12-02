@@ -19,7 +19,7 @@ pub struct Pacing {
     pub canary: bool,
     /// The most items in flight across the header, counting those already
     /// leased.
-    pub per_cluster: u64,
+    pub per_header: u64,
     /// Failed items at which nothing more is leased.
     pub failure_budget: u64,
 }
@@ -43,7 +43,7 @@ pub trait ClaimStore: FailedItems {
     type Header;
     type Subject: Copy + Eq + Hash;
     /// What the store read with each pending item to pace it by beyond the
-    /// cluster cap, such as where the subject runs.
+    /// in-flight cap, such as where the subject runs.
     type Placement;
     /// A leased item, as the store reports it.
     type Claimed;
@@ -107,7 +107,7 @@ pub trait ClaimStore: FailedItems {
 /// * nothing unless the header leases and its failed items, counted last,
 ///   haven't reached its failure budget;
 /// * in canary, one item at a time, and nothing once one is done;
-/// * at most `per_cluster` items in flight across the header, counting
+/// * at most `per_header` items in flight across the header, counting
 ///   those already leased;
 /// * only candidates that fit the store's own caps ([`ClaimStore::claim`]);
 /// * never a subject another header holds under a live lease.
@@ -133,7 +133,7 @@ pub async fn claim<S: ClaimStore>(
         if done || in_flight >= CANARY_IN_FLIGHT {
             return Ok(Vec::new());
         }
-        pacing.per_cluster = pacing.per_cluster.min(CANARY_IN_FLIGHT);
+        pacing.per_header = pacing.per_header.min(CANARY_IN_FLIGHT);
     }
     store.lock_handoff(&header).await?;
     let held = store.held_elsewhere(&header).await?;
@@ -147,10 +147,10 @@ pub async fn claim<S: ClaimStore>(
     if failed >= pacing.failure_budget {
         return Ok(Vec::new());
     }
-    let mut in_cluster = candidates.in_flight;
+    let mut in_flight = candidates.in_flight;
     let mut claimed = Vec::new();
     for (subject, placement) in pending {
-        if in_cluster >= pacing.per_cluster {
+        if in_flight >= pacing.per_header {
             break;
         }
         let token = uuid::Uuid::now_v7();
@@ -163,7 +163,7 @@ pub async fn claim<S: ClaimStore>(
         else {
             continue;
         };
-        in_cluster += 1;
+        in_flight += 1;
         claimed.push(item);
     }
     Ok(claimed)

@@ -57,7 +57,7 @@ impl ClaimStore for Fake {
         self.steps.push("lock_leasable");
         let pacing = Pacing {
             canary: self.canary,
-            per_cluster: 2,
+            per_header: 2,
             failure_budget: FAILURE_BUDGET,
         };
         Ok(Some(((), pacing)))

@@ -285,7 +285,7 @@ impl ClaimStore for Claiming<'_, '_> {
             },
             Pacing {
                 canary,
-                per_cluster: u64::try_from(per_cluster).unwrap_or(0),
+                per_header: u64::try_from(per_cluster).unwrap_or(0),
                 failure_budget: u64::try_from(failure_budget).unwrap_or(0),
             },
         )))

@@ -9,7 +9,7 @@
 //! [`RenewStore`], [`PhaseStore`], [`OperatorStore`]), so no table name or SQL
 //! leaves the store. This crate owns the order of the steps and the rules
 //! between them: the lease bounds, canary and failure-budget pacing, the
-//! cluster cap, the lease token, and which phase changes are allowed. The
+//! in-flight cap, the lease token, and which phase changes are allowed. The
 //! store decides what a step reads (which items are candidates, what holds a
 //! subject), applies any caps and evidence checks of its own, and ends the
 //! transaction.
