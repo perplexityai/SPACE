@@ -133,7 +133,16 @@ fn cells() -> Vec<Cell> {
 
 const REPORTED: Uuid = Uuid::from_u128(0xa1);
 const SELECTED_URI: &str = "s3://test-bucket/verdict/selected?region=us-east-1";
-const OTHER_ARTIFACT: Uuid = Uuid::from_u128(0xb2);
+
+/// A selector's pick of the reported full artifact at a valid location.
+fn reported_pick() -> WakePick {
+    WakePick {
+        artifact_id: Some(REPORTED),
+        artifact_kind: Some("full".to_owned()),
+        storage_uri: SELECTED_URI.to_owned(),
+        tied: false,
+    }
+}
 
 fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
     let (active_node_id, target_node_id) = cell.home.nodes(node, other);
@@ -141,15 +150,11 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         lifecycle: cell.lifecycle.parse(),
         active_node_id,
         target_node_id,
-        pin: match cell.marker {
-            Marker::None => Pin::None,
-            Marker::Reported => Pin::Reported,
-            Marker::Other => Pin::Other(OTHER_ARTIFACT),
-        },
         runs_on_named_other_node: cell.runs_elsewhere,
         reported_restorable: cell.reported_durable,
         reported_after_placement: cell.after_placement,
-        selected_storage_uri: cell.wake_selects.then(|| SELECTED_URI.to_owned()),
+        fresh_pick: cell.wake_selects.then(reported_pick),
+        retry_pick: cell.wake_selects.then(reported_pick),
     }
 }
 
@@ -268,7 +273,10 @@ fn a_selected_location_a_wake_refuses_holds() {
         decide(node, REPORTED, Some(&facts)),
         EvacuationVerdict::Released(ReleaseReason::Durable)
     );
-    facts.selected_storage_uri = Some("s3://test-bucket/verdict/no-region".to_owned());
+    facts.retry_pick = Some(WakePick {
+        storage_uri: "s3://test-bucket/verdict/no-region".to_owned(),
+        ..reported_pick()
+    });
     let EvacuationVerdict::Holds(reason) = decide(node, REPORTED, Some(&facts)) else {
         panic!("a location the wake refuses can't release the node");
     };
@@ -449,7 +457,7 @@ async fn snapshot_at(
     age_secs: i64,
     uri: &str,
     orphaned: bool,
-) -> TestResult {
+) -> TestResult<Uuid> {
     let snapshot = full_snapshot(pool, id, artifact, state, age_secs).await?;
     sqlx::query(sql!(
         "UPDATE snapshot_storage_locations
@@ -460,6 +468,20 @@ async fn snapshot_at(
     .bind(snapshot)
     .bind(uri)
     .bind(orphaned)
+    .execute(pool)
+    .await?;
+    Ok(snapshot)
+}
+
+/// Give snapshot `snapshot` exactly the timestamp of `like`.
+async fn same_time(pool: &PgPool, snapshot: Uuid, like: Uuid) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET timestamp = (SELECT timestamp FROM snapshots WHERE id = $2)
+          WHERE id = $1"
+    ))
+    .bind(snapshot)
+    .bind(like)
     .execute(pool)
     .await?;
     Ok(())
@@ -531,7 +553,9 @@ async fn wake_loads(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>,
 /// upload in flight (the retry selector loads nothing); X unknown to the
 /// catalog while a marked Y is ready, which the base verdict released; X
 /// behind an orphaned location; the evacuation-restore marker with X not
-/// the newest.
+/// the newest; X and another capture Y ready at exactly the same time,
+/// marked or not, where the real order can't say which a wake loads; X
+/// selected at a location the wake would refuse as no storage URI.
 #[tokio::test(flavor = "current_thread")]
 async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -555,6 +579,9 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
         "X unknown, a marked Y ready",
         "X behind an orphaned location",
         "the evacuation-restore marker, a newer Y ready",
+        "X and Y unmarked, ready at the same time",
+        "X marked, ready at the same time as an unmarked Y",
+        "X selected, its location no storage URI",
     ] {
         for home in [Some(node), Some(other), None] {
             let id = insert_sandbox(pool, "suspended", home).await?;
@@ -613,6 +640,46 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), true).await?;
                     (false, (None, None))
                 }
+                "X and Y unmarked, ready at the same time" => {
+                    let xs = snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false)
+                        .await?;
+                    let ys = snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false)
+                        .await?;
+                    same_time(pool, ys, xs).await?;
+                    // The real order can't tell them apart: either may load.
+                    (false, (None, None))
+                }
+                "X marked, ready at the same time as an unmarked Y" => {
+                    let xs = snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false)
+                        .await?;
+                    let ys = snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false)
+                        .await?;
+                    same_time(pool, ys, xs).await?;
+                    mark(pool, id, x).await?;
+                    // The placement-fresh selector takes the marked X; the
+                    // retry window takes either.
+                    (false, (Some(uri("x")), None))
+                }
+                "X selected, its location no storage URI" => {
+                    snapshot_at(
+                        pool,
+                        id,
+                        x,
+                        "ready",
+                        AFTER_PLACEMENT,
+                        "s3://test-bucket/verdict/no-region",
+                        false,
+                    )
+                    .await?;
+                    mark(pool, id, x).await?;
+                    (
+                        false,
+                        (
+                            Some("s3://test-bucket/verdict/no-region".to_owned()),
+                            Some("s3://test-bucket/verdict/no-region".to_owned()),
+                        ),
+                    )
+                }
                 _ => {
                     sqlx::query(sql!(
                         "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
@@ -625,6 +692,24 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     (false, (Some(uri("y")), Some(uri("y"))))
                 }
             };
+            if case.contains("at the same time") {
+                // The fixture is a real tie: the newest ready full snapshots
+                // of the sandbox are exactly X and Y, at one timestamp.
+                let mut newest: Vec<Uuid> = sqlx::query_scalar(sql!(
+                    "SELECT local_artifact_id FROM snapshots
+                      WHERE sandbox_id = $1 AND type = 'full' AND state = 'ready'
+                        AND timestamp = (SELECT MAX(timestamp) FROM snapshots
+                                          WHERE sandbox_id = $1 AND type = 'full'
+                                            AND state = 'ready')"
+                ))
+                .bind(id)
+                .fetch_all(pool)
+                .await?;
+                newest.sort();
+                let mut tied = vec![x, y];
+                tied.sort();
+                assert_eq!(newest, tied, "{case}: the fixture must tie X and Y");
+            }
             let case = format!("{case}, home {home:?}");
             let answer = verdict(pool, node, id, x).await?;
             assert_eq!(
@@ -635,7 +720,36 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
             if let EvacuationVerdict::Holds(reason) = &answer {
                 assert!(reason.contains(&x.to_string()), "{case}: {reason}");
             }
-            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
+            let loaded = wake_loads(pool, id).await?;
+            if case.contains("at the same time") {
+                // A tie: the real selection returns one of the tied rows,
+                // which one unspecified; `None` in `loads` marks the
+                // selector that may return either.
+                for (got, want) in [(&loaded.0, &loads.0), (&loaded.1, &loads.1)] {
+                    match want {
+                        Some(want) => assert_eq!(got.as_ref(), Some(want), "{case}"),
+                        None => assert!(
+                            got.as_deref() == Some(uri("x").as_str())
+                                || got.as_deref() == Some(uri("y").as_str()),
+                            "{case}: {got:?}"
+                        ),
+                    }
+                }
+            } else {
+                assert_eq!(loaded, loads, "{case}");
+            }
+            if case == "X selected, its location no storage URI" {
+                let EvacuationVerdict::Holds(reason) = &answer else {
+                    panic!("{case}: {answer:?}");
+                };
+                assert!(reason.contains("isn't a storage URI"), "{case}: {reason}");
+            }
+            if case.contains("at the same time") {
+                let EvacuationVerdict::Holds(reason) = &answer else {
+                    panic!("{case}: {answer:?}");
+                };
+                assert!(reason.contains("same time"), "{case}: {reason}");
+            }
         }
     }
     Ok(())
