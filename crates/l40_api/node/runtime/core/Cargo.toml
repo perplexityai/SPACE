@@ -12,13 +12,14 @@ workspace = true
 
 [features]
 default = []
-host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-uds-peer-auth", "dep:socket2", "dep:pplx-space-cgroup-v2"]
+host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-uds-peer-auth", "dep:socket2", "dep:pplx-space-cgroup-v2", "dep:pplx-space-atomic-file"]
 # The node's root-owned store of runtime releases and guest kernels, which
 # node-manager publishes into.
 artifact-store = ["dep:rustix", "rustix/fs"]
 
 [dependencies]
 pplx-space-artifact-model = { workspace = true }
+pplx-space-atomic-file = { workspace = true, optional = true }
 pplx-space-execution-catalog = { workspace = true }
 aws-lc-rs = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
