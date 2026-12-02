@@ -4509,13 +4509,17 @@ async fn split_operation_receipt_expiry_does_not_converge_proof() -> TestResult 
             publish_sandbox_states(&mut tx, node_id, &[receipt(route_a)]).await?;
             tx.commit().await?;
         }
-        let read = || {
-            sqlx::query_as::<_, (bool, Option<Uuid>, Option<Uuid>)>(sql!(
-                "SELECT active, route_activation_id, activation_attempt_id
-               FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7"
+        let read = async || -> TestResult<(bool, Option<Uuid>, Option<Uuid>)> {
+            let execution = execution_at(&db.pool, sandbox_id, 7).await?;
+            Ok((
+                execution.active,
+                execution
+                    .route_activation_id
+                    .map(SandboxActivationAttemptId::as_uuid),
+                execution
+                    .activation_attempt_id
+                    .map(SandboxActivationAttemptId::as_uuid),
             ))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
         };
         assert_eq!(read().await?, (true, Some(route_a), Some(operation_b)));
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "stopped");
@@ -4609,14 +4613,9 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     publish_sandbox_states(&mut tx, node_id, &[receipt.clone()]).await?;
     tx.commit().await?;
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "started");
-    let released = sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT activation_attempt_id
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = 7",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let released = execution_at(&db.pool, sandbox_id, 7)
+        .await?
+        .activation_attempt_id;
     assert!(released.is_none());
 
     let attempt_b = Uuid::now_v7();
@@ -4675,14 +4674,9 @@ async fn activation_completion_receipt_cannot_overwrite_a_newer_suspend_claim() 
             suspend_lifecycle,
             "the node's stale activation completion must defer to suspend ownership"
         );
-        let remaining_attempt = sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-            "SELECT activation_attempt_id
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = 7"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let remaining_attempt = execution_at(&db.pool, sandbox_id, 7)
+            .await?
+            .activation_attempt_id;
         assert_eq!(
             remaining_attempt, None,
             "the exact completed attempt should still be released instead of being republished forever"
