@@ -65,9 +65,9 @@ pub(crate) struct FirewallSyncFixture {
     /// `NetworkPool::apply_firewall_rules_with`'s namespace and nft seams.
     pub host: Arc<dyn SlotHost>,
     pub nft: Arc<Nft<'static>>,
-    /// How long a `One` delivery waits for its dispatch, and a gated `All`
-    /// start for the pass to settle. No `All` delivery waits, as its reply
-    /// carries no dispatch.
+    /// How long a `One` delivery waits for its dispatch, a round's census
+    /// for its generation's pass, and a gated `All` start for the pass to
+    /// settle.
     pub wait: Duration,
     /// The epoch the round opener stamped, trusted while this process lives.
     pub manager_epoch: u64,
@@ -76,7 +76,7 @@ pub(crate) struct FirewallSyncFixture {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BoundSlots {
     One(u32),
-    /// Every slot the slot apply would take when a generation's pass starts. A
+    /// Every slot the slot apply would take when a run of the pass lists. A
     /// ready slot rebuilt in place keeps its generation, so it is still the target.
     All,
 }

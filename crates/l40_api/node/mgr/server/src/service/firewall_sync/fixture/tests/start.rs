@@ -16,8 +16,9 @@ use crate::net::SlotInfo;
 use crate::runtime_supervisor_client::tests::{SupervisorScript, scripted_in_process_client};
 use crate::slot_pool::NewLeaseMemoryReservation;
 
-/// The accepted generation and the leased slot's table as the launcher ran.
-type Seen = (Option<u64>, Option<Vec<Value>>);
+/// The accepted generation and the leased slot's table as the launcher ran,
+/// and whether an acceptance was still held back.
+type Seen = (Option<u64>, Option<Vec<Value>>, bool);
 
 type Launched = Arc<Mutex<Vec<Seen>>>;
 
@@ -56,21 +57,16 @@ fn launcher(
 ) -> Launched {
     let launched = Launched::default();
     let (seen, host) = (launched.clone(), bound.host.clone());
-    let assignments = bound
-        .service
-        .firewall_sync
-        .clone()
-        .unwrap()
-        .assignments
-        .clone();
+    let binding = bound.service.firewall_sync.clone().unwrap();
+    let (assignments, order) = (binding.assignments.clone(), binding.order.clone());
     let namespace = identity(&bound.host.link(lease.slot));
     bound.service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
         launch: Some(Arc::new(move |_| {
             let accepted = assignments.current().ok().flatten();
             let table = host.tables.lock().unwrap().get(&namespace).cloned();
-            seen.lock()
-                .unwrap()
-                .push((accepted.map(|accepted| accepted.generation), table));
+            let held = order.try_write().is_err();
+            let generation = accepted.map(|accepted| accepted.generation);
+            seen.lock().unwrap().push((generation, table, held));
             reply()
         })),
         ..Default::default()
@@ -233,7 +229,10 @@ async fn acceptance_is_ordered_against_a_start() {
     start(&bound.service, &lease, &bound.host.link(0))
         .await
         .unwrap();
-    assert_eq!(*launched.lock().unwrap(), [(Some(13), Some(installed(13)))]);
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(13), Some(installed(13)), true)]
+    );
     let [first, second] = bound.namespaces[..] else {
         unreachable!()
     };
@@ -251,7 +250,10 @@ async fn acceptance_is_ordered_against_a_start() {
         bounded(accepting).await.unwrap().unwrap().acceptance(),
         committed
     );
-    assert_eq!(*launched.lock().unwrap(), [(Some(12), Some(installed(12)))]);
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(12), Some(installed(12)), true)]
+    );
 }
 
 type Starting = tokio::task::JoinHandle<Result<(), Status>>;
@@ -335,6 +337,6 @@ async fn an_uncertain_start_refuses_only_itself() {
         .unwrap_err();
     let other = pooled(&bound.service).await;
     start(&bound.service, &other, &link(&other)).await.unwrap();
-    let seen = (Some(13), Some(installed(13)));
+    let seen = (Some(13), Some(installed(13)), true);
     assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }
