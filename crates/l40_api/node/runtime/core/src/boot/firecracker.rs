@@ -1,4 +1,6 @@
 use super::{GuestBoot, object};
+use pplx_space_execution_spec::{BalloonConfig, BalloonMode, RateLimiter};
+use pplx_space_firecracker_api::FirecrackerBalloon;
 use serde_json::{Value, json};
 
 /// Firecracker's own default boot arguments keep the guest from probing its
@@ -57,7 +59,38 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
         ),
     ]);
     if let Some(balloon) = input.balloon {
-        config.insert("balloon".into(), crate::fc_api::balloon_json(balloon));
+        config.insert("balloon".into(), balloon_json(balloon));
     }
     Value::Object(config)
+}
+
+/// A Firecracker `rate_limiter` object, as a drive or network interface
+/// takes it at boot or in a PATCH.
+pub fn rate_limiter_json(limiter: &RateLimiter) -> Value {
+    super::token_buckets(limiter)
+}
+
+/// A Firecracker `balloon` device object, as the VM configuration takes it
+/// at boot. Field names follow Firecracker's `BalloonDeviceConfig`, which
+/// rejects unknown fields.
+pub fn balloon_json(config: BalloonConfig) -> Value {
+    json!({
+        "amount_mib": config.amount_mib(),
+        "deflate_on_oom": config.deflate_on_oom(),
+        "stats_polling_interval_s": config.stats_polling_interval_s(),
+        "free_page_hinting": config.free_page_hinting(),
+        "free_page_reporting": config.free_page_reporting()
+    })
+}
+
+/// The SPACE balloon mode that renders this device. SPACE enables one
+/// feature per device; a device with none is a plain inflation balloon.
+pub const fn balloon_mode(balloon: FirecrackerBalloon) -> BalloonMode {
+    if balloon.free_page_hinting {
+        BalloonMode::FreePageHinting
+    } else if balloon.free_page_reporting {
+        BalloonMode::FreePageReporting
+    } else {
+        BalloonMode::Inflate
+    }
 }

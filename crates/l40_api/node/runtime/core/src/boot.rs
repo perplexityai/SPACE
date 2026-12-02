@@ -7,7 +7,7 @@ use pplx_space_execution_spec::{
 use std::num::{NonZeroU32, NonZeroU64};
 
 mod cloud_hypervisor;
-mod firecracker;
+pub(crate) mod firecracker;
 
 /// Resources for a catalog-qualified guest boot. The source selects direct
 /// kernel boot or firmware without making the lifecycle invent a kernel.

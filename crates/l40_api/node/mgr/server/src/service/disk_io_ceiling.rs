@@ -254,7 +254,7 @@ impl DiskIoCeiling {
             return Ok(Enforcement::Verified { updated: false });
         };
         client
-            .update_drive_operations(&id, bucket)
+            .update_drive_operations(&id, bucket.size, bucket.refill_time_ms)
             .await
             .map_err(api_error)?;
         // An unchanged limiter is not patched: periodically replenishing the

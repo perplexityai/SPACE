@@ -3,7 +3,12 @@ pub mod boot;
 pub mod cgroup;
 pub mod cgroup_paths;
 pub mod control;
-pub mod fc_api;
+/// Firecracker's API client, with the host's translations between SPACE's
+/// balloon and rate-limiter settings and Firecracker's objects.
+pub mod fc_api {
+    pub use crate::boot::firecracker::{balloon_json, balloon_mode, rate_limiter_json};
+    pub use pplx_space_firecracker_api::*;
+}
 #[cfg(feature = "host-runtime")]
 pub mod gateway_launch;
 #[cfg(feature = "host-runtime")]

@@ -6333,6 +6333,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-firecracker-api"
+version = "0.8.2"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-firewall-rules-model"
 version = "0.8.2"
 dependencies = [
@@ -7518,6 +7532,7 @@ dependencies = [
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
  "pplx-space-file-io",
+ "pplx-space-firecracker-api",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
