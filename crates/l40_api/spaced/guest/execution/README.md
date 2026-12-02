@@ -174,8 +174,9 @@ and error evolution, requires a separate crate-level policy before stabilization
   Admission-only close is for hosts that choose a graceful wait before requesting
   cancellation.
 - Linux PTY descriptors are created with close-on-exec atomically. Other Unix
-  targets serialize PTY allocation and workload spawning through a private lock;
-  unrelated spawners do not participate in that coordination.
+  targets serialize PTY allocation and workload spawning through
+  `pplx_space_pty::PTY_INHERITANCE_LOCK`; a spawner that does not hold it does
+  not participate in that coordination.
 - Process supervision tracks command leaders and their output. Termination uses
   process groups while supervision is active. Background descendants that close
   or redirect inherited output can outlive a completed leader; draining this

@@ -8,11 +8,18 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 // A terminal is a readiness-driven device. tokio::fs would leave a blocking
 // read or write running after its future was cancelled, retaining the master.
+/// An async reader and writer over a PTY master. A read that fails with
+/// `EIO`, as a master's read does on Linux once the last slave descriptor
+/// closes, returns end of file; shutdown is unsupported. Clones share the
+/// descriptor.
 #[derive(Clone)]
-pub(super) struct PtyIo(Arc<AsyncFd<std::fs::File>>);
+pub struct PtyIo(Arc<AsyncFd<std::fs::File>>);
 
 impl PtyIo {
-    pub(super) fn new(fd: OwnedFd) -> io::Result<Self> {
+    /// Takes ownership of `fd`, sets `O_NONBLOCK` on its open file description
+    /// (and so on any duplicate of it), and registers it with the current tokio
+    /// runtime's reactor. Panics outside a runtime, as `AsyncFd::register` does.
+    pub fn new(fd: OwnedFd) -> io::Result<Self> {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
         let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
         fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
