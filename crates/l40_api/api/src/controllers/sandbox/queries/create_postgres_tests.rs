@@ -3632,8 +3632,10 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
     let controller = direct_sandbox_controller(&db.pool);
     let mut req = pooled_create_request("federated-restore-sandbox", None);
     req.boot_mode = Some("cold".to_string());
-    req.network_policy =
-        Some(profiles.compose(&pplx_space_net_common::NetworkPolicyV1::deny_all()));
+    req.network_policy = Some(profiles.compose(
+        &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        crate::e2b::with_ecw_dns_resolver_allows,
+    ));
     req.template = Some("seed:latest".parse()?);
     let owner = test_federated_owner("8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a02")?;
     let grant = test_service_grant()?;
@@ -3725,8 +3727,10 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
     let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(current);
     let mut req = pooled_create_request("fork-added-profile-sandbox", None);
     req.boot_mode = Some("cold".to_string());
-    req.network_policy =
-        Some(source_profiles.compose(&pplx_space_net_common::NetworkPolicyV1::deny_all()));
+    req.network_policy = Some(source_profiles.compose(
+        &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        crate::e2b::with_ecw_dns_resolver_allows,
+    ));
     req.template = Some("seed:latest".parse()?);
     let owner = test_federated_owner("federated-fork-added-profile-org")?;
     let grant = test_service_grant()?;

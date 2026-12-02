@@ -1276,14 +1276,18 @@ impl SandboxController {
             if added.is_empty() {
                 req.network_policy.clone()
             } else {
-                self.egress_profiles
-                    .resolve(added)?
-                    .compose_override(req.network_policy.clone(), Some(&template_network_policy))?
+                crate::egress_profiles::compose_override(
+                    &self.egress_profiles.resolve(added)?,
+                    req.network_policy.clone(),
+                    Some(&template_network_policy),
+                )?
             }
         } else {
-            self.egress_profiles
-                .resolve(&egress_profiles)?
-                .compose_override(req.network_policy.clone(), Some(&template_network_policy))?
+            crate::egress_profiles::compose_override(
+                &self.egress_profiles.resolve(&egress_profiles)?,
+                req.network_policy.clone(),
+                Some(&template_network_policy),
+            )?
         };
         let network_policy_override = crate::tls_interception_exemptions::compose(
             self.tls_interception_exemptions.as_ref(),

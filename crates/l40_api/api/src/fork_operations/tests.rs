@@ -238,6 +238,34 @@ fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestRes
 }
 
 #[test]
+fn egress_profile_selection_json_and_fork_fingerprint_are_stable() -> TestResult {
+    let selection: crate::egress_profiles::EgressProfileSelection =
+        serde_json::from_value(serde_json::json!(["sensor", "audit"]))?;
+    // Saved selections, fork payloads and fingerprints all carry this form.
+    assert_eq!(serde_json::to_string(&selection)?, r#"["audit","sensor"]"#);
+    serde_json::from_value::<crate::egress_profiles::EgressProfileSelection>(serde_json::json!([
+        "Sensor"
+    ]))
+    .unwrap_err();
+
+    let source = SandboxId::new();
+    let request = ForkRequest::from_wire(Some(300), Some(1))?;
+    let subject = UpstreamSubjectId::parse("subject-one")?;
+    let bytes = format!(
+        concat!(
+            r#"{{"source_sandbox_id":{},"requested_timeout_seconds":300,"requested_count":1,"#,
+            r#""federated_subject_id":"subject-one","egress_profile_additions":["audit","sensor"]}}"#
+        ),
+        serde_json::to_string(&source)?
+    );
+    assert_eq!(
+        fork_request_fingerprint(source, request, Some(&subject), &selection)?.to_string(),
+        hex::encode(Sha256::digest(bytes))
+    );
+    Ok(())
+}
+
+#[test]
 fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
     let owner = crate::federated_identity::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,

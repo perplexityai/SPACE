@@ -535,7 +535,7 @@ pub enum AdmissionPoolPlan {
 
 #[derive(Clone)]
 pub struct SandboxController {
-    pub(crate) egress_profiles: crate::egress_profiles::EgressProfiles,
+    pub(crate) egress_profiles: crate::egress_profiles::EgressProfilesHandle,
     /// Whether federated ECW forks may add egress profiles.
     pub(crate) fork_egress_profile_additions: bool,
     tls_interception_exemptions:
@@ -563,7 +563,7 @@ impl SandboxController {
     }
 
     pub fn with_egress_profiles(mut self, egress: crate::egress_profiles::EgressProfiles) -> Self {
-        self.egress_profiles = egress;
+        self.egress_profiles = egress.into();
         self
     }
 

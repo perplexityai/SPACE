@@ -209,7 +209,7 @@ impl AppState {
         let federated_identity = crate::federated_identity::FederatedIdentityConfig::from_env(
             cfg!(feature = "federated-identity"),
         )?;
-        let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
+        let egress_profiles = crate::egress_profiles::from_env()?;
         let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
         let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;

@@ -7,7 +7,7 @@
 //! this library without copying any of the service.
 
 use pplx_space_api::controllers::substrate::{Substrate, SubstrateAdapter};
-use pplx_space_api::egress_profiles::{EgressProfiles, EgressProfilesConfigError};
+use pplx_space_api::egress_profiles::EgressProfilesConfigError;
 use pplx_space_net_common::tls_interception_exemptions::{
     TlsInterceptionExemptions, TlsInterceptionExemptionsConfigError,
 };
@@ -125,7 +125,7 @@ pub async fn run(
     let tls_interception_exemptions = TlsInterceptionExemptions::from_environment(std::env::var(
         pplx_space_net_common::tls_interception_exemptions::ENV_VAR,
     ))?;
-    let egress_profiles = EgressProfiles::from_env()?;
+    let egress_profiles = pplx_space_api::egress_profiles::from_env()?;
     let firewall_rules =
         firewall_rules_rollout::Config::from_environment(&pplx_space_env_vars::ProcessEnvironment)
             .map_err(RunClusterControllerError::FirewallRulesController)?;

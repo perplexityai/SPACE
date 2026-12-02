@@ -1,13 +1,23 @@
 //! Operator-owned additions selected only by authenticated federated creates.
 //! Selected names are durable; fresh policy composition uses current definitions.
+//!
+//! The profiles and their rules are in the private `selection` submodule. This
+//! module reads the environment, the request header and the saved selection,
+//! and records each result's admission metric and warning. The controller holds
+//! the profiles as `EgressProfilesHandle`, whose methods are the recording
+//! wrappers. `resolve` and `compose_override` return their errors as
+//! `ControllerError`s; callers map the other selection errors to responses.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod selection;
 
+use crate::controllers::ControllerError;
 use crate::metrics::egress_profile::{EgressProfileOutcome, egress_profile};
-use pplx_space_net_common::{EgressDefaultAction, EgressDestinationV1, NetworkPolicyV1};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use pplx_space_net_common::NetworkPolicyV1;
+pub use selection::{
+    ENV_VAR, EgressProfileSelection, EgressProfileSelectionError, EgressProfiles,
+    EgressProfilesConfigError,
+};
 
-const ENV: &str = "SPACE_EGRESS_PROFILES";
 /// Whether federated ECW forks may add profiles. Off by default: an older
 /// executor ignores the additions a fork payload carries, so enable it only
 /// once every executor runs a version that applies them.
@@ -18,309 +28,97 @@ pub(crate) fn fork_additions_enabled_from_env() -> bool {
 }
 pub(crate) const HEADER: &str = "x-space-egress-profiles";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct EgressProfiles(BTreeMap<ProfileName, EgressProfile>);
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct EgressProfileSelection {
-    names: BTreeSet<ProfileName>,
+pub fn from_env() -> Result<EgressProfiles, EgressProfilesConfigError> {
+    EgressProfiles::from_environment(std::env::var(ENV_VAR))
 }
 
-impl EgressProfileSelection {
-    pub(crate) fn as_names(&self) -> Vec<&str> {
-        self.names.iter().map(|name| name.0.as_str()).collect()
-    }
+/// The configured profiles as the controller holds them. Its methods record
+/// each result's admission, so a selection cannot skip the metric.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EgressProfilesHandle(EgressProfiles);
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
-    /// This selection plus `additions`, and the names `additions` contributed.
-    pub(crate) fn extend_with(&self, additions: &Self) -> (Self, Self) {
-        let added: BTreeSet<_> = additions.names.difference(&self.names).cloned().collect();
-        let mut names = self.names.clone();
-        names.extend(added.iter().cloned());
-        (Self { names }, Self { names: added })
+impl From<EgressProfiles> for EgressProfilesHandle {
+    fn from(profiles: EgressProfiles) -> Self {
+        Self(profiles)
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-struct ProfileName(String);
-
-#[derive(Debug, thiserror::Error)]
-#[error("profile names must contain only lowercase letters, digits, and hyphens")]
-struct InvalidProfileName;
-
-impl TryFrom<String> for ProfileName {
-    type Error = InvalidProfileName;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty()
-            || !value
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        {
-            return Err(InvalidProfileName);
-        }
-        Ok(Self(value))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EgressProfile {
-    #[serde(default)]
-    default: bool,
-    allow: Vec<EgressDestinationV1>,
-    #[serde(default)]
-    tls_interception_exemptions: Vec<EgressDestinationV1>,
-}
-
-// Deserialize entries directly: a JSON Value or map would erase duplicate names.
-impl<'de> Deserialize<'de> for EgressProfiles {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ProfilesVisitor;
-        impl<'de> de::Visitor<'de> for ProfilesVisitor {
-            type Value = EgressProfiles;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object of named egress profiles")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut profiles = BTreeMap::new();
-                while let Some((name, profile)) = map.next_entry::<ProfileName, EgressProfile>()? {
-                    if profile.allow.is_empty() {
-                        return Err(de::Error::custom("profile allow must not be empty"));
-                    }
-                    if profile
-                        .allow
-                        .iter()
-                        .chain(&profile.tls_interception_exemptions)
-                        .any(|d| {
-                            !matches!(
-                                d,
-                                EgressDestinationV1::Ip(_)
-                                    | EgressDestinationV1::Cidr(_)
-                                    | EgressDestinationV1::Domain(_)
-                            )
-                        })
-                    {
-                        return Err(de::Error::custom(
-                            "profiles accept only IP, CIDR, and exact domain destinations",
-                        ));
-                    }
-                    if profiles.insert(name, profile).is_some() {
-                        return Err(de::Error::custom("duplicate profile name"));
-                    }
-                }
-                Ok(EgressProfiles(profiles))
-            }
-        }
-        deserializer.deserialize_map(ProfilesVisitor)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum EgressProfilesConfigError {
-    #[error("{ENV} is not valid Unicode")]
-    Environment(#[source] std::env::VarError),
-    #[error("invalid {ENV}: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum EgressProfileSelectionError {
-    #[error("X-Space-Egress-Profiles must be a space-separated list of +name or -name tokens")]
-    InvalidRequest,
-    #[error("unknown egress profile: {0}")]
-    Unconfigured(String),
-    #[error("X-Space-Egress-Profiles on a fork may only add profiles (+name)")]
-    ForkRemoval,
-}
-
-impl EgressProfiles {
-    pub fn from_env() -> Result<Self, EgressProfilesConfigError> {
-        match std::env::var(ENV) {
-            Ok(raw) => Self::from_config(&raw),
-            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
-            Err(error) => Err(EgressProfilesConfigError::Environment(error)),
-        }
-    }
-
-    pub(crate) fn from_config(raw: &str) -> Result<Self, EgressProfilesConfigError> {
-        Ok(serde_json::from_str(raw)?)
-    }
-
+impl EgressProfilesHandle {
+    /// [`EgressProfiles::select`], recording an admission for each selected name.
     pub(crate) fn select(
         &self,
         header: Option<&str>,
         federated: bool,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
-        if !federated {
-            if header.is_some() {
-                invalid_request();
-            }
-            return Ok(EgressProfileSelection::default());
+        if !federated && header.is_some() {
+            invalid_request();
         }
-        let mut selected: BTreeSet<_> = self
-            .0
-            .iter()
-            .filter(|(_, profile)| profile.default)
-            .map(|(name, _)| name.clone())
-            .collect();
-        if let Some(header) = header {
-            for (add, name) in self.parse_tokens(header, true)? {
-                if add {
-                    selected.insert(name);
-                } else {
-                    selected.remove(&name);
-                }
-            }
-        }
-        for name in &selected {
-            egress_profile(&name.0, EgressProfileOutcome::Ready);
-        }
-        Ok(EgressProfileSelection { names: selected })
+        let selection = self.0.select(header, federated).map_err(rejected)?;
+        record_ready(&selection);
+        Ok(selection)
     }
 
-    /// Profiles a fork adds to its source's saved selection. A fork reuses the
-    /// source's effective policy and the uncomposed base is not stored, so a fork
-    /// can add profiles but cannot remove one. Only the syntax is checked here:
-    /// an exact retry must still replay after an operator removes a profile, so
-    /// [`Self::ensure_configured`] runs only when a fork is admitted.
+    /// [`EgressProfiles::parse_fork_additions`]. Parsed additions are not
+    /// admitted yet, so only a rejection is recorded.
     pub(crate) fn parse_fork_additions(
         &self,
         header: Option<&str>,
     ) -> Result<EgressProfileSelection, EgressProfileSelectionError> {
-        let Some(header) = header else {
-            return Ok(EgressProfileSelection::default());
-        };
-        let mut names = BTreeSet::new();
-        for (add, name) in self.parse_tokens(header, false)? {
-            if !add {
-                tracing::warn!("fork requested an egress profile removal");
-                egress_profile("unknown", EgressProfileOutcome::InvalidRequest);
-                return Err(EgressProfileSelectionError::ForkRemoval);
-            }
-            names.insert(name);
-        }
-        Ok(EgressProfileSelection { names })
+        self.0.parse_fork_additions(header).map_err(rejected)
     }
 
-    /// Rejects names this process has no definition for.
+    /// [`EgressProfiles::ensure_configured`], recording an admission for each name.
     pub(crate) fn ensure_configured(
         &self,
         selection: &EgressProfileSelection,
     ) -> Result<(), EgressProfileSelectionError> {
-        for name in &selection.names {
-            self.require_configured(name)?;
-        }
-        for name in &selection.names {
-            egress_profile(&name.0, EgressProfileOutcome::Ready);
-        }
+        self.0.ensure_configured(selection).map_err(rejected)?;
+        record_ready(selection);
         Ok(())
-    }
-
-    fn require_configured(&self, name: &ProfileName) -> Result<(), EgressProfileSelectionError> {
-        if self.0.contains_key(name) {
-            return Ok(());
-        }
-        // Unknown names are untrusted and unbounded; do not use them as metric tags.
-        tracing::warn!("unconfigured egress profile requested");
-        egress_profile("unknown", EgressProfileOutcome::Unconfigured);
-        Err(EgressProfileSelectionError::Unconfigured(name.0.clone()))
-    }
-
-    fn parse_tokens(
-        &self,
-        header: &str,
-        check_configured: bool,
-    ) -> Result<Vec<(bool, ProfileName)>, EgressProfileSelectionError> {
-        let mut seen = BTreeSet::new();
-        let mut tokens = Vec::new();
-        for token in header.split(' ') {
-            let (add, raw_name) = if let Some(name) = token.strip_prefix('+') {
-                (true, name)
-            } else if let Some(name) = token.strip_prefix('-') {
-                (false, name)
-            } else {
-                return Err(invalid_request());
-            };
-            let name = ProfileName::try_from(raw_name.to_owned()).map_err(|_| invalid_request())?;
-            if !seen.insert(name.clone()) {
-                return Err(invalid_request());
-            }
-            if check_configured {
-                self.require_configured(&name)?;
-            }
-            tokens.push((add, name));
-        }
-        Ok(tokens)
     }
 
     pub(crate) fn resolve(
         &self,
         selection: &EgressProfileSelection,
-    ) -> Result<Self, crate::controllers::ControllerError> {
-        selection
-            .names
-            .iter()
-            .map(|name| {
-                self.0
-                    .get(name)
-                    .cloned()
-                    .map(|profile| (name.clone(), profile))
-                    .ok_or_else(|| {
-                        egress_profile(&name.0, EgressProfileOutcome::Unconfigured);
-                        crate::controllers::ControllerError::service_unavailable(format!(
-                            "saved egress profile is not configured: {}",
-                            name.0
-                        ))
-                    })
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
+    ) -> Result<EgressProfiles, ControllerError> {
+        self.0.resolve(selection).map_err(|error| {
+            egress_profile(&error.0, EgressProfileOutcome::Unconfigured);
+            ControllerError::service_unavailable(error.to_string())
+        })
     }
+}
 
-    pub(crate) fn compose(&self, base: &NetworkPolicyV1) -> NetworkPolicyV1 {
-        let mut policy = base.clone();
-        for profile in self.0.values() {
-            for destination in &profile.allow {
-                if !policy.egress.allow.contains(destination) {
-                    policy.egress.allow.push(destination.clone());
-                }
-            }
-            for destination in &profile.tls_interception_exemptions {
-                if !policy.tls_interception_exemptions.contains(destination) {
-                    policy.tls_interception_exemptions.push(destination.clone());
-                }
-            }
-        }
-        // Template policies bypass ECW translation; profile hostnames still need DNS.
-        if !self.0.is_empty() && policy.default_action() == EgressDefaultAction::Deny {
-            policy.egress.allow = crate::e2b::with_ecw_dns_resolver_allows(policy.egress.allow);
-        }
-        policy
+/// [`EgressProfiles::compose_override`] with the ECW resolvers.
+pub(crate) fn compose_override(
+    profiles: &EgressProfiles,
+    policy: Option<NetworkPolicyV1>,
+    template: Option<&NetworkPolicyV1>,
+) -> Result<Option<NetworkPolicyV1>, ControllerError> {
+    profiles
+        .compose_override(policy, template, crate::e2b::with_ecw_dns_resolver_allows)
+        .map_err(|error| ControllerError::bad_request(error.to_string()))
+}
+
+fn record_ready(selection: &EgressProfileSelection) {
+    for name in selection.as_names() {
+        egress_profile(name, EgressProfileOutcome::Ready);
     }
+}
 
-    pub(crate) fn compose_override(
-        &self,
-        policy: Option<NetworkPolicyV1>,
-        template: Option<&NetworkPolicyV1>,
-    ) -> Result<Option<NetworkPolicyV1>, crate::controllers::ControllerError> {
-        if self.0.is_empty() {
-            return Ok(policy);
+fn rejected(error: EgressProfileSelectionError) -> EgressProfileSelectionError {
+    match error {
+        EgressProfileSelectionError::InvalidRequest => invalid_request(),
+        EgressProfileSelectionError::Unconfigured(name) => {
+            // Unknown names are untrusted and unbounded; do not use them as metric tags.
+            tracing::warn!("unconfigured egress profile requested");
+            egress_profile("unknown", EgressProfileOutcome::Unconfigured);
+            EgressProfileSelectionError::Unconfigured(name)
         }
-        // An explicit tenant replacement takes precedence over the template base.
-        let base = policy.as_ref().or(template).ok_or_else(|| {
-            crate::controllers::ControllerError::bad_request(
-                "cannot inherit network policy: sandbox has no template policy",
-            )
-        })?;
-        Ok(Some(self.compose(base)))
+        EgressProfileSelectionError::ForkRemoval => {
+            tracing::warn!("fork requested an egress profile removal");
+            egress_profile("unknown", EgressProfileOutcome::InvalidRequest);
+            EgressProfileSelectionError::ForkRemoval
+        }
     }
 }
 
@@ -348,14 +146,9 @@ pub(crate) async fn load(
             )
         })?
         .ok_or_else(|| ControllerError::not_found("sandbox egress profiles not found"))?;
-    let names = value
-        .into_iter()
-        .map(ProfileName::try_from)
-        .collect::<Result<_, _>>()
-        .map_err(|error| {
-            ControllerError::internal(format!("invalid persisted egress profiles: {error}"))
-        })?;
-    Ok(EgressProfileSelection { names })
+    EgressProfileSelection::from_persisted(value).map_err(|error| {
+        ControllerError::internal(format!("invalid persisted egress profiles: {error}"))
+    })
 }
 
 /// The request's selection header. Outer `None`: a non-federated request,
