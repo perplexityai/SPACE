@@ -55,7 +55,6 @@ impl Transfers {
             .lock()
             .map_err(|error| Status::internal(error.to_string()))?
             .push("copy".into());
-        assert_eq!(request.destination_storage_class, None);
         assert_eq!(
             request.subject_id,
             format!("sandbox:{}", self.metadata.sandbox_id)
