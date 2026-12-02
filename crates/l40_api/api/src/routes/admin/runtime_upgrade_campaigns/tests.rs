@@ -915,3 +915,199 @@ fn a_template_campaign_reports_its_workers_hold_after_the_substrates() {
     }
     assert!(NODES_DONT_READ_TWINS.detail.contains("reads_twin_metadata"));
 }
+
+/// On a Kubernetes deployment that boots template twins, `GET` on both the
+/// campaign list and single-campaign endpoints ignores worker rows absent from
+/// the node reflector and confirmed `404 NotFound` by `GET /api/v1/nodes/{name}`,
+/// while failing closed when a reflector-absent `Node` still exists or zero
+/// live workers remain.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn kubernetes_campaigns_ignore_confirmed_gone_workers_and_fail_closed() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{Request, Response};
+    use k8s_openapi::api::core::v1::Node;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use kube::client::{Body, ClientBuilder};
+    use pplx_space_accounts::NodeId;
+    use pplx_space_node_model::NodeRole;
+    use pplx_space_node_registration_store::{
+        K8sNodeRegistration, orphaned_nodes::delete_if_orphan, register_k8s_node,
+    };
+    use pplx_space_node_status_store::{
+        EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+    };
+
+    use crate::controllers::sandbox::SandboxController;
+    use crate::controllers::substrate::Substrate;
+    use crate::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    use crate::controllers::substrate::kubernetes::tests::substrate_with_store_client_pods_and_nodes;
+
+    let absent_exists = Arc::new(AtomicBool::new(true));
+    let requested_nodes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let service_exists = Arc::clone(&absent_exists);
+    let service_calls = Arc::clone(&requested_nodes);
+    let client = ClientBuilder::new(
+        tower::service_fn(move |req: Request<Body>| {
+            let exists = service_exists.load(Ordering::Relaxed);
+            let service_calls = Arc::clone(&service_calls);
+            async move {
+                let name = req
+                    .uri()
+                    .path()
+                    .strip_prefix("/api/v1/nodes/")
+                    .expect("only direct Node GETs hit the API server")
+                    .to_owned();
+                service_calls.lock().expect("calls").push(name.clone());
+                let (status, payload) = if exists {
+                    (
+                        StatusCode::OK,
+                        json!({"kind": "Node", "apiVersion": "v1", "metadata": {"name": name}}),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}),
+                    )
+                };
+                Ok::<_, tower::BoxError>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload)?))?,
+                )
+            }
+        }),
+        "space",
+    )
+    .build();
+
+    let live_node_obj = Node {
+        metadata: ObjectMeta {
+            name: Some("node-live".to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let Some(h) = admin_router_harness_with(|state| {
+        let mut kubernetes = substrate_with_store_client_pods_and_nodes(
+            state.pool.clone(),
+            client,
+            Vec::new(),
+            vec![live_node_obj],
+        );
+        kubernetes.k8s.environment_placement = EnvironmentPlacementGate::On;
+        state.sandbox_controller = SandboxController::new(Substrate::from_kubernetes(kubernetes));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let campaign = insert_campaign(
+        &h.db.pool,
+        CampaignSeed {
+            from: environment(1),
+            to: environment(2),
+            kind: CampaignKind::Templates,
+            phase: CampaignPhase::Rolling,
+            ..CampaignSeed::default()
+        },
+    )
+    .await?;
+
+    let live_worker = NodeId::new();
+    let gone_worker = NodeId::new();
+    let mut tx = h.db.pool.begin().await?;
+    for (worker, name, uid, address) in [
+        (live_worker, "node-live", "uid-live", "10.0.0.1"),
+        (gone_worker, "node-gone", "uid-gone", "10.0.0.2"),
+    ] {
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id: worker,
+                name,
+                uid,
+                role: NodeRole::Worker,
+                address: Some(address),
+                state: "ready",
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let usable = [environment(1).to_string(), environment(2).to_string()];
+    let node_ctl = json!({"reachable": true, "reads_twin_metadata": true});
+    upsert_from_publish(
+        &h.db.pool,
+        &NodeStatusPublication {
+            node_id: live_worker,
+            reported_window_secs: Some(60.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: Some(&node_ctl),
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: Some("complete"),
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Record {
+                usable: &usable,
+                known: &usable,
+            },
+        },
+    )
+    .await?;
+
+    let check_held = || async {
+        let (list_status, list_body) = h
+            .as_operator(Method::GET, "/runtime-upgrade-campaigns", &[], None)
+            .await;
+        assert_eq!(list_status, StatusCode::OK);
+        let (get_status, get_body) = h
+            .as_operator(
+                Method::GET,
+                &format!("/runtime-upgrade-campaigns/{campaign}"),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(list_body["campaigns"][0]["held"], get_body["held"]);
+        get_body["held"]["reason"].as_str().map(str::to_owned)
+    };
+
+    // Reflector-absent node that still exists holds.
+    assert_eq!(check_held().await.as_deref(), Some("nodes_dont_read_twins"));
+
+    // Confirmed 404 NotFound on node-gone leaves both endpoints unheld and
+    // probes only the reflector-absent name.
+    requested_nodes.lock().expect("calls").clear();
+    absent_exists.store(false, Ordering::Relaxed);
+    assert_eq!(check_held().await, None);
+    assert_eq!(
+        *requested_nodes.lock().expect("calls"),
+        vec!["node-gone".to_owned(), "node-gone".to_owned()]
+    );
+
+    // If only confirmed-gone workers remain (0 live workers), the campaign still holds.
+    if !delete_if_orphan(&h.db.pool, live_worker, Some("uid-live")).await? {
+        return Err("live_worker was not deleted".into());
+    }
+    assert_eq!(check_held().await.as_deref(), Some("nodes_dont_read_twins"));
+    Ok(())
+}

@@ -1021,6 +1021,7 @@ pub struct SandboxController {
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
     substrate: Substrate,
+    twin_worker_reader: super::substrate::TwinWorkerReader,
     feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     cluster_admission: Option<std::sync::Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
     route_ed25519_authority:
@@ -1064,6 +1065,7 @@ impl SandboxController {
     }
 
     pub fn new(substrate: Substrate) -> Self {
+        let twin_worker_reader = substrate.twin_worker_reader();
         Self {
             egress_profiles: Default::default(),
             fork_egress_profile_additions: false,
@@ -1071,6 +1073,7 @@ impl SandboxController {
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,
             substrate,
+            twin_worker_reader,
             feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
             cluster_admission: None,
             route_ed25519_authority: None,
@@ -1082,18 +1085,9 @@ impl SandboxController {
         substrate: Substrate,
         cluster_admission: crate::cluster_admission::ClusterSandboxAdmission,
     ) -> Self {
-        Self {
-            egress_profiles: Default::default(),
-            fork_egress_profile_additions: false,
-            tls_interception_exemptions: None,
-            federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
-                .grant_audience,
-            substrate,
-            feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
-            cluster_admission: Some(std::sync::Arc::new(cluster_admission)),
-            route_ed25519_authority: None,
-            list_page_max_bytes: list_page::MAX_SANDBOX_LIST_PAGE_BYTES,
-        }
+        let mut controller = Self::new(substrate);
+        controller.cluster_admission = Some(std::sync::Arc::new(cluster_admission));
+        controller
     }
 
     pub fn with_feature_flags(
@@ -1130,6 +1124,18 @@ impl SandboxController {
     /// [`super::substrate::Substrate::boots_template_twins`].
     pub fn boots_template_twins(&self) -> bool {
         self.substrate.boots_template_twins()
+    }
+
+    /// Which of this substrate's workers hold template campaigns from creating
+    /// twins ([`super::substrate::TwinWorkerReader::read`]).
+    pub async fn workers_not_reading_twins(
+        &self,
+        pool: &PgPool,
+    ) -> Result<
+        pplx_space_runtime_upgrade_campaign_store::TwinReaders,
+        pplx_space_postgres_pool::DbError,
+    > {
+        self.twin_worker_reader.read(pool).await
     }
 
     /// Whether the substrate accepts a create pinned to a node pool (see

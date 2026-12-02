@@ -109,7 +109,10 @@ pub use items::{
 pub use phase::{complete_if_drained, pause_if_over_budget};
 pub use pplx_space_rollout_queue::{MAX_LEASE, clamp_lease};
 pub use sandboxes::{SandboxCandidate, SubjectSandbox, sandbox_candidates, subject_sandbox};
-pub use twin_readers::{HOLDING_SAMPLE, TwinReaders, workers_not_reading_twins};
+pub use twin_readers::{
+    HOLDING_SAMPLE, KubernetesWorkerPresence, TwinReaders, WorkerTwinStatus, worker_twin_statuses,
+    workers_not_reading_twins,
+};
 
 #[cfg(test)]
 mod tests;

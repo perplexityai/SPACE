@@ -138,15 +138,16 @@ const TWINS_NOT_BOOTED: HeldResponse = HeldResponse {
 };
 
 /// The `nodes_dont_read_twins` hold: a template campaign makes no twin until
-/// every worker of the substrate reports that its template-manager reads a
+/// every live worker of the substrate reports that its template-manager reads a
 /// twin's own metadata
-/// (`pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins`).
+/// (`crate::controllers::substrate::TwinWorkerReader`).
 const NODES_DONT_READ_TWINS: HeldResponse = HeldResponse {
     reason: "nodes_dont_read_twins",
-    detail: "a worker of this deployment's substrate doesn't report that its template-manager \
+    detail: "a live worker of this deployment's substrate doesn't report that its template-manager \
              reads a template twin's own metadata.json (node-ctl's reads_twin_metadata), or its \
-             node status isn't current, or no worker is registered; the cluster controller's \
-             log names up to five of the holding workers",
+             node status isn't current, or its Kubernetes Node presence can't be verified, or no \
+             live worker is registered; the cluster controller's log names up to five of the \
+             holding workers",
 };
 
 /// Whether the substrate's workers hold template campaigns
@@ -164,7 +165,9 @@ async fn workers_hold_templates<'a>(
     {
         return Ok(false);
     }
-    store::workers_not_reading_twins(&state.pool, state.sandbox_controller.managed_by())
+    state
+        .sandbox_controller
+        .workers_not_reading_twins(&state.pool)
         .await
         .map(|readers| readers.holds())
         .map_err(|error| Box::new(super::support::read_db_error(error)))

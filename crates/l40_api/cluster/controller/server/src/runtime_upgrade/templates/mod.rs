@@ -11,9 +11,9 @@
 //! (`pplx_space_template_release_store::resolved_release_sql`). A node pulls
 //! the twin's document through template-manager, and the plan holds a
 //! campaign (`nodes_dont_read_twins`), and a twin's commit releases its item,
-//! until every worker of the substrate reports, through node-ctl's
+//! until every live worker of the substrate reports, through node-ctl's
 //! `reads_twin_metadata`, that its template-manager does
-//! (`pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins`).
+//! (`pplx_space_api::controllers::substrate::TwinWorkerReader`).
 //! node-ctl reports what template-manager's `GetCapabilities` answers.
 //!
 //! A campaign scans only while its target is the cluster default, so creates
@@ -31,6 +31,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pplx_space_api::controllers::substrate::TwinWorkerReader;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_partition};
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
@@ -67,9 +68,9 @@ pub struct TemplateDriver {
     /// complete without moving anything, and the policy's "templates moved
     /// before a block" check would pass on it.
     boots_twins: bool,
-    /// The substrate's `nodes.managed_by`: the workers whose template-manager
-    /// must read a twin's metadata before a campaign makes twins.
-    managed_by: &'static str,
+    /// Reads the substrate's workers whose template-manager must read a twin's
+    /// metadata before a campaign makes twins.
+    workers: TwinWorkerReader,
 }
 
 /// The compiled environments a twin can be bound to.
@@ -110,12 +111,12 @@ impl TemplateDriver {
     /// ([`Self::boots_twins`](TemplateDriver)); without it every campaign is
     /// held. `origins` is which storage locations the driver uses
     /// ([`TemplateStorageOrigins::client`]).
-    /// `managed_by` is the substrate's (`SubstrateAdapter::managed_by`).
+    /// `workers` reads the substrate's workers (`Substrate::twin_worker_reader`).
     pub fn new(
         pool: PgPool,
         credentials_pool: PgPool,
         boots_twins: bool,
-        managed_by: &'static str,
+        workers: TwinWorkerReader,
         origins: TemplateStorageOrigins,
     ) -> Self {
         Self {
@@ -124,7 +125,7 @@ impl TemplateDriver {
             objects: Arc::new(origins.client()),
             catalog: Catalog::Compiled,
             boots_twins,
-            managed_by,
+            workers,
         }
     }
 
@@ -140,8 +141,14 @@ impl TemplateDriver {
             objects,
             catalog: Catalog::Fixed(catalog),
             boots_twins: true,
-            managed_by: "k8s",
+            workers: TwinWorkerReader::unfiltered("k8s"),
         }
+    }
+
+    #[cfg(test)]
+    fn with_workers(mut self, workers: TwinWorkerReader) -> Self {
+        self.workers = workers;
+        self
     }
 }
 
@@ -253,16 +260,14 @@ impl CampaignDriver for TemplateDriver {
         // worker such a create can land on must read a twin's own metadata
         // first. Merged isn't deployed: a fleet mid-rollout keeps nodes that
         // don't, and a stale snapshot may hide one.
-        let readers = pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins(
-            &self.pool,
-            self.managed_by,
-        )
-        .await
-        .map_err(|error| format!("reading which workers read twin metadata: {error}"))?;
+        let readers = self
+            .workers
+            .read(&self.pool)
+            .await
+            .map_err(|error| format!("reading which workers read twin metadata: {error}"))?;
         if readers.holds() {
             // The campaign read reports this hold but not which workers hold
-            // it, so name them here: a row whose node went away without a
-            // drain holds every template campaign until it's deleted.
+            // it, so name up to five of them here for operators.
             tracing::info!(
                 campaign_id = %campaign.id,
                 workers = readers.workers,
@@ -537,6 +542,11 @@ impl TemplateDriver {
             // have said had the write gone through.
             Err(error) => return Err(self.released_if_default_moved(campaign, error).await),
         };
+        // Pre-probe any reflector-absent Kubernetes workers before opening the
+        // commit transaction so no API-server I/O runs under the policy lock.
+        let prepared_workers = self.workers.prepare(&self.pool).await.map_err(|error| {
+            MoveError::database("reading which workers read twin metadata", error)
+        })?;
         // The twin wins resolution as soon as it commits, so its manual pools
         // commit with it.
         let mut tx = Db::from(self.pool.clone())
@@ -564,12 +574,12 @@ impl TemplateDriver {
         // plan then holds. That narrows the window rather than closing it: it
         // sees only what committed before this statement, and takes no lock
         // on the nodes or their status.
-        let readers = pplx_space_runtime_upgrade_campaign_store::workers_not_reading_twins(
-            &mut tx,
-            self.managed_by,
-        )
-        .await
-        .map_err(|error| MoveError::database("reading which workers read twin metadata", error))?;
+        let readers = prepared_workers
+            .read_in_tx(&mut tx)
+            .await
+            .map_err(|error| {
+                MoveError::database("reading which workers read twin metadata", error)
+            })?;
         if readers.holds() {
             return Err(MoveError::Released(format!(
                 "{} of {} worker(s) don't report reading twin metadata at the twin's commit, \

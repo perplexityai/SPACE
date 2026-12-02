@@ -117,3 +117,129 @@ async fn every_worker_holds_until_it_reads_twins() -> TestResult {
     }
     Ok(())
 }
+
+/// [`worker_twin_statuses`] pairs each non-deleted worker row with its
+/// `node_k8s.k8s_node_name` in ascending id order, and
+/// [`TwinReaders::from_kubernetes_workers`] drops only confirmed-gone workers
+/// while failing closed on unknown presence or zero remaining live workers.
+#[tokio::test(flavor = "current_thread")]
+async fn kubernetes_worker_statuses_drop_confirmed_gone_and_fail_closed() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let target = environment(1);
+    let fresh = SnapshotSeed::default();
+
+    let live_reader = NodeId::from_uuid(uuid::Uuid::from_u128(1));
+    let gone_stale = NodeId::from_uuid(uuid::Uuid::from_u128(2));
+    let missing_k8s = NodeId::from_uuid(uuid::Uuid::from_u128(3));
+    let live_holder = NodeId::from_uuid(uuid::Uuid::from_u128(4));
+    for worker in [live_holder, missing_k8s, gone_stale, live_reader] {
+        insert_ready_worker_node(&db.pool, worker).await?;
+    }
+    for (worker, name, uid) in [
+        (live_reader, "node-live-reader", Some("uid-live-reader")),
+        (gone_stale, "node-gone-stale", Some("uid-gone-stale")),
+        (live_holder, "node-live-holder", None),
+    ] {
+        sqlx::query(sql!(
+            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
+        ))
+        .bind(worker)
+        .bind(name)
+        .bind(uid)
+        .execute(&db.pool)
+        .await?;
+    }
+    snapshot(&db.pool, live_reader, fresh, &[target], Some(READS)).await?;
+    snapshot(&db.pool, missing_k8s, fresh, &[target], Some(READS)).await?;
+    snapshot(&db.pool, live_holder, fresh, &[target], Some(PREDATES)).await?;
+
+    let statuses = worker_twin_statuses(&db.pool, "k8s").await?;
+    assert_eq!(
+        statuses,
+        vec![
+            WorkerTwinStatus {
+                id: live_reader.as_uuid(),
+                k8s_node_name: Some("node-live-reader".to_owned()),
+                k8s_node_uid: Some("uid-live-reader".to_owned()),
+                reads_twins: true,
+            },
+            WorkerTwinStatus {
+                id: gone_stale.as_uuid(),
+                k8s_node_name: Some("node-gone-stale".to_owned()),
+                k8s_node_uid: Some("uid-gone-stale".to_owned()),
+                reads_twins: false,
+            },
+            WorkerTwinStatus {
+                id: missing_k8s.as_uuid(),
+                k8s_node_name: None,
+                k8s_node_uid: None,
+                reads_twins: true,
+            },
+            WorkerTwinStatus {
+                id: live_holder.as_uuid(),
+                k8s_node_name: Some("node-live-holder".to_owned()),
+                k8s_node_uid: None,
+                reads_twins: false,
+            },
+        ],
+    );
+
+    // Confirmed-gone rows drop out of workers, holding, and sample.
+    let reduced = TwinReaders::from_kubernetes_workers([
+        (statuses[0].clone(), KubernetesWorkerPresence::Live),
+        (statuses[1].clone(), KubernetesWorkerPresence::ConfirmedGone),
+    ]);
+    assert_eq!(
+        reduced,
+        TwinReaders {
+            workers: 1,
+            holding: 0,
+            sample: Vec::new(),
+        },
+    );
+    assert!(!reduced.holds());
+
+    // Zero remaining live workers still holds.
+    let all_gone = TwinReaders::from_kubernetes_workers([(
+        statuses[1].clone(),
+        KubernetesWorkerPresence::ConfirmedGone,
+    )]);
+    assert_eq!((all_gone.workers, all_gone.holding), (0, 0));
+    assert!(all_gone.holds());
+
+    // Unknown presence holds even when reads_twins = true, and sample caps at
+    // HOLDING_SAMPLE in ascending id order.
+    let mut mixed = vec![
+        (statuses[0].clone(), KubernetesWorkerPresence::Live),
+        (statuses[1].clone(), KubernetesWorkerPresence::ConfirmedGone),
+        (statuses[2].clone(), KubernetesWorkerPresence::Unknown),
+        (statuses[3].clone(), KubernetesWorkerPresence::Live),
+    ];
+    for extra in 5..=9u128 {
+        mixed.push((
+            WorkerTwinStatus {
+                id: uuid::Uuid::from_u128(extra),
+                k8s_node_name: Some(format!("node-extra-{extra}")),
+                k8s_node_uid: Some(format!("uid-extra-{extra}")),
+                reads_twins: true,
+            },
+            KubernetesWorkerPresence::Unknown,
+        ));
+    }
+    let held = TwinReaders::from_kubernetes_workers(mixed);
+    assert!(held.holds());
+    assert_eq!((held.workers, held.holding), (8, 7));
+    assert_eq!(
+        held.sample,
+        vec![
+            missing_k8s.as_uuid(),
+            live_holder.as_uuid(),
+            uuid::Uuid::from_u128(5),
+            uuid::Uuid::from_u128(6),
+            uuid::Uuid::from_u128(7),
+        ],
+    );
+    Ok(())
+}

@@ -69,6 +69,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pplx_space_api::controllers::substrate::TwinWorkerReader;
 use pplx_space_artifact_model::{TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV, TrustedStorageBuckets};
 use pplx_space_env_vars::Environment;
 use pplx_space_postgres_pool::Db;
@@ -300,20 +301,21 @@ impl Drivers {
 /// them reads nothing: a disabled loop never asks them anything.
 /// `boots_twins` is whether this cluster's pods boot the environment a
 /// template twin is bound to; without it template campaigns are held.
-/// `managed_by` is the substrate's nodes' `managed_by`. `origins` is which
-/// storage locations the template driver uses ([`template_storage_origins`]).
+/// `workers` reads the substrate's workers (`Substrate::twin_worker_reader`).
+/// `origins` is which storage locations the template driver uses
+/// ([`template_storage_origins`]).
 pub fn cluster_drivers(
     pool: PgPool,
     credentials_pool: PgPool,
     boots_twins: bool,
-    managed_by: &'static str,
+    workers: TwinWorkerReader,
     origins: TemplateStorageOrigins,
 ) -> Drivers {
     Drivers::default().with(templates::TemplateDriver::new(
         pool,
         credentials_pool,
         boots_twins,
-        managed_by,
+        workers,
         origins,
     ))
 }

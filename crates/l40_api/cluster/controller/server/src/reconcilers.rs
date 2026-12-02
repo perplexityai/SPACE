@@ -502,9 +502,7 @@ pub async fn run_reconcilers(
                     // environment, with the placement gate on, does a create
                     // resolved to a template twin boot the twin's.
                     substrate.boots_template_twins(),
-                    pplx_space_api::controllers::substrate::SubstrateAdapter::managed_by(
-                        substrate.as_ref(),
-                    ),
+                    substrate.twin_worker_reader(),
                     origins,
                 ),
                 shutdown_token.child_token(),
