@@ -4,6 +4,38 @@ use rstest::{fixture, rstest};
 
 use super::*;
 
+/// The Kubernetes Node UID [`register_k8s_builder`] registers `node_id` under.
+fn k8s_builder_uid(node_id: NodeId) -> String {
+    format!("{node_id}-uid")
+}
+
+/// Register `node_id` as a ready Kubernetes builder at `address`, as the
+/// node sync does: Node `builder-{node_id}`, UID [`k8s_builder_uid`].
+async fn register_k8s_builder(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    address: &str,
+) -> TestDbResult<()> {
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &format!("builder-{node_id}"),
+            uid: &k8s_builder_uid(node_id),
+            role: pplx_space_node_model::NodeRole::Builder,
+            address: Some(address),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 const TEST_ORG: OrgId = OrgId::from_uuid(uuid::Uuid::from_u128(1));
 
 struct StoreFixture {
@@ -18,12 +50,7 @@ async fn store_fixture() -> TestDbResult<StoreFixture> {
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     let builder_nodes = [NodeId::new(), NodeId::new()];
     for (index, node_id) in builder_nodes.iter().enumerate() {
-        crate::test_support::register_k8s_builder(
-            &db.pool,
-            *node_id,
-            &format!("10.0.0.{}", index + 1),
-        )
-        .await?;
+        register_k8s_builder(&db.pool, *node_id, &format!("10.0.0.{}", index + 1)).await?;
     }
     Ok(StoreFixture {
         store,
@@ -35,9 +62,9 @@ async fn store_fixture() -> TestDbResult<StoreFixture> {
 /// Register `name` as a generic template owned by `TEST_ORG`, with the
 /// default network policy.
 async fn insert_owned_template(pool: &sqlx::PgPool, name: &TemplateName) -> TestDbResult<()> {
-    pplx_space_template_store::templates::insert_if_absent(
+    crate::templates::insert_if_absent(
         pool,
-        pplx_space_template_store::templates::NewTemplate {
+        crate::templates::NewTemplate {
             id: pplx_space_template_model::TemplateId::new(),
             name: name.as_str(),
             description: None,
@@ -190,9 +217,7 @@ async fn deleting_builder_node_keeps_job_for_unpinned_fallback(
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
         &fixture.db.pool,
         fixture.builder_nodes[0],
-        Some(&crate::test_support::k8s_builder_uid(
-            fixture.builder_nodes[0],
-        )),
+        Some(&k8s_builder_uid(fixture.builder_nodes[0])),
     )
     .await?
     {
@@ -476,7 +501,7 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
     let pool = &fixture.db.pool;
     let seed = TemplateName::parse("seed").unwrap();
     let stale = pplx_space_accounts::SystemPublicationGrantId::new();
-    pplx_space_template_store::publication_grants::insert_system(pool, stale, &seed).await?;
+    crate::publication_grants::insert_system(pool, stale, &seed).await?;
     // Backdated past the longest validity: only time passing ages a grant.
     sqlx::query(sql!(
         "UPDATE template_system_publication_grants
@@ -525,8 +550,7 @@ async fn tenant_publication_grants_are_per_submission_and_pinned_to_their_builde
     let name = template_name();
     // `TEST_ORG` is the database's seeded org.
     let stale = pplx_space_accounts::TenantPublicationGrantId::new();
-    pplx_space_template_store::publication_grants::insert_tenant(pool, stale, &name, TEST_ORG)
-        .await?;
+    crate::publication_grants::insert_tenant(pool, stale, &name, TEST_ORG).await?;
     // Backdated past the longest validity: only time passing ages a grant.
     sqlx::query(sql!(
         "UPDATE template_tenant_publication_grants
