@@ -63,7 +63,8 @@ reviews:
           - "ui/**/*credential*"
           - "ui/**/*credential*/**"
       # A person approves what a revert cannot take back, and what decides
-      # how changes get approved: CodeRabbit's configuration, the workflows,
+      # how changes get approved: CodeRabbit's configuration, the workflows
+      # that hold credentials, gate merges, or dismiss stale approvals,
       # commands that run on developers' machines, external code, applied
       # migrations and deployed contracts, security boundaries, and
       # infrastructure. Everything else is approved on its rating; the
@@ -78,8 +79,30 @@ reviews:
           - "coderabbit.yml"
           - ".coderabbit.config.ts"
           # Workflows hold CI's secrets and permissions, the required checks,
-          # and the workflow that dismisses CodeRabbit's stale approvals.
+          # and the workflow that dismisses CodeRabbit's stale approvals, and
+          # .github/ holds files GitHub and CodeRabbit read as security policy
+          # or review guidance. The workflows excluded below hold no secrets
+          # and grant no write access of their own, so they are approved on
+          # their rating, with the pull request template. Kind CI still runs
+          # with Main CI's package write access when Main CI calls it. The
+          # "Workflow privileges need a person" check fails a change that
+          # could give a workflow more access, and a new workflow stays with a
+          # person until it is excluded here.
           - ".github/**"
+          - "!.github/workflows/pull-ci.yml"
+          - "!.github/workflows/kind-ci.yml"
+          - "!.github/workflows/kind-direct-ci.yml"
+          - "!.github/workflows/kind-release-ci.yml"
+          - "!.github/workflows/common-ci.yml"
+          - "!.github/workflows/rust-static-ci.yml"
+          - "!.github/workflows/quarantine-ci.yml"
+          - "!.github/workflows/dhcp-fuzz-ci.yml"
+          - "!.github/workflows/oss-registry.yml"
+          - "!.github/pull_request_template.md"
+          # Composite actions run inside the jobs that use them, with those
+          # jobs' tokens, wherever they live.
+          - "**/action.yml"
+          - "**/action.yaml"
           # What workflows run with publishing, deployment, or notification
           # credentials, so a defect is published or applied before a revert:
           # the scripts that publish the CI image, mirrored images, bundles
@@ -167,6 +190,24 @@ reviews:
           - "infra/space/packer/**"
           - "LICENSE"
           - "SECURITY.md"
+          # The READMEs and guides in the directories above are documentation,
+          # approved on their rating. They are named one by one: Helm renders
+          # every file in a chart's templates/, whatever its extension.
+          # SECURITY.md (where vulnerability reports go), docs/versioning.md
+          # (the compatibility promise the rating reads), and the command and
+          # agent files under agent plugin and skill directories stay with a
+          # person.
+          - "!infra/space/aws/eks/modules/credential_manager_iam/README.md"
+          - "!infra/space/aws/eks/modules/rollout-mng/README.md"
+          - "!infra/space/aws/modules/ecr-repositories/README.md"
+          - "!infra/space/aws/oss-registry/README.md"
+          - "!infra/space/aws/reference/README.md"
+          - "!infra/space/cluster/README.md"
+          - "!infra/space/observability/README.md"
+          - "!infra/space/observability/charts/space-observability/README.md"
+          - "!infra/space/observability/shared-cluster-readiness.md"
+          - "!infra/space/packer/README.md"
+          - "!proto/credential/provider/v2/README.md"
 
   merge_risk_instructions: |
     Minimal:
@@ -591,6 +632,59 @@ reviews:
           version changes, and images built from this repository pass. Pass
           otherwise. When failing, list each item with its file and line.
 
+      - name: Workflow privileges need a person
+        mode: error
+        instructions: |
+          Workflow tokens are read-only unless a workflow or job grants more,
+          but a reusable workflow (`on: workflow_call`) runs with its
+          caller's grant: Kind CI has package write access when Main CI calls
+          it. Actions must be pinned to a full commit SHA. Fail if the diff,
+          in a file under .github/ or any action.yml or action.yaml:
+          - adds or changes a trigger other than `push`, `pull_request`,
+            `merge_group`, `schedule`, `workflow_dispatch`, and
+            `workflow_call`. The others (`pull_request_target`,
+            `workflow_run`, `status`, `check_run`, issue and comment events,
+            `repository_dispatch`, and so on) can start a run of the default
+            branch's code, with its secrets and caches, from an event someone
+            outside the maintainers causes. Changes to those six triggers and
+            their filters pass;
+          - widens what a job's token can do: a `permissions` entry that
+            grants `write` (`id-token: write` included) or `write-all`, or a
+            removed or loosened `permissions` block or entry, or a new job
+            without its own read-only `permissions` block in a reusable
+            workflow or in a workflow whose top-level grant writes, since a
+            job without one inherits the workflow's or its caller's grant.
+            Narrower and read-only changes pass;
+          - adds `secrets` (including `secrets: inherit`), a
+            `${{ secrets.* }}` use, or an `environment`, or passes
+            `GITHUB_TOKEN` or `github.token` to a step that did not receive
+            it;
+          - adds a `uses:` reference to an action or reusable workflow outside
+            this repository that the base does not already use at the same
+            pinned SHA, or to a local action outside .github/actions/. Another
+            step using an action the base already pins at that SHA passes;
+          - changes what a step publishes, pushes, deletes, or prunes in a
+            package, container image, registry cache, or release: which ones,
+            where, with which credentials, or the `if:` condition it runs
+            under. Its timeout and name pass, and a new or changed trigger is
+            judged by the first bullet alone. Workflow artifacts and
+            actions/cache entries pass too,
+            unless a job that holds a write token or has logged in to a
+            registry or cloud uploads or caches a path that can hold
+            credentials (a Docker or registry configuration, a home
+            directory, `include-hidden-files: true`);
+          - changes a `concurrency` group so that it can match another
+            workflow's group;
+          - changes which jobs a `space-pull-ci` gate waits on or how it
+            decides, a condition that lets a job the gate needs skip its
+            checks, or the steps that record or look up Pull CI's pass record
+            (`ci/scripts/pull-ci-reuse.py`);
+          - adds or renames a job, or its `name:`, so that it reports a check
+            the branch rules require (`space-pull-ci` or `license/cla`) from
+            a workflow or job that did not report it before.
+          Pass everything else, and any pull request that changes none of
+          these files. When failing, list each item with its file and line.
+
       - name: Public-safe content
         mode: error
         instructions: |
@@ -635,7 +729,8 @@ reviews:
     squawk:
       enabled: false
     # The repository has no buf configuration, and a person approves every
-    # proto/ change. The proto/ path instruction covers wire compatibility.
+    # .proto change (only the README under proto/ is approved on its
+    # rating). The proto/ path instruction covers wire compatibility.
     buf:
       enabled: false
     # cargo-deny checks Rust advisories in CI, Dependabot alerts cover the
