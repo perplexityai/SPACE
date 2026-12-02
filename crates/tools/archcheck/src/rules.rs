@@ -4,11 +4,13 @@ mod crate_names;
 mod layers;
 mod pattern_ratchet;
 mod ratchet;
+mod test_features;
 
 pub(crate) use crate_names::CrateNames;
 pub(crate) use layers::Layers;
 pub(crate) use pattern_ratchet::PatternRatchet;
 pub(crate) use ratchet::CountRule;
+pub(crate) use test_features::TestFeatures;
 
 use crate::{baseline::Baseline, config::RulesConfig, context::Context, finding::Finding};
 
@@ -93,5 +95,6 @@ pub fn registered() -> Vec<Box<dyn Rule>> {
         Box::new(PatternRatchet),
         Box::new(CrateNames),
         Box::new(Layers),
+        Box::new(TestFeatures),
     ]
 }

@@ -18,6 +18,21 @@ fn repository_config_and_baseline_pass_every_required_rule() {
     assert!(required.is_empty(), "{required:#?}");
 }
 
+/// `test_features` checks nothing without its table, so this repository
+/// keeps it, required.
+#[test]
+fn repository_forbids_test_features_on_normal_edges() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let ctx = Context::load(&root).unwrap();
+    let config = ctx
+        .config
+        .rules
+        .test_features
+        .as_ref()
+        .expect("ARCHITECTURE.toml has no [rules.test_features] table");
+    assert!(config.normal_edges.mode.is_required());
+}
+
 #[test]
 fn node_manager_commands_reject_direct_spawns_without_restricting_other_services() {
     use pplx_space_archcheck::context::ProductionFile;

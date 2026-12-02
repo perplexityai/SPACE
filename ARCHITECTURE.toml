@@ -1027,3 +1027,18 @@ mode = "required"
 
 [rules.layers.unowned.stale_entries]
 mode = "required"
+
+# Most release image builds run from the workspace root without `-p`,
+# which selects every member, and Cargo unifies a crate's features across
+# the members a build selects: a test-only feature that one member enables
+# on a normal dependency of a workspace crate is built into every binary
+# those builds link with that crate, and one on a build dependency into the
+# copy build scripts use. A feature is test-only when its name starts with
+# `test-`. Only a [dev-dependencies] edge may enable these.
+# A crate's own feature that forwards one, such as
+# `test-hooks = ["pplx-space-test-hooks/test-hooks"]`, is not an edge and is
+# not checked. ci/scripts/check-release-build-features.sh checks the
+# features the release builds resolve. See crates/tools/archcheck/README.md
+# (Test features).
+[rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
+mode = "required"

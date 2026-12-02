@@ -12046,3 +12046,307 @@ fn layers_state_policy_changed_and_exit_codes() {
         found.stderr
     );
 }
+
+/// [`CRATE_NAMES`], followed by `[rules.test_features]` with
+/// `normal_edges` in `mode`.
+fn test_features_config(mode: &str) -> String {
+    format!("{CRATE_NAMES}[rules.test_features.normal_edges]\nmode = \"{mode}\"\n")
+}
+
+/// A workspace of members `a` and `b`, where `b` has the test-only features
+/// and `fixture` and `testing` features that are not, `a`'s manifest is
+/// [`package`]`("a")` followed by `a_tables`, and `files` are written over
+/// that.
+fn test_features_workspace(a_tables: &str, files: &[(&str, String)]) -> TempDir {
+    let b = format!(
+        "{}[features]\ntest-support = []\ntest-hooks = []\ntest-capture = []\ntest-util = []\n\
+         fixture = []\ntesting = []\n",
+        package("b")
+    );
+    let mut all = vec![
+        ("ARCHITECTURE.toml", test_features_config("required")),
+        ("crates/a/Cargo.toml", format!("{}{a_tables}", package("a"))),
+        ("crates/b/Cargo.toml", b),
+    ];
+    all.extend(files.iter().cloned());
+    workspace(&all)
+}
+
+/// `(code, message, location)` of each `test_features` finding.
+fn test_features_findings(ctx: &Context) -> Vec<(String, String, String)> {
+    check(ctx)
+        .into_iter()
+        .filter(|finding| finding.rule == "test_features")
+        .map(|finding| {
+            let at = format!("{}:{}", finding.location.path, finding.location.line);
+            (finding.code(), finding.message(), at)
+        })
+        .collect()
+}
+
+/// One fixture that passes and one that fails for each kind of edge: a
+/// normal or build dependency on a workspace crate, in `[dependencies]`,
+/// `[build-dependencies]` or a target's table, may not enable a test-only
+/// feature; a dev-dependency may, and so may a crate's own feature that
+/// forwards one, or an edge to a package outside the workspace.
+#[test]
+fn test_features_normal_edges() {
+    const A: &str = "crates/a/Cargo.toml";
+    let edge = |table: &str, features: &str| {
+        format!("[{table}]\nb = {{ path = \"../b\", features = [{features}] }}\n")
+    };
+    let fails = |declared: &str, features: &str, reaches: &str| {
+        format!(
+            "{A}: a enables {features} of b, a workspace crate, on {declared}, but only \
+             [dev-dependencies] may enable a test-only feature: a build from the workspace root, \
+             as the release images run, can build it into {reaches}. Remove it from this entry, or \
+             from the [workspace.dependencies] entry this one inherits it from, and enable it on \
+             a [dev-dependencies] entry for b. If this crate's own test-only code needs it, gate \
+             that code behind a feature of this crate that forwards it, as the archcheck README's \
+             Test features section shows; if production code needs what it gates, take that code \
+             out from behind the feature."
+        )
+    };
+    let normal = "a normal dependency";
+    let one = "the test-only feature test-support";
+    let binary = "every binary that links b";
+    let build_script = "the copy of b that build scripts use";
+    let unix = "target.'cfg(unix)'";
+    // `[package]`, `name`, `[lib]` and `path` come first: an edge's table
+    // header is on line 5.
+    type Case<'a> = (&'a str, String, Option<String>);
+    let cases: Vec<Case> = vec![
+        (
+            "a normal dependency without a test feature",
+            edge("dependencies", "\"fixture\""),
+            None,
+        ),
+        (
+            "a normal dependency",
+            edge("dependencies", "\"test-support\""),
+            Some(fails(normal, one, binary)),
+        ),
+        (
+            "a build dependency without a test feature",
+            edge("build-dependencies", "\"fixture\""),
+            None,
+        ),
+        (
+            "a build dependency",
+            edge("build-dependencies", "\"test-hooks\""),
+            Some(fails(
+                "a build-dependency",
+                "the test-only feature test-hooks",
+                build_script,
+            )),
+        ),
+        (
+            "a target's normal dependency without a test feature",
+            edge(&format!("{unix}.dependencies"), "\"fixture\""),
+            None,
+        ),
+        (
+            "a target's normal dependency",
+            edge(&format!("{unix}.dependencies"), "\"test-capture\""),
+            Some(fails(
+                "a normal dependency, for target cfg(unix)",
+                "the test-only feature test-capture",
+                binary,
+            )),
+        ),
+        (
+            "a target's build dependency without a test feature",
+            edge(&format!("{unix}.build-dependencies"), ""),
+            None,
+        ),
+        (
+            "a target's build dependency",
+            edge(&format!("{unix}.build-dependencies"), "\"test-support\""),
+            Some(fails(
+                "a build-dependency, for target cfg(unix)",
+                one,
+                build_script,
+            )),
+        ),
+        (
+            "any feature named test-*",
+            edge("dependencies", "\"test-util\""),
+            Some(fails(normal, "the test-only feature test-util", binary)),
+        ),
+        (
+            "a feature named test without the dash",
+            edge("dependencies", "\"testing\""),
+            None,
+        ),
+        (
+            "a dev-dependency",
+            edge("dev-dependencies", "\"test-support\", \"test-hooks\""),
+            None,
+        ),
+        (
+            "a target's dev-dependency",
+            edge(&format!("{unix}.dev-dependencies"), "\"test-capture\""),
+            None,
+        ),
+        (
+            "a normal dependency beside a dev-dependency that enables it",
+            format!(
+                "[dependencies]\nb = {{ path = \"../b\" }}\n{}",
+                edge("dev-dependencies", "\"test-support\"")
+            ),
+            None,
+        ),
+        (
+            "several test features on one edge are one finding",
+            edge(
+                "dependencies",
+                "\"fixture\", \"test-hooks\", \"test-support\"",
+            ),
+            Some(fails(
+                normal,
+                "the test-only features test-hooks, test-support",
+                binary,
+            )),
+        ),
+        (
+            "a renamed normal dependency",
+            "[dependencies]\nbee = { path = \"../b\", package = \"b\", features = \
+             [\"test-support\"] }\n"
+                .to_owned(),
+            Some(fails("renamed bee, a normal dependency", one, binary)),
+        ),
+        (
+            "a feature that forwards a test feature is no edge",
+            "[dependencies]\nb = { path = \"../b\" }\n\
+             [features]\ntest-support = [\"b/test-support\"]\n"
+                .to_owned(),
+            None,
+        ),
+        (
+            "a package outside the workspace",
+            "[dependencies]\nserde = { version = \"1\", features = [\"test-support\"] }\n"
+                .to_owned(),
+            None,
+        ),
+    ];
+    // Each row runs `cargo metadata` over its own workspace, so the rows run
+    // on threads of their own; a failed row fails the test when its thread
+    // is joined.
+    std::thread::scope(|scope| {
+        for (name, tables, expected) in cases {
+            scope.spawn(move || {
+                let ws = test_features_workspace(&tables, &[]);
+                let found = test_features_findings(&load(ws.path(), None));
+                let expected: Vec<(String, String, String)> = expected
+                    .into_iter()
+                    .map(|message| {
+                        (
+                            "test_features.normal_edges".to_owned(),
+                            message,
+                            format!("{A}:6"),
+                        )
+                    })
+                    .collect();
+                assert_eq!(found, expected, "{name}");
+            });
+        }
+    });
+
+    // A feature the workspace's entry adds is the edge's own, shown on the
+    // member's line, and so is one the member adds to an entry without
+    // features; a dev-dependency inheriting one is still fine.
+    let inherited: Vec<(&str, &str, &str, Vec<String>)> = vec![
+        (
+            "a normal dependency inheriting the workspace's feature",
+            ", features = [\"test-capture\"]",
+            "[dependencies]\nb.workspace = true\n",
+            vec![fails(normal, "the test-only feature test-capture", binary)],
+        ),
+        (
+            "a dev-dependency inheriting the workspace's feature",
+            ", features = [\"test-capture\"]",
+            "[dev-dependencies]\nb.workspace = true\n",
+            vec![],
+        ),
+        (
+            "a normal dependency adding a feature to the workspace's entry",
+            "",
+            "[dependencies]\nb = { workspace = true, features = [\"test-support\"] }\n",
+            vec![fails(normal, one, binary)],
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, workspace_features, tables, expected) in inherited {
+            scope.spawn(move || {
+                let root = format!(
+                    "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n\
+                     [workspace.dependencies]\n\
+                     b = {{ path = \"crates/b\"{workspace_features} }}\n"
+                );
+                let ws = test_features_workspace(tables, &[("Cargo.toml", root)]);
+                let found: Vec<String> = test_features_findings(&load(ws.path(), None))
+                    .into_iter()
+                    .map(|(_, message, at)| {
+                        assert_eq!(at, format!("{A}:6"), "{name}");
+                        message
+                    })
+                    .collect();
+                assert_eq!(found, expected, "{name}");
+            });
+        }
+    });
+}
+
+/// The finding fails the check only in required mode, and without
+/// `[rules.test_features]` the rule checks nothing.
+#[test]
+fn test_features_modes_and_exit_codes() {
+    let tables = "[dependencies]\nb = { path = \"../b\", features = [\"test-support\"] }\n";
+    for (mode, code, summary) in [
+        ("required", 1, "1 finding (0 advisory, 1 required;"),
+        ("advisory", 0, "1 finding (1 advisory, 0 required;"),
+    ] {
+        let ws =
+            test_features_workspace(tables, &[("ARCHITECTURE.toml", test_features_config(mode))]);
+        let found = run(ws.path(), &[]);
+        assert_eq!(found.code, code, "{mode}: {}", found.stderr);
+        assert!(
+            found
+                .stdout
+                .contains(&format!("test_features.normal_edges ({mode}):")),
+            "{mode}: {}",
+            found.stdout
+        );
+        assert!(found.stdout.contains(summary), "{mode}: {}", found.stdout);
+    }
+
+    let ws = test_features_workspace(tables, &[("ARCHITECTURE.toml", CRATE_NAMES.to_owned())]);
+    assert_eq!(test_features_findings(&load(ws.path(), None)), []);
+    assert_eq!(run(ws.path(), &[]).code, 0);
+}
+
+/// A `[rules.test_features]` table without its behaviour, or with an unknown
+/// key, exits 2.
+#[test]
+fn test_features_configuration_errors() {
+    for (name, contents, problem) in [
+        (
+            "without normal_edges",
+            format!("{CRATE_NAMES}[rules.test_features]\n"),
+            "missing field `normal_edges`",
+        ),
+        (
+            "unknown behaviour",
+            format!(
+                "{}[rules.test_features.dev_edges]\nmode = \"required\"\n",
+                test_features_config("required")
+            ),
+            "unknown field `dev_edges`",
+        ),
+    ] {
+        let ws = test_features_workspace("", &[("ARCHITECTURE.toml", contents)]);
+        let found = run(ws.path(), &[]);
+        assert_eq!(found.code, 2, "{name}: {}", found.stderr);
+        assert!(found.stderr.contains(problem), "{name}: {}", found.stderr);
+    }
+}
