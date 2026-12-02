@@ -1,6 +1,7 @@
 name: DHCP fuzz CI
 
 on:
+  merge_group:
   pull_request:
     paths:
       - Cargo.toml
@@ -62,3 +63,11 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 7
+
+  space-pull-ci:
+    name: space-pull-ci
+    needs: fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "DHCP fuzz passed"
