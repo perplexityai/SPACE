@@ -27,6 +27,13 @@ enum Observation {
     OtherNode,
 }
 
+/// Whether a terminal row reads as failed, or as stopped or deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalSandboxState {
+    Failed,
+    Stopped,
+}
+
 impl SandboxStateInput {
     /// `stored_lifecycle` is absent for a sandbox only a node reports;
     /// `observed_status` is absent without an observed record or when the
@@ -92,6 +99,31 @@ impl SandboxStateInput {
     pub fn is_tombstone(&self) -> bool {
         self.stored_lifecycle()
             .is_some_and(|stored| is_tombstone(&stored.trim().to_ascii_lowercase()))
+    }
+
+    /// The lifecycle both ECW renders read, trimmed and lowercased, so the
+    /// list, get and connect paths agree on every terminal and at-rest row.
+    pub fn normalized_lifecycle(&self) -> String {
+        // A sandbox with neither a stored lifecycle nor an observed status
+        // reads as started.
+        self.rendered_lifecycle()
+            .unwrap_or("started")
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    /// Whether the row is terminal, and if so whether ECW reports it as failed
+    /// or as stopped or deleted and so not found. `None` for every sandbox
+    /// ECW and the native timeout still serve.
+    pub fn terminal_state(&self) -> Option<TerminalSandboxState> {
+        if self.is_tombstone() {
+            return Some(TerminalSandboxState::Stopped);
+        }
+        match self.normalized_lifecycle().as_str() {
+            "failed" | "quarantined" => Some(TerminalSandboxState::Failed),
+            "stopped" => Some(TerminalSandboxState::Stopped),
+            _ => None,
+        }
     }
 
     /// The lifecycle the ECW renders read. The stored lifecycle decides every

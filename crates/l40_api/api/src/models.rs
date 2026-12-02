@@ -63,7 +63,7 @@ impl ConsoleSignIn for User {
 mod sandbox_state;
 use pplx_space_substrate::models::default_cluster_pool_enabled;
 pub use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
-pub use sandbox_state::SandboxStateInput;
+pub use sandbox_state::{SandboxStateInput, TerminalSandboxState};
 
 // --- Database models ---
 
