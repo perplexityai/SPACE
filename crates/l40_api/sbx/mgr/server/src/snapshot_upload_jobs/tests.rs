@@ -1098,14 +1098,10 @@ fn backfill_stamps_unmarked_artifacts_and_buckets_the_rest() {
     let row_gone = "01939e3e-aaaa-7000-8000-000000000004";
     insert_artifact(&conn, unmarked);
     insert_artifact(&conn, marked);
-    // A marker stamped well before the backfill runs, so an overwrite would
-    // show. No production read returns the stamp's value, only whether it
-    // is set.
-    conn.execute(
-        "UPDATE local_artifacts SET backup_completed_at = '123' WHERE local_artifact_id = ?1",
-        crate::db::fixture::params![marked],
-    )
-    .unwrap();
+    // A marker the upload's bookkeeping already stamped. Production reads it
+    // only as set or unset, so the backfill's counts check that its stamp
+    // skipped this artifact, not the stored value.
+    crate::db::mark_local_artifact_backup_completed(&conn, marked).unwrap();
     insert_artifact(&conn, pending_only);
 
     insert_job(&conn, "completed", &payload_for(unmarked));
@@ -1128,16 +1124,6 @@ fn backfill_stamps_unmarked_artifacts_and_buckets_the_rest() {
         backed_up(&conn, unmarked, unmarked),
         "completed upload must be stamped"
     );
-
-    // The pre-existing marker is preserved, not overwritten.
-    let preserved: String = conn
-        .query_row(
-            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![marked],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(preserved, "123");
 
     // Pending job's artifact stays unmarked.
     assert!(

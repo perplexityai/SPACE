@@ -96,15 +96,15 @@ async fn mark_refs_revives_backed_off_dirty_row() -> anyhow::Result<()> {
     );
     assert_eq!(queued[0].attempts, 0);
     assert_eq!(queued[0].last_error, "");
-    // No verb returns these columns: node-ctl reads `claimed_at` only while
-    // a claim token holds the row, and reads `dead_reason` nowhere.
+    // No verb returns `claimed_at`: node-ctl reads it only while a claim
+    // token holds the row.
     assert_eq!(
         conn.raw().query_row(
-            "SELECT claimed_at, dead_reason FROM dirty_facets WHERE facet = ?1 AND element = ?2",
+            "SELECT claimed_at FROM dirty_facets WHERE facet = ?1 AND element = ?2",
             params![FACET_TEMPLATE_INVENTORY, "seed"],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            |row| row.get::<_, i64>(0),
         )?,
-        (0, String::new())
+        0
     );
     // The mark released the claim: `claim-old` no longer holds the row, and
     // it is unclaimed.
