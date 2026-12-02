@@ -1,9 +1,11 @@
 mod assembly;
-pub mod bundle;
+pub use pplx_space_oci_guest_bundle as bundle;
 mod containerd;
 mod guest_seed;
 use pplx_space_oci_registry as registry;
 mod storage;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use assembly::assemble_from_mounted_image;
 pub use assembly::{

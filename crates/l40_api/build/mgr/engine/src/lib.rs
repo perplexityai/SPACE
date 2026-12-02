@@ -37,6 +37,7 @@ use pplx_space_node_mgr_client::proto::{
 };
 use pplx_space_page_cache as page_cache;
 use pplx_space_policy_authority::PolicyAuthority;
+pub(crate) use pplx_space_root_command::{command_as_root, effective_uid};
 use pplx_space_sbx_mgr_client::SandboxManagerGrpcClient;
 use pplx_space_sbx_mgr_client::proto::{CreateRequest, DeleteRequest, StartRequest, StopRequest};
 use pplx_space_template_mgr_client::proto::{
@@ -336,25 +337,6 @@ where
     }
     .instrument(span)
     .await
-}
-
-pub(crate) fn effective_uid() -> Option<u32> {
-    fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find(|line| line.starts_with("Uid:"))
-        .and_then(|line| line.split_whitespace().nth(2))
-        .and_then(|value| value.parse::<u32>().ok())
-}
-
-pub(crate) fn command_as_root(program: &str) -> Command {
-    if effective_uid() == Some(0) {
-        Command::new(program)
-    } else {
-        let mut cmd = Command::new("sudo");
-        cmd.arg(program);
-        cmd
-    }
 }
 
 /// Name of a build job's staging directory under the template's name dir.
