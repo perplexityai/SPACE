@@ -203,7 +203,7 @@ async fn failed_teardown_defers_repeated_polls_without_holding_driver_capacity()
     }
     {
         let db = service.db.lock().unwrap();
-        db.execute("UPDATE jobs SET next_attempt_at=datetime('now','-1 second') WHERE subject_id=?1 AND kind='teardown_suspend'", [sandbox.to_string()]).unwrap();
+        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &sandbox.to_string());
     }
     service.spawn_teardown_suspend_driver(sandbox, generation, SandboxEventTrigger::System);
     assert_eq!(
@@ -1520,15 +1520,10 @@ fn publish_newer_capture(snapshot_dir: &std::path::Path, sandbox_id: &str) {
 /// woken through startup recovery, which spawns every pending job again with
 /// the delay left on it.
 fn release_retry(service: &SandboxManagerService, upload: &JobId) {
-    let changed = service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE jobs SET next_attempt_at = NULL WHERE job_id = ?1 AND status = 'pending'",
-            crate::db::fixture::params![upload.to_string()],
-        )
-        .unwrap();
+    let changed = crate::db::test_fixtures::aged::pending_job_retry_due(
+        &service.db.lock().unwrap(),
+        &upload.to_string(),
+    );
     assert_eq!(changed, 1, "the upload waits for its retry");
     assert_eq!(
         service.snapshot_upload_worker.recover_and_log("test"),

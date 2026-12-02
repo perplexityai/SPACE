@@ -210,11 +210,7 @@ fn restore_lease_resolution_only_moves_a_row_it_still_holds() {
         let conn = crate::db::test_conn();
         insert_row(&conn, ID, "sbx", "/artifact");
         // Long idle, so a touch the stale lease made would show.
-        conn.execute(
-            "UPDATE local_artifacts SET last_touched_at = '0' WHERE local_artifact_id = ?1",
-            [ID],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::local_artifact_idle_since_epoch(&conn, ID);
         let (db, store) = shared(conn);
         let stale = store.check_out_for_restore(artifact_id(ID)).unwrap();
         assert_eq!(store.recover_stuck_states().unwrap().restoring_reset, 1);

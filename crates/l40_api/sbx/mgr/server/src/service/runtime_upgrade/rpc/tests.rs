@@ -2837,21 +2837,12 @@ async fn with_attempt_finality_off_a_refused_activation_is_final_for_no_attempt(
     // rollback isn't its answer. (With finality off this build records no
     // rollback for an attempt at all.)
     const ROLLED_BACK_POD_UID: &str = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c80";
-    f.service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO sandbox_runtime_upgrade_attempt_outcomes
-                 (operation_id, attempt_id, sandbox_id, outcome, failure, recorded_at)
-             VALUES (?1, ?2, ?3, 'rolled_back', 'the earlier boot failed', '1')",
-            crate::db::fixture::params![
-                operation_id.to_string(),
-                ROLLED_BACK_POD_UID,
-                f.sandbox_id
-            ],
-        )
-        .unwrap();
+    crate::db::test_fixtures::other_release::pre_identity_rollback_outcome(
+        &f.service.db.lock().unwrap(),
+        &operation_id.to_string(),
+        ROLLED_BACK_POD_UID,
+        &f.sandbox_id,
+    );
     let rolled_back =
         report_for_attempt(&service, &f.sandbox_id, operation_id, ROLLED_BACK_POD_UID);
     assert_eq!(
@@ -3382,16 +3373,10 @@ fn move_from_started(f: &Fixture, state: &str) {
         // writer has written it since, but the lifecycle validators still
         // admit it, so a node's database may still hold one.
         "failed" => {
-            let failed = f
-                .service
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
-                    crate::db::fixture::params![f.sandbox_id],
-                )
-                .unwrap();
+            let failed = crate::db::test_fixtures::other_release::failed_lifecycle(
+                &f.service.db.lock().unwrap(),
+                &f.sandbox_id,
+            );
             assert_eq!(failed, 1, "the seed must write the row");
             return;
         }

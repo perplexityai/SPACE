@@ -133,13 +133,11 @@ async fn a_degraded_sandbox_still_reports_its_pending_artifact() {
     pin_suspend_artifact(&service, &degraded, degraded_artifact);
     {
         let db = service.db.lock().expect("mutex poisoned");
-        crate::db::seed_historical_lifecycle_rows(&db, |db| {
-            db.execute(
-                "UPDATE sandboxes SET state = 'state_from_newer_worker' WHERE id = ?1",
-                [&degraded],
-            )
-            .unwrap();
-        });
+        crate::db::test_fixtures::other_release::newer_worker_state(
+            &db,
+            &degraded,
+            "state_from_newer_worker",
+        );
     }
 
     let state =

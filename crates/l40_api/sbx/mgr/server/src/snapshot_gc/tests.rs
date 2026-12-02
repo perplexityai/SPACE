@@ -1,6 +1,5 @@
 use super::*;
 use crate::db::Connection;
-use crate::db::fixture::params;
 use std::fs;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
@@ -80,12 +79,7 @@ fn pin_on_paused_sandbox(conn: &Connection, sandbox_id: &str, id: &str, local_pa
 /// epoch, so any touch or grace window is measured from a known age.
 fn insert_backdated_artifact_row(conn: &Connection, id: &str, sandbox_id: &str, local_path: &str) {
     publish_unpinned_artifact(conn, id, sandbox_id, local_path, true);
-    conn.execute(
-        "UPDATE local_artifacts SET created_at = '0', last_touched_at = '0'
-          WHERE local_artifact_id = ?1",
-        params![id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::local_artifact_published_at_epoch(conn, id);
 }
 
 /// The number of `local_artifacts` rows, decodable or not: the reaper's
@@ -163,12 +157,7 @@ async fn malformed_artifact_times_are_retained_without_blocking_valid_siblings()
         "sbx1",
         &valid,
     );
-    // No release writes a non-timestamp; the corrupt row is seeded raw.
-    conn.execute(
-        "UPDATE local_artifacts SET last_touched_at = 'invalid' WHERE local_artifact_id = ?1",
-        [TEST_ART_ID],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_touched_at_not_a_timestamp(&conn, TEST_ART_ID);
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
     // A timestamp corrupted between planning and execution must also fail closed.
@@ -573,13 +562,7 @@ fn gc_pending_reaping_requires_absent_registry_and_pin() {
         .unwrap();
     // A pin whose row is gone retains the staging.
     pin_on_paused_sandbox(&db.lock().unwrap(), SANDBOX, TEST_ART_ID, "/missing");
-    db.lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
-            [TEST_ART_ID],
-        )
-        .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_row_gone(&db.lock().unwrap(), TEST_ART_ID);
     assert!(
         !gc_pending_is_unowned(&artifacts, &path),
         "dangling pin retains evidence"

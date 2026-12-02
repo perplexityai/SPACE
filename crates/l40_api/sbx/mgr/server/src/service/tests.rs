@@ -1868,27 +1868,17 @@ pub(crate) mod service_tests {
         let mut pin_of = std::collections::HashMap::new();
         for (id, comparable) in [(&older, 0), (&current, 1)] {
             insert_test_sandbox(&conn, id, SandboxState::Stopped);
-            set_test_state_changed_at(&conn, id, "1700000050");
+            crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, id, "1700000050");
             let pin = LocalArtifactId::new();
-            conn.execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     local_path, created_at, capture_time_comparable
-                 ) VALUES (?1, ?2, 'disk', 'stop', '/cache/pre-rollback', '1700000060', ?3)",
-                crate::db::fixture::params![pin.to_string(), id, comparable],
-            )
-            .unwrap();
+            crate::db::test_fixtures::matrix::pre_rollback_stop_artifact_row(
+                &conn,
+                id,
+                &pin.to_string(),
+                comparable,
+            );
             // The rollback rewrote the rootfs and wrote nothing to the row: the
             // pin stays, and so does the stamp of the row's entry into `stopped`.
-            conn.execute(
-                "UPDATE sandboxes
-                    SET current_local_artifact_id = ?1,
-                        current_local_artifact_kind = 'disk',
-                        current_local_artifact_origin = 'stop'
-                  WHERE id = ?2",
-                crate::db::fixture::params![pin.to_string(), id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::matrix::stop_pin(&conn, id, &pin.to_string());
             pin_of.insert(id.clone(), pin);
         }
         let service = service_for_teardown_test(conn);
@@ -1945,7 +1935,7 @@ pub(crate) mod service_tests {
         let unpinned = SandboxId::new().to_string();
         for id in [&captured, &tied, &dangling, &unreadable, &legacy, &unpinned] {
             insert_test_sandbox(&conn, id, SandboxState::Stopped);
-            set_test_state_changed_at(&conn, id, "1700000050");
+            crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, id, "1700000050");
         }
         let mut artifact_for = std::collections::HashMap::new();
         for (id, created_at, comparable) in [
@@ -1956,28 +1946,19 @@ pub(crate) mod service_tests {
             (&unpinned, "1700000200", 1),
         ] {
             let artifact = LocalArtifactId::new();
-            conn.execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     local_path, created_at, capture_time_comparable
-                 ) VALUES (?1, ?2, 'disk', 'stop', '/cache/artifact', ?3, ?4)",
-                crate::db::fixture::params![artifact.to_string(), id, created_at, comparable],
-            )
-            .unwrap();
+            crate::db::test_fixtures::matrix::stop_artifact_row(
+                &conn,
+                id,
+                &artifact.to_string(),
+                created_at,
+                comparable,
+            );
             artifact_for.insert(id.clone(), artifact);
         }
         let dangling_pin = LocalArtifactId::new();
         artifact_for.insert(dangling.clone(), dangling_pin);
         for id in [&captured, &tied, &dangling, &unreadable, &legacy] {
-            conn.execute(
-                "UPDATE sandboxes
-                    SET current_local_artifact_id = ?1,
-                        current_local_artifact_kind = 'disk',
-                        current_local_artifact_origin = 'stop'
-                  WHERE id = ?2",
-                crate::db::fixture::params![artifact_for[id].to_string(), id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::matrix::stop_pin(&conn, id, &artifact_for[id].to_string());
         }
         let service = service_for_teardown_test(conn);
 
@@ -2481,7 +2462,9 @@ pub(crate) mod service_tests {
                 assert_eq!(joined.activation_attempt_id, Some(route_attempt));
                 assert_eq!(joined.operation_activation_attempt_id, Some(operation));
                 if !persist_operation {
-                    db.execute("UPDATE sandbox_cleanup_episodes SET operation_activation_attempt_id = NULL WHERE sandbox_id = ?1", [&id]).unwrap();
+                    crate::db::test_fixtures::matrix::episode_without_persisted_operation_attempt(
+                        &db, &id,
+                    );
                 }
             }
             // A launch acquired a runtime allocation before the process stopped:
@@ -3076,12 +3059,7 @@ pub(crate) mod service_tests {
             Some("10.1.2.4"),
         );
         let set_state = |state: &str| {
-            service
-                .db
-                .lock()
-                .unwrap()
-                .execute("UPDATE sandboxes SET state = ?1", [state])
-                .unwrap();
+            crate::db::test_fixtures::matrix::every_row_state(&service.db.lock().unwrap(), state);
         };
         // These states suppress the reported address even while the
         // execution's allocation remains recorded. The address returns once
@@ -3843,10 +3821,9 @@ pub(crate) mod service_tests {
                     .unwrap();
                     // Migration-era metadata needs the existing Direct
                     // hydration write, not a new route-epoch transition.
-                    db.execute(
-                        "UPDATE sandboxes SET space_api_route_identity_provenance = NULL WHERE id = ?1",
-                        [sandbox_id.to_string()],
-                    ).unwrap();
+                    crate::db::test_fixtures::other_release::route_identity_without_provenance(
+                        &db, sandbox_id,
+                    );
                 }
                 let cached = has_cached_epoch.then(|| {
                     let identity =
@@ -4287,15 +4264,7 @@ pub(crate) mod service_tests {
             "List must still surface tmplmgr-owned sandboxes: {listed_hashes:?}"
         );
 
-        service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes SET user = '' WHERE id = ?1",
-                [&user_sandbox],
-            )
-            .unwrap();
+        crate::db::test_fixtures::corrupt::empty_owner(&service.db.lock().unwrap(), &user_sandbox);
         // Neither owner filtering nor build GC may interpret an undecodable
         // listed field as an authoritative absence of dependencies.
         for result in [
@@ -4512,8 +4481,7 @@ pub(crate) mod service_tests {
             insert_listed_test_sandbox(&conn, id, &template, &fixture_owner(), None);
         }
         insert_test_sandbox(&conn, &ids[2], SandboxState::Started);
-        conn.execute("UPDATE sandboxes SET user = '' WHERE id = ?1", [&ids[2]])
-            .unwrap();
+        crate::db::test_fixtures::corrupt::empty_owner(&conn, &ids[2]);
         let service = service_for_teardown_test(conn);
 
         let pages = list_all_pages(&service, false, 128).await;
@@ -4540,8 +4508,7 @@ pub(crate) mod service_tests {
         insert_test_sandbox(&conn, &id, SandboxStatus::CLEANUP_FAILED);
         crate::db::set_cleanup_intent(&conn, &id, false, crate::db::CleanupCompletion::DeleteRow)
             .unwrap();
-        conn.execute("UPDATE sandboxes SET user = '' WHERE id = ?1", [&id])
-            .unwrap();
+        crate::db::test_fixtures::corrupt::empty_owner(&conn, &id);
         let service = service_for_teardown_test(conn);
 
         let pages = list_all_pages(&service, false, 128).await;
@@ -4996,14 +4963,11 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Creating);
-        conn.execute(
-            "UPDATE sandboxes SET network_policy_override_json = ?1 WHERE id = ?2",
-            crate::db::fixture::params![
-                "{\"version\":\"v9\",\"egress\":{\"default_action\":\"deny\"}}",
-                &sandbox_id
-            ],
-        )
-        .unwrap();
+        crate::db::test_fixtures::corrupt::network_policy_override_undecodable(
+            &conn,
+            &sandbox_id,
+            "{\"version\":\"v9\",\"egress\":{\"default_action\":\"deny\"}}",
+        );
 
         let row = crate::db::get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
         assert!(row.network_policy_override_is_corrupt_fallback);
@@ -7826,6 +7790,34 @@ pub(crate) mod service_tests {
         );
     }
 
+    /// A snapshot upload of `sandbox_id` that its worker has claimed and is
+    /// running, through the job queue's own insert and claim.
+    fn insert_running_snapshot_upload_job(
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+    ) -> pplx_space_common_jobs::JobId {
+        let job_id = pplx_space_common_jobs::JobId::new();
+        pplx_space_common_jobs::db::insert_job(
+            conn.raw(),
+            pplx_space_common_jobs::db::InsertJob {
+                job_id: &job_id,
+                kind: crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                payload: "{}",
+                subject_id: Some(sandbox_id),
+                dedup_key: None,
+                max_attempts: 1,
+                traceparent: None,
+                priority: pplx_space_common_jobs::JobPriority::default(),
+            },
+        )
+        .unwrap();
+        pplx_space_common_jobs::db::mark_job_running(conn.raw(), &job_id)
+            .unwrap()
+            .then_some(())
+            .expect("the worker claims the pending upload");
+        job_id
+    }
+
     /// A suspended row the eviction claim would refuse because an upload of
     /// its artifacts or a runtime upgrade still holds it, or that another
     /// operation on its artifacts holds the artifact lock of, is answered
@@ -7838,26 +7830,16 @@ pub(crate) mod service_tests {
             let conn = crate::db::test_conn();
             let sandbox_id = SandboxId::new().to_string();
             insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, None);
-            conn.execute(
-                "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
             let release = match hold {
                 "upload" => {
-                    conn.execute(
-                        "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
-                         VALUES ('held-upload', 'snapshot_upload', 'running', '{}', ?1, '1')",
-                        crate::db::fixture::params![sandbox_id],
-                    )
-                    .unwrap();
+                    let job_id = insert_running_snapshot_upload_job(&conn, &sandbox_id);
                     // The upload's worker completes it.
-                    Some(Box::new(|db: &crate::db::Connection| {
-                        db.execute(
-                            "UPDATE jobs SET status = 'completed' WHERE job_id = 'held-upload'",
-                            [],
-                        )
-                        .unwrap();
+                    Some(Box::new(move |db: &crate::db::Connection| {
+                        pplx_space_common_jobs::db::complete_job(db.raw(), &job_id, 0)
+                            .unwrap()
+                            .then_some(())
+                            .expect("the running upload completes");
                     })
                         as Box<dyn FnOnce(&crate::db::Connection)>)
                 }
@@ -7896,20 +7878,12 @@ pub(crate) mod service_tests {
                         .unwrap()
                         .then_some(())
                         .expect("the fenced upgrade rolls back");
-                        db.execute(
-                            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-                            crate::db::fixture::params![id],
-                        )
-                        .unwrap();
+                        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(db, &id);
                     })
                         as Box<dyn FnOnce(&crate::db::Connection)>)
                 }
             };
-            conn.execute(
-                "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
             let service = service_with_runtime_probe(conn, false);
             let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
             let observed = Arc::clone(&dispatched);
@@ -7983,11 +7957,7 @@ pub(crate) mod service_tests {
             "/space/cache/named",
         )
         .unwrap();
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&dispatched);
@@ -8023,11 +7993,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, None);
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = Arc::new(service_with_runtime_probe(conn, false));
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&dispatched);
@@ -8055,16 +8021,7 @@ pub(crate) mod service_tests {
         tokio::time::timeout(Duration::from_secs(10), barrier.wait())
             .await
             .expect("the eviction reaches its claim");
-        service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
-                 VALUES ('late-upload', 'snapshot_upload', 'running', '{}', ?1, '1')",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+        insert_running_snapshot_upload_job(&service.db.lock().unwrap(), &sandbox_id);
         tokio::time::timeout(Duration::from_secs(10), barrier.wait())
             .await
             .expect("the eviction resumes");
@@ -8139,11 +8096,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Restoring, None);
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
         assert_evict_refused_and_row_untouched(
@@ -8165,11 +8118,7 @@ pub(crate) mod service_tests {
         assert!(
             crate::db::mark_cross_node_restore_staging_failed(&conn, &sandbox_id, "   ").unwrap()
         );
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
         assert_evict_refused_and_row_untouched(
@@ -8227,11 +8176,7 @@ pub(crate) mod service_tests {
                 )
                 .unwrap();
             }
-            conn.execute(
-                "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
             if state == SandboxState::Quarantined {
                 // Inventory keeps a hold that has no local evidence; this
                 // eviction is one explicit disposition that releases it.
@@ -8299,11 +8244,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Stopped, None);
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8387,11 +8328,7 @@ pub(crate) mod service_tests {
                     .unwrap()
                 );
             }
-            conn.execute(
-                "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
             let service = service_with_runtime_probe(conn, false);
             let pull_in_flight = service
                 .auto_lifecycle
@@ -8446,20 +8383,20 @@ pub(crate) mod service_tests {
             crate::db::claim_quarantined_sandbox_for_eviction(&conn, &id, "0").unwrap(),
             crate::db::QuarantinedEvictionClaim::Moved
         );
-        conn.execute(
-            "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
-            [&id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::crashed::lifecycle_moved_under_caller(
+            &conn,
+            &id,
+            SandboxState::Suspended,
+        );
         assert_eq!(
             crate::db::claim_quarantined_sandbox_for_eviction(&conn, &id, &version).unwrap(),
             crate::db::QuarantinedEvictionClaim::Moved
         );
-        conn.execute(
-            "UPDATE sandboxes SET state = 'quarantined' WHERE id = ?1",
-            [&id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::crashed::lifecycle_moved_under_caller(
+            &conn,
+            &id,
+            SandboxState::Quarantined,
+        );
         assert_eq!(
             crate::db::claim_quarantined_sandbox_for_eviction(&conn, &id, &version).unwrap(),
             crate::db::QuarantinedEvictionClaim::Claimed
@@ -8521,11 +8458,7 @@ pub(crate) mod service_tests {
         // retries never clear it). Pin the pre-retry version to a distinct
         // stamp so the advance is observable regardless of clock granularity.
         let decided_version = "1000000000";
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![decided_version, sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id, decided_version);
         assert!(crate::db::record_remote_restore_artifact_staging(&conn, &sandbox_id).unwrap());
         let after_retry = crate::db::get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
         assert_eq!(
@@ -8607,26 +8540,6 @@ pub(crate) mod service_tests {
         local_artifact_id
     }
 
-    fn set_test_row_version(conn: &crate::db::Connection, sandbox_id: &str, updated_at: &str) {
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![updated_at, sandbox_id],
-        )
-        .unwrap();
-    }
-
-    fn set_test_state_changed_at(
-        conn: &crate::db::Connection,
-        sandbox_id: &str,
-        state_changed_at: &str,
-    ) {
-        conn.execute(
-            "UPDATE sandboxes SET state_changed_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![state_changed_at, sandbox_id],
-        )
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn evict_cluster_deleted_sandbox_reclaims_a_terminally_failed_teardown_suspend() {
         // The deadlock: the pod teardown's generation suspend can never
@@ -8651,8 +8564,8 @@ pub(crate) mod service_tests {
             )
             .unwrap()
         );
-        set_test_state_changed_at(&conn, &sandbox_id_string, "0");
-        set_test_row_version(&conn, &sandbox_id_string, "0");
+        crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &sandbox_id_string, "0");
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "0");
         let service = service_with_runtime_probe(conn, false);
 
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8821,8 +8734,12 @@ pub(crate) mod service_tests {
         );
         // Long past the window by the only clock that tracks the row's state,
         // and permanently inside it by the row version.
-        set_test_state_changed_at(&conn, &sandbox_id_string, "1000000000");
-        set_test_row_version(
+        crate::db::test_fixtures::aged::sandbox_state_changed_at(
+            &conn,
+            &sandbox_id_string,
+            "1000000000",
+        );
+        crate::db::test_fixtures::aged::sandbox_updated_at(
             &conn,
             &sandbox_id_string,
             &crate::sandbox_eviction::now_secs().to_string(),
@@ -8902,7 +8819,7 @@ pub(crate) mod service_tests {
         );
         // Old by the row version, fresh by the state clock: the inverse of
         // the stranded row, and it must be read the other way round.
-        set_test_row_version(&conn, &sandbox_id_string, "1000000000");
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "1000000000");
         let service = service_with_runtime_probe(conn, false);
 
         let refusal = service
@@ -8953,8 +8870,11 @@ pub(crate) mod service_tests {
             )
             .unwrap()
         );
-        set_test_state_changed_at(&conn, &sandbox_id_string, "not-a-timestamp");
-        set_test_row_version(&conn, &sandbox_id_string, "1000000000");
+        crate::db::test_fixtures::corrupt::state_changed_at_not_a_timestamp(
+            &conn,
+            &sandbox_id_string,
+        );
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "1000000000");
         let service = service_with_runtime_probe(conn, false);
 
         assert_evict_refused_and_row_untouched(
@@ -8980,7 +8900,7 @@ pub(crate) mod service_tests {
                 sandbox_id,
                 ExecutionGeneration::new(7).unwrap(),
             );
-            set_test_row_version(&conn, &sandbox_id_string, "0");
+            crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "0");
             let service = service_with_runtime_probe(conn, false);
 
             assert_evict_refused_and_row_untouched(
@@ -9017,7 +8937,7 @@ pub(crate) mod service_tests {
             sandbox_id,
             ExecutionGeneration::new(7).unwrap(),
         );
-        set_test_row_version(&conn, &sandbox_id_string, "1000000000");
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "1000000000");
 
         assert!(
             !crate::db::mark_teardown_suspend_backup_permanently_failed(
@@ -9053,7 +8973,7 @@ pub(crate) mod service_tests {
         );
         assert_eq!(marked.state, SandboxStatus::from(SandboxState::Suspending));
 
-        set_test_row_version(&conn, &sandbox_id_string, "1000000001");
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "1000000001");
         assert!(
             !crate::db::mark_teardown_suspend_backup_permanently_failed(
                 &conn,
@@ -9134,20 +9054,32 @@ pub(crate) mod service_tests {
 
         assert!(claim_after(&|_, _, _| {}), "the undisturbed row is claimed");
         assert!(
-            claim_after(&|conn, id, _| set_test_row_version(conn, id, "2000000000")),
+            claim_after(
+                &|conn, id, _| crate::db::test_fixtures::crashed::row_touched_under_caller(
+                    conn,
+                    id,
+                    "2000000000"
+                )
+            ),
             "a bare row-version touch must not cost the claim"
         );
         assert!(
-            !claim_after(&|conn, id, _| set_test_state_changed_at(conn, id, "2000000000")),
+            !claim_after(&|conn, id, _| {
+                crate::db::test_fixtures::crashed::state_clock_moved_under_caller(
+                    conn,
+                    id,
+                    "2000000000",
+                )
+            }),
             "a row that changed state under the caller must not be claimed"
         );
         assert!(
             !claim_after(&|conn, id, _| {
-                conn.execute(
-                    "UPDATE sandboxes SET current_local_artifact_id = ?1 WHERE id = ?2",
-                    crate::db::fixture::params![LocalArtifactId::new().to_string(), id],
-                )
-                .unwrap();
+                crate::db::test_fixtures::crashed::pin_moved_under_caller(
+                    conn,
+                    id,
+                    &LocalArtifactId::new().to_string(),
+                );
             }),
             "a re-staged artifact means the suspend moved on"
         );
@@ -9330,11 +9262,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, None);
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = 'not-a-timestamp' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::corrupt::updated_at_not_a_timestamp(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
         assert_evict_refused_and_row_untouched(
@@ -9351,11 +9279,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, None);
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
         assert!(!service.feature_flags.is_configured());
 
@@ -10272,15 +10196,23 @@ pub(crate) mod service_tests {
                 .is_none()
             );
 
-            conn.execute(
-                "UPDATE sandboxes
-                 SET current_local_artifact_id = NULL,
-                     current_local_artifact_kind = NULL,
-                     current_local_artifact_origin = NULL
-                 WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
+            // A suspended row without a pin, as an earlier release's suspend
+            // completion left it: the auto-lifecycle Stop drops the pin, and a
+            // warm-snapshot Start restages the stopped row to `suspended`
+            // without one.
+            matches!(
+                crate::db::stop_suspended_for_auto_lifecycle(&conn, &sandbox_id.to_string())
+                    .unwrap(),
+                crate::db::StateWriteOutcome::Applied { .. }
             )
-            .unwrap();
+            .then_some(())
+            .expect("the auto-lifecycle Stop applies");
+            matches!(
+                crate::db::restage_for_warm_start(&conn, &sandbox_id.to_string()).unwrap(),
+                crate::db::StateWriteOutcome::Applied { .. }
+            )
+            .then_some(())
+            .expect("the warm-snapshot Start restages the row");
             let legacy = crate::db::get_sandbox(&conn, &sandbox_id.to_string())
                 .unwrap()
                 .unwrap();
@@ -10374,10 +10306,24 @@ pub(crate) mod service_tests {
             Case::PriorNodeIdentity,
         ] {
             let conn = crate::db::test_conn();
-            let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
-                &conn,
-                SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
-            );
+            // Orphan materialization quarantines a synthetic row for the cache.
+            let sandbox_id = SandboxId::new();
+            crate::db::test_fixtures::state_write_fixtures::with_sandbox_params(
+                &sandbox_id.to_string(),
+                SandboxState::Quarantined,
+                crate::db::test_fixtures::state_write_fixtures::as_synthetic_orphan,
+                |params| {
+                    crate::db::insert_quarantined_sandbox_in_transaction(
+                        &conn,
+                        params,
+                        pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+                        SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
+                        "sandbox cache exists without an sbx-manager metadata row",
+                        pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
+                    )
+                },
+            )
+            .unwrap();
             let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
                 .unwrap()
                 .candidates
@@ -10391,11 +10337,39 @@ pub(crate) mod service_tests {
             )
             .unwrap()
             .unwrap();
-            // The staging transfer has recreated the orphan's row. Exercise
-            // the actual recovery writers before attempting runtime publication.
-            conn.execute(
-                "UPDATE sandboxes SET state = 'restoring' WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
+            // The staging transfer has recreated the orphan's row, adopting
+            // the quarantined one. Exercise the actual recovery writers before
+            // attempting runtime publication.
+            let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+            let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+            crate::db::restore_adopt_orphan_or_insert_sandbox_in_transaction(
+                &conn,
+                crate::db::InsertSandboxParams {
+                    guest_image: Default::default(),
+                    id: &sandbox_id.to_string(),
+                    uuid8: &uuid8,
+                    state: SandboxState::Restoring.into(),
+                    template: "seed",
+                    template_hash: None,
+                    user: &user,
+                    runtime: "fc",
+                    snapshots_enabled: false,
+                    rootfs_size_mb: None,
+                    disk_io_limits: Default::default(),
+                    pool_template: None,
+                    volume_encryption: false,
+                    process_env: &std::collections::BTreeMap::new(),
+                    auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                    network_policy_override: None,
+                    network_policy_generation: 0,
+                    network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                    auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+                },
+                &crate::restore_operation::RemoteRestoreOperation::metadata_staging(
+                    format!("s3://space-test/suspend/{sandbox_id}?region=us-east-1")
+                        .parse()
+                        .unwrap(),
+                ),
             )
             .unwrap();
             let producing_generation = ExecutionGeneration::new(7).unwrap();
@@ -10472,24 +10446,18 @@ pub(crate) mod service_tests {
                     Some(tonic::Code::FailedPrecondition)
                 }
                 Case::MissingArtifact => {
-                    conn.execute(
-                        "UPDATE sandboxes SET current_local_artifact_id = NULL,
-                         current_local_artifact_kind = NULL, current_local_artifact_origin = NULL
-                         WHERE id = ?1",
-                        crate::db::fixture::params![sandbox_id.to_string()],
-                    )
-                    .unwrap();
+                    crate::db::test_fixtures::matrix::local_artifact_pin_cleared(
+                        &conn,
+                        &sandbox_id.to_string(),
+                    );
                     Some(tonic::Code::FailedPrecondition)
                 }
                 Case::PriorNodeIdentity => {
-                    conn.execute(
-                        "UPDATE sandboxes SET space_api_route_node_id = ?1 WHERE id = ?2",
-                        crate::db::fixture::params![
-                            NodeId::new().to_string(),
-                            sandbox_id.to_string()
-                        ],
-                    )
-                    .unwrap();
+                    crate::db::test_fixtures::matrix::route_node_id(
+                        &conn,
+                        &sandbox_id.to_string(),
+                        &NodeId::new().to_string(),
+                    );
                     Some(tonic::Code::FailedPrecondition)
                 }
             };
@@ -12025,13 +11993,10 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new();
         let sandbox_id_string = sandbox_id.to_string();
         insert_test_sandbox(&conn, &sandbox_id_string, SandboxState::Started);
-        conn.execute(
-            // A newer release's env document, whose values this binary
-            // cannot read as strings.
-            r#"UPDATE sandboxes SET process_env_json = '{"API_KEY":{"secret_ref":"credential-1"}}' WHERE id = ?1"#,
-            [&sandbox_id_string],
-        )
-        .unwrap();
+        crate::db::test_fixtures::corrupt::process_env_values_not_strings(
+            &conn,
+            &sandbox_id_string,
+        );
         // The row no longer decodes whole.
         assert!(crate::db::get_sandbox(&conn, &sandbox_id_string).is_err());
         let service = SandboxManagerService::for_test(conn);
@@ -12597,13 +12562,10 @@ pub(crate) mod service_tests {
                 "/snapshot".into(),
             )
         });
-        conn.execute(
-            "INSERT INTO jobs (job_id, kind, status, payload, completed_at)
-             VALUES ('019d84bd-280d-7331-99c6-b63377f3a3a2', 'snapshot_upload', 'completed', ?1,
-                     datetime('now', '-5 days'))",
-            [serde_json::to_string(&payloads[1]).unwrap()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::snapshot_upload_completed_five_days_ago(
+            &conn,
+            &serde_json::to_string(&payloads[1]).unwrap(),
+        );
         let service = service_for_teardown_test(conn);
 
         // Hold the writer before it can perform any SQL. Dropping its handle
@@ -12829,50 +12791,57 @@ pub(crate) mod service_tests {
         .unwrap();
     }
 
+    /// A case's seed of the row, as an `Option` the case table can name.
+    fn seeded(seed: Seed) -> Option<Seed> {
+        Some(seed)
+    }
+
+    type Seed = fn(&crate::db::Connection, &str);
+
     #[rstest::rstest]
-    #[case::matching("matching", 7, "", TeardownSuspendOutcome::Superseded)]
-    #[case::newer_receipt("newer_receipt", 6, "", TeardownSuspendOutcome::Superseded)]
-    #[case::older_receipt("older_receipt", 8, "", TeardownSuspendOutcome::Pending)]
+    #[case::matching("matching", 7, None, TeardownSuspendOutcome::Superseded)]
+    #[case::newer_receipt("newer_receipt", 6, None, TeardownSuspendOutcome::Superseded)]
+    #[case::older_receipt("older_receipt", 8, None, TeardownSuspendOutcome::Pending)]
     #[case::missing_receipt(
         "missing_receipt",
         7,
-        "UPDATE sandboxes SET transition_receipt_id = NULL, transition_receipt_kind = NULL, transition_receipt_target_state = NULL, transition_receipt_execution_generation = NULL, transition_receipt_reason_code = NULL, transition_receipt_activation_attempt_id = NULL WHERE id = ?1",
+        seeded(crate::db::test_fixtures::matrix::transition_receipt_cleared),
         TeardownSuspendOutcome::Pending
     )]
     #[case::wrong_kind(
         "wrong_kind",
         7,
-        "UPDATE sandboxes SET transition_receipt_kind = 'activation_completed', transition_receipt_target_state = 'created', transition_receipt_reason_code = NULL WHERE id = ?1",
+        seeded(crate::db::test_fixtures::matrix::transition_receipt_of_activation_completed),
         TeardownSuspendOutcome::Pending
     )]
     #[case::wrong_target(
         "wrong_target",
         7,
-        "UPDATE sandboxes SET transition_receipt_target_state = 'suspended' WHERE id = ?1",
+        seeded(crate::db::test_fixtures::matrix::transition_receipt_target_suspended),
         TeardownSuspendOutcome::Pending
     )]
-    #[case::runtime_residue("runtime_residue", 7, "", TeardownSuspendOutcome::Pending)]
-    #[case::cleanup_intent("cleanup_intent", 7, "", TeardownSuspendOutcome::Pending)]
+    #[case::runtime_residue("runtime_residue", 7, None, TeardownSuspendOutcome::Pending)]
+    #[case::cleanup_intent("cleanup_intent", 7, None, TeardownSuspendOutcome::Pending)]
     #[case::failed_suspend(
         "failed_suspend",
         7,
-        "UPDATE sandboxes SET state = 'failed', failure_reason = 'suspend_publish_failed_no_artifact_runtime_gone' WHERE id = ?1",
+        seeded(crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure),
         TeardownSuspendOutcome::Pending
     )]
     #[case::same_generation_restart(
         "same_generation_restart",
         7,
-        "",
+        None,
         TeardownSuspendOutcome::Pending
     )]
-    #[case::newer_execution("newer_execution", 6, "", TeardownSuspendOutcome::Superseded)]
-    #[case::cleanup_episode("cleanup_episode", 7, "", TeardownSuspendOutcome::Pending)]
-    #[case::pending_suspend_job("pending_suspend_job", 7, "", TeardownSuspendOutcome::Pending)]
-    #[case::failed_suspend_job("failed_suspend_job", 7, "", TeardownSuspendOutcome::Pending)]
+    #[case::newer_execution("newer_execution", 6, None, TeardownSuspendOutcome::Superseded)]
+    #[case::cleanup_episode("cleanup_episode", 7, None, TeardownSuspendOutcome::Pending)]
+    #[case::pending_suspend_job("pending_suspend_job", 7, None, TeardownSuspendOutcome::Pending)]
+    #[case::failed_suspend_job("failed_suspend_job", 7, None, TeardownSuspendOutcome::Pending)]
     #[case::completed_suspend_job(
         "completed_suspend_job",
         7,
-        "",
+        None,
         TeardownSuspendOutcome::Superseded
     )]
     #[tokio::test]
@@ -12882,7 +12851,7 @@ pub(crate) mod service_tests {
         action: TeardownSuspendAction,
         #[case] case: &str,
         #[case] requested: i64,
-        #[case] mutation: &str,
+        #[case] mutation: Option<Seed>,
         #[case] expected: TeardownSuspendOutcome,
     ) {
         // Real activation admission and cleanup completion create the receipt;
@@ -12930,8 +12899,8 @@ pub(crate) mod service_tests {
                 crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
                 SandboxStatus::from(target)
             );
-            if !mutation.is_empty() {
-                conn.execute(mutation, [&id]).unwrap();
+            if let Some(mutation) = mutation {
+                mutation(&conn, &id);
             }
             match case {
                 // The launch's net-gateway registration, unguarded, lands
@@ -12997,7 +12966,7 @@ pub(crate) mod service_tests {
                 .unwrap();
                 if case == "cleanup_episode" {
                     // A conflicting episode must block even with a dormant row.
-                    conn.execute("UPDATE sandboxes SET state = ?2, cleanup_completion = NULL, cleanup_keep_filesystem = NULL WHERE id = ?1", crate::db::fixture::params![id, target.as_str()]).unwrap();
+                    crate::db::test_fixtures::matrix::dormant_row_under_episode(&conn, &id, target);
                 } else {
                     crate::db::update_runtime_fields_for_activation(
                         &conn,
@@ -13014,7 +12983,7 @@ pub(crate) mod service_tests {
                     }
                 }
                 // A retained historical receipt must not override a new owner.
-                conn.execute("UPDATE sandboxes SET transition_receipt_id = ?2, transition_receipt_kind = ?3, transition_receipt_target_state = ?4, transition_receipt_execution_generation = ?5, transition_receipt_reason_code = ?6, transition_receipt_activation_attempt_id = ?7 WHERE id = ?1", crate::db::fixture::params![id, old_receipt.transition_receipt_id, old_receipt.transition_receipt_kind, old_receipt.transition_receipt_target_state, old_receipt.transition_receipt_execution_generation, old_receipt.transition_receipt_reason_code, old_receipt.transition_receipt_activation_attempt_id]).unwrap();
+                crate::db::test_fixtures::matrix::transition_receipt(&conn, &id, &old_receipt);
             }
         }
         let service = service_for_teardown_test(crate::db::Connection::open_at(&db_path).unwrap());
@@ -13181,16 +13150,16 @@ pub(crate) mod service_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        conn.execute(
-            "UPDATE sandbox_execution_delete_receipts SET deleted_at = ?1 WHERE sandbox_id = ?2",
-            crate::db::fixture::params![now - 7 * 24 * 60 * 60 + 60, retained_sandbox_id],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE sandbox_execution_delete_receipts SET deleted_at = ?1 WHERE sandbox_id = ?2",
-            crate::db::fixture::params![now - 7 * 24 * 60 * 60 - 1, expired_sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::delete_receipt_recorded_at(
+            &conn,
+            &retained_sandbox_id,
+            now - 7 * 24 * 60 * 60 + 60,
+        );
+        crate::db::test_fixtures::aged::delete_receipt_recorded_at(
+            &conn,
+            &expired_sandbox_id,
+            now - 7 * 24 * 60 * 60 - 1,
+        );
         let service = service_for_teardown_test(conn);
 
         let retained = service
@@ -14545,30 +14514,15 @@ pub(crate) mod service_tests {
         );
         {
             let db = service.db.lock().expect("mutex poisoned");
-            db.execute(
-                "DELETE FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-                [&quarantined_id],
-            )
-            .unwrap();
-            crate::db::seed_historical_lifecycle_rows(&db, |db| {
-                db.execute(
-                    "UPDATE sandboxes
-                        SET state = 'state_from_newer_worker',
-                            cleanup_completion = 'mark_stopped'
-                      WHERE id = ?1",
-                    [&malformed_core_id],
-                )
-                .unwrap();
-            });
-            db.execute(
-                "UPDATE sandboxes
-                    SET last_observed_route_generation = 17,
-                        last_observed_execution_generation = 17,
-                        last_observed_route_generation_substrate_kind = 'future-substrate'
-                  WHERE id = ?1",
-                [&malformed_provenance_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::corrupt::quarantine_state_gone(&db, &quarantined_id);
+            crate::db::test_fixtures::other_release::newer_worker_state_under_cleanup(
+                &db,
+                &malformed_core_id,
+            );
+            crate::db::test_fixtures::corrupt::route_generation_substrate_unknown(
+                &db,
+                &malformed_provenance_id,
+            );
         }
 
         // The suspending row still carries the wake's receipt.
@@ -14697,13 +14651,7 @@ pub(crate) mod service_tests {
             .record_suspend_snapshot_publication_failure_after_begin(&sandbox_id, "publish failed");
         {
             let db = service.db.lock().expect("mutex poisoned");
-            db.execute(
-                "UPDATE sandbox_quarantine_state
-                    SET reason_code = 'reason_added_by_newer_sbx_manager'
-                  WHERE sandbox_id = ?1",
-                [&sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::newer_quarantine_reason(&db, &sandbox_id);
         }
 
         let published =
@@ -15768,9 +15716,8 @@ pub(crate) mod service_tests {
     async fn startup_recovery_retains_malformed_ownership_without_blocking_siblings() {
         // A cleanup episode this release can't decode is retained for an
         // operator, and startup recovery still settles the rows beside it.
-        // Here a start of a row from a lifecycle this release doesn't know
-        // was interrupted: its armed episode names that lifecycle as the
-        // state it entered from.
+        // Here an interrupted start's armed episode names, as the state it
+        // entered from, a lifecycle no release writes.
         let conn = crate::db::test_conn();
         let transient = SandboxId::new().to_string();
         let good = SandboxId::new().to_string();
@@ -15785,14 +15732,11 @@ pub(crate) mod service_tests {
         )
         .unwrap()
         .unwrap();
-        (conn
-            .execute(
-                "UPDATE sandbox_cleanup_episodes SET entered_from_state = 'state_from_newer_worker'
-                  WHERE sandbox_id = ?1 AND cleanup_id = ?2",
-                crate::db::fixture::params![&transient, episode.id.to_string()],
-            )
-            .unwrap()
-            == 1)
+        (crate::db::test_fixtures::corrupt::episode_entered_from_unknown_state(
+            &conn,
+            &transient,
+            &episode.id.to_string(),
+        ) == 1)
             .then_some(())
             .expect("the armed episode names the unknown lifecycle");
         insert_test_sandbox(&conn, &good, SandboxState::Resuming);
@@ -15827,11 +15771,11 @@ pub(crate) mod service_tests {
             cohort.push(queued);
         }
         for (position, candidate) in cohort.iter().enumerate() {
-            conn.execute(
-                "UPDATE sandboxes SET created_at = ?1 WHERE id = ?2",
-                crate::db::fixture::params![format!("{position:03}"), candidate],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::sandbox_created_at(
+                &conn,
+                candidate,
+                &format!("{position:03}"),
+            );
         }
         conn.execute_batch(
             "CREATE TRIGGER reject_recovery_write BEFORE UPDATE OF state ON sandboxes
@@ -16208,13 +16152,11 @@ pub(crate) mod service_tests {
         let pausing_id = SandboxId::new().to_string();
         let stopping_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &undecodable_id, SandboxState::Created);
-        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
-            conn.execute(
-                "UPDATE sandboxes SET state = 'state_from_newer_worker' WHERE id = ?1",
-                [&undecodable_id],
-            )
-            .unwrap();
-        });
+        crate::db::test_fixtures::other_release::newer_worker_state(
+            &conn,
+            &undecodable_id,
+            "state_from_newer_worker",
+        );
         insert_test_sandbox_with_runtime(&conn, &pausing_id, SandboxState::Pausing);
         insert_test_sandbox(&conn, &stopping_id, SandboxState::Stopping);
         let service = SandboxManagerService::for_test(conn);
@@ -16568,7 +16510,7 @@ pub(crate) mod service_tests {
         // A newer release's teardown-suspend payload, which moved the
         // generation this binary reads.
         let bad_job = uuid::Uuid::now_v7().to_string();
-        conn.execute(r#"INSERT INTO jobs (job_id, kind, subject_id, payload) VALUES (?1, 'teardown_suspend', ?2, '{"execution":{"generation":7}}')"#, crate::db::fixture::params![&bad_job, bad]).unwrap();
+        crate::db::test_fixtures::other_release::newer_teardown_suspend_job(&conn, &bad_job, &bad);
         let cache = tempfile::tempdir().unwrap();
         let artifact = LocalArtifactId::new();
         let staging = suspend_snapshot_staging_dir(&cache.path().join(&good), artifact);
@@ -17239,8 +17181,7 @@ pub(crate) mod service_tests {
                 crate::db::CleanupCompletion::DeleteRow,
             )
             .unwrap();
-            conn.execute("UPDATE sandboxes SET user = '' WHERE id = ?1", [&id])
-                .unwrap();
+            crate::db::test_fixtures::corrupt::empty_owner(&conn, &id);
             let service = service_for_teardown_test(conn);
 
             let response =
@@ -19087,11 +19028,7 @@ pub(crate) mod service_tests {
         .then_some(())
         .expect("the staging failure is recorded");
         let stale_updated_at = (now_secs() - 3600).to_string();
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![stale_updated_at, sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id, &stale_updated_at);
         let service = SandboxManagerService::for_test(conn);
 
         service
@@ -19141,9 +19078,6 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         let policy = access_idle_policy(1);
         insert_test_sandbox_with_policy(&conn, &sandbox_id, SandboxState::Stopped, &policy);
-        let mut runtime_state = initial_runtime_state(&policy, now_secs().saturating_sub(10));
-        recompute_runtime_state(&mut runtime_state, &policy);
-        crate::db::update_auto_lifecycle_state(&conn, &sandbox_id, &runtime_state).unwrap();
         crate::db::upsert_sandbox_execution_metadata(&conn, &sandbox_id, &execution).unwrap();
         let operation_id = crate::db::test_fixtures::fence_runtime_upgrade(
             &conn,
@@ -19153,19 +19087,52 @@ pub(crate) mod service_tests {
             None,
         )
         .operation_id;
-        // The boot's execution runs the sandbox: the upgrade still owes its stop.
-        let boot = uuid::Uuid::now_v7().to_string();
-        conn.execute(
-            "UPDATE sandbox_runtime_upgrades SET phase = 'verified', boot_execution_id = ?2
-              WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string(), boot],
+        crate::db::advance_runtime_upgrade_for_sandbox(
+            &conn,
+            operation_id,
+            &sandbox_id,
+            crate::db::RuntimeUpgradePhase::Fenced,
+            crate::db::RuntimeUpgradePhase::Preserved,
         )
-        .unwrap();
-        conn.execute(
-            "UPDATE sandboxes SET state = 'started', node_execution_id = ?2 WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id, boot],
+        .unwrap()
+        .then_some(())
+        .expect("the upgrade preserves the disk");
+        crate::db::bind_runtime_upgrade_consumer(&conn, operation_id, &sandbox_id, &execution)
+            .unwrap()
+            .then_some(())
+            .expect("the upgrade binds its consumer");
+        // The boot: a cold start under the fence, whose start records the
+        // boot's execution and verifies the upgrade. The boot's execution runs
+        // the sandbox: the upgrade still owes its stop.
+        let boot = crate::db::begin_activation_with_route_evidence(
+            &conn,
+            &sandbox_id,
+            SandboxState::Stopped,
+            crate::db::ActivationKind::ColdStart,
+            None,
+            None,
+            crate::db::ActivationRouteAdmission {
+                runtime_upgrade: Some(operation_id),
+                ..crate::db::ActivationRouteAdmission::default()
+            },
         )
-        .unwrap();
+        .unwrap()
+        .expect("the upgrade's own boot claims the sandbox");
+        crate::db::mark_start_succeeded(&conn, &sandbox_id, Some(boot.id))
+            .unwrap()
+            .then_some(())
+            .expect("the boot starts the sandbox");
+        crate::db::read::runtime_upgrade(&conn, operation_id)
+            .unwrap()
+            .is_some_and(|upgrade| {
+                upgrade.phase == crate::db::RuntimeUpgradePhase::Verified
+                    && upgrade.boot_execution_id.is_some()
+            })
+            .then_some(())
+            .expect("the boot verifies the upgrade");
+        let mut runtime_state = initial_runtime_state(&policy, now_secs().saturating_sub(10));
+        recompute_runtime_state(&mut runtime_state, &policy);
+        crate::db::update_auto_lifecycle_state(&conn, &sandbox_id, &runtime_state).unwrap();
         (
             SandboxManagerService::for_test(conn),
             sandbox_id,
@@ -19302,11 +19269,11 @@ pub(crate) mod service_tests {
         .then_some(())
         .expect("the staging failure is recorded");
         let stale_updated_at = (now_secs() - 3600).to_string();
-        conn.execute(
-            "UPDATE sandboxes SET next_auto_event_at = 1, updated_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![stale_updated_at, sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::sandbox_auto_event_due(
+            &conn,
+            &sandbox_id,
+            &stale_updated_at,
+        );
         let service = SandboxManagerService::for_test(conn);
 
         service
@@ -20292,11 +20259,10 @@ pub(crate) mod service_tests {
                 .unwrap();
             }
             // Reconstruct a persisted Failed row with an unfinished older operation.
-            conn.execute(
-                "UPDATE sandboxes SET state = 'failed', cleanup_state = NULL WHERE id = ?1",
-                [&sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::failed_lifecycle_without_cleanup(
+                &conn,
+                &sandbox_id,
+            );
             let db = crate::db::SharedConnection::new(conn);
             for authority in [
                 CleanupRecoveryAuthority::Startup,
@@ -20363,14 +20329,40 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();
         let sandbox_id_string = sandbox_id.to_string();
-        insert_test_sandbox_with_runtime(&conn, &sandbox_id_string, SandboxState::Suspending);
-        conn.execute(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = ?1,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = ?2",
-            crate::db::fixture::params![Uuid::now_v7().to_string(), &sandbox_id_string],
+        insert_test_sandbox_with_runtime(&conn, &sandbox_id_string, SandboxState::Paused);
+        // A teardown suspend in flight: begun, its capture staged and pinned.
+        let execution_generation = ExecutionGeneration::new(1).unwrap();
+        let local_artifact_id = LocalArtifactId::new();
+        // The paused runtime is the execution the teardown suspends, as
+        // teardown admission requires.
+        crate::db::update_space_api_route_identity(
+            &conn,
+            sandbox_id,
+            &SpaceApiRouteIdentity {
+                sandbox_id: Some(sandbox_id),
+                route_generation: Some(RouteGeneration::new(1).unwrap()),
+                current_node_id: Some(NodeId::new()),
+                substrate_kind: Some(NodeManagedBy::Space),
+                execution_generation: Some(execution_generation),
+                activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+                ..SpaceApiRouteIdentity::default()
+            },
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+        )
+        .unwrap();
+        crate::db::begin_teardown_suspend(
+            &conn,
+            &sandbox_id_string,
+            execution_generation,
+            local_artifact_id,
+        )
+        .unwrap();
+        crate::db::stage_teardown_suspend_artifact(
+            &conn,
+            &sandbox_id_string,
+            execution_generation,
+            local_artifact_id,
+            &format!("/var/lib/space/sandboxes/{sandbox_id_string}/suspend"),
         )
         .unwrap();
         let service = SandboxManagerService::for_test(conn);
@@ -20899,11 +20891,7 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspended);
         register_full_suspend_artifact(&conn, &sandbox_id);
-        conn.execute(
-            "UPDATE sandboxes SET state = 'failed', failure_reason = 'runtime died' WHERE id = ?1",
-            [&sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::other_release::failed_after_runtime_death(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
         let error = service
@@ -20929,15 +20917,11 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Restoring);
-        conn.execute(
-            "UPDATE sandboxes
-             SET current_local_artifact_id = ?1,
-                 current_local_artifact_kind = 'full',
-                 current_local_artifact_origin = 'suspend'
-             WHERE id = ?2",
-            crate::db::fixture::params![LocalArtifactId::new().to_string(), &sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::corrupt::full_suspend_pin_without_artifact_row(
+            &conn,
+            &sandbox_id,
+            &LocalArtifactId::new().to_string(),
+        );
         // The test service's node-manager refuses every dial, so the
         // retirement's cleanup cannot start and the row keeps the intent it
         // persisted.
@@ -22382,11 +22366,10 @@ pub(crate) mod service_tests {
         .unwrap();
         insert_test_sandbox(&conn, &cleanup_required_id, SandboxStatus::CLEANUP_REQUIRED);
         insert_test_sandbox(&conn, &failed_runtime_id, SandboxState::Failed);
-        conn.execute(
-            "UPDATE sandboxes SET uid = 10000, slot = 0 WHERE id = ?1",
-            crate::db::fixture::params![&failed_runtime_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::other_release::failed_row_runtime_allocation(
+            &conn,
+            &failed_runtime_id,
+        );
         insert_test_sandbox(&conn, &started_runtime_id, SandboxState::Started);
         let mut started_runtime = runtime_fields(ExecutionGeneration::new(1).unwrap(), 1);
         started_runtime.uid = 10001;
@@ -22406,13 +22389,11 @@ pub(crate) mod service_tests {
         .unwrap();
         insert_test_sandbox(&conn, &created_id, SandboxState::Created);
         insert_test_sandbox(&conn, &malformed_id, SandboxState::Created);
-        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
-            conn.execute(
-                "UPDATE sandboxes SET state = 'state_from_newer_worker' WHERE id = ?1",
-                [&malformed_id],
-            )
-            .unwrap();
-        });
+        crate::db::test_fixtures::other_release::newer_worker_state(
+            &conn,
+            &malformed_id,
+            "state_from_newer_worker",
+        );
 
         let db = crate::db::SharedConnection::new(conn);
         let mut targets = SandboxManagerService::recover_required_cleanup_targets(
@@ -22695,15 +22676,11 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         let local_artifact_id = LocalArtifactId::new();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspending);
-        conn.execute(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = ?1,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = ?2",
-            crate::db::fixture::params![local_artifact_id.to_string(), &sandbox_id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::corrupt::full_suspend_pin_without_artifact_row(
+            &conn,
+            &sandbox_id,
+            &local_artifact_id.to_string(),
+        );
         crate::db::set_cleanup_intent(
             &conn,
             &sandbox_id,

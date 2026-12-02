@@ -1293,13 +1293,7 @@ async fn claimed_operation_gives_up_after_repeated_renewal_failures() {
 /// The episode's claim lease and retry backoff lapse, and the next pass claims
 /// it, minting a fresh claim token.
 fn reclaim_after_lease_lapses(conn: &crate::db::Connection, sandbox_id: SandboxId) {
-    conn.execute(
-        "UPDATE sandbox_quarantine_state
-            SET claim_expires_at = 0, next_action_after = 0
-          WHERE sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed_at_epoch(conn, sandbox_id);
     let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
         .unwrap()
         .candidates
@@ -1523,12 +1517,10 @@ fn a_sandbox_that_left_an_activatable_state_is_refused_before_adoption() {
         } else {
             // The row is `failed`, which the initial public release wrote and
             // the lifecycle validators still admit; no current writer does.
-            let failed = conn
-                .execute(
-                    "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
-                    [sandbox_id.to_string()],
-                )
-                .unwrap();
+            let failed = crate::db::test_fixtures::other_release::failed_lifecycle(
+                &conn,
+                &sandbox_id.to_string(),
+            );
             assert_eq!(failed, 1, "the seed must write the row");
         }
 

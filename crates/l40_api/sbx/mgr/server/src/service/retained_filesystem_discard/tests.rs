@@ -192,11 +192,7 @@ fn stranded_teardown(
     }
     if let Quarantine::CleanupCompletionJobPruned = how {
         // Failed-job retention elapses: age the teardown job past it.
-        conn.execute(
-            "UPDATE jobs SET completed_at = datetime('now', '-1 hour') WHERE subject_id = ?1",
-            crate::db::fixture::params![id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::subject_jobs_completed_an_hour_ago(&conn, &id);
         let pruned = pplx_space_common_jobs::db::prune_terminal_jobs(
             conn.raw(),
             std::time::Duration::ZERO,
@@ -241,17 +237,11 @@ fn stranded_teardown(
             crate::service::suspend_snapshot_publication::SUSPEND_ATTEMPT_RECOVERY_WINDOW.as_secs(),
         )
         .unwrap();
-        let aged = service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes
-                    SET suspend_attempt_started_at = suspend_attempt_started_at - ?2
-                  WHERE id = ?1 AND suspend_attempt_started_at IS NOT NULL",
-                crate::db::fixture::params![id, window_secs + 60],
-            )
-            .unwrap();
+        let aged = crate::db::test_fixtures::aged::suspend_attempt_started_earlier(
+            &service.db.lock().unwrap(),
+            &id,
+            window_secs + 60,
+        );
         assert_eq!(aged, 1, "the quarantined row keeps its suspend attempt");
     }
     *service.cleanup_executor.dispatch.lock().unwrap() =
@@ -541,15 +531,7 @@ async fn a_cluster_deleted_eviction_refuses_the_only_copy_and_leaves_it_for_a_di
     let (service, _cache) = quarantined_teardown(sandbox_id, generation);
     let id = sandbox_id.to_string();
     // Past the cluster-deleted eviction's quiescence window.
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET updated_at = '0' WHERE id = ?1",
-            crate::db::fixture::params![id],
-        )
-        .unwrap();
+    crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&service.db.lock().unwrap(), &id);
     let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = Arc::clone(&dispatched);
     *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, _| {

@@ -1,5 +1,4 @@
 use crate::db::Connection;
-use crate::db::fixture::params;
 use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
@@ -259,12 +258,7 @@ fn gc_checkout_requires_current_backup_pin_and_time_evidence() {
         let conn = shared.lock().unwrap();
         crate::db::mark_local_artifact_backup_completed(&conn, id).unwrap();
         // Created long ago, touched a second before `now_secs` 100.
-        conn.execute(
-            "UPDATE local_artifacts SET created_at = '0', last_touched_at = '99'
-              WHERE local_artifact_id = ?1",
-            [id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::local_artifact_old_but_just_touched(&conn, id);
     }
     assert!(matches!(
         store
@@ -437,12 +431,7 @@ fn restore_lease_release_bumps_last_touched_at_but_drop_does_not() {
     insert_row(&conn, id_a, "sbx-7", "/tmp/a");
     insert_row(&conn, id_b, "sbx-7", "/tmp/b");
     // Last touched long ago, so a fresh touch shows.
-    conn.execute(
-        "UPDATE local_artifacts SET last_touched_at = '0'
-          WHERE local_artifact_id IN (?1, ?2)",
-        params![id_a, id_b],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::local_artifacts_idle_since_epoch(&conn, id_a, id_b);
     let store = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
     let touched = |id| {
         crate::db::local_artifact_leases::gc_checkout_evidence(
@@ -670,12 +659,7 @@ fn prune_missing_orphan_rows_advances_past_preserved_rows_and_wraps() {
     let fresh = "01939e3e-8892-7000-8000-000000000005";
     insert_row(&conn, first, "preserved", present.to_str().unwrap());
     insert_row(&conn, malformed, "malformed", "/unused");
-    // No release writes a non-text path; the corrupt row is seeded raw.
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = X'00' WHERE local_artifact_id = ?1",
-        [malformed],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_path_not_text(&conn, malformed);
     let owner = SandboxId::new().to_string();
     crate::service::tests::service_tests::insert_test_sandbox(
         &conn,
@@ -789,13 +773,11 @@ fn recover_pinned_deletion_requires_unambiguous_original_bytes() {
             assert_eq!(store.recover_stuck_states().unwrap().deleting_finished, 1);
             assert!(store.gc_staging_is_unowned(artifact_id(id)).unwrap());
             // A predecessor copied from a pin whose row is gone.
-            db.lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1 WHERE id = ?2",
-                    params![id, sbx],
-                )
-                .unwrap();
+            crate::db::test_fixtures::corrupt::predecessor_without_artifact_row(
+                &db.lock().unwrap(),
+                &sbx,
+                id,
+            );
             assert!(!store.gc_staging_is_unowned(artifact_id(id)).unwrap());
         }
     }
@@ -946,9 +928,8 @@ fn list_pending_backups_follows_the_pin_not_the_sandbox_id() {
     );
 }
 
-/// A pin whose artifact row is gone is still reported: the snapshot GC
-/// re-checks the pin outside its delete lease, so a re-pin can land
-/// between its checkout and the row delete.
+/// A pin whose artifact row is gone is still reported: the backup stamp
+/// lives on that row, so nothing proves the pinned bytes were backed up.
 #[test]
 fn list_pending_backups_reports_a_pin_whose_artifact_row_is_gone() {
     let conn = open_test_db();
@@ -960,11 +941,7 @@ fn list_pending_backups_reports_a_pin_whose_artifact_row_is_gone() {
         artifact_id(vanished),
         "/tmp/vanished",
     );
-    conn.execute(
-        "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
-        params![vanished],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_row_gone(&conn, vanished);
     insert_suspended_pinning(
         &conn,
         SandboxId::new(),

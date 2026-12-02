@@ -505,11 +505,7 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
         let evidence = {
             let conn = db.lock().unwrap();
             let marker_missing = !backed_up(&conn, artifact, artifact);
-            conn.execute(
-                "UPDATE jobs SET completed_at = '2000-01-01 00:00:00' WHERE job_id = ?1",
-                [&id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::aged::job_completed_in_2000(&conn, &id.to_string());
             let pruned = pplx_space_common_jobs::db::prune_terminal_jobs(
                 conn.raw(),
                 Duration::from_secs(1),
@@ -548,9 +544,9 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
 async fn maintenance_retries_failed_pruning_on_the_next_tick() {
     let conn = open_backfill_test_db();
     let job = insert_job(&conn, "completed", &payload_for("absent"));
+    crate::db::test_fixtures::aged::every_job_completed_in_2000(&conn);
     conn.execute_batch(
-        "UPDATE jobs SET completed_at = '2000-01-01 00:00:00';
-         CREATE TABLE prune_attempts (attempt INTEGER);
+        "CREATE TABLE prune_attempts (attempt INTEGER);
          CREATE TRIGGER fail_prune BEFORE DELETE ON jobs BEGIN
              INSERT INTO prune_attempts VALUES (1);
              SELECT RAISE(FAIL, 'injected pruning failure');
@@ -629,8 +625,7 @@ fn pruning_retains_failed_backup_marker_evidence_until_repaired() {
     insert_job(&conn, "completed", "not-json");
     insert_job(&conn, "completed", r#"{"meta":{}}"#);
     insert_job(&conn, "completed", &payload_for("absent"));
-    conn.execute("UPDATE jobs SET completed_at = '2000-01-01 00:00:00'", [])
-        .unwrap();
+    crate::db::test_fixtures::aged::every_job_completed_in_2000(&conn);
     let prune = || {
         pplx_space_common_jobs::db::prune_terminal_jobs(
             conn.raw(),

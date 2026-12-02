@@ -1,7 +1,20 @@
 //! Seeds and whole-database readers shared by the store's tests and
 //! sbx-mgr's other test suites, exposed through the `test-support` feature.
+//!
+//! The raw writes sbx-mgr's tests keep live in one module per reason the
+//! test writes the state itself: [`aged`] (time passing), [`crashed`] (a
+//! crash or race between production writes), [`other_release`] (another
+//! release's rows), [`matrix`] (one value varied across a sweep's cases) and
+//! [`corrupt`] (values no release writes, which a reader refuses, fails to
+//! decode, falls back on or reports). The path at a call site names the
+//! reason.
 use super::*;
 
+pub mod aged;
+pub mod corrupt;
+pub mod crashed;
+pub mod matrix;
+pub mod other_release;
 pub mod state_write_fixtures;
 
 /// [`complete_cleanup_episode_for_job`] outside a cleanup job.
@@ -428,11 +441,7 @@ pub fn record_quarantine_recovery_attempt(
     sandbox_id: SandboxId,
     reason: QuarantineRecoveryNoProgressReason,
 ) -> QuarantineRecoveryNoProgressOutcome {
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    aged::quarantine_retry_due(conn, sandbox_id);
     let [candidate] = scan_quarantine_recovery_candidates(conn)
         .unwrap()
         .candidates

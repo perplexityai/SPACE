@@ -1493,14 +1493,11 @@ async fn teardown_suspend_terminal_driver_failures_stop_polling_without_release_
         crate::db::begin_teardown_suspend_operation(&conn, &id, generation).unwrap();
         // Reproduce legacy jobs without invoking the fixed transition writers.
         if let Some(state) = state {
-            conn.execute(
-                "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-                crate::db::fixture::params![state.as_str(), id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+                &conn, &id, state,
+            );
         } else {
-            conn.execute("DELETE FROM sandboxes WHERE id = ?1", [&id])
-                .unwrap();
+            crate::db::test_fixtures::other_release::row_deleted_under_running_teardown(&conn, &id);
         }
         let service = SandboxManagerService::for_test(conn);
         service
@@ -1830,11 +1827,11 @@ async fn teardown_suspend_preserves_retryable_and_superseded_driver_work() {
                 .status,
             crate::db::TeardownSuspendOperationStatus::Running
         );
-        db.execute(
-            "UPDATE sandboxes SET state = 'quarantined' WHERE id = ?1",
-            [sandbox_id.to_string()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+            &db,
+            &sandbox_id.to_string(),
+            SandboxState::Quarantined,
+        );
         db.execute_batch(
             "CREATE TRIGGER reject_terminal_job BEFORE UPDATE ON jobs
             WHEN NEW.status = 'failed' BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END",
@@ -2815,16 +2812,11 @@ async fn suspend_publication_failure_after_staging_preserves_only_owned_evidence
             Row::Unreadable => insert_test_sandbox(&conn, &id, SandboxState::Suspending),
         }
         if unreadable_journal {
-            conn.execute(
-                "INSERT INTO jobs (job_id, kind, subject_id, payload)
-                 VALUES (?1, ?2, ?3, 'malformed')",
-                crate::db::fixture::params![
-                    uuid::Uuid::now_v7().to_string(),
-                    crate::db::TEARDOWN_SUSPEND_JOB_KIND,
-                    id
-                ],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::unreadable_teardown_suspend_job(
+                &conn,
+                &uuid::Uuid::now_v7().to_string(),
+                &id,
+            );
         }
         let cache = tempfile::tempdir().unwrap();
         let sandbox_dir = cache.path().join(&id);

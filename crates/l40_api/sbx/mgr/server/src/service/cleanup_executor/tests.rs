@@ -559,11 +559,7 @@ async fn lifecycle_and_job_completion_commit_together_and_recover(
     service.ensure_cleanup_executor();
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE jobs SET next_attempt_at = NULL WHERE job_id = ?1",
-            [&id],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::job_retry_due(&db, &id.to_string());
     }
     service.cleanup_executor.notify();
     // Legacy failure cleanup intentionally finishes in quarantine; only an
@@ -997,13 +993,11 @@ async fn non_execution_outcomes_preserve_durable_authority() {
                     jobs::mark_job_cancelled(conn.raw(), &id).unwrap();
                 }
                 "unknown_state" => {
-                    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
-                        conn.execute(
-                            "UPDATE sandboxes SET state = 'future_state' WHERE id = ?1",
-                            [&subject],
-                        )
-                        .unwrap();
-                    });
+                    crate::db::test_fixtures::other_release::newer_worker_state(
+                        &conn,
+                        &subject,
+                        "future_state",
+                    );
                 }
                 "quarantined" => {
                     // A failed snapshot-rollback cleanup quarantines its

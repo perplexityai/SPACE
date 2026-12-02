@@ -138,11 +138,11 @@ async fn release_for_a_row_that_moved_on_records_the_drive_failure() {
             crate::db::TeardownSuspendOperationStatus::Running,
             "the settle, not the setup, closes the job"
         );
-        db.execute(
-            "UPDATE sandboxes SET state = 'quarantined' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id_string],
-        )
-        .unwrap();
+        crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+            &db,
+            &sandbox_id_string,
+            crate::state::SandboxState::Quarantined,
+        );
     }
 
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();

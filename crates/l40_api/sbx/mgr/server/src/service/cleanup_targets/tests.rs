@@ -229,11 +229,7 @@ async fn streamed_inventory_includes_rowless_targets_and_preserves_bad_metadata(
     for id in [&persisted, &malformed] {
         insert_test_sandbox(&conn, id, SandboxState::Started);
     }
-    conn.execute(
-        "UPDATE sandboxes SET user = X'00' WHERE id = ?1",
-        [&malformed],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::owner_not_text(&conn, &malformed);
     let service = SandboxManagerService::for_test(conn);
     let cache = tempfile::tempdir().unwrap();
     for id in [&persisted, &rowless] {
@@ -462,13 +458,9 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
             insert_test_sandbox(&conn, &target, SandboxState::Started);
         }
         // Unrelated future metadata cannot poison an exact lookup.
-        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
-            conn.execute(
-                "UPDATE sandboxes SET state = 'future_state' WHERE id != ?1",
-                [&target],
-            )
-            .unwrap();
-        });
+        crate::db::test_fixtures::other_release::newer_worker_state_on_every_row_but(
+            &conn, &target,
+        );
         if metadata && !disk {
             // Canonical DB hits need no readable cache entry.
             std::os::unix::fs::symlink(&target, cache.path().join(&target)).unwrap();
