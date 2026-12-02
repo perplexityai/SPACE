@@ -13,29 +13,25 @@ use pplx_space_node_registration_store::stale_reconcile_work;
 use std::time::Duration;
 
 use crate::metrics::reconcile::QueueGcMode;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::{GoneCandidate, GoneNodeEvaluation, PruneCounts, QueueGcSink};
 
 pub struct QueueDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl QueueDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
 impl QueueGcSink for QueueDbStore {
-    async fn prune_dead(
-        &self,
-        retention: Duration,
-        limit: u32,
-    ) -> Result<PruneCounts, sqlx::Error> {
+    async fn prune_dead(&self, retention: Duration, limit: u32) -> Result<PruneCounts, DbError> {
         let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         let limit = i64::from(limit);
-        let pruned = queue_gc::prune_dead(&self.pool, retention_secs, limit).await?;
+        let pruned = queue_gc::prune_dead(&self.db, retention_secs, limit).await?;
         Ok(PruneCounts {
             queue: u64::try_from(pruned.queue).unwrap_or(0),
             triggers: u64::try_from(pruned.triggers).unwrap_or(0),
@@ -47,13 +43,13 @@ impl QueueGcSink for QueueDbStore {
         retention: Duration,
         limit: u32,
         after: Option<NodeId>,
-    ) -> Result<Vec<GoneCandidate>, sqlx::Error> {
+    ) -> Result<Vec<GoneCandidate>, DbError> {
         let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         // Only non-`ready` nodes are eligible: a stale-`ready` gone node is a
         // lifecycle-tracking failure to correct elsewhere, not queue debt to
         // reap. Detectors then decide gone-ness among these.
         let rows = stale_reconcile_work::unready_nodes_with_stale_reconcile_work(
-            &self.pool,
+            &self.db,
             after,
             retention_secs,
             i64::from(limit),
@@ -77,13 +73,13 @@ impl QueueGcSink for QueueDbStore {
         claim_active_grace: Duration,
         limit: u32,
         mode: QueueGcMode,
-    ) -> Result<GoneNodeEvaluation, sqlx::Error> {
+    ) -> Result<GoneNodeEvaluation, DbError> {
         let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         let claim_grace_secs = i64::try_from(claim_active_grace.as_secs()).unwrap_or(i64::MAX);
         // Dry-run and live share the statement and all its predicates; the
         // mode only gates the deletes.
         let debt = queue_gc::prune_gone_node_debt(
-            &self.pool,
+            &self.db,
             node_id,
             expected_uid.as_deref(),
             retention_secs,

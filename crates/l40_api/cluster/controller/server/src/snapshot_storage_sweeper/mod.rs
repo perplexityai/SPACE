@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use crate::metrics::snapshot_storage_sweeper as sweeper_metrics;
 use futures_util::stream::{self, StreamExt};
 use pplx_space_artifact_model::StorageUri;
+use pplx_space_postgres_pool::DbError;
 #[cfg(test)]
 use pplx_space_snapshot_storage::DeletePrefixError;
 use pplx_space_snapshot_storage::{DeletePrefixOutcome, StorageBackend};
@@ -223,7 +224,7 @@ pub trait SweeperSink: Send + Sync + 'static {
         limit: i64,
         after: Option<Uuid>,
         min_age: Option<Duration>,
-    ) -> impl std::future::Future<Output = Result<Vec<SweepCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<SweepCandidate>, DbError>> + Send;
 
     /// Conditional DELETE. Returns `Ok(true)` if the row was deleted.
     /// Returns `Ok(false)` (without error) if the row drifted out of
@@ -235,7 +236,7 @@ pub trait SweeperSink: Send + Sync + 'static {
     fn delete_storage_location_if_orphan(
         &self,
         id: Uuid,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

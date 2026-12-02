@@ -23,7 +23,7 @@ impl RetentionSink for FakeSink {
         &self,
         grace: Duration,
         max_records: u32,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         self.requests.lock().unwrap().push((grace, max_records));
         Ok(self.reports.lock().unwrap().pop().unwrap_or_default())
     }

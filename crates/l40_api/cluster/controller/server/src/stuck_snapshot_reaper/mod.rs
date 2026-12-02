@@ -90,8 +90,8 @@ use pplx_space_durations::PositiveDuration;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::SandboxId;
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;
@@ -183,7 +183,7 @@ pub trait ReaperSink: Send + Sync + 'static {
     fn reap_stuck_creating(
         &self,
         min_age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<Vec<ReapedSnapshot>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<ReapedSnapshot>, DbError>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -315,7 +315,7 @@ pub async fn run<S: ReaperSink>(
 /// substrate, S3, or kube client — so this is the whole wiring.
 pub async fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) {
     let sink = SnapshotDbStore::new(pool);

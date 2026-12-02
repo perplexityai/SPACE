@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pplx_space_durations::PositiveDuration;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_teardown::observed_gc;
 use pplx_space_sandbox_teardown::observed_status::{self, ObservedStatusKey};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -117,11 +117,11 @@ pub trait ProjectionGcSink: Send + Sync + 'static {
     fn prune_observed_projections(
         &self,
         request: PruneRequest,
-    ) -> impl std::future::Future<Output = Result<TickReport, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
 }
 
 pub struct ObservedProjectionDbStore {
-    pool: PgPool,
+    db: Db,
     /// Cross-tick sweep positions; see [`DEFAULT_SCAN_WINDOW`]. Reset to the
     /// table start on process restart, which only shortens the current lap.
     laps: Mutex<GcLaps>,
@@ -177,9 +177,9 @@ struct WindowRange<K> {
 }
 
 impl ObservedProjectionDbStore {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         Self {
-            pool,
+            db: db.into(),
             laps: Mutex::new(GcLaps::default()),
         }
     }
@@ -215,9 +215,9 @@ impl ObservedProjectionDbStore {
         cursor: Uuid,
         through: Uuid,
         window: i64,
-    ) -> Result<Option<WindowRange<Uuid>>, sqlx::Error> {
+    ) -> Result<Option<WindowRange<Uuid>>, DbError> {
         let ids = pplx_space_sandbox_teardown::observed_states::window(
-            &self.pool,
+            &self.db,
             cursor,
             through,
             window.max(0),
@@ -240,9 +240,9 @@ impl ObservedProjectionDbStore {
         cursor: &FacetKey,
         through: &FacetKey,
         window: i64,
-    ) -> Result<Option<WindowRange<FacetKey>>, sqlx::Error> {
+    ) -> Result<Option<WindowRange<FacetKey>>, DbError> {
         let rows =
-            observed_status::keys_in_window(&self.pool, cursor, through, window.max(0)).await?;
+            observed_status::keys_in_window(&self.db, cursor, through, window.max(0)).await?;
 
         let exhausted = (rows.len() as i64) < window;
         let Some(last) = rows.into_iter().last() else {
@@ -266,7 +266,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
     async fn prune_observed_projections(
         &self,
         request: PruneRequest,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         let mut stale_deleted: i64 = 0;
         let mut orphaned_deleted: i64 = 0;
         let mut facet_status_deleted: i64 = 0;
@@ -282,7 +282,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             let lap = match self.observed_lap() {
                 Some(lap) => lap,
                 None => {
-                    match pplx_space_sandbox_teardown::observed_states::newest(&self.pool).await? {
+                    match pplx_space_sandbox_teardown::observed_states::newest(&self.db).await? {
                         Some(high_water) => {
                             let lap = ObservedLap {
                                 cursor: Uuid::nil(),
@@ -304,21 +304,16 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             };
 
             let stale = delete_stale_suspended_observed(
-                &self.pool,
+                &self.db,
                 request,
                 stale_budget,
                 lap.cursor,
                 range.last,
             )
             .await?;
-            let orphaned = delete_orphaned_observed(
-                &self.pool,
-                request,
-                orphan_budget,
-                lap.cursor,
-                range.last,
-            )
-            .await?;
+            let orphaned =
+                delete_orphaned_observed(&self.db, request, orphan_budget, lap.cursor, range.last)
+                    .await?;
             stale_deleted += stale.0;
             orphaned_deleted += orphaned.0;
             facet_status_deleted += stale.1.saturating_add(orphaned.1);
@@ -348,7 +343,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             }
             let lap = match self.facet_lap() {
                 Some(lap) => lap,
-                None => match observed_status::greatest_key(&self.pool).await? {
+                None => match observed_status::greatest_key(&self.db).await? {
                     Some(high_water) => {
                         let lap = FacetLap {
                             cursor: facet_key_origin(),
@@ -369,7 +364,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             };
 
             let facets =
-                delete_orphaned_facets(&self.pool, request, facet_budget, &lap.cursor, &range.last)
+                delete_orphaned_facets(&self.db, request, facet_budget, &lap.cursor, &range.last)
                     .await?;
             facet_lap_deleted += facets.1;
             facet_status_deleted += facets.1;
@@ -406,14 +401,14 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
 /// selects, and the lap cursor guarantees every row is revisited within one
 /// lap.
 async fn delete_stale_suspended_observed(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: Uuid,
     to: Uuid,
-) -> Result<DeleteReportRow, sqlx::Error> {
+) -> Result<DeleteReportRow, DbError> {
     observed_gc::delete_stale_suspended(
-        pool,
+        db,
         secs_i64(request.stale_suspended_age),
         limit,
         secs_i64(request.orphan_age),
@@ -421,7 +416,6 @@ async fn delete_stale_suspended_observed(
         to,
     )
     .await
-    .map_err(sqlx::Error::from)
 }
 
 /// One windowed sweep of orphaned observed rows (source-of-truth sandbox row
@@ -430,15 +424,13 @@ async fn delete_stale_suspended_observed(
 /// the reasons on [`delete_stale_suspended_observed`]; shares that sweep's
 /// lap windows since both scan `sandbox_observed_states`.
 async fn delete_orphaned_observed(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: Uuid,
     to: Uuid,
-) -> Result<DeleteReportRow, sqlx::Error> {
-    observed_gc::delete_orphaned(pool, secs_i64(request.orphan_age), limit, from, to)
-        .await
-        .map_err(sqlx::Error::from)
+) -> Result<DeleteReportRow, DbError> {
+    observed_gc::delete_orphaned(db, secs_i64(request.orphan_age), limit, from, to).await
 }
 
 /// One windowed sweep of orphaned facet rows over the composite-primary-key
@@ -447,15 +439,14 @@ async fn delete_orphaned_observed(
 /// eligibility branches are each a per-row existence probe, which is what an
 /// unwindowed pass paid for every aged row every tick.
 async fn delete_orphaned_facets(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: &FacetKey,
     to: &FacetKey,
-) -> Result<DeleteReportRow, sqlx::Error> {
-    observed_status::delete_orphaned_in_window(pool, secs_i64(request.orphan_age), limit, from, to)
+) -> Result<DeleteReportRow, DbError> {
+    observed_status::delete_orphaned_in_window(db, secs_i64(request.orphan_age), limit, from, to)
         .await
-        .map_err(sqlx::Error::from)
 }
 
 pub struct Reconciler<S: ProjectionGcSink> {
@@ -543,7 +534,7 @@ pub async fn run<S: ProjectionGcSink>(
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
     run(config, ObservedProjectionDbStore::new(pool), shutdown_token)

@@ -15,6 +15,7 @@ use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
 use super::tick;
+use pplx_space_postgres_pool::Db;
 
 const ROWS: &str = "sandbox.transient_lifecycle.rows";
 const OLDEST: &str = "sandbox.transient_lifecycle.oldest_age_seconds";
@@ -74,7 +75,7 @@ async fn a_tick_reports_every_pair_from_the_rows() -> TestResult {
         .await?;
 
         let capture = capture_values_guard();
-        tick(&db.pool).await?;
+        tick(&Db::from(db.pool.clone())).await?;
         let values = capture.finish();
 
         let mut rows = BTreeMap::new();
@@ -124,7 +125,7 @@ async fn a_failed_read_emits_nothing() -> TestResult {
         db.pool.close().await;
 
         let capture = capture_values_guard();
-        let result = tick(&db.pool).await;
+        let result = tick(&Db::from(db.pool.clone())).await;
         let values = capture.finish();
 
         assert!(result.is_err(), "a closed pool must fail the read");

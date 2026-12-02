@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use crate::metrics::cluster_reconciler::{self as metrics, OrphanedRestorePodOutcome as O};
 use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::SandboxId;
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use super::backend::{DeleteOutcome, KubernetesPodBackend, PodBackend, SandboxStore};
@@ -338,7 +338,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
     async fn classify_all(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error> {
+    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         let chunk = usize::try_from(self.config.batch_size)
             .unwrap_or(usize::MAX)
             .max(1);
@@ -1056,7 +1056,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
 /// retire. Ships default-disabled; when enabled, starts in
 /// dry-run.
 pub async fn run(
-    pool: PgPool,
+    pool: impl Into<Db>,
     kube: Arc<KubernetesSubstrate>,
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_durations::PositiveDuration;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use uuid::Uuid;
 
@@ -201,9 +202,9 @@ impl SandboxStore for FakeStore {
     async fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error> {
+    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         if self.fail {
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         self.floors
             .lock()
@@ -216,7 +217,7 @@ impl SandboxStore for FakeStore {
             for (id, _floor) in floors {
                 let count = calls.entry(*id).or_insert(0);
                 if *count >= 1 && self.fail_recheck {
-                    return Err(sqlx::Error::PoolClosed);
+                    return Err(DbError::from(sqlx::Error::PoolClosed));
                 }
                 if (*count >= 1 && self.block_recheck) || (*count == 0 && self.block_scan) {
                     block = true;

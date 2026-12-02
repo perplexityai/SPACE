@@ -88,6 +88,7 @@ use pplx_space_api::routes::admin::audit::{
 use pplx_space_api::routes::admin::node_groups::group_state_summary;
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::{NodeGroupName, NodeGroupNameParseError, NodeGroupTemplatePolicy};
+use pplx_space_postgres_pool::DbError;
 
 use crate::env_config;
 
@@ -341,7 +342,7 @@ impl EnsuredDefaultGroup {
 #[derive(Debug, thiserror::Error)]
 pub enum EnsureDefaultGroupError {
     #[error("db error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[from] DbError),
     /// No default exists and the seed INSERT conflicted. Needs an operator
     /// decision, so retrying won't clear it.
     ///
@@ -378,12 +379,6 @@ pub enum EnsureDefaultGroupError {
     SeedBlockedByExistingGroups { other_groups: i64 },
 }
 
-impl From<pplx_space_postgres_pool::DbError> for EnsureDefaultGroupError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::from(sqlx::Error::from(error))
-    }
-}
-
 /// Postgres-side surface. Production impl: [`NodeGroupDbStore`].
 pub trait NodeGroupSink: Send + Sync + 'static {
     /// Return the singleton default generic group, seeding it (UUIDv7,
@@ -412,7 +407,7 @@ pub trait NodeGroupSink: Send + Sync + 'static {
     /// rather than guessing — see the gate in [`Reconciler::tick`].
     fn non_default_group_count(
         &self,
-    ) -> impl std::future::Future<Output = Result<i64, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<i64, DbError>> + Send;
 }
 
 /// One worker Node as seen on the kube side.

@@ -25,8 +25,7 @@ use std::time::Duration;
 
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_node_model::NodeGroupName;
-use pplx_space_postgres_pool::TxSettings as _;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::{DefaultNodeGroup, EnsureDefaultGroupError, EnsuredDefaultGroup, NodeGroupSink};
 
@@ -35,7 +34,7 @@ use super::{DefaultNodeGroup, EnsureDefaultGroupError, EnsuredDefaultGroup, Node
 const SEED_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct NodeGroupDbStore {
-    pool: PgPool,
+    db: Db,
     /// The seed transaction's `lock_timeout`. A field rather than a literal
     /// so a test can bound its own wait; every production store takes
     /// [`SEED_LOCK_TIMEOUT`].
@@ -43,17 +42,17 @@ pub struct NodeGroupDbStore {
 }
 
 impl NodeGroupDbStore {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         Self {
-            pool,
+            db: db.into(),
             seed_lock_timeout: SEED_LOCK_TIMEOUT,
         }
     }
 
     #[cfg(test)]
-    pub(super) fn with_seed_lock_timeout(pool: PgPool, seed_lock_timeout: Duration) -> Self {
+    pub(super) fn with_seed_lock_timeout(db: impl Into<Db>, seed_lock_timeout: Duration) -> Self {
         Self {
-            pool,
+            db: db.into(),
             seed_lock_timeout,
         }
     }
@@ -114,7 +113,7 @@ impl NodeGroupSink for NodeGroupDbStore {
         // Fast path, taken on every tick after the first: a default already
         // exists, so no transaction and no lock. A read, so `Existing` — the
         // audit entry belongs to the INSERT below and nothing else.
-        if let Some(existing) = select_default_group(&self.pool).await? {
+        if let Some(existing) = select_default_group(&self.db).await? {
             return Ok(EnsuredDefaultGroup::Existing(existing));
         }
 
@@ -144,14 +143,14 @@ impl NodeGroupSink for NodeGroupDbStore {
         // purpose: the under-lock check below stays authoritative, and losing
         // this race only costs the lock we would have taken anyway.
         let blocking_groups =
-            pplx_space_node_group_store::non_default_node_group_count(&self.pool).await?;
+            pplx_space_node_group_store::non_default_node_group_count(&self.db).await?;
         if blocking_groups != 0 {
             return Err(EnsureDefaultGroupError::SeedBlockedByExistingGroups {
                 other_groups: blocking_groups,
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         // Bound the wait, not just the hold: the tick has no Postgres timeout of
         // its own, so without this a conflicting writer holding `node_groups`
         // parks the seed for as long as it likes. Failing fast books a
@@ -162,15 +161,13 @@ impl NodeGroupSink for NodeGroupDbStore {
         // invisible to a plain SELECT, because ACCESS SHARE conflicts only with
         // ACCESS EXCLUSIVE — Postgres admits a lock request that doesn't
         // conflict with the wait queue's mask. The bound is for this tick alone.
-        tx.set_local_lock_timeout(self.seed_lock_timeout)
-            .await
-            .map_err(sqlx::Error::from)?;
-        pplx_space_node_group_store::locks::lock_node_groups_share_row_exclusive(&mut *tx).await?;
+        tx.set_local_lock_timeout(self.seed_lock_timeout).await?;
+        pplx_space_node_group_store::locks::lock_node_groups_share_row_exclusive(&mut tx).await?;
 
         // Both facts are re-read under the lock: another replica may have
         // seeded a default since the fast path (making us a reader), or a
         // group may have appeared (blocking the seed).
-        if let Some(existing) = select_default_group(&mut *tx).await? {
+        if let Some(existing) = select_default_group(&mut tx).await? {
             // `Existing`, not `Seeded`: another replica performed the INSERT
             // and owes the audit entry for it. This call only read the row.
             //
@@ -180,7 +177,7 @@ impl NodeGroupSink for NodeGroupDbStore {
             return Ok(EnsuredDefaultGroup::Existing(existing));
         }
         let other_groups =
-            pplx_space_node_group_store::non_default_node_group_count(&mut *tx).await?;
+            pplx_space_node_group_store::non_default_node_group_count(&mut tx).await?;
         if other_groups != 0 {
             // Same: rollback-on-drop releases the table lock, and no write has
             // happened. Returning an error while holding a table-level lock is
@@ -192,7 +189,7 @@ impl NodeGroupSink for NodeGroupDbStore {
         // The insert reports only whether the row went in; the name is
         // deliberately not read back — see below.
         let inserted =
-            pplx_space_node_group_store::insert_default_node_group(&mut *tx, id, seed_name).await?;
+            pplx_space_node_group_store::insert_default_node_group(&mut tx, id, seed_name).await?;
         if !inserted {
             // Unreachable as reasoned above: under the lock we have just
             // established the table holds no default and no other group, so
@@ -225,11 +222,9 @@ impl NodeGroupSink for NodeGroupDbStore {
         }))
     }
 
-    async fn non_default_group_count(&self) -> Result<i64, sqlx::Error> {
+    async fn non_default_group_count(&self) -> Result<i64, DbError> {
         // `is_default` is NOT NULL, so `NOT is_default` has no third case.
-        pplx_space_node_group_store::non_default_node_group_count(&self.pool)
-            .await
-            .map_err(sqlx::Error::from)
+        pplx_space_node_group_store::non_default_node_group_count(&self.db).await
     }
 }
 
