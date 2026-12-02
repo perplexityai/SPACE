@@ -282,6 +282,37 @@ resource "aws_iam_role_policy" "cluster_controller_snapshots_reap" {
   policy = data.aws_iam_policy_document.cluster_controller_snapshots_reap.json
 }
 
+# S3 object permissions for offline suspended-sandbox memory drops. The cluster
+# controller probes and reads the pinned full suspend snapshot's metadata
+# (`HeadObject`, `GetObject`), copies its disk artifact server-side into a new
+# disk-snapshot prefix within `snapshots_bucket` (`CopyObject`, or
+# `CreateMultipartUpload` + `UploadPartCopy` + `CompleteMultipartUpload` with
+# `AbortMultipartUpload` cleanup above 4 GiB), and writes the disk snapshot's
+# `metadata.json` (`PutObject`). `cluster_controller_snapshots_reap` on the
+# same role already grants bucket-scoped `s3:ListBucket` on
+# `local.snapshots_bucket_arn`.
+data "aws_iam_policy_document" "cluster_controller_snapshots_copy" {
+  statement {
+    sid = "SandboxMemoryDropSnapshotObjects"
+
+    actions = [
+      "s3:AbortMultipartUpload",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+
+    resources = [
+      local.snapshots_bucket_objects,
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_controller_snapshots_copy" {
+  name   = "${local.name}-cluster-controller-snapshots-copy"
+  role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
+  policy = data.aws_iam_policy_document.cluster_controller_snapshots_copy.json
+}
+
 // Template twin metadata for the `runtime_upgrade` loop's template campaigns.
 // A campaign gives a release a twin bound to another execution environment:
 // the controller reads the build's shared `metadata.json` (and, for a build
