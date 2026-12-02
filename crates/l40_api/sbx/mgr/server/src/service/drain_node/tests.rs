@@ -5090,28 +5090,187 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
     );
 }
 
-/// A confirm whose read under the artifact locks stalls, here on the
-/// database's mutex, doesn't hold the call past its timeout: the preview
-/// answers `DeadlineExceeded`, and once the stall ends the read, given up,
-/// drops the locks.
+/// A runtime for a test service's background loops, shut down without
+/// waiting for them: a loop that waits for a held database, as the
+/// watchdog's sweep does, never stops the test's own runtime, which runs the
+/// call, its deadline and the node-manager.
+struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundRuntime {
+    /// One worker, its threads named `name`.
+    fn named(name: &str) -> Self {
+        Self(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name(name)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ))
+    }
+
+    /// What `build` builds, its background loops spawned here.
+    fn build<T>(&self, build: impl FnOnce() -> T) -> T {
+        let _entered = self.0.as_ref().unwrap().enter();
+        build()
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// A confirm whose read under the artifact locks stalls, here inside the
+/// database, doesn't hold the call past its timeout: the preview answers
+/// `DeadlineExceeded` while the stalled confirm holds the row's lock, and
+/// once the stall ends the read, given up, stops before its next step and
+/// drops the lock.
+///
+/// The stall is the first statement run on a thread other than the call's
+/// and the background loops': the confirm's blocking thread, whose first
+/// statement is its read, after it has taken the lock. The test waits for it
+/// as an event, after the answer, within a bound.
 #[tokio::test]
 async fn a_stalled_full_preview_confirm_answers_by_its_deadline_and_frees_the_locks() {
+    use crate::db::fixture::{TraceEvent, TraceEventCodes};
+    use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as P;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock, mpsc};
+    const BACKGROUND: &str = "full-preview-stall-test-background";
+    struct Stall {
+        stalled: tokio::sync::oneshot::Sender<()>,
+        released: mpsc::Receiver<()>,
+    }
+    static STALL: Mutex<Option<Stall>> = Mutex::new(None);
+    static CALL_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+    static JOB_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    // The confirm's first statement waits there, holding the database, until
+    // the test releases it: its read under the lock can't go on. While
+    // counting, its upload-job lookups are counted.
+    fn stall_the_confirm(event: TraceEvent<'_>) {
+        let thread = std::thread::current();
+        if thread.name() == Some(BACKGROUND) || CALL_THREAD.get() == Some(&thread.id()) {
+            return;
+        }
+        if let TraceEvent::Stmt(_, sql) = event
+            && COUNTING.load(Ordering::SeqCst)
+            && sql.contains("FROM jobs")
+        {
+            JOB_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        }
+        let stall = STALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(Stall { stalled, released }) = stall {
+            let _ = stalled.send(());
+            // Bounded, so a confirm that blocks the call fails rather than hangs.
+            let _ = released.recv_timeout(Duration::from_secs(3));
+        }
+    }
+    CALL_THREAD.set(std::thread::current().id()).unwrap();
+    let inventory = orphan_inventory(P {
+        complete: true,
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..P::default()
+    });
+    let mut conn = crate::db::test_conn();
+    let id = started_sandbox(&conn);
+    // A pinned snapshot without a durable copy: a read that goes on past its
+    // scans looks up its upload job.
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(stall_the_confirm))
+        .unwrap();
+    let background = BackgroundRuntime::named(BACKGROUND);
+    let mut service = background.build(|| service_with_node_manager(conn, &inventory));
+    let mut actions = DrainActions::default();
+    actions.call_timeout = Duration::from_secs(1);
+    service.drain_actions = std::sync::Arc::new(actions);
+    let (stalled, stall_seen) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    *STALL.lock().unwrap() = Some(Stall { stalled, released });
+    let read_lock = || {
+        service
+            .write_gate
+            .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+    };
+    assert!(
+        read_lock().is_some(),
+        "the row's lock is free before the call"
+    );
+
+    let started = std::time::Instant::now();
+    let error = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await
+        .expect_err("the stalled preview answered");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(
+        error
+            .metadata()
+            .get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA)
+            .unwrap(),
+        "orphan_inventory_incomplete"
+    );
+    tokio::time::timeout(Duration::from_secs(2), stall_seen)
+        .await
+        .expect("the confirm stalled in its read under the lock within 2 s")
+        .unwrap();
+    assert!(read_lock().is_none(), "the stalled confirm holds its lock");
+
+    // Given up when the call ended, the read finishes its scans and stops
+    // before it looks up `sbx-a`'s upload job.
+    COUNTING.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while read_lock().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the lock stayed held");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    COUNTING.store(false, Ordering::SeqCst);
+    assert_eq!(
+        JOB_LOOKUPS.load(Ordering::SeqCst),
+        0,
+        "the stalled confirm's read, given up, looked up no upload job"
+    );
+    assert!(service.read_plan_reads_while(|| false).is_err());
+}
+
+/// A full preview whose database is held from its orphan walk onward still
+/// answers `DeadlineExceeded` by its deadline: nothing on the call's own
+/// path waits for the database between the walk and the confirm, whose read
+/// waits on its blocking thread, holding the row's lock. Once the hold ends,
+/// the lock is free.
+#[tokio::test]
+async fn a_full_preview_whose_database_is_held_after_its_walk_answers_by_its_deadline() {
     use pplx_space_node_mgr_client::proto::{
         ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
     };
     use std::sync::{Arc, Mutex, mpsc};
     let (walked, walk_seen) = mpsc::channel::<()>();
-    let (stalled, stall_seen) = tokio::sync::oneshot::channel::<()>();
-    let stall_seen = Arc::new(Mutex::new(Some(stall_seen)));
-    // The walk answers only once the database is held, so the first read is
-    // done and the confirm's read waits on the database.
+    let (held, hold_seen) = tokio::sync::oneshot::channel::<()>();
+    let hold_seen = Arc::new(Mutex::new(Some(hold_seen)));
+    // The walk answers only once the database is held.
     let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary_async("ListOrphanCandidates", move |_: Q| {
             let walked = walked.clone();
-            let stall_seen = stall_seen.lock().unwrap().take();
+            let hold_seen = hold_seen.lock().unwrap().take();
             async move {
-                walked.send(()).unwrap();
-                stall_seen.unwrap().await.unwrap();
+                let _ = walked.send(());
+                if let Some(hold_seen) = hold_seen {
+                    let _ = hold_seen.await;
+                }
                 Ok(P {
                     complete: true,
                     orphan_inventory_coverage: Some(valid_orphan_coverage()),
@@ -5122,7 +5281,8 @@ async fn a_stalled_full_preview_confirm_answers_by_its_deadline_and_frees_the_lo
         .serve();
     let conn = crate::db::test_conn();
     let id = started_sandbox(&conn);
-    let mut service = service_with_node_manager(conn, &inventory);
+    let background = BackgroundRuntime::named("full-preview-hold-test-background");
+    let mut service = background.build(|| service_with_node_manager(conn, &inventory));
     let mut actions = DrainActions::default();
     actions.call_timeout = Duration::from_secs(1);
     service.drain_actions = std::sync::Arc::new(actions);
@@ -5130,43 +5290,38 @@ async fn a_stalled_full_preview_confirm_answers_by_its_deadline_and_frees_the_lo
     let holder = std::thread::spawn({
         let db = service.db.clone();
         move || {
-            walk_seen.recv().unwrap();
-            let _held = db.lock().unwrap();
-            stalled.send(()).unwrap();
-            // Bounded, so a confirm that blocks the call fails rather than hangs.
-            let _ = released.recv_timeout(Duration::from_secs(10));
+            walk_seen
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the preview started its orphan walk within 2 s");
+            let _held = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = held.send(());
+            // Bounded, so a call that waits for the database answers late
+            // rather than hangs.
+            let _ = released.recv_timeout(Duration::from_secs(3));
         }
     });
+    let read_lock = || {
+        service
+            .write_gate
+            .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+    };
+    assert!(
+        read_lock().is_some(),
+        "the row's lock is free before the call"
+    );
 
-    assert_eq!(service.write_gate.artifact_lock_handles(&id), 0);
-    let call = tokio::spawn({
-        let service = service.clone();
-        async move {
-            let started = std::time::Instant::now();
-            let answer = service
-                .preview_drain_node_with_work(
-                    full_preview_request(),
-                    std::future::ready(work_of(&service)),
-                    std::future::ready(Ok(None)),
-                )
-                .await;
-            (answer, started.elapsed())
-        }
-    });
-    // The confirm has entered and stalls: it holds the row's lock while its
-    // read waits on the database.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while service.write_gate.artifact_lock_handles(&id) == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the confirm never took its lock"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let (answer, elapsed) = call.await.unwrap();
-    let error = answer.unwrap_err();
+    let started = std::time::Instant::now();
+    let error = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await
+        .expect_err("the preview answered with its database held");
+    let elapsed = started.elapsed();
     assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     assert_eq!(
         error
             .metadata()
@@ -5174,21 +5329,19 @@ async fn a_stalled_full_preview_confirm_answers_by_its_deadline_and_frees_the_lo
             .unwrap(),
         "orphan_inventory_incomplete"
     );
-    let read_lock = || {
-        service
-            .write_gate
-            .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
-    };
-    assert!(read_lock().is_none(), "the stalled confirm holds its lock");
+    assert!(
+        read_lock().is_none(),
+        "the confirm holds the row's lock while it waits for the held database"
+    );
 
-    release.send(()).unwrap();
+    let _ = release.send(());
     holder.join().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while read_lock().is_none() {
         assert!(std::time::Instant::now() < deadline, "the lock stayed held");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert!(service.read_plan_reads_while(|| false).is_err());
+    assert!(service.read_plan_reads().is_ok(), "the database is free");
 }
 
 /// A read given up ([`SandboxManagerService::read_plan_reads_while`]) asks
