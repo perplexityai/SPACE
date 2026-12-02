@@ -4,7 +4,7 @@ import time
 from typing import Any
 
 import space_smoke as smoke
-from space_smoke.drain_v2 import REPORT_SECONDS, WAIT_EXTERNAL
+from space_smoke.drain_v2 import REPORT_SECONDS, VIEW_REPORTED_FIELD, WAIT_EXTERNAL, timestamp_seconds
 from space_smoke.runtime import InconclusiveSmoke, run_concurrently
 
 # The drain's hold: long enough that the held resident keeps the drain open
@@ -104,6 +104,9 @@ def v2_drain_holds_a_rowless_cache_directory(test: smoke.CommandSandboxFixture) 
             if isinstance(rowless, BaseException):
                 raise rowless
             orphan, removal = planted
+            # The plant saw the quarantined row by now; a report stored after
+            # this was made with the row there.
+            adopted_by = time.time()
             test.record("planted_sandbox", orphan)
             if rowless is None:
                 raise InconclusiveSmoke(
@@ -133,8 +136,10 @@ def v2_drain_holds_a_rowless_cache_directory(test: smoke.CommandSandboxFixture) 
                 state=drain.node_state(orphan),
             )
             report = drain.wait_for_report(
-                lambda report: drain.reported(report) and orphan in drain.pending_entries(report),
-                "the drain stopped naming the adopted sandbox before it was removed",
+                lambda report: drain.reported(report)
+                and (timestamp_seconds(report.get(VIEW_REPORTED_FIELD)) or 0) > adopted_by
+                and orphan in drain.pending_entries(report),
+                "no report made once the worker held the row still named the adopted sandbox",
                 timeout=2 * REPORT_SECONDS,
             )
             test.record("adopted_report", report)
