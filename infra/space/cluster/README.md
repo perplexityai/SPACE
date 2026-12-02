@@ -144,7 +144,15 @@ node's disk. To reclaim them, set
 and any of `engageFraction`, `targetFraction`, `minIdleSecs`, `intervalSecs` and
 `reuploadMaxPerTick` you want to differ from the binary's defaults. The chart's
 `templates/daemonset.yaml` renders each one you set as its `SPACE_SBX_EVICT_*`
-variable; one you leave out keeps its default. `EvictionConfig` in
+variable; one you leave out keeps its default. The target can still move:
+sandbox-manager clamps both fractions to 0–1, and when the target, yours or
+the 0.70 default, is not below a positive `engageFraction`, it logs a warning
+and uses `engageFraction` minus 0.10, never below 0, as the target
+(`validate_fraction_pair` in `crates/l40_api/sbx/mgr/server/src/disk_usage.rs`).
+So with `engageFraction: "0.5"` and no `targetFraction`, a tick that starts
+with the cache at least 50 % full stops evicting eligible copies only once
+the cache is below 40 % full, not 70 %. With `engageFraction` 0 every tick
+runs, and the target is used as set. `EvictionConfig` in
 `crates/l40_api/sbx/mgr/server/src/sandbox_eviction.rs` documents each one and
 its default, and the comments in the chart's `values-kind.yaml` explain the
 bench's choices. `install.sh` passes your file to the `space-builder` release
