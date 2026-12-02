@@ -161,12 +161,16 @@ without an owner shows up as a failed check, not as a sandbox.
 Two `nodes` `flows` steps check v2 drain readiness without changing a node:
 `node-drain-preview` runs Check v2 drain readiness on the node page of the
 worker with the most sandboxes and checks the badge against the API's answer.
-It expects a 200 and checks the panel's counts against its receipt; it accepts
-only the refusals `ACCEPTED_PREVIEW_REFUSALS` in [`src/nodes.ts`](src/nodes.ts)
-names (a recorded drain's 409, a worker too old for a receipt's 501, and the
-409 for a sandbox between lifecycle states, which a freshly seeded stack can
-answer for about five minutes), each by its exact status and reason, and
-checks the failure the panel shows for it.
+It expects a 200 and checks the panel's counts against its receipt, and that
+the panel shows no "Could not check this node" box; for a 200 whose verdict is
+`unknown`, evidence the API rejected, it checks that the panel's Reasons
+table lists every reason, in order, reading each of its pages. It accepts only the refusals `ACCEPTED_PREVIEW_REFUSALS` in
+[`src/nodes.ts`](src/nodes.ts) names (a recorded drain's 409, a worker too old
+for a receipt's 501, and the 409 for a sandbox between lifecycle states, which
+a freshly seeded stack can answer for about five minutes), each by its exact
+status and reason. For any non-200 with a body, accepted or not (a 503
+`node_unreachable` among them), it checks that the panel names it by the
+console's label.
 `nodes-drain-preview-all` runs Check all listed workers and checks the badge
 for each worker across the node table, with at most four checks in flight. Both
 fail on any admin write the page sends while they run and check that each

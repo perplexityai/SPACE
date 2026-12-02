@@ -6,6 +6,7 @@ import {
   isWait,
   pendingCounts,
   previewFailure,
+  previewPanel,
   previewPath,
   previewRow,
   previewReadiness,
@@ -99,11 +100,11 @@ test('a failed preview is told apart by the reason the API gives', () => {
   assert.match(previewFailure(apiError(503, { reason: 'node_busy' }, 'busy')).message, /again in a few seconds/);
   assert.equal(previewFailure(apiError(409, { reason: 'drain_v2_in_progress' }, 'held')).kind, 'draining');
   assert.equal(previewFailure(apiError(409, { reason: 'orphaned_seal' }, 'sealed')).kind, 'orphaned_seal');
-  assert.equal(previewFailure(apiError(502, { reason: 'node_unreachable' }, 'node unreachable: refused')).kind, 'unreachable');
+  assert.equal(previewFailure(apiError(503, { reason: 'node_unreachable' }, 'node unreachable: refused')).kind, 'unreachable');
   const older = previewFailure(apiError(501, { reason: 'node_version_unsupported' }, 'too old'));
   assert.equal(older.kind, 'unsupported');
   assert.match(older.message, /^too old\. Upgrade the node's sandbox-manager and node-api/);
-  assert.deepEqual(previewFailure(apiError(502, { reason: 'node_preview_failed' }, 'drain preview failed: x')), {
+  assert.deepEqual(previewFailure(apiError(503, { reason: 'node_preview_failed' }, 'drain preview failed: x')), {
     kind: 'error',
     message: 'drain preview failed: x',
     refusals: [],
@@ -127,15 +128,15 @@ const REFUSALS = [
 
 test("a failed preview keeps every refusal the API reports, whatever the node's answer", () => {
   for (const [status, reason, kind] of [
-    [502, 'node_unreachable', 'unreachable'],
+    [503, 'node_unreachable', 'unreachable'],
     [501, 'node_version_unsupported', 'unsupported'],
-    [502, 'node_preview_failed', 'error'],
+    [503, 'node_preview_failed', 'error'],
   ]) {
     const failure = previewFailure(apiError(status, { reason, refusals: REFUSALS }, 'x'));
     assert.equal(failure.kind, kind, reason);
     assert.deepEqual(failure.refusals, REFUSALS, reason);
   }
-  assert.deepEqual(previewFailure(apiError(502, { reason: 'node_unreachable', refusals: 'not a list' })).refusals, []);
+  assert.deepEqual(previewFailure(apiError(503, { reason: 'node_unreachable', refusals: 'not a list' })).refusals, []);
   assert.equal(refusalsText([]), null);
   assert.equal(
     refusalsText(REFUSALS),
@@ -155,14 +156,14 @@ test('failed checks preserve typed details but never take a green verdict', () =
       reasons: [...result.reasons, { code, source: 'postgres' }],
     }), 'Could not verify readiness');
   }
-  assert.equal(failedReadiness(apiError(502, { verdict: 'clean', checked_at: CHECKED, reasons: [] })).verdict, 'unknown');
+  assert.equal(failedReadiness(apiError(503, { verdict: 'clean', checked_at: CHECKED, reasons: [] })).verdict, 'unknown');
   assert.equal(previewRow({ id: NODE }, { ok: false, error: new Error('connection reset') }).readiness.verdict, 'unknown');
 });
 
 test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave', () => {
   const reason = { code: 'node_unreachable', source: 'node' };
   const error = apiError(
-    502,
+    503,
     { reason: 'node_unreachable', refusals: REFUSALS, verdict: 'unknown', checked_at: CHECKED, reasons: [reason] },
     'node unreachable: connection refused',
   );
@@ -173,6 +174,52 @@ test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave
   });
   const value = preview({ verdict: 'clean', checked_at: CHECKED, reasons: [] });
   assert.equal(previewRow({ id: NODE }, { ok: true, value }).failure, null);
+});
+
+// The API's answer for a node whose evidence can't establish readiness
+// (`drain_preview.rs`): a 200 with the verdict `unknown`, the reasons, and
+// `error` and `reason` naming the first.
+const unprovenAnswer = (code) => preview({
+  verdict: 'unknown',
+  checked_at: CHECKED,
+  error: 'could not verify v2 drain readiness',
+  reason: code,
+  reasons: [{ code, source: 'node' }],
+  orphan_inventory_coverage: undefined,
+});
+
+test('a 200 unknown answer shows UNKNOWN with its reasons and no error box', () => {
+  for (const code of ['evidence_limit', 'invalid_evidence', 'orphan_inventory_incomplete']) {
+    const answer = unprovenAnswer(code);
+    const panel = previewPanel(answer, null, null);
+    assert.equal(panel.readiness?.verdict, 'unknown', code);
+    assert.deepEqual(panel.readiness?.reasons, [{ code, source: 'node' }], code);
+    assert.equal(readinessSummary(panel.readiness), 'Could not verify readiness', code);
+    assert.equal(panel.errorBox, null, code);
+    const row = previewRow({ id: NODE }, { ok: true, value: answer });
+    assert.equal(row.failure, null, code);
+    assert.equal(row.readiness.verdict, 'unknown', code);
+    assert.deepEqual(row.readiness.reasons.map((r) => r.code), [code]);
+  }
+});
+
+test('a 503 node_unreachable shows the unreachable label with its message and refusals', () => {
+  const reason = { code: 'node_unreachable', source: 'node' };
+  const error = apiError(
+    503,
+    { reason: 'node_unreachable', error: 'node unreachable: connection refused', refusals: REFUSALS, verdict: 'unknown', checked_at: CHECKED, reasons: [reason] },
+    'node unreachable: connection refused',
+  );
+  const panel = previewPanel(null, previewFailure(error), failedReadiness(error));
+  assert.equal(panel.readiness?.verdict, 'unknown');
+  assert.deepEqual(panel.readiness?.reasons, [reason]);
+  assert.deepEqual(panel.errorBox, {
+    type: 'warning',
+    title: 'Could not check this node (unreachable)',
+    message: 'node unreachable: connection refused',
+    refusals: refusalsText(REFUSALS),
+  });
+  assert.deepEqual(previewPanel(null, null, null, true), { readiness: null, errorBox: null });
 });
 
 test('at most the bound run at once, items settle as they finish, and results keep their order', async () => {

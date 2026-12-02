@@ -640,13 +640,18 @@ ROLLBACK_REFUSAL_CODE = "The system is not in a state required for the operation
 ROLLBACK_SEALED_MARKER = "node activations are sealed"
 ROLLBACK_LATE_TEXT = "the sandbox is stopped"
 # The preview (GET .../drain-v2-preview) answers the node's report: the
-# entries under the stored report's keys. A node with a v2 drain recorded, a
-# cancel pending included, is refused 409 with `drain_v2_in_progress`; a
-# node sealed with no drain recorded 409 with `orphaned_seal`. A node busy
-# with another drain call answers `ABORTED`, which the admin API reports as
-# a 503 with `node_busy` and a `Retry-After`: retryable contention that
-# changed nothing, so the harness asks again, within
-# PREVIEW_BUSY_RETRY_SECONDS.
+# entries under the stored report's keys, with a 200 whose `verdict` is
+# `unknown` when the admin API rejects the evidence, the node's receipt or
+# the control-plane snapshot; its `blocked` names the rejection before the
+# node's own entries. A node with a v2
+# drain recorded, a cancel pending included, is refused 409 with
+# `drain_v2_in_progress`; a node sealed with no drain recorded 409 with
+# `orphaned_seal`; a node that gave no usable evidence 503 with
+# `node_unreachable`, `node_report_missing` or `node_preview_failed`, and no
+# `Retry-After`. A node busy with another drain call answers `ABORTED`, which
+# the admin API reports as a 503 with `node_busy` and a `Retry-After`:
+# retryable contention that changed nothing, so the harness asks again,
+# within PREVIEW_BUSY_RETRY_SECONDS.
 PREVIEW_REFUSED_STATUS = 409
 PREVIEW_IN_PROGRESS_REASON = "drain_v2_in_progress"
 PREVIEW_ORPHANED_SEAL_REASON = "orphaned_seal"
@@ -968,7 +973,9 @@ class DrainV2Assertions:
         `LEFTOVER_SECONDS`, the run ends inconclusive with what it saw in
         `leftover_sandboxes`, as it does when a preview can't be read for as
         long. Every worker's preview must be read: one with no SPACE node row
-        yet counts as unread, and the rows are read again each round. Each
+        yet counts as unread, and so does a 200 whose `verdict` is `unknown`,
+        evidence the admin API rejected, whose lists prove nothing; the rows
+        are read again each round. Each
         leftover is classed by its control-plane row: one still live is the
         bench's (an earlier run's, such as one whose cleanup failed, which
         stays that run's failure); one the control plane has deleted or is
@@ -986,12 +993,16 @@ class DrainV2Assertions:
                     unread[name] = "no SPACE node row"
                     continue
                 try:
-                    pending = self._control.drain_v2_preview(node_id).get("pending") or []
+                    preview = self._control.drain_v2_preview(node_id)
                 except ScenarioTimedOut:
                     raise
                 except Exception as error:  # noqa: BLE001 - a worker still coming up is read again
                     unread[name] = repr(error)[:300]
                     continue
+                if preview.get("verdict") == "unknown":
+                    unread[name] = f"readiness unknown: {preview.get('reason')}"
+                    continue
+                pending = preview.get("pending") or []
                 left = [
                     str(entry.get("sandbox_id"))
                     for entry in pending
@@ -1557,8 +1568,9 @@ class DrainV2Assertions:
     def settled_preview(self, *, timeout: float) -> dict[str, Any]:
         """`preview` once it answers 200, waiting out only a 409
         `lifecycle_settling`: a just-stopped sandbox's execution row counts as
-        a restore in flight until the restore-ownership TTL ages it out.
-        Records how long the wait took."""
+        a restore in flight until the restore-ownership TTL ages it out. A
+        200 whose `verdict` is `unknown`, evidence the admin API rejected, is
+        no reading, and fails the run. Records how long the wait took."""
 
         started = time.monotonic()
         while True:
@@ -1574,6 +1586,12 @@ class DrainV2Assertions:
                     refusal=str(refusal)[:2000],
                 )
                 self._fixture.wait(10)
+        self._fixture.verify(
+            report.get("verdict") != "unknown",
+            "the preview answered, but its evidence could not establish readiness",
+            reason=report.get("reason"),
+            reasons=report.get("reasons"),
+        )
         self._fixture.record("preview_settled_after_seconds", round(time.monotonic() - started))
         return report
 
@@ -3321,8 +3339,9 @@ class DrainV2Assertions:
         """A drain preview of the worker succeeds within `timeout`, which only
         an unsealed node with no v2 drain recorded answers: a sealed one is
         refused (`orphaned_seal`), and so is one whose drain or cancel is
-        still recorded (`drain_v2_in_progress`). Retried while the node's
-        services may still be starting; the report."""
+        still recorded (`drain_v2_in_progress`). Any 200 is the node's answer,
+        a `verdict` of `unknown` included, so it shows the node unsealed.
+        Retried while the node's services may still be starting; the report."""
 
         deadline = time.monotonic() + timeout
         while True:

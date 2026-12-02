@@ -2,7 +2,12 @@
 // `GET /v1/nodes/{id}/drain-v2-preview` (`routes/admin/nodes/drain_preview.rs`).
 // The node answers what an evacuating v2 drain would find on it now, and
 // changes nothing: it seals nothing, starts nothing and writes nothing. A node
-// a v2 drain holds isn't previewed.
+// a v2 drain holds isn't previewed. Evidence the API rejects, from the node's
+// receipt or the control-plane snapshot, is a 200 whose verdict is
+// `unknown`; a node that gave no usable evidence is a 503, and the API's
+// other refusals keep their own statuses (`previewFailure`). The API never
+// answers 502 or 504, which an edge proxy in front of the console can
+// replace with its own page.
 
 export const PREVIEW_CHANGES_NOTHING =
   "A readiness check is read-only: it does not cordon the node or start a drain.";
@@ -205,7 +210,7 @@ export function failedReadiness(err: unknown): Readiness {
 }
 
 // A failed preview read as the API answers it (`drain_preview.rs`): its
-// `reason` tells a node that can't be reached from one too old to preview,
+// `reason` tells a node that can't be reached (503) from one too old to preview,
 // one busy with another preview (retry it), one a v2 drain holds (never
 // previewed), and one sealed with no drain recorded (an orphaned seal); and
 // `refusals` lists what `:drain` would refuse the node for. Anything else, a
@@ -254,6 +259,46 @@ export function failureLabel(kind: PreviewFailureKind): string {
     default:
       return 'error';
   }
+}
+
+// The title of the panel's error box for a failed check.
+export function failureTitle(kind: PreviewFailureKind): string {
+  return `Could not check this node (${failureLabel(kind)})`;
+}
+
+export interface PreviewErrorBox {
+  type: 'error' | 'warning';
+  title: string;
+  message: string;
+  refusals: string | null;
+}
+
+export interface PreviewPanelView {
+  // The badge's readiness, or null while a check runs or before one.
+  readiness: Readiness | null;
+  // Shown only for a check that failed; a 200, an `unknown` one included,
+  // has its reasons and no error box.
+  errorBox: PreviewErrorBox | null;
+}
+
+// What the node page's readiness panel shows for the last check: the
+// answer's readiness, or a failed check's readiness and error box.
+export function previewPanel(
+  preview: DrainPreview | null,
+  failure: PreviewFailure | null,
+  failureReadiness: Readiness | null,
+  loading = false,
+): PreviewPanelView {
+  const readiness = loading ? null : preview ? previewReadiness(preview) : failureReadiness;
+  return {
+    readiness,
+    errorBox: failure ? {
+      type: failure.kind === 'error' ? 'error' : 'warning',
+      title: failureTitle(failure.kind),
+      message: failure.message,
+      refusals: refusalsText(failure.refusals),
+    } : null,
+  };
 }
 
 export type Settled<R> = { ok: true; value: R } | { ok: false; error: unknown };
@@ -305,7 +350,8 @@ export interface PreviewRow {
 }
 
 // One row of the nodes list's results table. A failed check keeps the
-// API's message and refusals beside its UNKNOWN readiness.
+// API's message and refusals beside its UNKNOWN readiness; a 200 `unknown`
+// is an answer, with its reasons and no failure.
 export function previewRow(node: { id: string }, result: Settled<DrainPreview>): PreviewRow {
   if (result.ok) {
     return { nodeId: node.id, readiness: previewReadiness(result.value), failure: null };

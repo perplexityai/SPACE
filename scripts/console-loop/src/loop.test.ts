@@ -81,7 +81,7 @@ test('a readiness check passes a non-200 only as a refusal the API sends on purp
   assert.equal(accepted(v2, 503, 'drain_v2_in_progress'), null);
   assert.equal(accepted(idle, 409, 'node_version_unsupported'), null);
   assert.equal(accepted(idle, 503, 'lifecycle_settling'), null);
-  for (const [status, reason] of [[502, 'node_unreachable'], [503, 'node_busy'], [409, 'orphaned_seal'], [502, 'node_report_missing'], [502, 'node_preview_failed'], [409, 'recheck_required']] as const) {
+  for (const [status, reason] of [[503, 'node_unreachable'], [503, 'node_busy'], [409, 'orphaned_seal'], [503, 'node_report_missing'], [503, 'node_preview_failed'], [409, 'recheck_required']] as const) {
     assert.equal(accepted(v2, status, reason), null, `${status} ${reason}`);
   }
   assert.equal(accepted(idle, 500), null);

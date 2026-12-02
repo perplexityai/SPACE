@@ -91,8 +91,36 @@ impl Code {
         }
     }
 
-    fn unknown_status(self) -> Option<StatusCode> {
-        Some(match self {
+    /// What the code says about readiness. Only complete evidence of a
+    /// blocker a v2 drain wouldn't get past is `NotClean`; every other code
+    /// leaves readiness `Unknown`. No code is `Clean`: only a complete check
+    /// with no reasons is.
+    pub(super) fn verdict(self) -> Verdict {
+        match self.class() {
+            Class::Blocker => Verdict::NotClean,
+            Class::Conflict
+            | Class::Unproven
+            | Class::ReadFailed
+            | Class::Unsupported
+            | Class::NoEvidence => Verdict::Unknown,
+        }
+    }
+
+    /// The status `Readiness::status` answers when this code decides. A
+    /// failed node call answers its error's status (`failure_with_refusals`),
+    /// and a failed final read answers the read's own status.
+    pub(super) fn status(self) -> StatusCode {
+        match self.class() {
+            Class::Blocker | Class::Unproven => StatusCode::OK,
+            Class::Conflict => StatusCode::CONFLICT,
+            Class::ReadFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            Class::Unsupported => StatusCode::NOT_IMPLEMENTED,
+            Class::NoEvidence => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn class(self) -> Class {
+        match self {
             Self::Stopped
             | Self::Quarantined
             | Self::CleanupFailed
@@ -109,16 +137,7 @@ impl Code {
             | Self::EvacuationUnrecorded
             | Self::UnsupportedSubstrate
             | Self::MissingInstance
-            | Self::StaleHeartbeat => return None,
-            Self::UnsupportedVersion => StatusCode::NOT_IMPLEMENTED,
-            Self::NodeBusy => StatusCode::SERVICE_UNAVAILABLE,
-            Self::PostgresReadFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::MissingReport
-            | Self::InvalidEvidence
-            | Self::NodeUnreachable
-            | Self::NodeReadFailed
-            | Self::OrphanInventoryIncomplete
-            | Self::EvidenceLimit => StatusCode::BAD_GATEWAY,
+            | Self::StaleHeartbeat => Class::Blocker,
             Self::NodeIdentityChanged
             | Self::DrainInProgress
             | Self::NonV2DrainInProgress
@@ -127,9 +146,52 @@ impl Code {
             | Self::ArtifactInFlight
             | Self::RecheckRequired
             | Self::LifecycleSettling
-            | Self::PoolClaimInFlight => StatusCode::CONFLICT,
-        })
+            | Self::PoolClaimInFlight => Class::Conflict,
+            Self::InvalidEvidence | Self::OrphanInventoryIncomplete | Self::EvidenceLimit => {
+                Class::Unproven
+            }
+            Self::PostgresReadFailed => Class::ReadFailed,
+            Self::UnsupportedVersion => Class::Unsupported,
+            // Each arises only where the node sent no report it could use:
+            // it didn't answer, answered without a report, or failed the
+            // preview (`DrainPreviewError::{Unreachable, NoReport, Failed}`),
+            // or was busy with another preview.
+            Self::MissingReport | Self::NodeUnreachable | Self::NodeReadFailed | Self::NodeBusy => {
+                Class::NoEvidence
+            }
+        }
     }
+}
+
+/// What a reason says about readiness, from the weakest claim on the answer
+/// to the strongest. The class decides the status of a check the admin API
+/// answers from its readiness; a preview the node failed answers its own
+/// error's status instead (`failure_with_refusals`), so
+/// `orphan_inventory_incomplete` is a 200 for a receipt without coverage but
+/// a 503 `node_preview_failed` when the node failed the preview with that
+/// signal. A check's strongest reason decides its status, so
+/// incomplete proof outranks a settling conflict, whatever the order that
+/// sources reported their facts in, and a failed read outranks both. No
+/// class answers 502 or 504: an edge proxy in front of the console can
+/// replace those with its own page, and the reasons would be lost.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Class {
+    /// Complete evidence of something a v2 drain wouldn't get past: 200,
+    /// `not_clean`.
+    Blocker,
+    /// Work in flight, changed evidence, or a drain or seal that holds the
+    /// node, so a check now can't be stable: 409, `unknown`.
+    Conflict,
+    /// The admin API rejected evidence, from the node's receipt or the
+    /// control-plane snapshot, that can't establish readiness: 200,
+    /// `unknown`.
+    Unproven,
+    /// The admin API's own read failed: 500, `unknown`.
+    ReadFailed,
+    /// The node predates the evidence a check needs: 501, `unknown`.
+    Unsupported,
+    /// The node gave no usable evidence: 503, `unknown`.
+    NoEvidence,
 }
 
 #[derive(Debug, Serialize)]
@@ -189,65 +251,91 @@ impl Readiness {
         });
     }
 
+    /// The reason that makes the answer `unknown` and decides its status:
+    /// the first of the strongest class among the reasons that leave
+    /// readiness unknown. `None` when every reason is a blocker, or there is
+    /// none: a blocker never decides an `unknown` answer.
+    fn deciding(&self) -> Option<&Reason> {
+        let unknown = || {
+            self.reasons
+                .iter()
+                .filter(|reason| reason.code.verdict() == Verdict::Unknown)
+        };
+        let strongest = unknown().map(|reason| reason.code.class()).max()?;
+        unknown().find(|reason| reason.code.class() == strongest)
+    }
+
+    /// Whether the cross-check of both evidence sources ran to completion.
+    fn cross_checked(&self) -> bool {
+        self.warm_pool_evictions.is_some()
+    }
+
     pub fn status(&self) -> StatusCode {
-        // Incomplete proof outranks a settling conflict, whatever the order
-        // that sources reported their facts.
-        self.reasons
-            .iter()
-            .filter_map(|reason| reason.code.unknown_status())
-            .max_by_key(StatusCode::as_u16)
-            .unwrap_or(if self.warm_pool_evictions.is_some() {
-                StatusCode::OK
-            } else {
-                StatusCode::BAD_GATEWAY
-            })
+        match self.deciding() {
+            Some(reason) => reason.code.status(),
+            // Blockers alone, or nothing: an answer once both sources were
+            // cross-checked. A check that stopped short with no reason to
+            // say why is one the admin API failed to complete.
+            _ if self.cross_checked() => StatusCode::OK,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
     }
 
-    pub fn local_evidence_invalid(&self) -> bool {
-        self.reasons.iter().any(|reason| {
-            matches!(
-                reason.code,
-                Code::EvidenceLimit | Code::InvalidEvidence | Code::OrphanInventoryIncomplete
-            )
-        })
-    }
-
-    pub fn body(self, mut body: serde_json::Value, status: StatusCode) -> serde_json::Value {
-        let verdict = if status != StatusCode::OK {
+    pub fn verdict(&self) -> Verdict {
+        if self.deciding().is_some() || !self.cross_checked() {
             Verdict::Unknown
         } else if self.reasons.is_empty() {
             Verdict::Clean
         } else {
             Verdict::NotClean
-        };
+        }
+    }
+
+    /// Whether the admin API rejected any evidence. Asked right after the
+    /// node's receipt is read, before Postgres, it is the node's evidence.
+    pub fn local_evidence_invalid(&self) -> bool {
+        !self.rejected_evidence().is_empty()
+    }
+
+    /// The reasons for evidence the admin API rejected: what the node sent,
+    /// or what the control-plane snapshot holds, can't establish readiness.
+    pub fn rejected_evidence(&self) -> Vec<&Reason> {
+        self.reasons
+            .iter()
+            .filter(|reason| reason.code.class() == Class::Unproven)
+            .collect()
+    }
+
+    /// `body` with the readiness fields, for an answer of `status`. The
+    /// verdict comes from the reasons, never from the status the route
+    /// answers: a check whose evidence can't establish readiness answers 200
+    /// `unknown`.
+    pub fn body(self, status: StatusCode, mut body: serde_json::Value) -> serde_json::Value {
+        let verdict = self.verdict();
         let fields = body.as_object_mut().expect("preview body is an object");
+        // Old consoles look only at the legacy blocked array. Never let a
+        // 200 that isn't clean look like a finishable empty report there:
+        // `not_clean` lists every reason, and `unknown` names the reason
+        // that decided it ahead of the node's own entries.
         if verdict == Verdict::NotClean {
-            // Old consoles only look at the legacy blocked array. Never let
-            // a complete blocker look like a finishable empty report there.
-            let blocked = self
-                .reasons
-                .iter()
-                .map(|reason| {
-                    let code =
-                        serde_json::to_value(reason.code).expect("readiness code serializes");
-                    let text = reason
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
-                    serde_json::json!({ "reason": text })
-                })
-                .collect();
+            let blocked = self.reasons.iter().map(legacy_blocked).collect();
             fields.insert("blocked".into(), serde_json::Value::Array(blocked));
-        } else if verdict == Verdict::Unknown && !fields.contains_key("error") {
+        } else if verdict == Verdict::Unknown
+            && status == StatusCode::OK
+            && let Some(reason) = self.deciding()
+        {
+            let mut blocked = vec![legacy_blocked(reason)];
+            if let Some(serde_json::Value::Array(node)) = fields.remove("blocked") {
+                blocked.extend(node);
+            }
+            fields.insert("blocked".into(), serde_json::Value::Array(blocked));
+        }
+        if verdict == Verdict::Unknown && !fields.contains_key("error") {
             fields.insert(
                 "error".into(),
                 serde_json::json!("could not verify v2 drain readiness"),
             );
-            if let Some(reason) = self
-                .reasons
-                .iter()
-                .find(|reason| reason.code.unknown_status() == Some(status))
-            {
+            if let Some(reason) = self.deciding() {
                 let code = if reason.code == Code::DrainInProgress {
                     serde_json::json!(super::drain_preview::DRAIN_IN_PROGRESS_REASON)
                 } else {
@@ -273,6 +361,16 @@ impl Readiness {
         }
         body
     }
+}
+
+/// `reason` as a legacy `blocked` entry: its detail, or its code in words.
+fn legacy_blocked(reason: &Reason) -> serde_json::Value {
+    let code = serde_json::to_value(reason.code).expect("readiness code serializes");
+    let text = reason
+        .detail
+        .clone()
+        .unwrap_or_else(|| code.as_str().unwrap_or_default().replace('_', " "));
+    serde_json::json!({ "reason": text })
 }
 
 pub(super) struct LocalRow {
@@ -916,8 +1014,90 @@ mod tests {
         let status = readiness.status();
         (
             status,
-            readiness.body(serde_json::json!({ "blocked": [] }), status),
+            readiness.body(status, serde_json::json!({ "blocked": [] })),
         )
+    }
+
+    /// The strongest class decides the status, the verdict and the
+    /// `reason`, whatever order the reasons arrived in: rejected evidence
+    /// outranks a blocker and a settling conflict (200 `unknown`, naming the
+    /// rejected code), and no usable evidence outranks rejected evidence
+    /// (503). A blocker never names the `reason` of an `unknown` answer,
+    /// even one whose cross-check didn't run.
+    #[test]
+    fn the_strongest_class_decides_the_status_verdict_and_reason() {
+        let answer = |codes: &[Code], cross_checked: bool| {
+            let mut readiness = Readiness::default();
+            for &code in codes {
+                readiness.push(code, Source::Node, None, None);
+            }
+            if cross_checked {
+                readiness.warm_pool_evictions = Some(0);
+            }
+            let status = readiness.status();
+            let body = readiness.body(status, serde_json::json!({}));
+            (status, body["verdict"].clone(), body.get("reason").cloned())
+        };
+        let unproven_over_blocker = &[Code::Stopped, Code::InvalidEvidence][..];
+        let unproven_over_conflict = &[Code::LifecycleSettling, Code::EvidenceLimit][..];
+        let no_evidence_over_unproven =
+            &[Code::OrphanInventoryIncomplete, Code::NodeUnreachable][..];
+        for (codes, cross_checked, status, verdict, reason) in [
+            (
+                unproven_over_blocker,
+                true,
+                StatusCode::OK,
+                "unknown",
+                Some("invalid_evidence"),
+            ),
+            (
+                unproven_over_conflict,
+                true,
+                StatusCode::OK,
+                "unknown",
+                Some("evidence_limit"),
+            ),
+            (
+                no_evidence_over_unproven,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                Some("node_unreachable"),
+            ),
+            (
+                &[Code::Stopped, Code::LifecycleSettling][..],
+                true,
+                StatusCode::CONFLICT,
+                "unknown",
+                Some("lifecycle_settling"),
+            ),
+            (
+                &[Code::Stopped][..],
+                true,
+                StatusCode::OK,
+                "not_clean",
+                None,
+            ),
+            (
+                &[Code::Stopped][..],
+                false,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown",
+                None,
+            ),
+        ] {
+            for order in [codes.to_vec(), codes.iter().rev().copied().collect()] {
+                assert_eq!(
+                    answer(&order, cross_checked),
+                    (
+                        status,
+                        serde_json::json!(verdict),
+                        reason.map(|r| serde_json::json!(r))
+                    ),
+                    "{order:?}, cross-checked: {cross_checked}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -925,7 +1105,7 @@ mod tests {
         let started = SandboxLifecycleState::Started.into();
         for (lifecycle, cleanup) in [(started, -1), (0, 0), (-1, 0)] {
             let (status, body) = evaluate_wire(lifecycle, cleanup, None);
-            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(status, StatusCode::OK);
             assert_eq!(body["verdict"], "unknown");
             assert_eq!(body["reasons"][0]["code"], "invalid_evidence");
         }
@@ -995,7 +1175,7 @@ mod tests {
             SandboxLifecycleState::Started,
             Some(DrainPendingReason::Unspecified),
         );
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(body["verdict"], "unknown");
         assert_eq!(body["reasons"][0]["code"], "invalid_evidence");
     }
@@ -1026,7 +1206,7 @@ mod tests {
             &mut readiness,
         );
         let status = readiness.status();
-        let body = readiness.body(serde_json::json!({}), status);
+        let body = readiness.body(status, serde_json::json!({}));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["reasons"][0]["code"], "stopped");
         assert_eq!(body["reasons"][1]["code"], "activation_in_flight");
@@ -1076,7 +1256,7 @@ mod tests {
                 &mut readiness,
             );
             let status = readiness.status();
-            readiness.body(serde_json::json!({}), status)
+            readiness.body(status, serde_json::json!({}))
         };
         for (state, name) in [
             (PoolSlotState::Ready, Some("worker")),

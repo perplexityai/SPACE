@@ -5,10 +5,9 @@ import { Alert, Button, Card, Descriptions, Progress, Space, Table, Tag, Typogra
 
 import {
   PREVIEW_TOOLTIP,
-  failureLabel,
   isWait,
   pendingCounts,
-  previewReadiness,
+  previewPanel,
   readinessSummary,
   refusalsText,
   type DrainPreview,
@@ -80,7 +79,7 @@ export function DrainPreviewPanel({
 }) {
   const pending = Array.isArray(preview?.pending) ? preview.pending : [];
   const counts = pendingCounts(pending);
-  const result = loading ? null : preview ? previewReadiness(preview) : failureReadiness;
+  const { readiness: result, errorBox } = previewPanel(preview, failure, failureReadiness, loading);
   return (
     <Card
       size="small"
@@ -97,16 +96,16 @@ export function DrainPreviewPanel({
       {result ? (
         <div data-testid="drain-preview-verdict" style={{ marginBottom: 12 }}><ReadinessBadge result={result} /></div>
       ) : null}
-      {failure ? (
+      {errorBox ? (
         <Alert
-          type={failure.kind === 'error' ? 'error' : 'warning'}
+          type={errorBox.type}
           showIcon
-          title={`Could not check this node (${failureLabel(failure.kind)})`}
+          title={errorBox.title}
           description={
             <>
-              <div>{failure.message}</div>
-              {refusalsText(failure.refusals) ? (
-                <div data-testid="drain-preview-refusals">{refusalsText(failure.refusals)}</div>
+              <div>{errorBox.message}</div>
+              {errorBox.refusals ? (
+                <div data-testid="drain-preview-refusals">{errorBox.refusals}</div>
               ) : null}
             </>
           }
@@ -114,7 +113,7 @@ export function DrainPreviewPanel({
         />
       ) : null}
       {result?.reasons.length ? (
-        <>
+        <div data-testid="drain-preview-reasons">
           <Title level={5}>Reasons</Title>
           <Table
             size="small"
@@ -127,7 +126,7 @@ export function DrainPreviewPanel({
               { title: 'Detail', dataIndex: 'detail' },
             ]}
           />
-        </>
+        </div>
       ) : null}
       {result?.orphanInventoryCoverage ? (
         <Descriptions size="small" column={1} title="Orphan inventory coverage">
