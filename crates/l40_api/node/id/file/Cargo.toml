@@ -1,0 +1,22 @@
+[package]
+name = "pplx-space-node-id-file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+# internal
+pplx-space-accounts = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }

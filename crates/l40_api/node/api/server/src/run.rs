@@ -3,7 +3,6 @@
 //! assembly. This is what the `space-node-api-svc` binary's `main` used to
 //! hold; the binary now only parses flags and calls [`run`].
 
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +19,8 @@ use pplx_space_k8s_node_id::space_node_id;
 use pplx_space_node_api_client::proto::NodeRole;
 use pplx_space_node_api_client::proto::node_info_server::NodeInfoServer;
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternalServer;
+pub use pplx_space_node_id_file::NodeIdError;
+use pplx_space_node_id_file::resolve_node_id;
 use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -36,7 +37,6 @@ use tonic_health::server::HealthReporter;
 // API substrate reaches it remotely on worker pods. Keep it off the normal
 // worker auth surface with a distinct bearer token.
 const SPACE_INTERNAL_CONTROL_TOKEN_ENV: &str = "SPACE_INTERNAL_CONTROL_TOKEN";
-const SPACE_NODE_ID_ENV: &str = "SPACE_NODE_ID";
 const NODE_ID_PATH: &str = "/space/etc/node-id";
 /// The service name node-api reports to telemetry and names its local
 /// health surface with.
@@ -127,50 +127,6 @@ pub enum RunNodeApiError {
     Reflection(#[from] tonic_reflection::server::Error),
     #[error("node-api server exited with an error: {0}")]
     Serve(#[from] tonic::transport::Error),
-}
-
-/// Why node-api could not resolve or persist the node identity it serves under.
-#[derive(Debug, thiserror::Error)]
-pub enum NodeIdError {
-    #[error("failed to create node-id directory {path}: {source}")]
-    CreateDirectory {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to write temporary node-id {path}: {source}")]
-    WriteTemporary {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to replace node-id at {path}: {source}")]
-    Replace {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(
-        "failed to write node-id at {path} after atomic write failed ({atomic_error}): {source}"
-    )]
-    WriteAfterAtomicFailure {
-        path: PathBuf,
-        atomic_error: Box<NodeIdError>,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to read node-id {path}: {source}")]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("invalid node-id in {path}: {source}")]
-    Invalid {
-        path: PathBuf,
-        #[source]
-        source: uuid::Error,
-    },
 }
 
 /// Why the node-api TCP listener could not be bound.
@@ -414,93 +370,6 @@ async fn wait_for_sandbox_manager_capabilities(socket_path: &Path) {
 
 fn role_requires_sandbox_manager_capabilities(role: auth::NodeRole) -> bool {
     role == auth::NodeRole::Worker
-}
-
-fn write_node_id_atomically(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| NodeIdError::CreateDirectory {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
-    let temp_path = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp_path, format!("{node_id}\n")).map_err(|source| {
-        NodeIdError::WriteTemporary {
-            path: temp_path.clone(),
-            source,
-        }
-    })?;
-    std::fs::rename(&temp_path, path).map_err(|source| NodeIdError::Replace {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
-fn write_node_id(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
-    match write_node_id_atomically(path, node_id) {
-        Ok(()) => Ok(()),
-        Err(atomic_error) if path.exists() => {
-            std::fs::write(path, format!("{node_id}\n")).map_err(|source| {
-                NodeIdError::WriteAfterAtomicFailure {
-                    path: path.to_path_buf(),
-                    atomic_error: Box::new(atomic_error),
-                    source,
-                }
-            })
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn read_node_id(path: &Path) -> Result<Option<uuid::Uuid>, NodeIdError> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(NodeIdError::Read {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    let content = content.trim();
-    if content.is_empty() {
-        return Ok(None);
-    }
-
-    uuid::Uuid::parse_str(content)
-        .map(Some)
-        .map_err(|source| NodeIdError::Invalid {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn resolve_node_id_with_env(
-    path: &Path,
-    env_node_id: Option<String>,
-) -> Result<(String, String), NodeIdError> {
-    if let Some(node_id) = env_node_id
-        .map(|node_id| node_id.trim().to_string())
-        .filter(|node_id| !node_id.is_empty())
-    {
-        return Ok((node_id, SPACE_NODE_ID_ENV.to_string()));
-    }
-
-    if let Some(node_id) = read_node_id(path)? {
-        return Ok((node_id.to_string(), path.display().to_string()));
-    }
-
-    let node_id = NodeId::new();
-    write_node_id(path, node_id)?;
-    Ok((node_id.to_string(), path.display().to_string()))
-}
-
-fn resolve_node_id(path: &Path) -> Result<(String, String), NodeIdError> {
-    resolve_node_id_with_env(path, std::env::var(SPACE_NODE_ID_ENV).ok())
 }
 
 fn builder_node_id(value: &str) -> Result<NodeId, RunNodeApiError> {
