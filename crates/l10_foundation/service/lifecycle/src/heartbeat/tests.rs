@@ -1,7 +1,7 @@
 use super::*;
 
-/// The cadence a liveness monitor's window rests on: a process that is serving
-/// nothing at all still reports throughout.
+/// The cadence a caller relies on: a process that is serving nothing at all
+/// still reports throughout.
 #[tokio::test(start_paused = true)]
 async fn a_heartbeat_reports_once_per_interval_with_no_other_work() {
     let interval = Duration::from_secs(60);
@@ -27,9 +27,8 @@ async fn a_heartbeat_reports_once_per_interval_with_no_other_work() {
     );
 }
 
-/// A process that dies young still contributes a point, so its service's group
-/// is not empty for the window it lived in. (Which replica it was is not
-/// recoverable from this counter — see the granularity note on `run_heartbeat`.)
+/// A process that dies young still contributes a point for the window it lived
+/// in.
 #[tokio::test(start_paused = true)]
 async fn the_first_heartbeat_does_not_wait_out_the_interval() {
     let mut reported = 0usize;
@@ -48,12 +47,8 @@ async fn the_first_heartbeat_does_not_wait_out_the_interval() {
     );
 }
 
-/// Shutdown has to end the heartbeat. space-api awaits it through its
-/// `TaskTracker` drain, and the cluster controller through its reconciler join
-/// set on a 10-second budget — and there, blowing that budget does more than
-/// delay exit: the controller reports an unclean drain and *abandons* its
-/// leadership lease rather than releasing it, so a standby waits the lease out
-/// instead of taking over promptly.
+/// Shutdown has to end the heartbeat: a caller that awaits it while draining
+/// would otherwise wait out its whole drain budget.
 #[tokio::test(start_paused = true)]
 async fn cancelling_the_shutdown_token_ends_the_heartbeat_mid_flight() {
     let interval = Duration::from_secs(60);
