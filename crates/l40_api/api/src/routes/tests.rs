@@ -30,6 +30,20 @@ fn readyz_succeeds_when_reflector_is_ready_and_not_draining() {
 
 #[tokio::test]
 async fn app_state_takes_federated_identity_enabled_from_the_api_feature() -> TestResult {
+    // `AppState::from_pool` reads the environment: keep the substrate Direct so
+    // construction never reaches a cluster, and leave the federated-identity
+    // policy at its defaults.
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_K8S_CONTROL_PLANE",
+            Some(std::ffi::OsStr::new("false")),
+        ),
+        ("SPACE_FEDERATED_GRANT_AUDIENCE", None),
+        ("SPACE_FEDERATED_IDENTITY_ISSUER", None),
+        ("SPACE_FEDERATED_REJECTED_SUBJECTS", None),
+    ]) {
+        return Ok(());
+    }
     let db = pg_test_db().await?;
 
     let state = AppState::from_pool(db.pool.clone()).await?;
