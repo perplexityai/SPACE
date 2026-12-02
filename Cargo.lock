@@ -6922,6 +6922,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-spaced-client",
  "pplx-space-spaced-protocol",
+ "pplx-space-stream-relay",
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
@@ -9413,6 +9414,15 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-sql-locator",
  "sqlx",
+]
+
+[[package]]
+name = "pplx-space-stream-relay"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
