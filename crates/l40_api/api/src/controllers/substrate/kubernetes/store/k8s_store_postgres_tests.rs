@@ -2211,6 +2211,7 @@ mod k8s_store_postgres_behaviors {
         forget_pod_tracking_keeps_started_when_suspend_backup_is_unsafe,
         forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable,
         begin_restore_lifecycle_preserves_retry_and_marker_claim_rules,
+        user_restore_redrives_a_markerless_restoring_row_without_a_lease,
         evacuation_claim_takes_only_a_released_stopped_evacuation,
         a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure,
         user_restore_lease_blocks_concurrent_redrive_until_expiry,
@@ -9192,6 +9193,45 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
             }),
         }
     );
+    Ok(())
+}
+
+async fn user_restore_redrives_a_markerless_restoring_row_without_a_lease(
+    fixture: &PostgresStore,
+) -> TestResult {
+    // Arrange: a markerless `restoring` row with no restore lease at all and
+    // no active execution. No writer is known to leave this row: every claim
+    // to `restoring` either writes a lease (the user and Direct claims) or
+    // keeps the evacuation marker (the evacuation claim), and the release
+    // expires a lease rather than clearing it. The user claim still accepts
+    // it (`restore_lease_expires_at IS NULL` in `claim_user_restore`'s
+    // `restoring` arm, `sandbox/store/src/restore_lease.rs:154`), and this is
+    // the only test that reaches that arm. The lease pair CHECK clears the
+    // token with the expiry.
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
+    let cleared = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_expires_at = NULL,
+                restore_lease_token = NULL
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?
+    .rows_affected();
+    if cleared != 1 {
+        return Err("the sandboxes row is missing".into());
+    }
+
+    // Act.
+    let claim = fixture
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+
+    // Assert.
+    user_redrive_restore_token(claim);
     Ok(())
 }
 
