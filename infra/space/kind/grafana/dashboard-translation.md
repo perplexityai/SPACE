@@ -18,10 +18,12 @@ From this branch with the existing local backends.
 The histogram panels need the metrics chart's recording rules. If your metrics
 release predates them, upgrade it first with
 `bash infra/space/kind/metrics/local.sh up --reuse-values`, then confirm that
-`space:` series exist before running the Grafana commands below: run
-`bash infra/space/kind/metrics/local.sh ui` and query `{__name__=~"space:.+"}`
-at http://127.0.0.1:19090. Roll back in the reverse order: Grafana first, then
-metrics.
+the rule groups loaded before running the Grafana commands below: run
+`bash infra/space/kind/metrics/local.sh ui`, open http://127.0.0.1:19090/rules
+and check that `space-main-health-1m`, `space-main-health-5m` and
+`space-main-health-15m` are all listed with health OK and no last error. This
+check does not need live SPACE series. Roll back in the reverse order: Grafana
+first, then metrics.
 
 ```bash
 helm dependency build infra/space/observability/charts/grafana
