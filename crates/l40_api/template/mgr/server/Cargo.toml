@@ -31,7 +31,6 @@ pplx-space-template-model = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
-hex = { workspace = true }
 jiff = { workspace = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
@@ -46,7 +45,6 @@ tokio-util = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
-zstd = { workspace = true }
 
 # internal
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
@@ -66,12 +64,12 @@ pplx-space-grpc-server = { workspace = true }
 pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-local-health = { workspace = true }
 pplx-space-page-cache = { workspace = true }
+pplx-space-zstd-file-codec = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-service-mutex = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
-pplx-space-stopwatch = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-reconcile-metrics = { workspace = true }
@@ -93,6 +91,7 @@ pplx-space-volmgr-client = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }
+hex = { workspace = true }
 http-body-util = { workspace = true }
 pplx-space-internal-api-server = { workspace = true }
 prost = { workspace = true }
@@ -112,3 +111,4 @@ rusqlite = { workspace = true }
 sqlx = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
+zstd = { workspace = true }

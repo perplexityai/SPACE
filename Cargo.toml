@@ -119,6 +119,7 @@ members = [
     "crates/l10_foundation/object/store",
     "crates/l10_foundation/page/cache",
     "crates/l10_foundation/content/hasher",
+    "crates/l10_foundation/zstd/file/codec",
     "crates/l10_foundation/upload/writer",
     "crates/l10_foundation/postgres/contention",
     "crates/l10_foundation/redis/limiter",
@@ -539,6 +540,7 @@ pplx-space-transparent-proxy-socket = { path = "crates/l10_foundation/transparen
 pplx-space-object-store = { path = "crates/l10_foundation/object/store" }
 pplx-space-page-cache = { path = "crates/l10_foundation/page/cache" }
 pplx-space-content-hasher = { path = "crates/l10_foundation/content/hasher" }
+pplx-space-zstd-file-codec = { path = "crates/l10_foundation/zstd/file/codec" }
 pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
 pplx-space-redis-limiter = { path = "crates/l10_foundation/redis/limiter" }
@@ -680,13 +682,13 @@ opt-level = 1
 # term in the SQLite-heavy suites. `bcrypt` and `blowfish` are the same shape —
 # a cost-12 hash is 4096 Blowfish key schedules, and each password-handling
 # test pays for several. `sha2` hashes mebibytes of rootfs images in the
-# template-mgr tests; in CI, optimizing it took those tests from 27 s to 8 s
-# in total. `md-5` computes the `Content-MD5` of every upload body, in the
-# object-store multipart tests on both the client and their fake S3, over
-# tens of MiB per test; optimizing it cut the two slowest of those tests'
-# run time by a third or more. Optimizing every dependency (`"*"`) instead
-# added 3.5 minutes to a test build without a cached copy and made the test
-# run no faster.
+# zstd-file-codec round-trip tests; in CI, optimizing it took the rootfs tests
+# from 27 s to 8 s in total. `md-5` computes the `Content-MD5` of every upload
+# body, in the object-store multipart tests on both the client and their fake
+# S3, over tens of MiB per test; optimizing it cut the two slowest of those
+# tests' run time by a third or more. Optimizing every dependency (`"*"`)
+# instead added 3.5 minutes to a test build without a cached copy and made the
+# test run no faster.
 #
 # Scoped to `test` because that is where the cost falls; the `release` profile
 # already optimizes these and `dev` builds nothing that runs them in a loop.
