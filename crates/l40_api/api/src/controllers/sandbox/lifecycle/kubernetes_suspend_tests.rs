@@ -13,9 +13,11 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_test_env::TestResult;
 
 use super::*;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
+    deleted_pod_kubernetes_client, substrate_with_store_and_client,
+};
 use crate::controllers::substrate::kubernetes::tests::{
-    deleted_pod_kubernetes_client, insert_k8s_execution, insert_test_sandbox_row,
-    substrate_with_store_and_client,
+    insert_k8s_execution, insert_test_sandbox_row,
 };
 
 const POD_NAME: &str = "space-sbx-suspend-race-g1";

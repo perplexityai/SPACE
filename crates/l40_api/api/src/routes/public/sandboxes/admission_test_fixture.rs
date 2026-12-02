@@ -199,7 +199,7 @@ impl AdmissionPoolFixture {
     /// A controller over the real Kubernetes substrate and this database.
     pub(crate) fn controller(&self) -> SandboxController {
         Self::controller_with(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
                 self.db.pool.clone(),
             ),
         )

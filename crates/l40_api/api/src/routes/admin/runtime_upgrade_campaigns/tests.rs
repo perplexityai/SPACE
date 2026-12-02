@@ -943,7 +943,7 @@ async fn kubernetes_campaigns_ignore_confirmed_gone_workers_and_fail_closed() ->
     use crate::controllers::sandbox::SandboxController;
     use crate::controllers::substrate::Substrate;
     use crate::controllers::substrate::environment_placement::EnvironmentPlacementGate;
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store_client_pods_and_nodes;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_pods_and_nodes;
 
     let absent_exists = Arc::new(AtomicBool::new(true));
     let requested_nodes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));

@@ -115,7 +115,7 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
 
     use crate::controllers::substrate::RecoveryCharge;
     use crate::controllers::substrate::kubernetes::sandbox_pod_view::SandboxPodKey;
-    use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         kube_status, pod_reply, scripted_kube_client,
     };
     use crate::controllers::substrate::kubernetes::test_substrate::{

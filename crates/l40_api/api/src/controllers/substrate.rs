@@ -1203,4 +1203,7 @@ mod runtime_rpc {
 }
 
 #[cfg(test)]
+#[cfg(feature = "kubernetes")]
+mod kubernetes_tests;
+#[cfg(test)]
 mod tests;

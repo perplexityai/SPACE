@@ -5,11 +5,11 @@ use rstest::rstest;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
-    KubeLog, KubeReply, kube_status, pod_reply, scripted_kube_client, scripted_kube_client_async,
-};
 use crate::controllers::substrate::kubernetes::support::{
     delete_can_skip_runtime_cleanup, is_nodemgr_unreachable,
+};
+use crate::controllers::substrate::kubernetes::test_fixtures::{
+    KubeLog, KubeReply, kube_status, pod_reply, scripted_kube_client, scripted_kube_client_async,
 };
 use crate::controllers::substrate::kubernetes::test_substrate::{
     TEST_SANDBOX_NAMESPACE, substrate_with_pod_cache_feed,

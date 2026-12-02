@@ -12,15 +12,18 @@ crate's `src/` (`routes/`, `controllers/`).
 The helpers:
 
 Kubernetes runs through a `Substrate::from_kubernetes` built with the
-`kubernetes::tests` helpers (`substrate_with_store` and its variants), as
+`kubernetes::test_fixtures` helpers (`substrate_with_store` and its
+variants), as
 `routes/public/sandboxes/admission_test_fixture.rs` does. Direct runs
 through `crate::test_support::direct_substrate` with a `SimWorkerHarness`
 worker, as `controllers/sandbox/lifecycle/characterization_tests.rs` does.
 Tests of Direct itself, under `direct/`, use the fixtures in
 `direct/tests.rs`. Adapter tests inside `kubernetes/` use the apiserver
-double in `scripted_test_doubles.rs` and the node-api double in
+double in `kubernetes/test_fixtures.rs` and the node-api double in
 `pplx_space_node_api_sim::scripted_worker`, as
-`adapter_characterization_tests/` does. The
+`adapter_characterization_tests/` does. Kubernetes tests that reach code
+only this crate has (cluster admission, `SandboxController`, Direct, the
+`Substrate` wrapper) sit in `kubernetes_tests/` beside the wrapper. The
 Kubernetes helpers compile only with `--features kubernetes`: CI's
 `--workspace --all-features` run includes them, but
 `cargo test -p pplx-space-api` silently skips them.

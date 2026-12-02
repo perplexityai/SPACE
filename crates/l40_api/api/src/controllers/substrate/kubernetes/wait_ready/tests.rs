@@ -10,17 +10,15 @@ use pplx_space_node_api_sim::{
 };
 use pplx_space_sandbox_model::SandboxId;
 
-use super::super::adapter_characterization_tests::sandbox_pod;
 use super::super::pod_reflector::{PodEventSignal, PodEvents};
 use super::super::sandbox_pod_view::{SandboxPodView, SandboxPodWriter, sandbox_pod_cache};
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::sandbox_pod;
+use super::super::test_fixtures::{
     BoxError, KubeLog, KubeReply, kube_status, pod_path, pod_reply, requests_matching,
     scripted_kube_client,
 };
-use super::super::tests::{
-    insert_k8s_execution, insert_test_sandbox_row, node_api_pod_on_node,
-    substrate_with_inventory_caches_and_pool,
-};
+use super::super::test_fixtures::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
+use super::super::tests::{insert_k8s_execution, insert_test_sandbox_row};
 use super::*;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 

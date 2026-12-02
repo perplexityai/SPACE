@@ -357,18 +357,18 @@ async fn build_kubernetes_app_state_fixture(
         ..Default::default()
     });
     let client = if existing_pod {
-        crate::controllers::substrate::kubernetes::tests::existing_then_created_running_pod_kubernetes_client(
+        crate::controllers::substrate::kubernetes::test_fixtures::existing_then_created_running_pod_kubernetes_client(
             Arc::clone(&pod_creates),
             CONNECT_SUSPEND_RACE_POD_NAME,
         )
     } else {
-        crate::controllers::substrate::kubernetes::tests::running_pod_kubernetes_client(
+        crate::controllers::substrate::kubernetes::test_fixtures::running_pod_kubernetes_client(
             Arc::clone(&pod_creates),
             "127.0.0.1",
         )
     };
     let kubernetes =
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store_client_proxy_port_and_pod(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_proxy_port_and_pod(
             pool.clone(),
             client,
             worker.port(),
@@ -412,11 +412,11 @@ async fn missing_recovery_app_state_fixture() -> TestResult<MissingRecoveryAppSt
     let pool = db.pool.clone();
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
     let kubernetes =
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
             pool.clone(),
-            crate::controllers::substrate::kubernetes::tests::mock_kubernetes_client(Arc::clone(
-                &pod_creates,
-            )),
+            crate::controllers::substrate::kubernetes::test_fixtures::mock_kubernetes_client(
+                Arc::clone(&pod_creates),
+            ),
         );
     let substrate = crate::controllers::substrate::Substrate::from_kubernetes(kubernetes);
     let mut state = AppState::from_pool(pool.clone()).await?;
@@ -4377,11 +4377,11 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
-    use crate::controllers::substrate::kubernetes::tests::{
-        insert_ready_full_snapshot_relative_to_lifecycle,
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         running_pod_kubernetes_client_with_create_barrier,
         substrate_with_store_client_proxy_port_and_pod,
     };
+    use crate::controllers::substrate::kubernetes::tests::insert_ready_full_snapshot_relative_to_lifecycle;
 
     let fixture = build_kubernetes_app_state_fixture(false).await?;
     let sandbox_id = SandboxId::new();
@@ -7433,11 +7433,11 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
     seed_ecw_create_template(&db.pool).await?;
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
     let kubernetes =
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
             db.pool.clone(),
-            crate::controllers::substrate::kubernetes::tests::mock_kubernetes_client(Arc::clone(
-                &pod_creates,
-            )),
+            crate::controllers::substrate::kubernetes::test_fixtures::mock_kubernetes_client(
+                Arc::clone(&pod_creates),
+            ),
         );
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
@@ -7862,7 +7862,7 @@ async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> TestResult {
-    use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         KubeReply, kube_status, pod_reply, scripted_kube_client_async,
     };
     const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
@@ -7981,7 +7981,7 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
         })
     };
     let kubernetes =
-        crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
             db.pool.clone(),
             client,
         )

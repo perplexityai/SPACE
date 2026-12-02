@@ -550,7 +550,7 @@ async fn harness_on(db: Fixture) -> TestResult<Option<Harness>> {
 /// Kubernetes substrate with the environment placement gate `on`.
 #[cfg(feature = "kubernetes")]
 async fn harness_booting_twins() -> TestResult<Option<Harness>> {
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         mock_kubernetes_client, substrate_with_store_and_client,
     };
     let Some(db) = postgres_fixture().await? else {

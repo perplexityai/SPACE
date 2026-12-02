@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::{
     KubeLog, KubeReply, KubeRequest, kube_status, query_field_selectors, scripted_kube_client,
     scripted_kube_client_async,
 };

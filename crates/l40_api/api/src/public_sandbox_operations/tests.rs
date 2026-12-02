@@ -96,7 +96,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
 ) -> TestResult {
     use std::sync::{Arc, Mutex};
 
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         running_pod_kubernetes_client, substrate_with_store_client_proxy_port_and_pod,
     };
     use crate::tls_interception_exemptions::TlsInterceptionExemptions;

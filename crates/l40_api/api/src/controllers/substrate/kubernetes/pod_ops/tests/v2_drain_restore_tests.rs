@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::controllers::sandbox::fetch_sandbox;
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     mock_kubernetes_client, substrate_with_store_and_client,
 };
 use pplx_space_test_env::TestResult;

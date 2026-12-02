@@ -232,7 +232,9 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
     #[cfg(feature = "kubernetes")]
     assert_eq!(
         Substrate::from_kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(pool.clone()),
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                pool.clone()
+            ),
         )
         .capabilities(),
         SubstrateCapabilities::KUBERNETES
@@ -356,13 +358,12 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
 
     use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
     use crate::controllers::substrate::Substrate;
-    use crate::controllers::substrate::kubernetes::adapter_characterization_tests::sandbox_pod;
-    use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::sandbox_pod;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         kube_status, pod_reply, scripted_kube_client,
     };
-    use crate::controllers::substrate::kubernetes::tests::{
-        insert_k8s_execution, substrate_with_store_and_client,
-    };
+    use crate::controllers::substrate::kubernetes::tests::insert_k8s_execution;
     use crate::metrics::sandbox::api::WakeCompletionAction;
     use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
 

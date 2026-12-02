@@ -22,11 +22,11 @@ use uuid::Uuid;
 
 use crate::controllers::substrate::Substrate;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
-use crate::controllers::substrate::kubernetes::adapter_characterization_tests::sandbox_pod;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+use crate::controllers::substrate::kubernetes::test_fixtures::sandbox_pod;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     KubeLog, KubeReply, KubeRequest, kube_status, scripted_kube_client,
 };
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     node_api_pod_on_node, substrate_with_store_client_proxy_port_and_pods,
 };
 
@@ -44,7 +44,7 @@ const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
 pub(crate) fn full_cluster_slot_check_admission(
     pool: &PgPool,
 ) -> crate::cluster_admission::ClusterSandboxAdmission {
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         node_with_network_slots, sandbox_pod_on_node, substrate_with_inventory_caches_and_pool,
     };
     use pplx_space_sandbox_pod::SandboxPodConfigValues;
@@ -74,7 +74,7 @@ pub(crate) fn full_cluster_slot_check_admission(
 pub(crate) fn unscheduled_backlog_admission(
     pool: &PgPool,
 ) -> crate::cluster_admission::ClusterSandboxAdmission {
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         node_with_network_slots, substrate_with_inventory_caches_and_pool,
     };
     use pplx_space_sandbox_pod::SandboxPodConfigValues;

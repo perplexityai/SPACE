@@ -19,11 +19,12 @@ use pplx_space_node_api_sim::{
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxTransitionTargetState};
 use sqlx::{Postgres, Transaction};
 
-use super::super::scripted_test_doubles::{
+use super::super::test_fixtures::substrate_with_inventory_caches_and_pool;
+use super::super::test_fixtures::{
     KubeReply, KubeRequest, kube_status, pod_path, pod_reply, requests_matching,
     scripted_kube_client, scripted_kube_client_async,
 };
-use super::super::tests::{insert_test_sandbox_row, substrate_with_inventory_caches_and_pool};
+use super::super::tests::insert_test_sandbox_row;
 use super::*;
 
 const SPACED_WAIT_READY: &str = "WorkerApi/SpacedWaitReady";

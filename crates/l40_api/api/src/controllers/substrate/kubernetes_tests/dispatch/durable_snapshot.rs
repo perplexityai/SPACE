@@ -1,12 +1,22 @@
-use super::super::tests::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
-use super::*;
-use crate::controllers::substrate::{
-    CopyDurableArtifact, DurableSnapshotError, NodeApiTarget, Substrate,
+//! `create_snapshot_from_durable_artifact` through the `Substrate` wrapper: a
+//! refusal can be replayed with the same identity, and a classed copy needs a
+//! matching receipt.
+
+use pplx_space_node_api_sim::{
+    ScriptedReply, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
 };
-use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorkerConfig, start_scripted_worker};
 use pplx_space_node_model::{NodeManagedBy, NodeRole};
 use pplx_space_public_api::OperationId;
 use pplx_space_sbx_mgr_client::proto as sbx;
+
+use super::*;
+use crate::controllers::substrate::kubernetes::test_fixtures::adapter_characterization_tests::TestResult;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
+    node_api_pod_on_node, substrate_with_inventory_caches_and_pool,
+};
+use crate::controllers::substrate::{
+    CopyDurableArtifact, DurableSnapshotError, NodeApiTarget, Substrate,
+};
 
 #[tokio::test]
 async fn durable_copy_refusal_can_be_replayed_with_the_same_identity() -> TestResult {

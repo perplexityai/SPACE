@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::super::super::scripted_test_doubles::query_field_selectors;
+use super::super::super::test_fixtures::query_field_selectors;
 use super::*;
 
 // ── node refusal ────────────────────────────────────────────────────────────

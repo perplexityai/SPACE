@@ -7,21 +7,14 @@ use super::pod_ops::{
     parse_pod_create_context,
 };
 use super::support::*;
+use super::test_fixtures::*;
 use super::*;
 use k8s_openapi::api::core::v1::PodStatus;
 
 pub(crate) use kubernetes_tests::{
-    conflict_then_created_kubernetes_client, deleted_pod_kubernetes_client,
-    existing_then_created_running_pod_kubernetes_client, inert_kubernetes_client,
-    insert_k8s_execution, insert_ready_full_snapshot_relative_to_lifecycle,
-    insert_test_sandbox_row, mock_kubernetes_client, node_api_pod_on_node, node_with_network_slots,
-    paused_restore_test_subject, running_pod_kubernetes_client,
-    running_pod_kubernetes_client_with_create_barrier, sandbox_pod_on_node,
-    substrate_with_inventory_caches_and_pool, substrate_with_store,
-    substrate_with_store_and_client, substrate_with_store_client_pods_and_nodes,
-    substrate_with_store_client_proxy_port_and_pod,
-    substrate_with_store_client_proxy_port_and_pods, substrate_with_unreachable_store,
-    test_sandbox_with_lifecycle,
+    conflict_then_created_kubernetes_client, insert_k8s_execution,
+    insert_ready_full_snapshot_relative_to_lifecycle, insert_test_sandbox_row,
+    paused_restore_test_subject,
 };
 pub(crate) use pplx_space_node_api_sim::start_sequenced_wake_worker;
 
@@ -33,7 +26,6 @@ mod runtime_upgrade_dispatch;
 mod slot_headroom;
 mod stopped_start_stale_pod;
 mod substrate_scope;
-mod unscheduled_backlog;
 
 mod kubernetes_tests {
 
@@ -46,36 +38,28 @@ mod kubernetes_tests {
     use std::time::{Duration, Instant as StdInstant};
 
     use super::*;
-    use crate::controllers::sandbox::lifecycle::SandboxAction;
-    use crate::controllers::sandbox::{SandboxController, fetch_sandbox};
+
+    use crate::controllers::sandbox::fetch_sandbox;
     use crate::controllers::substrate::kubernetes::store::{
         ActivationFenceOwnership, ActivationRoutePublication, classify_activation_route_publication,
     };
-    use crate::controllers::substrate::kubernetes::test_substrate::{
-        assemble_substrate, seeded_substrate,
-    };
+    use crate::controllers::substrate::kubernetes::test_substrate::assemble_substrate;
     use crate::controllers::substrate::{
-        NodeApiTarget, PooledExecutionClaim, PublishedLocalArtifact, RecordedExecution, Substrate,
+        PooledExecutionClaim, PublishedLocalArtifact, RecordedExecution, Substrate,
         SubstrateAdapter, TeardownProgress,
     };
     use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
     use axum::http::{Method, Request, Response, StatusCode};
     use http_body_util::BodyExt;
     use k8s_openapi::api::core::v1::{
-        Container, NodeAddress as K8sNodeAddress, NodeCondition, NodeSpec as K8sNodeSpec,
-        NodeStatus as K8sNodeStatus, PodCondition, PodIP, PodSpec as K8sPodSpec,
-        PodStatus as K8sPodStatus, ResourceRequirements, Taint,
+        NodeAddress as K8sNodeAddress, NodeStatus as K8sNodeStatus, PodCondition, PodIP,
+        PodSpec as K8sPodSpec, PodStatus as K8sPodStatus, Taint,
     };
-    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
     use kube::client::{Body, ClientBuilder};
-    use kube::runtime::{reflector, watcher::Event};
-    use pplx_space_accounts::{NodeId, OrgId, SandboxOwner, SandboxOwnerSource};
-    use pplx_space_api_route::{
-        ed25519::SPACE_API_ROUTE_ED25519_ISSUER_ENV,
-        ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
-        ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV,
-        ed25519::SpaceApiRouteEd25519Authority,
-    };
+    use kube::runtime::reflector;
+    use pplx_space_accounts::{NodeId, OrgId, SandboxOwner};
+
     use pplx_space_internal_api_server::publish_sandbox_states;
     use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
     use pplx_space_node_api_client::proto::PublishedSandboxState;
@@ -93,22 +77,16 @@ mod kubernetes_tests {
     };
     use pplx_space_sandbox_pod::{
         NodeGroupPlacement, SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_EXECUTION_GENERATION_ANNOTATION,
-        SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_NODE_GROUP_LABEL,
-        SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION,
+        SANDBOX_NODE_GROUP_LABEL, SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION,
         SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
     };
-    use pplx_space_sbx_mgr_client::{
-        operations as spaced_ops,
-        proto::{SpacedStartProcessRequest, spaced_process_event},
-    };
+
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
     use pplx_space_sql_locator::sql;
     use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
     use sqlx::{PgPool, postgres::PgPoolOptions};
     use tokio::sync::Semaphore;
-
-    type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
     #[derive(Clone, Default)]
     struct SandboxEventCapture {
@@ -170,31 +148,6 @@ mod kubernetes_tests {
         }
     }
 
-    pub(crate) fn node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
-        Pod {
-            metadata: kube::api::ObjectMeta {
-                name: Some(name.to_string()),
-                labels: Some(BTreeMap::from([(
-                    "app.kubernetes.io/name".to_string(),
-                    "space-worker".to_string(),
-                )])),
-                ..Default::default()
-            },
-            spec: Some(K8sPodSpec {
-                node_name: Some(node_name.to_string()),
-                ..Default::default()
-            }),
-            status: Some(K8sPodStatus {
-                conditions: Some(vec![PodCondition {
-                    type_: "Ready".to_string(),
-                    status: "True".to_string(),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }),
-        }
-    }
-
     fn unready_node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
         let mut pod = node_api_pod_on_node(name, node_name);
         pod.status = Some(K8sPodStatus {
@@ -231,20 +184,6 @@ mod kubernetes_tests {
             .connect_lazy("postgres://unused@localhost/unused")
             .expect("lazy pool builds without connecting");
         substrate_with_inventory_caches_and_pool(pods, nodes, pool)
-    }
-
-    pub(crate) fn substrate_with_inventory_caches_and_pool(
-        pods: Vec<Pod>,
-        nodes: Vec<Node>,
-        pool: PgPool,
-    ) -> KubernetesSubstrate {
-        seeded_substrate(
-            pool,
-            inert_kubernetes_client(),
-            DEFAULT_SANDBOX_PROXY_PORT,
-            pods,
-            nodes,
-        )
     }
 
     #[test]
@@ -555,76 +494,6 @@ mod kubernetes_tests {
         assert!(!SandboxPodView::from(pod_with_affinity(None)).has_required_source_pin());
     }
 
-    pub(crate) fn node_with_network_slots(
-        name: &str,
-        labels: BTreeMap<String, String>,
-        capacity: Option<u64>,
-        allocatable: Option<u64>,
-        ready: bool,
-        unschedulable: bool,
-    ) -> Arc<Node> {
-        let resource_map = |slots: u64| {
-            BTreeMap::from([(
-                SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(),
-                Quantity(slots.to_string()),
-            )])
-        };
-        Arc::new(Node {
-            metadata: kube::api::ObjectMeta {
-                name: Some(name.to_string()),
-                labels: Some(labels),
-                ..Default::default()
-            },
-            spec: Some(K8sNodeSpec {
-                unschedulable: Some(unschedulable),
-                ..Default::default()
-            }),
-            status: Some(K8sNodeStatus {
-                capacity: capacity.map(resource_map),
-                allocatable: allocatable.map(resource_map),
-                conditions: Some(vec![NodeCondition {
-                    type_: "Ready".to_string(),
-                    status: if ready { "True" } else { "False" }.to_string(),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }),
-        })
-    }
-
-    pub(crate) fn sandbox_pod_on_node(
-        name: &str,
-        node_name: &str,
-        slots: u64,
-        phase: &str,
-    ) -> Arc<Pod> {
-        Arc::new(Pod {
-            metadata: kube::api::ObjectMeta {
-                name: Some(name.to_string()),
-                ..Default::default()
-            },
-            spec: Some(K8sPodSpec {
-                node_name: Some(node_name.to_string()),
-                containers: vec![Container {
-                    name: "sandbox".to_string(),
-                    resources: Some(ResourceRequirements {
-                        requests: Some(BTreeMap::from([(
-                            SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(),
-                            Quantity(slots.to_string()),
-                        )])),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            status: Some(PodStatus {
-                phase: Some(phase.to_string()),
-                ..Default::default()
-            }),
-        })
-    }
-
     /// The per-node slot index the reflector would build from `pods`.
     fn network_slots_for(pods: &[Arc<Pod>]) -> NodeNetworkSlots {
         let (_, indexes, _) =
@@ -912,83 +781,6 @@ mod kubernetes_tests {
         // `empty_cluster` during a tainted-cohort rollout. Only Ready=false and
         // cordoned (unschedulable) nodes are truly ineligible.
         assert!(super::adapter::node_schedulable(&tainted));
-    }
-
-    pub(crate) fn inert_kubernetes_client() -> Client {
-        let service = tower::service_fn(|_req: Request<Body>| async {
-            Ok::<_, BoxError>(Response::new(Body::from(Vec::new())))
-        });
-        ClientBuilder::new(service, "space").build()
-    }
-
-    fn blocking_failed_pod_create_kubernetes_client(
-        request_count: Arc<AtomicUsize>,
-        request_started: Arc<Semaphore>,
-        release_request: Arc<Semaphore>,
-    ) -> Client {
-        let service = tower::service_fn(move |req: Request<Body>| {
-            let request_count = Arc::clone(&request_count);
-            let request_started = Arc::clone(&request_started);
-            let release_request = Arc::clone(&release_request);
-            async move {
-                let method = req.method().clone();
-                let path = req.uri().path().to_string();
-                match (method, path.as_str()) {
-                    (Method::POST, "/api/v1/namespaces/space/pods") => {
-                        request_count.fetch_add(1, Ordering::SeqCst);
-                        request_started.add_permits(1);
-                        release_request.acquire().await?.forget();
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": "injected pod create failure",
-                            "reason": "InternalError",
-                            "code": 500
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (Method::GET, path) if path.starts_with("/api/v1/namespaces/space/pods/") => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": "injected missing pod after create failure",
-                            "reason": "NotFound",
-                            "code": 404
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (method, path) => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": format!("unexpected mock Kubernetes request: {method} {path}"),
-                            "reason": "BadRequest",
-                            "code": 400
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                }
-            }
-        });
-        ClientBuilder::new(service, "space").build()
     }
 
     fn ambiguous_failed_pod_create_kubernetes_client(post_status: StatusCode) -> Client {
@@ -1298,104 +1090,6 @@ mod kubernetes_tests {
         ClientBuilder::new(service, "space").build()
     }
 
-    pub(crate) fn mock_kubernetes_client(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-    ) -> Client {
-        mock_kubernetes_client_with_pod_create_assertion(captured_pod_creates, |_| {})
-    }
-
-    fn mock_kubernetes_client_with_pod_create_assertion(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-        assert_pod: impl Fn(&serde_json::Value) + Send + Sync + 'static,
-    ) -> Client {
-        let assert_pod = Arc::new(assert_pod);
-        let service = tower::service_fn(move |req: Request<Body>| {
-            let captured_pod_creates = Arc::clone(&captured_pod_creates);
-            let assert_pod = Arc::clone(&assert_pod);
-            async move {
-                let method = req.method().clone();
-                let path = req.uri().path().to_string();
-                match (method, path.as_str()) {
-                    (Method::GET, path) if path.starts_with("/api/v1/namespaces/space/pods/") => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "reason": "NotFound",
-                            "code": 404
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (Method::POST, "/api/v1/namespaces/space/pods") => {
-                        let body = req.into_body().collect().await?.to_bytes();
-                        let request_pod: serde_json::Value = serde_json::from_slice(&body)?;
-                        assert_pod(&request_pod);
-                        let pod_name = request_pod
-                            .pointer("/metadata/name")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| {
-                                std::io::Error::other(
-                                    "created pod request is missing metadata.name",
-                                )
-                            })?
-                            .to_string();
-                        // The apiserver echoes the created labels, which pod tracking
-                        // reads the activating client from.
-                        let labels = request_pod
-                            .pointer("/metadata/labels")
-                            .cloned()
-                            .unwrap_or_default();
-                        captured_pod_creates
-                            .lock()
-                            .expect("capture mutex poisoned")
-                            .push(request_pod);
-                        let response_pod = serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": {
-                                "name": pod_name,
-                                "namespace": "space",
-                                "uid": format!("{pod_name}-uid"),
-                                "labels": labels
-                            },
-                            "status": {
-                                "phase": "Pending"
-                            }
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::CREATED)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&response_pod)?))?,
-                        )
-                    }
-                    (method, path) => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": format!("unexpected mock Kubernetes request: {method} {path}"),
-                            "reason": "BadRequest",
-                            "code": 400
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                }
-            }
-        });
-        ClientBuilder::new(service, "space").build()
-    }
-
     fn annotation_value<'a>(
         annotations: &'a serde_json::Map<String, serde_json::Value>,
         key: &str,
@@ -1568,19 +1262,6 @@ mod kubernetes_tests {
         ClientBuilder::new(service, "space").build()
     }
 
-    pub(crate) fn running_pod_kubernetes_client(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-        pod_ip: &'static str,
-    ) -> Client {
-        running_pod_kubernetes_client_with_create_barrier(
-            captured_pod_creates,
-            pod_ip,
-            None,
-            false,
-            None,
-        )
-    }
-
     fn running_pod_kubernetes_client_with_unconfirmed_delete(
         captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
         pod_ip: &'static str,
@@ -1592,183 +1273,6 @@ mod kubernetes_tests {
             true,
             None,
         )
-    }
-
-    fn blocking_running_pod_kubernetes_client(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-        pod_ip: &'static str,
-        request_started: Arc<Semaphore>,
-        release_request: Arc<Semaphore>,
-    ) -> Client {
-        running_pod_kubernetes_client_with_create_barrier(
-            captured_pod_creates,
-            pod_ip,
-            Some((request_started, release_request)),
-            false,
-            None,
-        )
-    }
-
-    pub(crate) fn existing_then_created_running_pod_kubernetes_client(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-        existing_pod_name: &str,
-    ) -> Client {
-        let existing_pod = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": {
-                "name": existing_pod_name,
-                "namespace": "space",
-                "uid": format!("{existing_pod_name}-uid")
-            },
-            "status": {
-                "phase": "Running",
-                "podIP": "127.0.0.2",
-                "podIPs": [{ "ip": "127.0.0.2" }]
-            }
-        });
-        running_pod_kubernetes_client_with_create_barrier(
-            captured_pod_creates,
-            "127.0.0.1",
-            None,
-            false,
-            Some(existing_pod),
-        )
-    }
-
-    pub(crate) fn running_pod_kubernetes_client_with_create_barrier(
-        captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-        pod_ip: &'static str,
-        create_barrier: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
-        retain_pod_after_delete: bool,
-        initial_pod: Option<serde_json::Value>,
-    ) -> Client {
-        let created_pod = Arc::new(Mutex::new(initial_pod));
-        let service = tower::service_fn(move |req: Request<Body>| {
-            let captured_pod_creates = Arc::clone(&captured_pod_creates);
-            let created_pod = Arc::clone(&created_pod);
-            let create_barrier = create_barrier.clone();
-            async move {
-                let method = req.method().clone();
-                let path = req.uri().path().to_string();
-                match (method, path.as_str()) {
-                    (Method::GET, path) if path.starts_with("/api/v1/namespaces/space/pods/") => {
-                        let pod = created_pod
-                            .lock()
-                            .expect("created pod mutex poisoned")
-                            .clone();
-                        if let Some(pod) = pod {
-                            Ok::<_, BoxError>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Body::from(serde_json::to_vec(&pod)?))?,
-                            )
-                        } else {
-                            let body = serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "code": 404
-                            });
-                            Ok::<_, BoxError>(
-                                Response::builder()
-                                    .status(StatusCode::NOT_FOUND)
-                                    .header("content-type", "application/json")
-                                    .body(Body::from(serde_json::to_vec(&body)?))?,
-                            )
-                        }
-                    }
-                    (Method::POST, "/api/v1/namespaces/space/pods") => {
-                        if let Some((request_started, release_request)) = create_barrier {
-                            request_started.add_permits(1);
-                            release_request.acquire().await?.forget();
-                        }
-                        let body = req.into_body().collect().await?.to_bytes();
-                        let request_pod: serde_json::Value = serde_json::from_slice(&body)?;
-                        let pod_name = request_pod
-                            .pointer("/metadata/name")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| {
-                                std::io::Error::other(
-                                    "created pod request is missing metadata.name",
-                                )
-                            })?
-                            .to_string();
-                        // The apiserver echoes the created labels, which pod tracking
-                        // reads the activating client from.
-                        let labels = request_pod
-                            .pointer("/metadata/labels")
-                            .cloned()
-                            .unwrap_or_default();
-                        captured_pod_creates
-                            .lock()
-                            .expect("capture mutex poisoned")
-                            .push(request_pod);
-                        let response_pod = serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": {
-                                "name": pod_name,
-                                "namespace": "space",
-                                "uid": format!("{pod_name}-uid"),
-                                "labels": labels
-                            },
-                            "status": {
-                                "phase": "Running",
-                                "podIP": pod_ip,
-                                "podIPs": [{ "ip": pod_ip }]
-                            }
-                        });
-                        *created_pod.lock().expect("created pod mutex poisoned") =
-                            Some(response_pod.clone());
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::CREATED)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&response_pod)?))?,
-                        )
-                    }
-                    (Method::DELETE, path)
-                        if path.starts_with("/api/v1/namespaces/space/pods/") =>
-                    {
-                        if !retain_pod_after_delete {
-                            *created_pod.lock().expect("created pod mutex poisoned") = None;
-                        }
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Success",
-                            "code": 200
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (method, path) => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": format!("unexpected mock Kubernetes request: {method} {path}"),
-                            "reason": "BadRequest",
-                            "code": 400
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                }
-            }
-        });
-        ClientBuilder::new(service, "space").build()
     }
 
     fn existing_running_pod_kubernetes_client(
@@ -1827,222 +1331,6 @@ mod kubernetes_tests {
         ClientBuilder::new(service, "space").build()
     }
 
-    pub(crate) fn deleted_pod_kubernetes_client(
-        pod_name: &'static str,
-        pod_uid: &'static str,
-        delete_attempts: Arc<AtomicUsize>,
-    ) -> Client {
-        let service = tower::service_fn(move |req: Request<Body>| {
-            let delete_attempts = Arc::clone(&delete_attempts);
-            async move {
-                let method = req.method().clone();
-                let path = req.uri().path().to_string();
-                let expected_path = format!("/api/v1/namespaces/space/pods/{pod_name}");
-                match (method, path.as_str()) {
-                    (Method::DELETE, path) if path == expected_path => {
-                        let body = req.into_body().collect().await?.to_bytes();
-                        let delete: serde_json::Value = serde_json::from_slice(&body)?;
-                        assert_eq!(
-                            delete
-                                .pointer("/preconditions/uid")
-                                .and_then(|uid| uid.as_str()),
-                            Some(pod_uid),
-                            "suspend handoff must delete only the exact pod UID"
-                        );
-                        delete_attempts.fetch_add(1, Ordering::SeqCst);
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Success",
-                            "code": 200
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (Method::GET, path) if path == expected_path => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": format!("pods \"{pod_name}\" not found"),
-                            "reason": "NotFound",
-                            "code": 404
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                    (method, path) => {
-                        let body = serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "message": format!("unexpected mock Kubernetes request: {method} {path}"),
-                            "reason": "BadRequest",
-                            "code": 400
-                        });
-                        Ok::<_, BoxError>(
-                            Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&body)?))?,
-                        )
-                    }
-                }
-            }
-        });
-        ClientBuilder::new(service, "space").build()
-    }
-
-    pub(crate) fn substrate_with_unreachable_store() -> KubernetesSubstrate {
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_millis(1))
-            .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")
-            .expect("lazy pool should parse");
-        substrate_with_store(pool)
-    }
-
-    pub(crate) fn substrate_with_store(pool: PgPool) -> KubernetesSubstrate {
-        substrate_with_store_and_client(pool, inert_kubernetes_client())
-    }
-
-    pub(crate) fn substrate_with_store_and_client(
-        pool: PgPool,
-        client: Client,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_and_proxy_port(pool, client, DEFAULT_SANDBOX_PROXY_PORT)
-    }
-
-    fn substrate_with_store_client_and_proxy_port(
-        pool: PgPool,
-        client: Client,
-        sandbox_proxy_port: u16,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_proxy_port_and_pod(pool, client, sandbox_proxy_port, None)
-    }
-
-    pub(crate) fn substrate_with_store_client_proxy_port_and_pod(
-        pool: PgPool,
-        client: Client,
-        sandbox_proxy_port: u16,
-        initial_pod: Option<Pod>,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_proxy_port_pod_and_nodes(
-            pool,
-            client,
-            sandbox_proxy_port,
-            initial_pod,
-            Vec::new(),
-        )
-    }
-
-    fn substrate_with_store_client_proxy_port_pod_and_nodes(
-        pool: PgPool,
-        client: Client,
-        sandbox_proxy_port: u16,
-        initial_pod: Option<Pod>,
-        nodes: Vec<Node>,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_proxy_port_pods_and_nodes(
-            pool,
-            client,
-            sandbox_proxy_port,
-            initial_pod.into_iter().collect(),
-            nodes,
-        )
-    }
-
-    /// [`substrate_with_store_client_proxy_port_and_pod`] whose pod
-    /// reflectors start with every pod in `pods`, for a test that needs a
-    /// node's node-api pod and a sandbox pod on it at once. As there, the
-    /// reflectors are not fed afterwards: pods `client` later creates or
-    /// deletes reach the substrate only through its uncached reads.
-    pub(crate) fn substrate_with_store_client_proxy_port_and_pods(
-        pool: PgPool,
-        client: Client,
-        sandbox_proxy_port: u16,
-        pods: Vec<Pod>,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_proxy_port_pods_and_nodes(
-            pool,
-            client,
-            sandbox_proxy_port,
-            pods,
-            Vec::new(),
-        )
-    }
-
-    /// [`substrate_with_store_and_client`] whose pod and Node reflectors start
-    /// warm with `pods` and `nodes`.
-    pub(crate) fn substrate_with_store_client_pods_and_nodes(
-        pool: PgPool,
-        client: Client,
-        pods: Vec<Pod>,
-        nodes: Vec<Node>,
-    ) -> KubernetesSubstrate {
-        substrate_with_store_client_proxy_port_pods_and_nodes(
-            pool,
-            client,
-            DEFAULT_SANDBOX_PROXY_PORT,
-            pods,
-            nodes,
-        )
-    }
-
-    fn substrate_with_store_client_proxy_port_pods_and_nodes(
-        pool: PgPool,
-        client: Client,
-        sandbox_proxy_port: u16,
-        pods: Vec<Pod>,
-        nodes: Vec<Node>,
-    ) -> KubernetesSubstrate {
-        let (node_api_pod_store, mut node_api_pod_writer) = reflector::store::<Pod>();
-        let (pod_store, pod_indexes, mut pod_writer) = sandbox_pod_view::sandbox_pod_cache();
-        if !pods.is_empty() {
-            use kube::runtime::watcher::Event;
-            node_api_pod_writer.apply_watcher_event(&Event::Init);
-            pod_writer.apply_watcher_event(&Event::Init);
-            for pod in pods {
-                node_api_pod_writer.apply_watcher_event(&Event::InitApply(pod.clone()));
-                pod_writer.apply_watcher_event(&Event::InitApply(pod.into()));
-            }
-            node_api_pod_writer.apply_watcher_event(&Event::InitDone);
-            pod_writer.apply_watcher_event(&Event::InitDone);
-        }
-        let (node_store, mut node_writer) = reflector::store::<Node>();
-        node_writer.apply_watcher_event(&Event::Init);
-        for node in nodes {
-            node_writer.apply_watcher_event(&Event::InitApply(node));
-        }
-        node_writer.apply_watcher_event(&Event::InitDone);
-        let caches = Arc::new(K8sCaches::for_test(node_api_pod_store, node_store, true));
-
-        assemble_substrate(
-            pool,
-            client,
-            sandbox_proxy_port,
-            SandboxPodConfigValues::default(),
-            caches,
-            (pod_store, pod_indexes),
-        )
-    }
-
-    async fn start_sim_worker() -> Result<SimWorkerHarness, BoxError> {
-        Ok(SimWorkerHarness::builder("node-a")
-            .with_internal_api()
-            .as_sandbox_pod()
-            .start()
-            .await?)
-    }
-
     #[tokio::test]
     async fn split_operation_producer_does_not_call_uncapable_node_api() -> Result<(), BoxError> {
         if !crate::test_support::enter_sim_worker_process() {
@@ -2086,16 +1374,6 @@ mod kubernetes_tests {
             "B/B initialization does not depend on the split-receipt capability"
         );
         Ok(())
-    }
-
-    fn start_process_request(sandbox_id: SandboxId) -> SpacedStartProcessRequest {
-        SpacedStartProcessRequest {
-            sandbox_id: sandbox_id.to_string(),
-            operation: Some(spaced_ops::StartRequest {
-                command: vec!["true".to_string()],
-                ..Default::default()
-            }),
-        }
     }
 
     /// Insert a Kubernetes sandbox owned by the fixtures' user and org in
@@ -2149,40 +1427,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    async fn sandbox_record(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord, BoxError> {
-        pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
-            .await?
-            .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
-    }
-
-    async fn sandbox_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> Result<String, BoxError> {
-        Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
-            .await?
-            .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?
-            .lifecycle)
-    }
-
-    async fn execution_rows(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<Vec<pplx_space_sandbox_store::debug_reads::ExecutionRow>, BoxError> {
-        Ok(pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?)
-    }
-
-    async fn active_execution_row(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<pplx_space_sandbox_store::debug_reads::ExecutionRow, BoxError> {
-        execution_rows(pool, sandbox_id)
-            .await?
-            .into_iter()
-            .find(|execution| execution.active)
-            .ok_or_else(|| format!("sandbox {sandbox_id} has no active execution").into())
-    }
-
     /// The sandbox's active execution as the Kubernetes substrate reads it
     /// with its sandbox row; fails when it has none.
     async fn active_execution_status(
@@ -2192,32 +1436,6 @@ mod kubernetes_tests {
         pplx_space_sandbox_store::k8s_executions::active_execution_status(pool, sandbox_id, 0)
             .await?
             .ok_or_else(|| format!("sandbox {sandbox_id} has no active execution").into())
-    }
-
-    /// The sandbox's `restore_lease_token`, read under its row lock in a
-    /// transaction of its own.
-    async fn restore_lease_token(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<Option<Uuid>, BoxError> {
-        let mut tx = pool.begin().await?;
-        let token =
-            pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
-                .await?
-                .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
-        tx.commit().await?;
-        Ok(token)
-    }
-
-    async fn active_execution_count(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<usize, BoxError> {
-        Ok(execution_rows(pool, sandbox_id)
-            .await?
-            .iter()
-            .filter(|execution| execution.active)
-            .count())
     }
 
     async fn execution_row_at(
@@ -2230,15 +1448,6 @@ mod kubernetes_tests {
             .into_iter()
             .find(|execution| execution.generation == generation)
             .ok_or_else(|| format!("sandbox {sandbox_id} has no execution at {generation}").into())
-    }
-
-    async fn executions_by_generation(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<Vec<pplx_space_sandbox_store::debug_reads::ExecutionRow>, BoxError> {
-        let mut executions = execution_rows(pool, sandbox_id).await?;
-        executions.sort_by_key(|execution| execution.generation);
-        Ok(executions)
     }
 
     async fn active_execution_row_at(
@@ -2304,24 +1513,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// Record `node_id` as the node the sandbox landed on (its active node),
-    /// stamping its placement clock; fails when the row didn't take it.
-    async fn place_test_sandbox(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        node_id: NodeId,
-    ) -> Result<(), BoxError> {
-        pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id)
-            .await?;
-        let placed = pplx_space_sandbox_store::get(pool, sandbox_id)
-            .await?
-            .and_then(|record| record.active_node_id);
-        if placed != Some(node_id) {
-            return Err(format!("sandbox {sandbox_id} did not take node {node_id}").into());
-        }
-        Ok(())
-    }
-
     /// Record `node_id` as the node the sandbox's pod was scheduled on: its
     /// active and target node, `on_node`, and bumps its placement clock.
     /// Fails when the row didn't take it.
@@ -2366,67 +1557,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// Register a Kubernetes worker node named `name` at `address` in
-    /// `state`, its `nodes` and `node_k8s` rows, as the node inventory sync
-    /// (the node's lifecycle owner) does. Fails when it changed no row.
-    async fn register_test_k8s_node(
-        pool: &PgPool,
-        node_id: NodeId,
-        name: &str,
-        address: &str,
-        state: &str,
-    ) -> Result<(), BoxError> {
-        let uid = format!("{name}-uid");
-        let mut tx = pool.begin().await?;
-        let changed = pplx_space_node_registration_store::register_k8s_node(
-            &mut *tx,
-            pplx_space_node_registration_store::K8sNodeRegistration {
-                node_id,
-                name,
-                uid: &uid,
-                role: SpaceNodeRole::Worker,
-                address: Some(address),
-                state,
-                manage_state: true,
-                instance_id: None,
-            },
-            |_| {},
-        )
-        .await?;
-        tx.commit().await?;
-        if !changed {
-            return Err(format!("node {node_id} registration wrote nothing").into());
-        }
-        Ok(())
-    }
-
-    /// Register a Kubernetes worker node at `address` in `state`, named
-    /// `worker-<node id>` ([`register_test_k8s_node`]), for a test that
-    /// names no Kubernetes node.
-    async fn register_test_worker_node(
-        pool: &PgPool,
-        node_id: NodeId,
-        address: &str,
-        state: &str,
-    ) -> Result<(), BoxError> {
-        register_test_k8s_node(pool, node_id, &format!("worker-{node_id}"), address, state).await
-    }
-
-    /// Stamp `stamp`'s lifecycle onto the sandbox, failing when the row's
-    /// lifecycle refused it.
-    async fn stamp_test_lifecycle(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
-    ) -> Result<(), BoxError> {
-        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
-            .await?
-        {
-            return Err(format!("sandbox {sandbox_id} refused the {stamp:?} stamp").into());
-        }
-        Ok(())
-    }
-
     async fn revert_to_suspended(pool: &PgPool, sandbox_id: SandboxId) -> Result<(), BoxError> {
         let mut tx = pool.begin().await?;
         pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
@@ -2447,35 +1577,6 @@ mod kubernetes_tests {
         expect_lifecycle(pool, sandbox_id, SandboxLifecycle::Deleting).await
     }
 
-    /// A delete's teardown in the caller's open transaction `tx`: the row
-    /// goes `deleting` and unplaced, and with `retire_execution` its active
-    /// execution is retired as `terminated`.
-    async fn tear_down_for_delete(
-        tx: &mut sqlx::PgConnection,
-        sandbox_id: SandboxId,
-        retire_execution: bool,
-    ) -> Result<(), BoxError> {
-        pplx_space_sandbox_store::delete::mark_deleting(&mut *tx, sandbox_id).await?;
-        if !pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
-            &mut *tx, sandbox_id,
-        )
-        .await?
-        {
-            return Err(format!("sandbox {sandbox_id} refused to unplace").into());
-        }
-        if retire_execution
-            && !pplx_space_sandbox_store::k8s_executions::retire::finish_active(
-                &mut *tx,
-                sandbox_id,
-                "terminated",
-            )
-            .await?
-        {
-            return Err(format!("sandbox {sandbox_id} has no execution to retire").into());
-        }
-        Ok(())
-    }
-
     async fn expect_lifecycle(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -2485,25 +1586,6 @@ mod kubernetes_tests {
         if stored != lifecycle.as_str() {
             return Err(format!("sandbox {sandbox_id} is {stored}, not {lifecycle:?}").into());
         }
-        Ok(())
-    }
-
-    /// Insert the sandbox's active `creating` execution claim at `generation`.
-    async fn insert_creating_execution(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        generation: i64,
-        pod_name: &str,
-    ) -> Result<(), BoxError> {
-        pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
-            pool, sandbox_id, generation, pod_name, "space",
-        )
-        .await?
-        .ok_or_else(|| {
-            format!(
-                "sandbox {sandbox_id} refused the creating claim at {generation} (an active execution, the generation or the pod name is taken)"
-            )
-        })?;
         Ok(())
     }
 
@@ -2537,26 +1619,6 @@ mod kubernetes_tests {
         )
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} refused the recovery claim"))?;
-        Ok(())
-    }
-
-    /// Record `pod_uid` and `pod_ip` on the sandbox's active execution at
-    /// `generation`, as a create does once its pod exists: `created` with a
-    /// UID alone, `running` once it has an IP. Fails when no row took it.
-    async fn record_test_pod(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        generation: i64,
-        pod_uid: Option<&str>,
-        pod_ip: Option<&str>,
-    ) -> Result<(), BoxError> {
-        if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
-            pool, sandbox_id, generation, pod_uid, pod_ip,
-        )
-        .await?
-        {
-            return Err(format!("sandbox {sandbox_id} refused the pod at {generation}").into());
-        }
         Ok(())
     }
 
@@ -2616,20 +1678,6 @@ mod kubernetes_tests {
             return Err(format!("sandbox {sandbox_id} has no active execution").into());
         }
         Ok(())
-    }
-
-    /// Insert the sandbox's active execution at `generation` as a creating
-    /// claim and record its pod ([`record_test_pod`]).
-    async fn insert_materialized_execution(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        generation: i64,
-        pod_name: &str,
-        pod_uid: Option<&str>,
-        pod_ip: Option<&str>,
-    ) -> Result<(), BoxError> {
-        insert_creating_execution(pool, sandbox_id, generation, pod_name).await?;
-        record_test_pod(pool, sandbox_id, generation, pod_uid, pod_ip).await
     }
 
     /// Claim the activation fence of the sandbox's unmaterialized execution
@@ -2989,42 +2037,6 @@ mod kubernetes_tests {
         let returned_artifact = handoff.await??;
         assert_eq!(returned_artifact, published_artifact);
         assert_eq!(delete_attempts.load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    /// Register the full snapshot `snapshot_id`, in `state` and timestamped
-    /// now, that a suspend of the sandbox on `source_node_id` uploads to
-    /// `storage_uri` for its `artifact_id`.
-    async fn insert_suspend_snapshot(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        snapshot_id: SnapshotId,
-        storage_uri: &str,
-        artifact_id: Uuid,
-        state: pplx_space_snapshot_model::SnapshotState,
-        source_node_id: Option<NodeId>,
-    ) -> Result<(), BoxError> {
-        let snapshot = pplx_space_snapshot_store::NewSnapshot::new(
-            snapshot_id,
-            sandbox_id,
-            pplx_space_snapshot_model::SnapshotKind::Full,
-            state,
-            OrgId::from_uuid(Uuid::from_u128(1)),
-            pplx_space_artifact_model::ExactStorageUri::parse(storage_uri)?,
-        )
-        .with_source_node_id(source_node_id)
-        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
-            Some(LocalArtifactId::from_uuid(artifact_id)),
-            ArtifactKind::Full,
-            ArtifactOrigin::Suspend,
-            None,
-        )?);
-        let mut tx = pool.begin().await?;
-        let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
-        tx.commit().await?;
-        if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
-            return Err(format!("snapshot {snapshot_id} was already registered").into());
-        }
         Ok(())
     }
 
@@ -3628,175 +2640,9 @@ mod kubernetes_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn substrate_enum_forwards_observed_delete_to_kubernetes_override() {
-        let substrate = Substrate::from_kubernetes(substrate_with_unreachable_store());
-        let target = NodeApiTarget {
-            managed_by: SpaceNodeManagedBy::Kubernetes,
-            role: SpaceNodeRole::Worker,
-            direct_endpoint: None,
-            substrate_node_id: None,
-        };
-
-        let err = substrate
-            .delete_observed_execution(SandboxId::new(), &target)
-            .await
-            .expect_err("unreachable store should fail inside the Kubernetes override");
-
-        assert!(
-            matches!(&err, SubstrateError::Failed { message } if message.contains("failed to start pool slot delete transaction")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn process_start_requires_sandbox_connect_to_create_k8s_execution() -> Result<(), BoxError>
-    {
-        if !crate::test_support::enter_sim_worker_process() {
-            return Ok(());
-        }
-
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "paused").await?;
-        let active_node_id = test_worker_node_id();
-        register_test_worker_node(&pool, active_node_id, "10.0.0.10", "ready").await?;
-        place_test_sandbox(&pool, sandbox_id, active_node_id).await?;
-
-        let sim_worker = start_sim_worker().await?;
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let controller = SandboxController::new(Substrate::from_kubernetes(
-            substrate_with_store_client_and_proxy_port(
-                pool.clone(),
-                running_pod_kubernetes_client(Arc::clone(&captured_pod_creates), "127.0.0.1"),
-                sim_worker.port(),
-            ),
-        ))
-        .with_route_ed25519_authority(Some(test_route_ed25519_authority()));
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-
-        let start_before_connect = match controller
-            .spaced_start_process(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                &sandbox,
-                SandboxApiMetricIdentity::ecw("spaced"),
-                start_process_request(sandbox_id),
-                Duration::from_secs(1),
-            )
-            .await
-        {
-            Ok(_) => panic!("missing runtime must not start a process"),
-            Err(err) => err,
-        };
-        assert_eq!(
-            start_before_connect.status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-
-        assert_eq!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .len(),
-            0,
-            "Process/Start must not create a sandbox pod"
-        );
-        let execution_count = execution_rows(&pool, sandbox_id).await?.len();
-        assert_eq!(
-            execution_count, 0,
-            "Process/Start must not create a sandbox_k8s_executions row"
-        );
-
-        controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::ecw("connect"),
-                SandboxAction::Wake,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await?;
-
-        assert_eq!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .len(),
-            1,
-            "sandbox connect must create the sandbox pod"
-        );
-        let execution_count = execution_rows(&pool, sandbox_id).await?.len();
-        assert_eq!(
-            execution_count, 1,
-            "sandbox connect must create a sandbox_k8s_executions row"
-        );
-        let e = active_execution_row(&pool, sandbox_id).await?;
-        let (state, pod_ip): (String, Option<String>) = (e.state, e.pod_ip);
-        assert_eq!(state, "running");
-        assert_eq!(pod_ip.as_deref(), Some("127.0.0.1"));
-
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("woken sandbox must remain visible");
-        let mut start_stream = controller
-            .spaced_start_process(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                &sandbox,
-                SandboxApiMetricIdentity::ecw("spaced"),
-                start_process_request(sandbox_id),
-                Duration::from_secs(1),
-            )
-            .await?;
-        let start_event = start_stream
-            .message()
-            .await?
-            .expect("start stream should emit a started event");
-        assert!(
-            matches!(
-                start_event.event,
-                Some(spaced_process_event::Event::Started(_))
-            ),
-            "unexpected start event: {start_event:?}"
-        );
-        assert_eq!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .len(),
-            1,
-            "Process/Start must use the execution created by sandbox connect"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn concurrent_started_wakes_with_existing_execution_wait_for_one_pod_create()
     -> Result<(), BoxError> {
         assert_concurrent_started_wakes_issue_one_pod_create(true).await
-    }
-
-    fn test_route_ed25519_authority() -> Arc<SpaceApiRouteEd25519Authority> {
-        {
-            let mut env = pplx_space_test_env::TestEnv::default();
-            env.set("SPACE_CLUSTER_ID", "testing");
-            env.set(
-                SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV,
-                pplx_space_api_route::ed25519::test_signing_key_path()
-                    .to_str()
-                    .unwrap(),
-            );
-            env.set(
-                SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
-                "kubernetes-controller-test-key",
-            );
-            env.set(SPACE_API_ROUTE_ED25519_ISSUER_ENV, "space-api");
-            Arc::new(SpaceApiRouteEd25519Authority::load_required_from_environment(&env).unwrap())
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4839,100 +3685,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// Seed a row whose restore lease another request holds, and spawn the
-    /// "owner": a task that completes the restore out-of-band (routable
-    /// execution + `started` flip) while the caller under test waits.
-    async fn seed_leased_restore_with_completer(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        lifecycle: SandboxLifecycle,
-    ) -> Result<tokio::task::JoinHandle<Result<(), BoxError>>, BoxError> {
-        seed_leased_restore_with_delayed_completer(
-            pool,
-            sandbox_id,
-            lifecycle,
-            Duration::from_secs(120),
-            Duration::from_millis(250),
-        )
-        .await
-    }
-
-    async fn seed_leased_restore_with_delayed_completer(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        lifecycle: SandboxLifecycle,
-        lease_duration: Duration,
-        completion_delay: Duration,
-    ) -> Result<tokio::task::JoinHandle<Result<(), BoxError>>, BoxError> {
-        if lifecycle != SandboxLifecycle::Restoring {
-            return Err(format!("a leased restore is restoring, not {lifecycle:?}").into());
-        }
-        insert_test_sandbox_row(pool, sandbox_id, SandboxLifecycle::Suspended.as_str()).await?;
-        if lease_duration.subsec_nanos() != 0 {
-            return Err(
-                format!("a restore claim leases whole seconds, not {lease_duration:?}").into(),
-            );
-        }
-        let restore_lease_token =
-            claim_test_user_restore(pool, sandbox_id, i64::try_from(lease_duration.as_secs())?)
-                .await?;
-        let completer_pool = pool.clone();
-        Ok(tokio::spawn(async move {
-            tokio::time::sleep(completion_delay).await;
-            complete_test_restore(&completer_pool, sandbox_id, restore_lease_token).await
-        }))
-    }
-
-    /// Claim the user restore of the `suspended` sandbox (`restoring`, with a
-    /// restore lease of `lease_ttl_secs`), and return the lease's token.
-    async fn claim_test_user_restore(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        lease_ttl_secs: i64,
-    ) -> Result<Uuid, BoxError> {
-        let restore_lease_token = Uuid::now_v7();
-        pplx_space_sandbox_store::restore_lease::claim_user_restore(
-            pool,
-            sandbox_id,
-            lease_ttl_secs,
-            restore_lease_token,
-            0,
-            None,
-        )
-        .await?
-        .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore claim"))?;
-        Ok(restore_lease_token)
-    }
-
-    /// The restore owner holding `restore_lease_token` finishes: its
-    /// generation-2 pod `space-sbx-owner-g2` runs and the sandbox commits
-    /// `started`.
-    async fn complete_test_restore(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
-    ) -> Result<(), BoxError> {
-        insert_materialized_execution(
-            pool,
-            sandbox_id,
-            2,
-            "space-sbx-owner-g2",
-            None,
-            Some("127.0.0.1"),
-        )
-        .await?;
-        if !pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
-            pool,
-            sandbox_id,
-            restore_lease_token,
-        )
-        .await?
-        {
-            return Err(format!("sandbox {sandbox_id} refused the restore completion").into());
-        }
-        Ok(())
-    }
-
     /// Seed a `restoring` sandbox whose restore lease another owner holds
     /// for `lease_duration`, and return that lease's token.
     async fn seed_restoring_sandbox_with_active_lease(
@@ -4971,43 +3723,6 @@ mod kubernetes_tests {
         .execute(pool)
         .await?;
         Ok(restore_lease_token)
-    }
-
-    /// Another request restores the `suspended` or markerless `restoring`
-    /// sandbox to completion: it takes the restore lease
-    /// ([`claim_test_user_restore`], or the markerless re-drive's lease) and
-    /// finishes ([`complete_test_restore`]).
-    async fn publish_completed_restore(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) -> Result<(), BoxError> {
-        let restore_lease_token =
-            if sandbox_lifecycle(pool, sandbox_id).await? == SandboxLifecycle::Restoring.as_str() {
-                let restore_lease_token = Uuid::now_v7();
-                pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
-                    pool,
-                    sandbox_id,
-                    120,
-                    restore_lease_token,
-                    0,
-                )
-                .await?
-                .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore lease"))?;
-                restore_lease_token
-            } else {
-                claim_test_user_restore(pool, sandbox_id, 120).await?
-            };
-        complete_test_restore(pool, sandbox_id, restore_lease_token).await
-    }
-
-    fn substrate_with_failed_pod_creates(pool: PgPool) -> (KubernetesSubstrate, Arc<AtomicUsize>) {
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let client = blocking_failed_pod_create_kubernetes_client(
-            Arc::clone(&request_count),
-            Arc::new(Semaphore::new(0)),
-            Arc::new(Semaphore::new(1)),
-        );
-        (substrate_with_store_and_client(pool, client), request_count)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7054,87 +5769,6 @@ mod kubernetes_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxError> {
-        // Arrange: the caller holds a stale restoring snapshot after the owner
-        // has already published a routable started execution.
-        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "restoring").await?;
-        let stale_sandbox = Arc::new(
-            fetch_sandbox(&pool, sandbox_id)
-                .await?
-                .expect("inserted sandbox must be visible"),
-        );
-        publish_completed_restore(&pool, sandbox_id).await?;
-        let (substrate, request_count) = substrate_with_failed_pod_creates(pool.clone());
-        let controller = SandboxController::new(Substrate::from_kubernetes(substrate));
-
-        // Hold the row lock so the joined follower pauses after observing the
-        // owner's binding but before its controller completion write lands.
-        let mut teardown = pool.begin().await?;
-        pplx_space_sandbox_store::row_locks::lock_id(&mut *teardown, sandbox_id)
-            .await?
-            .ok_or("sandbox row must exist")?;
-
-        // Act: start the stale follower and wait until its post-restore UPDATE
-        // is blocked behind the teardown transaction.
-        let follower_pool = pool.clone();
-        let follower_sandbox = Arc::clone(&stale_sandbox);
-        let follower = tokio::spawn(async move {
-            controller
-                .action(
-                    &pplx_space_postgres_pool::Db::from(follower_pool.clone()),
-                    sandbox_id,
-                    Some(&follower_sandbox),
-                    SandboxApiMetricIdentity::ecw("restore"),
-                    SandboxAction::Restore,
-                    None,
-                    crate::controllers::substrate::ActivationClient::Native,
-                )
-                .await
-        });
-        let completion_write_blocked = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if follower.is_finished() {
-                    return Ok::<_, sqlx::Error>(false);
-                }
-                let completion_waiting_on_lock = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (
-                         SELECT 1
-                         FROM pg_stat_activity
-                         WHERE datname = current_database()
-                           AND wait_event_type = 'Lock'
-                           AND query LIKE '%SET lifecycle = ''started'', placement = ''on_node''%'
-                     )",
-                )
-                .fetch_one(&pool)
-                .await?;
-                if completion_waiting_on_lock {
-                    return Ok::<_, sqlx::Error>(true);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-
-        tear_down_for_delete(&mut teardown, sandbox_id, false).await?;
-        teardown.commit().await?;
-        follower.await??;
-
-        // Assert: the joined follower is not an owner and must not overwrite
-        // the later teardown state or create another pod.
-        let lifecycle = sandbox_lifecycle(&pool, sandbox_id).await?;
-        assert_eq!(lifecycle, "deleting");
-        assert!(
-            !completion_write_blocked,
-            "a joined follower must not attempt a controller lifecycle completion write"
-        );
-        assert_eq!(request_count.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn concurrent_wakes_for_one_sandbox_hold_one_claim_connection() -> Result<(), BoxError> {
         // A herd of concurrent wakes for one suspended sandbox must not each
         // occupy a Postgres connection at the restore-lease claim. The claim
@@ -7238,435 +5872,6 @@ mod kubernetes_tests {
             let _ = caller.await;
         }
         claim_block.rollback().await?;
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
-            return Ok(());
-        }
-
-        // Arrange: pause an owned Restore after its lifecycle claim and Pod
-        // request, then let Delete hold the sandbox row through completion.
-        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
-        insert_ready_full_snapshot_relative_to_lifecycle(
-            &pool,
-            sandbox_id,
-            "s3://space-test/suspend-snapshots/owned-race?region=us-east-1",
-            -1,
-            Uuid::now_v7(),
-        )
-        .await?;
-        let sandbox = Arc::new(
-            fetch_sandbox(&pool, sandbox_id)
-                .await?
-                .expect("inserted sandbox must be visible"),
-        );
-        let request_started = Arc::new(Semaphore::new(0));
-        let release_request = Arc::new(Semaphore::new(0));
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let sim_worker = start_sim_worker().await?;
-        let controller = SandboxController::new(Substrate::from_kubernetes(
-            substrate_with_store_client_and_proxy_port(
-                pool.clone(),
-                blocking_running_pod_kubernetes_client(
-                    Arc::clone(&captured_pod_creates),
-                    "127.0.0.1",
-                    Arc::clone(&request_started),
-                    Arc::clone(&release_request),
-                ),
-                sim_worker.port(),
-            ),
-        ));
-
-        // Act: once Restore has claimed ownership and reached Pod creation,
-        // queue Delete behind the materialization fence, then let it retire
-        // the execution before Restore can finalize.
-        let restore_pool = pool.clone();
-        let restore_sandbox = Arc::clone(&sandbox);
-        let restore = tokio::spawn(async move {
-            controller
-                .action(
-                    &pplx_space_postgres_pool::Db::from(restore_pool.clone()),
-                    sandbox_id,
-                    Some(&restore_sandbox),
-                    SandboxApiMetricIdentity::ecw("restore"),
-                    SandboxAction::Restore,
-                    None,
-                    crate::controllers::substrate::ActivationClient::Native,
-                )
-                .await
-        });
-        let pod_create =
-            tokio::time::timeout(Duration::from_secs(10), request_started.acquire()).await;
-        let pod_create = match pod_create {
-            Ok(pod_create) => pod_create?,
-            Err(_) if restore.is_finished() => {
-                panic!(
-                    "owned Restore failed before Pod creation: {:?}",
-                    restore.await?
-                )
-            }
-            Err(error) => return Err(error.into()),
-        };
-        pod_create.forget();
-        let teardown_locked = Arc::new(Semaphore::new(0));
-        let release_teardown = Arc::new(Semaphore::new(0));
-        let teardown_pool = pool.clone();
-        let teardown_locked_signal = Arc::clone(&teardown_locked);
-        let release_teardown_signal = Arc::clone(&release_teardown);
-        let teardown = tokio::spawn(async move {
-            let mut tx = teardown_pool.begin().await?;
-            tear_down_for_delete(&mut tx, sandbox_id, true).await?;
-            teardown_locked_signal.add_permits(1);
-            release_teardown_signal.acquire().await?.forget();
-            tx.commit().await?;
-            Ok::<_, BoxError>(())
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !teardown.is_finished(),
-            "Delete must wait while the Kubernetes Pod create is in flight"
-        );
-        release_request.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(10), teardown_locked.acquire())
-            .await??
-            .forget();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !restore.is_finished(),
-            "owned Restore must wait while Delete retires its execution"
-        );
-        release_teardown.add_permits(1);
-        teardown.await??;
-        restore
-            .await?
-            .expect_err("owned Restore must lose finalization to committed teardown");
-
-        // Assert.
-        let lifecycle = sandbox_lifecycle(&pool, sandbox_id).await?;
-        assert_eq!(lifecycle, "deleting");
-        let active_executions = active_execution_count(&pool, sandbox_id).await?;
-        assert_eq!(active_executions, 0);
-        assert_eq!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    /// An enabled admission gate over an empty cluster (no eligible start
-    /// nodes) deterministically rejects every activation charge — no Redis
-    /// bucket needed.
-    fn rejecting_admission(pool: &PgPool) -> crate::cluster_admission::ClusterSandboxAdmission {
-        crate::cluster_admission::ClusterSandboxAdmission::with_config(
-            // Direct is only a placeholder capacity source: it reports zero eligible nodes,
-            // as a synced, empty Kubernetes node cache would.
-            crate::controllers::substrate::Substrate::from_direct(
-                crate::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
-            ),
-            crate::cluster_admission::ClusterSandboxAdmissionConfig {
-                refill_rps: 1.0,
-                burst: 1.0,
-                ..crate::test_support::enabled_config()
-            },
-            pplx_space_feature_flags::FeatureFlagClient::disabled(),
-        )
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn stale_start_snapshot_cannot_bypass_admission_after_lifecycle_refresh()
-    -> Result<(), BoxError> {
-        // Arrange.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
-        let stale_sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        // A restore claimed the row and a stop landed over it.
-        claim_test_user_restore(&pool, sandbox_id, 120).await?;
-        stamp_test_lifecycle(
-            &pool,
-            sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
-        )
-        .await?;
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
-        ));
-        let controller =
-            SandboxController::with_cluster_admission(substrate, rejecting_admission(&pool));
-
-        // Act.
-        let error = controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&stale_sandbox),
-                SandboxApiMetricIdentity::native("start"),
-                SandboxAction::Start,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await
-            .expect_err("the refreshed cold start must pay admission");
-
-        // Assert.
-        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .is_empty(),
-            "rejected admission must stop the stale start before pod creation",
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_restore_takeover_charges_admission() -> Result<(), BoxError> {
-        // Arrange.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "restoring").await?;
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
-        ));
-        let controller =
-            SandboxController::with_cluster_admission(substrate, rejecting_admission(&pool));
-
-        // Act.
-        let error = controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::native("start"),
-                SandboxAction::Start,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await
-            .expect_err("a restore takeover must pay admission");
-
-        // Assert.
-        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .is_empty(),
-            "rejected admission must stop the takeover before pod creation",
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn joining_follower_never_charges_admission() -> Result<(), BoxError> {
-        // Arrange: a leased restore whose owner completes out-of-band, plus
-        // an admission gate that rejects every charge. A follower that joins
-        // must never consult the gate, so the join still succeeds.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        let completer =
-            seed_leased_restore_with_completer(&pool, sandbox_id, SandboxLifecycle::Restoring)
-                .await?;
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        let admission = rejecting_admission(&pool);
-        assert!(
-            admission
-                .admit_activation(crate::cluster_admission::ClusterActivationClass::Restore)
-                .await
-                .is_err(),
-            "the gate must reject direct charges for this test to mean anything"
-        );
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let request_started = Arc::new(Semaphore::new(0));
-        let release_request = Arc::new(Semaphore::new(0));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            blocking_failed_pod_create_kubernetes_client(
-                Arc::clone(&request_count),
-                Arc::clone(&request_started),
-                Arc::clone(&release_request),
-            ),
-        ));
-        let controller = SandboxController::with_cluster_admission(substrate, admission);
-
-        // Act.
-        let response = controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::ecw("connect"),
-                SandboxAction::Wake,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await?;
-        completer.await??;
-
-        // Assert.
-        assert_eq!(response["ok"], true);
-        let active_generation = active_execution_row(&pool, sandbox_id).await?.generation;
-        assert_eq!(active_generation, 2);
-        assert_eq!(request_count.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn lease_takeover_charges_admission_and_releases_claim_on_rejection()
-    -> Result<(), BoxError> {
-        // Arrange: a restoring row whose lease lapses with no owner outcome,
-        // and a rejecting admission gate. The takeover wins the re-claim,
-        // must pay the deferred charge, and must hand the lease back when
-        // the charge is rejected.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
-        claim_test_user_restore(&pool, sandbox_id, 1).await?;
-        // Time only: the owner's lease runs out 300 ms from now.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() + INTERVAL '300 milliseconds'
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let request_started = Arc::new(Semaphore::new(0));
-        let release_request = Arc::new(Semaphore::new(0));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            blocking_failed_pod_create_kubernetes_client(
-                Arc::clone(&request_count),
-                Arc::clone(&request_started),
-                Arc::clone(&release_request),
-            ),
-        ));
-        let controller =
-            SandboxController::with_cluster_admission(substrate, rejecting_admission(&pool));
-
-        // Act.
-        let err = controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::ecw("connect"),
-                SandboxAction::Wake,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await
-            .expect_err("a rejected takeover charge must fail the wake");
-
-        // Assert.
-        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
-        let ownership = pplx_space_sandbox_store::restore_lease::restore_ownership_snapshot(
-            &pool, sandbox_id, 0,
-        )
-        .await?
-        .ok_or("sandbox row must exist")?;
-        let (lifecycle, lease_live) = (ownership.lifecycle, ownership.lease_remaining_secs > 0.0);
-        assert_eq!(
-            lifecycle, "restoring",
-            "a redrive rejection keeps the row restoring"
-        );
-        assert!(
-            !lease_live,
-            "the rejected takeover must release the lease it won"
-        );
-        assert_eq!(
-            request_count.load(Ordering::SeqCst),
-            0,
-            "a rejected charge must never reach pod creation"
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn rejected_fresh_restore_claim_reverts_to_suspended() -> Result<(), BoxError> {
-        // Arrange: a suspended row with no lease; the restore wins a fresh
-        // claim, the deferred charge is rejected, and the claim must roll
-        // back so the sandbox stays cleanly restorable.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let request_started = Arc::new(Semaphore::new(0));
-        let release_request = Arc::new(Semaphore::new(0));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            blocking_failed_pod_create_kubernetes_client(
-                Arc::clone(&request_count),
-                Arc::clone(&request_started),
-                Arc::clone(&release_request),
-            ),
-        ));
-        let controller =
-            SandboxController::with_cluster_admission(substrate, rejecting_admission(&pool));
-
-        // Act.
-        let err = controller
-            .action(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::ecw("connect"),
-                SandboxAction::Restore,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await
-            .expect_err("a rejected fresh-claim charge must fail the restore");
-
-        // Assert.
-        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
-        let ownership = pplx_space_sandbox_store::restore_lease::restore_ownership_snapshot(
-            &pool, sandbox_id, 0,
-        )
-        .await?
-        .ok_or("sandbox row must exist")?;
-        let (lifecycle, lease_live) = (ownership.lifecycle, ownership.lease_remaining_secs > 0.0);
-        assert_eq!(
-            lifecycle, "suspended",
-            "a rejected fresh claim reverts to suspended"
-        );
-        assert!(
-            !lease_live,
-            "the rejected claim must not leave a lease behind"
-        );
         Ok(())
     }
 
@@ -8160,84 +6365,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn process_start_does_not_replace_stale_k8s_execution() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
-            return Ok(());
-        }
-
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-        insert_creating_execution(&pool, sandbox_id, 1, "space-sbx-old-g1").await?;
-        // The claim was made ten minutes ago.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1 AND active",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
-
-        let sim_worker = start_sim_worker().await?;
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let controller = SandboxController::new(Substrate::from_kubernetes(
-            substrate_with_store_client_and_proxy_port(
-                pool.clone(),
-                running_pod_kubernetes_client(Arc::clone(&captured_pod_creates), "127.0.0.1"),
-                sim_worker.port(),
-            ),
-        ));
-        let sandbox = fetch_sandbox(&pool, sandbox_id)
-            .await?
-            .expect("inserted sandbox must be visible");
-
-        let start = match controller
-            .spaced_start_process(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                &sandbox,
-                SandboxApiMetricIdentity::ecw("spaced"),
-                start_process_request(sandbox_id),
-                Duration::from_secs(1),
-            )
-            .await
-        {
-            Ok(_) => panic!("stale execution must not be recovered by Process.Start"),
-            Err(err) => err,
-        };
-        assert_eq!(start.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        assert_eq!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .len(),
-            0,
-            "Process/Start must not create a replacement sandbox pod"
-        );
-        let rows: Vec<(i64, String, bool, bool)> = executions_by_generation(&pool, sandbox_id)
-            .await?
-            .iter()
-            .map(|e| {
-                (
-                    e.generation,
-                    e.state.clone(),
-                    e.active,
-                    e.terminated_at.is_none(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            vec![(1, "creating".to_string(), true, true)],
-            "Process/Start must not deactivate or replace the active execution"
-        );
-
-        Ok(())
-    }
-
     #[test]
     fn dedupe_inventory_prefers_ready_over_not_ready() {
         let id = Uuid::from_u128(1);
@@ -8347,61 +6474,6 @@ mod kubernetes_tests {
                 .state
                 .ok_or_else(|| format!("node {node_name} has no state").into()),
             _ => Err(format!("expected one node registered as {node_name}").into()),
-        }
-    }
-
-    pub(crate) fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
-        Sandbox {
-            id: SandboxId::from_uuid(Uuid::nil()),
-            name: None,
-            user_id: UserId::from_uuid(Uuid::nil()),
-            user_email: None,
-            org_id: OrgId::from_uuid(Uuid::nil()),
-            owner_source: SandboxOwnerSource::Local,
-            upstream_issuer: None,
-            upstream_org_id: None,
-            upstream_subject_id: None,
-            managed_by: "k8s".to_string(),
-            lifecycle: lifecycle.to_string(),
-            placement: "on_node".to_string(),
-            active_node_id: None,
-            active_node_name: None,
-            active_node_role: None,
-            active_node_address: None,
-            active_node_managed_by: None,
-            active_execution_generation: None,
-            active_pod_uid: None,
-            active_activation_attempt_id: None,
-            ecw_credential_epoch: pplx_space_sandbox_model::EcwCredentialEpoch::new(1)
-                .expect("credential epoch is valid"),
-            target_node_id: None,
-            placement_changed_at: None,
-            template_id: Some("seed".to_string()),
-            content_hash: None,
-            release_tags: Vec::new(),
-            vcpu: None,
-            memory_mib: None,
-            disk_mib: None,
-            disk_io_max_operations_per_sec: 1_000,
-            disk_io_max_bandwidth_mib_per_sec: 100,
-            env: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-            auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-            auto_lifecycle_state: pplx_space_auto_lifecycle::AutoLifecycleRuntimeState::default(),
-            network_policy: Some(pplx_space_net_common::NetworkPolicyV1::default()),
-            network_policy_generation: 1,
-            template_network_policy: None,
-            template_network_policy_generation: None,
-            snapshots_enabled_desired: false,
-            command_ready_pending: false,
-            volume_encryption: false,
-            next_auto_event_at: None,
-            last_used_at: None,
-            last_access_at: None,
-            last_command_at: None,
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            updated_at: time::OffsetDateTime::UNIX_EPOCH,
-            activating_client_id: None,
         }
     }
 
@@ -11404,187 +9476,6 @@ mod kubernetes_tests {
             "suspending access must not create a replacement pod",
         );
 
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn rejected_admission_blocks_pod_recreation_for_started_sandbox_with_lost_pod()
-    -> Result<(), BoxError> {
-        // A `started` sandbox whose pod is gone drives `runtime_client`'s
-        // recovery branch (`ensure_pod_exists`), which recreates the pod — a
-        // real cluster activation that `implicit_activation_class` classifies as
-        // a no-op reconnect. When the shared limiter rejects, the charge must
-        // fire BEFORE `ensure_pod_exists` so no replacement pod is created.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        // No sandbox_k8s_executions row → `resolve_pod_ip` misses → recovery.
-        insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
-        );
-
-        let admission = std::sync::Arc::new(
-            crate::cluster_admission::ClusterSandboxAdmission::with_config(
-                // Direct is only a placeholder capacity source: its empty nodes inventory reports
-                // zero eligible nodes, as a synced, empty Kubernetes node cache would, so admission
-                // rejects with EmptyCluster (no Redis needed).
-                Substrate::from_direct(
-                    crate::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
-                ),
-                crate::test_support::enabled_config(),
-                pplx_space_feature_flags::FeatureFlagClient::disabled(),
-            ),
-        );
-
-        let result = substrate
-            .runtime_client(
-                sandbox_id,
-                crate::controllers::substrate::RecoveryCharge::enforce_for_tests(Some(&admission)),
-            )
-            .await;
-        let execution_state = active_execution_row(&pool, sandbox_id).await?.state;
-
-        assert!(
-            result.is_err(),
-            "rejected admission must fail the recovery instead of recreating the pod",
-        );
-        assert!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .is_empty(),
-            "no replacement pod may be created when admission rejects the activation",
-        );
-        assert_eq!(
-            execution_state, "recovery_failed",
-            "admission rejection must release the recovery claim for a later retry",
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn no_activity_spaced_path_charges_recovery_for_lost_pod() -> Result<(), BoxError> {
-        // Public-path regression: the no-activity spaced client path
-        // (`spaced_wait_ready`, and `reconnect_node_api`'s
-        // no-activity reconnect) recovers a lost pod through the plain
-        // `runtime_client`. All of them route through this exact
-        // `connect_spaced_runtime_client(…, None)` call, so a rejecting
-        // limiter must block the recreate — the callee-level test above can't
-        // catch a public call site that forgets to enforce.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
-        ));
-        let admission = std::sync::Arc::new(
-            crate::cluster_admission::ClusterSandboxAdmission::with_config(
-                // Direct is only a placeholder capacity source: it reports zero eligible nodes,
-                // as a synced, empty Kubernetes node cache would.
-                Substrate::from_direct(
-                    crate::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
-                ),
-                crate::test_support::enabled_config(),
-                pplx_space_feature_flags::FeatureFlagClient::disabled(),
-            ),
-        );
-
-        let mut sandbox = test_sandbox_with_lifecycle("started");
-        sandbox.id = sandbox_id;
-
-        let result = crate::controllers::sandbox::spaced::connect_spaced_runtime_client(
-            &substrate,
-            Some(&admission),
-            true,
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
-            &sandbox,
-            SandboxApiMetricIdentity::ecw("spaced"),
-            None, // no-activity branch → plain runtime_client recovery
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "no-activity spaced recovery must be shed by the limiter",
-        );
-        assert!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .is_empty(),
-            "no pod may be recreated when the no-activity spaced path is admission-rejected",
-        );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn control_runtime_client_propagates_admission_rejection_without_recreating_pod()
-    -> Result<(), BoxError> {
-        // The control-plane path's fallback arm must not swallow the recovery
-        // admission rejection: for a `started` k8s sandbox with a lost pod, the
-        // first runtime_client charges and is rejected (429). If that 429 fell
-        // into the dormant-wake fallback, `charge_control_wake_activation` is a
-        // no-op for `started` and `wake_execution` would recreate the pod
-        // anyway — re-opening the exact bypass this PR closes.
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let pool = db.pool.clone();
-        let sandbox_id = SandboxId::new();
-        insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-
-        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
-        let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
-            pool.clone(),
-            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
-        ));
-        let admission = crate::cluster_admission::ClusterSandboxAdmission::with_config(
-            // Direct is only a placeholder capacity source: it reports zero eligible nodes,
-            // as a synced, empty Kubernetes node cache would.
-            Substrate::from_direct(crate::controllers::substrate::direct::DirectSubstrate::new(
-                pool.clone(),
-            )),
-            crate::test_support::enabled_config(),
-            pplx_space_feature_flags::FeatureFlagClient::disabled(),
-        );
-        let controller = crate::controllers::sandbox::SandboxController::with_cluster_admission(
-            substrate, admission,
-        );
-
-        let mut sandbox = test_sandbox_with_lifecycle("started");
-        sandbox.id = sandbox_id;
-        sandbox.managed_by = "k8s".to_string();
-
-        let result = controller
-            .control_runtime_client(
-                &pplx_space_postgres_pool::Db::from(pool.clone()),
-                &sandbox,
-                crate::controllers::sandbox::lifecycle::SandboxAction::Update,
-            )
-            .await;
-
-        assert!(
-            result.is_err(),
-            "control path must surface the admission rejection, not fall back to wake",
-        );
-        assert_eq!(
-            result.err().map(|err| err.status()),
-            Some(axum::http::StatusCode::TOO_MANY_REQUESTS),
-            "the rejection must propagate as a 429, not be swallowed by the wake fallback",
-        );
-        assert!(
-            captured_pod_creates
-                .lock()
-                .expect("capture mutex poisoned")
-                .is_empty(),
-            "no pod may be recreated when the control-path recovery is admission-rejected",
-        );
         Ok(())
     }
 
@@ -15991,53 +13882,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// Insert the sandbox's active `running` execution at `generation`,
-    /// tracking `pod_uid` and `pod_ip`. With an IP its recorded pod makes it
-    /// `running` ([`insert_materialized_execution`]); without one it is a
-    /// started recovery of the claim (after its UID, if any, was recorded)
-    /// that completed as `running`.
-    async fn insert_running_execution(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        generation: i64,
-        pod_name: &str,
-        pod_uid: Option<&str>,
-        pod_ip: Option<&str>,
-    ) -> Result<(), BoxError> {
-        if pod_ip.is_some() {
-            return insert_materialized_execution(
-                pool, sandbox_id, generation, pod_name, pod_uid, pod_ip,
-            )
-            .await;
-        }
-        insert_creating_execution(pool, sandbox_id, generation, pod_name).await?;
-        if pod_uid.is_some() {
-            record_test_pod(pool, sandbox_id, generation, pod_uid, None).await?;
-        }
-        pplx_space_sandbox_store::k8s_executions::started_recovery::claim(
-            pool,
-            sandbox_id,
-            generation,
-            pod_uid.is_none(),
-            0,
-        )
-        .await?
-        .ok_or_else(|| format!("sandbox {sandbox_id} refused the recovery claim"))?;
-        if pplx_space_sandbox_store::k8s_executions::started_recovery::complete(
-            pool,
-            sandbox_id,
-            generation,
-            "running",
-            "recovering",
-        )
-        .await?
-            != 1
-        {
-            return Err(format!("sandbox {sandbox_id} did not complete its recovery").into());
-        }
-        Ok(())
-    }
-
     /// Seed a sandbox with one active execution whose pod is `pod_name`/
     /// `recorded_uid`, and hand back a substrate whose reflector already holds
     /// a pod at that name with `live_uid`. The kube client 400s on anything
@@ -16727,15 +14571,6 @@ mod kubernetes_tests {
         Ok(sqlx::query_scalar(sql!("SELECT NOW()"))
             .fetch_one(pool)
             .await?)
-    }
-
-    /// The row's `placement_changed_at`, exactly.
-    async fn placement_changed_at(pool: &PgPool, sandbox_id: SandboxId) -> OffsetDateTime {
-        sandbox_record(pool, sandbox_id)
-            .await
-            .expect("placement clock must be queryable")
-            .placement_changed_at
-            .expect("placement clock must be queryable")
     }
 
     /// A drain tearing down an evacuated `stopped` sandbox must not touch one

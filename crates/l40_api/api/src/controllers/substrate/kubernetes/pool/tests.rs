@@ -2402,8 +2402,8 @@ async fn assert_slot_after(
 }
 
 /// A scripted pod reply: a pod for a success, a `Status` otherwise.
-fn pod_patch_reply(status: StatusCode) -> super::super::scripted_test_doubles::KubeReply {
-    use super::super::scripted_test_doubles::{KubeReply, kube_status};
+fn pod_patch_reply(status: StatusCode) -> super::super::test_fixtures::KubeReply {
+    use super::super::test_fixtures::{KubeReply, kube_status};
     if status.is_success() {
         KubeReply::Json(
             status,
@@ -2421,7 +2421,7 @@ fn pod_patch_reply(status: StatusCode) -> super::super::scripted_test_doubles::K
 /// The client-id label value a recorded patch sets: `Some(Some(value))` to
 /// set it, `Some(None)` to remove it, `None` when it doesn't touch it.
 fn patched_client_label(
-    request: &super::super::scripted_test_doubles::KubeRequest,
+    request: &super::super::test_fixtures::KubeRequest,
 ) -> Option<Option<String>> {
     use pplx_space_sandbox_pod::SANDBOX_CLIENT_ID_LABEL;
     let value = request
@@ -2435,10 +2435,10 @@ fn patched_client_label(
 /// The patches a log holds that set the client-id label, and those that
 /// remove it, each checked to be fenced by the claimed pod UID.
 fn label_and_clear_patches(
-    log: &super::super::scripted_test_doubles::KubeLog,
+    log: &super::super::test_fixtures::KubeLog,
     claim: &PooledExecutionClaim,
 ) -> (Vec<String>, usize) {
-    use super::super::scripted_test_doubles::{pod_path, requests_matching};
+    use super::super::test_fixtures::{pod_path, requests_matching};
     let pod_uid = claim
         .pod_uid
         .as_ref()
@@ -2569,7 +2569,7 @@ async fn postgres_label_adopted_execution_patches_the_label_or_gives_up_the_slot
     #[case] expected_clear_patches: usize,
     #[case] slot_after: SlotAfter,
 ) -> TestResult {
-    use super::super::scripted_test_doubles::scripted_kube_client;
+    use super::super::test_fixtures::scripted_kube_client;
     use pplx_space_accounts::ClientId;
 
     let db = pg_test_db().await?;
@@ -2579,7 +2579,8 @@ async fn postgres_label_adopted_execution_patches_the_label_or_gives_up_the_slot
         Some(None) => pod_patch_reply(clear_status),
         _ => pod_patch_reply(label_status),
     });
-    let substrate = super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+    let substrate =
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
     let adopter = ClientId::parse("adopter").expect("test client id");
 
     let outcome = substrate
@@ -2599,7 +2600,7 @@ async fn postgres_label_adopted_execution_patches_the_label_or_gives_up_the_slot
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_label_adopted_execution_throttled_then_failed_invalidates_the_slot() -> TestResult
 {
-    use super::super::scripted_test_doubles::scripted_kube_client;
+    use super::super::test_fixtures::scripted_kube_client;
     use pplx_space_accounts::ClientId;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2614,7 +2615,8 @@ async fn postgres_label_adopted_execution_throttled_then_failed_invalidates_the_
         }
         _ => pod_patch_reply(StatusCode::INTERNAL_SERVER_ERROR),
     });
-    let substrate = super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+    let substrate =
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
     let adopter = ClientId::parse("adopter").expect("test client id");
 
     let outcome = substrate
@@ -2640,7 +2642,7 @@ async fn postgres_label_adopted_execution_throttled_then_failed_invalidates_the_
 async fn postgres_label_adopted_execution_bounds_a_write_the_apiserver_never_answers(
     #[case] clear_hangs: bool,
 ) -> TestResult {
-    use super::super::scripted_test_doubles::{KubeReply, scripted_kube_client};
+    use super::super::test_fixtures::{KubeReply, scripted_kube_client};
     use pplx_space_accounts::ClientId;
 
     let db = pg_test_db().await?;
@@ -2651,7 +2653,7 @@ async fn postgres_label_adopted_execution_bounds_a_write_the_apiserver_never_ans
         _ => KubeReply::Hang,
     });
     let mut substrate =
-        super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
     substrate.budgets.adoption_label = Duration::from_millis(200);
     let adopter = ClientId::parse("adopter").expect("test client id");
 
@@ -2689,7 +2691,7 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
     #[case] expected_clears: usize,
     #[case] slot_after: SlotAfter,
 ) -> TestResult {
-    use super::super::scripted_test_doubles::scripted_kube_client;
+    use super::super::test_fixtures::scripted_kube_client;
     use crate::controllers::substrate::ActivationClientAttribution;
 
     let db = pg_test_db().await?;
@@ -2700,7 +2702,7 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
     }
     let (client, log) = scripted_kube_client(|_| pod_patch_reply(StatusCode::OK));
     let mut substrate =
-        super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
     if !attribution_on {
         substrate.k8s.activation_client_attribution = ActivationClientAttribution::Disabled;
     }
@@ -2724,14 +2726,15 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
 /// apiserver.
 #[tokio::test(flavor = "current_thread")]
 async fn label_adopted_execution_without_a_client_sends_nothing() -> TestResult {
-    use super::super::scripted_test_doubles::{kube_status, scripted_kube_client};
+    use super::super::test_fixtures::{kube_status, scripted_kube_client};
 
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
     let claim = claim_ready_pool_slot(&db.pool, &slot).await?;
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::INTERNAL_SERVER_ERROR, "unexpected"));
-    let substrate = super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+    let substrate =
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
 
     let outcome = substrate
         .label_adopted_execution(&claim, None, AdoptionLabelTransient::ReleaseSlot)
@@ -2746,7 +2749,7 @@ async fn label_adopted_execution_without_a_client_sends_nothing() -> TestResult 
 /// id, and the claim stays as it was.
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_label_adopted_execution_with_attribution_off_sends_nothing() -> TestResult {
-    use super::super::scripted_test_doubles::{kube_status, scripted_kube_client};
+    use super::super::test_fixtures::{kube_status, scripted_kube_client};
     use crate::controllers::substrate::ActivationClientAttribution;
     use pplx_space_accounts::ClientId;
 
@@ -2756,7 +2759,7 @@ async fn postgres_label_adopted_execution_with_attribution_off_sends_nothing() -
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::INTERNAL_SERVER_ERROR, "unexpected"));
     let mut substrate =
-        super::super::tests::substrate_with_store_and_client(db.pool.clone(), client);
+        super::super::test_fixtures::substrate_with_store_and_client(db.pool.clone(), client);
     substrate.k8s.activation_client_attribution = ActivationClientAttribution::Disabled;
     let adopter = ClientId::parse("adopter").expect("test client id");
 

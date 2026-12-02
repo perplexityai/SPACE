@@ -1463,9 +1463,9 @@ mod pod_ops;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;
-#[cfg(test)]
-pub(crate) mod scripted_test_doubles;
 mod support;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 #[cfg(any(test, feature = "test-hooks"))]
 mod test_substrate;
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! The characterization cases whose path differs by substrate, run against a
-//! `KubernetesSubstrate` built with the `kubernetes::tests` fixtures. Each
+//! `KubernetesSubstrate` built with the `kubernetes::test_fixtures` fixtures. Each
 //! test is the twin of the direct test of the same name in the parent module
 //! and keeps its setup and assertions. Where Kubernetes' outcome differs, the
 //! test pins Kubernetes' outcome and its doc says why. Three twins are
@@ -17,8 +17,8 @@ use k8s_openapi::api::core::v1::Pod;
 
 use super::*;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::KubeLog;
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::KubeLog;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     substrate_with_store, substrate_with_store_and_client,
 };
 use crate::test_support::kubernetes::{
