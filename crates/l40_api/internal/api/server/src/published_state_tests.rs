@@ -659,21 +659,40 @@ fn sandbox_first_seen_refs_cover_sandbox_policy_facets() {
 }
 
 /// How many `code-runtime` component rows `node_id` has, and how many
-/// observed-status rows it has for the template's facets.
+/// observed-status rows it has for element `template:code-runtime`, under
+/// any facet.
 async fn template_component_and_facet_rows(
     pool: &PgPool,
     node_id: NodeId,
 ) -> TestResult<(i64, i64)> {
-    Ok(sqlx::query_as::<_, (i64, i64)>(sql!(
-        "SELECT
-             (SELECT COUNT(*) FROM node_template_components
-              WHERE node_id = $1 AND template_name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_facet_observed_status
-              WHERE node_id = $1 AND element = 'template:code-runtime')"
+    use pplx_space_sandbox_teardown::observed_status::{
+        ObservedStatusKey, greatest_key, keys_in_window,
+    };
+
+    let components = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT COUNT(*) FROM node_template_components
+         WHERE node_id = $1 AND template_name = 'code-runtime'"
     ))
     .bind(node_id)
     .fetch_one(pool)
-    .await?)
+    .await?;
+    // Every key of `node_id` with a non-empty element sorts after
+    // `(node_id, "", "")`, so the window from there through the table's
+    // greatest key holds each of the node's rows, whatever its facet.
+    let after = ObservedStatusKey {
+        node_id,
+        facet: String::new(),
+        element: String::new(),
+    };
+    let facet_rows = match greatest_key(pool).await? {
+        Some(through) => keys_in_window(pool, &after, &through, i64::MAX)
+            .await?
+            .iter()
+            .filter(|key| key.node_id == node_id && key.element == "template:code-runtime")
+            .count(),
+        None => 0,
+    };
+    Ok((components, i64::try_from(facet_rows)?))
 }
 
 #[tokio::test(flavor = "current_thread")]

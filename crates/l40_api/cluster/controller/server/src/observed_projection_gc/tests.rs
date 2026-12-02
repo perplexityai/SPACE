@@ -19,6 +19,7 @@ use pplx_space_sandbox_teardown::observed_states::get_with_node;
 use pplx_space_sandbox_teardown::observed_status::{
     keys_in_window, touch, upsert_quarantine_recovery,
 };
+use pplx_space_sandbox_teardown::test_support::facet_conditions;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 
@@ -387,21 +388,9 @@ async fn facet_condition_exists(
     facet: &str,
     element: &str,
 ) -> TestResult<bool> {
-    let exists = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM node_facet_conditions
-             WHERE node_id = $1
-               AND facet = $2
-               AND element = $3
-         )"
-    ))
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .fetch_one(pool)
-    .await?;
-    Ok(exists)
+    Ok(!facet_conditions(pool, node_id, facet, element)
+        .await?
+        .is_empty())
 }
 
 async fn observed_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {

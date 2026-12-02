@@ -15,7 +15,6 @@ use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
-use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_LOCAL_SUSPEND_KEY,
 };
@@ -92,19 +91,15 @@ async fn facet_has(
     sandbox_id: SandboxId,
     key: &str,
 ) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM node_facet_observed_status
-              WHERE node_id = $1 AND facet = $2 AND element = $3
-                AND observed_payload ? $4
-         )"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(key)
-    .fetch_one(pool)
-    .await?)
+    Ok(pplx_space_sandbox_teardown::test_support::facet_status(
+        pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
+    )
+    .await?
+    .and_then(|status| status.observed_payload)
+    .is_some_and(|payload| payload.get(key).is_some()))
 }
 
 /// The attempt the sandbox's execution holds. The execution stays active
