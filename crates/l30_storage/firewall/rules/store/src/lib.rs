@@ -14,6 +14,10 @@
 //! [`start_rollout`] saves a reviewed revision and the nodes it targets
 //! without adopting it.
 //!
+//! [`read_rollout`], [`list_rollouts`] and [`list_rollout_items`] show an
+//! operator a rollout's progress out of its frozen targets, and
+//! [`read_revision_by_id`] any stored revision. They only read.
+//!
 //! [`unfinished_rollout`] finds the rollout a controller drives.
 //! [`lease_targets`] leases its saved targets to the controller under the
 //! shared queue's rules ([`pplx_space_rollout_queue`]); [`lease_checks`]
@@ -43,6 +47,7 @@ mod read;
 mod report;
 mod round;
 mod start;
+mod status;
 
 pub use check::{Check, CheckPolicy, RecheckWakeup, Unproven, Wait, check_target};
 pub use fetch::{Assignment, NodeInstructions, PendingRound, fetch_instructions};
@@ -55,7 +60,7 @@ pub use lease::{
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
-pub use read::{StoredStateError, read_adopted};
+pub use read::{StoredStateError, read_adopted, read_revision_by_id};
 pub use report::{
     Acceptance, Census, CensusGap, Failure, InvalidReport, REPORT_MAX_AGE, Report, ReportRefusal,
     SlotEvidence, SlotOutcome, UnknownReason, accept_report,
@@ -64,6 +69,10 @@ pub use round::{OpenRefusal, Opening, open_round};
 pub use start::{
     AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollout, StartedRollout,
     start_rollout,
+};
+pub use status::{
+    CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,
+    RolloutStatus, list_rollout_items, list_rollouts, read_rollout,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -94,7 +103,7 @@ impl fmt::Display for RevisionId {
 }
 
 /// `firewall_rules_rollouts.phase` for each phase of the shared queue.
-const fn rollout_phase(phase: HeaderPhase) -> &'static str {
+pub const fn rollout_phase(phase: HeaderPhase) -> &'static str {
     match phase {
         HeaderPhase::Canary => "canary",
         HeaderPhase::Rolling => "rolling",
@@ -104,10 +113,27 @@ const fn rollout_phase(phase: HeaderPhase) -> &'static str {
     }
 }
 
+/// The phase `firewall_rules_rollouts.phase` stores.
+fn header_phase(stored: &str) -> Result<HeaderPhase, DbError> {
+    [
+        HeaderPhase::Canary,
+        HeaderPhase::Rolling,
+        HeaderPhase::Paused,
+        HeaderPhase::Completed,
+        HeaderPhase::Aborted,
+    ]
+    .into_iter()
+    .find(|&phase| rollout_phase(phase) == stored)
+    .ok_or_else(|| {
+        sqlx::Error::Decode(format!("unknown firewall rules rollout phase {stored:?}").into())
+            .into()
+    })
+}
+
 /// `firewall_rules_rollout_items.phase`. The schema leaves the value set to
 /// this enum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ItemPhase {
+pub enum ItemPhase {
     Pending,
     InFlight,
     Done,
@@ -115,7 +141,9 @@ enum ItemPhase {
 }
 
 impl ItemPhase {
-    const fn as_str(self) -> &'static str {
+    pub const ALL: [Self; 4] = [Self::Pending, Self::InFlight, Self::Done, Self::Failed];
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::InFlight => "in_flight",

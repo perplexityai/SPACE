@@ -14,9 +14,19 @@ expression: paths_by_method
     "get"
   ],
   "/firewall-rollouts": [
+    "get",
     "post"
   ],
+  "/firewall-rollouts/{rollout_id}": [
+    "get"
+  ],
+  "/firewall-rollouts/{rollout_id}/items": [
+    "get"
+  ],
   "/firewall-rules": [
+    "get"
+  ],
+  "/firewall-rules/revisions/{revision_id}": [
     "get"
   ],
   "/nodes": [

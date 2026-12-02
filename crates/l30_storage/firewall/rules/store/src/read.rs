@@ -1,13 +1,16 @@
 //! Reading the adopted default, the base an operator reviews a candidate
-//! against. It takes no lock, so it may be stale at once: a start compares
-//! its precondition under the control lock.
+//! against, and any stored revision. It takes no lock, so the default may be
+//! stale at once: a start compares its precondition under the control lock.
 
+use jiff::Timestamp;
 use pplx_space_firewall_rules_model::FirewallRuleRevision;
 use pplx_space_firewall_rules_protocol::{DecodeError, decode_revision};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
 
 use crate::RevisionId;
+use crate::fetch::timestamp;
 
 #[cfg(test)]
 mod tests;
@@ -49,15 +52,41 @@ pub(crate) async fn read_revision(
     executor: impl sqlx::PgExecutor<'_>,
     id: RevisionId,
 ) -> Result<FirewallRuleRevision, StoredStateError> {
-    let document = sqlx::query_scalar::<_, String>(sql!(
+    let (revision, _) = stored_revision(executor, id)
+        .await?
+        .ok_or(DbError::from(sqlx::Error::RowNotFound))?;
+    Ok(revision)
+}
+
+/// Revision `id`, decoded strictly, and when it was stored; `None` when
+/// there's no such revision. Revisions are immutable, so it takes no lock.
+pub async fn read_revision_by_id(
+    executor: impl Executor<'_>,
+    id: RevisionId,
+) -> Result<Option<(FirewallRuleRevision, Timestamp)>, StoredStateError> {
+    stored_revision(executor.into_sqlx(), id).await
+}
+
+async fn stored_revision(
+    executor: impl sqlx::PgExecutor<'_>,
+    id: RevisionId,
+) -> Result<Option<(FirewallRuleRevision, Timestamp)>, StoredStateError> {
+    let Some((document, created_at)) = sqlx::query_as::<_, (String, OffsetDateTime)>(sql!(
         "SELECT jsonb_build_object(
-                    'schema_version', ruleset_format_version, 'rules', ruleset)::text
+                    'schema_version', ruleset_format_version, 'rules', ruleset)::text,
+                created_at
          FROM firewall_rules_revisions
          WHERE id = $1"
     ))
     .bind(id)
-    .fetch_one(executor)
+    .fetch_optional(executor)
     .await
-    .map_err(DbError::from)?;
-    decode_revision(&document).map_err(|source| StoredStateError::StoredRevision { id, source })
+    .map_err(DbError::from)?
+    else {
+        return Ok(None);
+    };
+    let revision = decode_revision(&document)
+        .map_err(|source| StoredStateError::StoredRevision { id, source })?;
+    let created_at = timestamp(created_at).map_err(DbError::from)?;
+    Ok(Some((revision, created_at)))
 }

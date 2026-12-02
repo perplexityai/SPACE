@@ -27,6 +27,9 @@ use super::support::{
 use crate::middleware::auth::AuthUser;
 use crate::routes::AppState;
 
+mod status;
+pub(super) use status::{get_revision, get_rollout, list_items, list_rollouts};
+
 #[derive(Debug, Serialize)]
 struct AdoptedResponse {
     adopted_revision_id: Option<uuid::Uuid>,

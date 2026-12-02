@@ -1,6 +1,6 @@
 //! Admin OpenAPI entries for `/firewall-rules` and `/firewall-rollouts`.
 
-use pplx_space_firewall_rules_store::REASON_MAX_CHARS;
+use pplx_space_firewall_rules_store::{REASON_MAX_CHARS, REPORT_MAX_AGE};
 use serde_json::{Map, Value, json};
 
 pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
@@ -19,9 +19,76 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
             }
         }),
     );
+    let rollout_id = json!({ "name": "rollout_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } });
+    let rollout = "Object with id, to_revision_id, phase (canary, rolling, paused, completed or aborted), generation, reason, created_at, created_by_user_id, updated_at, updated_by_user_id, finished_at, targets, items, adopted and awaiting_promotion. targets counts the rollout's items, frozen when it started: a node registered later is never one, and a target whose node is gone still is. items splits them into unissued (pending, not issued yet), awaiting_proof (pending and issued, still owing proof), in_flight, done and failed. adopted says whether to_revision_id is the adopted revision. awaiting_promotion is true for a canary with a done target; promotion may still refuse it if that target's assignment has moved. All read in one snapshot";
+    paths.insert(
+        "/firewall-rollouts/{rollout_id}".to_string(),
+        json!({
+            "get": {
+                "summary": "Get a firewall rules rollout's progress",
+                "description": format!("{rollout}. A phase change takes generation as If-Match. No ETag is sent: leasing a target changes the counts, not the generation. Reading starts no work."),
+                "parameters": [rollout_id.clone()],
+                "responses": {
+                    "200": { "description": "The rollout" },
+                    "400": { "description": "Invalid rollout id" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "404": { "description": "No such rollout" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/firewall-rollouts/{rollout_id}/items".to_string(),
+        json!({
+            "get": {
+                "summary": "List a firewall rules rollout's targets",
+                "description": format!("At most 100 of the rollout's items in node_id order. Each is an object with node_id, phase (pending, in_flight, done or failed), attempts, last_error, issued ({{assignment_generation, issued_at}}, null until issued), next_check_at, lease_expires_at, updated_at, current_assignment ({{assignment_generation, revision_id}} the node has now, or null), assignment_changed_since_issue (true when a later assignment moved the node since this item issued one; null unless both are known) and evidence. evidence is the round of the node's latest accepted report, whatever assignment it answered: {{accepted_round, round_issued_at, age_seconds, within_report_window}}, or null when the node never reported. It shows the evidence's age, not proof: a round issued before the item's issued_at can't prove the item. age_seconds counts from when that round was first issued, on the database clock, rounded down; within_report_window is age under {} seconds, the store's report window, not the controller's proof bound. A done item stays done however old its evidence or if its node moved. Use next_after as the after cursor; null means the last page.", REPORT_MAX_AGE.as_secs()),
+                "parameters": [
+                    rollout_id,
+                    { "name": "phase", "in": "query", "schema": { "type": "string", "enum": ["pending", "in_flight", "done", "failed"] } },
+                    { "name": "after", "in": "query", "schema": { "type": "string", "format": "uuid" }, "description": "A node_id: list the items after it" }
+                ],
+                "responses": {
+                    "200": { "description": "Object with items and a nullable next_after cursor" },
+                    "400": { "description": "Invalid rollout id or phase, or an invalid after or unknown query parameter (plain-text body)" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "404": { "description": "No such rollout" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/firewall-rules/revisions/{revision_id}".to_string(),
+        json!({
+            "get": {
+                "summary": "Get a stored firewall rules revision",
+                "description": format!("Any stored revision, such as a rollout's to_revision_id. Object with revision_id, created_at and revision, which is {revision}, in canonical form."),
+                "parameters": [{ "name": "revision_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+                "responses": {
+                    "200": { "description": "The revision" },
+                    "400": { "description": "Invalid revision id" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "404": { "description": "No such revision" }
+                }
+            }
+        }),
+    );
     paths.insert(
         "/firewall-rollouts".to_string(),
         json!({
+            "get": {
+                "summary": "List firewall rules rollouts",
+                "description": format!("At most 100 rollouts, newest first (ids are UUIDv7, so id order is creation order to the millisecond). Each is {rollout}. Use next_after as the after cursor; null means the last page. Find a rollout whose push reply was lost by its reason."),
+                "parameters": [
+                    { "name": "unfinished", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Only canary, rolling and paused rollouts" },
+                    { "name": "after", "in": "query", "schema": { "type": "string", "format": "uuid" }, "description": "A rollout id: list the rollouts older than it" }
+                ],
+                "responses": {
+                    "200": { "description": "Object with rollouts and a nullable next_after cursor" },
+                    "400": { "description": "Invalid or unknown query parameter (plain-text body)" },
+                    "403": { "description": "Managing organization administrator required" }
+                }
+            },
             "post": {
                 "summary": "Start a firewall rules rollout",
                 "description": "Saves the candidate and starts rolling it out if the adopted revision is still expected_adopted_revision_id and no rollout is unfinished. Starting adopts nothing and enforces nothing. Production starts are refused until target enrollment and qualification are approved. A lost response is an unknown outcome: read GET /firewall-rules before pushing again.",

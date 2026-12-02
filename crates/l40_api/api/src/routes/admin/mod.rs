@@ -170,8 +170,20 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
         .route("/audit-events", get(audit::list_audit_events))
         .route("/firewall-rules", get(firewall_rules::get_adopted))
         .route(
+            "/firewall-rules/revisions/{revision_id}",
+            get(firewall_rules::get_revision),
+        )
+        .route(
+            "/firewall-rollouts/{spec}",
+            get(firewall_rules::get_rollout),
+        )
+        .route(
+            "/firewall-rollouts/{spec}/items",
+            get(firewall_rules::list_items),
+        )
+        .route(
             "/firewall-rollouts",
-            axum::routing::post(firewall_rules::start_rollout),
+            get(firewall_rules::list_rollouts).post(firewall_rules::start_rollout),
         )
         .route(
             "/runtime-environments",
