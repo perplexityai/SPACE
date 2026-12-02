@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
-pplx-space-file-io = { workspace = true, features = ["reflink"] }
+pplx-space-reflink = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

@@ -1,5 +1,7 @@
 use super::*;
 
+const MAGIC: &[u8; 8] = b"TESTMAGC";
+
 fn key() -> Vec<u8> {
     // Fixed key bytes for deterministic test failures; never
     // generated like this in production.
@@ -7,7 +9,7 @@ fn key() -> Vec<u8> {
 }
 
 fn aad() -> Vec<u8> {
-    b"space-test/v1".to_vec()
+    b"example-test/v1".to_vec()
 }
 
 fn write_tmp(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -44,13 +46,13 @@ fn interrupted_stream_reads_preserve_plaintext() {
             interrupt: false,
         };
         let mut encrypted = Vec::new();
-        encrypt_stream_blocking(&mut source, &mut encrypted, &key(), &aad()).unwrap();
+        encrypt_stream_blocking(&mut source, &mut encrypted, MAGIC, &key(), &aad()).unwrap();
         let mut source = InterruptedReader {
             inner: encrypted.as_slice(),
             interrupt: false,
         };
         let mut recovered = Vec::new();
-        decrypt_stream_blocking(&mut source, &mut recovered, &key(), &aad()).unwrap();
+        decrypt_stream_blocking(&mut source, &mut recovered, MAGIC, &key(), &aad()).unwrap();
         assert_eq!(recovered, plaintext);
     }
 }
@@ -58,12 +60,12 @@ fn interrupted_stream_reads_preserve_plaintext() {
 #[test]
 fn round_trips_small_input() {
     let dir = tempfile::tempdir().unwrap();
-    let pt = b"hello, BYOK";
+    let pt = b"hello, AEAD";
     let src = write_tmp(dir.path(), "src", pt);
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
 
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
     // Header + last chunk + tag must add up to at least
     // HEADER_LEN + TAG_LEN bytes, and ciphertext must differ
     // from plaintext.
@@ -71,7 +73,7 @@ fn round_trips_small_input() {
     assert!(enc_bytes.len() >= HEADER_LEN + TAG_LEN);
     assert_ne!(&enc_bytes[HEADER_LEN..HEADER_LEN + pt.len()], pt);
 
-    decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap();
+    decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap();
     assert_eq!(read_all(&dec), pt);
 }
 
@@ -85,9 +87,9 @@ fn round_trips_empty_input() {
     let enc = dir.path().join("empty.enc");
     let dec = dir.path().join("empty.dec");
 
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
     assert_eq!(read_all(&enc).len(), HEADER_LEN + TAG_LEN);
-    decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap();
+    decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap();
     assert!(read_all(&dec).is_empty());
 }
 
@@ -103,8 +105,8 @@ fn round_trips_multi_chunk_input() {
     let enc = dir.path().join("big.enc");
     let dec = dir.path().join("big.dec");
 
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
-    decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
+    decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap();
     assert_eq!(read_all(&dec), pt);
 }
 
@@ -120,8 +122,8 @@ fn round_trips_at_chunk_boundary() {
     let enc = dir.path().join("boundary.enc");
     let dec = dir.path().join("boundary.dec");
 
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
-    decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
+    decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap();
     assert_eq!(read_all(&dec), pt);
 }
 
@@ -131,11 +133,11 @@ fn rejects_wrong_key() {
     let src = write_tmp(dir.path(), "src", b"some plaintext");
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
     let mut bad = key();
     bad[0] ^= 0xFF;
-    let err = decrypt_file_blocking(&enc, &dec, &bad, &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &bad, &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::AuthFailed));
 }
 
@@ -145,9 +147,9 @@ fn rejects_wrong_aad() {
     let src = write_tmp(dir.path(), "src", b"some plaintext");
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
-    let err = decrypt_file_blocking(&enc, &dec, &key(), b"different-aad").unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), b"different-aad").unwrap_err();
     assert!(matches!(err, CryptoError::AuthFailed));
 }
 
@@ -158,7 +160,7 @@ fn rejects_tampered_ciphertext() {
     let src = write_tmp(dir.path(), "src", &pt);
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
     // Flip a byte deep inside the first ciphertext chunk so the
     // tampering hits the AEAD tag check, not the header.
@@ -166,7 +168,7 @@ fn rejects_tampered_ciphertext() {
     bytes[HEADER_LEN + 1024] ^= 0x01;
     std::fs::write(&enc, &bytes).unwrap();
 
-    let err = decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::AuthFailed));
 }
 
@@ -176,12 +178,12 @@ fn rejects_truncated_after_header() {
     let src = write_tmp(dir.path(), "src", b"plaintext");
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
     // Keep just the header; cut all ciphertext + tag.
     let bytes = read_all(&enc);
     std::fs::write(&enc, &bytes[..HEADER_LEN]).unwrap();
-    let err = decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::Truncated));
 }
 
@@ -194,7 +196,7 @@ fn rejects_bad_magic() {
     let enc = dir.path().join("forged.enc");
     let dec = dir.path().join("forged.dec");
     std::fs::write(&enc, &bytes).unwrap();
-    let err = decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::BadHeader));
 }
 
@@ -204,13 +206,13 @@ fn rejects_unsupported_version() {
     let src = write_tmp(dir.path(), "src", b"plaintext");
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
     // Bump the version byte to a value this build doesn't know.
     let mut bytes = read_all(&enc);
-    bytes[FILE_MAGIC.len()] = 0xFE;
+    bytes[MAGIC.len()] = 0xFE;
     std::fs::write(&enc, &bytes).unwrap();
-    let err = decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::UnsupportedVersion(0xFE)));
 }
 
@@ -224,7 +226,7 @@ fn rejects_chunk_reorder_via_be32() {
     let src = write_tmp(dir.path(), "src", &pt);
     let enc = dir.path().join("src.enc");
     let dec = dir.path().join("src.dec");
-    encrypt_file_blocking(&src, &enc, &key(), &aad()).unwrap();
+    encrypt_file_blocking(&src, &enc, MAGIC, &key(), &aad()).unwrap();
 
     // Layout: [HEADER_LEN][CT0][CT1][CT2_LAST]
     // CT0/CT1 are CT_CHUNK_SIZE bytes each; swap them.
@@ -239,7 +241,7 @@ fn rejects_chunk_reorder_via_be32() {
     bytes[c1..c2].copy_from_slice(&tmp);
     std::fs::write(&enc, &bytes).unwrap();
 
-    let err = decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap_err();
+    let err = decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::AuthFailed));
 }
 
@@ -248,36 +250,36 @@ fn rejects_short_key() {
     let dir = tempfile::tempdir().unwrap();
     let src = write_tmp(dir.path(), "src", b"plaintext");
     let enc = dir.path().join("src.enc");
-    let err = encrypt_file_blocking(&src, &enc, &[0u8; 16], &aad()).unwrap_err();
+    let err = encrypt_file_blocking(&src, &enc, MAGIC, &[0u8; 16], &aad()).unwrap_err();
     assert!(matches!(err, CryptoError::InvalidKeyLength(16)));
 }
 
 #[test]
 fn encrypted_sibling_appends_suffix() {
     assert_eq!(
-        encrypted_sibling(Path::new("/space/cache/vmstate")),
-        Path::new("/space/cache/vmstate.enc.tmp"),
+        encrypted_sibling(Path::new("/var/cache/state")),
+        Path::new("/var/cache/state.enc.tmp"),
     );
     assert_eq!(
-        encrypted_sibling(Path::new("/space/cache/memory.zst.tmp")),
-        Path::new("/space/cache/memory.zst.tmp.enc.tmp"),
+        encrypted_sibling(Path::new("/var/cache/data.zst.tmp")),
+        Path::new("/var/cache/data.zst.tmp.enc.tmp"),
     );
 }
 
 #[test]
 fn decrypted_sibling_appends_distinct_suffix() {
-    // Distinct from .dec.tmp (used by decompress_in_place) so the
+    // Distinct from .dec.tmp (used by a decompress-in-place pass) so the
     // crypto pass and the zstd-decompress pass cannot ever share a
     // temp path even on the same base name.
     assert_eq!(
-        decrypted_sibling(Path::new("/space/cache/memory.partial")),
-        Path::new("/space/cache/memory.partial.plaintext.tmp"),
+        decrypted_sibling(Path::new("/var/cache/data.partial")),
+        Path::new("/var/cache/data.partial.plaintext.tmp"),
     );
 }
 
 #[test]
 fn zstd_then_encrypt_stream_round_trips_via_file_decrypt() {
-    // The chained push pipeline reads plaintext through
+    // A chained pipeline reads plaintext through
     // `zstd::stream::read::Encoder` and into `encrypt_stream_blocking`,
     // so the produced ciphertext must decrypt cleanly via the file-
     // shape `decrypt_file_blocking` followed by a standalone zstd
@@ -298,13 +300,13 @@ fn zstd_then_encrypt_stream_round_trips_via_file_decrypt() {
     let buf = std::io::BufReader::with_capacity(64 * 1024, src_file);
     let mut zstd_reader = zstd::stream::read::Encoder::new(buf, 3).unwrap();
     let mut enc_file = std::fs::File::create(&enc).unwrap();
-    encrypt_stream_blocking(&mut zstd_reader, &mut enc_file, &key(), &aad()).unwrap();
+    encrypt_stream_blocking(&mut zstd_reader, &mut enc_file, MAGIC, &key(), &aad()).unwrap();
     drop(enc_file);
 
     // File-shape decrypt of the streaming output proves the wire
     // format is interchangeable across the two encrypt entry points.
     let dec = dir.path().join("src.zst.dec");
-    decrypt_file_blocking(&enc, &dec, &key(), &aad()).unwrap();
+    decrypt_file_blocking(&enc, &dec, MAGIC, &key(), &aad()).unwrap();
 
     // The decrypted bytes are zstd-compressed plaintext; decompress
     // and assert the original bytes came through untouched.

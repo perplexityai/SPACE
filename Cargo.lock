@@ -4906,6 +4906,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-aes-gcm-stream"
+version = "0.8.2"
+dependencies = [
+ "aead-stream",
+ "aes-gcm",
+ "rand 0.10.2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "zstd",
+]
+
+[[package]]
 name = "pplx-space-api"
 version = "0.8.2"
 dependencies = [
@@ -6356,22 +6368,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-file-io"
-version = "0.8.2"
-dependencies = [
- "aead-stream",
- "aes-gcm",
- "libc",
- "pplx-space-stopwatch",
- "rand 0.10.2",
- "rustix",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
- "zstd",
-]
-
-[[package]]
 name = "pplx-space-firecracker-api"
 version = "0.8.2"
 dependencies = [
@@ -7452,7 +7448,6 @@ dependencies = [
  "pplx-space-events",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
- "pplx-space-file-io",
  "pplx-space-firewall-rules-model",
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
@@ -7479,6 +7474,7 @@ dependencies = [
  "pplx-space-nofollow-fs",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
+ "pplx-space-reflink",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
  "pplx-space-sandbox-model",
@@ -7650,7 +7646,6 @@ dependencies = [
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
- "pplx-space-file-io",
  "pplx-space-firecracker-api",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
@@ -7659,6 +7654,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-network-roles",
+ "pplx-space-reflink",
  "pplx-space-sandbox-model",
  "pplx-space-template-runtime",
  "pplx-space-test-env",
@@ -7901,7 +7897,7 @@ version = "0.8.2"
 dependencies = [
  "libc",
  "nix 0.31.3",
- "pplx-space-file-io",
+ "pplx-space-reflink",
  "rustix",
  "tempfile",
  "thiserror 2.0.20",
@@ -8142,6 +8138,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-reflink"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-sparse-file",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -8529,7 +8535,6 @@ dependencies = [
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
  "pplx-space-feature-flags",
- "pplx-space-file-io",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
@@ -8555,6 +8560,7 @@ dependencies = [
  "pplx-space-observability",
  "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
+ "pplx-space-reflink",
  "pplx-space-rpc-contracts",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
@@ -9295,6 +9301,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-sparse-file"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-stopwatch",
+ "rustix",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-sql-codec"
 version = "0.8.2"
 dependencies = [
@@ -9488,7 +9505,6 @@ dependencies = [
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
  "pplx-space-feature-flags",
- "pplx-space-file-io",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-guest-process",
@@ -9505,6 +9521,7 @@ dependencies = [
  "pplx-space-page-cache",
  "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
+ "pplx-space-reflink",
  "pplx-space-rpc-auth",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
@@ -9512,6 +9529,7 @@ dependencies = [
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
  "pplx-space-snapshot-model",
+ "pplx-space-sparse-file",
  "pplx-space-state-reconciliation",
  "pplx-space-stopwatch",
  "pplx-space-subject-model",
@@ -9855,13 +9873,13 @@ dependencies = [
  "insta",
  "nix 0.31.3",
  "pplx-space-accounts",
+ "pplx-space-aes-gcm-stream",
  "pplx-space-artifact-model",
  "pplx-space-byok-model",
  "pplx-space-common-grpc",
  "pplx-space-common-jobs",
  "pplx-space-cpu-admission",
  "pplx-space-credmgr-client",
- "pplx-space-file-io",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-host-layout",
@@ -9872,11 +9890,13 @@ dependencies = [
  "pplx-space-node-mgr-client",
  "pplx-space-object-store",
  "pplx-space-page-cache",
+ "pplx-space-reflink",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-model",
  "pplx-space-service-host",
  "pplx-space-service-mutex",
  "pplx-space-snapshot-model",
+ "pplx-space-sparse-file",
  "pplx-space-subject-model",
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",

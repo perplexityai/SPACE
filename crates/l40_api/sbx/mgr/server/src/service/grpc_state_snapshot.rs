@@ -1716,7 +1716,7 @@ impl SandboxManagerService {
                 crate::transfer_directory::prepare(&artifact_dir).map_err(|error| {
                     Status::internal(format!("prepare encrypted disk artifact: {error}"))
                 })?;
-                pplx_space_file_io::reflink::reflink_file(&capture, &artifact_dir.join("cow.luks"))
+                pplx_space_reflink::reflink_file(&capture, &artifact_dir.join("cow.luks"))
                     .map_err(|error| {
                         Status::internal(format!("copy encrypted disk artifact: {error}"))
                     })?;
