@@ -1216,7 +1216,7 @@ mod cross_org_routes {
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
 
-        let tenant_session = crate::routes::public::sessions::create_terminal_session_for_sandbox(
+        let tenant_session = crate::routes::mirror::create_terminal_session_for_sandbox(
             &harness.state,
             harness.tenant_org,
             harness.tenant_admin,
@@ -1289,13 +1289,13 @@ mod cross_org_routes {
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
 
-        let tenant_command = crate::routes::public::sessions::create_command_session(
+        let tenant_command = crate::routes::mirror::create_command_session(
             &harness.state.public_session_store(),
             harness.tenant_org,
             harness.tenant_admin,
             sandbox,
             serde_json::from_value(body.clone())?,
-            crate::routes::public::sessions::RouteIdempotency {
+            crate::routes::mirror::RouteIdempotency {
                 key: IdempotencyKey::parse(key.to_owned())?,
                 path_template: crate::public_operations::OperationPathTemplate::new(
                     pplx_space_public_api::routes::CREATE_COMMAND.path(),

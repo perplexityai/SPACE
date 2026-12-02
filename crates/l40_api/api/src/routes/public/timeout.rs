@@ -34,7 +34,7 @@ pub(super) async fn set_timeout(
     let request: SetSandboxTimeoutRequest = serde_json::from_slice(body)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     let sandbox_id = super::sandboxes::parse_public_sandbox_id(sandbox_id)?;
-    let key = super::sandboxes::idempotency_key(headers)?;
+    let key = crate::routes::mirror::idempotency_key(headers)?;
     let timeout_secs = request
         .timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;

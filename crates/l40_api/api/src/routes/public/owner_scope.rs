@@ -303,7 +303,7 @@ fn namespace_idempotency_key(
     }
     // Check the caller's key before it is replaced by its hash, so a
     // federated caller meets the same header limits as every other caller.
-    let key = super::sandboxes::idempotency_key(headers)?;
+    let key = crate::routes::mirror::idempotency_key(headers)?;
     let key = key.as_str();
     // The existing store namespace is org + route + key. Add the durable
     // materialized subject without a schema change; never hash mutable flags.

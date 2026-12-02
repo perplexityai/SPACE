@@ -1,72 +1,6 @@
 use super::*;
-use pplx_space_guest_process::MAX_GUEST_USER_NAME_BYTES;
-
-const LINUX_CWD: &str = "/workspace";
-const WINDOWS_DRIVE_CWD: &str = "C:\\Users\\me";
-const WINDOWS_UNC_CWD: &str = "\\\\server\\share";
-
-fn process_request_with_cwd(cwd: &str) -> CreateProcessRequest {
-    process_request(Some(cwd.to_string()), None)
-}
-
-fn process_request(cwd: Option<String>, user: Option<String>) -> CreateProcessRequest {
-    CreateProcessRequest {
-        command: vec!["echo".to_string()],
-        cwd,
-        env: Default::default(),
-        pty: None,
-        stdin: None,
-        user,
-        timeout: None,
-    }
-}
-
-#[test]
-fn process_request_user_is_optional_and_bounded() {
-    validate_process_request(&process_request(None, None)).expect("absent user accepted");
-    validate_process_request(&process_request(None, Some("root".to_string())))
-        .expect("named user accepted");
-
-    for rejected in [
-        String::new(),
-        "u".repeat(MAX_GUEST_USER_NAME_BYTES + 1),
-        "ro\0ot".to_string(),
-    ] {
-        let error = validate_process_request(&process_request(None, Some(rejected)))
-            .expect_err("invalid user rejected");
-        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
-    }
-}
-
-#[test]
-fn terminal_size_validation_accepts_absent_or_nonzero_size() {
-    validate_terminal_size(None).expect("absent size accepted");
-    validate_terminal_size(Some(&TerminalSize { rows: 24, cols: 80 }))
-        .expect("nonzero size accepted");
-}
-
-#[test]
-fn terminal_size_validation_rejects_zero_dimensions() {
-    let rows = validate_terminal_size(Some(&TerminalSize { rows: 0, cols: 80 }))
-        .expect_err("zero rows rejected");
-    assert_eq!(rows.into_response().status(), StatusCode::BAD_REQUEST);
-
-    let cols = validate_terminal_size(Some(&TerminalSize { rows: 24, cols: 0 }))
-        .expect_err("zero cols rejected");
-    assert_eq!(cols.into_response().status(), StatusCode::BAD_REQUEST);
-}
-
-#[test]
-fn process_request_cwd_requires_a_nonempty_linux_guest_path() {
-    validate_process_request(&process_request_with_cwd(LINUX_CWD))
-        .expect("Linux guest path accepted");
-
-    for cwd in ["", WINDOWS_DRIVE_CWD, WINDOWS_UNC_CWD] {
-        let error = validate_process_request(&process_request_with_cwd(cwd))
-            .expect_err("non-Linux guest path rejected");
-        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
-    }
-}
+use crate::public_operations::HttpOperationMethod;
+use pplx_space_accounts::UserId;
 
 #[test]
 fn session_list_limit_defaults_and_caps() {
@@ -916,8 +850,8 @@ mod not_running {
         // caller of the store that does not still gets the record's answer.
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("idempotency-key", key.parse()?);
-        let key = crate::routes::public::sandboxes::idempotency_key(&headers)
-            .map_err(|_| "idempotency key")?;
+        let key =
+            crate::routes::mirror::idempotency_key(&headers).map_err(|_| "idempotency key")?;
         let fingerprint = RequestFingerprint::parse("0".repeat(64))?;
         let idempotency = CreatePublicOperationIdempotency {
             method: HttpOperationMethod::Post,

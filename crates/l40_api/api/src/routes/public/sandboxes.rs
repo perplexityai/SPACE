@@ -62,7 +62,11 @@ use crate::{
         UpdateSandboxOperationPayload, controller_create_request,
     },
     public_sandbox_projection::public_lifecycle_state as project_public_lifecycle_state,
-    routes::{AppState, metrics::RouteTemplateName},
+    routes::{
+        AppState,
+        metrics::RouteTemplateName,
+        mirror::{idempotency_key, parse_rollback_body},
+    },
 };
 
 use super::{
@@ -70,7 +74,6 @@ use super::{
     error::{PublicApiError, with_retry_after_hint},
 };
 
-const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const CREATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::CREATE_SANDBOX.path();
 const UPDATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::UPDATE_SANDBOX.path();
 const DEFAULT_SANDBOX_LIST_LIMIT: u16 = 100;
@@ -1213,32 +1216,6 @@ fn rollback_request(
         .map_err(|error| PublicApiError::bad_request(error.to_string()))
 }
 
-/// Why a lifecycle action's body is not a valid `:rollback` body.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RollbackBodyError {
-    #[error("rollback requires snapshot_name")]
-    Missing,
-    #[error("invalid rollback request: {0}")]
-    Invalid(#[source] serde_json::Error),
-}
-
-/// The `:rollback` body for a rollback, `None` for any other action, whose
-/// body is ignored. Shared with the admin `:force-rollback`.
-pub(crate) fn parse_rollback_body(
-    action: SandboxLifecycleAction,
-    body: &[u8],
-) -> Result<Option<RollbackSandboxRequest>, RollbackBodyError> {
-    if action != SandboxLifecycleAction::Rollback {
-        return Ok(None);
-    }
-    if body.is_empty() {
-        return Err(RollbackBodyError::Missing);
-    }
-    serde_json::from_slice::<RollbackSandboxRequest>(body)
-        .map(Some)
-        .map_err(RollbackBodyError::Invalid)
-}
-
 async fn ensure_sandbox_owner(
     db: &Db,
     org_id: OrgId,
@@ -1303,18 +1280,6 @@ async fn sandbox_operation_response(
         sandbox_id,
         operation: None,
     })
-}
-
-/// The native `Idempotency-Key` header, shared by every `/v1` route that
-/// requires one so all of them match the published parameter.
-pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, PublicApiError> {
-    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
-        return Err(PublicApiError::bad_request(
-            "Idempotency-Key header is required",
-        ));
-    };
-    IdempotencyKey::parse_header(value.as_bytes())
-        .map_err(|error| PublicApiError::bad_request(error.to_string()))
 }
 
 fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {

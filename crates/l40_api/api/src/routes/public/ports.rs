@@ -36,8 +36,9 @@ use crate::{
 use super::{
     error::{PublicApiError, with_retry_after_hint},
     owner_scope::{AuthorizedSandbox, authorized_sandbox},
-    sandboxes::{idempotency_key, parse_public_sandbox_id},
+    sandboxes::parse_public_sandbox_id,
 };
+use crate::routes::mirror::idempotency_key;
 
 const OPEN_PORT_PATH_TEMPLATE: &str = pplx_space_public_api::routes::OPEN_PORT.path();
 const CLOSE_PORT_PATH_TEMPLATE: &str = pplx_space_public_api::routes::CLOSE_PORT.path();

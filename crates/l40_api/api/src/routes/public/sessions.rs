@@ -1,4 +1,4 @@
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::OrgId;
 use pplx_space_public_api_http::PublicJson;
 
 use crate::metrics::operations::InlineAdmissionPath;
@@ -9,16 +9,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_guest_process::{
-    GuestUserName, IdempotencyKey, ProcessCommand, validate_linux_guest_path_input,
-};
 use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     CreateCommandRequest, CreateFileWatchSessionRequest, CreatePortSessionRequest,
     CreateProcessRequest, CreateProtocolSessionRequest, CreateTerminalSessionRequest,
-    DataPlaneSessionId, OperationKind, PageCursor, PublicCommand, PublicPage, PublicSandboxId,
-    PublicSession, SandboxLifecycleAction, SessionKind, SessionTargetProtocol, TerminalSize,
-    routes as native_routes,
+    DataPlaneSessionId, OperationKind, PageCursor, PublicPage, PublicSandboxId, PublicSession,
+    SandboxLifecycleAction, SessionKind, SessionTargetProtocol, routes as native_routes,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
@@ -37,14 +33,20 @@ use crate::{
     inline_operations::{InlineLifecycle, count_not_offered},
     middleware::auth::{AuthOrg, AuthUser},
     models::Sandbox,
-    public_operations::{HttpOperationMethod, OperationPathTemplate, PublicOperationStore},
+    public_operations::{OperationPathTemplate, PublicOperationStore},
     public_sandbox_operations::{SandboxLifecycleOperationPayload, implicit_wake_activity_enabled},
     public_sandbox_projection::public_lifecycle_state,
     public_sessions::{
-        CreatePublicSession, CreatePublicSessionIdempotency, ListPublicSessions,
-        PublicSessionCursor, PublicSessionStore, RevokePublicSession, session_fingerprint_payload,
+        ListPublicSessions, PublicSessionCursor, RevokePublicSession, session_fingerprint_payload,
     },
-    routes::AppState,
+    routes::{
+        AppState,
+        mirror::{
+            RouteIdempotency, RouteSessionCreate, create_command_session, create_session,
+            create_terminal_session_for_sandbox, idempotency_key, validate_process_request,
+            validate_terminal_size,
+        },
+    },
 };
 
 use super::{
@@ -54,8 +56,6 @@ use super::{
     owner_scope::{AuthorizedSandbox, authorized_sandbox},
     sandboxes::parse_public_sandbox_id,
 };
-
-pub(crate) use super::sandboxes::idempotency_key;
 
 const TERMINAL_SESSION_PATH_TEMPLATE: &str = native_routes::CREATE_TERMINAL_SESSION.path();
 const PROCESS_SESSION_PATH_TEMPLATE: &str = native_routes::CREATE_PROCESS_SESSION.path();
@@ -90,53 +90,6 @@ pub async fn create_terminal_session(
     .await?;
 
     Ok((StatusCode::CREATED, Json(session)))
-}
-
-/// Create a terminal session in a sandbox `org_id` owns, after the caller has
-/// established that it does. Shared with the admin route, which resolves the
-/// owning organization itself; both mint the same session-scoped attach token.
-/// `path_template` scopes `idempotency_key`, so each route replays only its own
-/// sessions.
-pub(crate) async fn create_terminal_session_for_sandbox(
-    state: &AppState,
-    org_id: OrgId,
-    actor_user_id: UserId,
-    sandbox_id: PublicSandboxId,
-    request: CreateTerminalSessionRequest,
-    idempotency_key: IdempotencyKey,
-    path_template: OperationPathTemplate,
-) -> Result<PublicSession, PublicApiError> {
-    validate_terminal_size(request.size.as_ref())?;
-    let request_json = serde_json::to_value(&request).map_err(|error| {
-        tracing::error!(error = %error, "failed to serialize terminal session request");
-        PublicApiError::internal()
-    })?;
-    let fingerprint_payload = session_fingerprint_payload(
-        sandbox_id,
-        SessionKind::Terminal,
-        None,
-        None,
-        None,
-        &request_json,
-    );
-    create_session(
-        state,
-        RouteSessionCreate {
-            org_id,
-            actor_user_id,
-            sandbox_id,
-            kind: SessionKind::Terminal,
-            target_port: None,
-            target_protocol: None,
-            target_path: None,
-            request_json,
-            fingerprint_payload,
-            idempotency_key,
-            path_template,
-        },
-        || Ok(()),
-    )
-    .await
 }
 
 pub async fn create_process_session(
@@ -489,74 +442,6 @@ pub(crate) async fn queue_implicit_wake(
     }
 }
 
-/// A request's `Idempotency-Key` and the route scope it is unique within.
-pub(crate) struct RouteIdempotency {
-    pub(crate) key: IdempotencyKey,
-    pub(crate) path_template: OperationPathTemplate,
-}
-
-/// Create a command (one-shot process) data-plane session for `sandbox_id`,
-/// scoped to `org_id` and attributed to `actor_user_id`.
-///
-/// The org scope is a parameter rather than the caller's authenticated org so
-/// the operator (admin) surface can run a command against a sandbox owned by
-/// any org by deriving `org_id` from the sandbox row — the same way the admin
-/// lifecycle dispatch derives its operation org from the sandbox. The public
-/// surface passes its own authenticated org after an ownership check, so this
-/// helper never weakens the public org boundary. The returned attach token is
-/// session-scoped (independent of `org_id`), so the data-plane stream that the
-/// caller connects to authenticates on the token alone. The `idempotency`
-/// path template scopes its key, so the public and admin routes replay only
-/// their own sessions.
-pub(crate) async fn create_command_session(
-    store: &PublicSessionStore,
-    org_id: OrgId,
-    actor_user_id: UserId,
-    sandbox_id: PublicSandboxId,
-    request: CreateCommandRequest,
-    idempotency: RouteIdempotency,
-    admit: impl FnOnce() -> Result<(), PublicApiError> + Send,
-) -> Result<PublicCommand, PublicApiError> {
-    let request = CreateProcessRequest::from(request);
-    validate_process_request(&request)?;
-    let request_json = serde_json::to_value(&request).map_err(|error| {
-        tracing::error!(error = %error, "failed to serialize command request");
-        PublicApiError::internal()
-    })?;
-    let fingerprint_payload = session_fingerprint_payload(
-        sandbox_id,
-        SessionKind::Process,
-        None,
-        None,
-        None,
-        &request_json,
-    );
-    let session = store
-        .create_session(
-            CreatePublicSession {
-                org_id,
-                actor_user_id: Some(actor_user_id),
-                sandbox_id,
-                kind: SessionKind::Process,
-                target_port: None,
-                target_protocol: None,
-                target_path: None,
-                adapter_state: request_json,
-                fingerprint_payload: &fingerprint_payload,
-                idempotency: CreatePublicSessionIdempotency {
-                    method: HttpOperationMethod::Post,
-                    path_template: idempotency.path_template,
-                    key: &idempotency.key,
-                },
-            },
-            admit,
-        )
-        .await
-        .map_err(PublicApiError::from)??;
-
-    Ok(PublicCommand::from(session))
-}
-
 pub async fn create_file_watch_session(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
@@ -849,50 +734,6 @@ impl ListSessionsQuery {
     }
 }
 
-async fn create_session(
-    state: &AppState,
-    input: RouteSessionCreate<'_>,
-    admit: impl FnOnce() -> Result<(), PublicApiError> + Send,
-) -> Result<PublicSession, PublicApiError> {
-    let store = state.public_session_store();
-    store
-        .create_session(
-            CreatePublicSession {
-                org_id: input.org_id,
-                actor_user_id: Some(input.actor_user_id),
-                sandbox_id: input.sandbox_id,
-                kind: input.kind,
-                target_port: input.target_port,
-                target_protocol: input.target_protocol,
-                target_path: input.target_path,
-                adapter_state: input.request_json,
-                fingerprint_payload: &input.fingerprint_payload,
-                idempotency: CreatePublicSessionIdempotency {
-                    method: HttpOperationMethod::Post,
-                    path_template: input.path_template,
-                    key: &input.idempotency_key,
-                },
-            },
-            admit,
-        )
-        .await
-        .map_err(PublicApiError::from)?
-}
-
-struct RouteSessionCreate<'a> {
-    org_id: OrgId,
-    actor_user_id: UserId,
-    sandbox_id: PublicSandboxId,
-    kind: SessionKind,
-    target_port: Option<u16>,
-    target_protocol: Option<SessionTargetProtocol>,
-    target_path: Option<&'a str>,
-    request_json: serde_json::Value,
-    fingerprint_payload: serde_json::Value,
-    idempotency_key: IdempotencyKey,
-    path_template: OperationPathTemplate,
-}
-
 async fn ensure_sandbox_owner(
     authorized: Option<Extension<AuthorizedSandbox>>,
     db: &Db,
@@ -900,18 +741,6 @@ async fn ensure_sandbox_owner(
     sandbox_id: PublicSandboxId,
 ) -> Result<Sandbox, PublicApiError> {
     authorized_sandbox(authorized, db, org_id, sandbox_id).await
-}
-
-fn validate_terminal_size(size: Option<&TerminalSize>) -> Result<(), PublicApiError> {
-    let Some(size) = size else {
-        return Ok(());
-    };
-    if size.rows == 0 || size.cols == 0 {
-        return Err(PublicApiError::bad_request(
-            "terminal size rows and cols must be non-zero",
-        ));
-    }
-    Ok(())
 }
 
 /// Server-sent events carry no input, so a streamed command with a pty would
@@ -926,23 +755,6 @@ fn reject_streamed_pty(request: &CreateCommandRequest) -> Result<(), PublicApiEr
         "an event-stream command cannot use pty; create it without one, \
          or attach over WebSocket",
     ))
-}
-
-fn validate_process_request(request: &CreateProcessRequest) -> Result<(), PublicApiError> {
-    ProcessCommand::new(request.command.clone())
-        .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    if let Some(cwd) = request.cwd.as_deref() {
-        if cwd.is_empty() {
-            return Err(PublicApiError::bad_request("guest path must be non-empty"));
-        }
-        validate_linux_guest_path_input(cwd)
-            .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    }
-    if let Some(user) = request.user.clone() {
-        GuestUserName::parse(user)
-            .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    }
-    validate_terminal_size(request.pty.as_ref())
 }
 
 fn parse_session_id(value: &str) -> Result<DataPlaneSessionId, PublicApiError> {

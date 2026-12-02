@@ -12,7 +12,7 @@ use super::AppState;
 use crate::middleware::auth::{owner_not_required, require_native_auth};
 
 mod credential_references;
-mod cursors;
+pub(in crate::routes) mod cursors;
 pub(crate) mod error;
 mod files;
 pub(crate) mod hidden_operations;
