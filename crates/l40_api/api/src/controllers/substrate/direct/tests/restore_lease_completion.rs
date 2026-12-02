@@ -15,7 +15,7 @@ use super::*;
 
 /// The Postgres `sandboxes` columns the completion writes, and the lease
 /// columns the triggers move with its lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     placement: String,
@@ -25,15 +25,15 @@ struct Row {
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT lifecycle, placement, restore_lease_token,
-                restore_lease_expires_at IS NOT NULL AS lease_expires,
-                preserve_local_artifact_on_restore_failure
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(pool)
-    .await?)
+    let record = stored_sandbox(pool, sandbox_id).await?;
+    Ok(Row {
+        lifecycle: record.lifecycle,
+        placement: record.placement,
+        restore_lease_token: record.restore_lease_token,
+        lease_expires: record.restore_lease_expires_at.is_some(),
+        preserve_local_artifact_on_restore_failure: record
+            .preserve_local_artifact_on_restore_failure,
+    })
 }
 
 async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
