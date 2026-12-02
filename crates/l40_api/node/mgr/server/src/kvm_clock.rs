@@ -41,9 +41,15 @@ mod imp {
         }
     }
 
-    fn probe_host() -> Result<bool, kvm_ioctls::Error> {
+    pub(super) fn probe_host() -> Result<bool, kvm_ioctls::Error> {
         let kvm = kvm_ioctls::Kvm::new()?;
         let vm = kvm.create_vm()?;
+        // KVM reports KVM_CLOCK_REALTIME only after the VM has processed the
+        // first vCPU's master-clock update. Entering KVM_RUN services that
+        // request even when the memoryless probe vCPU then fails to run a
+        // guest instruction, so the exit or error itself carries no signal.
+        let mut vcpu = vm.create_vcpu(0)?;
+        let _ = vcpu.run();
         let clock = vm.get_clock()?;
         Ok(clock.flags & kvm_bindings::KVM_CLOCK_REALTIME != 0)
     }
@@ -61,12 +67,4 @@ mod imp {
 pub use imp::host_supports_clock_realtime;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_is_cached_and_deterministic() {
-        let first = host_supports_clock_realtime();
-        assert_eq!(host_supports_clock_realtime(), first);
-    }
-}
+mod tests;
