@@ -51,7 +51,9 @@ for one named sandbox, its own `snapshots` and storage-location rows and its
 pin and placement columns, saved first and put back, or an active execution put
 back after pod tracking retired its last one. In a worker's
 sandbox-manager SQLite database: one `sandboxes` row deleted with its bytes
-kept.
+kept; one `local_artifacts` row deleted or its backup-completed stamp cleared,
+or one `sandboxes` row's three pin columns cleared, each saved first; and on
+that worker's cache, one capture's directory removed.
 
 ## Harness invariants
 

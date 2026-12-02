@@ -26,6 +26,9 @@ it writes, and nothing else:
   back after.
 - A worker's sandbox-manager SQLite database: one `sandboxes` row deleted,
   its bytes, artifact rows and jobs kept.
+- A worker's sandbox-manager SQLite database: one `local_artifacts` row
+  deleted or its backup-completed stamp cleared, or one `sandboxes` row's
+  three pin columns cleared, each saved first.
 
 Every clone carries the run's tag in `metadata`, and its removal deletes by
 that tag only, through SQL, so no sandbox delete path or snapshot sweeper
@@ -58,6 +61,10 @@ CLONE_BATCH = 10_000
 STATS_FLUSH_SECONDS = 11
 # sandbox-manager's database on a Kind worker, as the node container sees it.
 NODE_DB_PATH = "/space/run/sandbox-manager/sbx-manager.db"
+# Where a worker keeps its sandboxes' caches; an artifact directory the
+# helper removes must be under it.
+NODE_CACHE_ROOT = "/space/cache/"
+
 _TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 _GROUP = re.compile(r"[a-z][a-z_]{0,30}")
 
@@ -390,6 +397,23 @@ SELECT lifecycle, COALESCE(active_node_id::text, ''), COALESCE(target_node_id::t
   FROM sandboxes WHERE id = '{sandbox_id}';
 """
 
+# A suspended sandbox's row placed on `{node}` (`NULL`: on no node), its
+# marker and lifecycle kept.
+_PLACE_SUSPENDED_SQL = """\
+UPDATE sandboxes SET active_node_id = NULL, target_node_id = {node}
+ WHERE id = '{sandbox_id}' AND lifecycle = 'suspended';
+"""
+
+# Each full snapshot of the sandbox as a restore would pick its source: its
+# artifact, state, source node and live storage URIs.
+_SNAPSHOT_SOURCES_SQL = """\
+SELECT COALESCE(sn.local_artifact_id::text, ''), sn.state, COALESCE(sn.source_node_id::text, ''),
+       COALESCE((SELECT string_agg(l.storage_connection_string, ' ') FROM snapshot_storage_locations l
+                  WHERE l.snapshot_id = sn.id AND l.orphaned_at IS NULL), '')
+  FROM snapshots sn WHERE sn.sandbox_id = '{sandbox_id}' AND sn.type = 'full'
+ ORDER BY sn."timestamp";
+"""
+
 # A `catalog_state` read: the sandbox's pin, and each snapshot by artifact.
 _CATALOG_STATE_SQL = """\
 SELECT 'pin', COALESCE(current_local_artifact_id::text, ''), COALESCE(target_node_id::text, ''),
@@ -434,15 +458,48 @@ _NODE_ARTIFACT_COLUMNS = (
     "local_artifact_id", "sandbox_id", "artifact_kind", "artifact_origin", "local_path",
     "created_at", "last_touched_at", "backup_completed_at", "state", "snapshot_name",
 )
+_NODE_DELETE_ARTIFACT_SQL = "DELETE FROM local_artifacts WHERE local_artifact_id = ? AND sandbox_id = ?"
+_NODE_INSERT_ARTIFACT_SQL = (
+    "INSERT OR IGNORE INTO local_artifacts (" + ", ".join(_NODE_ARTIFACT_COLUMNS) + ")"
+    " VALUES (" + ", ".join("?" for _ in _NODE_ARTIFACT_COLUMNS) + ")"
+)
 _NODE_PIN_SQL = (
     "SELECT state, current_local_artifact_id, current_local_artifact_kind,"
     " current_local_artifact_origin FROM sandboxes WHERE id = ?"
+)
+_NODE_ARTIFACTS_OF_SQL = (
+    "SELECT " + ", ".join(_NODE_ARTIFACT_COLUMNS) + " FROM local_artifacts WHERE sandbox_id = ? ORDER BY created_at"
+)
+_NODE_UPLOAD_JOBS_SQL = (
+    "SELECT status, attempts, max_attempts, error_kind, next_attempt_at FROM jobs"
+    " WHERE kind = 'snapshot_upload' AND subject_id = ? ORDER BY created_at"
 )
 _NODE_ROW_SQL = (
     "SELECT state, failure_reason, restore_phase, restore_origin, current_local_artifact_id"
     " FROM sandboxes WHERE id = ?"
 )
+# Remove one directory as root in the node container: the btrfs subvolumes
+# under it first, deepest first (a capture keeps its rootfs as a read-only
+# one, which only a subvolume delete removes; a subvolume's root directory
+# has inode 256), then what is left.
+_NODE_REMOVE_DIR_SCRIPT = """\
+import os, shutil, subprocess, sys
+root = sys.argv[1]
+for path, _, _ in os.walk(root, topdown=False):
+    if os.stat(path).st_ino == 256:
+        subprocess.run(['btrfs', 'subvolume', 'delete', path], check=True, capture_output=True)
+if os.path.exists(root):
+    shutil.rmtree(root)
+"""
 _NODE_DELETE_SANDBOX_ROW_SQL = "DELETE FROM sandboxes WHERE id = ?"
+_NODE_CLEAR_BACKUP_STAMP_SQL = (
+    "UPDATE local_artifacts SET backup_completed_at = NULL"
+    " WHERE local_artifact_id = ? AND sandbox_id = ? AND backup_completed_at IS NOT NULL"
+)
+_NODE_CLEAR_PIN_SQL = (
+    "UPDATE sandboxes SET current_local_artifact_id = NULL, current_local_artifact_kind = NULL,"
+    " current_local_artifact_origin = NULL WHERE id = ? AND current_local_artifact_id = ?"
+)
 @dataclass(frozen=True)
 class NodeArtifactRow:
     """One `local_artifacts` row of a worker's sandbox-manager, as saved."""
@@ -786,6 +843,31 @@ class StaleStateSeed:
         )
         return {key: value or None for key, value in zip(keys, fields)}
 
+    def place_suspended(self, sandbox_id: str, node_id: str | None) -> None:
+        """The suspended sandbox's row placed on `node_id`, or on no node."""
+
+        node = "NULL" if node_id is None else f"'{_uuid(node_id)}'"
+        self._psql(
+            _PLACE_SUSPENDED_SQL.format(sandbox_id=_uuid(sandbox_id), node=node), "place a suspended sandbox"
+        )
+
+    def snapshot_sources(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """Each full snapshot's artifact, state, source node and live URIs,
+        oldest first."""
+
+        out = self._psql(
+            _SNAPSHOT_SOURCES_SQL.format(sandbox_id=_uuid(sandbox_id)), "read a sandbox's snapshot sources"
+        )
+        sources = []
+        for line in out.splitlines():
+            if "|" in line:
+                artifact, state, source, uris = line.split("|", 3)
+                sources.append(
+                    {"artifact": artifact or None, "state": state, "source_node_id": source or None,
+                     "live_uris": uris.split() if uris else []}
+                )
+        return sources
+
     def catalog_state(self, sandbox_id: str) -> dict[str, Any]:
         """The sandbox's pin (`artifact`, `target`, `active`) and each full
         snapshot's artifact, state and live storage location count."""
@@ -816,9 +898,41 @@ class StaleStateSeed:
         rows = self._node_sql(node_name, "read", _NODE_ARTIFACT_ROW_SQL, [_uuid(artifact_id)])["rows"]
         return NodeArtifactRow(tuple(rows[0])) if rows else None
 
+    def delete_node_artifact_row(
+        self, node_name: str, sandbox_id: str, artifact_id: str
+    ) -> NodeArtifactRow:
+        """Delete the node's `local_artifacts` row of `artifact_id`; the row as it was."""
+
+        saved = self.node_artifact_row(node_name, artifact_id)
+        if saved is None:
+            raise RuntimeError(f"{node_name} has no local_artifacts row {artifact_id}")
+        changed = self._node_sql(
+            node_name, "write", _NODE_DELETE_ARTIFACT_SQL, [_uuid(artifact_id), _uuid(sandbox_id)]
+        )["changed"]
+        if changed != 1:
+            raise RuntimeError(f"deleting {node_name}'s local_artifacts row changed {changed} rows")
+        return saved
+
+    def restore_node_artifact_row(self, node_name: str, saved: NodeArtifactRow) -> None:
+        self._node_sql(node_name, "write", _NODE_INSERT_ARTIFACT_SQL, list(saved.values))
+
     def node_pin(self, node_name: str, sandbox_id: str) -> NodePin | None:
         rows = self._node_sql(node_name, "read", _NODE_PIN_SQL, [_uuid(sandbox_id)])["rows"]
         return NodePin(*rows[0]) if rows else None
+
+    def node_artifacts_of(self, node_name: str, sandbox_id: str) -> list[NodeArtifactRow]:
+        """Every `local_artifacts` row of the sandbox on the node, oldest first."""
+
+        rows = self._node_sql(node_name, "read", _NODE_ARTIFACTS_OF_SQL, [_uuid(sandbox_id)])["rows"]
+        return [NodeArtifactRow(tuple(row)) for row in rows]
+
+    def node_upload_jobs(self, node_name: str, sandbox_id: str) -> list[dict[str, Any]]:
+        """The node's `snapshot_upload` jobs of the sandbox: status, attempts,
+        their bound, the last error's kind and the next attempt's time."""
+
+        rows = self._node_sql(node_name, "read", _NODE_UPLOAD_JOBS_SQL, [_uuid(sandbox_id)])["rows"]
+        keys = ("status", "attempts", "max_attempts", "error_kind", "next_attempt_at")
+        return [dict(zip(keys, row)) for row in rows]
 
     def node_row(self, node_name: str, sandbox_id: str) -> dict[str, Any] | None:
         """The node's sandbox row: its state, failure reason, restore phase
@@ -843,6 +957,46 @@ class StaleStateSeed:
         if changed < 1:
             raise RuntimeError(f"deleting {node_name}'s row of {sandbox_id} changed {changed} rows")
         return saved
+
+    def clear_node_backup_stamp(self, node_name: str, sandbox_id: str, artifact_id: str) -> NodeArtifactRow:
+        """Clear only the backup-completed stamp of the node's
+        `local_artifacts` row of `artifact_id`; the row as it was."""
+
+        saved = self.node_artifact_row(node_name, artifact_id)
+        if saved is None or not saved.backup_completed:
+            raise RuntimeError(f"{node_name} has no stamped local_artifacts row {artifact_id}")
+        changed = self._node_sql(
+            node_name, "write", _NODE_CLEAR_BACKUP_STAMP_SQL, [_uuid(artifact_id), _uuid(sandbox_id)]
+        )["changed"]
+        if changed != 1:
+            raise RuntimeError(f"clearing {node_name}'s backup stamp changed {changed} rows")
+        return saved
+
+    def clear_node_pin(self, node_name: str, sandbox_id: str) -> NodePin:
+        """Clear the node's sandbox row's three pin columns; the pin as it was."""
+
+        pin = self.node_pin(node_name, sandbox_id)
+        if pin is None or pin.artifact_id is None:
+            raise RuntimeError(f"{node_name}'s row of {sandbox_id} pins nothing to clear")
+        changed = self._node_sql(
+            node_name, "write", _NODE_CLEAR_PIN_SQL, [_uuid(sandbox_id), pin.artifact_id]
+        )["changed"]
+        if changed != 1:
+            raise RuntimeError(f"clearing {node_name}'s pin changed {changed} rows")
+        return pin
+
+    def remove_node_artifact_dir(self, node_name: str, path: str) -> None:
+        """Remove one artifact directory a `local_artifacts` row named, under
+        the node's cache only."""
+
+        normalized = path.rstrip("/")
+        if (
+            not normalized.startswith(NODE_CACHE_ROOT)
+            or ".." in normalized.split("/")
+            or normalized.count("/") < 4
+        ):
+            raise ValueError(f"refusing to remove {path!r}")
+        self._executor.node_python(node_name, _NODE_REMOVE_DIR_SCRIPT, normalized)
 
     def node_path_exists(self, node_name: str, path: str) -> bool:
         out = self._executor.node_python(

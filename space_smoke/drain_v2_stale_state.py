@@ -15,6 +15,9 @@ decision, and judge that decision:
   until a ready, live row of that capture exists;
 - a failed restore's remnant holds it while the node-side cleanup is off,
   and once the node is gone a wake restores the sandbox from the remote copy;
+- a pin with no artifact row and no bytes doesn't hold it, nor does an
+  uploaded capture whose stamp on the node lags; bytes with no artifact row,
+  and an unpinned only copy, hold it until they are gone or durable.
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at
@@ -45,10 +48,13 @@ from space_smoke.drain_v2 import (
     STALL_ERROR_PREFIX,
     STATUS_DISPATCHED_FIELD,
     STATUS_FENCE_FIELD,
+    STATUS_GENERATION_FIELD,
     TICK_SECONDS,
+    UPLOAD_RETRY_SECONDS,
+    WAIT_MOVING,
     DrainV2Assertions,
 )
-from space_smoke.runtime import Compensation, InconclusiveSmoke, ResourceScope
+from space_smoke.runtime import Compensation, InconclusiveSmoke, InvariantViolation, ResourceScope
 from space_smoke.stale_state_seed import MEASURED_TABLES, SeedOwner, StaleStateSeed
 
 if TYPE_CHECKING:
@@ -82,9 +88,15 @@ AFTER_FAILED_RESTORE_ROW = {"active_node_id": None, "target_node_id": None, "pla
 # or the drain would finish because the copy went, not by its rule.
 EVICTION_MIN_IDLE_ENV = "SPACE_SBX_EVICT_MIN_IDLE_SECS"
 EVICTION_HELD_SECONDS = "86400"
+# The only sandbox-manager env these scenarios may touch, and the values
+# each may take.
+# The node's quiescence before it evicts a sandbox the cluster deleted:
+# Kind's chart shortens it to 10 s; unset, the product's 600 s.
+CLUSTER_DELETED_QUIESCENCE_ENV = "SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS"
 SANDBOX_MANAGER_ENV_VALUES: dict[str, re.Pattern[str]] = {
     NODE_CLEANUP_SWITCH_ENV: re.compile(r"true|false"),
     EVICTION_MIN_IDLE_ENV: re.compile(r"[1-9][0-9]{1,5}"),
+    CLUSTER_DELETED_QUIESCENCE_ENV: re.compile(r"[1-9][0-9]{0,4}"),
 }
 SANDBOX_MANAGER_ENV_KEYS: tuple[str, ...] = tuple(SANDBOX_MANAGER_ENV_VALUES)
 # What the control plane's row of a sandbox the terminated worker pinned
@@ -1026,6 +1038,111 @@ class StaleState:
         )
         return bare, artifact
 
+    def drop_node_artifact_row(self, sandbox_id: str, artifact_id: str, *, keep_bytes: bool) -> str:
+        """Delete the worker's `local_artifacts` row of the capture (and,
+        unless `keep_bytes`, its directory), then restart sandbox-manager
+        there so nothing it holds in memory outlives the row. The
+        directory's path."""
+
+        drain = self._drain
+        saved = self._seed.delete_node_artifact_row(drain.node_name, sandbox_id, artifact_id)
+        path = saved.local_path
+        if keep_bytes:
+            # The row goes back only while the bytes are still there for it.
+            self._scope.defer(
+                f"put the artifact row of {artifact_id} back",
+                lambda: self._seed.restore_node_artifact_row(drain.node_name, saved)
+                if self._seed.node_path_exists(drain.node_name, path) else None,
+            )
+        else:
+            self._seed.remove_node_artifact_dir(drain.node_name, path)
+        self._fixture.record(
+            f"dropped_artifact_row_{artifact_id}",
+            {"row": saved.values, "bytes_kept": keep_bytes},
+        )
+        drain.restart_sandbox_manager()
+        return path
+
+    def artifact_row_shape(self, sandbox_id: str, artifact_id: str, path: str, *, bytes_kept: bool) -> Callable[[], str | None]:
+        """The shape check: the worker's row still pins the capture, with no
+        artifact row, and its directory there or not as seeded."""
+
+        drain = self._drain
+
+        def shape() -> str | None:
+            pin = self._seed.node_pin(drain.node_name, sandbox_id)
+            row = self._seed.node_artifact_row(drain.node_name, artifact_id)
+            present = self._seed.node_path_exists(drain.node_name, path)
+            if pin is not None and pin.artifact_id == artifact_id and row is None and present == bytes_kept:
+                return None
+            return f"node pin {pin}, artifact row {row and row.values}, directory present {present}"
+
+        return shape
+
+    def expect_blocked(
+        self,
+        sandbox_ids: Sequence[str],
+        *,
+        shape: Callable[[], str | None],
+        watch_seconds: float = HOLD_WATCH_SECONDS,
+        attempts: int = HOLD_TERMINATE_ATTEMPTS,
+    ) -> dict[str, Any]:
+        """The drain holds the node on a node-wide blocker: across
+        `watch_seconds` and at least `attempts` `:terminate`s, nothing
+        fences or dispatches a termination, the node's row stays, and the
+        stored report lists a blocker and no pending sandbox. A changed
+        shape, a stall or a pending sandbox the run didn't seed (outside
+        `sandbox_ids`) ends the run inconclusive; a seeded one pending fails it,
+        as a hold for some other reason."""
+
+        drain = self._drain
+        seeded = {drain.bare_id(sandbox_id) for sandbox_id in sandbox_ids}
+        started = time.monotonic()
+        answers: list[dict[str, Any]] = []
+        last_attempt = 0.0
+        reads = 0
+        while True:
+            status = drain.status()
+            error = drain.last_error() or ""
+            stored = drain.stored_report()
+            self._fixture.verify(
+                status.get(STATUS_FENCE_FIELD) is None
+                and status.get(STATUS_DISPATCHED_FIELD) is None
+                and self._control.node_row_exists(drain.node_id),
+                "the drain fenced or terminated a node that keeps bytes no artifact row accounts for",
+                drain_phase=drain.drain_phase(),
+                drain_last_error=error,
+            )
+            changed = shape()
+            if changed is not None:
+                raise InconclusiveSmoke(f"the seeded shape changed before the decision: {changed}")
+            if error.startswith(STALL_ERROR_PREFIX):
+                raise InconclusiveSmoke(f"the drain stalled while it was watched holding: {error}")
+            pending = {
+                str(entry.get("sandbox_id")) for entry in stored.get("pending") or [] if isinstance(entry, Mapping)
+            }
+            strangers = sorted(pending - seeded)
+            if strangers:
+                raise InconclusiveSmoke(f"sandboxes outside the run are pending on the node: {strangers}")
+            self._fixture.verify(
+                bool(stored.get("blocked")) and not pending,
+                "the drain holds the node, but not on a node-wide blocker for bytes no artifact row accounts for",
+                stored_report=stored,
+                drain_phase=drain.drain_phase(),
+                drain_last_error=error,
+            )
+            reads += 1
+            now = time.monotonic()
+            if now - last_attempt >= 2 * TICK_SECONDS and len(answers) < attempts + 2:
+                answers.append({"status": drain.terminate_status(), "phase": drain.drain_phase()})
+                last_attempt = now
+            if now - started >= watch_seconds and len(answers) >= attempts:
+                break
+            self._fixture.wait(TICK_SECONDS)
+        seen = {"reads": reads, "terminate_answers": answers, "blocked": drain.stored_report().get("blocked")}
+        self._fixture.record("held_on_blocker", seen)
+        return seen
+
     # --- local-only captures --------------------------------------------------------
 
     def suspend_locally(self, sandbox_id: str, *, timeout: float = 180) -> str:
@@ -1058,6 +1175,133 @@ class StaleState:
                 node_pin=pin and pin.__dict__,
             )
             self._fixture.wait(3)
+
+    def unpinned_only_copy(
+        self, resident: Any, *, keep_bytes: bool = True, drop_artifact_row: bool = False
+    ) -> dict[str, Any]:
+        """Make the drained worker's capture of the resident its only copy
+        with no pin: a real suspend makes the capture X durable; the stale
+        seed then removes the catalog's rows of X (saved, put back after), so
+        the control plane holds no copy, and clears only the three pin
+        columns of the worker's row; without `keep_bytes`, X's directory goes
+        too, its artifact row kept. sandbox-manager there restarts. The
+        sandbox's id, X, and its control-plane row and catalog as seeded."""
+
+        drain = self._drain
+        bare, artifact = self.durable_capture_kept(resident)
+        saved = self._seed.save_catalog(bare)
+        self.defer_catalog_restore(bare, saved)
+        self._seed.break_catalog(bare, artifact, "no_row")
+        cleared = self._seed.clear_node_pin(drain.node_name, bare)
+        if drop_artifact_row:
+            self._seed.delete_node_artifact_row(drain.node_name, bare, artifact)
+        if not keep_bytes:
+            kept = self._seed.node_artifact_row(drain.node_name, artifact)
+            self._fixture.verify(kept is not None, "the capture's artifact row went with the pin", artifact=artifact)
+            assert kept is not None
+            self._seed.remove_node_artifact_dir(drain.node_name, kept.local_path)
+        drain.restart_sandbox_manager()
+        seeded = {
+            "sandbox_id": bare,
+            "artifact": artifact,
+            "cleared_pin": cleared.__dict__,
+            "control_row": self._seed.control_row(bare),
+            "catalog": self._seed.catalog_state(bare),
+            "bytes_kept": keep_bytes,
+        }
+        self._fixture.record("unpinned_only_copy", seeded)
+        return seeded
+
+    def only_copy_sample(self, sandbox_id: str) -> dict[str, Any]:
+        """One read of what the drain does with an only copy: the sandbox's
+        pending entry (its wait, its reason's category, the reason itself for
+        evidence), whether it is reported evacuated, the worker's artifact
+        rows (paths relative to the sandbox's cache), pin and upload jobs, and
+        the catalog's snapshots of it."""
+
+        drain = self._drain
+        bare = drain.bare_id(sandbox_id)
+        stored = drain.stored_report()
+        pending = next((e for e in stored.get("pending") or [] if str(e.get("sandbox_id")) == bare), None)
+        cache = f"{SANDBOX_CACHE_DIR}/{bare}/"
+        pin = self._seed.node_pin(drain.node_name, bare)
+        return {
+            "wait": pending and pending.get("wait"),
+            "reason_category": reason_category(str((pending or {}).get("reason") or "")),
+            "reason": (pending or {}).get("reason"),
+            "evacuated": any(str(e.get("sandbox_id")) == bare for e in stored.get("evacuated") or []),
+            "artifacts": [
+                {"id": row.artifact_id, "path": row.local_path.removeprefix(cache), "state": row.state,
+                 "backup_completed": row.backup_completed}
+                for row in self._seed.node_artifacts_of(drain.node_name, bare)
+            ],
+            "node_pin": pin and pin.__dict__,
+            "upload_jobs": self._seed.node_upload_jobs(drain.node_name, bare),
+            "catalog": self._seed.catalog_state(bare)["snapshots"],
+        }
+
+    def trace_only_copy(
+        self, sandbox_id: str, *, until: Callable[[], bool], timeout: float, label: str
+    ) -> list[dict[str, Any]]:
+        """`only_copy_sample` every tick until `until()` or `timeout`; the
+        samples, recorded under `label`."""
+
+        started = time.monotonic()
+        samples: list[dict[str, Any]] = []
+        while True:
+            sample = {"at": round(time.monotonic() - started, 1), **self.only_copy_sample(sandbox_id)}
+            samples.append(sample)
+            if until() or time.monotonic() - started >= timeout:
+                break
+            self._fixture.wait(TICK_SECONDS)
+        self._fixture.record(label, samples)
+        return samples
+
+    def only_copy_shape(self, seeded: Mapping[str, Any]) -> Callable[[], str | None]:
+        """A shape check: the worker still holds the sandbox suspended, the
+        control plane's row is as seeded and the catalog holds no ready, live
+        copy of it, so nothing marked it uploaded or released."""
+
+        drain = self._drain
+        bare = seeded["sandbox_id"]
+
+        def shape() -> str | None:
+            pin = self._seed.node_pin(drain.node_name, bare)
+            row = self._seed.control_row(bare)
+            durable = [
+                snap for snap in self._seed.catalog_state(bare)["snapshots"]
+                if snap["state"] == "ready" and snap["live_locations"]
+            ]
+            # The drain's own publication may pin a capture on the worker,
+            # and its upload attempt may leave a row; nothing may make one
+            # ready and live, or move the sandbox's row.
+            if pin is not None and pin.state == "suspended" and row == seeded["control_row"] and not durable:
+                return None
+            return f"node pin {pin}, control row {row}, durable snapshots {durable}"
+
+        return shape
+
+    def expect_terminated_with_capture(self, sandbox_id: str, decision: TerminateDecision) -> str:
+        """The terminate was dispatched, and at the decision the catalog held
+        the capture the node reported evacuated ready, with a storage location
+        not orphaned; it."""
+
+        drain = self._drain
+        reported = {
+            str(entry.get("artifact_id"))
+            for entry in drain.stored_report().get("evacuated") or []
+            if str(entry.get("sandbox_id")) == sandbox_id
+        }
+        ready = self.live_copies(sandbox_id)
+        self._fixture.record("capture_at_decision", {"reported": sorted(reported), "ready": ready})
+        self.expect_terminated(decision, failure="the terminate never dispatched once the capture was durable")
+        self._fixture.verify(
+            len(reported) == 1 and ready.get(next(iter(reported)), 0) > 0,
+            "the terminate was dispatched without a ready, live row of the capture the node reported",
+            reported=sorted(reported),
+            ready=ready,
+        )
+        return next(iter(reported))
 
     def live_copies(self, sandbox_id: str) -> dict[str, int]:
         """Each ready full snapshot's artifact and its live (not orphaned)
@@ -1198,3 +1442,472 @@ def held_failed_restore_remnant(test: CommandSandboxFixture, scenario_id: str) -
             test.sandbox.wake()
 
 
+# The scenarios whose capture is already uploaded while the worker's own
+# backup stamp lags, and where each places the sandbox: nowhere, or on the
+# other worker (`uploaded_capture_with_a_lagging_stamp`).
+LAGGING_STAMP_PLACEMENT: dict[str, str] = {
+    "native.v2_drain_finishes_past_an_uploaded_capture_placed_nowhere": "nowhere",
+    "native.v2_drain_finishes_past_an_uploaded_capture_placed_elsewhere": "other",
+}
+LAGGING_STAMP_PATH = "/tmp/space-smoke-v2-lagging-stamp.txt"
+
+
+def uploaded_capture_with_a_lagging_stamp(test: CommandSandboxFixture, scenario_id: str) -> None:
+    """The body of each `LAGGING_STAMP_PLACEMENT` scenario. A resident of a
+    worker under a fake instance is suspended until its capture X is ready
+    with a live storage location; the worker keeps it pinned. The stale seed
+    then clears only the worker's backup-completed stamp on X (the upload is
+    proven complete, the worker's own record lags) and places the sandbox's
+    row as the table says, off the worker. With the precondition read just
+    before the drain, a v2 drain of the worker must recognise X as uploaded,
+    stamp it, report the sandbox evacuated and reach `drained`; its
+    terminate is dispatched and the node's row deleted, and a real wake
+    lands the sandbox on the other worker with its guest file."""
+
+    placement = LAGGING_STAMP_PLACEMENT[scenario_id]
+    stale = test.drain_v2_stale
+    drain = stale.drain
+    seed = stale.seed
+
+    with drain.v2_controller(aws=True), stale.eviction_held():
+        with test.phase("an uploaded capture whose stamp on the worker lags, the sandbox placed off it"):
+            drain.pin_to_resident_worker(away_from_fixture=True)
+            drain.give_fake_instance()
+            other = drain.companion().node_id
+            resident = drain.create_resident()
+            drain.write_file(resident, LAGGING_STAMP_PATH)
+            sandbox_id, artifact = stale.durable_capture_kept(resident)
+            saved = seed.save_catalog(sandbox_id)
+            stale.defer_catalog_restore(sandbox_id, saved)
+            cleared = seed.clear_node_backup_stamp(drain.node_name, sandbox_id, artifact)
+            seed.place_suspended(sandbox_id, None if placement == "nowhere" else other)
+            drain.restart_sandbox_manager()
+            test.sandbox.suspend()
+            drain.release_other_worker()
+            test.record("lagging_stamp", {"artifact": artifact, "stamp_was": cleared.values, "placement": placement})
+
+        with test.phase("the precondition, read just before the drain"):
+            row = seed.control_row(sandbox_id)
+            kept = seed.node_artifact_row(drain.node_name, artifact)
+            ready = stale.live_copies(sandbox_id)
+            seen = {"control_row": row, "node_artifact": kept and kept.values, "ready": ready}
+            test.record("lagging_stamp_precondition", seen)
+            wanted_target = None if placement == "nowhere" else other
+            if not (
+                ready.get(artifact, 0) > 0
+                and kept is not None
+                and not kept.backup_completed
+                and drain.node_id not in (row["active_node_id"], row["target_node_id"])
+                and row["target_node_id"] == wanted_target
+            ):
+                raise InconclusiveSmoke(f"the lagging stamp's precondition doesn't hold: {seen}")
+
+        with test.phase("the drain recognises the upload, stamps it, reports the sandbox evacuated and finishes"):
+            drain.drain()
+            report = drain.expect_drained()
+            stamped = seed.node_artifact_row(drain.node_name, artifact)
+            stale.check(
+                "stamp_written",
+                stamped is not None and stamped.backup_completed,
+                "the drain finished without stamping the uploaded capture backed up on the worker",
+                node_artifact=stamped and stamped.values,
+            )
+            evacuated = [
+                entry for entry in drain.stored_report().get("evacuated") or []
+                if str(entry.get("sandbox_id")) == sandbox_id
+            ]
+            stale.check(
+                "reported_evacuated",
+                any(str(entry.get("artifact_id")) == artifact for entry in evacuated),
+                "the drained report doesn't list the sandbox evacuated with its uploaded capture",
+                evacuated=evacuated,
+                report=report,
+            )
+
+        with test.phase("terminate, delete the node's row; a wake lands the sandbox elsewhere with its file"):
+            decision = stale.terminate_decision()
+            stale.expect_terminated(decision, failure="the terminate never dispatched past the uploaded capture")
+            stale.finish(decision)
+            stale.expect_wake_lands_elsewhere(resident, LAGGING_STAMP_PATH)
+            test.sandbox.wake()
+
+        stale.expect_checks()
+
+
+# The scenarios that resolve a held only copy by deleting its sandbox: how
+# each makes the only copy (`natural`: a real suspend with the object store
+# cut, its own upload failing; `unpinned`: `unpinned_only_copy`) and the
+# node's cluster-deleted quiescence it runs with (Kind's shortened one, or
+# the product's, the env unset for the run).
+DELETED_ONLY_COPY: dict[str, dict[str, str]] = {
+    "native.v2_drain_natural_only_copy_resolved_by_deleting_the_sandbox": {"copy": "natural", "quiescence": "product"},
+    "native.v2_drain_only_copy_resolved_by_deleting_the_sandbox": {"copy": "unpinned", "quiescence": "kind"},
+    "native.v2_drain_only_copy_resolved_by_deleting_the_sandbox_unshortened": {"copy": "unpinned", "quiescence": "product"},
+}
+DELETED_ONLY_COPY_PATH = "/tmp/space-smoke-v2-deleted-only-copy.txt"
+# How often a refused delete is asked again, and for how long.
+DELETE_RETRY_SECONDS = 10
+DELETE_DEADLINE_SECONDS = 900
+# How long the node's own cleanup of the deleted sandbox is watched for: the
+# product's quiescence (600 s), a sync and the retry slack, with margin.
+NODE_CLEANUP_WATCH_SECONDS = 1200
+# Where a worker keeps a sandbox's cache, its capture included.
+SANDBOX_CACHE_DIR = "/space/cache/firecracker/sandboxes"
+
+
+def only_copy_resolved_by_delete(test: CommandSandboxFixture, scenario_id: str) -> None:
+    """The body of each `DELETED_ONLY_COPY` scenario: a v2 drain holds a
+    worker whose only copy of a suspended sandbox it can't upload, and an
+    operator's admin force-delete of the sandbox resolves it, with the
+    upload fault kept. Recorded against the delete call's time: each
+    refusal of the delete, beside the sandbox's snapshot attempts then, and
+    when one succeeds; whether the control plane left no row or a `deleted`
+    tombstone; when the node's own cleanup removes its row and the
+    sandbox's cache while it is still sealed and draining, beside its upload
+    jobs and the drain then; that the drain finishes, is terminated and its
+    node row deleted; and that a wake answers not found. Whether a
+    `creating` attempt was open at a delete, and an upload in flight during
+    the cleanup, is recorded: a blocker that never occurred is not
+    exercised. Each is judged on its own."""
+
+    variant = DELETED_ONLY_COPY[scenario_id]
+    stale = test.drain_v2_stale
+    drain = stale.drain
+    seed = stale.seed
+    control = stale.control
+    overrides = {CLUSTER_DELETED_QUIESCENCE_ENV: None} if variant["quiescence"] == "product" else {}
+
+    with drain.v2_controller(aws=True, stall_bound=HOLD_STALL_BOUND_SECONDS), stale.sandbox_manager_env(overrides):
+        with test.phase("the node's cluster-deleted quiescence as the scenario runs it"):
+            test.record("cluster_deleted_quiescence", control.sandbox_manager_pod_env([CLUSTER_DELETED_QUIESCENCE_ENV]))
+
+        with test.phase(f"an only copy ({variant['copy']}) on a worker under a fake instance, its uploads cut"):
+            drain.pin_to_resident_worker(away_from_fixture=True)
+            drain.give_fake_instance()
+            resident = drain.create_resident()
+            drain.write_file(resident, DELETED_ONLY_COPY_PATH)
+            sandbox_id = drain.bare_id(resident.sandbox_id)
+            if variant["copy"] == "natural":
+                drain.block("object-store")
+                capture = stale.suspend_locally(sandbox_id)
+                row = seed.control_row(sandbox_id)
+                pin = seed.node_pin(drain.node_name, sandbox_id)
+                live = stale.live_copies(sandbox_id)
+                natural = {"control_row": row, "node_pin": pin and pin.__dict__, "live_copies": live, "capture": capture}
+                test.record("natural_only_copy", natural)
+                if not (
+                    pin is not None and pin.artifact_id == capture
+                    and drain.node_id in (row["active_node_id"], row["target_node_id"])
+                    and not live
+                ):
+                    raise InconclusiveSmoke(f"the natural only copy's precondition doesn't hold: {natural}")
+
+                def shape() -> str | None:
+                    now = seed.node_pin(drain.node_name, sandbox_id)
+                    if now is not None and now.artifact_id == capture and not stale.live_copies(sandbox_id):
+                        return None
+                    return f"node pin {now}, live copies {stale.live_copies(sandbox_id)}"
+
+                test.sandbox.suspend()
+                drain.release_other_worker()
+            else:
+                seeded = stale.unpinned_only_copy(resident)
+                shape = stale.only_copy_shape(seeded)
+                test.sandbox.suspend()
+                drain.release_other_worker()
+                drain.block("object-store")
+
+        with test.phase("the drain holds the worker, naming the sandbox, retrying its upload"):
+            drain.drain()
+            drain.wait_for_reported()
+            generation = drain.generation
+            stale.expect_holds(
+                sandbox_id, artifact_id=None, listed="pending", shape=shape,
+                watch_seconds=3 * TICK_SECONDS, attempts=0,
+            )
+            test.record("pending_before_delete", drain.stored_report().get("pending"))
+
+        def attempts_now() -> dict[str, Any]:
+            sources = seed.snapshot_sources(sandbox_id) if sandbox_id in drain.placements([sandbox_id]) else []
+            states = [src["state"] for src in sources]
+            return {"states": states, "creating": states.count("creating")}
+
+        with test.phase("an admin force-delete of the sandbox, the upload fault kept"):
+            started = time.monotonic()
+            attempts: list[dict[str, Any]] = []
+            deleted = False
+            while not deleted and time.monotonic() - started < DELETE_DEADLINE_SECONDS:
+                snapshot_attempts = attempts_now()
+                answer = control.admin_force_delete_answer(sandbox_id)
+                attempt: dict[str, Any] = {
+                    "at": round(time.monotonic() - started, 1), "status": answer.status, "body": answer.body,
+                    "snapshot_attempts": snapshot_attempts,
+                }
+                operation_id = answer.body.get("operation_id") if answer.status in (200, 202) else None
+                while operation_id:
+                    operation = dict(control.admin_operation(str(operation_id)))
+                    if operation.get("state") in ("succeeded", "failed", "canceled", "expired"):
+                        attempt["operation"] = {
+                            key: operation.get(key)
+                            for key in ("state", "terminal_error_code", "terminal_error", "progress_message")
+                        }
+                        attempt["ended_at"] = round(time.monotonic() - started, 1)
+                        deleted = operation.get("state") == "succeeded"
+                        break
+                    test.wait(2)
+                attempts.append(attempt)
+                if not deleted:
+                    test.wait(DELETE_RETRY_SECONDS)
+            test.record("delete_attempts", attempts)
+            refused = [a for a in attempts if (a.get("operation") or {}).get("state") != "succeeded"]
+            creating_seen = any(a["snapshot_attempts"]["creating"] for a in attempts)
+            test.record(
+                "delete_refusals",
+                {
+                    "count": len(refused),
+                    "succeeded_at": attempts[-1].get("ended_at") if deleted else None,
+                    "creating_attempt_open_at_a_delete": creating_seen,
+                    "blocker": "exercised" if creating_seen else "not exercised",
+                },
+            )
+            stale.check("delete_succeeds", deleted, "the admin force-delete never succeeded", attempts=attempts)
+
+        with test.phase("the control plane's row: no row, or a deleted tombstone"):
+            placement = drain.placements([sandbox_id]).get(sandbox_id)
+            outcome = "no row" if placement is None else "deleted tombstone" if placement[0] == "deleted" else "live"
+            test.record("row_after_delete", {"outcome": outcome, "placement": placement})
+            stale.check(
+                "row_gone",
+                outcome != "live",
+                "the control plane's row of the deleted sandbox is still live",
+                outcome=outcome,
+                placement=placement,
+            )
+
+        with test.phase("the node's own cleanup removes its row and the sandbox's cache while sealed"):
+            cache_dir = f"{SANDBOX_CACHE_DIR}/{sandbox_id}"
+            cleanup: dict[str, Any] = {"row_gone_at": None, "bytes_gone_at": None, "samples": []}
+            gone_sample: dict[str, Any] | None = None
+            while time.monotonic() - started < DELETE_DEADLINE_SECONDS + NODE_CLEANUP_WATCH_SECONDS:
+                row = seed.node_row(drain.node_name, sandbox_id)
+                present = seed.node_path_exists(drain.node_name, cache_dir)
+                status = drain.status()
+                sample = {
+                    "at": round(time.monotonic() - started, 1),
+                    "node_row": row and row["state"],
+                    "bytes": present,
+                    "upload_jobs": seed.node_upload_jobs(drain.node_name, sandbox_id),
+                    "drain_phase": drain.drain_phase(),
+                    "generation": status.get(STATUS_GENERATION_FIELD),
+                }
+                cleanup["samples"].append(sample)
+                if row is None and cleanup["row_gone_at"] is None:
+                    cleanup["row_gone_at"] = sample["at"]
+                if not present and cleanup["bytes_gone_at"] is None:
+                    cleanup["bytes_gone_at"] = sample["at"]
+                if row is None and not present:
+                    gone_sample = sample
+                    break
+                test.wait(5)
+            in_flight = any(
+                job["status"] in ("pending", "running") for sample in cleanup["samples"] for job in sample["upload_jobs"]
+            )
+            cleanup["upload_in_flight_during_cleanup"] = in_flight
+            cleanup["blocker"] = "exercised" if in_flight else "not exercised"
+            cleanup["samples"] = cleanup["samples"][:5] + cleanup["samples"][-60:] if len(cleanup["samples"]) > 65 else cleanup["samples"]
+            test.record("node_cleanup", cleanup)
+            stale.check(
+                "node_cleanup_while_sealed",
+                gone_sample is not None,
+                "the node never removed the deleted sandbox's row and cache",
+                cleanup=cleanup,
+            )
+            stale.check(
+                "sealed_and_draining_when_it_went",
+                gone_sample is not None and gone_sample["drain_phase"] == "draining" and gone_sample["generation"] == generation,
+                "the node's cleanup ran with the drain no longer sealed and draining under its generation",
+                gone_sample=gone_sample,
+                generation=generation,
+            )
+
+        with test.phase("the drain finishes; terminate and the node row's deletion"):
+            try:
+                drain.expect_drained(timeout=600)
+                decision = stale.terminate_decision()
+                stale.check("terminate_dispatched", decision.dispatched, "the terminate never dispatched",
+                            drain_last_error=decision.last_error)
+                if decision.dispatched:
+                    stale.finish(decision)
+            except InvariantViolation as violation:
+                stale.check("drain_finishes", False, str(violation))
+
+        with test.phase("a wake of the deleted sandbox answers not found"):
+            answer = resident.lifecycle_answer("wake")
+            test.record("wake_after_delete", {"status": answer.status, "body": answer.body})
+            stale.check("wake_not_found", answer.status == 404, "a wake of the deleted sandbox didn't answer not found",
+                        status=answer.status, body=answer.body)
+            test.sandbox.wake()
+
+        stale.expect_checks()
+
+
+# The scenarios whose unpinned only copy the drain must upload, and whether
+# each drops the capture's artifact row too (its directory kept).
+UPLOADED_ONLY_COPY: dict[str, bool] = {
+    "native.v2_drain_publishes_an_unpinned_only_copy": False,
+    "native.v2_drain_publishes_an_unpinned_only_copy_with_no_artifact_row": True,
+}
+UPLOADED_ONLY_COPY_PATH = "/tmp/space-smoke-v2-unpinned.txt"
+
+
+def unpinned_only_copy_uploaded(test: CommandSandboxFixture, scenario_id: str) -> None:
+    """The body of each `UPLOADED_ONLY_COPY` scenario: a resident suspended
+    on a worker under a fake instance, its row there pinning nothing and the
+    catalog holding no copy, holds its only copy. A v2 drain reaches
+    `drained`, its terminate is dispatched with a ready, live row of the
+    capture the node reported, and the node's row is deleted; the
+    resident's row then reads as `PIN_AFTER_NODE_GONE` says, and a wake lands
+    it on the other worker with its file. Each tick until `drained`, what
+    the drain does with the copy is traced (`only_copy_sample`), and the
+    worker's log lines for the sandbox kept as evidence."""
+
+    drop_artifact_row = UPLOADED_ONLY_COPY[scenario_id]
+    stale = test.drain_v2_stale
+    drain = stale.drain
+
+    with drain.v2_controller(aws=True):
+        with test.phase("an unpinned only copy on a worker under a fake instance"):
+            drain.pin_to_resident_worker(away_from_fixture=True)
+            drain.give_fake_instance()
+            resident = drain.create_resident()
+            drain.write_file(resident, UPLOADED_ONLY_COPY_PATH)
+            since = stale.control.log_since_time()
+            seeded = stale.unpinned_only_copy(resident, drop_artifact_row=drop_artifact_row)
+            sandbox_id = seeded["sandbox_id"]
+            test.sandbox.suspend()
+            drain.release_other_worker()
+
+        with test.phase("the drain uploads the copy; the worker terminated only with its ready row"):
+            changed = stale.only_copy_shape(seeded)()
+            test.verify(changed is None, "the seeded only copy changed before the drain", shape=changed)
+            drain.drain()
+            stale.trace_only_copy(
+                sandbox_id, until=lambda: drain.drain_phase() == "drained", timeout=UPLOAD_RETRY_SECONDS,
+                label="only_copy_trace",
+            )
+            test.record(
+                "sandbox_manager_log",
+                stale.control.sandbox_manager_log(sandbox_id, node_names=[drain.node_name], since_time=since),
+            )
+            drain.expect_drained(timeout=60)
+            before = stale.row_before_terminate([sandbox_id])
+            decision = stale.terminate_decision()
+            stale.expect_terminated_with_capture(sandbox_id, decision)
+            stale.finish(decision)
+            stale.expect_rows_after_node_gone(before)
+
+        with test.phase("the resident, not woken until the node's row is gone, wakes on the other worker with its file"):
+            stale.expect_wake_lands_elsewhere(resident, UPLOADED_ONLY_COPY_PATH)
+            test.sandbox.wake()
+
+        stale.expect_checks()
+
+
+# The scenarios whose unpinned only copy can't be uploaded, its object store
+# cut, and whether each drops the capture's artifact row too.
+REFUSED_ONLY_COPY: dict[str, bool] = {
+    "native.v2_drain_holds_an_unpinned_only_copy_it_cannot_upload": False,
+    "native.v2_drain_holds_an_unpinned_only_copy_it_cannot_upload_with_no_artifact_row": True,
+}
+REFUSED_ONLY_COPY_PATH = "/tmp/space-smoke-v2-only-copy-refused.txt"
+# Longer than node-ctl's poll, which publishes the node's inventory.
+REFUSED_ONLY_COPY_WATCH_SECONDS = 150
+
+
+def unpinned_only_copy_refused(test: CommandSandboxFixture, scenario_id: str) -> None:
+    """The body of each `REFUSED_ONLY_COPY` scenario: with the worker's
+    object store cut, a v2 drain of a worker holding an unpinned only copy
+    holds it, naming the sandbox pending on work the drain drives with a
+    reason given, fencing nothing across the watch and two `:terminate`s;
+    the sandbox's row and catalog stay as seeded. For the hold to be the
+    upload's: the reason's category is the upload's at every read, an upload
+    job of the sandbox ran and failed, and once the path is back the drain
+    reaches `drained` on its own, its reason gone. Each judged on its own;
+    `:undrain` cancels it."""
+
+    drop_artifact_row = REFUSED_ONLY_COPY[scenario_id]
+    stale = test.drain_v2_stale
+    drain = stale.drain
+
+    with drain.v2_controller(aws=True, stall_bound=HOLD_STALL_BOUND_SECONDS):
+        with test.phase("an unpinned only copy on a worker under a fake instance, its uploads cut"):
+            drain.pin_to_resident_worker(away_from_fixture=True)
+            drain.give_fake_instance()
+            resident = drain.create_resident()
+            drain.write_file(resident, REFUSED_ONLY_COPY_PATH)
+            since = stale.control.log_since_time()
+            seeded = stale.unpinned_only_copy(resident, drop_artifact_row=drop_artifact_row)
+            sandbox_id = seeded["sandbox_id"]
+            test.sandbox.suspend()
+            drain.release_other_worker()
+            uploads = drain.block("object-store")
+
+        with test.phase("the drain holds the worker, naming the sandbox, and nothing marks it uploaded"):
+            drain.drain()
+            drain.wait_for_reported()
+            held = stale.expect_holds(
+                sandbox_id,
+                artifact_id=None,
+                listed="pending",
+                pending_wait=WAIT_MOVING,
+                shape=stale.only_copy_shape(seeded),
+                watch_seconds=REFUSED_ONLY_COPY_WATCH_SECONDS,
+                observe=lambda: stale.only_copy_sample(sandbox_id),
+            )
+            samples = held["samples"]
+            stale.check(
+                "hold_reason_is_the_upload",
+                all(sample["reason_category"] == "upload" for sample in samples),
+                "the hold's reason is not the upload's at every read",
+                categories=sorted({sample["reason_category"] for sample in samples}),
+            )
+            stale.check(
+                "upload_job_failed",
+                any(
+                    job["attempts"] and (job["status"] == "failed" or job["error_kind"])
+                    for sample in samples for job in sample["upload_jobs"]
+                ),
+                "no upload job of the sandbox ran and failed while the path was cut",
+                jobs=samples[-1]["upload_jobs"] if samples else [],
+            )
+
+        with test.phase("the path back: the drain finishes on its own, its reason gone"):
+            uploads.release()
+            after = stale.trace_only_copy(
+                sandbox_id, until=lambda: drain.drain_phase() == "drained", timeout=UPLOAD_RETRY_SECONDS,
+                label="only_copy_after_release",
+            )
+            test.record(
+                "sandbox_manager_log",
+                stale.control.sandbox_manager_log(sandbox_id, node_names=[drain.node_name], since_time=since),
+            )
+            finished = drain.drain_phase() == "drained"
+            stale.check(
+                "finishes_once_released",
+                finished,
+                "with the path back, the drain never finished: the hold wasn't the upload's",
+                last=after[-1] if after else None,
+            )
+            stale.check(
+                "reason_changes_once_released",
+                finished or bool(after and after[-1]["reason"] != samples[-1].get("reason")),
+                "the pending reason didn't change once the path was back",
+                before=samples[-1].get("reason") if samples else None,
+                after=after[-1].get("reason") if after else None,
+            )
+            drain.undrain_and_expect_cancelled()
+            resident.wake()
+            drain.expect_file(resident, REFUSED_ONLY_COPY_PATH)
+            test.sandbox.wake()
+
+        stale.expect_checks()

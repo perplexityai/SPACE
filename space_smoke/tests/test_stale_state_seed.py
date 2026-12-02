@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -60,12 +61,36 @@ def test_a_clone_count_out_of_range_never_reaches_sql(count: Any) -> None:
     assert executor.statements == []
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/space/run/sandbox-manager",
+        "/space/cache",
+        "/space/cache/",
+        "/space/cache/firecracker",
+        "/space/cache/firecracker/../../etc",
+        "/etc/passwd",
+    ],
+)
+def test_an_artifact_directory_outside_a_sandbox_cache_is_never_removed(path: str) -> None:
+    executor = RecordingExecutor()
+    with pytest.raises(ValueError):
+        StaleStateSeed(executor).remove_node_artifact_dir(NODE, path)
+    assert executor.node_calls == []
+
+
 def test_a_saved_catalog_holding_the_quoting_marker_is_refused() -> None:
     executor = RecordingExecutor()
     saved = {"sandbox": {"metadata": {"x": "$seed$"}}, "snapshots": [], "locations": []}
     with pytest.raises(ValueError):
         StaleStateSeed(executor).restore_catalog(SANDBOX, saved)
     assert executor.statements == []
+
+
+def test_a_node_artifact_row_that_changed_no_row_fails() -> None:
+    row = json.dumps({"rows": [[SANDBOX, SANDBOX, "full", "suspend", "/space/cache/x/y/z", "t", None, "t", "ready", None]], "changed": 0})
+    with pytest.raises(RuntimeError):
+        StaleStateSeed(RecordingExecutor(node_out=row)).delete_node_artifact_row(NODE, SANDBOX, SANDBOX)
 
 
 def _owner() -> Any:
