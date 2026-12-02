@@ -409,6 +409,49 @@ async fn each_wake_syncs_only_a_fetched_assignment_at_most_once() {
         .expect("an assignment-only Sync times out on its own budget");
 }
 
+/// A Fetch that fails, the startup one included, is retried after a wait
+/// that doubles up to its cap, and a wake ends a wait early. An answered
+/// Fetch ends the retries, and the next failure, a timeout too, waits the
+/// first delay again. Catches a failed or timed-out Fetch that drops its
+/// wake, a wait that doesn't double, isn't capped, or ignores a wake, a retry
+/// after an answer, and a delay carried over from an earlier failure.
+#[tokio::test(start_paused = true)]
+async fn a_failed_fetch_is_retried_until_one_is_answered() {
+    let mut node = Node::start();
+    let failed = || Err(Status::unavailable("cluster API down"));
+    let mut fetch = node.fetch().await;
+    for delay in [1, 2, 4, 8, 16, 32, 60, 60].map(Duration::from_secs) {
+        fetch.send(failed()).unwrap();
+        let failed_at = Instant::now();
+        fetch = node.fetch().await;
+        assert_eq!(failed_at.elapsed(), delay);
+    }
+
+    fetch.send(failed()).unwrap();
+    let failed_at = Instant::now();
+    node.wake().await;
+    fetch = node.fetch().await;
+    assert_eq!(
+        failed_at.elapsed(),
+        Duration::ZERO,
+        "a wake retries at once"
+    );
+
+    fetch.send(Ok(nothing())).unwrap();
+    node.quiet().await;
+
+    // A Fetch that never answers fails on its timeout, and the delay starts over.
+    node.wake().await;
+    let woken_at = Instant::now();
+    drop(node.fetch().await);
+    node.fetch().await.send(Ok(nothing())).unwrap();
+    assert_eq!(
+        woken_at.elapsed(),
+        FETCH_BUDGET + CONNECT_MARGIN + FETCH_RETRY_FIRST
+    );
+    node.quiet().await;
+}
+
 // Catches a pending round left for a later wake, a question inferred for an
 // older peer's round, a generation rewritten, or a report of a refusal, of an
 // answer to another round, node or generation, or of a failed Sync.
@@ -599,4 +642,71 @@ async fn a_rounds_age_at_fetch_bounds_its_observation_and_report() {
     drop(_delivery);
     let next = tokio::time::timeout(QUIET, calls.recv()).await;
     assert!(matches!(next, Ok(None)), "{next:?}");
+}
+
+// Catches delivery on by default, for an unrecognized value or another
+// variable's name, on a builder or cluster node, or off for a worker that left
+// its role unset.
+#[tokio::test]
+async fn only_an_enabled_worker_delivers() {
+    use NodeRole::{Builder, Cluster, Worker};
+    let cases = [
+        (None, Some(Worker), false),
+        (Some(""), Some(Worker), false),
+        (Some("maybe"), Some(Worker), false),
+        (Some("false"), Some(Worker), false),
+        (Some("true"), Some(Worker), true),
+        (Some(" On "), Some(Worker), true),
+        (Some("true"), None, true),
+        (Some("true"), Some(Builder), false),
+        (Some("true"), Some(Cluster), false),
+    ];
+    for (raw, role, expected) in cases {
+        let mut env = pplx_space_test_env::TestEnv::default();
+        if let Some(raw) = raw {
+            env.set("SPACE_NODECTL_FIREWALL_RULES_ENABLED", raw);
+        }
+        // Dropped at once, which stops it before its first hop.
+        let delivery = Delivery::start(&env, role, pplx_space_node_mgr_client::lazy());
+        assert_eq!(delivery.wake().is_some(), expected, "{raw:?} on {role:?}");
+    }
+}
+
+/// Fails its first hop the way a bug would.
+struct Panics;
+
+impl Hops for Panics {
+    async fn fetch(&self) -> Result<FetchFirewallRulesResponse, Status> {
+        panic!("delivery bug")
+    }
+
+    async fn sync(
+        &self,
+        _: node_manager::SyncFirewallRulesRequest,
+        _: Duration,
+    ) -> Result<node_manager::SyncFirewallRulesResponse, Status> {
+        unreachable!("fetch panics first")
+    }
+
+    async fn report(
+        &self,
+        _: ReportFirewallRulesRequest,
+    ) -> Result<ReportFirewallRulesResponse, Status> {
+        unreachable!("fetch panics first")
+    }
+}
+
+// Catches a panic that ends delivery unnoticed, or an end reported early or
+// while delivery is off, which would stop a healthy node-ctl.
+#[tokio::test(start_paused = true)]
+async fn only_a_delivery_task_that_ended_is_detected() {
+    let mut off = Delivery(None);
+    tokio::time::timeout(QUIET, off.ended())
+        .await
+        .expect_err("off never ends");
+    let mut panicked = Delivery(Some(spawn(Panics)));
+    let ended = tokio::time::timeout(QUIET, panicked.ended())
+        .await
+        .expect("a panic ends the task");
+    assert!(ended.is_err_and(|error| error.is_panic()));
 }

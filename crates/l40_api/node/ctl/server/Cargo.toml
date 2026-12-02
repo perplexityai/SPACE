@@ -42,6 +42,7 @@ pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
 pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-content-digest = { workspace = true }
 pplx-space-cpu-arch = { workspace = true }
+pplx-space-env-vars = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-grpc-rate-limiter = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
@@ -90,6 +91,7 @@ insta = { workspace = true }
 # the store's raw connection, and serve on an in-memory one.
 pplx-space-node-ctl-store = { workspace = true, features = ["test-support"] }
 pplx-space-sbx-mgr-client = { workspace = true, features = ["test-support"] }
+pplx-space-test-env = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the facet

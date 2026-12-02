@@ -17,6 +17,12 @@ node: {}
 # shared lifecycle default grace (crates/l10_foundation/service/lifecycle/src/lib.rs).
 terminationGracePeriodSeconds: 60
 
+# Firewall rule delivery. Empty renders no env var, which leaves delivery off;
+# a scenario that needs it sets it for its own run. Quote the value.
+firewallRules:
+  # SPACE_NODECTL_FIREWALL_RULES_ENABLED: deliver on workers; builders never do.
+  enabled: ""
+
 # Kind sizing: requests only (see space-node-manager-local/values.yaml).
 resources:
   requests:
