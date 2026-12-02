@@ -120,7 +120,7 @@ and error evolution, requires a separate crate-level policy before stabilization
   pty-backed process starts with `TERM=xterm-256color` and `LANG=C.UTF-8`,
   which `clean_env` keeps, as it keeps `PATH`, `HOME` and the account's names.
   Running processes retain their environment. `EnvMap` already enforces the
-  shared key/value, entry-count and total-byte [limits](../../../../l20_domain/guest/process/src/env/contract.rs).
+  shared key/value, entry-count and total-byte [limits](../../../../l10_foundation/env/map/src/contract.rs).
   Native callers can use `EnvMap::try_from` to reject invalid maps. The daemon
   retains its wire adapter's sanitization of invalid entries before configuration.
   Native `StartRequest.env` still uses `parse_env`: invalid entries are dropped

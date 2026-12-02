@@ -1,4 +1,4 @@
-//! Authoritative environment limits and byte grammar shared with the Go shim.
+//! Authoritative environment limits and byte grammar shared with generated code.
 //! Regenerate with `bash scripts/generate-env-contract.sh`.
 
 /// Maximum number of environment variables accepted in one map.

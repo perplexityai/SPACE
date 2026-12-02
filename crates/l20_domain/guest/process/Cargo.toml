@@ -13,13 +13,11 @@ workspace = true
 [dependencies]
 pplx-space-guest-status = { workspace = true }
 pplx-space-durations = { workspace = true }
+pplx-space-env-map = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
-[dev-dependencies]
-serde_json = { workspace = true }
-
 [features]
 default = []
-serde = ["dep:serde"]
+serde = ["dep:serde", "pplx-space-env-map/serde"]
