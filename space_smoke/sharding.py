@@ -149,7 +149,10 @@ _DURATION_SECONDS = {
         # are one local Kind run each (2026-12-01, one bench), or an estimate
         # from its phases where no run went end to end; replace them with
         # medians once they have them.
+        "native.v2_drain_cleans_a_failed_restore_remnant": 1100,
         "native.v2_drain_evacuates_every_resident": 75,
+        "native.v2_drain_holds_a_failed_restore_remnant": 2700,
+        "native.v2_drain_holds_a_failed_restore_remnant_with_retirement": 2700,
         "native.v2_drain_holds_for_a_capture_newer_than_the_marker": 400,
         "native.v2_drain_holds_for_an_artifact_the_catalog_lacks": 560,
         "native.v2_drain_holds_running_until_its_deadline": 122,
@@ -166,12 +169,14 @@ _DURATION_SECONDS = {
         "native.v2_drain_survives_sandbox_manager_restarts": 199,
         "native.v2_drain_terminates_after_its_own_suspend_uploads": 570,
         "native.v2_drain_terminates_its_worker": 282,
+        "native.v2_drain_terminates_past_a_failed_restore_then_wakes_it": 1300,
         "native.v2_drain_terminates_past_placed_rows_it_lacks": 900,
         "native.v2_drain_terminates_past_stale_pins": 1500,
         "native.v2_drain_waits_for_a_lingering_node": 267,
         "native.v2_drain_waits_for_an_unreachable_node": 205,
         "native.v2_drain_waits_out_blocked_uploads": 95,
         "native.v2_refuses_v1_drains": 6,
+        "native.v2_remnant_cleanup_keeps_a_row_the_sandbox_needs": 800,
         "native.v2_undrain_mid_suspend": 79,
         "native.v2_undrain_unseals_the_worker": 114,
         "native.v2_undrain_with_the_controller_down": 47,

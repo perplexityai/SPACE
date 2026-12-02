@@ -2411,6 +2411,30 @@ class DrainV2StaleStateControl(DrainV2Control, Protocol):
         suspend whose upload can't land is left in flight."""
         ...
 
+    def block_node_traffic_when_restoring(
+        self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
+    ) -> None:
+        """Cut `path` on the node (`block_node_traffic`'s rules) the moment
+        its sandbox-manager row of the sandbox reaches `restoring` in restore
+        `phase`; `unblock_node_traffic` removes them."""
+        ...
+
+    def restore_watch(self, node_name: str, sandbox_id: str) -> str | None:
+        """What that watch did: `watching`, `fired <time>` or `expired`."""
+        ...
+
+    def abandoned_restore_retirement(self) -> dict[str, dict[str, Any]]:
+        """The abandoned-restore retirement env as each of its three readers
+        runs it: per Deployment, its template's literal and each running
+        pod's."""
+        ...
+
+    def set_abandoned_restore_retirement(self, value: str | None) -> None:
+        """Set it (None unsets) on all three readers together, under the
+        caller's live controller and public-API mutation Leases, and await
+        every rollout."""
+        ...
+
     def sandbox_manager_log(
         self,
         sandbox_id: str,

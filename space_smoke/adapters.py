@@ -122,7 +122,11 @@ from space_smoke.capabilities import (
     WarmPoolSelection,
 )
 from space_smoke.credmgr_socket import exchange_token, relay_argv
-from space_smoke.drain_v2_stale_state import SANDBOX_MANAGER_ENV_KEYS, SANDBOX_MANAGER_ENV_VALUES
+from space_smoke.drain_v2_stale_state import (
+    ABANDONED_RESTORE_RETIREMENT_ENV,
+    SANDBOX_MANAGER_ENV_KEYS,
+    SANDBOX_MANAGER_ENV_VALUES,
+)
 from space_smoke.stale_state_seed import StaleStateSeed
 from space_smoke.drain_v2 import (
     DRAIN_HOLD_FIELD,
@@ -1507,6 +1511,37 @@ ON CONFLICT (template_release_id, storage_connection_string) DO UPDATE
 # sandbox-manager's per-sandbox cache root (`SANDBOX_CACHE_DIR` in
 # host-layout's paths); cold eviction removes `<root>/<sandbox uuid>`.
 SANDBOX_CACHE_ROOT = "/space/cache/firecracker/sandboxes"
+# sandbox-manager's database on a Kind worker, as the node container sees it.
+SANDBOX_MANAGER_DB_PATH = "/space/run/sandbox-manager/sbx-manager.db"
+# The restore watch (`block_node_traffic_when_restoring`): it polls the
+# node's row of one sandbox every 20 ms and, once it reads `restoring` in the
+# watched phase, inserts the precomputed rules; its marker file says what it
+# did. Read-only on the database.
+RESTORE_WATCH_MARKER_PREFIX = "/run/space-smoke-restore-watch-"
+RESTORE_WATCH_SCRIPT = """\
+import json, sqlite3, subprocess, sys, time
+db, sid, phase, rules, budget = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), float(sys.argv[5])
+marker = '/run/space-smoke-restore-watch-' + sid
+def mark(text):
+    with open(marker, 'w') as out:
+        out.write(text)
+mark('watching')
+deadline = time.time() + budget
+while time.time() < deadline:
+    try:
+        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=1.0)
+        row = conn.execute('SELECT state, restore_phase FROM sandboxes WHERE id = ?', (sid,)).fetchone()
+        conn.close()
+    except sqlite3.Error:
+        row = None
+    if row is not None and row[0] == 'restoring' and row[1] == phase:
+        for rule in rules:
+            subprocess.run(['iptables', '-I', *rule], check=True)
+        mark('fired %f' % time.time())
+        sys.exit(0)
+    time.sleep(0.02)
+mark('expired')
+"""
 _COLD_EVICTION_DEFAULT_ENGAGE = 0.75
 _COLD_EVICTION_DEFAULT_TARGET = 0.70
 _COLD_EVICTION_DEFAULT_MIN_IDLE_SECONDS = 25 * 60 * 60
@@ -5341,6 +5376,40 @@ ON CONFLICT (key_hash) DO NOTHING;
                     f"unblock {path} on {node_name}",
                 )
 
+    def block_node_traffic_when_restoring(
+        self, node_name: str, path: str, sandbox_id: str, *, phase: str, timeout: float = 600
+    ) -> None:
+        """Cut `path` on the node the moment its sandbox-manager row of
+        `sandbox_id` reaches `restoring` in restore `phase`: a watcher in the
+        Kind node container polls the row and inserts `block_node_traffic`'s
+        own rules, so `unblock_node_traffic` removes them. It exits once it
+        has, or after `timeout`; `restore_watch` says which."""
+
+        self._require_isolated_kind("node traffic faults")
+        if phase not in ("metadata_staging", "artifact_staging", "activation"):
+            raise ValueError(f"refusing restore phase {phase!r}")
+        rules = [list(rule) for rule in self._node_traffic_rules(node_name, path)]
+        _require_ok(
+            self.executor.run(
+                [
+                    "docker", "exec", "-d", self._kind_node_container(node_name),
+                    "python3", "-c", RESTORE_WATCH_SCRIPT, SANDBOX_MANAGER_DB_PATH, _sql_uuid(sandbox_id),
+                    phase, json.dumps(rules), str(int(timeout)),
+                ],
+                timeout=30,
+            ),
+            f"start the restore watch on {node_name}",
+        )
+
+    def restore_watch(self, node_name: str, sandbox_id: str) -> str | None:
+        """What the restore watch for `sandbox_id` on the node did: `watching`,
+        `fired <unix time>` or `expired`; None when none ran."""
+
+        result = self._docker_exec(
+            node_name, "cat", f"{RESTORE_WATCH_MARKER_PREFIX}{_sql_uuid(sandbox_id)}", timeout=15
+        )
+        return result.stdout.strip() or None if result.returncode == 0 else None
+
     def _node_traffic_rules(self, node_name: str, path: str) -> list[tuple[str, ...]]:
         tag = ("-m", "comment", "--comment", f"space-smoke-{path}")
         if path == NODE_TRAFFIC_OBJECT_STORE:
@@ -7573,6 +7642,75 @@ ON CONFLICT (key_hash) DO NOTHING;
                 ownership=self._sandbox_manager_lease_ownership,
                 what="worker sandbox-manager",
             )
+
+    def abandoned_restore_retirement(self) -> dict[str, dict[str, Any]]:
+        """`ABANDONED_RESTORE_RETIREMENT_ENV` as each of its three readers
+        runs it (`api`, `controller`, `internal-api`): per Deployment, its
+        template's literal and each running pod's."""
+
+        return self._reader_env_readings(ABANDONED_RESTORE_RETIREMENT_ENV, ("api", "controller", "internal-api"))
+
+    def set_abandoned_restore_retirement(self, value: str | None) -> None:
+        """`ABANDONED_RESTORE_RETIREMENT_ENV` at `value` (`true`, `false`, or
+        None to unset) on all three of its readers together, under the
+        caller's live controller and public-API mutation Leases; awaits every
+        rollout."""
+
+        self._set_reader_env(
+            ABANDONED_RESTORE_RETIREMENT_ENV, ("api", "controller", "internal-api"), value,
+            "an abandoned-restore retirement env write",
+        )
+
+    def _reader_env_readings(self, key: str, targets: Sequence[str]) -> dict[str, dict[str, Any]]:
+        resolve = {
+            "api": self._public_api_deployment,
+            "admin-api": self._required_admin_api_deployment,
+            "controller": self._controller_deployment,
+            "internal-api": self._internal_api_deployment,
+        }
+        out: dict[str, dict[str, Any]] = {}
+        for target in targets:
+            name = resolve[target]()
+            out[target] = {
+                "deployment": self._deployment_env_literals(name, (key,))[key],
+                "pods": self._deployment_pod_env_literals(name, key),
+            }
+        return out
+
+    def _set_reader_env(self, key: str, targets: Sequence[str], value: str | None, purpose: str) -> None:
+        if value not in (None, "true", "false"):
+            raise ValueError(f"refusing {key}={value!r}")
+        for ownership in (self._retention_lease_ownership, self._public_api_lease_ownership):
+            if ownership is None:
+                raise SmokeConfigurationError(f"refusing {purpose} without the caller's live mutation Leases")
+            self._assert_lease_owned(ownership, purpose)
+        keys = [f"{target}:{key}" for target in targets]
+        self._apply_renderer_env(dict.fromkeys(keys, value), allowed=keys, controller_first=False, what=purpose)
+
+    def _deployment_pod_env_literals(self, name: str, key: str) -> dict[str, str | None]:
+        """`key` as each running pod of the Deployment `name` has it, by pod."""
+
+        selector = json.loads(
+            _require_ok(
+                self.kubectl("get", "deploy", name, "-o", "jsonpath={.spec.selector.matchLabels}", timeout=15),
+                f"read the selector of {name}",
+            )
+            or "{}"
+        )
+        labels = ",".join(f"{k}={v}" for k, v in selector.items())
+        pods = json.loads(
+            _require_ok(self.kubectl("get", "pods", "-l", labels, "-o", "json", timeout=15), f"list pods of {name}")
+            or "{}"
+        ).get("items", [])
+        out: dict[str, str | None] = {}
+        for pod in pods:
+            if (pod.get("status") or {}).get("phase") != "Running" or (pod.get("metadata") or {}).get("deletionTimestamp"):
+                continue
+            containers = (pod.get("spec") or {}).get("containers") or []
+            env = containers[0].get("env") or [] if containers else []
+            literal = next((entry.get("value") for entry in env if entry.get("name") == key), None)
+            out[str(pod["metadata"]["name"])] = literal
+        return out
 
     def node_tombstoned(self, node_id: str) -> bool:
         out = self._psql(

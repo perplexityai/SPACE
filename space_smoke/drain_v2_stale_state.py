@@ -13,6 +13,8 @@ decision, and judge that decision:
   control plane's marker;
 - a capture the drain's own suspend left while uploads are cut holds it
   until a ready, live row of that capture exists;
+- a failed restore's remnant holds it while the node-side cleanup is off,
+  and once the node is gone a wake restores the sandbox from the remote copy;
 
 The real shapes are driven through the product: suspends, uploads, wakes, a
 node-local delete, a cut object-store path. The rest, and every row at
@@ -52,6 +54,27 @@ from space_smoke.stale_state_seed import MEASURED_TABLES, SeedOwner, StaleStateS
 if TYPE_CHECKING:
     from space_smoke.fixtures import CommandSandboxFixture
 
+# The node-side cleanup of a failed restore's remnant ships behind a
+# default-off switch on the worker sandbox-manager, in effect only where
+# `SPACE_NODE_MANAGED_BY` is `k8s`. The node-cleanup branch renders it from
+# the chart value `abandonedRestoreCleanup.enabled`, which main's chart
+# doesn't have, so a run that turns it on scopes the env it renders to the
+# DaemonSet (`cleanup_switch`) and checks the running pods have it.
+NODE_CLEANUP_SWITCH_ENV = "SPACE_SBXMGR_ABANDONED_RESTORE_CLEANUP"
+# Whether the node-side cleanup switch exists in the sandbox-manager this
+# bench runs: not on main. An assertion about what the cleanup does is
+# recorded not applicable while it is False; the node-cleanup branch sets it.
+NODE_CLEANUP_SWITCH_PRESENT = False
+# Whether reverting a failed restore retires the sandbox's dependence on the
+# node it failed on: read by the API, the cluster-controller and the
+# internal API, each on its own; unset is off, and Kind's charts set none.
+ABANDONED_RESTORE_RETIREMENT_ENV = "SPACE_ABANDONED_RESTORE_RETIREMENT_ENABLED"
+# What a wake after a drain terminated the node a failed restore left a
+# remnant on should find, once the node's row is gone: the target the fix
+# sets, not any branch's behaviour today. The sandbox is placed on no node
+# and its placement clock cleared, so the wake's selectors pick the remote
+# copy. This is the one place it is said.
+AFTER_FAILED_RESTORE_ROW = {"active_node_id": None, "target_node_id": None, "placement_changed_at": None}
 # Kind evicts a worker's copy of a suspended sandbox two minutes after it was
 # last used once a ready remote copy exists (`sandboxEviction.minIdleSecs` in
 # the sandbox-manager chart), sealed or not. A scenario whose seeded shape is
@@ -60,6 +83,7 @@ if TYPE_CHECKING:
 EVICTION_MIN_IDLE_ENV = "SPACE_SBX_EVICT_MIN_IDLE_SECS"
 EVICTION_HELD_SECONDS = "86400"
 SANDBOX_MANAGER_ENV_VALUES: dict[str, re.Pattern[str]] = {
+    NODE_CLEANUP_SWITCH_ENV: re.compile(r"true|false"),
     EVICTION_MIN_IDLE_ENV: re.compile(r"[1-9][0-9]{1,5}"),
 }
 SANDBOX_MANAGER_ENV_KEYS: tuple[str, ...] = tuple(SANDBOX_MANAGER_ENV_VALUES)
@@ -91,6 +115,22 @@ TERMINATE_DECISION_SECONDS = 180
 HOLD_WATCH_SECONDS = 12 * TICK_SECONDS
 # A hold must survive at least this many `:terminate` attempts.
 HOLD_TERMINATE_ATTEMPTS = 2
+# The random data a failed restore's resident gets on its disk, so the
+# rootfs pull of its restore lasts long enough for the restore watch to cut
+# it, and where: at most this many MiB, leaving 16 MiB of the guest's disk
+# free (the seed template's disk has about 100 MiB free).
+RESTORE_BALLAST_MIB = 256
+RESTORE_BALLAST_DIR = "/var/tmp"
+RESTORE_BALLAST = f"{RESTORE_BALLAST_DIR}/space-smoke-restore-ballast"
+# How long a restore whose path was cut takes to fail: its transfer jobs
+# retry before they give up (about 7.5 minutes measured on Kind), with margin.
+RESTORE_FAILURE_SECONDS = 900
+# A restore lease, and how long a run waits, with the path cut, for the
+# control plane to revert a failed restore: past the transient-lifecycle
+# sweeper's restoring-episode deadline (1800 s, unset on Kind) and its age
+# (600 s on Kind), with margin.
+RESTORE_LEASE_SECONDS = 600
+REVERT_WAIT_SECONDS = 2100
 # The stall bound a run that watches a hold scopes to the controller
 # (`v2_controller(stall_bound=...)`): a held drain evacuates nothing, and
 # past Kind's 180 s the stall mark would end the watch inconclusive.
@@ -723,12 +763,244 @@ class StaleState:
             restore.release()
             lease.release()
 
+    def cleanup_switch(self, value: str) -> AbstractContextManager[None]:
+        """The node-side remnant cleanup switch at `value`, for the body."""
+
+        return self.sandbox_manager_env({NODE_CLEANUP_SWITCH_ENV: value})
+
     def eviction_held(self) -> AbstractContextManager[None]:
         """Kind's eviction of idle backed-up copies held off for the body."""
 
         return self.sandbox_manager_env({EVICTION_MIN_IDLE_ENV: EVICTION_HELD_SECONDS})
 
+    def cleanup_switch_standing(self) -> str | None:
+        """The cleanup switch as the bench runs it."""
+
+        return self._control.sandbox_manager_env([NODE_CLEANUP_SWITCH_ENV]).get(NODE_CLEANUP_SWITCH_ENV)
+
+    def failed_restore_remnant(self, resident: Any, *, timeout: float = RESTORE_FAILURE_SECONDS) -> dict[str, Any]:
+        """Leave a failed restore's remnant on the drained worker, driven for
+        real. The resident's disk gets `RESTORE_BALLAST_MIB` of random data,
+        so the rootfs pull of its restore takes seconds; it is suspended
+        until durable and deleted on the drained worker only, so that worker
+        holds nothing of it. With the other worker cordoned, a wake restores
+        it there from the remote copy, and a watch in the node cuts the
+        worker's object-store path the moment the restore's row reaches
+        artifact staging: the pull fails after the row is written, and the
+        node keeps it `restoring` with the failure. The path stays cut: its
+        restore (`uploads`) is the caller's to release. Returns the
+        sandbox's bare id, its control-plane row before the wake and once the
+        restore failed, the path's restore, and the wake's answer."""
+
+        drain = self._drain
+        bare = drain.bare_id(resident.sandbox_id)
+        filled = drain.run_on(
+            resident,
+            f"df -m {RESTORE_BALLAST_DIR}; avail=$(df -m --output=avail {RESTORE_BALLAST_DIR} | tail -1); "
+            f"count=$(( avail - 16 < {RESTORE_BALLAST_MIB} ? avail - 16 : {RESTORE_BALLAST_MIB} )); "
+            f"test $count -ge 32 && dd if=/dev/urandom of={RESTORE_BALLAST} bs=1M count=$count 2>&1 && sync "
+            "&& echo ballast_mib=$count",
+            timeout=180,
+        )
+        self._fixture.record("restore_ballast", {"exit_code": filled.exit_code, "stdout": filled.stdout[-600:]})
+        self._fixture.verify(
+            filled.exit_code == 0,
+            "failed to fill the resident's disk",
+            sandbox_id=bare,
+            stdout=filled.stdout[-600:],
+            stderr=getattr(filled, "stderr", "")[-600:],
+        )
+        resident.suspend()
+        drain.expect_durable(bare, timeout=300)
+        self.forget_on_node(bare)
+        before = self._seed.control_row(bare)
+        self._fixture.record("row_before_failed_restore", before)
+        node = drain.node_name
+        unblock = self._scope.defer(
+            f"unblock object-store on {node}",
+            lambda: self._control.unblock_node_traffic(node, "object-store"),
+            critical=True,
+        )
+        self._control.block_node_traffic_when_restoring(node, "object-store", bare, phase="artifact_staging")
+        answer = resident.lifecycle_answer("wake")
+        self._fixture.record("remnant_wake", {"status": answer.status, "body": answer.body})
+        deadline = time.monotonic() + timeout
+        while True:
+            row = self._seed.node_row(node, bare)
+            watch = self._control.restore_watch(node, bare)
+            if row is not None and row["state"] == "restoring" and (row["failure_reason"] or "").strip():
+                break
+            if time.monotonic() >= deadline:
+                raise InconclusiveSmoke(
+                    f"the restore never failed in artifact staging on {node} (watch {watch}, node row {row}): "
+                    "the failure the remnant needs wasn't produced"
+                )
+            self._fixture.wait(2)
+        self._fixture.record("remnant_node_row", {"row": row, "watch": watch})
+        # On main a restore that failed this way doesn't revert while the
+        # path stays cut: the control plane keeps the row `restoring` on the
+        # worker and its wake retries once each restore lease runs out. So
+        # the path stays cut, its restore handed to the caller, and the row
+        # as it stands now is what the precondition compares with.
+        failed = self._seed.control_row(bare)
+        self._fixture.record("row_after_failed_restore", failed)
+        return {
+            "sandbox_id": bare,
+            "before": before,
+            "failed": failed,
+            "uploads": unblock,
+            "wake": {"status": answer.status, "body": answer.body},
+        }
+
+    def wait_for_revert(self, remnant: dict[str, Any], *, timeout: float = REVERT_WAIT_SECONDS) -> dict[str, Any] | None:
+        """With the path still cut, wait for the control plane to revert the
+        failed restore: its row `suspended` with no restore lease. Records
+        each change of lifecycle and lease, and when it reverted; the row
+        then, which the precondition compares with, or None if it never did
+        within `timeout`."""
+
+        bare = remnant["sandbox_id"]
+        started = time.monotonic()
+        changes: list[dict[str, Any]] = []
+        last: tuple[Any, ...] | None = None
+        while True:
+            row = self._seed.control_row(bare)
+            key = (row["lifecycle"], row["restore_lease_token"], row["restore_lease_expires_at"])
+            if key != last:
+                changes.append({"at": round(time.monotonic() - started, 1), **row})
+                last = key
+            if row["lifecycle"] == "suspended" and not row["restore_lease_token"]:
+                self._fixture.record("failed_restore_revert", {"reverted_after": changes[-1]["at"], "changes": changes})
+                remnant["failed"] = row
+                return row
+            if time.monotonic() - started >= timeout:
+                self._fixture.record("failed_restore_revert", {"reverted_after": None, "changes": changes})
+                return None
+            self._fixture.wait(10)
+
+    def remnant_precondition(
+        self, remnant: Mapping[str, Any], *, placed: bool = True, reverted: bool = False
+    ) -> dict[str, Any]:
+        """The failed restore's shape before the action under test: the
+        node's row `restoring` with its failure, a ready snapshot with a live
+        storage location, and with `placed` (retirement off) the sandbox
+        still placed on the worker with its placement clock unchanged since
+        the restore failed; with `reverted`, the control plane's row reverted
+        to `suspended` with no restore lease.
+        Anything else ends the run inconclusive. What it read."""
+
+        drain = self._drain
+        bare = remnant["sandbox_id"]
+        before = remnant["failed"]
+        row = self._seed.node_row(drain.node_name, bare)
+        now = self._seed.control_row(bare)
+        remote = self.live_copies(bare)
+        seen = {"node_row": row, "control_row": now, "row_after_failure": before, "remote_copies": remote}
+        self._fixture.record("remnant_precondition", seen)
+        problems = []
+        if row is None or row["state"] != "restoring" or not (row["failure_reason"] or "").strip():
+            problems.append("the node's restoring row with its failure is gone")
+        if not remote:
+            problems.append("no ready snapshot with a live storage location")
+        if placed and drain.node_id not in (now["active_node_id"], now["target_node_id"]):
+            problems.append("the sandbox is no longer placed on the worker")
+        if placed and now["placement_changed_at"] != before["placement_changed_at"]:
+            problems.append("its placement clock moved")
+        if reverted and (now["lifecycle"] != "suspended" or now["restore_lease_token"]):
+            problems.append("the control plane hasn't reverted the failed restore (suspended, no restore lease)")
+        if problems:
+            raise InconclusiveSmoke("the failed restore's precondition doesn't hold: " + "; ".join(problems))
+        return seen
+
+    def remnant_shape(self, sandbox_id: str) -> Callable[[], str | None]:
+        """The remnant's shape check: the node's row still `restoring` with
+        its failure."""
+
+        drain = self._drain
+
+        def shape() -> str | None:
+            row = self._seed.node_row(drain.node_name, sandbox_id)
+            if row is not None and row["state"] == "restoring" and (row["failure_reason"] or "").strip():
+                return None
+            return f"node row {row}"
+
+        return shape
+
+    @staticmethod
+    def depends_on_remnant(row: Mapping[str, str | None], node_id: str) -> bool:
+        """Whether the control plane still depends on the node's remnant row.
+        A named placeholder: the control plane's own answer, and its wire
+        shape, aren't decided yet, so until then it is taken to depend on the
+        row throughout, and the row must stay at every read."""
+
+        del row, node_id
+        return True
+
     # --- abandoned-restore retirement -----------------------------------------------
+
+    def retirement(self, enabled: bool) -> AbstractContextManager[None]:
+        """Run the body with abandoned-restore retirement `enabled` on its
+        three readers together, or, off, with them as Kind runs them (unset
+        is off)."""
+
+        return self._reader_setting(
+            "retirement", enabled,
+            self._control.abandoned_restore_retirement, self._control.set_abandoned_restore_retirement,
+        )
+
+    @contextmanager
+    def _reader_setting(
+        self,
+        name: str,
+        enabled: bool,
+        read: Callable[[], dict[str, dict[str, Any]]],
+        write: Callable[[str | None], None],
+    ) -> Iterator[None]:
+        """A boolean env setting several Deployments read: on, set on them
+        together under the public-API mutation Lease beside the controller
+        one `v2_controller` holds, the standing literal put back after, even
+        when the run fails; off, left as it stands."""
+
+        if not enabled:
+            yield
+            return
+        release = self._control.acquire_public_api_mutation()
+        lease = self._scope.defer("release the public API mutation lease", release)
+        standing = read()
+        self._fixture.record(f"standing_{name}", standing)
+        values = {target: reading["deployment"] for target, reading in standing.items()}
+        if len(set(values.values())) != 1:
+            raise InconclusiveSmoke(f"the {name} setting's readers disagree before the run: {values}")
+        restore = self._scope.defer(
+            f"put the standing {name} setting back", lambda: write(next(iter(values.values()))), critical=True
+        )
+        try:
+            write("true")
+            yield
+        finally:
+            restore.release()
+            lease.release()
+
+    def expect_retirement(self, enabled: bool) -> dict[str, dict[str, Any]]:
+        """Each reader's Deployment and running pods agree with `enabled`: on
+        is `true` everywhere, off is unset or `false` everywhere. Readers
+        that disagree end the run inconclusive."""
+
+        return self._expect_reader_setting("retirement", enabled, self._control.abandoned_restore_retirement())
+
+    def _expect_reader_setting(
+        self, name: str, enabled: bool, read: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        self._fixture.record(f"{name}_setting", read)
+        literals = [reading["deployment"] for reading in read.values()] + [
+            value for reading in read.values() for value in reading["pods"].values()
+        ]
+        agree = all(value == "true" for value in literals) if enabled else all(
+            value in (None, "false") for value in literals
+        )
+        if not agree or not all(reading["pods"] for reading in read.values()):
+            raise InconclusiveSmoke(f"the {name} setting's readers don't all run {'on' if enabled else 'off'}: {read}")
+        return read
 
     # --- the node's artifact bookkeeping -------------------------------------------
 
@@ -862,5 +1134,67 @@ class StaleState:
             replacement_state=drain.node_state(bare),
         )
         drain.expect_file(sandbox, path)
+
+
+# The scenarios that hold a failed restore's remnant with the node cleanup
+# off, and the abandoned-restore retirement setting each runs with: the one
+# place the setting is parametrized (`held_failed_restore_remnant`).
+HELD_REMNANT_RETIREMENT: dict[str, bool] = {
+    "native.v2_drain_holds_a_failed_restore_remnant": False,
+    "native.v2_drain_holds_a_failed_restore_remnant_with_retirement": True,
+}
+HELD_REMNANT_PATH = "/tmp/space-smoke-v2-remnant-held.txt"
+
+
+def held_failed_restore_remnant(test: CommandSandboxFixture, scenario_id: str) -> None:
+    """The body of each `HELD_REMNANT_RETIREMENT` scenario: with the
+    remnant cleanup switch off and retirement as the table says, a worker
+    under a fake instance keeps a failed restore's row `restoring` (driven,
+    `failed_restore_remnant`). A v2 drain holds it, reporting the remnant
+    pending, across several ticks and two `:terminate`s; `:undrain` cancels
+    it, and a wake reads the sandbox's file back. The control plane must
+    have reverted the failed restore (`suspended`, no restore lease) with
+    the path still cut before the drain starts, and with retirement off the
+    sandbox must still be placed on the worker, its placement clock
+    unchanged; else the run is inconclusive."""
+
+    retirement = HELD_REMNANT_RETIREMENT[scenario_id]
+    stale = test.drain_v2_stale
+    drain = stale.drain
+
+    with drain.v2_controller(aws=True, stall_bound=HOLD_STALL_BOUND_SECONDS), stale.retirement(retirement):
+        with test.phase("the cleanup switch is off, its default, and retirement as the scenario says"):
+            standing = stale.cleanup_switch_standing()
+            test.record("cleanup_switch", {NODE_CLEANUP_SWITCH_ENV: standing})
+            test.verify(standing in (None, "false"), "the node-side remnant cleanup switch is on", standing=standing)
+            stale.expect_retirement(retirement)
+
+        with test.phase("a failed restore's remnant on a worker under a fake instance"):
+            drain.pin_to_resident_worker(away_from_fixture=True)
+            drain.give_fake_instance()
+            resident = drain.create_resident()
+            drain.write_file(resident, HELD_REMNANT_PATH)
+            test.sandbox.suspend()
+            remnant = stale.failed_restore_remnant(resident)
+            sandbox_id = remnant["sandbox_id"]
+
+        with test.phase("the drain holds the worker with the remnant pending"):
+            if stale.wait_for_revert(remnant) is None:
+                raise InconclusiveSmoke(
+                    "the control plane never reverted the failed restore with the path cut "
+                    "(failed_restore_revert): the shape this run needs wasn't produced"
+                )
+            stale.remnant_precondition(remnant, placed=not retirement, reverted=True)
+            drain.drain()
+            drain.wait_for_reported()
+            stale.expect_holds(sandbox_id, artifact_id=None, listed="pending", shape=stale.remnant_shape(sandbox_id))
+
+        with test.phase("undrain cancels the drain; the path back, a wake reads the sandbox's file back"):
+            drain.undrain_and_expect_cancelled()
+            drain.release_other_worker()
+            remnant["uploads"].release()
+            resident.wake()
+            drain.expect_file(resident, HELD_REMNANT_PATH)
+            test.sandbox.wake()
 
 
