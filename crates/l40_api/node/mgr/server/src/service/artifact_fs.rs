@@ -144,7 +144,7 @@ impl From<atomic_file::AtomicWriteError<Status>> for AtomicWriteError {
     fn from(failure: atomic_file::AtomicWriteError<Status>) -> Self {
         use atomic_file::AtomicWriteError as Failed;
         match failure {
-            Failed::InvalidPrefix => Self::NotReplaced(error(
+            Failed::InvalidTemporaryName => Self::NotReplaced(error(
                 "refused a temporary file prefix containing '/' or NUL",
             )),
             Failed::InvalidName => Self::NotReplaced(error(
