@@ -6,16 +6,16 @@ use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
-use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db_with_max_connections, };
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
+use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::items::candidates::*;
@@ -41,29 +41,50 @@ const MAX_TARGET_ROWS: f64 = 400.0;
 const MAX_BOUNDED_GROWTH: f64 = 2.2;
 
 type Pair = (CampaignId, Uuid);
-type SbxCfg = (NodeId, NodeId, usize, u8, u8, bool);
-struct Case(&'static str, String, String, f64, Option<f64>, f64);
+type SbxCfg = (NodeId, NodeId, u8, u8, u8, bool);
+struct Case(&'static str, usize, String, String, f64, Option<f64>, f64);
 struct Measured(&'static str, &'static str, f64, f64, String);
 struct Cursors(CampaignId, Uuid, Uuid, Uuid, Uuid, Uuid, Vec<Uuid>);
-struct Fixture(String, Pair, Pair, Cursors, Cursors);
-struct Row<'a>(
-    Uuid,
-    &'static str,
-    &'a str,
-    &'static str,
-    Option<&'static str>,
-);
+struct Fixture(String, (NodeId, NodeId), Pair, Pair, Cursors, Cursors);
+struct Row(Uuid, &'static str, i16, &'static str, Option<&'static str>);
+
+const fn uid(group: u8, band: u8, seq: usize) -> Uuid {
+    let hi = 0x0194_0010_0000_7000_8000_0000_0000_0000;
+    Uuid::from_u128(hi | ((group as u128) << 40) | ((band as u128) << 32) | (seq as u128))
+}
 
 fn env(byte: u8) -> EnvironmentReference {
     EnvironmentReference::new(Digest::sha256([byte; 32]))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn campaign_candidate_and_target_reads_stay_bounded_across_scale() -> TestResult {
-    let (small, large) = tokio::try_join!(measure(ITEMS), measure(ITEMS * SCALE))?;
-    let (Some(small), Some(large)) = (small, large) else {
+    let Some(test_db) = try_pg_test_db_with_max_connections(4).await? else {
         return Ok(());
     };
+    let pool = &test_db.pool;
+    let fx = seed(pool).await?;
+    let mut c0 = pool.acquire().await?.detach();
+    let mut c1 = pool.acquire().await?.detach();
+    let mut cg = pool.acquire().await?.detach();
+    let preps = prep_sql(&cases(&fx, ITEMS / 4));
+    let (pc, pg) = (
+        format!("SET plan_cache_mode = {};\n{preps}", PLAN_CACHE_MODES[0]),
+        format!("SET plan_cache_mode = {};\n{preps}", PLAN_CACHE_MODES[1]),
+    );
+    tokio::try_join!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&pc))).execute(&mut c0),
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&pc))).execute(&mut c1),
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&pg))).execute(&mut cg),
+    )?;
+    let small = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, ITEMS, false).await?;
+    grow(pool, &fx).await?;
+    let re_pg = format!("DEALLOCATE ALL;\n{pg}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&re_pg)))
+        .execute(&mut cg)
+        .await?;
+    let large = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, ITEMS * SCALE, true).await?;
+    tokio::try_join!(c0.close(), c1.close(), cg.close())?;
     for (Measured(lbl, mode, mg, sb, _), Measured(_, _, _, lb, out)) in small.iter().zip(&large) {
         let g = lb / sb.max(1.0);
         assert!(g <= *mg, "{lbl} ({mode}): {g:.2}x>{mg:.2}x:{out}");
@@ -71,16 +92,18 @@ async fn campaign_candidate_and_target_reads_stay_bounded_across_scale() -> Test
     Ok(())
 }
 
-async fn measure(n_items: usize) -> TestResult<Option<Vec<Measured>>> {
-    let Some(test_db) = try_pg_test_db().await? else {
-        return Ok(None);
-    };
-    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
-    let fx = seed(pool, n_items).await?;
-    sqlx::query(sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items, sandboxes, sandbox_observed_states, node_status_snapshots, snapshots")).execute(pool).await?;
+async fn measure(
+    pool: &PgPool,
+    (c0, c1, cg): (&mut PgConnection, &mut PgConnection, &mut PgConnection),
+    fx: &Fixture,
+    n_items: usize,
+    verify_leases: bool,
+) -> TestResult<Vec<Measured>> {
+    let db = Db::from(pool.clone());
+    sqlx::query(sql!("VACUUM (ANALYZE) runtime_upgrade_campaigns, runtime_upgrade_items, sandboxes, sandbox_observed_states, node_status_snapshots")).execute(pool).await?;
 
     let (k8s, pl) = (SubstrateKind::Kubernetes, PAGE_LIMIT as usize);
-    let Cursors(rid, r_wrap, r_rej, _, r_st_tgt, r_sp_tgt, ref r_sp_ids) = fx.3;
+    let Cursors(rid, r_wrap, r_rej, _, r_st_tgt, r_sp_tgt, ref r_sp_ids) = fx.4;
     let s0 = stopped_pending_target_sandboxes(pool, rid, k8s, &[], None, PAGE_LIMIT).await?;
     let s0_ok = s0.gate_open && s0.items.is_empty();
     assert_eq!((s0_ok, s0.probed, s0.last_probed), (true, pl, Some(r_rej)));
@@ -94,32 +117,63 @@ async fn measure(n_items: usize) -> TestResult<Option<Vec<Measured>>> {
         started_pending_target_sandboxes(pool, rid, k8s, &[], Some(r_st_tgt), PAGE_LIMIT).await?;
     assert!(t0.gate_open && t0.items.is_empty() && tt.items.len() == pl);
 
-    let all = cases(&fx, n_items - (n_items * 3) / 4);
-    let mut out = Vec::with_capacity(all.len() * PLAN_CACHE_MODES.len());
-    for Case(lbl, prep, exec, max_r, max_rep, max_g) in all {
-        for mode in PLAN_CACHE_MODES {
-            let p = explain_prepared(pool, &prep, &exec, mode).await?;
-            let (rows, rep, tree) = (p.rows_handled(), p.repeated_rows_handled(), p.outline());
-            let ok = rows > 0.0 && rows <= max_r && max_rep.is_none_or(|mr| rep <= mr);
-            assert!(ok, "{lbl} ({mode}): rows={rows}/{max_r} rep={rep}:{tree}");
-            out.push(Measured(lbl, mode, max_g, p.blocks_touched(), tree));
-        }
+    let all = cases(fx, n_items - (n_items * 3) / 4);
+    let mid = all.len() / 2;
+    let (mut out, hi, gn) = tokio::try_join!(
+        explain_slice(c0, PLAN_CACHE_MODES[0], &all[..mid]),
+        explain_slice(c1, PLAN_CACHE_MODES[0], &all[mid..]),
+        explain_slice(cg, PLAN_CACHE_MODES[1], &all),
+    )?;
+    out.extend(hi);
+    out.extend(gn);
+    if !verify_leases {
+        return Ok(out);
     }
 
-    for (cid, start) in [fx.1, (rid, r_wrap)] {
+    for (cid, start) in [fx.2, (rid, r_wrap)] {
         let mut c = Some(start);
         let after = lease_items_after(&db, cid, &mut c, LEASE, PAGE_LIMIT).await?;
         assert_eq!(after.len(), pl);
     }
-    for sbx in [&fx.3, &fx.4] {
+    for sbx in [&fx.4, &fx.5] {
         let mut cur = Some(sbx.2);
         let got = lease_items_after(&db, sbx.0, &mut cur, LEASE, PAGE_LIMIT).await?;
         assert!(got.is_empty() && cur == Some(sbx.3));
     }
-    for cid in [fx.2.0, fx.4.0] {
+    for cid in [fx.3.0, fx.5.0] {
         assert_eq!(lease_items(&db, cid, LEASE, PAGE_LIMIT).await?.len(), 1);
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+async fn explain_slice(
+    conn: &mut PgConnection,
+    mode: &'static str,
+    slice: &[Case],
+) -> TestResult<Vec<Measured>> {
+    let mut out = Vec::with_capacity(slice.len());
+    for Case(lbl, _, _, exec, max_r, max_rep, max_g) in slice {
+        let q = sqlx::AssertSqlSafe(sql!(exec.as_str()));
+        let mut raw: serde_json::Value = sqlx::query_scalar(q).fetch_one(&mut *conn).await?;
+        let p: PlanNode = serde_json::from_value(raw[0]["Plan"].take())?;
+        let (rows, rep, tree) = (p.rows_handled(), p.repeated_rows_handled(), p.outline());
+        let ok = rows > 0.0 && rows <= *max_r && max_rep.is_none_or(|mr| rep <= mr);
+        assert!(ok, "{lbl} ({mode}): rows={rows}/{max_r} rep={rep}:{tree}");
+        out.push(Measured(lbl, mode, *max_g, p.blocks_touched(), tree));
+    }
+    Ok(out)
+}
+
+fn prep_sql(all: &[Case]) -> String {
+    let (mut seen, mut sql_s) = (0u32, String::new());
+    for Case(_, pid, pr, ..) in all {
+        if seen & (1 << pid) == 0 {
+            seen |= 1 << pid;
+            sql_s.push_str(pr);
+            sql_s.push_str(";\n");
+        }
+    }
+    sql_s
 }
 
 fn join_csv(parts: &[&str]) -> String {
@@ -129,7 +183,7 @@ fn join_csv(parts: &[&str]) -> String {
 
 fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
     let lim = i64::from(PAGE_LIMIT);
-    let ((rt_id, rt_c), (ct_id, ct_c), rs, cs) = (fx.1, fx.2, &fx.3, &fx.4);
+    let ((rt_id, rt_c), (ct_id, ct_c), rs, cs) = (fx.2, fx.3, &fx.4, &fx.5);
     let (p, inf) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
     let (u_p, h_p) = (UNSTARTED_PREFIX, STARTED_HOLD_PREFIX);
     let bt = "text, text, text, text, text, text[], text, text, text[]";
@@ -213,27 +267,30 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
     specs
         .into_iter()
         .map(|(lbl, fi, cur)| {
+            let pid = fi.min(4) * 2 + usize::from(cur.is_some());
             let (ht, tt_s, f_sql, a_sql) = sql_f[fi];
             let (ha, ta, can, mr) = arg_f[fi];
             let c_s = cur.map(|c| format!("'{c}'")).unwrap_or_default();
             let (u_t, body) = cur.map_or(("", f_sql), |_| ("uuid", a_sql));
             let (types, args) = (join_csv(&[ht, u_t, tt_s]), join_csv(&[ha, &c_s, ta]));
             let mg = [MAX_BOUNDED_GROWTH, MAX_CANARY_GROWTH][usize::from(can)];
-            let pr = format!("PREPARE p_ut({types}) AS {body}");
-            let ex = format!("EXECUTE p_ut({args})");
-            Case(lbl, pr, ex, mr, can.then_some(MAX_CANARY_REP), mg)
+            let pr = format!("PREPARE p_{pid}({types}) AS {body}");
+            let ex = format!(
+                "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) EXECUTE p_{pid}({args})"
+            );
+            Case(lbl, pid, pr, ex, mr, can.then_some(MAX_CANARY_REP), mg)
         })
         .collect()
 }
 
-async fn mk_cmp(p: &PgPool, ft: (u8, u8), k: K, ph: Ph) -> TestResult<CampaignId> {
+async fn mk_cmp(e: impl Executor<'_>, ft: (u8, u8), k: K, ph: Ph) -> TestResult<CampaignId> {
     let mut s = CampaignSeed::default();
     (s.from, s.to, s.kind, s.phase, s.per_node, s.per_cluster) =
         (env(ft.0), env(ft.1), k, ph, 32, 32);
-    Ok(insert_campaign(p, s).await?)
+    Ok(insert_campaign(e, s).await?)
 }
 
-async fn seed(pool: &PgPool, total: usize) -> TestResult<Fixture> {
+async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     let (w, u) = (NodeId::new(), NodeId::new());
     for (n, reachable) in [(w, true), (u, false)] {
         insert_ready_worker_node(pool, n).await?;
@@ -243,68 +300,124 @@ async fn seed(pool: &PgPool, total: usize) -> TestResult<Fixture> {
         };
         upsert_snapshot(pool, n, s).await?;
     }
-    let rt = mk_cmp(pool, (1, 2), Tpl, Rolling).await?;
-    let ct = mk_cmp(pool, (3, 4), Tpl, Canary).await?;
-    let rs = mk_cmp(pool, (1, 2), Fr, Rolling).await?;
-    let cs = mk_cmp(pool, (5, 2), Fr, Canary).await?;
-    let r_tpl = seed_tpl(pool, rt, total, "done").await?;
-    let c_tpl = seed_tpl(pool, ct, total, "skipped").await?;
-    let r_sbx = seed_sbx(pool, rs, (w, u, total, 1, 2, true)).await?;
-    let c_sbx = seed_sbx(pool, cs, (w, u, total, 5, 2, false)).await?;
-    let ts = env(2).to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = 'replica'"))
+        .execute(&mut *tx)
+        .await?;
+    let rt = mk_cmp(&mut *tx, (1, 2), Tpl, Rolling).await?;
+    let ct = mk_cmp(&mut *tx, (3, 4), Tpl, Canary).await?;
+    let rs = mk_cmp(&mut *tx, (1, 2), Fr, Rolling).await?;
+    let cs = mk_cmp(&mut *tx, (5, 2), Fr, Canary).await?;
+    let r_tpl = seed_tpl(&mut tx, rt, 1, "done").await?;
+    let c_tpl = seed_tpl(&mut tx, ct, 2, "skipped").await?;
+    let r_sbx = seed_sbx(&mut tx, rs, (w, u, 3, 1, 2, true)).await?;
+    let c_sbx = seed_sbx(&mut tx, cs, (w, u, 4, 5, 2, false)).await?;
+    let wu = w.as_uuid();
     for idx in 0..OTHER_CAMPAIGNS {
-        let c = mk_cmp(pool, (10 + idx, 30 + idx), Fr, Completed).await?;
-        let mut b: Vec<Uuid> = (0..ITEMS).map(|_| Uuid::now_v7()).collect();
-        b.sort_unstable();
-        ins(pool, c.0, &b, |_| {
-            Row(w.as_uuid(), "started", &ts, "done", None)
+        let c = mk_cmp(&mut *tx, (10 + idx, 30 + idx), Fr, Completed).await?;
+        let b: Vec<Uuid> = (0..ITEMS).map(|s| uid(10 + idx, 0, s)).collect();
+        ins(&mut tx, c.0, &b, |_| Row(wu, "started", 2, "done", None)).await?;
+    }
+    tx.commit().await?;
+    Ok(Fixture(
+        env(2).to_string(),
+        (w, u),
+        r_tpl,
+        c_tpl,
+        r_sbx,
+        c_sbx,
+    ))
+}
+
+async fn grow(pool: &PgPool, fx: &Fixture) -> TestResult {
+    let (done0, delta) = ((ITEMS * 3) / 4, ITEMS * (SCALE - 1));
+    let (add_d, add_p, wu) = ((delta * 3) / 4, delta - (delta * 3) / 4, fx.1.0.as_uuid());
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = 'replica'"))
+        .execute(&mut *tx)
+        .await?;
+    for (cid, g, h) in [(fx.2.0, 1u8, "done"), (fx.3.0, 2u8, "skipped")] {
+        let mut ids: Vec<_> = (0..add_d).map(|s| uid(g, 0, done0 + s)).collect();
+        ids.extend((0..add_p).map(|s| uid(g, 2, s)));
+        ins_tpl(&mut tx, cid, &ids, add_d, h).await?;
+    }
+    for (cid, g, fb, ok) in [(fx.4.0, 3u8, 1i16, true), (fx.5.0, 4u8, 5i16, false)] {
+        let mut ids: Vec<_> = (0..add_d).map(|s| uid(g, 0, done0 + s)).collect();
+        ids.extend((0..add_p).map(|s| uid(g, 2, s)));
+        let (d_ph, d_er) = if ok {
+            ("done", None)
+        } else {
+            ("skipped", Some("already on target"))
+        };
+        ins(&mut tx, cid.0, &ids, |i| {
+            if i < add_d {
+                Row(wu, "started", 2, d_ph, d_er)
+            } else {
+                Row(wu, "started", fb, "pending", None)
+            }
         })
         .await?;
     }
-    Ok(Fixture(ts, r_tpl, c_tpl, r_sbx, c_sbx))
+    tx.commit().await?;
+    Ok(())
 }
 
-async fn seed_tpl(p: &PgPool, id: CampaignId, n: usize, h: &str) -> TestResult<Pair> {
-    let (mut ids, d) = (
-        (0..n).map(|_| Uuid::now_v7()).collect::<Vec<_>>(),
-        (n * 3) / 4,
-    );
-    ids.sort_unstable();
-    let ph: Vec<_> = (0..n).map(|i| if i < d { h } else { "pending" }).collect();
+fn band_ids(g: u8) -> (Vec<Uuid>, usize, usize) {
+    let (done, pl) = ((ITEMS * 3) / 4, PAGE_LIMIT as usize);
+    let (b1, b3) = (3 * pl, ITEMS - done - 3 * pl);
+    let mut ids: Vec<_> = (0..done).map(|s| uid(g, 0, s)).collect();
+    ids.extend((0..b1).map(|s| uid(g, 1, s)));
+    ids.extend((0..b3).map(|s| uid(g, 3, s)));
+    (ids, done, ITEMS - done)
+}
+
+async fn seed_tpl(c: &mut PgConnection, id: CampaignId, g: u8, h: &str) -> TestResult<Pair> {
+    let (ids, done, _) = band_ids(g);
+    ins_tpl(c, id, &ids, done, h).await?;
+    Ok((id, ids[ITEMS - 3]))
+}
+
+async fn ins_tpl(
+    c: &mut PgConnection,
+    id: CampaignId,
+    ids: &[Uuid],
+    d: usize,
+    h: &str,
+) -> TestResult {
+    let ph: Vec<_> = (0..ids.len())
+        .map(|i| if i < d { h } else { "pending" })
+        .collect();
     sqlx::query(sql!(
         "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
          SELECT $1, $2, u.s_id, u.phase, CASE WHEN u.phase = 'pending' THEN 0 ELSE 1 END,
                 CASE WHEN u.phase = 'skipped' THEN 'already on target' ELSE NULL END
          FROM UNNEST($3::uuid[], $4::text[]) AS u(s_id, phase)"
     ))
-    .bind(id).bind(SubjectKind::TemplateRelease.as_str()).bind(&ids).bind(&ph).execute(p).await?;
-    Ok((id, ids[n - 3]))
+    .bind(id).bind(SubjectKind::TemplateRelease.as_str()).bind(ids).bind(&ph).execute(c).await?;
+    Ok(())
 }
 
-async fn seed_sbx(p: &PgPool, id: CampaignId, cfg: SbxCfg) -> TestResult<Cursors> {
-    let (w, u, n, fb, tb, tail_on) = cfg;
-    let (done, pl) = ((n * 3) / 4, PAGE_LIMIT as usize);
-    let pend_n = n - done;
-    let tail = if tail_on { (2 * pl).min(pend_n) } else { 0 };
+async fn seed_sbx(c: &mut PgConnection, id: CampaignId, cfg: SbxCfg) -> TestResult<Cursors> {
+    let (w, u, g, fb, tb, tail_on) = cfg;
+    let (ids, done, pend_n) = band_ids(g);
+    let pl = PAGE_LIMIT as usize;
+    let tail = if tail_on { 2 * pl } else { 0 };
     let stop_n = tail / 2;
-    let (fs, ts) = (env(fb).to_string(), env(tb).to_string());
     let d_ph = if tail_on { "done" } else { "skipped" };
     let d_er = (!tail_on).then_some("already on target");
-    let mut ids: Vec<Uuid> = (0..n).map(|_| Uuid::now_v7()).collect();
-    ids.sort_unstable();
-    let (wu, uu) = (w.as_uuid(), u.as_uuid());
-    ins(p, id.0, &ids, |idx| {
+    let (wu, uu, fb, tb) = (w.as_uuid(), u.as_uuid(), i16::from(fb), i16::from(tb));
+    ins(c, id.0, &ids, |idx| {
         let pi = idx.saturating_sub(done);
         if idx < done {
-            Row(wu, "started", &ts, d_ph, d_er)
+            Row(wu, "started", tb, d_ph, d_er)
         } else if tail_on && pi >= pend_n - stop_n {
-            Row(wu, "stopped", &ts, "pending", None)
+            Row(wu, "stopped", tb, "pending", None)
         } else if tail_on && pi >= pend_n - tail {
-            Row(wu, "started", &ts, "pending", Some("run started"))
-        } else if pi >= pl && pi < (3 * pl).min(pend_n) {
-            Row(uu, "started", &fs, "pending", None)
+            Row(wu, "started", tb, "pending", Some("run started"))
+        } else if pi >= pl && pi < 3 * pl {
+            Row(uu, "started", fb, "pending", None)
         } else {
-            Row(wu, "started", &fs, "pending", None)
+            Row(wu, "started", fb, "pending", None)
         }
     })
     .await?;
@@ -316,7 +429,12 @@ async fn seed_sbx(p: &PgPool, id: CampaignId, cfg: SbxCfg) -> TestResult<Cursors
     Ok(Cursors(id, wrap, c1, c2, st, sp, sp_ids))
 }
 
-async fn ins<'a>(p: &PgPool, c: Uuid, ids: &[Uuid], f: impl Fn(usize) -> Row<'a>) -> TestResult {
+async fn ins(
+    c: &mut PgConnection,
+    cid: Uuid,
+    ids: &[Uuid],
+    f: impl Fn(usize) -> Row,
+) -> TestResult {
     let (mut nds, mut lcs, mut evs, mut phs, mut ers) = (vec![], vec![], vec![], vec![], vec![]);
     for i in 0..ids.len() {
         let Row(nd, lc, ev, ph, er) = f(i);
@@ -326,20 +444,25 @@ async fn ins<'a>(p: &PgPool, c: Uuid, ids: &[Uuid], f: impl Fn(usize) -> Row<'a>
         phs.push(ph);
         ers.push(er);
     }
+    let ej = |b| format!(r#"{{"environment":"{}"}}"#, env(b));
     sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, network_policy_generation)
-         SELECT u.s_id, $2, $3, $4, u.lc, 'on_node', u.n_id, 1 FROM UNNEST($1::uuid[], $5::uuid[], $6::text[]) AS u(s_id, n_id, lc)"
+        "WITH env_lut AS (SELECT $7::jsonb AS e1, $8::jsonb AS e2, $9::jsonb AS e5),
+         sb AS (
+             INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, network_policy_generation)
+             SELECT u.s_id, $2, $3, $4, u.lc, 'on_node', u.n_id, 1 FROM UNNEST($1::uuid[], $5::uuid[], $6::text[]) AS u(s_id, n_id, lc)
+         ),
+         sos AS (
+             INSERT INTO sandbox_observed_states (sandbox_id, node_id, runtime, runtime_version, execution_metadata)
+             SELECT u.s_id, u.n_id, 'firecracker', '1.15.1', CASE u.ev WHEN 1 THEN env_lut.e1 WHEN 2 THEN env_lut.e2 ELSE env_lut.e5 END
+             FROM env_lut, UNNEST($1::uuid[], $5::uuid[], $10::smallint[]) AS u(s_id, n_id, ev)
+         )
+         INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
+         SELECT $11, $12, u.s_id, u.ph, CASE WHEN u.ph <> 'pending' OR u.er IS NOT NULL THEN 1 ELSE 0 END, u.er
+         FROM UNNEST($1::uuid[], $13::text[], $14::text[]) AS u(s_id, ph, er)"
     ))
-    .bind(ids).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(SubstrateKind::Kubernetes).bind(&nds).bind(&lcs).execute(p).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, runtime, runtime_version, execution_metadata)
-         SELECT u.s_id, u.n_id, 'firecracker', '1.15.1', jsonb_build_object('environment', u.env) FROM UNNEST($1::uuid[], $2::uuid[], $3::text[]) AS u(s_id, n_id, env)"
-    ))
-    .bind(ids).bind(&nds).bind(&evs).execute(p).await?;
-    sqlx::query(sql!(
-        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
-         SELECT $1, $2, u.s_id, u.ph, CASE WHEN u.ph <> 'pending' OR u.er IS NOT NULL THEN 1 ELSE 0 END, u.er FROM UNNEST($3::uuid[], $4::text[], $5::text[]) AS u(s_id, ph, er)"
-    ))
-    .bind(c).bind(SubjectKind::Sandbox.as_str()).bind(ids).bind(&phs).bind(&ers).execute(p).await?;
+    .bind(ids).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(SubstrateKind::Kubernetes)
+    .bind(&nds).bind(&lcs).bind(ej(1)).bind(ej(2)).bind(ej(5)).bind(&evs)
+    .bind(cid).bind(SubjectKind::Sandbox.as_str()).bind(&phs).bind(&ers)
+    .execute(c).await?;
     Ok(())
 }
