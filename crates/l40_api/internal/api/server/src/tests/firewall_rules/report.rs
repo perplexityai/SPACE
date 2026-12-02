@@ -237,17 +237,34 @@ fn gate() -> (
 }
 
 /// One enrolled worker whose node-ctl may fetch and report, issued an
-/// assignment by a rolling rollout that still leases it.
-struct Reporter {
+/// assignment by a rolling rollout that still leases it, or, as
+/// [`enrolled`] returns it, not yet issued one.
+struct Reporter<I = Issued> {
     harness: ReviewedClusterApi,
     token: String,
     node: NodeId,
-    issued: Issued,
+    issued: I,
     pool: sqlx::PgPool,
     _db: TestDb,
 }
 
-async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
+impl Reporter<()> {
+    /// Issue the worker its first assignment from a new rolling rollout.
+    async fn issue(self) -> TestResult<Reporter> {
+        let issued = issue(&self.pool, &[self.node]).await?.remove(0);
+        Ok(Reporter {
+            harness: self.harness,
+            token: self.token,
+            node: self.node,
+            issued,
+            pool: self.pool,
+            _db: self._db,
+        })
+    }
+}
+
+/// An enrolled worker that no rollout has assigned yet.
+async fn enrolled(max_connections: u32) -> TestResult<Option<Reporter<()>>> {
     let Some(ClusterFixture { mut service, db }) =
         cluster_fixture_with_max_connections(max_connections).await?
     else {
@@ -256,7 +273,6 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
     let pool = db.pool.clone();
     let node = register(&pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
     upsert_snapshot(&pool, node, SnapshotSeed::default()).await?;
-    let mut issued = issue(&pool, &[node]).await?;
     service.firewall_enrollment = Enrollment::Fixture(vec![node]);
     let token = projected_token("node-ctl-a");
     let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
@@ -264,10 +280,17 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
         harness: serve_granting(service, reviews, true, true).await?,
         token,
         node,
-        issued: issued.remove(0),
+        issued: (),
         pool,
         _db: db,
     }))
+}
+
+async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
+    match enrolled(max_connections).await? {
+        Some(enrolled) => Ok(Some(enrolled.issue().await?)),
+        None => Ok(None),
+    }
 }
 
 /// The stack end to end: the opener's round, fetched through Fetch, answered
@@ -489,17 +512,33 @@ async fn answers_for_another_assignment_than_the_round_write_nothing() -> TestRe
     Ok(())
 }
 
-/// Expired, wrong-epoch and unasked reports, and a late answer to a round
-/// once the opener asked a newer one, change nothing and create no row; a
-/// round just inside the limit is accepted. Catches a missing epoch or
-/// freshness check, freshness measured from `updated_at` or by another limit
-/// than the opener's, a write keyed by the node or the generation rather than
-/// the pending round, and a report that creates the observation row.
+/// Expired, wrong-epoch and unasked reports, unasked both before and after
+/// the worker's first assignment, and a late answer to a round once the
+/// opener asked a newer one, change nothing and create no row; a round just
+/// inside the limit is accepted. Catches a missing epoch or freshness check,
+/// freshness measured from `updated_at` or by another limit than the
+/// opener's, a write keyed by the node or the generation rather than the
+/// pending round, a report that creates the observation row, and a missing
+/// assignment judged before the missing round.
 #[tokio::test(flavor = "current_thread")]
 async fn reports_outside_the_pending_round_write_nothing() -> TestResult {
-    let Some(mut r) = reporter(2).await? else {
+    let Some(mut unassigned) = enrolled(2).await? else {
         return Ok(());
     };
+    let (pool, client) = (&unassigned.pool, &mut unassigned.harness.client);
+    let revision = insert_revision(pool, SSH).await?;
+    let mut conn = pool.acquire().await?;
+    let instructions = fetch_instructions(&mut *conn, unassigned.node).await?;
+    drop(conn);
+    assert_eq!(instructions.assignment, None);
+    let unasked = answer(unassigned.node, 1, (1, revision), 1);
+    assert_eq!(
+        report(client, &unassigned.token, unasked).await?,
+        Ok(Outcome::NotPending)
+    );
+    assert_eq!(row(pool, unassigned.node).await?, None);
+
+    let mut r = unassigned.issue().await?;
     let (pool, client) = (&r.pool, &mut r.harness.client);
     let current = r.issued.assigned;
     let unasked = answer(r.node, 1, current, 1);
