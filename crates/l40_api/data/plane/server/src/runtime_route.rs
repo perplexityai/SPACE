@@ -8,11 +8,11 @@ use pplx_space_api_route::{
     RouteIdentityRemediation, route_identity_dimension_from_status,
     route_identity_remediation_from_status,
 };
-use pplx_space_common_grpc::SandboxServiceRouteNotReady;
 use pplx_space_node_api_client::proto::{
     SandboxServiceRouteCredentialKind, SandboxServiceRouteCredentialProof, SandboxServiceRouteKind,
     SandboxServiceRouteTransport, UnstableResolveSandboxServiceRouteRequest,
 };
+use pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady;
 use tonic::{Request, transport::Channel};
 
 use super::*;

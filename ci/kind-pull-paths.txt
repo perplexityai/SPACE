@@ -130,6 +130,8 @@ crates/l40_api/spaced/CLAUDE.md
 crates/l50_app/spaced/**
 crates/tools/spaced/**
 crates/l10_foundation/common/grpc/transport/**
+# spaced-host marks the guest process errors it relays with these status markers.
+crates/l20_domain/rpc/status/protocol/**
 
 # Test-only Rust files. Kind runs release images, which code compiled only
 # for tests cannot reach. `**/` matches zero or more directories, so each

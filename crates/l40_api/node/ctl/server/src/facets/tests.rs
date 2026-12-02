@@ -561,7 +561,7 @@ fn terminal_bridge_error() -> SandboxPortExposureApplyError {
     // sbx-manager marks the guest-unreachable precondition terminal; the
     // marker (not the bare code) is what completes the ref.
     SandboxPortExposureApplyError::Bridge(OpenLoopbackBridgeError::Rpc(
-        pplx_space_common_grpc::mark_desired_state_apply_terminal(
+        pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
             tonic::Status::failed_precondition(
                 "sandbox is failed; the guest is not reachable for loopback bridge operations",
             ),
@@ -879,7 +879,7 @@ fn local_desired_state_apply_classifies_terminal_codes() {
     assert!(
         LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -924,7 +924,7 @@ fn terminal_local_desired_state_apply_completes_ref() {
     handle_local_desired_state_apply(
         Err(LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),

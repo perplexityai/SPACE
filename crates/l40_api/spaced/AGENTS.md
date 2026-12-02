@@ -14,7 +14,7 @@ the supported-guest floor. The guest-compatibility section of
   templates and dormant snapshots.
 - A feature that needs a newer guest answers older ones with
   `guest_capability_unsupported_status` (`crates/l10_foundation/guest/capability`,
-  re-exported by `pplx_space_common_grpc`).
+  imported from `pplx_space_guest_capability`).
 - Host fallbacks to legacy guest RPCs fall back only on `Unimplemented`; a
   transport failure never switches protocol or repeats a started stream
   (`crates/l40_api/spaced/host/server/src/compat.rs`). Mark each legacy path with

@@ -1012,7 +1012,7 @@ async fn only_a_guest_missing_path_carries_the_path_detail() {
         (code, serde_json::from_slice(&body).unwrap())
     }
     let missing_path = || {
-        pplx_space_common_grpc::mark_guest_path_not_found(tonic::Status::not_found(
+        pplx_space_rpc_status_protocol::mark_guest_path_not_found(tonic::Status::not_found(
             "No such file or directory (os error 2)",
         ))
     };
@@ -1123,7 +1123,7 @@ mod write_creating_parents {
     use super::*;
 
     fn missing_path() -> ControllerError {
-        ControllerError::from(pplx_space_common_grpc::mark_guest_path_not_found(
+        ControllerError::from(pplx_space_rpc_status_protocol::mark_guest_path_not_found(
             tonic::Status::not_found("No such file or directory (os error 2)"),
         ))
     }

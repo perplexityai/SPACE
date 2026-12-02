@@ -29,7 +29,6 @@ use pplx_space_api_route::{
     ed25519::SpaceApiRouteEd25519Claims, ed25519::SpaceApiRouteEd25519Token,
     ed25519::decode_unverified_space_api_route_ed25519_claims,
 };
-use pplx_space_common_grpc::SandboxServiceRouteNotReady;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, TestDb, insert_ready_worker_node,
     try_pg_test_db_with_max_connections,
@@ -40,6 +39,7 @@ use pplx_space_node_api_sim::SimWorkerHarness;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_registration_store::tombstone::record_admin_terminate_tombstone;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady;
 use pplx_space_sandbox_model::{EcwCredentialEpoch, ExecutionGeneration, SandboxId};
 use pplx_space_sql_locator::sql;
 use sha2::{Digest, Sha256};

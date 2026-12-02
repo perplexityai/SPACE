@@ -27,7 +27,7 @@ pub(super) fn is_missing_guest_process(error: &StreamBridgeError) -> bool {
         error,
         StreamBridgeError::BackendStatus(status)
             if status.code() == tonic::Code::NotFound
-                && pplx_space_common_grpc::is_terminal_guest_process_error(status)
+                && pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
     )
 }
 
@@ -115,7 +115,7 @@ pub(super) fn process_not_retained(error: StreamBridgeError) -> StreamBridgeErro
     match error {
         StreamBridgeError::BackendStatus(status)
             if status.code() == tonic::Code::NotFound
-                && pplx_space_common_grpc::is_terminal_guest_process_error(&status) =>
+                && pplx_space_rpc_status_protocol::is_terminal_guest_process_error(&status) =>
         {
             StreamBridgeError::ProcessNotRetained
         }
@@ -210,7 +210,7 @@ pub(super) fn guest_storage_full(status: &tonic::Status) -> bool {
 
 /// The refusal when the backend would not start work because the sandbox is
 /// not running and this attach may not wake it (see
-/// [`pplx_space_common_grpc::mark_sandbox_not_running`]).
+/// [`pplx_space_rpc_status_protocol::mark_sandbox_not_running`]).
 fn sandbox_not_running(
     error: &StreamBridgeError,
     sandbox_id: SandboxId,
@@ -218,7 +218,7 @@ fn sandbox_not_running(
     let StreamBridgeError::BackendStatus(status) = error else {
         return None;
     };
-    let state = pplx_space_common_grpc::sandbox_not_running_state(status)?;
+    let state = pplx_space_rpc_status_protocol::sandbox_not_running_state(status)?;
     // A node-local state the cluster has no name for (cleanup) is a sandbox
     // that will not run again.
     let state = state
@@ -237,7 +237,7 @@ pub(super) fn forget_route_of_refused_sandbox(
     error: &StreamBridgeError,
 ) {
     if let StreamBridgeError::BackendStatus(status) = error
-        && pplx_space_common_grpc::sandbox_not_running_state(status).is_some()
+        && pplx_space_rpc_status_protocol::sandbox_not_running_state(status).is_some()
     {
         route_cache.forget_native_session(session_id);
     }
@@ -367,7 +367,7 @@ impl CommandNotStarted {
         let StreamBridgeError::BackendStatus(status) = error else {
             return None;
         };
-        if !pplx_space_common_grpc::is_terminal_guest_process_error(status)
+        if !pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
             || process_replay_expired(error)
         {
             return None;
@@ -492,7 +492,7 @@ pub(super) fn stream_start_error_frame(
     let retryable = matches!(
         error,
         StreamBridgeError::BackendStatus(status)
-            if !pplx_space_common_grpc::is_terminal_guest_process_error(status)
+            if !pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
                 && backend_stream_status_retryable(status)
     );
     // The bridge logs the error.

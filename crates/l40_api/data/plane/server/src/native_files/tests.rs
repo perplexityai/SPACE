@@ -728,7 +728,7 @@ fn failed_stat(status: Status) -> Reply {
 }
 
 fn guest_missing() -> Reply {
-    failed_stat(pplx_space_common_grpc::mark_guest_path_not_found(
+    failed_stat(pplx_space_rpc_status_protocol::mark_guest_path_not_found(
         Status::not_found("no such file or directory"),
     ))
 }

@@ -228,6 +228,7 @@ members = [
     "crates/l20_domain/auto/lifecycle/policy",
     "crates/l10_foundation/pii",
     "crates/l20_domain/rpc/contracts",
+    "crates/l20_domain/rpc/status/protocol",
     "crates/l10_foundation/btrfs",
     "crates/l20_domain/db/identity",
     "crates/l10_foundation/http/server",
@@ -593,6 +594,7 @@ pplx-space-local-health = { path = "crates/l40_api/local/health" }
 pplx-space-service-host = { path = "crates/l40_api/service/host" }
 pplx-space-rpc-auth = { path = "crates/l40_api/rpc/auth" }
 pplx-space-rpc-contracts = { path = "crates/l20_domain/rpc/contracts" }
+pplx-space-rpc-status-protocol = { path = "crates/l20_domain/rpc/status/protocol" }
 pplx-space-btrfs = { path = "crates/l10_foundation/btrfs" }
 pplx-space-db-identity = { path = "crates/l20_domain/db/identity" }
 pplx-space-http-server = { path = "crates/l10_foundation/http/server" }

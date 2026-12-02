@@ -60,6 +60,8 @@ pplx-space-cluster-id = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-node-disk-admission = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-rpc-status-protocol = { workspace = true }
+pplx-space-guest-capability = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-durations = { workspace = true }
 pplx-space-network-roles = { workspace = true }

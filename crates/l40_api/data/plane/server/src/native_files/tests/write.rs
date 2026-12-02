@@ -192,7 +192,9 @@ async fn a_parents_write_creates_its_directories_once_the_guest_misses_them() {
         return;
     }
     let missing = || {
-        pplx_space_common_grpc::mark_guest_path_not_found(Status::not_found("no such directory"))
+        pplx_space_rpc_status_protocol::mark_guest_path_not_found(Status::not_found(
+            "no such directory",
+        ))
     };
     let harness = Harness::start().await;
     harness.worker.reply(Reply::Write(Err(missing())));

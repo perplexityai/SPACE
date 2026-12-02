@@ -642,7 +642,7 @@ impl SandboxManagerService {
                 )
                 && !activity.is_some_and(|activity| activity.allows_implicit_wake(wake_policy))
             {
-                let refusal = pplx_space_common_grpc::mark_sandbox_not_running(
+                let refusal = pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                     Status::failed_precondition(format!(
                         "sandbox is {}, not started",
                         sandbox.state
@@ -836,7 +836,7 @@ impl SandboxManagerService {
                         .await?;
                 }
                 SandboxState::Deleting | SandboxState::Quarantined | SandboxState::Failed => {
-                    return Err(pplx_space_common_grpc::mark_sandbox_not_running(
+                    return Err(pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                         Status::failed_precondition(format!(
                             "sandbox is {}, cannot wake",
                             sandbox.state

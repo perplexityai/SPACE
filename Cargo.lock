@@ -5010,6 +5010,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-runtime-upgrade-campaign-store",
@@ -5681,7 +5682,6 @@ dependencies = [
  "pplx-space-durations",
  "pplx-space-env-vars",
  "pplx-space-grpc-metrics",
- "pplx-space-guest-capability",
  "pplx-space-guest-status",
  "pplx-space-metrics-emit",
  "pplx-space-observability",
@@ -6030,6 +6030,7 @@ dependencies = [
  "pplx-space-env-vars",
  "pplx-space-feature-flags",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
@@ -6045,6 +6046,7 @@ dependencies = [
  "pplx-space-public-api",
  "pplx-space-public-api-http",
  "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
@@ -6623,6 +6625,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-sandbox-grpc",
@@ -6843,6 +6846,7 @@ dependencies = [
  "pplx-space-guest-process",
  "pplx-space-public-api",
  "pplx-space-public-api-http",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
  "prost-types",
@@ -7297,6 +7301,7 @@ dependencies = [
  "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-semver",
@@ -8216,6 +8221,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-rpc-status-protocol"
+version = "0.8.2"
+dependencies = [
+ "http 1.5.0",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-status",
+ "tonic",
+]
+
+[[package]]
 name = "pplx-space-runtime-environment-catalog-store"
 version = "0.8.2"
 dependencies = [
@@ -8308,6 +8323,7 @@ dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-network-roles",
  "pplx-space-observability",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
  "tonic",
  "tracing",
@@ -8538,6 +8554,7 @@ dependencies = [
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
@@ -8562,6 +8579,7 @@ dependencies = [
  "pplx-space-reconcile-metrics",
  "pplx-space-reflink",
  "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",
@@ -9211,6 +9229,7 @@ dependencies = [
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-metrics-emit",
@@ -9218,6 +9237,7 @@ dependencies = [
  "pplx-space-observability",
  "pplx-space-pii",
  "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-spaced-client",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-server",

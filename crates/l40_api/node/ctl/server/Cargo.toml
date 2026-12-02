@@ -39,6 +39,7 @@ pplx-space-bearer-token = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-rpc-status-protocol = { workspace = true }
 pplx-space-content-digest = { workspace = true }
 pplx-space-cpu-arch = { workspace = true }
 pplx-space-execution-spec = { workspace = true }

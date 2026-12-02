@@ -535,7 +535,7 @@ async fn a_command_the_guest_cannot_start_names_the_cause_and_field() {
                 .insert(ERROR_REASON_METADATA_KEY, tag.parse().unwrap());
         }
         let error = StreamBridgeError::BackendStatus(
-            pplx_space_common_grpc::mark_guest_process_error(status),
+            pplx_space_rpc_status_protocol::mark_guest_process_error(status),
         );
         let message = format!("command could not be started: {cause}");
         let mut details =
@@ -693,9 +693,9 @@ async fn mid_stream_reconnect_to_a_process_no_longer_retained_names_it() {
                 ]
             } else {
                 vec![FakeReply::Refuse(
-                    pplx_space_common_grpc::mark_guest_process_error(tonic::Status::not_found(
-                        "process not found",
-                    )),
+                    pplx_space_rpc_status_protocol::mark_guest_process_error(
+                        tonic::Status::not_found("process not found"),
+                    ),
                 )]
             }
         }),
@@ -1121,9 +1121,9 @@ async fn spawn_session_fake(session_id: DataPlaneSessionId, session: FakeSession
                 (FakeOpen::Connect(_), FakeProcess::Running) => vec![connected()],
                 (FakeOpen::Connect(_), FakeProcess::Missing) => {
                     return vec![FakeReply::Refuse(
-                        pplx_space_common_grpc::mark_guest_process_error(tonic::Status::not_found(
-                            "process not found",
-                        )),
+                        pplx_space_rpc_status_protocol::mark_guest_process_error(
+                            tonic::Status::not_found("process not found"),
+                        ),
                     )];
                 }
                 (FakeOpen::Connect(_), FakeProcess::SandboxMissing) => {
@@ -1281,7 +1281,7 @@ async fn an_attach_after_a_not_running_refusal_resolves_its_route_again() {
             None,
             Arc::new(|_, _| {
                 vec![FakeReply::Refuse(
-                    pplx_space_common_grpc::mark_sandbox_not_running(
+                    pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                         tonic::Status::failed_precondition("synthetic refusal"),
                         "stopped",
                     ),
@@ -4540,11 +4540,12 @@ async fn a_sandbox_not_running_refusal_is_a_final_conflict_on_both_transports() 
         ("deleting", "deleting", None),
         ("cleanup_failed", "failed", None),
     ] {
-        let error =
-            StreamBridgeError::BackendStatus(pplx_space_common_grpc::mark_sandbox_not_running(
+        let error = StreamBridgeError::BackendStatus(
+            pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                 tonic::Status::failed_precondition("synthetic refusal"),
                 node_state,
-            ));
+            ),
+        );
         let mut details = vec![
             serde_json::json!({"key": "reason", "value": "sandbox_not_running"}),
             serde_json::json!({"key": "state", "value": state}),
@@ -4625,11 +4626,12 @@ async fn an_at_rest_route_answers_as_the_node_refusal_does() {
                 sandbox_id: Some(sandbox_id),
                 state: Some(lifecycle),
             });
-        let refused =
-            StreamBridgeError::BackendStatus(pplx_space_common_grpc::mark_sandbox_not_running(
+        let refused = StreamBridgeError::BackendStatus(
+            pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                 tonic::Status::failed_precondition("synthetic refusal"),
                 lifecycle.as_str(),
-            ));
+            ),
+        );
 
         let (status, retry_after, answer) = body(route_resolution_http_error(at_rest)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -4771,7 +4773,7 @@ async fn an_events_attach_waits_out_a_restore_and_reports_how_it_ended() {
     let restoring_for = Duration::from_millis(1500);
     let endpoint = spawn_route_refusing_fake(move |elapsed| {
         if elapsed < restoring_for {
-            pplx_space_common_grpc::sandbox_service_route_not_ready_status(
+            pplx_space_rpc_status_protocol::sandbox_service_route_not_ready_status(
                 tonic::Code::Unavailable,
                 "sandbox is restoring; retry once the restore completes",
             )
@@ -4873,7 +4875,7 @@ async fn an_attach_answers_by_its_deadline_whatever_resolve_is_running() {
 
 #[test]
 fn only_a_marked_unavailable_route_refusal_is_a_route_that_is_coming() {
-    let restoring = pplx_space_common_grpc::sandbox_service_route_not_ready_status(
+    let restoring = pplx_space_rpc_status_protocol::sandbox_service_route_not_ready_status(
         tonic::Code::Unavailable,
         "sandbox is restoring; retry once the restore completes",
     );

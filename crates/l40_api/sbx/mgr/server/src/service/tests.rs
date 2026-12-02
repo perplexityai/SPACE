@@ -5423,7 +5423,7 @@ pub(crate) mod service_tests {
                 error.message()
             );
             assert_eq!(
-                pplx_space_common_grpc::is_desired_state_apply_terminal(&error),
+                pplx_space_rpc_status_protocol::is_desired_state_apply_terminal(&error),
                 expect_terminal,
                 "state {state:?} terminal-marker mismatch"
             );
@@ -5457,7 +5457,7 @@ pub(crate) mod service_tests {
 
             assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             assert_eq!(
-                pplx_space_common_grpc::is_desired_state_apply_terminal(&error),
+                pplx_space_rpc_status_protocol::is_desired_state_apply_terminal(&error),
                 expect_terminal,
                 "state {state:?} terminal-marker mismatch"
             );
@@ -18202,7 +18202,7 @@ pub(crate) mod service_tests {
                 assert_eq!(error.code(), tonic::Code::FailedPrecondition);
                 assert_eq!(error.message(), "sandbox is paused, not started");
                 assert_eq!(
-                    pplx_space_common_grpc::sandbox_not_running_state(&error),
+                    pplx_space_rpc_status_protocol::sandbox_not_running_state(&error),
                     Some("paused")
                 );
                 assert!(service.auto_lifecycle.last_wake_completed_at(&id).is_none());
@@ -18268,7 +18268,7 @@ pub(crate) mod service_tests {
                 "{state}: {error}"
             );
             assert_eq!(
-                pplx_space_common_grpc::sandbox_not_running_state(&error),
+                pplx_space_rpc_status_protocol::sandbox_not_running_state(&error),
                 tagged.then_some(state.as_str()),
                 "{state}: {error}"
             );
@@ -18297,7 +18297,7 @@ pub(crate) mod service_tests {
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{state}");
             assert_eq!(
-                pplx_space_common_grpc::sandbox_not_running_state(&error),
+                pplx_space_rpc_status_protocol::sandbox_not_running_state(&error),
                 Some(state.as_str()),
                 "{state}: {error}"
             );

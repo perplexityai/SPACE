@@ -73,7 +73,7 @@ impl WorkerFailure {
             retry_after: pplx_space_common_grpc::retry_after(status)
                 .map(|try_again| try_again.clamp(Duration::from_secs(1), Duration::from_secs(60))),
             refused_before_start: pplx_space_common_grpc::is_refused_before_start(status),
-            guest_path_not_found: pplx_space_common_grpc::is_guest_path_not_found(status),
+            guest_path_not_found: pplx_space_rpc_status_protocol::is_guest_path_not_found(status),
         }
     }
 

@@ -25,8 +25,8 @@ pub(crate) fn profile_for_sandbox(
 }
 
 pub(super) fn memory_lifecycle_unsupported(message: &'static str) -> Status {
-    pplx_space_common_grpc::guest_capability_unsupported_status(
-        pplx_space_common_grpc::GuestCapability::PlatformOperations,
+    pplx_space_guest_capability::guest_capability_unsupported_status(
+        pplx_space_guest_capability::GuestCapability::PlatformOperations,
         message,
     )
 }
