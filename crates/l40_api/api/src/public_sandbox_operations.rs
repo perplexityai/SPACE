@@ -11,7 +11,7 @@ use pplx_space_events::{
 use pplx_space_node_model::NodePoolName;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{
-    OperationKind, OperationState, PublicErrorCode, PublicOperationResult, PublicSandboxId,
+    OperationKind, PublicErrorCode, PublicOperationResult, PublicSandboxId,
     PublicSandboxOperationResult, RollbackSandboxRequest, SandboxLifecycleAction,
     SandboxLifecycleState, SandboxNetworkPolicyPatch as PublicSandboxNetworkPolicyPatch,
     UpdateSandboxRequest as PublicUpdateSandboxRequest,
@@ -39,6 +39,7 @@ use crate::models::{
     SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
     UpdateSandboxRequest as ControllerUpdateSandboxRequest, User,
 };
+use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ApiProduct, ClaimedPublicOperation, PublicOperationRequeueReason};
 use crate::public_sandbox_projection::public_lifecycle_state as project_public_lifecycle_state;
 
@@ -286,85 +287,6 @@ pub struct UpdateSandboxOperationPayload {
 impl UpdateSandboxOperationPayload {
     pub fn into_json(self) -> serde_json::Value {
         serde_json::to_value(self).expect("update sandbox operation payload serializes")
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PublicOperationExecutionResult {
-    pub state: OperationState,
-    pub progress_message: String,
-    pub result_json: Option<serde_json::Value>,
-    /// The error code of a failed result. A requeue may carry one too: the
-    /// error it stands for, recorded if the driver fails the operation instead
-    /// of requeueing it (its deadline, deferral window, or retry budget). The
-    /// carried code replaces the driver's own.
-    pub terminal_error_code: Option<PublicErrorCode>,
-    /// The error envelope of a failed result. A requeue's carried envelope is
-    /// merged under the driver's own evidence: the driver keeps its fields and
-    /// adds the carried ones it lacks.
-    pub terminal_error_json: Option<serde_json::Value>,
-    pub retry_after: Option<Duration>,
-    pub requeue_reason: PublicOperationRequeueReason,
-}
-
-impl PublicOperationExecutionResult {
-    fn succeeded(progress_message: impl Into<String>, result: PublicOperationResult) -> Self {
-        Self {
-            state: OperationState::Succeeded,
-            progress_message: progress_message.into(),
-            result_json: Some(
-                serde_json::to_value(result).expect("public operation result serializes"),
-            ),
-            terminal_error_code: None,
-            terminal_error_json: None,
-            retry_after: None,
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    fn failed(
-        progress_message: impl Into<String>,
-        code: PublicErrorCode,
-        error_json: serde_json::Value,
-    ) -> Self {
-        Self {
-            state: OperationState::Failed,
-            progress_message: progress_message.into(),
-            result_json: None,
-            terminal_error_code: Some(code),
-            terminal_error_json: Some(error_json),
-            retry_after: None,
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    fn retry(progress_message: impl Into<String>, retry_after: Duration) -> Self {
-        Self {
-            state: OperationState::Queued,
-            progress_message: progress_message.into(),
-            result_json: None,
-            terminal_error_code: None,
-            terminal_error_json: None,
-            retry_after: Some(retry_after),
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    pub(crate) fn workflow_progress(
-        progress_message: impl Into<String>,
-        retry_after: Duration,
-    ) -> Self {
-        Self {
-            requeue_reason: PublicOperationRequeueReason::WorkflowProgress,
-            ..Self::retry(progress_message, retry_after)
-        }
-    }
-
-    /// Mark a `retry` as backpressure so the dispatcher re-queues it without
-    /// consuming the transient-error retry budget.
-    fn with_backpressure(mut self) -> Self {
-        self.requeue_reason = PublicOperationRequeueReason::ActivationBackpressure;
-        self
     }
 }
 

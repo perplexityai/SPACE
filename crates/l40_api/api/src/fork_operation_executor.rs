@@ -41,8 +41,8 @@ use crate::fork_operations::{
     ForkWorkflowPhase, decode_fork_payload, fork_restore_activation_lease_seconds,
 };
 use crate::models::CreateSandboxRequest;
+use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason};
-use crate::public_sandbox_operations::PublicOperationExecutionResult;
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const MAX_SOURCE_REFREEZES: u8 = 3;
