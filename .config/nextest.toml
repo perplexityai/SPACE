@@ -64,10 +64,9 @@ setup = "bare-postgres"
 
 [[profile.default.scripts]]
 # Publishes SPACE_TEST_REDIS_URL, which the Redis-backed tests prefer over
-# starting their own per-test container (see try_redis_url in api's
-# client_concurrency and cluster_admission, in pplx-space-redis-limiter, and
-# in pplx-space-sandbox-admission-store's live_pending). Scoped to the
-# packages whose tests read that env var.
+# starting their own per-test container (see try_redis_url in
+# pplx-space-db-test-fixtures, the one helper they all call).
+# Scoped to the packages whose tests read that env var.
 filter = "package(pplx-space-api) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission-store)"
 setup = "redis"
 

@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres as PostgresImage;
+use testcontainers_modules::redis::Redis;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
@@ -165,6 +166,40 @@ pub fn test_image_ref(env_var: &str, default: &str) -> TestDbResult<(String, Str
 /// `TESTCONTAINERS_REDIS_IMAGE`.
 pub fn redis_image_ref() -> TestDbResult<(String, String)> {
     test_image_ref("TESTCONTAINERS_REDIS_IMAGE", DEFAULT_REDIS_IMAGE)
+}
+
+/// A Redis URL for a test, plus an optional container handle that must be kept
+/// alive for as long as the URL is used.
+///
+/// Prefers `SPACE_TEST_REDIS_URL` (e.g. a locally running `redis-server`) so
+/// Redis-backed tests run without Docker; otherwise starts a throwaway Redis
+/// container from [`redis_image_ref`]. Returns `None` (skips the test) only
+/// when neither is available and the run opted out of required test
+/// dependencies (see [`report_unavailable_dependency`]).
+pub async fn try_redis_url() -> TestDbResult<Option<(Option<ContainerAsync<Redis>>, String)>> {
+    if let Ok(url) = std::env::var("SPACE_TEST_REDIS_URL")
+        && !url.trim().is_empty()
+    {
+        return Ok(Some((None, url.trim().to_string())));
+    }
+    // Start from the mirrored image: the default `redis:5.0` would be an
+    // anonymous Docker Hub pull, whose per-IP quota is shared by every job on
+    // a CI agent.
+    let (image_name, image_tag) = redis_image_ref()?;
+    let node = match Redis::default()
+        .with_name(image_name)
+        .with_tag(image_tag)
+        .start()
+        .await
+    {
+        Ok(node) => node,
+        Err(error) => {
+            report_unavailable_dependency("redis", &error)?;
+            return Ok(None);
+        }
+    };
+    let port = node.get_host_port_ipv4(6379).await?;
+    Ok(Some((Some(node), format!("redis://127.0.0.1:{port}"))))
 }
 
 pub struct TestDb {

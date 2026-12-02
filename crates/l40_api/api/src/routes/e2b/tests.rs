@@ -5905,8 +5905,9 @@ async fn resume_route_takes_a_client_concurrency_slot(
     #[case] attribution: crate::controllers::substrate::ActivationClientAttribution,
 ) -> TestResult {
     use crate::client_concurrency::ClientConcurrencyDecision;
-    use crate::client_concurrency::tests::{redis_limiter, tight_enforce, try_redis_url};
+    use crate::client_concurrency::tests::{redis_limiter, tight_enforce};
     use crate::metrics::sandbox::api::client_limit::Operation;
+    use pplx_space_db_test_fixtures::try_redis_url;
 
     let Some((_redis, redis_url)) = try_redis_url().await? else {
         return Ok(());

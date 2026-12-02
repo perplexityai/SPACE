@@ -318,7 +318,7 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     use crate::controllers::substrate::kubernetes::test_fixtures::{
         inert_kubernetes_client, substrate_with_store,
     };
-    let Some((_node, redis_url)) = crate::client_concurrency::tests::try_redis_url().await? else {
+    let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
         return Ok(());
     };
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;

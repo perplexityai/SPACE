@@ -33,8 +33,6 @@ pplx-space-sandbox-model = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
-testcontainers = { workspace = true }
-testcontainers-modules = { workspace = true, features = ["redis"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid = { workspace = true, features = ["v7"] }
 

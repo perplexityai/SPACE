@@ -7,7 +7,7 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan
 use uuid::Uuid;
 
 use super::*;
-use crate::test_redis::try_redis_url;
+use pplx_space_db_test_fixtures::try_redis_url;
 
 use pplx_space_test_env::TestResult;
 
