@@ -169,7 +169,7 @@ impl AccessBackend for StoredAccess {
             return Ok(false);
         }
         super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            &self.pool,
+            &Db::from(self.pool.clone()),
             &sandbox,
             super::lifecycle::SandboxAction::Spaced,
         )
@@ -203,7 +203,7 @@ impl AccessBackend for StoredAccess {
             // lifecycle publication, inside the cancellation-independent owner.
             self.controller
                 .action(
-                    &self.pool,
+                    &Db::from(self.pool.clone()),
                     id,
                     Some(&sandbox),
                     SandboxApiMetricIdentity::native("ingress"),
@@ -224,7 +224,7 @@ impl AccessBackend for StoredAccess {
             &self.controller.substrate,
             self.controller.cluster_admission.as_ref(),
             true,
-            &self.pool,
+            &Db::from(self.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("ingress"),
             Some(ExecutionActivityKind::Access),

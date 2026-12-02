@@ -1,5 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use super::*;
 use axum::{http::StatusCode, response::IntoResponse};
@@ -340,9 +341,13 @@ async fn ensure_resolved_node_not_draining_blocks_via_active_node_id() -> TestRe
     )
     .await?;
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
-        .await
-        .expect_err("expected drain to block placement");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Wake,
+    )
+    .await
+    .expect_err("expected drain to block placement");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     assert!(err.to_string().contains("draining"));
     Ok(())
@@ -364,9 +369,13 @@ async fn ensure_resolved_node_not_draining_blocks_via_target_node_id_when_active
     // `target_node_id` still pins the restore pod to the source node.
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, Some(node_id)).await?;
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("post-suspend restore must still 409 because target_node_id is draining");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("post-suspend restore must still 409 because target_node_id is draining");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -377,7 +386,7 @@ async fn ensure_resolved_node_not_draining_passes_when_both_columns_null() -> Te
     let sandbox_id = SandboxId::new();
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
 
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Start)
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Start)
         .await
         .expect("a sandbox with no node columns has no draining node to race");
     Ok(())
@@ -391,7 +400,7 @@ async fn ensure_resolved_node_not_draining_passes_when_node_drain_phase_is_null(
     insert_node(&db.pool, node_id, None).await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, Some(node_id)).await?;
 
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Wake)
         .await
         .expect("non-draining node must pass the guard");
     Ok(())
@@ -414,9 +423,13 @@ async fn drain_gate_blocks_dormant_sandbox_on_draining_target_node() -> TestResu
         .expect("inserted sandbox must be visible");
     assert_eq!(sandbox.lifecycle, "suspended");
 
-    let err = ensure_access_path_not_blocked_by_drain(&db.pool, &sandbox, SandboxAction::Spaced)
-        .await
-        .expect_err("dormant + draining-target should 409");
+    let err = ensure_access_path_not_blocked_by_drain(
+        &Db::from(db.pool.clone()),
+        &sandbox,
+        SandboxAction::Spaced,
+    )
+    .await
+    .expect_err("dormant + draining-target should 409");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -465,13 +478,14 @@ async fn mapped_gentle_primary_ignores_a_stale_blocking_execution() -> TestResul
     .await?;
     insert_terminated_execution(&db.pool, sandbox_id, "pod-stale-history", &stale_k8s_name).await?;
 
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
+    let state = fetch_active_node_drain_state(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         state.and_then(NodeDrain::mode),
         Some(NodeDrainMode::Gentle),
         "the mapped primary is the answer; the stale execution must not win"
     );
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake).await?;
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Wake)
+        .await?;
     Ok(())
 }
 
@@ -507,9 +521,13 @@ async fn forced_sibling_wins_over_gentle_sibling_on_the_same_k8s_node() -> TestR
     insert_terminated_execution(&db.pool, sandbox_id, "pod-mixed-siblings", &shared_k8s_name)
         .await?;
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("a forced sibling must 409 regardless of sibling ordering");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("a forced sibling must 409 regardless of sibling ordering");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -539,7 +557,7 @@ async fn gentle_drain_does_not_block_access_or_placement_while_draining() -> Tes
     )
     .await?;
 
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
+    let state = fetch_active_node_drain_state(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         state,
         Some(NodeDrain::V1 {
@@ -552,8 +570,14 @@ async fn gentle_drain_does_not_block_access_or_placement_while_draining() -> Tes
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
-    ensure_access_path_not_blocked_by_drain(&db.pool, &sandbox, SandboxAction::Spaced).await?;
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake).await?;
+    ensure_access_path_not_blocked_by_drain(
+        &Db::from(db.pool.clone()),
+        &sandbox,
+        SandboxAction::Spaced,
+    )
+    .await?;
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Wake)
+        .await?;
     Ok(())
 }
 
@@ -575,9 +599,13 @@ async fn gentle_drain_still_blocks_once_the_node_is_drained() -> TestResult {
     .await?;
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, Some(node_id)).await?;
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("a drained node must 409 regardless of drain mode");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("a drained node must 409 regardless of drain mode");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     assert!(err.to_string().contains("drained"));
     Ok(())
@@ -619,7 +647,8 @@ async fn escalating_a_gentle_drain_to_forced_closes_the_gate() -> TestResult {
         Some(node_id),
     )
     .await?;
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake).await?;
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Wake)
+        .await?;
 
     set_drain(
         &db.pool,
@@ -629,9 +658,13 @@ async fn escalating_a_gentle_drain_to_forced_closes_the_gate() -> TestResult {
     )
     .await?;
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
-        .await
-        .expect_err("an escalated drain must start blocking immediately");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Wake,
+    )
+    .await
+    .expect_err("an escalated drain must start blocking immediately");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -664,12 +697,16 @@ async fn drain_gate_blocks_running_sandbox_on_draining_node() -> TestResult {
         .expect("inserted sandbox must be visible");
     assert_eq!(sandbox.lifecycle, "started");
 
-    let err = ensure_access_path_not_blocked_by_drain(&db.pool, &sandbox, SandboxAction::Spaced)
-        .await
-        .expect_err(
-            "running sandbox on draining node must 409 — substrate recovery would re-pin \
+    let err = ensure_access_path_not_blocked_by_drain(
+        &Db::from(db.pool.clone()),
+        &sandbox,
+        SandboxAction::Spaced,
+    )
+    .await
+    .expect_err(
+        "running sandbox on draining node must 409 — substrate recovery would re-pin \
          the pod to target_node_id otherwise",
-        );
+    );
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -727,16 +764,20 @@ async fn drain_gate_blocks_when_primary_node_is_gone_and_fallback_is_draining() 
     tx.commit().await?;
     insert_terminated_execution(&db.pool, sandbox_id, "pod-B", &fallback_k8s_name).await?;
 
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
+    let state = fetch_active_node_drain_state(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         state.and_then(NodeDrain::phase),
         Some(NodeDrainPhase::Draining),
         "fallback executions node must surface the drain when primary's node_k8s mapping is missing"
     );
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("unmapped primary + draining fallback must 409");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("unmapped primary + draining fallback must 409");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -764,16 +805,20 @@ async fn drain_gate_fallback_finds_draining_row_among_multi_role_node_k8s_siblin
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
     insert_terminated_execution(&db.pool, sandbox_id, "pod-multi", &shared_k8s_name).await?;
 
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
+    let state = fetch_active_node_drain_state(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         state.and_then(NodeDrain::phase),
         Some(NodeDrainPhase::Draining),
         "fallback must surface the draining sibling even when a healthy sibling shares the k8s node name"
     );
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("multi-role-row fallback with a draining sibling must 409");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("multi-role-row fallback with a draining sibling must 409");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -796,16 +841,20 @@ async fn drain_gate_blocks_via_sandbox_k8s_executions_fallback() -> TestResult {
     insert_sandbox(&db.pool, sandbox_id, "suspended", None, None).await?;
     insert_terminated_execution(&db.pool, sandbox_id, "pod-A", &k8s_node_name).await?;
 
-    let state = fetch_active_node_drain_state(&db.pool, sandbox_id).await?;
+    let state = fetch_active_node_drain_state(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         state.and_then(NodeDrain::phase),
         Some(NodeDrainPhase::Draining),
         "executions fallback must surface the draining node when both placement columns are NULL"
     );
 
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Restore)
-        .await
-        .expect_err("executions-fallback to a draining node must 409");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Restore,
+    )
+    .await
+    .expect_err("executions-fallback to a draining node must 409");
     assert_eq!(err.clone().into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -851,7 +900,11 @@ async fn drain_gate_statements(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(Option<NodeDrain>, Vec<String>)> {
-    let (state, statements) = statements_of(fetch_active_node_drain_state(pool, sandbox_id)).await;
+    let (state, statements) = statements_of(fetch_active_node_drain_state(
+        &Db::from(pool.clone()),
+        sandbox_id,
+    ))
+    .await;
     Ok((state?, statements))
 }
 
@@ -899,7 +952,8 @@ async fn portable_suspended_sandbox_bypasses_a_forced_drain_in_one_read() -> Tes
     let (state, statements) = drain_gate_statements(&db.pool, sandbox_id).await?;
     assert_eq!(state, None);
     assert_eq!(statements.len(), 1, "{statements:#?}");
-    ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake).await?;
+    ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, SandboxAction::Wake)
+        .await?;
 
     // The same snapshot does not release a live sandbox: its VM memory on the
     // node, not the snapshot, is canonical.
@@ -914,9 +968,13 @@ async fn portable_suspended_sandbox_bypasses_a_forced_drain_in_one_read() -> Tes
     if !started {
         return Err("the suspended row takes a start's stamp".into());
     }
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
-        .await
-        .expect_err("a live sandbox on a terminating node is blocked");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Wake,
+    )
+    .await
+    .expect_err("a live sandbox on a terminating node is blocked");
     assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
     Ok(())
 }
@@ -1122,14 +1180,15 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
         generation =
             Some(set_v2_drain(&db.pool, node_id, phase, hold_seconds, &[running, paused]).await?);
         for (sandbox_id, action) in open {
-            ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
+            ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, action)
                 .await
                 .unwrap_or_else(|err| panic!("{case}: {action:?} on {sandbox_id}: {err:?}"));
         }
         for (sandbox_id, action) in refused {
-            let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
-                .await
-                .expect_err("the sealed node refuses it");
+            let err =
+                ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, action)
+                    .await
+                    .expect_err("the sealed node refuses it");
             // The gate's refusal of a paused sandbox's activation, its resume
             // included, waits for the drain, deferred: the sealed node's own
             // refusal of a resume, which spends the budget, comes only past
@@ -1149,7 +1208,7 @@ async fn a_draining_v2_drain_refuses_only_activations_with_a_503() -> TestResult
         return Err("the pending cancel finishes".into());
     }
     for (sandbox_id, action) in refused {
-        ensure_resolved_node_not_draining(&db.pool, sandbox_id, action).await?;
+        ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, action).await?;
     }
     Ok(())
 }
@@ -1180,9 +1239,10 @@ async fn a_drained_or_unknown_v2_drain_blocks_everything_with_a_503() -> TestRes
             (running, SandboxAction::Wake),
             (stopped, SandboxAction::Start),
         ] {
-            let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, action)
-                .await
-                .expect_err("the drain blocks it");
+            let err =
+                ensure_resolved_node_not_draining(&Db::from(db.pool.clone()), sandbox_id, action)
+                    .await
+                    .expect_err("the drain blocks it");
             assert_retryable(err, &format!("{case}: {action:?}"));
         }
     }
@@ -1206,9 +1266,13 @@ async fn a_v1_drains_refusal_stays_a_409() -> TestResult {
         Some(node_id),
     )
     .await?;
-    let err = ensure_resolved_node_not_draining(&db.pool, sandbox_id, SandboxAction::Wake)
-        .await
-        .expect_err("a forced v1 drain blocks it");
+    let err = ensure_resolved_node_not_draining(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        SandboxAction::Wake,
+    )
+    .await
+    .expect_err("a forced v1 drain blocks it");
     assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
     set_v2_drain(&db.pool, node_id, Some("draining"), 600, &[]).await?;
     let (state, statements) = drain_gate_statements(&db.pool, sandbox_id).await?;
@@ -1270,7 +1334,7 @@ async fn a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox() -> TestRe
                 &controller.substrate,
                 None,
                 true,
-                pool,
+                &Db::from(pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::ecw("test"),
                 Some(ExecutionActivityKind::Access),
@@ -1282,7 +1346,12 @@ async fn a_v2_drain_refuses_access_that_would_wake_a_dormant_sandbox() -> TestRe
         if opens_port {
             let port = tokio::time::timeout(
                 wait,
-                controller.ensure_sandbox_port_exposure_applied(pool, &sandbox, 8080, "test"),
+                controller.ensure_sandbox_port_exposure_applied(
+                    &Db::from(pool.clone()),
+                    &sandbox,
+                    8080,
+                    "test",
+                ),
             )
             .await
             .map(|result| result.err());
@@ -1342,7 +1411,7 @@ async fn stop_gate(
         SandboxAction::Rollback,
     ] {
         answers.push(
-            ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)
+            ensure_stop_admitted_by_v2_drain(&Db::from(pool.clone()), sandbox_id, action)
                 .await
                 .map(|_| ()),
         );
@@ -1415,7 +1484,12 @@ async fn a_stop_on_a_v2_drained_node_is_refused_with_a_503() -> TestResult {
             // A rollback without restart's production gate, whose activation
             // check may refuse it first: it waits for the undrain all the same.
             answers.push(
-                ensure_stop_admitted_by_drain(pool, sandbox_id, SandboxAction::Rollback).await,
+                ensure_stop_admitted_by_drain(
+                    &Db::from(pool.clone()),
+                    sandbox_id,
+                    SandboxAction::Rollback,
+                )
+                .await,
             );
             for err in answers {
                 let err = err.expect_err("a stop on a v2 drained node is refused");
@@ -1470,13 +1544,13 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
             record_unknown_engine(pool, sibling, engine).await?;
         }
         assert!(
-            fetch_active_node_drain_state(pool, sandbox_id)
+            fetch_active_node_drain_state(&Db::from(pool.clone()), sandbox_id)
                 .await?
                 .is_some_and(NodeDrain::blocks_placement),
             "{case}: the forced v1 sibling wins the drain state"
         );
         for action in [SandboxAction::Stop, SandboxAction::Kill] {
-            let err = ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)
+            let err = ensure_stop_admitted_by_v2_drain(&Db::from(pool.clone()), sandbox_id, action)
                 .await
                 .expect_err(case);
             assert_eq!(
@@ -1495,7 +1569,7 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
     }
     set_drain(pool, sibling, Some("draining"), Some(NodeDrainMode::Gentle)).await?;
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
-        ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)
+        ensure_stop_admitted_by_v2_drain(&Db::from(pool.clone()), sandbox_id, action)
             .await
             .unwrap_or_else(|err| panic!("two v1 siblings: {action}: {err:?}"));
     }
@@ -1506,9 +1580,10 @@ async fn a_stop_is_refused_when_any_fallback_sibling_has_a_v2_drain() -> TestRes
 /// A rollback without restart's production gate refuses `sandbox_id` with a
 /// v1 drain's 409, which carries no `Retry-After`.
 async fn assert_rollback_refused_by_the_v1_drain(pool: &PgPool, sandbox_id: SandboxId, case: &str) {
-    let err = ensure_stop_admitted_by_drain(pool, sandbox_id, SandboxAction::Rollback)
-        .await
-        .expect_err(case);
+    let err =
+        ensure_stop_admitted_by_drain(&Db::from(pool.clone()), sandbox_id, SandboxAction::Rollback)
+            .await
+            .expect_err(case);
     let response = err.into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT, "{case}: rollback");
     assert!(
@@ -1590,20 +1665,24 @@ async fn the_stop_gate_adds_no_statement() -> TestResult {
 
     let (_, arm_statements) = drain_gate_statements(pool, sandbox_id).await?;
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
-        let (stop, statements) =
-            statements_of(ensure_stop_admitted_by_v2_drain(pool, sandbox_id, action)).await;
+        let (stop, statements) = statements_of(ensure_stop_admitted_by_v2_drain(
+            &Db::from(pool.clone()),
+            sandbox_id,
+            action,
+        ))
+        .await;
         assert_eq!(stop?, None, "{action}");
         assert_eq!(statements, arm_statements, "{action}");
     }
     let (plain, rollback_statements) = statements_of(ensure_resolved_node_not_draining(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         SandboxAction::Rollback,
     ))
     .await;
     plain?;
     let (rollback, statements) = statements_of(ensure_stop_admitted_by_drain(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         SandboxAction::Rollback,
     ))

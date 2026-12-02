@@ -487,7 +487,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
     let error = state
         .sandbox_controller
         .set_access_idle_timeout(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             &sandbox,
             90,
             prost_types::Timestamp {

@@ -1,5 +1,6 @@
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
 use pplx_space_accounts_store::{
@@ -229,14 +230,14 @@ async fn scoped_sandbox_resolves_owner_rows_and_key_org_legacy_rows() -> TestRes
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, local, local_id)
+            .scoped_sandbox(&Db::from(fixture.db.pool.clone()), local, local_id)
             .await?
             .is_some()
     );
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, local, federated_id)
+            .scoped_sandbox(&Db::from(fixture.db.pool.clone()), local, federated_id)
             .await?
             .is_none()
     );
@@ -244,14 +245,18 @@ async fn scoped_sandbox_resolves_owner_rows_and_key_org_legacy_rows() -> TestRes
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, federated, federated_id)
+            .scoped_sandbox(&Db::from(fixture.db.pool.clone()), federated, federated_id)
             .await?
             .is_some()
     );
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, other_subject, federated_id)
+            .scoped_sandbox(
+                &Db::from(fixture.db.pool.clone()),
+                other_subject,
+                federated_id
+            )
             .await?
             .is_none()
     );
@@ -259,14 +264,18 @@ async fn scoped_sandbox_resolves_owner_rows_and_key_org_legacy_rows() -> TestRes
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, federated, local_id)
+            .scoped_sandbox(&Db::from(fixture.db.pool.clone()), federated, local_id)
             .await?
             .is_some()
     );
     assert!(
         fixture
             .controller
-            .scoped_sandbox(&fixture.db.pool, federated, other_org_local_id)
+            .scoped_sandbox(
+                &Db::from(fixture.db.pool.clone()),
+                federated,
+                other_org_local_id
+            )
             .await?
             .is_none()
     );
@@ -283,12 +292,18 @@ async fn scoped_sandbox_page_filters_by_owner() -> TestResult {
 
     let local_page = fixture
         .controller
-        .scoped_sandbox_page(&fixture.db.pool, &local_scope(), None, 10, None)
+        .scoped_sandbox_page(
+            &Db::from(fixture.db.pool.clone()),
+            &local_scope(),
+            None,
+            10,
+            None,
+        )
         .await?;
     let federated_page = fixture
         .controller
         .scoped_sandbox_page(
-            &fixture.db.pool,
+            &Db::from(fixture.db.pool.clone()),
             &federated_scope(UPSTREAM_SUBJECT_ID),
             None,
             10,
@@ -321,7 +336,7 @@ async fn scoped_sandbox_page_filters_by_owner() -> TestResult {
     let first = fixture
         .controller
         .scoped_sandbox_page(
-            &fixture.db.pool,
+            &Db::from(fixture.db.pool.clone()),
             &federated_scope(UPSTREAM_SUBJECT_ID),
             None,
             1,
@@ -337,7 +352,7 @@ async fn scoped_sandbox_page_filters_by_owner() -> TestResult {
     let rest: Vec<SandboxId> = fixture
         .controller
         .scoped_sandbox_page(
-            &fixture.db.pool,
+            &Db::from(fixture.db.pool.clone()),
             &federated_scope(UPSTREAM_SUBJECT_ID),
             Some(cursor),
             10,
@@ -393,7 +408,13 @@ async fn walk_scoped_pages(
     loop {
         let page = fixture
             .controller
-            .scoped_sandbox_page(&fixture.db.pool, scope, cursor, limit, None)
+            .scoped_sandbox_page(
+                &Db::from(fixture.db.pool.clone()),
+                scope,
+                cursor,
+                limit,
+                None,
+            )
             .await?;
         let row_bytes = page
             .rows

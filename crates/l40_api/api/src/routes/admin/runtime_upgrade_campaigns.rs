@@ -167,7 +167,7 @@ async fn workers_hold_templates<'a>(
     }
     state
         .sandbox_controller
-        .workers_not_reading_twins(&state.pool)
+        .workers_not_reading_twins(&pplx_space_postgres_pool::Db::from(state.pool.clone()))
         .await
         .map(|readers| readers.holds())
         .map_err(|error| Box::new(super::support::read_db_error(error)))

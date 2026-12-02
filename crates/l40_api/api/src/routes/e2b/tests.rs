@@ -2762,7 +2762,7 @@ async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> Test
     state
         .sandbox_controller
         .set_network_policy(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             &sandbox,
             SandboxNetworkPolicyPatch::Set { policy },
             Some(1),
@@ -7231,8 +7231,9 @@ async fn timeout_observes_existing_activation_without_retargeting_or_restarting(
             seconds: jiff::Timestamp::now().as_second(),
             nanos: 0,
         };
+        let pool_db = pplx_space_postgres_pool::Db::from(db.pool.clone());
         let operation = state.sandbox_controller.set_access_idle_timeout(
-            &db.pool,
+            &pool_db,
             &sandbox,
             120,
             observed_at,

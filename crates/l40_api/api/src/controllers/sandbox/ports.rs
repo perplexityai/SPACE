@@ -10,10 +10,10 @@ use pplx_space_state_reconciliation::ReconcileReason;
 impl SandboxController {
     pub async fn list_sandbox_port_exposures(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
     ) -> Result<Vec<SandboxPortExposure>, ControllerError> {
-        pplx_space_sandbox_store::port_exposures::list(pool, sandbox.id)
+        pplx_space_sandbox_store::port_exposures::list(db, sandbox.id)
             .await
             .map(|exposures| exposures.into_iter().map(Into::into).collect())
             .map_err(|err| db_contention_error("failed to list sandbox port exposures", &err))
@@ -21,7 +21,7 @@ impl SandboxController {
 
     pub async fn open_sandbox_port(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         protocol: Option<SandboxPortProtocol>,
@@ -44,7 +44,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -65,7 +65,7 @@ impl SandboxController {
         // rows remain idempotent and do not consume another slot.
         // Allow foreign-key checks while this transaction waits on reconciliation.
         let locked_sandbox =
-            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut *tx, sandbox.id)
+            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
                 .await
                 .map_err(|err| {
                     db_contention_error("failed to lock sandbox for port admission", &err)
@@ -74,7 +74,7 @@ impl SandboxController {
             return Err(ControllerError::not_found("Sandbox"));
         }
         let already_open = pplx_space_sandbox_store::port_exposures::open_exists(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             protocol,
             port as i32,
@@ -84,7 +84,7 @@ impl SandboxController {
             db_contention_error("failed to check existing sandbox port exposure", &err)
         })?;
         let other_open_ports = pplx_space_sandbox_store::port_exposures::count_other_open(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             protocol,
             port as i32,
@@ -101,7 +101,7 @@ impl SandboxController {
             return Err(error);
         }
         let exposure = pplx_space_sandbox_store::port_exposures::upsert_open(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             protocol,
             port as i32,
@@ -130,7 +130,7 @@ impl SandboxController {
         })?;
 
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             &[ReconcileRef::sandbox_desired_state(sandbox.id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -161,7 +161,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             // Unlike the upsert above, this arm *does* record a failure event,
             // and the difference is not an oversight. `COMMIT` acquires no
             // locks and runs no deferred checks — there is no `DEFERRABLE`
@@ -189,14 +189,14 @@ impl SandboxController {
 
     pub async fn ensure_sandbox_port_exposure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         source: &str,
     ) -> Result<SandboxPortExposure, ControllerError> {
         let port = validate_sandbox_port(port)?;
         let existing =
-            pplx_space_sandbox_store::port_exposures::get_tcp(pool, sandbox.id, port as i32)
+            pplx_space_sandbox_store::port_exposures::get_tcp(db, sandbox.id, port as i32)
                 .await
                 .map(|exposure| exposure.map(SandboxPortExposure::from))
                 .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))?;
@@ -208,12 +208,12 @@ impl SandboxController {
                 return Ok(exposure);
             }
             return self
-                .reconcile_sandbox_port_exposure(pool, sandbox, exposure)
+                .reconcile_sandbox_port_exposure(db, sandbox, exposure)
                 .await;
         }
 
         self.open_sandbox_port(
-            pool,
+            db,
             sandbox,
             port,
             Some(SandboxPortProtocol::Tcp),
@@ -225,17 +225,17 @@ impl SandboxController {
 
     pub async fn ensure_sandbox_port_exposure_applied(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         source: &str,
     ) -> Result<SandboxPortExposure, ControllerError> {
         let port = validate_sandbox_port(port)?;
         let exposure = self
-            .ensure_sandbox_port_exposure(pool, sandbox, port, source)
+            .ensure_sandbox_port_exposure(db, sandbox, port, source)
             .await?;
 
-        let sandbox = fetch_sandbox(pool, sandbox.id)
+        let sandbox = fetch_sandbox(db, sandbox.id)
             .await
             .map_err(|err| db_contention_error("failed to refresh sandbox", &err))?
             .ok_or_else(|| ControllerError::not_found("Sandbox"))?;
@@ -255,7 +255,7 @@ impl SandboxController {
             ),
         );
         super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            pool,
+            db,
             &sandbox,
             super::lifecycle::SandboxAction::OpenPort,
         )
@@ -278,7 +278,7 @@ impl SandboxController {
             Ok(observation) => {
                 live.keep();
                 let exposure = mark_sandbox_port_exposure_applied(
-                    pool,
+                    db,
                     sandbox.id,
                     port,
                     active_node_id,
@@ -304,13 +304,13 @@ impl SandboxController {
             }
             Err(error) => {
                 if let Ok(Some(current)) =
-                    load_tcp_sandbox_port_exposure(pool, sandbox.id, port).await
+                    load_tcp_sandbox_port_exposure(db, sandbox.id, port).await
                     && sandbox_port_exposure_ready_on_node(&current, Some(active_node_id))
                 {
                     return Ok(current);
                 }
                 mark_sandbox_port_exposure_failed(
-                    pool,
+                    db,
                     sandbox.id,
                     port,
                     active_node_id,
@@ -342,18 +342,18 @@ impl SandboxController {
 
     pub async fn invalidate_sandbox_port_exposure_after_proxy_failure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         port: u16,
         reason: &str,
     ) -> Result<(), ControllerError> {
         let port = validate_sandbox_port(port)?;
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin port exposure invalidation", &err)
         })?;
         let invalidated =
             pplx_space_sandbox_store::port_exposures::invalidate_open_tcp_exposure_after_proxy_failure(
-                &mut *tx,
+                &mut tx,
                 sandbox_id,
                 port as i32,
                 reason,
@@ -366,16 +366,16 @@ impl SandboxController {
                 )
             })?;
 
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             db_contention_error("failed to commit port exposure invalidation", &error)
         })?;
 
         if invalidated {
             let controller = self.clone();
-            let pool = pool.clone();
+            let db = db.clone();
             tokio::spawn(async move {
                 controller
-                    .recover_loopback_bridge_after_proxy_failure(pool, sandbox_id, port)
+                    .recover_loopback_bridge_after_proxy_failure(db, sandbox_id, port)
                     .await;
             });
         }
@@ -385,13 +385,13 @@ impl SandboxController {
 
     async fn recover_loopback_bridge_after_proxy_failure(
         &self,
-        pool: PgPool,
+        db: Db,
         sandbox_id: SandboxId,
         port: u16,
     ) {
         match tokio::time::timeout(
             SANDBOX_PORT_PROXY_FAILURE_BRIDGE_CLOSE_TIMEOUT,
-            self.close_loopback_bridge_after_proxy_failure(&pool, sandbox_id, port),
+            self.close_loopback_bridge_after_proxy_failure(&db, sandbox_id, port),
         )
         .await
         {
@@ -407,7 +407,7 @@ impl SandboxController {
         }
 
         if let Err(error) = enqueue_sandbox_reconcile_and_trigger(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            &db,
             sandbox_id,
             &[ReconcileRef::sandbox_desired_state(sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -425,11 +425,11 @@ impl SandboxController {
 
     async fn close_loopback_bridge_after_proxy_failure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         port: u16,
     ) {
-        let sandbox = match fetch_sandbox(pool, sandbox_id).await {
+        let sandbox = match fetch_sandbox(db, sandbox_id).await {
             Ok(Some(sandbox)) => sandbox,
             Ok(None) => {
                 tracing::debug!(
@@ -666,7 +666,7 @@ impl SandboxController {
 
     pub async fn close_sandbox_port(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         protocol: Option<SandboxPortProtocol>,
@@ -684,7 +684,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -704,7 +704,7 @@ impl SandboxController {
         // reconcile enqueue below also locks this row, so updating the port
         // row first would permit an open/close deadlock.
         let locked_sandbox =
-            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut *tx, sandbox.id)
+            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
                 .await
                 .map_err(|err| {
                     db_contention_error("failed to lock sandbox for port close", &err)
@@ -713,7 +713,7 @@ impl SandboxController {
             return Err(ControllerError::not_found("Sandbox"));
         }
         let exposure = pplx_space_sandbox_store::port_exposures::upsert_closed(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             protocol,
             port as i32,
@@ -740,7 +740,7 @@ impl SandboxController {
         })?;
 
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             &[ReconcileRef::sandbox_desired_state(sandbox.id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -771,7 +771,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             // Unlike the upsert above, this arm *does* record a failure event,
             // and the difference is not an oversight. `COMMIT` acquires no
             // locks and runs no deferred checks — there is no `DEFERRABLE`
@@ -799,12 +799,12 @@ impl SandboxController {
 
     async fn reconcile_sandbox_port_exposure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         _sandbox: &Sandbox,
         exposure: SandboxPortExposure,
     ) -> Result<SandboxPortExposure, ControllerError> {
         enqueue_sandbox_reconcile_and_trigger(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
+            db,
             exposure.sandbox_id,
             &[ReconcileRef::sandbox_desired_state(exposure.sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -826,14 +826,14 @@ impl SandboxController {
 
     pub(super) async fn reconcile_open_sandbox_port_exposures_best_effort(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
     ) {
-        let Ok(Some(sandbox)) = fetch_sandbox(pool, sandbox_id).await else {
+        let Ok(Some(sandbox)) = fetch_sandbox(db, sandbox_id).await else {
             return;
         };
         let Ok(exposures) =
-            pplx_space_sandbox_store::port_exposures::list_open(pool, sandbox_id).await
+            pplx_space_sandbox_store::port_exposures::list_open(db, sandbox_id).await
         else {
             tracing::warn!(
                 sandbox_id = %sandbox_id,
@@ -844,7 +844,7 @@ impl SandboxController {
 
         for exposure in exposures {
             if let Err(error) = self
-                .reconcile_sandbox_port_exposure(pool, &sandbox, exposure.into())
+                .reconcile_sandbox_port_exposure(db, &sandbox, exposure.into())
                 .await
             {
                 tracing::warn!(

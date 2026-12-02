@@ -28,6 +28,7 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
     DegradedObservedState, write_degraded_observed_states,
 };
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 
 use super::*;
 use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
@@ -380,7 +381,7 @@ async fn run_action(
 ) -> Result<serde_json::Value, ControllerError> {
     controller
         .action(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             sandbox,
             identity(action),
@@ -1080,12 +1081,17 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
             let mut responded = None;
             let (moved_to, reported) = match writer {
                 Writer::Stamp => {
-                    maybe_update_sandbox_lifecycle(pool, sandbox_id, ActionStamp::Pause).await;
+                    maybe_update_sandbox_lifecycle(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        ActionStamp::Pause,
+                    )
+                    .await;
                     (Row::new("paused", "unplaced"), None)
                 }
                 Writer::StateStamp => {
                     maybe_mark_started_after_start(
-                        pool,
+                        &Db::from(pool.clone()),
                         sandbox_id,
                         StartSubstrate::ClaimsRestoring,
                     )
@@ -1093,9 +1099,12 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
                     (Row::new("started", "on_node"), None)
                 }
                 Writer::PostWake => {
-                    let updated =
-                        update_and_fetch_post_wake_sandbox(pool, sandbox_id, Some(NodeId::new()))
-                            .await;
+                    let updated = update_and_fetch_post_wake_sandbox(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        Some(NodeId::new()),
+                    )
+                    .await;
                     responded = updated
                         .as_ref()
                         .ok()
@@ -1922,7 +1931,7 @@ async fn observed_only_delete_without_an_observation_is_not_found() -> TestResul
     let controller = direct_controller(pool);
 
     let error = controller
-        .delete(pool, SandboxId::new(), None)
+        .delete(&Db::from(pool.clone()), SandboxId::new(), None)
         .await
         .expect_err("nothing observed the sandbox");
 
@@ -1946,7 +1955,9 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
     insert_resident(worker.state(), bystander, "running").await?;
     insert_observed_state(pool, sandbox_id, node_id).await?;
 
-    controller.delete(pool, sandbox_id, None).await?;
+    controller
+        .delete(&Db::from(pool.clone()), sandbox_id, None)
+        .await?;
 
     assert!(
         worker.state().get(&sandbox_id.to_string()).await.is_err(),
@@ -1967,7 +1978,7 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
 async fn redrive(pool: &PgPool, sandbox_id: SandboxId) {
     // A zero budget makes exactly one attempt: read, probe, fenced CAS.
     wake_completion_redrive(
-        pool.clone(),
+        Db::from(pool.clone()),
         direct_substrate(pool),
         sandbox_id,
         WakeCompletionAction::Wake,
@@ -2064,18 +2075,27 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
 
             let (result, moved_to) = match writer {
                 Writer::Intent => (
-                    begin_delete_against_active_fork(pool, sandbox_id)
+                    begin_delete_against_active_fork(&Db::from(pool.clone()), sandbox_id)
                         .await
                         .map(|_| ()),
                     SandboxLifecycle::Deleting,
                 ),
                 Writer::FailedDelete => (
-                    restore_lifecycle_after_failed_delete(pool, sandbox_id, target).await,
+                    restore_lifecycle_after_failed_delete(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        target,
+                    )
+                    .await,
                     target,
                 ),
                 Writer::FailedFinalize => (
-                    restore_lifecycle_after_failed_finalize_delete(pool, sandbox_id, Some(target))
-                        .await,
+                    restore_lifecycle_after_failed_finalize_delete(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        Some(target),
+                    )
+                    .await,
                     target,
                 ),
             };

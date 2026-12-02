@@ -622,7 +622,12 @@ pub async fn create_port_session(
     let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
     state
         .sandbox_controller
-        .ensure_sandbox_port_exposure_applied(&state.pool, &sandbox, request.port, "native")
+        .ensure_sandbox_port_exposure_applied(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &sandbox,
+            request.port,
+            "native",
+        )
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -686,7 +691,12 @@ pub async fn create_protocol_session(
     let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
     state
         .sandbox_controller
-        .ensure_sandbox_port_exposure_applied(&state.pool, &sandbox, request.port, "native")
+        .ensure_sandbox_port_exposure_applied(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &sandbox,
+            request.port,
+            "native",
+        )
         .await
         .map_err(|error| {
             tracing::warn!(

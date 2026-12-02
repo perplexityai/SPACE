@@ -14,7 +14,7 @@ use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1, proto::NetworkPolicy
 use pplx_space_node_mgr_client::proto::{AllowPortRequest, ExposePortRequest, NetworkProtocol};
 use pplx_space_node_model::NodePoolName;
 use pplx_space_policy_authority::PolicyAuthority;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_teardown::observed_states::ObservedSpacedVersion;
 use pplx_space_sandbox_teardown::{
@@ -44,7 +44,6 @@ use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileFacet};
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateName, TemplateReference, TemplateTag, TemplateVisibility,
 };
-use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -253,7 +252,7 @@ pub(crate) enum TemplateAccess {
 /// authorization decision happens in one place, in code, against the parsed
 /// [`TemplateVisibility`].
 pub(crate) async fn gate_template_access(
-    pool: &PgPool,
+    db: &Db,
     template_name: &TemplateName,
     caller_org: OrgId,
 ) -> Result<TemplateAccess, ControllerError> {
@@ -262,7 +261,7 @@ pub(crate) async fn gate_template_access(
         visibility,
         org_id: owner_org,
         desired_state,
-    }) = pplx_space_template_store::templates::access(pool, template_name)
+    }) = pplx_space_template_store::templates::access(db, template_name)
         .await
         .map_err(|err| db_contention_error("failed to load template for authorization", &err))?
     else {
@@ -307,16 +306,16 @@ pub(super) enum ReleaseMissReport {
 /// node's policy decides. Returns the release id and the named release's
 /// stored hash.
 async fn resolve_template_release(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateReference,
     runtime: RuntimeKind,
     caller_org: OrgId,
     miss_report: ReleaseMissReport,
 ) -> Result<(Uuid, String), ControllerError> {
     let (original, hash) =
-        resolve_original_release(pool, template, runtime, caller_org, miss_report).await?;
+        resolve_original_release(db, template, runtime, caller_org, miss_report).await?;
     let resolved =
-        crate::controllers::resolved_create_release(pool, template.name().as_str(), &hash, true)
+        crate::controllers::resolved_create_release(db, template.name().as_str(), &hash, true)
             .await?;
     Ok((resolved.unwrap_or(original), hash))
 }
@@ -327,7 +326,7 @@ async fn resolve_template_release(
 /// then [`resolve_template_release`]; anywhere else the release its tag or
 /// digest names, whose build the worker boots.
 async fn resolve_create_release(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateReference,
     runtime: RuntimeKind,
     caller_org: OrgId,
@@ -335,16 +334,16 @@ async fn resolve_create_release(
     boots_template_twins: bool,
 ) -> Result<(Uuid, String), ControllerError> {
     if boots_template_twins {
-        resolve_template_release(pool, template, runtime, caller_org, miss_report).await
+        resolve_template_release(db, template, runtime, caller_org, miss_report).await
     } else {
-        resolve_original_release(pool, template, runtime, caller_org, miss_report).await
+        resolve_original_release(db, template, runtime, caller_org, miss_report).await
     }
 }
 
 /// The release `template`'s tag or digest names: the tagged release, or a
 /// digest's original release, never a twin.
 async fn resolve_original_release(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateReference,
     runtime: RuntimeKind,
     caller_org: OrgId,
@@ -352,7 +351,7 @@ async fn resolve_original_release(
 ) -> Result<(Uuid, String), ControllerError> {
     let template_name = template.name().as_str();
 
-    let access = gate_template_access(pool, template.name(), caller_org).await?;
+    let access = gate_template_access(db, template.name(), caller_org).await?;
     if access == TemplateAccess::Denied {
         return Err(template_release_not_found(template, runtime));
     }
@@ -364,7 +363,7 @@ async fn resolve_original_release(
     let digest = match template.artifact_digest_prefix() {
         Some(prefix) => {
             let candidates = crate::template_releases_store::template_release_digests_with_prefix(
-                pool,
+                db,
                 template.name(),
                 prefix,
                 runtime,
@@ -378,7 +377,7 @@ async fn resolve_original_release(
                 Ok(digest) => Some(digest),
                 Err(DigestPrefixResolveError::NoMatch(_)) => {
                     return Err(release_miss(
-                        pool,
+                        db,
                         template,
                         runtime,
                         caller_org,
@@ -399,7 +398,7 @@ async fn resolve_original_release(
     };
     if let Some(digest) = digest {
         let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
-            pool,
+            db,
             template.name(),
             digest,
             runtime,
@@ -411,7 +410,7 @@ async fn resolve_original_release(
         return match resolved {
             Some(release) => Ok(release),
             None => {
-                Err(release_miss(pool, template, runtime, caller_org, access, miss_report).await?)
+                Err(release_miss(db, template, runtime, caller_org, access, miss_report).await?)
             }
         };
     }
@@ -422,16 +421,16 @@ async fn resolve_original_release(
     // An unknown tag is a miss, never another tag's release: running `latest`
     // in its place would boot something the caller did not ask for.
     if let Some(release) =
-        resolve_template_release_by_tag(pool, template.name(), tag, runtime, caller_org).await?
+        resolve_template_release_by_tag(db, template.name(), tag, runtime, caller_org).await?
     {
         return Ok(release);
     }
 
-    Err(release_miss(pool, template, runtime, caller_org, access, miss_report).await?)
+    Err(release_miss(db, template, runtime, caller_org, access, miss_report).await?)
 }
 
 async fn release_miss(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateReference,
     runtime: RuntimeKind,
     caller_org: OrgId,
@@ -440,7 +439,7 @@ async fn release_miss(
 ) -> Result<ControllerError, ControllerError> {
     match miss_report {
         ReleaseMissReport::Classified => {
-            classify_release_miss(pool, template, runtime, caller_org, access).await
+            classify_release_miss(db, template, runtime, caller_org, access).await
         }
         ReleaseMissReport::NotFound => Ok(template_release_not_found(template, runtime)),
     }
@@ -454,7 +453,7 @@ async fn release_miss(
 /// an absent or denied template stays the plain not-found, and the existence
 /// check that tells the two apart runs only then, on the failure path.
 async fn classify_release_miss(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateReference,
     runtime: RuntimeKind,
     caller_org: OrgId,
@@ -465,7 +464,7 @@ async fn classify_release_miss(
         return Ok(not_found);
     }
     let has_release = pplx_space_template_release_store::lookup::template_has_visible_release(
-        pool,
+        db,
         template.name(),
         caller_org,
     )
@@ -479,14 +478,14 @@ async fn classify_release_miss(
 }
 
 pub(crate) async fn resolve_template_release_by_tag(
-    pool: &PgPool,
+    db: &Db,
     template_name: &TemplateName,
     tag: &TemplateTag,
     runtime: RuntimeKind,
     caller_org: OrgId,
 ) -> Result<Option<(Uuid, String)>, ControllerError> {
     pplx_space_template_release_store::lookup::resolve_by_tag(
-        pool,
+        db,
         template_name,
         tag,
         runtime,
@@ -497,13 +496,13 @@ pub(crate) async fn resolve_template_release_by_tag(
 }
 
 async fn load_create_template_defaults(
-    pool: &PgPool,
+    db: &Db,
     template_name: &str,
     content_hash: &str,
     runtime: &str,
 ) -> Result<CreateTemplateDefaults, ControllerError> {
     let (network_policy, network_policy_generation) =
-        pplx_space_template_store::templates::present_network_policy(pool, template_name)
+        pplx_space_template_store::templates::present_network_policy(db, template_name)
             .await
             .map_err(|err| db_contention_error("failed to load template network policy", &err))?
             .map(|row| (row.network_policy_json, row.network_policy_generation))
@@ -511,7 +510,7 @@ async fn load_create_template_defaults(
 
     let default_auto_lifecycle =
         pplx_space_template_store::default_auto_lifecycle_policies::for_create(
-            pool,
+            db,
             template_name,
             content_hash,
             runtime,
@@ -868,25 +867,25 @@ fn validate_sandbox_port(port: u16) -> Result<u16, ControllerError> {
 }
 
 async fn load_tcp_sandbox_port_exposure(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     port: u16,
 ) -> Result<Option<SandboxPortExposure>, ControllerError> {
-    pplx_space_sandbox_store::port_exposures::get_tcp(pool, sandbox_id, port as i32)
+    pplx_space_sandbox_store::port_exposures::get_tcp(db, sandbox_id, port as i32)
         .await
         .map(|exposure| exposure.map(SandboxPortExposure::from))
         .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))
 }
 
 async fn mark_sandbox_port_exposure_applied(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     port: u16,
     active_node_id: NodeId,
     observation: &SandboxPortExposureApplyObservation,
 ) -> Result<SandboxPortExposure, ControllerError> {
     pplx_space_sandbox_store::port_exposures::mark_applied(
-        pool,
+        db,
         sandbox_id,
         port as i32,
         active_node_id,
@@ -899,7 +898,7 @@ async fn mark_sandbox_port_exposure_applied(
 }
 
 async fn mark_sandbox_port_exposure_failed(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     port: u16,
     active_node_id: NodeId,
@@ -908,7 +907,7 @@ async fn mark_sandbox_port_exposure_failed(
 ) {
     let error_message = error.to_string();
     if let Err(update_error) = pplx_space_sandbox_store::port_exposures::mark_failed(
-        pool,
+        db,
         sandbox_id,
         port as i32,
         active_node_id,
@@ -1130,12 +1129,12 @@ impl SandboxController {
     /// twins ([`super::substrate::TwinWorkerReader::read`]).
     pub async fn workers_not_reading_twins(
         &self,
-        pool: &PgPool,
+        db: &Db,
     ) -> Result<
         pplx_space_runtime_upgrade_campaign_store::TwinReaders,
         pplx_space_postgres_pool::DbError,
     > {
-        self.twin_worker_reader.read(pool).await
+        self.twin_worker_reader.read(db).await
     }
 
     /// Whether the substrate accepts a create pinned to a node pool (see
@@ -1211,10 +1210,10 @@ impl SandboxController {
     /// construction (it only runs after a proxied request already failed).
     pub async fn sandbox_wake_signal(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
     ) -> Result<Option<SandboxWakeSignal>, ControllerError> {
-        fetch_sandbox_wake_signal(pool, sandbox_id)
+        fetch_sandbox_wake_signal(db, sandbox_id)
             .await
             .map_err(|err| db_contention_error("failed to fetch sandbox wake signal", &err))
     }
@@ -1239,11 +1238,11 @@ fn sandbox_store_db_error(error: pplx_space_sandbox_store::SandboxStoreError) ->
 /// against the database's `NOW()` so it uses the same clock that wrote
 /// `lifecycle_changed_at`.
 pub(crate) async fn fetch_sandbox_wake_signal(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<Option<SandboxWakeSignal>, DbError> {
     let row = pplx_space_sandbox_store::runtime_access::runtime_access(
-        pool,
+        db,
         sandbox_id,
         POST_WAKE_LISTENER_REBIND_GRACE.as_secs_f64(),
     )

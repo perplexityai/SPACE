@@ -15,7 +15,7 @@
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_cluster_pool::WarmPoolStore;
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PUBLIC_SANDBOX_ID_PREFIX;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -26,7 +26,6 @@ use pplx_space_sandbox_store::direct::sandbox_listing::admin::{
 use pplx_space_semver::SemVer;
 use pplx_space_template_model::TemplateName;
 use serde::Serialize;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -267,7 +266,7 @@ impl SandboxController {
     /// follow.
     pub(crate) async fn admin_sandbox_page(
         &self,
-        pool: &PgPool,
+        db: &Db,
         filter: &AdminSandboxFilter,
         cursor: Option<SandboxPageCursor>,
         limit: u32,
@@ -282,7 +281,7 @@ impl SandboxController {
         };
         let rows = match (budget, &filter.search) {
             (PageBudget::Unbounded, None) => {
-                let rows = admin_listing::list(pool, store_filter, i64::from(limit)).await?;
+                let rows = admin_listing::list(db, store_filter, i64::from(limit)).await?;
                 return Ok(ListPage {
                     rows,
                     has_more: false,
@@ -290,16 +289,16 @@ impl SandboxController {
             }
             (PageBudget::Unbounded, Some(search)) => {
                 let rows =
-                    admin_listing::search_list(pool, store_filter, &search.ids, i64::from(limit))
+                    admin_listing::search_list(db, store_filter, &search.ids, i64::from(limit))
                         .await?;
                 return Ok(ListPage {
                     rows,
                     has_more: false,
                 });
             }
-            (PageBudget::Bounded, None) => admin_listing::page(pool, store_filter, &walk).await?,
+            (PageBudget::Bounded, None) => admin_listing::page(db, store_filter, &walk).await?,
             (PageBudget::Bounded, Some(search)) => {
-                admin_listing::search_page(pool, store_filter, &search.ids, &walk).await?
+                admin_listing::search_page(db, store_filter, &search.ids, &walk).await?
             }
         };
         let page = ListPage::from_rows(rows, limit as usize, |row| row.has_next);
@@ -327,7 +326,7 @@ impl SandboxController {
     /// once the observed rows outgrow `hash_mem`.
     pub async fn admin_spaced_version_counts(
         &self,
-        pool: &PgPool,
+        db: &Db,
         org_id: Option<OrgId>,
     ) -> Result<Vec<SpacedVersionCount>, ControllerError> {
         // A row nodes report with no sandbox row is a pool slot as
@@ -336,10 +335,10 @@ impl SandboxController {
         // org-scoped count has no such rows. A row that appears between the
         // two reads counts as observed-local until the next count.
         let pool_reserved = if org_id.is_none() {
-            let rowless = pplx_space_sandbox_teardown::observed_states::rowless_sandbox_ids(pool)
+            let rowless = pplx_space_sandbox_teardown::observed_states::rowless_sandbox_ids(db)
                 .await
                 .map_err(|err| db_contention_error("list the rowless observed sandboxes", &err))?;
-            WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()))
+            WarmPoolStore::new(db.clone())
                 .pool_reservations(&rowless)
                 .await
                 .map_err(|err| {
@@ -352,7 +351,7 @@ impl SandboxController {
             Vec::new()
         };
         let rows = pplx_space_sandbox_store::spaced_version_counts::count_by_spaced_version(
-            pool,
+            db,
             org_id,
             &pool_reserved,
         )

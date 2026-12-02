@@ -150,8 +150,7 @@ fn classify_fork_attempt(
 
 #[derive(Clone)]
 pub struct ForkSandboxOperationExecutor {
-    /// The pool `store` runs on, for the sandbox controller's reads and
-    /// deletes, which still take the driver's pool.
+    /// The pool `store` runs on, for the sandbox reads (`fetch_sandbox`).
     pool: PgPool,
     store: ForkOperationStore,
     substrate: Substrate,
@@ -349,7 +348,7 @@ impl ForkSandboxOperationExecutor {
                 continue;
             }
             self.controller
-                .delete_control_plane(&self.pool, target_id, Some(&target))
+                .delete_control_plane(self.store.db(), target_id, Some(&target))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }
@@ -465,7 +464,7 @@ impl ForkSandboxOperationExecutor {
             ));
         }
         let org_byok_enabled =
-            crate::controllers::sandbox::org_byok_enabled(&self.pool, operation.org_id)
+            crate::controllers::sandbox::org_byok_enabled(self.store.db(), operation.org_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         validate_source_encryption(org_byok_enabled, source.volume_encryption)?;
@@ -1108,7 +1107,7 @@ impl ForkSandboxOperationExecutor {
                     claim_token,
                     operation,
                     self.controller.restore_fork_disk_as_new(
-                        &self.pool,
+                        self.store.db(),
                         &actor,
                         &request,
                         SandboxApiMetricIdentity::ecw("fork"),
@@ -1288,7 +1287,7 @@ impl ForkSandboxOperationExecutor {
                 return Ok(());
             }
             self.controller
-                .delete(&self.pool, target_id, Some(sandbox))
+                .delete(self.store.db(), target_id, Some(sandbox))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }

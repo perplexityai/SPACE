@@ -2566,7 +2566,11 @@ mod admission_pool_claim {
             crate::public_sandbox_operations::controller_create_request(fixture.request(), None);
         assert_eq!(
             controller
-                .plan_admission_pool_claim(&fixture.db.pool, fixture.org_id, &request)
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
+                    fixture.org_id,
+                    &request
+                )
                 .await,
             AdmissionPoolPlan::Eligible {
                 template_release_id: fixture.release_id
@@ -2580,13 +2584,21 @@ mod admission_pool_claim {
         );
         assert_eq!(
             controller
-                .plan_admission_pool_claim(&fixture.db.pool, fixture.org_id, &pinned)
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
+                    fixture.org_id,
+                    &pinned
+                )
                 .await,
             AdmissionPoolPlan::Ineligible
         );
         assert_eq!(
             controller
-                .plan_admission_pool_claim(&fixture.db.pool, OrgId::new(), &request)
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
+                    OrgId::new(),
+                    &request
+                )
                 .await,
             AdmissionPoolPlan::Ineligible
         );

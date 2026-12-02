@@ -92,7 +92,7 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
 
     controller
         .action(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             Some(&sandbox),
             SandboxApiMetricIdentity::native(SandboxAction::Suspend.as_str()),

@@ -26,7 +26,7 @@ pub struct SpacedListOptions {
 impl SandboxController {
     pub(crate) async fn control_runtime_client(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         action: super::lifecycle::SandboxAction,
     ) -> Result<RuntimeClient, ControllerError> {
@@ -44,7 +44,7 @@ impl SandboxController {
         // `action` is the caller's verb (`Update`, etc.) so the 409 body
         // names the operation the user actually invoked instead of the
         // misleading literal `wake`.
-        super::lifecycle::ensure_resolved_node_not_draining(pool, sandbox.id, action).await?;
+        super::lifecycle::ensure_resolved_node_not_draining(db, sandbox.id, action).await?;
         // Pass the limiter into the first `runtime_client` call: on the k8s
         // substrate it does in-line recovery (recreating a pod) for a
         // recoverable non-dormant lifecycle whose pod is gone, and that
@@ -112,7 +112,7 @@ impl SandboxController {
 
     pub(super) async fn spaced_client(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         activity: Option<ExecutionActivityKind>,
@@ -124,11 +124,11 @@ impl SandboxController {
             client,
             sandbox,
             space_api_route_token,
-        } = Box::pin(self.spaced_runtime_grant(pool, sandbox, metric_identity, activity)).await?;
+        } = Box::pin(self.spaced_runtime_grant(db, sandbox, metric_identity, activity)).await?;
         Ok(SpacedSandboxClient {
             client,
             substrate: self.substrate.clone(),
-            pool: pool.clone(),
+            db: db.clone(),
             sandbox,
             space_api_route_token,
             route_ed25519_authority: self.route_ed25519_authority.clone(),
@@ -151,13 +151,13 @@ impl SandboxController {
     /// reconnect can recover a lost pod and passes the gate again.
     pub(super) async fn reachable_spaced_client(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         activity: Option<ExecutionActivityKind>,
     ) -> Result<SpacedSandboxClient, ControllerError> {
         super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            pool,
+            db,
             sandbox,
             super::lifecycle::SandboxAction::Spaced,
         )
@@ -169,11 +169,11 @@ impl SandboxController {
             .ok_or_else(|| {
                 ControllerError::service_unavailable("sandbox runtime is not reachable")
             })?;
-        let authoritative_sandbox = fetch_authoritative_route_sandbox(pool, sandbox).await?;
+        let authoritative_sandbox = fetch_authoritative_route_sandbox(db, sandbox).await?;
         Ok(SpacedSandboxClient {
             client,
             substrate: self.substrate.clone(),
-            pool: pool.clone(),
+            db: db.clone(),
             sandbox: authoritative_sandbox.clone(),
             space_api_route_token: space_api_bridge_route_token(
                 self.route_ed25519_authority.as_deref(),
@@ -188,14 +188,14 @@ impl SandboxController {
 
     pub async fn spaced_wait_ready(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         id: SandboxId,
         timeout: Option<prost_types::Duration>,
     ) -> Result<SpacedWaitReadyResponse, ControllerError> {
         let mut client = self
-            .spaced_client(pool, sandbox, metric_identity, None)
+            .spaced_client(db, sandbox, metric_identity, None)
             .await?;
         client
             .spaced_wait_ready(SpacedWaitReadyRequest {
@@ -207,7 +207,7 @@ impl SandboxController {
 
     pub async fn spaced_stat(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         id: SandboxId,
@@ -216,7 +216,7 @@ impl SandboxController {
     ) -> Result<SpacedStatResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -233,7 +233,7 @@ impl SandboxController {
 
     pub async fn spaced_list(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         id: SandboxId,
@@ -241,7 +241,7 @@ impl SandboxController {
     ) -> Result<SpacedFileInfoStream, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -259,14 +259,14 @@ impl SandboxController {
 
     pub async fn spaced_read(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedReadRequest,
     ) -> Result<SpacedFileChunkStream, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -277,14 +277,14 @@ impl SandboxController {
 
     pub async fn spaced_write(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: impl Stream<Item = SpacedWriteRequest> + Send + 'static,
     ) -> Result<SpacedWriteResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -295,14 +295,14 @@ impl SandboxController {
 
     pub async fn spaced_write_batch(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedWriteBatchRequest,
     ) -> Result<SpacedWriteBatchResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -313,14 +313,14 @@ impl SandboxController {
 
     pub async fn spaced_mkdir(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedMkdirRequest,
     ) -> Result<SpacedMkdirResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -331,14 +331,14 @@ impl SandboxController {
 
     pub async fn spaced_remove(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedRemoveRequest,
     ) -> Result<SpacedRemoveResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -349,14 +349,14 @@ impl SandboxController {
 
     pub async fn spaced_rename(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedRenameRequest,
     ) -> Result<SpacedRenameResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -367,14 +367,14 @@ impl SandboxController {
 
     pub async fn spaced_watch(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedWatchRequest,
     ) -> Result<SpacedFileEventStream, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -385,14 +385,14 @@ impl SandboxController {
 
     pub async fn spaced_create_watcher(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedCreateWatcherRequest,
     ) -> Result<SpacedCreateWatcherResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -403,14 +403,14 @@ impl SandboxController {
 
     pub async fn spaced_normalize_watch_root(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedNormalizeWatchRootRequest,
     ) -> Result<SpacedNormalizeWatchRootResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -421,14 +421,14 @@ impl SandboxController {
 
     pub async fn spaced_get_watcher_events(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedGetWatcherEventsRequest,
     ) -> Result<SpacedGetWatcherEventsResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -439,14 +439,14 @@ impl SandboxController {
 
     pub async fn spaced_remove_watcher(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedRemoveWatcherRequest,
     ) -> Result<SpacedRemoveWatcherResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -457,14 +457,14 @@ impl SandboxController {
 
     pub async fn spaced_enable_file_changes(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedEnableFileChangesRequest,
     ) -> Result<SpacedEnableFileChangesResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -475,14 +475,14 @@ impl SandboxController {
 
     pub async fn spaced_disable_file_changes(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedDisableFileChangesRequest,
     ) -> Result<SpacedDisableFileChangesResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -493,14 +493,14 @@ impl SandboxController {
 
     pub async fn spaced_get_modified_files(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedGetModifiedFilesRequest,
     ) -> Result<SpacedGetModifiedFilesResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -511,7 +511,7 @@ impl SandboxController {
 
     pub async fn spaced_start_process(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedStartProcessRequest,
@@ -519,7 +519,7 @@ impl SandboxController {
     ) -> Result<SpacedProcessEventStream, ControllerError> {
         let mut client = self
             .reachable_spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Command),
@@ -539,7 +539,7 @@ impl SandboxController {
 
     pub async fn spaced_connect_process(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedConnectProcessRequest,
@@ -547,7 +547,7 @@ impl SandboxController {
     ) -> Result<SpacedProcessEventStream, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -570,7 +570,7 @@ impl SandboxController {
     /// sandbox whose guest supports the filter; an older guest lists all.
     pub async fn spaced_list_processes(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         id: SandboxId,
@@ -579,7 +579,7 @@ impl SandboxController {
     ) -> Result<SpacedListProcessesResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -598,14 +598,14 @@ impl SandboxController {
 
     pub async fn spaced_send_signal(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedSendSignalRequest,
     ) -> Result<SpacedSendSignalResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -616,14 +616,14 @@ impl SandboxController {
 
     pub async fn spaced_kill_process(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         request: SpacedKillProcessRequest,
     ) -> Result<SpacedKillProcessResponse, ControllerError> {
         let mut client = self
             .spaced_client(
-                pool,
+                db,
                 sandbox,
                 metric_identity,
                 Some(ExecutionActivityKind::Access),
@@ -647,7 +647,7 @@ pub(crate) async fn connect_spaced_runtime_client(
     // lost-pod recreate on reconnect is still charged via `charge` in the
     // substrate recovery branch.
     charge_entrypoint: bool,
-    pool: &PgPool,
+    db: &Db,
     sandbox: &Sandbox,
     metric_identity: SandboxApiMetricIdentity,
     activity: Option<ExecutionActivityKind>,
@@ -668,7 +668,7 @@ pub(crate) async fn connect_spaced_runtime_client(
     // `activity`, so status / wait_ready (`None`) can't race the drain
     // reconciler either.
     super::lifecycle::ensure_access_path_not_blocked_by_drain(
-        pool,
+        db,
         sandbox,
         super::lifecycle::SandboxAction::Spaced,
     )
@@ -768,11 +768,11 @@ fn complete_space_api_route_identity(
 }
 
 async fn fetch_authoritative_route_sandbox(
-    pool: &PgPool,
+    db: &Db,
     sandbox: &Sandbox,
 ) -> Result<Sandbox, ControllerError> {
     let route_identity =
-        sandbox_store::direct::route_reads::authoritative_route_identity(pool, sandbox.id)
+        sandbox_store::direct::route_reads::authoritative_route_identity(db, sandbox.id)
             .await
             .map_err(|error| {
                 db_contention_error("reload authoritative sandbox route identity", &error)
@@ -810,7 +810,7 @@ fn process_stream_open_timeout_error(
 pub(super) struct SpacedSandboxClient {
     client: RuntimeClient,
     substrate: Substrate,
-    pool: PgPool,
+    db: Db,
     sandbox: Sandbox,
     space_api_route_token: Option<SpaceApiRouteEd25519Token>,
     route_ed25519_authority: Option<std::sync::Arc<SpaceApiRouteEd25519Authority>>,
@@ -1038,7 +1038,7 @@ impl SpacedSandboxClient {
             // charges via the recovery policy derived by the helper.
             false,
             self.route_ed25519_authority.as_deref(),
-            &self.pool,
+            &self.db,
             &self.sandbox,
             self.metric_identity,
             self.activity,

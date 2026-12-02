@@ -12,6 +12,7 @@ use pplx_space_sandbox_model::{
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_store::templates::{self, NewTemplate};
+use sqlx::PgPool;
 use time::Duration;
 
 use super::*;
@@ -178,7 +179,13 @@ async fn page(
     limit: u32,
 ) -> Result<ListPage<Sandbox>, pplx_space_postgres_pool::DbError> {
     controller(pool)
-        .admin_sandbox_page(pool, filter, after, limit, PageBudget::Bounded)
+        .admin_sandbox_page(
+            &Db::from(pool.clone()),
+            filter,
+            after,
+            limit,
+            PageBudget::Bounded,
+        )
         .await
 }
 
@@ -190,7 +197,13 @@ async fn listed_ids(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult<
 /// The legacy unpaged list, which runs its own statement.
 async fn unpaged(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult<ListPage<Sandbox>> {
     Ok(controller(pool)
-        .admin_sandbox_page(pool, filter, None, 100, PageBudget::Unbounded)
+        .admin_sandbox_page(
+            &Db::from(pool.clone()),
+            filter,
+            None,
+            100,
+            PageBudget::Unbounded,
+        )
         .await?)
 }
 
@@ -318,7 +331,13 @@ async fn the_first_page_is_the_list_from_before_paging() -> TestDbResult<()> {
                 ..AdminSandboxFilter::default()
             };
             let listed = controller(&db.pool)
-                .admin_sandbox_page(&db.pool, &filter, None, limit, PageBudget::Unbounded)
+                .admin_sandbox_page(
+                    &Db::from(db.pool.clone()),
+                    &filter,
+                    None,
+                    limit,
+                    PageBudget::Unbounded,
+                )
                 .await?;
             let listed = listed
                 .rows
@@ -1332,14 +1351,24 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
             ..AdminSandboxFilter::default()
         };
         let listed = controller
-            .admin_sandbox_page(&db.pool, &filter, None, 1000, PageBudget::Unbounded)
+            .admin_sandbox_page(
+                &Db::from(db.pool.clone()),
+                &filter,
+                None,
+                1000,
+                PageBudget::Unbounded,
+            )
             .await?;
         let responses = controller
-            .list_responses(&db.pool, &listed.rows, filter.is_unfiltered())
+            .list_responses(
+                &Db::from(db.pool.clone()),
+                &listed.rows,
+                filter.is_unfiltered(),
+            )
             .await
             .map_err(|error| format!("{error:?}"))?;
         let counts = controller
-            .admin_spaced_version_counts(&db.pool, org_id)
+            .admin_spaced_version_counts(&Db::from(db.pool.clone()), org_id)
             .await
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(counted(&counts), tally(&responses), "org {org_id:?}");
@@ -1360,7 +1389,7 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
         }
     }
     let everywhere = controller
-        .admin_spaced_version_counts(&db.pool, None)
+        .admin_spaced_version_counts(&Db::from(db.pool.clone()), None)
         .await
         .map_err(|error| format!("{error:?}"))?;
     let has = |template: &str, resource_type| {

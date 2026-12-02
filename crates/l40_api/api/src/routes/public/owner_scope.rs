@@ -145,7 +145,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         };
         let mut sandbox = state
             .sandbox_controller
-            .scoped_sandbox(&state.pool, &scope, sandbox_id.into())
+            .scoped_sandbox(
+                &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                &scope,
+                sandbox_id.into(),
+            )
             .await
             .map_err(super::sandboxes::controller_error)?;
         if sandbox.is_none() {
@@ -193,7 +197,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                     // read has a row by now.
                     sandbox = state
                         .sandbox_controller
-                        .scoped_sandbox(&state.pool, &scope, sandbox_id.into())
+                        .scoped_sandbox(
+                            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                            &scope,
+                            sandbox_id.into(),
+                        )
                         .await
                         .map_err(super::sandboxes::controller_error)?;
                     // A delete with this key that canceled the create recorded
@@ -222,7 +230,12 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
             // may wake a suspended sandbox. Never renew another subject's grant.
             state
                 .sandbox_controller
-                .upsert_federated_service_grant(&state.pool, sandbox.id, owner, &grant)
+                .upsert_federated_service_grant(
+                    &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+                    sandbox.id,
+                    owner,
+                    &grant,
+                )
                 .await
                 .map_err(super::sandboxes::controller_error)?;
         }

@@ -349,7 +349,7 @@ where
 impl SandboxController {
     pub async fn update(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         id: SandboxId,
         req: UpdateSandboxRequest,
@@ -358,7 +358,7 @@ impl SandboxController {
         let mut network_policy_generation = None;
         if let Some(metadata) = req.metadata {
             sandbox_store::update_desired_state(
-                pool,
+                db,
                 id,
                 sandbox_store::SandboxDesiredStatePatch {
                     metadata: Some(&metadata),
@@ -380,7 +380,7 @@ impl SandboxController {
         if req.vcpu.is_some() || req.memory_mib.is_some() || req.pids_max.is_some() {
             let memory_mib = to_field_patch(req.memory_mib, "memory_mib")?;
             let mut client = self
-                .control_runtime_client(pool, sandbox, super::lifecycle::SandboxAction::Update)
+                .control_runtime_client(db, sandbox, super::lifecycle::SandboxAction::Update)
                 .await?;
             client
                 .update_sandbox(UpdateRequest {
@@ -400,7 +400,7 @@ impl SandboxController {
             // CPU quota and pids_max updates apply only to this execution.
             if req.memory_mib.is_some() {
                 sandbox_store::update_desired_state(
-                    pool,
+                    db,
                     id,
                     sandbox_store::SandboxDesiredStatePatch {
                         memory_mib,
@@ -429,7 +429,7 @@ impl SandboxController {
                     // `sandboxes` records no runtime, so this resolves as
                     // Firecracker, and a miss stays the plain not-found.
                     self.template_default_auto_lifecycle(
-                        pool,
+                        db,
                         template,
                         sandbox.content_hash.as_deref(),
                         RuntimeKind::Firecracker,
@@ -438,13 +438,12 @@ impl SandboxController {
                     .await?
                 }
             };
-            self.set_auto_lifecycle_policy(pool, sandbox, policy)
-                .await?;
+            self.set_auto_lifecycle_policy(db, sandbox, policy).await?;
         }
 
         if let Some(patch) = req.network_policy {
             network_policy_generation = Some(
-                self.set_network_policy(pool, sandbox, patch, expected_network_policy_generation)
+                self.set_network_policy(db, sandbox, patch, expected_network_policy_generation)
                     .await?,
             );
         }
@@ -454,7 +453,7 @@ impl SandboxController {
 
     pub async fn set_network_policy(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         patch: SandboxNetworkPolicyPatch,
         expected_generation: Option<u64>,
@@ -468,11 +467,7 @@ impl SandboxController {
         } else {
             "inherit_template_default"
         };
-        let profiles = crate::egress_profiles::load(
-            &pplx_space_postgres_pool::Db::from(pool.clone()),
-            sandbox.id,
-        )
-        .await?;
+        let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
         let policy_override = self
             .egress_profiles
             .resolve(&profiles)?
@@ -517,11 +512,11 @@ impl SandboxController {
                 ControllerError::internal(error)
             })?;
 
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin sandbox network policy update", &err)
         })?;
         let generation = sandbox_store::intent::set_network_policy_override(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             policy_override_json,
             expected_generation.map(|generation| generation as i64),
@@ -564,7 +559,7 @@ impl SandboxController {
             sandbox.id,
         ))];
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             &refs,
             ReconcileReason::SandboxNetworkPolicyUpdated,
@@ -598,7 +593,7 @@ impl SandboxController {
             }
             mapped
         })?;
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             SandboxEvent::new(
                 sandbox.id,
                 SandboxEventType::NetworkPolicyUpdateFailed,
@@ -623,20 +618,20 @@ impl SandboxController {
 
     pub async fn set_snapshots_enabled_desired(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         enabled: bool,
     ) -> Result<serde_json::Value, ControllerError> {
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin sandbox snapshot intent update", &err)
         })?;
-        sandbox_store::intent::set_snapshots_enabled_desired(&mut *tx, sandbox.id, enabled)
+        sandbox_store::intent::set_snapshots_enabled_desired(&mut tx, sandbox.id, enabled)
             .await
             .map_err(|err| db_contention_error("failed to update sandbox snapshot intent", &err))?;
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox.id)];
         let reconcile_queued = enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut *tx,
+            &mut tx,
             sandbox.id,
             &refs,
             ReconcileReason::SandboxDesiredStateUpdated,
@@ -646,7 +641,7 @@ impl SandboxController {
             db_contention_error("failed to enqueue sandbox snapshot reconciliation", &error)
         })?
         .is_some();
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             db_contention_error("failed to commit sandbox snapshot intent", &error)
         })?;
         Ok(serde_json::json!({
@@ -661,18 +656,18 @@ impl SandboxController {
 
     pub async fn set_auto_lifecycle_policy(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         mut policy: AutoLifecyclePolicy,
     ) -> Result<(), ControllerError> {
         policy.normalize_in_place();
         validate_v1_policy(&policy).map_err(ControllerError::bad_request)?;
 
-        let mut tx = pool.begin().await.map_err(DbError::from).map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin sandbox auto lifecycle update", &err)
         })?;
         Self::persist_auto_lifecycle_policy(&mut tx, sandbox.id, &policy).await?;
-        tx.commit().await.map_err(DbError::from).map_err(|error| {
+        tx.commit().await.map_err(|error| {
             db_contention_error("failed to commit sandbox auto lifecycle", &error)
         })?;
 
@@ -680,11 +675,11 @@ impl SandboxController {
     }
 
     async fn persist_auto_lifecycle_policy(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         policy: &AutoLifecyclePolicy,
     ) -> Result<(), ControllerError> {
-        sandbox_store::set_auto_lifecycle_policy(&mut **tx, sandbox_id, policy)
+        sandbox_store::set_auto_lifecycle_policy(&mut *tx, sandbox_id, policy)
             .await
             .map_err(|error| {
                 db_contention_error(
@@ -695,7 +690,7 @@ impl SandboxController {
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox_id)];
         enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut **tx,
+            &mut *tx,
             sandbox_id,
             &refs,
             ReconcileReason::SandboxDesiredStateUpdated,
@@ -724,7 +719,7 @@ impl SandboxController {
     /// this never starts one.
     pub(crate) async fn set_access_idle_timeout(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         timeout_secs: u32,
         observed_at: prost_types::Timestamp,
@@ -737,7 +732,7 @@ impl SandboxController {
                 pplx_space_feature_flags::SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG,
                 &sandbox.id.to_string(),
             ) {
-                let execution = sandbox_store::auto_lifecycle_execution(pool, sandbox.id)
+                let execution = sandbox_store::auto_lifecycle_execution(db, sandbox.id)
                     .await
                     .map_err(|error| {
                         db_contention_error(
@@ -771,20 +766,19 @@ impl SandboxController {
             let (execution, intent, presence) = if let Some(unlocked) = unlocked {
                 unlocked
             } else {
-                let mut tx = pool
+                let mut tx = db
                     .begin()
                     .await
-                    .map_err(DbError::from)
                     .map_err(|error| db_contention_error("begin timeout intent", &error))?;
                 // Lock separately from the joined read: after waiting for an
                 // activation's row lock, READ COMMITTED must see its new claim.
-                let locked = sandbox_store::row_locks::lock_id(&mut *tx, sandbox.id)
+                let locked = sandbox_store::row_locks::lock_id(&mut tx, sandbox.id)
                     .await
                     .map_err(|error| db_contention_error("lock timeout intent", &error))?;
                 if locked.is_none() {
                     return Err(ControllerError::not_found("sandbox no longer exists"));
                 }
-                let execution = sandbox_store::auto_lifecycle_execution(&mut *tx, sandbox.id)
+                let execution = sandbox_store::auto_lifecycle_execution(&mut tx, sandbox.id)
                     .await
                     .map_err(|error| {
                         db_contention_error(
@@ -806,7 +800,6 @@ impl SandboxController {
                 }
                 tx.commit()
                     .await
-                    .map_err(DbError::from)
                     .map_err(|error| db_contention_error("commit timeout intent", &error))?;
                 (execution, intent, presence)
             };
@@ -818,7 +811,7 @@ impl SandboxController {
             // observation. Missing identity alone cannot authorize a new wake.
             let (client, generation) = match execution.execution_generation {
                 Some(generation) => (
-                    self.observe_deadline_execution(pool, sandbox.id, generation, deadline)
+                    self.observe_deadline_execution(db, sandbox.id, generation, deadline)
                         .await?,
                     generation,
                 ),
@@ -1016,7 +1009,7 @@ impl SandboxController {
     /// clock again. Reuse the resolved channel, and never retarget a replacement.
     async fn observe_deadline_execution(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         generation: i64,
         deadline: tokio::time::Instant,
@@ -1024,7 +1017,7 @@ impl SandboxController {
         use pplx_space_sbx_mgr_client::proto::StateRequest;
         let mut client: Option<RuntimeClient> = None;
         loop {
-            let current = sandbox_store::auto_lifecycle_execution(pool, sandbox_id)
+            let current = sandbox_store::auto_lifecycle_execution(db, sandbox_id)
                 .await
                 .map_err(|error| {
                     db_contention_error("observe timeout ownership", &sandbox_store_db_error(error))
@@ -1090,7 +1083,7 @@ impl SandboxController {
 
     pub async fn rollback(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         id: SandboxId,
         snapshot_name: String,
@@ -1106,14 +1099,14 @@ impl SandboxController {
         // restart is refused by the sealed node itself.
         if auto_restart {
             super::lifecycle::ensure_access_path_not_blocked_by_drain(
-                pool,
+                db,
                 sandbox,
                 super::lifecycle::SandboxAction::Rollback,
             )
             .await?;
         } else {
             super::lifecycle::ensure_stop_admitted_by_drain(
-                pool,
+                db,
                 sandbox.id,
                 super::lifecycle::SandboxAction::Rollback,
             )
@@ -1165,7 +1158,7 @@ impl SandboxController {
         }))
     }
 
-    pub(super) async fn rollback_created_sandbox(&self, pool: &PgPool, sandbox_id: SandboxId) {
+    pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
         // Keep teardown request-owned until admission succeeds or its retry
         // window ends. Each in-flight call keeps its substrate-specific bounds;
         // durable ownership after exhausted rollback is a separate obligation.
@@ -1184,11 +1177,11 @@ impl SandboxController {
             );
         }
         let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
-        match pool.begin().await {
+        match db.begin().await {
             Ok(mut tx) => {
                 let result = async {
-                    delete_reconcile_state_for_elements(&mut *tx, &cleanup_refs).await?;
-                    sandbox_store::create::delete_failed_create(&mut *tx, sandbox_id).await?;
+                    delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
+                    sandbox_store::create::delete_failed_create(&mut tx, sandbox_id).await?;
                     tx.commit().await
                 }
                 .await;
@@ -1207,7 +1200,7 @@ impl SandboxController {
                     "failed to begin sandbox create rollback cleanup transaction"
                 );
                 if let Err(delete_err) =
-                    sandbox_store::create::delete_failed_create(pool, sandbox_id).await
+                    sandbox_store::create::delete_failed_create(db, sandbox_id).await
                 {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,

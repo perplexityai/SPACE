@@ -265,7 +265,11 @@ pub(crate) async fn create_native_sandbox_operation(
         Some(controller) => {
             let controller_request = controller_create_request(request.clone(), None);
             match controller
-                .plan_admission_pool_claim(pool, org_id, &controller_request)
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(pool.clone()),
+                    org_id,
+                    &controller_request,
+                )
                 .await
             {
                 AdmissionPoolPlan::Eligible {
@@ -748,7 +752,11 @@ pub async fn get_sandbox_stats(
     }
     let stats = state
         .sandbox_controller
-        .stats(&state.pool, &sandbox, sandbox_id.into())
+        .stats(
+            &pplx_space_postgres_pool::Db::from(state.pool.clone()),
+            &sandbox,
+            sandbox_id.into(),
+        )
         .await
         .map_err(controller_error)?;
     Ok(Json(public_stats_response(sandbox_id, stats)))
@@ -810,7 +818,7 @@ fn sandbox_metrics_stream(
                 .state
                 .sandbox_controller
                 .stats(
-                    &stream.state.pool,
+                    &pplx_space_postgres_pool::Db::from(stream.state.pool.clone()),
                     &stream.sandbox,
                     stream.sandbox_id.into(),
                 )

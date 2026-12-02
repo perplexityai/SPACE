@@ -22,8 +22,9 @@ async fn postgres_failed_pooled_create_defers_cleanup_to_the_reconciler() -> Tes
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -35,13 +36,15 @@ async fn postgres_failed_pooled_create_defers_cleanup_to_the_reconciler() -> Tes
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
     claim.pool_slot_id =
         Some(seed_claimed_slot(&db.pool, pool_config_id, release_id, "seed", &claim).await?);
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "k8s").await?;
     tx.commit().await?;
     let substrate = substrate_with_store(db.pool.clone());
 
     let cleanup = SandboxController::rollback_failed_pooled_create_with_substrate(
-        &substrate, &db.pool, &claim,
+        &substrate,
+        &Db::from(db.pool.clone()),
+        &claim,
     )
     .await?;
 

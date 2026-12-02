@@ -97,7 +97,7 @@ async fn control_runtime_client_wakes_only_kubernetes_rows_after_an_unreachable_
 
         let status = match controller
             .control_runtime_client(
-                &pool,
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
                 &sandbox,
                 crate::controllers::sandbox::lifecycle::SandboxAction::Update,
             )
@@ -281,7 +281,11 @@ async fn control_runtime_client_admits_the_fallback_wake_it_runs() -> TestResult
         );
 
         let connected = controller
-            .control_runtime_client(&pool, &sandbox, SandboxAction::Update)
+            .control_runtime_client(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                &sandbox,
+                SandboxAction::Update,
+            )
             .await;
 
         assert!(connected.is_err(), "{managed_by}: no runtime to reach");

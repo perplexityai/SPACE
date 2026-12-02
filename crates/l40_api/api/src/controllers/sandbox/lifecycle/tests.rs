@@ -1,6 +1,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
@@ -451,7 +452,7 @@ async fn rejected_activation_emits_no_orphaned_requested_event() -> TestResult {
     let guard = tracing::subscriber::set_default(subscriber);
     let result = controller
         .action(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             sandbox_id,
             Some(&sandbox),
             crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("start"),
@@ -509,7 +510,7 @@ async fn direct_start_restore_spends_deferred_admission_at_entry() -> TestResult
     // Act.
     let error = controller
         .action(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             sandbox_id,
             Some(&sandbox),
             crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("start"),
@@ -543,7 +544,7 @@ async fn delete_fork_guard_persists_delete_intent_before_runtime_teardown() -> T
     )
     .await?;
 
-    begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
+    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
 
     let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "deleting");
@@ -556,9 +557,9 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
-    let previous = begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
+    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
     restore_lifecycle_after_failed_delete(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         previous.expect("persisted sandbox has a previous lifecycle"),
     )
@@ -575,8 +576,13 @@ async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
 
-    let previous = begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
-    restore_lifecycle_after_failed_finalize_delete(&db.pool, sandbox_id, previous).await?;
+    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    restore_lifecycle_after_failed_finalize_delete(
+        &Db::from(db.pool.clone()),
+        sandbox_id,
+        previous,
+    )
+    .await?;
 
     let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "paused");
@@ -588,7 +594,7 @@ async fn finalize_failure_accepts_an_already_deleted_row() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
 
     restore_lifecycle_after_failed_finalize_delete(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         SandboxId::new(),
         Some(SandboxLifecycle::Paused),
     )
@@ -601,7 +607,8 @@ async fn finalize_failure_accepts_an_already_deleted_row() -> TestResult {
 async fn delete_fork_guard_allows_observed_only_cleanup_without_a_sandbox_row() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
 
-    let previous = begin_delete_against_active_fork(&db.pool, SandboxId::new()).await?;
+    let previous =
+        begin_delete_against_active_fork(&Db::from(db.pool.clone()), SandboxId::new()).await?;
 
     assert_eq!(previous, None);
     Ok(())
@@ -622,7 +629,7 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
     )
     .await?;
 
-    begin_delete_against_active_fork(&db.pool, sandbox_id).await?;
+    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
 
     let source_sandbox_id = sandbox_id;
     let request = crate::fork_operations::ForkRequest::from_wire(Some(300), Some(1))?;
@@ -695,7 +702,7 @@ async fn invalid_activation_options_reject_before_admission_and_requested_event(
     let guard = tracing::subscriber::set_default(subscriber);
     let result = controller
         .action(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             sandbox_id,
             Some(&sandbox),
             crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("start"),
@@ -800,7 +807,7 @@ async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let error = begin_delete_against_active_fork(&db.pool, sandbox_id)
+    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id)
         .await
         .expect_err("an injected lock timeout must fail the guard");
     assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -883,7 +890,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
     );
     let controller = SandboxController::with_cluster_admission(make_substrate(), admission);
     let error = controller
-        .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(db.pool.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("every finalize attempt must fail");
 
@@ -956,7 +963,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
         crate::controllers::substrate::direct::DirectSubstrate::new(bounded.clone()),
     ));
     let error = controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("the pre-check cannot read snapshots while DDL holds the table");
 
@@ -981,7 +988,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
     // complete the delete against — what is being proved is that the abort was
     // transient, which a status assertion alone cannot show.
     let retried = controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await;
     if let Err(error) = &retried {
         assert!(
@@ -1058,7 +1065,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
             .await?;
         let request = controller
             .resume_request_with_current_policy(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 id,
                 &mut client,
                 crate::controllers::substrate::ActivationOptions {

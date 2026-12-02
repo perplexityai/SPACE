@@ -307,11 +307,11 @@ pub(super) fn post_action_stamp(
 /// rather than 5xx-ing. Long-running paths that *should* surface a CAS-loss
 /// (Restore, Wake) carry their own dedicated CAS upstream of this helper.
 pub(super) async fn maybe_update_sandbox_lifecycle(
-    pool: &PgPool,
+    db: &Db,
     id: SandboxId,
     stamp: sandbox_store::action_stamp::ActionStamp,
 ) {
-    match sandbox_store::action_stamp::stamp_action_lifecycle(pool, id, stamp).await {
+    match sandbox_store::action_stamp::stamp_action_lifecycle(db, id, stamp).await {
         Ok(true) => {}
         Ok(false) => tracing::info!(
             sandbox_id = %id,
@@ -342,11 +342,11 @@ pub(super) async fn maybe_update_sandbox_lifecycle(
 /// kept: this write also completes a start that restored a suspended sandbox,
 /// and the node keeps that pin across a restore (`mark_restore_succeeded`).
 pub(super) async fn maybe_mark_started_after_start(
-    pool: &PgPool,
+    db: &Db,
     id: SandboxId,
     substrate: sandbox_store::action_stamp::StartSubstrate,
 ) {
-    match sandbox_store::action_stamp::stamp_started_after_start(pool, id, substrate).await {
+    match sandbox_store::action_stamp::stamp_started_after_start(db, id, substrate).await {
         Ok(true) => {}
         Ok(false) => tracing::info!(
             sandbox_id = %id,
@@ -361,14 +361,14 @@ pub(super) async fn maybe_mark_started_after_start(
 }
 
 pub(super) async fn fetch_sandbox_observed_states(
-    pool: &PgPool,
+    db: &Db,
     ids: &[SandboxId],
 ) -> Result<std::collections::HashMap<SandboxId, SandboxObservedState>, ControllerError> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let rows = pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
-        pool,
+        db,
         ids,
         ReconcileFacet::NetworkPolicy.as_str(),
     )
@@ -381,11 +381,11 @@ pub(super) async fn fetch_sandbox_observed_states(
 }
 
 pub(super) async fn fetch_observed_only_sandboxes(
-    pool: &PgPool,
+    db: &Db,
     known_ids: &[SandboxId],
 ) -> Result<Vec<SandboxObservedState>, ControllerError> {
     pplx_space_sandbox_teardown::direct::observed_reads::observed_only(
-        pool,
+        db,
         known_ids,
         ReconcileFacet::NetworkPolicy.as_str(),
     )
@@ -591,7 +591,7 @@ pub async fn fetch_sandbox(
 /// overwriting a delete or suspend that began. The read shares the write's
 /// transaction, so the row lock keeps the response showing this write.
 pub async fn update_and_fetch_post_wake_sandbox(
-    pool: &PgPool,
+    db: &Db,
     id: SandboxId,
     active_node_id: Option<NodeId>,
 ) -> Result<Sandbox, ControllerError> {
@@ -614,17 +614,17 @@ pub async fn update_and_fetch_post_wake_sandbox(
              in flight",
         )
     };
-    let mut tx = pool.begin().await.map_err(DbError::from).map_err(failed)?;
-    if !sandbox_store::action_stamp::stamp_pooled_post_wake(&mut *tx, id, active_node_id)
+    let mut tx = db.begin().await.map_err(failed)?;
+    if !sandbox_store::action_stamp::stamp_pooled_post_wake(&mut tx, id, active_node_id)
         .await
         .map_err(failed)?
     {
         return Err(lost_cas());
     }
-    let sandbox = fetch_sandbox(&mut *tx, id)
+    let sandbox = fetch_sandbox(&mut tx, id)
         .await
         .map_err(failed)?
         .ok_or_else(lost_cas)?;
-    tx.commit().await.map_err(DbError::from).map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
     Ok(sandbox)
 }

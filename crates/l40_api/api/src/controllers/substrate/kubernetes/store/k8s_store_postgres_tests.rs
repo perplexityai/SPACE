@@ -2835,9 +2835,12 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
 
     // While `restoring`, the wake signal classifies as waking off the
     // lifecycle alone.
-    let signal = fetch_sandbox_wake_signal(&fixture.pool, sandbox_id)
-        .await?
-        .expect("sandbox row must exist");
+    let signal = fetch_sandbox_wake_signal(
+        &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+        sandbox_id,
+    )
+    .await?
+    .expect("sandbox row must exist");
     assert_eq!(signal.lifecycle, Some(SandboxLifecycle::Restoring));
     assert!(
         signal.is_plausibly_waking(),
@@ -2869,9 +2872,12 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
 
     // The just-woken row still classifies as waking — via flip recency,
     // with no lease left to consult.
-    let signal = fetch_sandbox_wake_signal(&fixture.pool, sandbox_id)
-        .await?
-        .expect("sandbox row must exist");
+    let signal = fetch_sandbox_wake_signal(
+        &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+        sandbox_id,
+    )
+    .await?
+    .expect("sandbox row must exist");
     assert_eq!(signal.lifecycle, Some(SandboxLifecycle::Started));
     assert!(
         signal.lifecycle_changed_recently,
@@ -2893,9 +2899,12 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease(
     .bind(sandbox_id)
     .execute(&fixture.pool)
     .await?;
-    let signal = fetch_sandbox_wake_signal(&fixture.pool, sandbox_id)
-        .await?
-        .expect("sandbox row must exist");
+    let signal = fetch_sandbox_wake_signal(
+        &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+        sandbox_id,
+    )
+    .await?
+    .expect("sandbox row must exist");
     assert_eq!(signal.lifecycle, Some(SandboxLifecycle::Started));
     assert!(
         !signal.lifecycle_changed_recently && !signal.is_plausibly_waking(),
@@ -2924,9 +2933,13 @@ async fn post_wake_update_does_not_resurrect_quarantined_sandbox(
         return Err("the published quarantine did not flip the sandbox".into());
     }
 
-    let err = update_and_fetch_post_wake_sandbox(&fixture.pool, sandbox_id, None)
-        .await
-        .expect_err("quarantine must win the post-wake CAS");
+    let err = update_and_fetch_post_wake_sandbox(
+        &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
+        sandbox_id,
+        None,
+    )
+    .await
+    .expect_err("quarantine must win the post-wake CAS");
     assert!(
         err.to_string().contains("lifecycle CAS"),
         "unexpected error: {err}"
@@ -10750,9 +10763,13 @@ async fn a_contended_post_wake_update_is_not_retryable() -> TestResult {
         .await?
         .ok_or("the sandboxes row is missing")?;
 
-    let error = update_and_fetch_post_wake_sandbox(&bounded, sandbox_id, None)
-        .await
-        .expect_err("the held row lock must abort the post-wake update");
+    let error = update_and_fetch_post_wake_sandbox(
+        &pplx_space_postgres_pool::Db::from(bounded.clone()),
+        sandbox_id,
+        None,
+    )
+    .await
+    .expect_err("the held row lock must abort the post-wake update");
     assert_eq!(
         error.status(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
