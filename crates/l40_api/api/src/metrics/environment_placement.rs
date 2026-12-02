@@ -11,7 +11,7 @@
 
 use pplx_space_metrics_emit::{gauge, metric_vocabulary, tag};
 
-pub use pplx_space_substrate::metrics::environment_placement::{
+pub use pplx_space_substrate_placement::metrics::environment_placement::{
     EnvironmentPlacementPath, would_refuse,
 };
 

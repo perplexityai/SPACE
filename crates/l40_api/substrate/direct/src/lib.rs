@@ -43,7 +43,7 @@
 //!   pod to label and answers `Labeled`.
 //! - Create, pool-adoption and restore candidates evaluate the environment
 //!   placement gate
-//!   (`crates/l40_api/substrate/core/src/environment_placement.rs`) for bound
+//!   (`crates/l40_api/substrate/placement/src/environment_placement.rs`) for bound
 //!   work, by mode: off ignores it, shadow counts and logs the candidates it
 //!   would refuse, and on leaves them out and lets the environment match
 //!   stand in for the state-format major-version check, the legacy runtime
@@ -152,8 +152,6 @@ use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
 use pplx_space_sbx_mgr_client::auto_lifecycle::policy::{policy_from_proto, policy_to_proto};
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate::controller_error::db_contention_error;
-use pplx_space_substrate::environment_placement::{BindingScope, EnvironmentPlacementGate};
-use pplx_space_substrate::metrics::environment_placement::EnvironmentPlacementPath;
 use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
@@ -164,6 +162,10 @@ use pplx_space_substrate::{
     node_api_endpoint, substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
+use pplx_space_substrate_placement::environment_placement::{
+    BindingScope, EnvironmentPlacementGate,
+};
+use pplx_space_substrate_placement::metrics::environment_placement::EnvironmentPlacementPath;
 
 use pplx_space_accounts::ClientId;
 use pplx_space_node_registration_store::direct::{
@@ -1090,14 +1092,14 @@ impl DirectSubstrate {
         self
     }
 
-    /// [`record_refusals`](pplx_space_substrate::environment_placement::record_refusals)
+    /// [`record_refusals`](pplx_space_substrate_placement::environment_placement::record_refusals)
     /// under this substrate's gate.
     fn record_environment_refusals<'a>(
         &self,
         path: EnvironmentPlacementPath,
         candidates: impl IntoIterator<Item = (NodeId, Option<&'a str>)>,
     ) {
-        let recorded = pplx_space_substrate::environment_placement::record_refusals(
+        let recorded = pplx_space_substrate_placement::environment_placement::record_refusals(
             self.environment_placement,
             path,
             candidates,
@@ -2005,7 +2007,7 @@ impl DirectSubstrate {
         Ok(candidates)
     }
 
-    /// [`work_environment`](pplx_space_substrate::environment_placement::work_environment)
+    /// [`work_environment`](pplx_space_substrate_placement::environment_placement::work_environment)
     /// under this substrate's gate.
     async fn work_environment(
         &self,
@@ -2013,7 +2015,7 @@ impl DirectSubstrate {
         content_hash: Option<&str>,
         scope: BindingScope,
     ) -> Result<Option<String>, SubstrateError> {
-        pplx_space_substrate::environment_placement::work_environment(
+        pplx_space_substrate_placement::environment_placement::work_environment(
             self.environment_placement,
             &self.pool,
             template,

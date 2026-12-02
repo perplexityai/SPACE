@@ -17,6 +17,7 @@ on:
       - crates/l40_api/api/src/controllers/substrate.rs
       - crates/l40_api/substrate/core/src/**
       - crates/l40_api/substrate/direct/src/**
+      - crates/l40_api/substrate/placement/src/**
       - crates/l40_api/api/src/routes/admin/node_maintenance*
       - crates/l40_api/api/src/routes/admin/node_maintenance/**
       # The Direct tables' store, which the Direct substrate calls, and the

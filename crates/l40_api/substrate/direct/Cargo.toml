@@ -40,6 +40,7 @@ pplx-space-sandbox-store = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-snapshot-model = { workspace = true }
 pplx-space-substrate = { workspace = true }
+pplx-space-substrate-placement = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }

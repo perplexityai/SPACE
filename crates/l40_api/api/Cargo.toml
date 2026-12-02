@@ -27,6 +27,7 @@ kubernetes = [
     "dep:pplx-space-k8s-node-id",
     "pplx-space-rpc-auth/k8s",
     "pplx-space-substrate/kubernetes",
+    "pplx-space-substrate-placement/kubernetes",
 ]
 otel = ["pplx-space-observability/otel"]
 datadog = ["otel", "pplx-space-observability/datadog"]
@@ -165,6 +166,7 @@ pplx-space-snapshot-store = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
 pplx-space-substrate = { workspace = true }
 pplx-space-substrate-direct = { workspace = true }
+pplx-space-substrate-placement = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }

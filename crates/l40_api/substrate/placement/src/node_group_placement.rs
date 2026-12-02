@@ -67,6 +67,7 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_pod::{
     NodeGroupPlacement, NodeGroupPlacementError, SANDBOX_NODE_GROUP_PLACEMENT_ENV, node_group_label,
 };
+use pplx_space_substrate::SubstrateError;
 use pplx_space_template_model::TemplateVisibility;
 
 mod store;
@@ -506,6 +507,61 @@ fn keep_pin(
          source-node pin with kubelet admission as the only check"
     );
     Ok(())
+}
+
+/// Placement resolution failures all fail the pod build closed; this is where
+/// each one picks its client-visible shape.
+///
+/// `no_compatible_node_group` maps onto the existing [`SubstrateError::Conflict`]
+/// rather than a variant of its own. A dedicated variant would have been
+/// observationally identical — `Conflict` is already the 409 with no
+/// `Retry-After`, which is exactly right here (nothing is broken; the cluster
+/// simply has no capacity this template may run on, and retrying changes
+/// nothing until an operator provisions a group) — while taxing every
+/// exhaustive match on this enum. The triage distinction lives where it is
+/// actually queryable: `node_group_placement.resolved{outcome}`.
+impl From<crate::node_group_placement::NodeGroupPlacementResolveError> for SubstrateError {
+    fn from(err: crate::node_group_placement::NodeGroupPlacementResolveError) -> Self {
+        use crate::node_group_placement::NodeGroupCatalogError;
+        use crate::node_group_placement::NodeGroupPlacementResolveError as ResolveError;
+        let message = err.to_string();
+        match err {
+            // The one condition an operator can act on and a caller can
+            // understand: this cluster has no capacity this template may use.
+            ResolveError::NoCompatibleNodeGroup { .. } => Self::Conflict { message },
+            // A lost lock race on the catalog read is not a control-plane
+            // inconsistency — the identical read succeeds on retry, and the
+            // resolve runs while the pod spec is still being built, so failing
+            // closed left nothing behind for a retry to duplicate. Keeping it
+            // in the `Failed` arm below would make this the one store read on
+            // the pod-build path that reports a bounded lock wait as
+            // permanent, which is what the rest of this change removed.
+            ResolveError::Catalog(NodeGroupCatalogError::Database(ref error))
+                if error.is_lock_contention() =>
+            {
+                Self::LockContention { message }
+            }
+            // A missing `templates` row for a live sandbox, a genuine database
+            // failure, and a candidate the renderer rejected after this module
+            // accepted it are all control-plane inconsistencies rather than
+            // anything the caller expressed. They keep the shape every other
+            // store failure on these paths has.
+            ResolveError::TemplateAbsent { .. }
+            | ResolveError::Catalog(_)
+            | ResolveError::Invariant(_) => Self::Failed { message },
+        }
+    }
+}
+
+/// A local-only restore whose source node left the candidate set needs a
+/// migration, and the sandbox's owner is who has to ask for it — a 409, like
+/// every other "this resource's current state forbids the operation".
+impl From<crate::node_group_placement::LocalRestoreSourceError> for SubstrateError {
+    fn from(err: crate::node_group_placement::LocalRestoreSourceError) -> Self {
+        Self::Conflict {
+            message: err.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]

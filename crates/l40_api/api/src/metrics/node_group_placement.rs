@@ -14,7 +14,7 @@
 
 use pplx_space_metrics_emit::{counter, tag};
 
-pub use pplx_space_substrate::metrics::node_group_placement::{
+pub use pplx_space_substrate_placement::metrics::node_group_placement::{
     LocalRestorePreflight, ResolveOutcome, ResolvePath, local_restore_preflight, resolved,
 };
 
