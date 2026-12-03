@@ -138,7 +138,10 @@ struct Population {
 const POLICY_CHECK: &str = "runtime env list";
 
 /// A page of a cursor-paged admin list.
-pub(super) trait Paged: serde::de::DeserializeOwned {
+pub(crate) trait Paged: serde::de::DeserializeOwned {
+    /// Whether pages run newest first, so each cursor is below the last.
+    const NEWEST_FIRST: bool = false;
+
     /// The cursor for the next page; `None` on the last.
     fn next_after(&self) -> Option<Uuid>;
 }
@@ -153,7 +156,10 @@ fn runtime_environments_url(base_url: &str, suffix: &str) -> String {
     format!("{base_url}{ADMIN_API_PREFIX}/runtime-environments{suffix}")
 }
 
-fn decode<T: serde::de::DeserializeOwned>(body: &str, what: &str) -> Result<T, CliError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+    body: &str,
+    what: &str,
+) -> Result<T, CliError> {
     serde_json::from_str(body)
         .map_err(|err| CliError::Decode(format!("could not parse the {what} response: {err}")))
 }
@@ -264,7 +270,7 @@ impl AdminClient {
     /// [`AdminClient::send`] for a write, conditional on the generation when
     /// one is given. A transport failure may come after the server committed,
     /// so say so, naming the `check` command that shows whether it did.
-    async fn send_write(
+    pub(crate) async fn send_write(
         &self,
         request: reqwest::RequestBuilder,
         if_generation: Option<u64>,
@@ -319,7 +325,7 @@ impl AdminClient {
     /// GET pages from `url_for(cursor)`, starting at `after` and following
     /// `next_after` to the end when `follow` is set. Each page is decoded
     /// once, kept as JSON for `--json` and typed to render.
-    pub(super) async fn fetch_pages<P: Paged>(
+    pub(crate) async fn fetch_pages<P: Paged>(
         &self,
         url_for: impl Fn(Option<Uuid>) -> String,
         mut after: Option<Uuid>,
@@ -337,7 +343,11 @@ impl AdminClient {
             // Pages run in id order, so a cursor that doesn't advance means
             // the server would serve the same page forever.
             if let (Some(previous), Some(next)) = (after, next)
-                && next <= previous
+                && if P::NEWEST_FIRST {
+                    next >= previous
+                } else {
+                    next <= previous
+                }
             {
                 return Err(CliError::Decode(format!(
                     "{what} paging didn't advance past {previous}"
@@ -350,6 +360,34 @@ impl AdminClient {
             }
         }
     }
+}
+
+/// `path` with each parameter that has a value; none needs escaping.
+pub(crate) fn with_query(path: String, params: &[(&str, Option<String>)]) -> String {
+    let query: Vec<_> = params
+        .iter()
+        .filter_map(|(key, value)| value.as_ref().map(|value| format!("{key}={value}")))
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
+}
+
+/// Every page's `key` array in one, shaped as a last page.
+pub(crate) fn merged_pages_json(
+    pages: Vec<serde_json::Value>,
+    key: &str,
+) -> Result<String, CliError> {
+    let mut entries = Vec::new();
+    for mut page in pages {
+        if let Some(serde_json::Value::Array(page_entries)) = page.get_mut(key) {
+            entries.append(page_entries);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ key: entries, "next_after": null }))
+        .map_err(|err| CliError::Decode(err.to_string()))
 }
 
 fn describe_change(change: Option<&RecordedChange>) -> (String, String, String) {
@@ -580,4 +618,4 @@ fn render_population(population: &Population) -> String {
 mod campaign;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

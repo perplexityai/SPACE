@@ -4,6 +4,7 @@ use pplx_space_common_cli::exit_error;
 mod admin_client;
 mod auth;
 mod cli;
+mod firewall;
 mod runtime;
 mod sandboxes;
 mod templates;
@@ -88,6 +89,7 @@ async fn main() {
         Commands::Template { command } => client.template_command(command).await,
         Commands::Runtime { command } => client.runtime_command(command).await,
         Commands::Sandbox { command } => client.sandbox_command(command).await,
+        Commands::Firewall { command } => client.firewall_command(command).await,
         Commands::WarmPool { command } => match command {
             WarmPoolCommands::Create(args) => {
                 let json = args.json;

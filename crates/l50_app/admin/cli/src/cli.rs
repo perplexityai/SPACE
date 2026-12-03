@@ -136,6 +136,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: SandboxCommands,
     },
+    /// Read firewall rules and run their rollouts.
+    Firewall {
+        #[command(subcommand)]
+        command: FirewallCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -288,6 +293,178 @@ impl RuntimeCampaignKindArg {
             Self::Templates => "templates",
             Self::Sandboxes => "sandboxes",
             Self::SandboxMemoryDrops => "sandbox_memory_drops",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallCommands {
+    /// Read the adopted default and stored revisions
+    /// (/admin/api/v1/firewall-rules).
+    Rules {
+        #[command(subcommand)]
+        command: FirewallRulesCommands,
+    },
+    /// Push, watch, pause, resume, promote, abort and roll back rollouts
+    /// (/admin/api/v1/firewall-rollouts).
+    Rollout {
+        #[command(subcommand)]
+        command: FirewallRolloutCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallRulesCommands {
+    /// Show the adopted revision, the default a push is reviewed against.
+    Show {
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one stored revision, or write its document to a file.
+    Revision {
+        id: uuid::Uuid,
+        /// Write the document to FILE, which must not exist yet;
+        /// `firewall rollout push --file` takes it as it is.
+        #[arg(long, value_name = "FILE", conflicts_with = "json")]
+        out: Option<std::path::PathBuf>,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallRolloutCommands {
+    /// Store a complete revision document and start rolling it out, if the
+    /// adopted default is still the one it was reviewed against.
+    Push {
+        /// The revision document, sent as written: the server judges it.
+        #[arg(long, value_name = "FILE")]
+        file: std::path::PathBuf,
+        /// The adopted revision the document was reviewed against (the one
+        /// `firewall rules show` showed), or `none` when nothing is adopted.
+        #[arg(long, value_name = "REVISION")]
+        expected_default: ExpectedDefault,
+        /// Why, recorded with you on the rollout.
+        #[arg(long)]
+        reason: String,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a canary or rolling rollout.
+    Pause(RolloutChange),
+    /// Resume a paused rollout: to rolling once more than one item has been
+    /// issued, otherwise back to canary.
+    Resume(RolloutChange),
+    /// Promote a canary whose node is done to rolling.
+    Promote(RolloutChange),
+    /// Abort a canary, rolling or paused rollout for good. Nothing is rolled
+    /// back: nodes keep the rules they were assigned.
+    Abort(RolloutChange),
+    /// Roll a former default out again as an ordinary rollout, from a canary
+    /// to completion, which adopts it. It never aborts an unfinished rollout.
+    Rollback {
+        /// The former default to roll back to. Without it, the default from
+        /// before the latest rollout: after an aborted push, the adopted
+        /// default; after a completed rollout, the default it replaced.
+        #[arg(long, value_name = "REVISION")]
+        to: Option<uuid::Uuid>,
+        /// The adopted revision the rollback was decided on (the one
+        /// `firewall rules show` showed), or `none` when nothing is adopted.
+        #[arg(long, value_name = "REVISION")]
+        expected_default: ExpectedDefault,
+        /// Why, recorded with you on the rollout.
+        #[arg(long)]
+        reason: String,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one rollout: its phase, generation, targets, item counts, and
+    /// whether it is adopted or ready to promote.
+    Show {
+        id: uuid::Uuid,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every rollout, newest first, following each page.
+    List {
+        /// Only canary, rolling and paused rollouts.
+        #[arg(long)]
+        unfinished: bool,
+        /// Emit JSON: every page's rollouts in one `rollouts` array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List a rollout's items in node order, following each page.
+    Items {
+        id: uuid::Uuid,
+        /// Only items in this phase.
+        #[arg(long, value_enum)]
+        phase: Option<FirewallItemPhaseArg>,
+        /// Emit JSON: every page's items in one `items` array.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// What a pause, resume, promote or abort takes.
+#[derive(clap::Args)]
+pub(crate) struct RolloutChange {
+    pub(crate) id: uuid::Uuid,
+    /// Why, recorded with you in the audit log.
+    #[arg(long)]
+    pub(crate) reason: String,
+    /// Apply only if the rollout is still at this generation (the one
+    /// `firewall rollout show` showed). Required: the server refuses a change
+    /// without it.
+    #[arg(long, value_name = "GENERATION")]
+    pub(crate) if_generation: u64,
+    /// Emit the raw JSON response.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// `--expected-default`: a revision id, or `none` for no adopted revision.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedDefault(pub(crate) Option<uuid::Uuid>);
+
+impl FromStr for ExpectedDefault {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "none" {
+            return Ok(Self(None));
+        }
+        value
+            .parse()
+            .map(|id| Self(Some(id)))
+            .map_err(|_| "expected a revision id or `none`".to_string())
+    }
+}
+
+/// The phases `GET .../items?phase=` accepts. The server owns the vocabulary;
+/// this copy lists them in `--help` and refuses a misspelled one before
+/// anything is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum FirewallItemPhaseArg {
+    Pending,
+    #[value(name = "in_flight")]
+    InFlight,
+    Done,
+    Failed,
+}
+
+impl FirewallItemPhaseArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InFlight => "in_flight",
+            Self::Done => "done",
+            Self::Failed => "failed",
         }
     }
 }

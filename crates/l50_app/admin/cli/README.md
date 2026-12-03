@@ -35,6 +35,14 @@ space-admin-cli runtime campaign resume <campaign> --reason TEXT [--retry-failed
 space-admin-cli runtime campaign abort <campaign> --reason TEXT [--if-generation N] [--json]
 space-admin-cli runtime campaign show <campaign> [--json]
 space-admin-cli runtime campaign list [--unfinished] [--json]
+space-admin-cli firewall rules show [--json]
+space-admin-cli firewall rules revision <revision> [--out FILE | --json]
+space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
+space-admin-cli firewall rollout pause|resume|promote|abort <rollout> --if-generation N --reason TEXT [--json]
+space-admin-cli firewall rollout rollback [--to <revision>] --expected-default <revision|none> --reason TEXT [--json]
+space-admin-cli firewall rollout show <rollout> [--json]
+space-admin-cli firewall rollout list [--unfinished] [--json]
+space-admin-cli firewall rollout items <rollout> [--phase pending|in_flight|done|failed] [--json]
 ```
 
 `<node>` accepts a full UUID or a unique short prefix (≥4 chars). Prefix
@@ -102,6 +110,54 @@ because the catalog certifies no upgrade edge from the source environment to
 the target. A finished campaign moves nothing more and shows 0. `list` follows every page in creation order; `--unfinished` keeps
 only `canary`, `rolling` and `paused` campaigns, and `--json` prints every
 page's campaigns in one `campaigns` array.
+
+`firewall` reads the cluster's firewall rules and runs their rollouts through
+`/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules
+show` prints the adopted revision, the default a push is reviewed against, and
+`rules revision <revision> --out FILE` writes a stored revision's document to a
+file that `rollout push --file` takes as it is; it refuses a file that already
+exists, which may be an edited candidate. So editing the default means fetching
+it, editing the file and pushing it. `push` sends the file as written, and the
+server judges it; the CLI only refuses a file it can't read or that isn't one
+JSON value. `--expected-default` takes the revision `rules show` printed, or
+`none` when nothing is adopted, and the push is refused with 409 and the
+current default if that has changed since. It is also refused with 409 while
+another rollout is unfinished or while the server doesn't enable rollouts. A
+push answers with the rollout, its generation, the new revision and the change
+against the default by rule ID. A rollout starts with a canary on one node.
+Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
+
+`pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
+records, and `--if-generation` with the generation `rollout show` printed. A
+change the phase doesn't allow is refused with 409. A stale generation is
+refused with 412 and the rollout's phase and generation. A resume goes back to
+canary unless more than one item has been issued, so a rollout paused right
+after its promotion needs promoting again, and `resume` says so. `abort` ends a
+rollout for good and rolls nothing back: nodes keep the rules they were
+assigned. To move them back, roll back.
+
+`rollback` rolls a former default, a revision a completed rollout adopted, out
+again as an ordinary rollout: a canary, promotion and rolling, and completion
+adopts it. `--to` names the revision; without it the server picks the default
+from before the latest rollout, which after an aborted push is the adopted
+default, so the push's nodes move back, and after a completed rollout is the
+default it replaced. It takes `--expected-default` and `--reason` as `push`
+does and answers the same way. It never aborts an unfinished rollout, so abort
+that first. A revision that doesn't exist is refused with 404, and one that was
+never adopted, or no former default at all, with 409. Leave out `--to` only
+interactively, reading the revision the answer prints.
+
+`rollout show` prints the phase and generation, the rollout's targets (the
+nodes frozen at its start) with their item counts, whether its revision is the
+adopted default, and whether promotion is ready. `list` follows every page,
+newest first, and `--unfinished` keeps only canary, rolling and paused
+rollouts. `items` follows every page in node order, and `--phase` keeps one
+item phase. With `--json`, both print every page's entries in one array. Writes
+are never retried. If one fails in transport, it may still have landed, so
+check before retrying: a phase change with `firewall rollout show <id>`, and a
+push or rollback with `firewall rollout list` without `--unfinished`, since an
+aborted rollout is finished. Retry a rollback only with `--to`: without it, the
+target can change.
 
 ## Install
 

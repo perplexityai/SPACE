@@ -7,7 +7,7 @@ use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Paged, decode, short_ref};
+use super::{Paged, decode, merged_pages_json, short_ref, with_query};
 use crate::{
     admin_client::{ADMIN_API_PREFIX, AdminClient, CliError, opt_num},
     cli::{PhaseChange, RuntimeCampaignCommands},
@@ -232,42 +232,24 @@ impl AdminClient {
         let pages = self
             .fetch_pages::<CampaignPage>(
                 |after| {
-                    // A UUID cursor needs no escaping.
-                    let mut query = vec![];
-                    if unfinished {
-                        query.push("unfinished=true".to_string());
-                    }
-                    if let Some(after) = after {
-                        query.push(format!("after={after}"));
-                    }
-                    let suffix = if query.is_empty() {
-                        String::new()
-                    } else {
-                        format!("?{}", query.join("&"))
-                    };
-                    campaigns_url(&self.base_url, &suffix)
+                    with_query(
+                        campaigns_url(&self.base_url, ""),
+                        &[
+                            ("unfinished", unfinished.then(|| "true".to_string())),
+                            ("after", after.map(|after| after.to_string())),
+                        ],
+                    )
                 },
                 None,
                 true,
                 "campaign list",
             )
             .await?;
-        let mut raw = Vec::new();
-        let mut campaigns = Vec::new();
-        for (mut page, typed) in pages {
-            if let Some(serde_json::Value::Array(page_campaigns)) = page.get_mut("campaigns") {
-                raw.append(page_campaigns);
-            }
-            campaigns.extend(typed.campaigns);
-        }
+        let (raw, typed): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
         if json {
-            // The shape of a last page, whatever the number of pages.
-            return serde_json::to_string_pretty(&serde_json::json!({
-                "campaigns": raw,
-                "next_after": null,
-            }))
-            .map_err(|err| CliError::Decode(err.to_string()));
+            return merged_pages_json(raw, "campaigns");
         }
+        let campaigns: Vec<_> = typed.into_iter().flat_map(|page| page.campaigns).collect();
         Ok(render_campaigns(&campaigns, unfinished))
     }
 }
