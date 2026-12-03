@@ -82,6 +82,20 @@ or package(pplx-space-volmgr)
 '''
 priority = 10
 
+[[profile.default.overrides]]
+# Each bootstrap-role test starts its own Postgres container and prints two
+# stderr lines (pg_test_support.rs): one timing the fixture's setup steps, and
+# one timing the container's removal when the test ends. Shown for passing runs
+# too, so a test that runs slow says whether setup or removal took the time;
+# the rest of its duration is its body plus the harness's overhead. nextest
+# shows a test's whole output, its stdout included, about 18 lines a test.
+# `final` prints them in one block after the run's summary, each under a repeat
+# of the test's PASS line and duration, rather than between the run's progress
+# lines. The execution-record view pins are left out: on the bare server they
+# start no container and print no timing lines.
+filter = "package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_bootstrap_tests::/)"
+success-output = "final"
+
 # Tests that need more than an ordinary user, and tests whose root path differs
 # from their unprivileged one. GitHub CI runs `not group(privileged)` as an
 # unprivileged user without a Docker socket, and this group as root in a
