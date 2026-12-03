@@ -1,6 +1,9 @@
 //! Copies of the api crate's test fixtures that the moved operation tests
 //! use, so they keep their `crate::test_support` paths. Each writes through
 //! the owning store's verbs, as the api copy does.
+//!
+//! A copy of this lives in `crates/l40_api/api/src/test_support.rs`; change
+//! both until they move into the area test-fixture crates.
 
 use sqlx::PgPool;
 

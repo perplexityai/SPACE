@@ -31,11 +31,12 @@ pub mod middleware;
 pub mod models;
 mod native_file_access;
 pub mod native_sandbox_limits;
+pub use pplx_space_public_operation_engine::public_operation_driver;
+pub use pplx_space_public_operation_engine::public_operations;
+
 // Resolving a node-group candidate set produces a `NodeGroupPlacement`, which
 // lives in `pplx-space-sandbox-pod`, an optional dependency that this crate's
 // `kubernetes` feature enables.
-pub use pplx_space_public_operation_engine::public_operation_driver;
-pub use pplx_space_public_operation_engine::public_operations;
 #[cfg(feature = "kubernetes")]
 pub use pplx_space_substrate_placement::node_group_placement;
 pub mod public_sandbox_memory_operations;

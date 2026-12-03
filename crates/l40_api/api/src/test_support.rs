@@ -24,6 +24,10 @@ pub(crate) fn direct_substrate(pool: &PgPool) -> Substrate {
 }
 
 /// Create organization `id`, with no parent, theme or logo.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn create_organization(
     pool: &PgPool,
     id: pplx_space_accounts::OrgId,
@@ -47,6 +51,10 @@ pub(crate) async fn create_organization(
 }
 
 /// Create user `id`, a `member` of `org_id`.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn create_member(
     pool: &PgPool,
     id: pplx_space_accounts::UserId,
@@ -109,6 +117,10 @@ pub(crate) async fn create_creatorless_api_key(
 
 /// Insert `snapshot` and its storage location in one transaction, and return
 /// the location's id.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn insert_snapshot(
     pool: &PgPool,
     snapshot: &pplx_space_snapshot_store::NewSnapshot,
@@ -389,6 +401,10 @@ pub(crate) async fn seed_sandbox(
 /// leave the row unplaced. A row the create finishes on a node has no
 /// `target_node_id`, and a `created` row keeps the node it rolled back from as
 /// its `target_node_id`.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn seed_sandbox_in<C>(
     connection: &mut C,
     seed: SandboxSeed<'_>,

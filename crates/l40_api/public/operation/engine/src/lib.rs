@@ -4,6 +4,12 @@
 //! payload codec and the fork operation store; and the operation and fork
 //! metrics. The executors that act on a sandbox or template stay in
 //! `pplx-space-api`, which re-exports these modules at their old paths.
+//!
+//! Nothing in this crate uses `fork_operation_store` yet. Its only production
+//! caller is api's `fork_operation_executor`, and it alone puts this crate on
+//! `pplx-space-accounts-store`'s and `pplx-space-snapshot-store`'s
+//! `store_users`. The next step of this split moves the fork executor into
+//! this crate, so the module is the executor's state taken one step early.
 
 // The moved modules name the selection through api's old path.
 use pplx_space_net_egress_profiles as egress_profiles;
