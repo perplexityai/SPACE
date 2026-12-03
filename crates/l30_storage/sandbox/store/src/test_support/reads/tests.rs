@@ -12,10 +12,16 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use super::{PendingLocalBackupRow, node_local_backup_rows, sandbox_row_version, stored_pod_uid};
+use super::{
+    PendingLocalBackupRow, node_local_backup_rows, sandbox_row_version, stored_pod_uid,
+    stored_restore_dispatch_fence_token,
+};
 use crate::k8s_executions::{claim, materialize};
-use crate::{SandboxCreate, SandboxMetadata, debug_reads, insert_unplaced, row_locks};
+use crate::{
+    SandboxCreate, SandboxMetadata, debug_reads, insert_unplaced, restore_dispatch_fence, row_locks,
+};
 
 /// A sandbox as the create path inserts it, with `policy` as its lifecycle
 /// policy.
@@ -137,6 +143,75 @@ async fn stored_pod_uid_reads_the_uid_as_written() -> TestResult {
     );
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation).await?,
+        Some(None)
+    );
+    Ok(())
+}
+
+/// The token reads as the fence write stored it and as NULL once the
+/// Wake's dispatch clears it; a generation the sandbox never had reads
+/// as no execution, and another sandbox's execution at the same
+/// generation reads as its own.
+#[tokio::test(flavor = "current_thread")]
+async fn stored_restore_dispatch_fence_token_reads_the_fence_as_written() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = create(pool, &AutoLifecyclePolicy::default()).await?;
+    let generation = claim_first_execution(pool, sandbox_id).await?;
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, sandbox_id, generation).await?,
+        Some(None),
+        "a claim leaves no fence"
+    );
+
+    let handle = Db::from(pool.clone());
+    let token = Uuid::now_v7();
+    let mut tx = handle.begin().await?;
+    row_locks::lock_id(&mut tx, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    assert!(
+        restore_dispatch_fence::fence_unsent_user_restore(&mut tx, sandbox_id, token, 60).await?
+    );
+    tx.commit().await?;
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, sandbox_id, generation).await?,
+        Some(Some(token))
+    );
+
+    let mut tx = handle.begin().await?;
+    restore_dispatch_fence::clear_for_dispatch(&mut tx, sandbox_id).await?;
+    tx.commit().await?;
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, sandbox_id, generation).await?,
+        Some(None)
+    );
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, sandbox_id, generation + 1).await?,
+        None
+    );
+
+    // Another sandbox's execution at the same generation reads as its own.
+    let other = create(pool, &AutoLifecyclePolicy::default()).await?;
+    let other_generation = claim_first_execution(pool, other).await?;
+    assert_eq!(other_generation, generation);
+    let other_token = Uuid::now_v7();
+    let mut tx = handle.begin().await?;
+    row_locks::lock_id(&mut tx, other)
+        .await?
+        .ok_or("the other sandbox row must exist")?;
+    assert!(
+        restore_dispatch_fence::fence_unsent_user_restore(&mut tx, other, other_token, 60).await?
+    );
+    tx.commit().await?;
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, other, other_generation).await?,
+        Some(Some(other_token))
+    );
+    assert_eq!(
+        stored_restore_dispatch_fence_token(pool, sandbox_id, generation).await?,
         Some(None)
     );
     Ok(())

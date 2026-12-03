@@ -16,15 +16,9 @@ async fn materialized_at(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<Option<OffsetDateTime>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT pod_materialized_at
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    Ok(stored_execution(pool, sandbox_id, generation)
+        .await?
+        .pod_materialized_at)
 }
 
 /// Put a `pod_uid` on the row the way a writer from before the record did:

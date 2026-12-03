@@ -135,21 +135,11 @@ async fn claim_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<StoppedCl
     let row = pplx_space_sandbox_store::get(pool, sandbox_id)
         .await?
         .ok_or("the claimed sandbox row exists")?;
-    // No by-id read verb returns the count: `node_holds::list` reports it
-    // only for rows that hold a node, and a zero as absent. The drain's
-    // retry backoff and the evacuation-restore ordering read it in their own
-    // statements.
-    let restore_attempt_count: i32 = sqlx::query_scalar(sql!(
-        "SELECT restore_attempt_count FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
     Ok(StoppedClaimRow {
         lifecycle: row.lifecycle,
         evacuation_restore_target: row.evacuation_restore_target,
         restore_lease_token: row.restore_lease_token,
-        restore_attempt_count,
+        restore_attempt_count: row.restore_attempt_count,
         backoff_scheduled: row.next_restore_attempt_at.is_some(),
     })
 }

@@ -228,6 +228,11 @@ pub(super) struct PodExecution {
     pub updated_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub terminated_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub pod_materialized_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub activation_attempt_expires_at: Option<OffsetDateTime>,
+    pub activation_attempt_target_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

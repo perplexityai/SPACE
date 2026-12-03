@@ -14,7 +14,9 @@ use pplx_space_node_registration_store::{
 use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
-use pplx_space_sandbox_store::test_support::reads::stored_pod_uid;
+use pplx_space_sandbox_store::test_support::reads::{
+    stored_pod_uid, stored_restore_dispatch_fence_token,
+};
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use serde_json::Value as JsonValue;

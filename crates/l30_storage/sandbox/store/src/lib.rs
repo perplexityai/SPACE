@@ -211,9 +211,9 @@
 //!
 //! The placement and lifecycle timestamps, the evacuation restore target, the
 //! restore lease, the command-ready flag, the local artifact's kind, origin
-//! and preserve flag, and the next restore attempt are the exception: they
-//! joined the record before any production caller read them, so that tests
-//! can read them through [`get`] instead of with raw SQL.
+//! and preserve flag, and the next restore attempt and attempt count are the
+//! exception: they joined the record before any production caller read them,
+//! so that tests can read them through [`get`] instead of with raw SQL.
 //!
 //! Keep the module declarations below sorted.
 
@@ -399,6 +399,7 @@ pub struct SandboxRecord {
     pub current_local_artifact_origin: Option<String>,
     pub preserve_local_artifact_on_restore_failure: bool,
     pub next_restore_attempt_at: Option<OffsetDateTime>,
+    pub restore_attempt_count: i32,
 }
 
 /// Fetch one sandbox row by id. `None` when no row exists.
@@ -419,7 +420,7 @@ pub async fn get(
                 restore_lease_expires_at, command_ready_pending,
                 current_local_artifact_kind, current_local_artifact_origin,
                 preserve_local_artifact_on_restore_failure,
-                next_restore_attempt_at
+                next_restore_attempt_at, restore_attempt_count
          FROM sandboxes
          WHERE id = $1"
     ))

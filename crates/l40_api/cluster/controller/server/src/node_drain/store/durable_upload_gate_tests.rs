@@ -1988,13 +1988,13 @@ async fn mark_failed_on_node_flips_evacuable_active_rows_only() -> TestResult {
 /// Read `(restore_attempt_count, next_restore_attempt_at IS NULL)` — the
 /// backoff bookkeeping columns.
 async fn backoff_columns(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(i32, bool)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT restore_attempt_count, next_restore_attempt_at IS NULL
-           FROM sandboxes WHERE id = $1"
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandboxes row is missing")?;
+    Ok((
+        record.restore_attempt_count,
+        record.next_restore_attempt_at.is_none(),
     ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Run the failure bump ([`schedule_restore_retry`]) and return the

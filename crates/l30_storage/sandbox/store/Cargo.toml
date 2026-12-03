@@ -30,8 +30,9 @@ default = []
 # sandbox's activating-client record, for the api's attribution tests;
 # `test_support::sweeper`, the transient-lifecycle sweeper's statements, for
 # the cluster controller's sweeper tests; `test_support::reads`, stored values
-# no verb returns for a given row (an execution's raw pod UID, a `sandboxes`
-# row's version, a node's pending-local-backup rows), for the api's, cluster
+# no verb returns for a given row (an execution's raw pod UID and restore
+# dispatch fence token, a `sandboxes` row's version, a node's
+# pending-local-backup rows), for the Kubernetes substrate's, api's, cluster
 # controller's and internal-api's tests; `test_support::admin_occupancy`, the
 # node and fleet occupancy statements and the batched oracle they are compared
 # against, for the api's plan and differential tests; and

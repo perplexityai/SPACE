@@ -11,6 +11,7 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
+use uuid::Uuid;
 
 /// The `pod_uid` of `sandbox_id`'s execution at `generation`, exactly as
 /// stored: a blank or padded UID reads as written, where
@@ -24,6 +25,30 @@ pub async fn stored_pod_uid(
 ) -> Result<Option<Option<String>>, DbError> {
     Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
         "SELECT pod_uid
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
+/// The `restore_dispatch_fence_token` of `sandbox_id`'s execution at
+/// `generation`, as stored: whether or not the sandbox row still carries
+/// the token, and whether or not the fence has expired. What a stored
+/// token means is up to [`crate::restore_dispatch_fence`]'s statements,
+/// the only production code that reads the column. The token is the
+/// fencing restore's lease token, so no verb or debug read returns it.
+/// `None` when the sandbox has no execution at `generation`;
+/// `Some(None)` when the execution stores no token.
+pub async fn stored_restore_dispatch_fence_token(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> Result<Option<Option<Uuid>>, DbError> {
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(sql!(
+        "SELECT restore_dispatch_fence_token
            FROM sandbox_k8s_executions
           WHERE sandbox_id = $1 AND generation = $2"
     ))

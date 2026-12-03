@@ -156,15 +156,19 @@ pub(super) async fn a_dead_owners_unsent_restore_is_taken_over_once_its_fence_ex
     // Assert.
     let redrive_token = user_redrive_restore_token(takeover);
     assert_ne!(redrive_token, owner_token);
-    let (fence_token, attempt_expired): (Option<Uuid>, Option<bool>) = sqlx::query_as(sql!(
-        "SELECT restore_dispatch_fence_token,
-                activation_attempt_expires_at <= NOW()
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&fixture.pool)
-    .await?;
+    // The clock is read first, so an attempt that has expired by it expired
+    // by the execution read too.
+    let now: OffsetDateTime = sqlx::query_scalar(sql!("SELECT NOW()"))
+        .fetch_one(&fixture.pool)
+        .await?;
+    let active = stored_active_execution(&fixture.pool, sandbox_id).await?;
+    let fence_token =
+        stored_restore_dispatch_fence_token(&fixture.pool, sandbox_id, active.generation)
+            .await?
+            .ok_or("the active execution is gone")?;
+    let attempt_expired = active
+        .activation_attempt_expires_at
+        .map(|expires_at| expires_at <= now);
     assert_eq!(
         fence_token, None,
         "the takeover clears the dead owner's fence"

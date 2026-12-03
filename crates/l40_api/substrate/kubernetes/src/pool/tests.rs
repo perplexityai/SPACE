@@ -637,14 +637,7 @@ async fn postgres_claim_and_bind_pool_slot() -> TestResult {
     .await?;
     assert_eq!(route_activation_id, Some(expected_slot_id));
     assert_ne!(route_activation_id, Some(claim.claim_id));
-    // No read verb returns `pod_materialized_at`: production reads it only
-    // inside the predicates that also accept a recorded pod UID.
-    let materialized: bool = sqlx::query_scalar(sql!(
-        "SELECT pod_materialized_at IS NOT NULL FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(slot.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let materialized = execution.pod_materialized_at.is_some();
     assert!(
         materialized,
         "an execution born with its slot's pod records that it materialized one"
