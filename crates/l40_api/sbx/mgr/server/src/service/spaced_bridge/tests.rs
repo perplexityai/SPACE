@@ -400,38 +400,26 @@ fn process_info_to_spaced_preserves_process_config() {
         }),
     };
 
-    let spaced = process_info_to_spaced(info.clone());
-
-    assert_eq!(spaced.process_id, "proc-1");
-    assert_eq!(spaced.pid, 123);
-    assert_eq!(spaced.command, ["python", "-m", "http.server"]);
-    assert_eq!(spaced.cwd.as_deref(), Some("/workspace"));
-    assert_eq!(spaced.env.get("PORT").map(String::as_str), Some("8000"));
-    assert_eq!(spaced.user.as_deref(), Some("user"));
-    assert_eq!(spaced.tag.as_deref(), Some("server"));
-    assert_eq!(spaced.pty, Some(true));
-    assert_eq!(
-        spaced.exit.and_then(|exit| exit.outcome),
-        Some(crate::proto::spaced_process_exit::Outcome::Signaled(
-            crate::proto::SpacedProcessSignaled { signal: Some(9) }
-        ))
-    );
-    assert_eq!(
-        spaced.ended_at.map(|ended_at| ended_at.seconds),
-        Some(1_790_596_800)
-    );
+    // A listed process whose exit reports an outcome comes back as listed.
+    assert_eq!(process_info_to_spaced(info.clone()), info);
 
     // An exit whose outcome this build cannot decode, as prost reports a newer
-    // guest's, lists as unknown instead of failing the list.
-    let spaced = process_info_to_spaced(host_proto::ProcessInfo {
+    // guest's, lists as unknown instead of failing the list. Nothing else
+    // about the process changes.
+    let undecoded = host_proto::ProcessInfo {
         exit: Some(host_proto::ProcessExit { outcome: None }),
-        ..info
-    });
+        ..info.clone()
+    };
     assert_eq!(
-        spaced.exit.and_then(|exit| exit.outcome),
-        Some(crate::proto::spaced_process_exit::Outcome::Unknown(
-            crate::proto::SpacedProcessUnknown {}
-        ))
+        process_info_to_spaced(undecoded),
+        host_proto::ProcessInfo {
+            exit: Some(host_proto::ProcessExit {
+                outcome: Some(host_proto::process_exit::Outcome::Unknown(
+                    host_proto::ProcessUnknown {}
+                )),
+            }),
+            ..info
+        }
     );
 }
 
@@ -449,16 +437,7 @@ fn process_event_to_spaced_keeps_the_connected_output_cursor() {
         )),
     };
 
-    let spaced = process_event_to_spaced(event).unwrap();
-
-    assert_eq!(
-        spaced.event,
-        Some(crate::proto::spaced_process_event::Event::Connected(
-            SpacedProcessConnected {
-                output_cursor: Some(9)
-            }
-        ))
-    );
+    assert_eq!(process_event_to_spaced(event.clone()).unwrap(), event);
 }
 
 /// A stat reply without file info fails the call instead of reaching the

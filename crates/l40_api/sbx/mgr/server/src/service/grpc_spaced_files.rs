@@ -680,7 +680,7 @@ impl SandboxManagerService {
             .await
             .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(fence_status_stream(
-            forward_host_stream(stream, |chunk| Ok(SpacedFileChunk { data: chunk.data })),
+            forward_host_stream(stream, Ok),
             identity_token,
         )))
     }
@@ -803,22 +803,15 @@ impl SandboxManagerService {
             .await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
-        let entries = operation
-            .entries
-            .into_iter()
-            .map(write_batch_entry_to_host)
-            .collect();
         let response = client
             .write_batch_as_user(
-                entries,
+                operation.entries,
                 operation.idempotency_key,
                 parse_operation_user(operation.user)?,
             )
             .await
             .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
-        Ok(Response::new(SpacedWriteBatchResponse {
-            files_written: response.files_written,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_mkdir(
@@ -1008,10 +1001,7 @@ impl SandboxManagerService {
                 },
             )
             .await?;
-        Ok(Response::new(SpacedCreateWatcherResponse {
-            watcher_id: response.watcher_id,
-            root: response.root,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_normalize_watch_root(
@@ -1046,9 +1036,7 @@ impl SandboxManagerService {
         let response = client
             .normalize_watch_root_as_user(operation.path, parse_operation_user(operation.user)?)
             .await?;
-        Ok(Response::new(SpacedNormalizeWatchRootResponse {
-            root: response.root,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_get_watcher_events(
@@ -1150,9 +1138,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await?;
-        Ok(Response::new(SpacedEnableFileChangesResponse {
-            observed_since: response.observed_since,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_disable_file_changes(
@@ -1223,29 +1209,12 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await?;
-        Ok(Response::new(SpacedGetModifiedFilesResponse {
-            files: response
-                .files
-                .into_iter()
-                .map(|file| {
-                    Ok(SpacedModifiedFile {
-                        path: file.path,
-                        root: file.root,
-                        last_modified_at: file.last_modified_at,
-                        kinds: file
-                            .kinds
-                            .into_iter()
-                            .map(file_event_kind_to_spaced)
-                            .collect::<Result<_, Status>>()?,
-                    })
-                })
-                .collect::<Result<_, Status>>()?,
-            observed_since: response.observed_since,
-            retained_since: response.retained_since,
-            cursor: response.cursor,
-            monitoring_enabled: response.monitoring_enabled,
-            overflowed: response.overflowed,
-        }))
+        for file in &response.files {
+            for &kind in &file.kinds {
+                file_event_kind_to_spaced(kind)?;
+            }
+        }
+        Ok(Response::new(response))
     }
 }
 
