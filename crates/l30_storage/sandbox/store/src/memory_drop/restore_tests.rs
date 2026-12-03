@@ -52,9 +52,16 @@ async fn set_full_pin(p: &Pool, id: SandboxId, lc: &str, art: ArtId) -> TestResu
     set_pin(p, id, lc, Some((art, "full", "suspend"))).await
 }
 
-async fn commit_tx(p: &Pool, id: SandboxId, tok: Uuid, c: &Cand) -> TestResult<bool> {
+async fn insert_ready_disk_stop(p: &Pool, id: SandboxId) -> TestResult<(ArtId, Uuid)> {
+    let (art, snap) = (ArtId::new(), Uuid::now_v7());
+    exec! { p, "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind, artifact_origin, org_id) VALUES ($1, $2, 'disk', 'ready', NOW(), $3, 'disk', 'stop', $4::UUID)", snap, id, art, SEED_ORG_ID };
+    exec! { p, "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string) VALUES ($1, $2)", snap, storage_uri(id, pplx_space_snapshot_model::SnapshotId::from_uuid(snap)) };
+    Ok((art, snap))
+}
+
+async fn commit_tx(p: &Pool, id: SandboxId, tok: Uuid, c: &Cand, art: ArtId) -> TestResult<bool> {
     let mut tx = p.begin().await?;
-    let ok = commit_for_restore(&mut *tx, id, tok, c, ArtId::new()).await?;
+    let ok = commit_for_restore(&mut tx, id, tok, c, art).await?;
     tx.commit().await?;
     Ok(ok)
 }
@@ -94,8 +101,14 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert_eq!(full_pinned_artifact_id(p, id).await?, Some(f.artifact_id));
     assert_eq!(refusal_for_restore(p, id, other).await?, lost);
     let (tok, mut ltx) = (claim_restore(p, id).await, p.begin().await?);
-    let locked = lock_candidate_for_restore(&mut *ltx, id, tok).await?;
+    let locked = lock_candidate_for_restore(&mut ltx, id, tok).await?;
     ltx.commit().await?;
+    let mut rr_tx = p.begin().await?;
+    exec! { &mut *rr_tx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" };
+    lock_candidate_for_restore(&mut rr_tx, id, tok)
+        .await
+        .unwrap_err();
+    rr_tx.rollback().await?;
     let cand = candidate_for_restore(p, id, tok).await?.expect("cand");
     assert_eq!(locked.as_ref(), Some(&cand));
     assert_eq!(cand.pinned_artifact_id, f.artifact_id);
@@ -108,15 +121,23 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert!(renew_for_restore(p, id, tok, Duration::from_secs(600)).await?);
     assert!(lease_state(p, id).await?.3.unwrap() > before);
 
+    let (disk_art, disk_snap) = insert_ready_disk_stop(p, id).await?;
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", id };
     assert!(!renew_for_restore(p, id, tok, Duration::from_secs(60)).await?);
-    assert!(!commit_tx(p, id, tok, &cand).await? && !dropped(p, id).await?);
+    assert!(!commit_tx(p, id, tok, &cand, disk_art).await? && !dropped(p, id).await?);
     let (lc, kind, _, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("restoring", Some("full")));
 
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1", id };
-    assert!(!commit_tx(p, id, other, &cand).await?);
-    assert!(commit_tx(p, id, tok, &cand).await? && full_pinned_artifact_id(p, id).await?.is_none());
+    assert!(!commit_tx(p, id, other, &cand, disk_art).await?);
+    assert!(!commit_tx(p, id, tok, &cand, ArtId::new()).await?);
+    exec! { p, "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1", disk_snap };
+    assert!(!commit_tx(p, id, tok, &cand, disk_art).await?);
+    exec! { p, "UPDATE snapshot_storage_locations SET orphaned_at = NULL WHERE snapshot_id = $1", disk_snap };
+    assert!(
+        commit_tx(p, id, tok, &cand, disk_art).await?
+            && full_pinned_artifact_id(p, id).await?.is_none()
+    );
     assert!(dropped(p, id).await?);
     let dropped_err = Some(RestoreDropRefusal::AlreadyDropped);
     assert_eq!(refusal_for_restore(p, id, tok).await?, dropped_err);
@@ -126,8 +147,8 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
 
     let (parked, mut ptx) = (Fixture::insert(p).await?, p.begin().await?);
     let park_tok = claim_restore(p, parked.sandbox_id).await;
-    assert!(!park_unplaced_restore_as_suspended(&mut *ptx, parked.sandbox_id, other).await?);
-    assert!(park_unplaced_restore_as_suspended(&mut *ptx, parked.sandbox_id, park_tok).await?);
+    assert!(!park_unplaced_restore_as_suspended(&mut ptx, parked.sandbox_id, other).await?);
+    assert!(park_unplaced_restore_as_suspended(&mut ptx, parked.sandbox_id, park_tok).await?);
     ptx.commit().await?;
     let (p_lc, _, p_tok, p_exp) = lease_state(p, parked.sandbox_id).await?;
     assert_eq!((p_lc.as_str(), p_tok, p_exp), ("suspended", None, None));
@@ -227,7 +248,8 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
         full_snapshot_id: ow_snap,
         storage_connection_string: storage_uri(ow.sandbox_id, ow_snap),
     };
-    assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth).await?);
+    let (ow_disk, _) = insert_ready_disk_stop(p, ow.sandbox_id).await?;
+    assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth, ow_disk).await?);
     exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", ow.sandbox_id };
 
     let uri_m = json!({"e": 4});
@@ -328,7 +350,7 @@ async fn renew_and_lock_candidate_refuse_lease_expired_under_row_lock() -> TestR
         let waiter = tokio::spawn(async move {
             if check_cand {
                 let mut tx = pool.begin().await?;
-                let ok = lock_candidate_for_restore(&mut *tx, sbx, tok)
+                let ok = lock_candidate_for_restore(&mut tx, sbx, tok)
                     .await?
                     .is_some();
                 tx.commit().await?;

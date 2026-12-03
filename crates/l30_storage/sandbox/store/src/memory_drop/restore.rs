@@ -7,12 +7,59 @@ use std::time::Duration;
 
 use pplx_space_accounts::OrgId;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{DbError, Executor, Tx, db::SqlxExecutor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
+
+mod open_tx {
+    use super::{Executor, SqlxExecutor, Tx};
+
+    pub trait Sealed {
+        fn as_sqlx(&mut self) -> SqlxExecutor<'_>;
+    }
+
+    impl Sealed for Tx<'_> {
+        fn as_sqlx(&mut self) -> SqlxExecutor<'_> {
+            Executor::into_sqlx(self)
+        }
+    }
+
+    impl Sealed for sqlx::Transaction<'_, sqlx::Postgres> {
+        fn as_sqlx(&mut self) -> SqlxExecutor<'_> {
+            Executor::into_sqlx(&mut **self)
+        }
+    }
+}
+
+/// Open Postgres transaction (`Tx` or `sqlx::Transaction`) required to hold a
+/// `sandboxes` `FOR UPDATE` lock across a post-lock `READ COMMITTED` query.
+pub trait OpenRestoreTx: open_tx::Sealed + Send {}
+impl<T: open_tx::Sealed + Send> OpenRestoreTx for T {}
+
+async fn lock_sandbox_read_committed(
+    tx: &mut impl OpenRestoreTx,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError> {
+    let rc: bool = sqlx::query_scalar(sql!(
+        "SELECT current_setting('transaction_isolation') = 'read committed'"
+    ))
+    .fetch_one(tx.as_sqlx())
+    .await?;
+    if !rc {
+        return Err(DbError::from(sqlx::Error::InvalidArgument(
+            "restore memory-drop requires a READ COMMITTED transaction".to_owned(),
+        )));
+    }
+    let locked: Option<(SandboxId,)> =
+        sqlx::query_as(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+            .bind(sandbox_id)
+            .fetch_optional(tx.as_sqlx())
+            .await?;
+    Ok(locked.is_some())
+}
 
 use super::{
     FULL_SUSPEND_PIN, MemoryDropCandidate, MemoryDropRefusal, NODE_GONE, UNENCRYPTED, UNPLACED,
@@ -115,6 +162,18 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND s.restore_lease_expires_at > clock_timestamp()
             AND s.current_local_artifact_id = $3
             AND s.current_local_artifact_kind = 'full'
+            AND EXISTS (
+                SELECT 1
+                  FROM snapshots sn
+                  JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+                 WHERE sn.sandbox_id = s.id
+                   AND sn.local_artifact_id = $2
+                   AND sn.type = 'disk'
+                   AND sn.artifact_kind = 'disk'
+                   AND sn.artifact_origin = 'stop'
+                   AND sn.state = 'ready'
+                   AND ssl.orphaned_at IS NULL
+            )
             AND {NODE_GONE}
             AND {safe_revert}"
     ))
@@ -137,6 +196,21 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
     ))
 });
 
+async fn fetch_candidate_for_restore(
+    exec: SqlxExecutor<'_>,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> Result<Option<MemoryDropCandidate>, DbError> {
+    type Row = (OrgId, LocalArtifactId, SnapshotId, String);
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATE_FOR_RESTORE_SQL.as_str()))
+        .bind(sandbox_id)
+        .bind(SubstrateKind::Kubernetes)
+        .bind(token)
+        .fetch_optional(exec)
+        .await?;
+    Ok(row.map(candidate_from_row))
+}
+
 /// Plain unlocked read of the memory-drop candidate of a `restoring` row owned
 /// by `token`.
 ///
@@ -154,14 +228,7 @@ pub async fn candidate_for_restore(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> Result<Option<MemoryDropCandidate>, DbError> {
-    type Row = (OrgId, LocalArtifactId, SnapshotId, String);
-    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATE_FOR_RESTORE_SQL.as_str()))
-        .bind(sandbox_id)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(token)
-        .fetch_optional(executor.into_sqlx())
-        .await?;
-    Ok(row.map(candidate_from_row))
+    fetch_candidate_for_restore(executor.into_sqlx(), sandbox_id, token).await
 }
 
 /// Return `current_local_artifact_id` when `sandbox_id` is currently pinned to
@@ -184,26 +251,23 @@ pub async fn full_pinned_artifact_id(
     Ok(artifact_id)
 }
 
-/// Lock `sandbox_id` `FOR UPDATE` inside the caller's open transaction and
-/// then read [`candidate_for_restore`] under `token` against a fresh post-lock
-/// command snapshot and current database clock.
+/// Lock `sandbox_id` `FOR UPDATE` inside the caller's open `READ COMMITTED`
+/// transaction and then read [`candidate_for_restore`] under `token` against a
+/// fresh post-lock command snapshot and current database clock.
 ///
 /// Locking in an earlier statement guarantees that if `FOR UPDATE` waits on a
 /// concurrent holder until `restore_lease_expires_at` passes (or a child row
 /// changes), the candidate read sees the post-wait clock and committed state;
 /// the lock lasts until the caller's transaction ends.
-pub async fn lock_candidate_for_restore<C>(
-    tx: &mut C,
+pub async fn lock_candidate_for_restore(
+    tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
     token: Uuid,
-) -> Result<Option<MemoryDropCandidate>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if !crate::row_locks::lock_exists(&mut *tx, sandbox_id).await? {
+) -> Result<Option<MemoryDropCandidate>, DbError> {
+    if !lock_sandbox_read_committed(tx, sandbox_id).await? {
         return Ok(None);
     }
-    candidate_for_restore(&mut *tx, sandbox_id, token).await
+    fetch_candidate_for_restore(tx.as_sqlx(), sandbox_id, token).await
 }
 
 /// Why the row isn't a [`candidate_for_restore`] under `token`, or `None` when
@@ -288,24 +352,21 @@ pub async fn renew_for_restore(
 }
 
 /// **Guarded transition.** Re-pin the `restoring` row owned by a live `token`
-/// to the `disk` `stop` artifact `disk_artifact_id` and park it back in
-/// `suspended`, releasing the restore lease in the same statement.
+/// to the ready, unorphaned `disk` `stop` artifact `disk_artifact_id` and park
+/// it back in `suspended`, releasing the restore lease in the same statement.
 ///
 /// Locks `sandbox_id` `FOR UPDATE` in its own statement before running the
-/// guarded `UPDATE` so `{UNPLACED}`, `{NODE_GONE}`, revert eligibility, and
-/// `clock_timestamp()` observe a fresh post-lock command snapshot inside the
-/// caller's open transaction.
-pub async fn commit_for_restore<C>(
-    tx: &mut C,
+/// guarded `UPDATE` so `{UNPLACED}`, `{NODE_GONE}`, the replacement disk
+/// snapshot check, revert eligibility, and `clock_timestamp()` observe a fresh
+/// post-lock command snapshot inside the caller's open `READ COMMITTED` transaction.
+pub async fn commit_for_restore(
+    tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
     token: Uuid,
     candidate: &MemoryDropCandidate,
     disk_artifact_id: LocalArtifactId,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if !crate::row_locks::lock_exists(&mut *tx, sandbox_id).await? {
+) -> Result<bool, DbError> {
+    if !lock_sandbox_read_committed(tx, sandbox_id).await? {
         return Ok(false);
     }
     let result = sqlx::query(sqlx::AssertSqlSafe(COMMIT_FOR_RESTORE_SQL.as_str()))
@@ -313,7 +374,7 @@ where
         .bind(disk_artifact_id)
         .bind(candidate.pinned_artifact_id)
         .bind(token)
-        .execute((&mut *tx).into_sqlx())
+        .execute(tx.as_sqlx())
         .await?;
     Ok(result.rows_affected() == 1)
 }
@@ -322,16 +383,14 @@ where
 /// back to `suspended` without changing its artifact pin when a pre-pod
 /// restore-time memory drop fails retryably and its pre-restore snapshot is
 /// still revertable. Locks `sandboxes` `FOR UPDATE` in its own statement inside
-/// the caller's open transaction so child-table guards read a post-lock snapshot.
-pub async fn park_unplaced_restore_as_suspended<C>(
-    tx: &mut C,
+/// the caller's open `READ COMMITTED` transaction so child-table guards read a
+/// post-lock snapshot.
+pub async fn park_unplaced_restore_as_suspended(
+    tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
     token: Uuid,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if !crate::row_locks::lock_exists(&mut *tx, sandbox_id).await? {
+) -> Result<bool, DbError> {
+    if !lock_sandbox_read_committed(tx, sandbox_id).await? {
         return Ok(false);
     }
     let result = sqlx::query(sqlx::AssertSqlSafe(
@@ -339,7 +398,7 @@ where
     ))
     .bind(sandbox_id)
     .bind(token)
-    .execute((&mut *tx).into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
     Ok(result.rows_affected() == 1)
 }
