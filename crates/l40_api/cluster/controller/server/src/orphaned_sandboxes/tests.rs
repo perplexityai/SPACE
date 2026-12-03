@@ -45,6 +45,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::*;
+use crate::lifecycle_writer_test_support::KUBERNETES_NAMESPACE;
 use k8s_openapi::api::core::v1::{
     ContainerState, ContainerStateRunning, ContainerStateTerminated, ContainerStateWaiting,
     ContainerStatus, Pod, PodStatus,
@@ -121,6 +122,16 @@ impl PodPresence for FakePresence {
             PodPresenceStatus::Missing
         }
     }
+
+    /// Every pod lives in the namespace the candidates record, so the
+    /// answer is the same.
+    async fn check_pod_in(&self, _pod_namespace: &str, pod_name: &str) -> PodPresenceStatus {
+        self.check_pod(pod_name).await
+    }
+
+    async fn confirm_pod(&self, _pod_namespace: &str, pod_name: &str) -> PodPresenceStatus {
+        self.check_pod(pod_name).await
+    }
 }
 
 #[derive(Default)]
@@ -129,12 +140,29 @@ struct FakeSink {
     actions: Mutex<Vec<(SandboxId, ClassifyGuard)>>,
     fail_action_for: Mutex<Vec<SandboxId>>,
     quarantine_for: Mutex<Vec<SandboxId>>,
+    /// Plan these lost when the guard's pod evidence admits it, and
+    /// quarantine them otherwise, as the real plan does for a lost-shaped,
+    /// idle row.
+    lost_for: Mutex<Vec<SandboxId>>,
+    /// Lost-shaped rows not yet idle: deferred when the pod evidence admits
+    /// the lost outcome, and quarantined otherwise.
+    awaiting_idle_for: Mutex<Vec<SandboxId>>,
     defer_for: Mutex<Vec<SandboxId>>,
     skip_terminal_for: Mutex<Vec<SandboxId>>,
     active_quarantine_count: Mutex<u32>,
     /// Drop a candidate from later scans once it's classified, as the real
     /// store does when the row leaves the candidate predicate.
     resolve_on_action: Mutex<bool>,
+    /// Rows given up through `mark_lost`, in order.
+    lost_actions: Mutex<Vec<SandboxId>>,
+    /// The namespace each `mark_lost` was given, in order.
+    lost_write_namespaces: Mutex<Vec<String>>,
+    /// `mark_lost` fails for these, as a store error would.
+    fail_lost_write_for: Mutex<Vec<SandboxId>>,
+    /// `mark_lost`'s guarded write refuses these, as for a row that changed.
+    refuse_lost_write_for: Mutex<Vec<SandboxId>>,
+    /// Candidate pages listed, in order: how many batches the ticks took.
+    listed_pages: Mutex<u32>,
 }
 
 impl FakeSink {
@@ -171,6 +199,9 @@ impl OrphanActionSink for FakeSink {
         // The real query orders by id, and the cursor depends on it.
         page.sort_by_key(|candidate| candidate.sandbox_id);
         page.truncate(batch_size as usize);
+        if !page.is_empty() {
+            *self.listed_pages.lock().unwrap() += 1;
+        }
         Ok(page)
     }
 
@@ -203,6 +234,13 @@ impl OrphanActionSink for FakeSink {
             OrphanDisposition::QuarantineAmbiguous => ClassifyOutcome::Quarantined {
                 from_lifecycle: plan.from_lifecycle,
             },
+            // As the real sink: only `mark_lost` gives a row up.
+            OrphanDisposition::MarkLost => {
+                return Ok(ClassifyOutcome::Deferred {
+                    from_lifecycle: plan.from_lifecycle,
+                    reason: OrphanDeferReason::LostPlanChanged,
+                });
+            }
             OrphanDisposition::Defer(reason) => {
                 return Ok(ClassifyOutcome::Deferred {
                     from_lifecycle: plan.from_lifecycle,
@@ -247,6 +285,18 @@ impl OrphanActionSink for FakeSink {
             OrphanDisposition::FinalizeDelete(OrphanDeleteReason::ExplicitDeleting)
         } else if from_lifecycle == SandboxLifecycle::Creating {
             OrphanDisposition::FinalizeDelete(OrphanDeleteReason::AbandonedCreate)
+        } else if self.lost_for.lock().unwrap().contains(&sandbox_id) {
+            if guard.lost_admitted() {
+                OrphanDisposition::MarkLost
+            } else {
+                OrphanDisposition::QuarantineAmbiguous
+            }
+        } else if self.awaiting_idle_for.lock().unwrap().contains(&sandbox_id) {
+            if guard.lost_admitted() {
+                OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)
+            } else {
+                OrphanDisposition::QuarantineAmbiguous
+            }
         } else if self.quarantine_for.lock().unwrap().contains(&sandbox_id) {
             OrphanDisposition::QuarantineAmbiguous
         } else {
@@ -258,6 +308,54 @@ impl OrphanActionSink for FakeSink {
         }))
     }
 
+    async fn mark_lost(
+        &self,
+        sandbox_id: SandboxId,
+        guard: ClassifyGuard,
+        pod_namespace: &str,
+    ) -> Result<ClassifyOutcome, OrphanClassifyError> {
+        self.lost_write_namespaces
+            .lock()
+            .unwrap()
+            .push(pod_namespace.to_string());
+        let Some(plan) = self.plan_orphan(sandbox_id, guard.clone()).await? else {
+            return Ok(ClassifyOutcome::SkippedTerminal);
+        };
+        if self
+            .fail_lost_write_for
+            .lock()
+            .unwrap()
+            .contains(&sandbox_id)
+        {
+            return Err(OrphanClassifyError::Database(DbError::from(
+                sqlx::Error::PoolTimedOut,
+            )));
+        }
+        if plan.disposition != OrphanDisposition::MarkLost
+            || self
+                .refuse_lost_write_for
+                .lock()
+                .unwrap()
+                .contains(&sandbox_id)
+        {
+            return Ok(ClassifyOutcome::Deferred {
+                from_lifecycle: plan.from_lifecycle,
+                reason: OrphanDeferReason::LostPlanChanged,
+            });
+        }
+        self.lost_actions.lock().unwrap().push(sandbox_id);
+        self.actions.lock().unwrap().push((sandbox_id, guard));
+        if *self.resolve_on_action.lock().unwrap() {
+            self.candidates
+                .lock()
+                .unwrap()
+                .retain(|candidate| candidate.sandbox_id != sandbox_id);
+        }
+        Ok(ClassifyOutcome::Lost {
+            from_lifecycle: plan.from_lifecycle,
+        })
+    }
+
     async fn active_quarantine_count(&self) -> Result<u32, OrphanClassifyError> {
         Ok(*self.active_quarantine_count.lock().unwrap())
     }
@@ -266,6 +364,22 @@ impl OrphanActionSink for FakeSink {
 impl FakeSink {
     fn quarantine(&self, sandbox_id: SandboxId) {
         self.quarantine_for.lock().unwrap().push(sandbox_id);
+    }
+
+    fn lose(&self, sandbox_id: SandboxId) {
+        self.lost_for.lock().unwrap().push(sandbox_id);
+    }
+
+    fn await_idle(&self, sandbox_id: SandboxId) {
+        self.awaiting_idle_for.lock().unwrap().push(sandbox_id);
+    }
+
+    fn lost_actions(&self) -> Vec<SandboxId> {
+        self.lost_actions.lock().unwrap().clone()
+    }
+
+    fn listed_pages(&self) -> u32 {
+        *self.listed_pages.lock().unwrap()
     }
 
     fn defer(&self, sandbox_id: SandboxId) {
@@ -339,6 +453,10 @@ struct LifecycleRacePodCleaner {
 
 #[async_trait::async_trait]
 impl ProjectionPodCleaner for LifecycleRacePodCleaner {
+    fn namespace(&self) -> &str {
+        KUBERNETES_NAMESPACE
+    }
+
     async fn delete_projection_pod(
         &self,
         _name: &str,
@@ -357,6 +475,10 @@ impl ProjectionPodCleaner for LifecycleRacePodCleaner {
 
 #[async_trait::async_trait]
 impl ProjectionPodCleaner for FakePodCleaner {
+    fn namespace(&self) -> &str {
+        KUBERNETES_NAMESPACE
+    }
+
     async fn delete_projection_pod(
         &self,
         name: &str,
@@ -382,6 +504,8 @@ fn config(grace_secs: u64, max_per_min: u32, dry_run: bool) -> ReconcilerConfig 
         max_active_quarantines: DEFAULT_MAX_ACTIVE_QUARANTINES,
         max_new_quarantines_per_sweep: DEFAULT_MAX_NEW_QUARANTINES_PER_SWEEP,
         max_quarantine_percentage: DEFAULT_MAX_QUARANTINE_PERCENTAGE,
+        lost_idle: DEFAULT_LOST_IDLE,
+        max_lost_per_minute: DEFAULT_MAX_LOST_PER_MINUTE,
         dry_run,
     }
 }
@@ -390,6 +514,7 @@ fn candidate(pod: &str) -> OrphanCandidate {
     OrphanCandidate {
         sandbox_id: SandboxId::new(),
         pod_name: pod.to_string(),
+        pod_namespace: KUBERNETES_NAMESPACE.to_string(),
         pod_uid: Some(PodUid::parse(format!("{pod}-uid")).unwrap()),
         kind: OrphanKind::Normal,
         lifecycle: SandboxLifecycle::Started,
@@ -400,6 +525,7 @@ fn candidate_with_id(id: u128, pod: &str) -> OrphanCandidate {
     OrphanCandidate {
         sandbox_id: SandboxId::from_uuid(Uuid::from_u128(id)),
         pod_name: pod.to_string(),
+        pod_namespace: KUBERNETES_NAMESPACE.to_string(),
         pod_uid: Some(PodUid::parse(format!("{pod}-uid")).unwrap()),
         kind: OrphanKind::Normal,
         lifecycle: SandboxLifecycle::Started,
@@ -410,6 +536,7 @@ fn forgotten_candidate() -> OrphanCandidate {
     OrphanCandidate {
         sandbox_id: SandboxId::new(),
         pod_name: String::new(),
+        pod_namespace: String::new(),
         pod_uid: None,
         kind: OrphanKind::Forgotten,
         lifecycle: SandboxLifecycle::Started,
@@ -420,6 +547,7 @@ fn legacy_deleting_candidate() -> OrphanCandidate {
     OrphanCandidate {
         sandbox_id: SandboxId::new(),
         pod_name: String::new(),
+        pod_namespace: String::new(),
         pod_uid: None,
         kind: OrphanKind::LegacyDeleting,
         lifecycle: SandboxLifecycle::Deleting,
@@ -1137,6 +1265,7 @@ async fn classification_reports_lifecycle_observed_inside_guarded_transaction() 
             ClassifyGuard::PodName {
                 name: candidate.pod_name,
                 uid: candidate.pod_uid,
+                gone: PodGone::Unconfirmed,
             },
         )
         .await?;
@@ -1284,6 +1413,7 @@ fn missing_pod_guard(sandbox_id: SandboxId) -> ClassifyGuard {
             PodUid::parse(format!("{}-uid", sandbox_id.as_uuid().simple()))
                 .expect("a uuid-derived pod uid parses"),
         ),
+        gone: PodGone::Absent,
     }
 }
 
@@ -1442,6 +1572,10 @@ impl PodPresence for PublishDuringProbe {
         }
         PodPresenceStatus::Missing
     }
+
+    async fn check_pod_in(&self, _pod_namespace: &str, pod_name: &str) -> PodPresenceStatus {
+        self.check_pod(pod_name).await
+    }
 }
 
 /// The candidate listing skips a row whose node reports it, so the plan sees
@@ -1515,7 +1649,7 @@ async fn the_recovery_statement_refuses_while_the_node_reports_the_sandbox() -> 
             &mut *tx,
             sandbox_id,
             ORPHAN_RECONCILER_STOP_LIFECYCLES,
-            &guard.store_guard(),
+            &guard.store_guard(duration_secs(DEFAULT_LOST_IDLE)),
         )
         .await?;
         tx.rollback().await?;
@@ -1555,6 +1689,7 @@ async fn classify_missing_pod_with_current_artifact_recovers_to_suspended() -> T
     let guard = ClassifyGuard::PodName {
         name: pod_name,
         uid: pod_uid,
+        gone: PodGone::Absent,
     };
     let outcome = sink.classify_orphan(sandbox_id, guard).await?;
 
@@ -1620,6 +1755,7 @@ async fn classify_missing_pod_with_stale_marker_recovers_and_clears_marker() -> 
     let guard = ClassifyGuard::PodName {
         name: pod_name,
         uid: pod_uid,
+        gone: PodGone::Absent,
     };
     let outcome = sink.classify_orphan(sandbox_id, guard).await?;
 
@@ -1665,6 +1801,7 @@ async fn failed_retry_of_exact_ready_artifact_does_not_block_recovery() -> TestR
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -1701,6 +1838,7 @@ async fn failed_retry_of_different_artifact_remains_ambiguous() -> TestResult {
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?
@@ -1744,19 +1882,33 @@ async fn due_auto_lifecycle_delete_without_durable_claim_is_quarantined() -> Tes
     .await?;
 
     let sink = SubstrateActionSink::new_without_substrate(db.pool.clone());
-    let outcome = sink
-        .classify_orphan(
-            sandbox_id,
-            ClassifyGuard::PodName {
-                name: format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple()),
-                uid: Some(PodUid::parse(format!(
-                    "{}-uid",
-                    sandbox_id.as_uuid().simple()
-                ))?),
-            },
-        )
-        .await?;
+    let guard = |gone| -> TestResult<ClassifyGuard> {
+        Ok(ClassifyGuard::PodName {
+            name: format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple()),
+            uid: Some(PodUid::parse(format!(
+                "{}-uid",
+                sandbox_id.as_uuid().simple()
+            ))?),
+            gone,
+        })
+    };
 
+    // With its pod confirmed absent the row is one the lost outcome gives
+    // up once idle, so it waits for that instead of taking a quarantine.
+    let outcome = sink
+        .classify_orphan(sandbox_id, guard(PodGone::Absent)?)
+        .await?;
+    assert_eq!(
+        outcome,
+        ClassifyOutcome::Deferred {
+            from_lifecycle: SandboxLifecycle::Started,
+            reason: OrphanDeferReason::AwaitingLostIdle,
+        }
+    );
+
+    let outcome = sink
+        .classify_orphan(sandbox_id, guard(PodGone::Unconfirmed)?)
+        .await?;
     assert_eq!(
         outcome,
         ClassifyOutcome::Quarantined {
@@ -1786,6 +1938,7 @@ async fn abandoned_initial_create_is_finalized_instead_of_quarantined() -> TestR
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -1826,6 +1979,7 @@ async fn advisory_plan_does_not_wait_for_sandbox_row_lock() -> TestResult {
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         ),
     )
@@ -1859,6 +2013,7 @@ async fn unconfirmed_cleanup_keeps_abandoned_create_for_retry() -> TestResult {
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -1903,6 +2058,7 @@ async fn lifecycle_change_during_cleanup_prevents_database_delete() -> TestResul
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -1934,6 +2090,7 @@ async fn creating_snapshot_defers_disposition() -> TestResult {
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -1974,6 +2131,7 @@ async fn post_commit_pod_cleanup_failure_keeps_recovered_classification() -> Tes
                     "{}-uid",
                     sandbox_id.as_uuid().simple()
                 ))?),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -2029,6 +2187,7 @@ async fn same_name_new_uid_recreation_skips_classification_without_cleanup() -> 
             ClassifyGuard::PodName {
                 name: pod_name.clone(),
                 uid: Some(observed_uid.clone()),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -2078,6 +2237,7 @@ async fn fresh_materialization_lease_skips_classification_without_cleanup() -> T
             ClassifyGuard::PodName {
                 name: pod_name.clone(),
                 uid: Some(observed_uid),
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -2122,6 +2282,7 @@ async fn lifecycle_race_to_suspending_skips_classification_without_cleanup() -> 
             ClassifyGuard::PodName {
                 name: pod_name,
                 uid: pod_uid,
+                gone: PodGone::Absent,
             },
         )
         .await?;
@@ -2186,6 +2347,7 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
     let guard = ClassifyGuard::PodName {
         name: pod_name,
         uid: pod_uid,
+        gone: PodGone::Absent,
     };
     let outcome = sink.classify_orphan(sandbox_id, guard).await?;
 
@@ -2495,33 +2657,33 @@ async fn batch_evaluates_repairs_before_cleanup_and_moves_past_the_batch() {
     assert_eq!(r.scan_after, Some(candidates[4].sandbox_id));
 }
 
-/// A tick that starts with the window full lists nothing and leaves the
-/// cursor where it was, so the next batch is evaluated on the next tick
-/// with room instead of being skipped to the sweep after.
+/// A tick that starts with the shared window full still evaluates its batch:
+/// the lost outcome, which has its own budget, gives its rows up, and the
+/// rows that need the shared budget are skipped as `rate_limited`. The
+/// cursor moves past the batch, so those wait for the next sweep where they
+/// used to wait for the next tick.
 #[tokio::test]
-async fn window_full_at_tick_start_leaves_the_cursor_in_place() {
-    let candidates: Vec<_> = (1..=6)
+async fn window_full_at_tick_start_still_gives_rows_up_as_lost() {
+    let sink = FakeSink::new(Vec::new());
+    let mut candidates: Vec<_> = (1..=2)
         .map(|id| candidate_with_id(id, &format!("live-{id}")))
         .collect();
-    let sink = FakeSink::new(candidates.clone());
-    sink.resolve_on_action();
-    let mut cfg = config(0, 2, false);
-    cfg.batch_size = 2;
-    let mut r = Reconciler::new(cfg, FakePresence::default(), sink);
+    for id in 3..=4 {
+        let candidate = candidate_with_id(id, &format!("lost-{id}"));
+        sink.lose(candidate.sandbox_id);
+        candidates.push(candidate);
+    }
+    *sink.candidates.lock().unwrap() = candidates.clone();
+    let mut r = Reconciler::new(config(0, 2, false), FakePresence::default(), sink);
     let t0 = Instant::now();
+    r.action_history.extend([t0, t0]);
 
-    let spent = r.tick(t0).await;
-    assert_eq!(spent.recovered_suspended, 2);
-
-    let full = r.tick(t0 + Duration::from_secs(30)).await;
+    let full = r.tick(t0 + Duration::from_secs(1)).await;
     assert!(full.window_full);
-    assert_eq!(full.scanned, 0);
-    assert_eq!(r.scan_after, Some(candidates[1].sandbox_id));
-
-    let next = r.tick(t0 + Duration::from_secs(70)).await;
-    assert_eq!(next.recovered_suspended, 2);
-    assert!(r.sink.acted_on(candidates[2].sandbox_id));
-    assert!(r.sink.acted_on(candidates[3].sandbox_id));
+    assert_eq!(full.lost, 2);
+    assert_eq!(full.rate_limited, 2);
+    assert_eq!(full.recovered_suspended, 0);
+    assert_eq!(r.scan_after, Some(candidates[3].sandbox_id));
 }
 
 /// Every lifecycle but the two cleanup ones takes the budget ahead of an
@@ -2893,6 +3055,7 @@ async fn classify_orphan_passes_pod_name_for_normal_path() {
         ClassifyGuard::PodName {
             name: "ghost-witness".to_string(),
             uid: Some(PodUid::parse("ghost-witness-uid").unwrap()),
+            gone: PodGone::Absent,
         }
     );
 }
@@ -2908,6 +3071,7 @@ async fn new_pod_uid_same_name_resets_grace_clock() {
     let cand_a = OrphanCandidate {
         sandbox_id: SandboxId::from_uuid(Uuid::from_u128(7)),
         pod_name: "pod-x".to_string(),
+        pod_namespace: KUBERNETES_NAMESPACE.to_string(),
         pod_uid: Some(PodUid::parse("uid-a").unwrap()),
         kind: OrphanKind::Normal,
         lifecycle: SandboxLifecycle::Started,
@@ -2924,6 +3088,7 @@ async fn new_pod_uid_same_name_resets_grace_clock() {
     *r.sink.candidates.lock().unwrap() = vec![OrphanCandidate {
         sandbox_id: SandboxId::from_uuid(Uuid::from_u128(7)),
         pod_name: "pod-x".to_string(),
+        pod_namespace: KUBERNETES_NAMESPACE.to_string(),
         pod_uid: Some(PodUid::parse("uid-b").unwrap()),
         kind: OrphanKind::Normal,
         lifecycle: SandboxLifecycle::Started,
@@ -2949,6 +3114,7 @@ async fn normal_path_with_null_pod_uid_still_classifies() {
     let cand = OrphanCandidate {
         sandbox_id: SandboxId::new(),
         pod_name: "ghost-no-uid".to_string(),
+        pod_namespace: KUBERNETES_NAMESPACE.to_string(),
         pod_uid: None,
         kind: OrphanKind::Normal,
         lifecycle: SandboxLifecycle::Creating,
@@ -2965,6 +3131,7 @@ async fn normal_path_with_null_pod_uid_still_classifies() {
         ClassifyGuard::PodName {
             name: "ghost-no-uid".to_string(),
             uid: None,
+            gone: PodGone::Absent,
         }
     );
 }
@@ -2975,6 +3142,7 @@ fn normal_pod_cleanup_uses_observed_name_after_classification() {
         ClassifyGuard::PodName {
             name: "space-sbx-a-g1".to_string(),
             uid: Some(PodUid::parse("uid-a").unwrap()),
+            gone: PodGone::Absent,
         }
         .observed_pod_cleanup_name(),
         Some("space-sbx-a-g1".to_string())
@@ -2983,6 +3151,7 @@ fn normal_pod_cleanup_uses_observed_name_after_classification() {
         ClassifyGuard::PodName {
             name: "space-sbx-a-g1".to_string(),
             uid: None,
+            gone: PodGone::Absent,
         }
         .observed_pod_cleanup_name(),
         Some("space-sbx-a-g1".to_string())
@@ -3350,3 +3519,5 @@ async fn direct_rows_do_not_bound_the_sweep_or_become_candidates() -> TestResult
     );
     Ok(())
 }
+
+mod lost;
