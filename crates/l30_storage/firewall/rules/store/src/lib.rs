@@ -41,8 +41,10 @@
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the
 //! canary's done item and confirms only its assignment; resume is never a
-//! promotion; abort is final and rolls nothing back, which
-//! [`start_rollback`] does as a rollout of its own.
+//! promotion; abort is final and moves each node still assigned what the
+//! rollout's items issued to the adopted default, if there is one. The move
+//! proves nothing: [`start_rollback`] proves a return to a former default as
+//! a rollout of its own.
 
 use std::fmt;
 
@@ -75,8 +77,8 @@ pub use lease::{
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
 pub use operator::{
-    ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout, pause_rollout,
-    promote_rollout, resume_rollout,
+    AbortWakeup, ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout,
+    pause_rollout, promote_rollout, resume_rollout,
 };
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted, read_revision_by_id};

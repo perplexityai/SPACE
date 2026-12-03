@@ -6,9 +6,11 @@
 
 use axum::http::Method;
 use pplx_space_accounts::NodeId;
+use pplx_space_cluster_trigger_queue::queued_triggers;
 use pplx_space_firewall_rules_model::{FirewallRuleRevision, diff};
 use pplx_space_firewall_rules_store::RolloutId;
 use pplx_space_firewall_rules_store::test_support::promotable_canary;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
@@ -444,14 +446,19 @@ async fn a_malformed_action_writes_nothing() -> TestResult {
 
 /// Catches a change that answers anything but the phase and generation it
 /// left, or an abort that reaches another verb; a stale generation that
-/// answers 409, or 412 before the phase's own refusal; and a lost promotion's
-/// or abort's retry that changes the rollout again or can't tell it landed.
+/// answers 409, or 412 before the phase's own refusal; a lost promotion's or
+/// abort's retry that changes the rollout again or can't tell it landed; and
+/// an abort whose wakeup doesn't queue `FirewallRulesChanged` for the worker
+/// it moved to the adopted default, even behind a held trigger.
 #[tokio::test(flavor = "current_thread")]
 async fn each_change_answers_the_phase_and_generation_it_left() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
         return Ok(());
     };
-    let (rollout, _) = promotable_canary(&Db::from(h.db.pool.clone())).await?;
+    // Something to move the canary's node back to.
+    adopt_empty(&h).await?;
+    let (rollout, node) = promotable_canary(&Db::from(h.db.pool.clone())).await?;
+    insert_ready_worker_node(&h.db.pool, node).await?;
     let left = |phase: &str, generation: u64| json!({"id": rollout.0, "phase": phase, "generation": generation});
     assert_eq!(
         act(&h, rollout, "pause", 0).await,
@@ -481,10 +488,27 @@ async fn each_change_answers_the_phase_and_generation_it_left() -> TestResult {
     );
     assert_error_contains(&body, "not_canary");
 
+    // Held: backing off after a failed attempt.
+    pplx_space_cluster_trigger_queue::enqueue_triggers(
+        &h.db.pool,
+        [node],
+        ReconcileReason::NodeUpdated,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE node_reconcile_triggers SET attempts = 1 WHERE node_id = $1"
+    ))
+    .bind(node)
+    .execute(&h.db.pool)
+    .await?;
     assert_eq!(
         act(&h, rollout, "abort", 3).await,
         (StatusCode::OK, left("aborted", 4))
     );
+    let [trigger] = &queued_triggers(&h.db.pool, &[node]).await?[..] else {
+        panic!("the abort didn't wake {node}");
+    };
+    assert_eq!(trigger.reasons, ["firewall_rules_changed", "node_updated"]);
     let (status, body) = act(&h, rollout, "abort", 3).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(

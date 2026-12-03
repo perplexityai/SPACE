@@ -20,6 +20,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use pplx_space_accounts::NodeId;
+use pplx_space_cluster_trigger_queue::enqueue_triggers_tx;
 use pplx_space_firewall_rules_model::RuleChange;
 use pplx_space_firewall_rules_protocol::{decode_revision, encode_revision};
 use pplx_space_firewall_rules_store::{
@@ -27,7 +29,8 @@ use pplx_space_firewall_rules_store::{
     RevisionId, RolloutId, StartError, StartRollback, StartRollout, StartedRollout,
     StoredStateError,
 };
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_state_reconciliation::ReconcileReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
@@ -500,7 +503,9 @@ pub(super) async fn dispatch_rollout_action(
         Action::Pause => store::pause_rollout(&state.pool, rollout_id, &change).await,
         Action::Resume => store::resume_rollout(&state.pool, rollout_id, &change).await,
         Action::Promote => store::promote_rollout(&state.pool, rollout_id, &change).await,
-        Action::Abort => store::abort_rollout(&state.pool, rollout_id, &change).await,
+        Action::Abort => {
+            store::abort_rollout(&state.pool, rollout_id, &change, &mut RevivingWakeup).await
+        }
     };
     match changed {
         Ok(changed) => {
@@ -513,6 +518,24 @@ pub(super) async fn dispatch_rollout_action(
             .into_response()
         }
         Err(error) => change_error(&audit, error),
+    }
+}
+
+/// Queues each node's reconcile trigger with `FirewallRulesChanged`, reviving
+/// a held one: nothing asks an aborted rollout's nodes again once it clears.
+struct RevivingWakeup;
+
+impl store::AbortWakeup for RevivingWakeup {
+    async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        enqueue_triggers_tx(
+            tx,
+            nodes.iter().copied(),
+            ReconcileReason::FirewallRulesChanged,
+        )
+        .await
     }
 }
 

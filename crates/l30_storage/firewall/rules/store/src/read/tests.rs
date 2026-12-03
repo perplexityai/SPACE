@@ -2,29 +2,9 @@ use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_firewall_rules_protocol::encode_revision;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
-use uuid::Uuid;
 
 use super::*;
-use crate::tests::rollout;
-
-/// Store a revision of `rules` in `version` and adopt it.
-async fn adopt(pool: &PgPool, version: i64, rules: &str) -> TestResult<RevisionId> {
-    let id = RevisionId(Uuid::now_v7());
-    sqlx::query(sql!(
-        "WITH revision AS (
-             INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
-             VALUES ($1, $2, $3::jsonb) RETURNING id)
-         UPDATE firewall_rules_control
-         SET enrollment_default_revision_id = (SELECT id FROM revision)"
-    ))
-    .bind(id)
-    .bind(version)
-    .bind(rules)
-    .execute(pool)
-    .await?;
-    Ok(id)
-}
+use crate::tests::{adopt, rollout};
 
 /// Catches an empty adopted revision read as none, the newest revision or an
 /// unfinished rollout's candidate read instead of the adopted one, rules
