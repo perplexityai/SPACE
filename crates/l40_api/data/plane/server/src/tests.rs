@@ -3778,6 +3778,128 @@ fn unauthenticated_limiter_caps_per_source_ip() {
 }
 
 #[test]
+fn unauthenticated_limiter_holds_cap_while_guards_churn() {
+    const CAP: usize = 2;
+    const THREADS: usize = 12;
+    const ITERATIONS: usize = 20_000;
+
+    let limiter = Arc::new(UnauthenticatedUpgradeLimiter::new(CAP));
+    let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
+    // Guards the limiter has granted and the test still holds. It rises after
+    // a grant and falls before the drop, so it never overstates them.
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_live = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+    let threads = (0..THREADS)
+        .map(|_| {
+            let limiter = Arc::clone(&limiter);
+            let live = Arc::clone(&live);
+            let max_live = Arc::clone(&max_live);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..ITERATIONS {
+                    let Ok(guard) = limiter.try_register(ip) else {
+                        continue;
+                    };
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(now, Ordering::SeqCst);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let max_live = max_live.load(Ordering::SeqCst);
+    assert!(
+        max_live <= CAP,
+        "{max_live} guards were live at once under a cap of {CAP}"
+    );
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(
+        limiter.counts.get(&ip).is_none(),
+        "an entry outlived every guard for its IP"
+    );
+}
+
+#[test]
+fn unauthenticated_limiter_refusal_leaves_no_entry_behind() {
+    const ROUNDS: usize = 2_000;
+
+    let limiter = Arc::new(UnauthenticatedUpgradeLimiter::new(1));
+    // Each round uses its own IP, so the rounds spread over the map's shards
+    // and no one shard's placement sets how often a drop lands inside a
+    // refusal for the whole run.
+    let round_ip = |round: usize| IpAddr::from([10, 0, (round >> 8) as u8, round as u8]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let failed_registrations = Arc::new(AtomicUsize::new(0));
+    // Each round the holder drops its guard while the prober is refused in
+    // a tight loop, so some drops land inside a refusal.
+    let holder = {
+        let limiter = Arc::clone(&limiter);
+        let barrier = Arc::clone(&barrier);
+        let dropped = Arc::clone(&dropped);
+        let failed_registrations = Arc::clone(&failed_registrations);
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let ip = round_ip(round);
+                // A holder whose registration fails still takes part in every
+                // barrier, so the main thread never waits on it forever.
+                let guard = limiter.try_register(ip).ok();
+                if guard.is_none() {
+                    failed_registrations.fetch_add(1, Ordering::SeqCst);
+                }
+                barrier.wait();
+                for _ in 0..round % 200 {
+                    std::hint::spin_loop();
+                }
+                drop(guard);
+                dropped.store(true, Ordering::SeqCst);
+                barrier.wait();
+                barrier.wait();
+            }
+        })
+    };
+    let mut leftovers = 0;
+    for round in 0..ROUNDS {
+        let ip = round_ip(round);
+        barrier.wait();
+        // Stop at the first registration that succeeds, or at a refusal
+        // that started before the drop finished.
+        loop {
+            match limiter.try_register(ip) {
+                Ok(_) => break,
+                Err(()) if dropped.load(Ordering::SeqCst) => break,
+                Err(()) => {}
+            }
+        }
+        barrier.wait();
+        if limiter.counts.contains_key(&ip) {
+            leftovers += 1;
+            limiter.counts.clear();
+        }
+        dropped.store(false, Ordering::SeqCst);
+        barrier.wait();
+    }
+    holder.join().unwrap();
+
+    let failed_registrations = failed_registrations.load(Ordering::SeqCst);
+    assert_eq!(
+        failed_registrations, 0,
+        "the holder failed to register in {failed_registrations} of {ROUNDS} rounds"
+    );
+    assert_eq!(
+        leftovers, 0,
+        "{leftovers} of {ROUNDS} rounds left an entry with no guard"
+    );
+}
+
+#[test]
 fn terminal_session_defaults_to_shell_command() {
     let session = AttachedSession {
         cache_epoch: 1,
