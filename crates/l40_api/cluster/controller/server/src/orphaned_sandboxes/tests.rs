@@ -424,6 +424,8 @@ enum FakePodCleanupResult {
 struct FakePodCleaner {
     result: FakePodCleanupResult,
     calls: Mutex<Vec<String>>,
+    /// The UID precondition each call was given, in order.
+    expected_uids: Mutex<Vec<Option<PodUid>>>,
 }
 
 impl FakePodCleaner {
@@ -431,6 +433,7 @@ impl FakePodCleaner {
         Self {
             result: FakePodCleanupResult::Outcome(outcome),
             calls: Mutex::new(Vec::new()),
+            expected_uids: Mutex::new(Vec::new()),
         }
     }
 
@@ -438,11 +441,16 @@ impl FakePodCleaner {
         Self {
             result: FakePodCleanupResult::DeleteTimeout,
             calls: Mutex::new(Vec::new()),
+            expected_uids: Mutex::new(Vec::new()),
         }
     }
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn expected_uids(&self) -> Vec<Option<PodUid>> {
+        self.expected_uids.lock().unwrap().clone()
     }
 }
 
@@ -460,6 +468,7 @@ impl ProjectionPodCleaner for LifecycleRacePodCleaner {
     async fn delete_projection_pod(
         &self,
         _name: &str,
+        _expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let stamped = stamp_action_lifecycle(
             &self.pool,
@@ -482,8 +491,13 @@ impl ProjectionPodCleaner for FakePodCleaner {
     async fn delete_projection_pod(
         &self,
         name: &str,
+        expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
         self.calls.lock().unwrap().push(name.to_string());
+        self.expected_uids
+            .lock()
+            .unwrap()
+            .push(expected_uid.cloned());
         match self.result {
             FakePodCleanupResult::Outcome(outcome) => Ok(outcome),
             FakePodCleanupResult::DeleteTimeout => Err(K8sBlockingDeleteError::DeleteTimeout {

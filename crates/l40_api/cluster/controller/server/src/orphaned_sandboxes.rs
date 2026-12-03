@@ -426,10 +426,11 @@ pub enum PodPresenceStatus {
 pub trait PodPresence: Send + Sync {
     async fn check_pod(&self, pod_name: &str) -> PodPresenceStatus;
 
-    /// The pod's presence: the cache's answer when it holds a pod of that
-    /// name, else the apiserver's, read uncached by name in `pod_namespace`.
-    /// An implementation that can't read the recorded namespace answers
-    /// `Unknown`, which defers the row.
+    /// The pod's presence in `pod_namespace`: the cache's answer when it
+    /// covers that namespace and holds a pod of that name, else the
+    /// apiserver's, read uncached by name in `pod_namespace`. A blank
+    /// namespace, or an implementation that can't read the recorded one,
+    /// answers `Unknown`, which defers the row.
     async fn check_pod_in(&self, _pod_namespace: &str, _pod_name: &str) -> PodPresenceStatus {
         PodPresenceStatus::Unknown
     }
@@ -740,7 +741,10 @@ pub struct Reconciler<P: PodPresence, S: OrphanActionSink> {
     /// instead of reusing a stale timestamp.
     first_missing_at: HashMap<SandboxId, (String, Option<PodUid>, Instant)>,
     action_history: VecDeque<Instant>,
-    /// The lost outcome's own window, stamped like `action_history`.
+    /// The lost outcome's own window, stamped like `action_history` with
+    /// the start of the tick that made each write. The limit is therefore
+    /// per tick, and ticks start a minute apart: writes late in one tick and
+    /// early in the next can fall within the same 60 seconds.
     lost_history: VecDeque<Instant>,
     scan_after: Option<SandboxId>,
     /// High-water mark captured at sweep start. `Some(id)` while a sweep is
@@ -987,9 +991,10 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
 
     /// Evaluate one listed batch: candidates outside the cleanup kinds first,
     /// then its cleanup candidates, each group in id order. Pods are read
-    /// `POD_READ_CHUNK` candidates ahead, `POD_READ_CONCURRENCY` at a time;
-    /// only an answer that the pod is gone is used as read, and any other is
-    /// read again when its row is evaluated.
+    /// `POD_READ_CHUNK` candidates ahead, `POD_READ_CONCURRENCY` at a time.
+    /// An answer that the pod is gone, or that it couldn't be read, is used
+    /// as read; an answer that the pod exists in some form is read again
+    /// when its row is evaluated.
     ///
     /// A row planned lost that can't be admitted, with the lost budget spent
     /// or the tick's time bound passed, is counted `lost_rate_limited`. In
@@ -1049,12 +1054,18 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                     continue;
                 }
                 let sandbox_id = candidate.sandbox_id;
-                // A read-ahead answer stands only when it says the pod is
-                // gone, which the lost write guards on its own. Any other
-                // answer is read again now, cache first, so the plan and its
-                // write act on the pod as it is when the row is evaluated.
+                // A read-ahead answer stands when it says the pod is gone,
+                // which the lost write guards on its own, or that it couldn't
+                // be read, which defers the row for this sweep: reading that
+                // again here would cost up to a read's timeout per row in a
+                // batch the tick's time bound can't stop. An answer that the
+                // pod exists in some form is read again now, cache first, so
+                // the plan and its write act on the pod as it is when the row
+                // is evaluated.
                 let status = match statuses.get(&sandbox_id).copied() {
-                    Some(PodPresenceStatus::Missing) => Some(PodPresenceStatus::Missing),
+                    Some(status @ (PodPresenceStatus::Missing | PodPresenceStatus::Unknown)) => {
+                        Some(status)
+                    }
                     Some(_) => Some(
                         self.presence
                             .check_pod_in(&candidate.pod_namespace, &candidate.pod_name)
@@ -1396,8 +1407,17 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                     reconciler_metrics::rows_skipped("pod_presence_unknown", 1);
                     return Evaluated::Done;
                 }
-                PodPresenceStatus::Present | PodPresenceStatus::Unready => {
+                // The apiserver holds the pod alive, running or not yet
+                // ready, so a later sighting of it not present starts a new
+                // grace window.
+                PodPresenceStatus::Present => {
+                    report.pod_present += 1;
+                    self.first_missing_at.remove(&candidate.sandbox_id);
+                    return Evaluated::Done;
+                }
+                PodPresenceStatus::Unready => {
                     report.pod_unready += 1;
+                    self.first_missing_at.remove(&candidate.sandbox_id);
                     return Evaluated::Done;
                 }
             }
@@ -1691,21 +1711,22 @@ impl PodPresence for ReflectorPresence {
     }
 
     async fn check_pod_in(&self, pod_namespace: &str, pod_name: &str) -> PodPresenceStatus {
+        if no_recorded_namespace(pod_namespace, pod_name) {
+            return PodPresenceStatus::Unknown;
+        }
         // The cache holds only labelled pods in the configured namespace, so
-        // a hit proves a pod exists and a miss proves nothing.
-        if let Some(pod) = self.substrate.lookup_sandbox_pod(pod_name) {
+        // a hit there proves a pod exists and a miss proves nothing. A pod of
+        // the name in that namespace says nothing about another one.
+        if pod_namespace == self.substrate.k8s.sandbox_namespace
+            && let Some(pod) = self.substrate.lookup_sandbox_pod(pod_name)
+        {
             return classify_pod_presence(&pod);
         }
         self.confirm_pod(pod_namespace, pod_name).await
     }
 
     async fn confirm_pod(&self, pod_namespace: &str, pod_name: &str) -> PodPresenceStatus {
-        // A read in no namespace can't prove the pod absent.
-        if pod_namespace.trim().is_empty() {
-            tracing::warn!(
-                pod_name,
-                "reconciler has no recorded namespace to read the pod in"
-            );
+        if no_recorded_namespace(pod_namespace, pod_name) {
             return PodPresenceStatus::Unknown;
         }
         match tokio::time::timeout(
@@ -1737,6 +1758,19 @@ impl PodPresence for ReflectorPresence {
             }
         }
     }
+}
+
+/// Whether `pod_namespace` is blank: a read in no namespace can't prove the
+/// pod absent, nor can the cache answer for it.
+fn no_recorded_namespace(pod_namespace: &str, pod_name: &str) -> bool {
+    let blank = pod_namespace.trim().is_empty();
+    if blank {
+        tracing::warn!(
+            pod_name,
+            "reconciler has no recorded namespace to read the pod in"
+        );
+    }
+    blank
 }
 
 pub(crate) fn classify_pod_presence(pod: &SandboxPodView) -> PodPresenceStatus {
@@ -1823,9 +1857,12 @@ trait ProjectionPodCleaner: Send + Sync {
     /// The namespace [`Self::delete_projection_pod`] deletes in.
     fn namespace(&self) -> &str;
 
+    /// Deletes the pod `name`, only while its UID is `expected_uid` when one
+    /// is given.
     async fn delete_projection_pod(
         &self,
         name: &str,
+        expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError>;
 }
 
@@ -1838,8 +1875,15 @@ impl ProjectionPodCleaner for KubernetesSubstrate {
     async fn delete_projection_pod(
         &self,
         name: &str,
+        expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        self.delete_sandbox_pod_for_projection_cleanup(name).await
+        match expected_uid {
+            Some(uid) => {
+                self.delete_sandbox_pod_for_projection_cleanup_if_uid(name, uid)
+                    .await
+            }
+            None => self.delete_sandbox_pod_for_projection_cleanup(name).await,
+        }
     }
 }
 
@@ -1922,7 +1966,7 @@ impl OrphanActionSink for SubstrateActionSink {
             let from_lifecycle = plan.from_lifecycle;
             tx.rollback().await?;
             if !self
-                .delete_observed_pod(sandbox_id, &guard, guard_reason)
+                .delete_observed_pod(sandbox_id, &guard, guard_reason, None)
                 .await
             {
                 return Ok(ClassifyOutcome::Deferred {
@@ -2012,7 +2056,7 @@ impl OrphanActionSink for SubstrateActionSink {
                 guard_reason,
                 details,
             );
-            self.delete_observed_pod(sandbox_id, &guard, guard_reason)
+            self.delete_observed_pod(sandbox_id, &guard, guard_reason, None)
                 .await;
             return Ok(ClassifyOutcome::RecoveredSuspended {
                 from_lifecycle: row.from_lifecycle,
@@ -2078,7 +2122,7 @@ impl OrphanActionSink for SubstrateActionSink {
                 guard_reason,
                 details,
             );
-            self.delete_observed_pod(sandbox_id, &guard, guard_reason)
+            self.delete_observed_pod(sandbox_id, &guard, guard_reason, None)
                 .await;
             return Ok(ClassifyOutcome::Quarantined {
                 from_lifecycle: row.from_lifecycle,
@@ -2204,23 +2248,28 @@ impl SubstrateActionSink {
         emit_lost_and_failed(sandbox_id, details, "orphaned_sandboxes");
         // The terminated pod was read in `pod_namespace`, and the cleaner
         // deletes in its own namespace only: it acts when that is where the
-        // pod was read, and otherwise the pod is left as it is.
-        if matches!(
-            guard,
-            ClassifyGuard::PodName {
-                gone: PodGone::Terminal,
-                ..
-            }
-        ) && let Some(cleaner) = &self.pod_cleaner
+        // pod was read, and only on the pod with the execution's recorded
+        // UID. Otherwise the pod is left as it is.
+        if let ClassifyGuard::PodName {
+            uid,
+            gone: PodGone::Terminal,
+            ..
+        } = guard
+            && let Some(cleaner) = &self.pod_cleaner
         {
-            if cleaner.namespace() == pod_namespace {
-                self.delete_observed_pod(sandbox_id, guard, LOST_EVENT_REASON)
-                    .await;
-            } else {
+            if cleaner.namespace() != pod_namespace {
                 tracing::info!(
                     sandbox_id = %sandbox_id,
                     pod_namespace,
                     "left a lost sandbox's terminated pod outside the namespace the reconciler deletes in"
+                );
+            } else if let Some(uid) = uid {
+                self.delete_observed_pod(sandbox_id, guard, LOST_EVENT_REASON, Some(uid))
+                    .await;
+            } else {
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    "left a lost sandbox's terminated pod whose execution recorded no pod UID"
                 );
             }
         }
@@ -2232,11 +2281,13 @@ impl SubstrateActionSink {
     /// Returns true only when no cleanup is needed or Kubernetes confirms the
     /// observed pod is absent. Recovery and quarantine use the result only
     /// for telemetry; irreversible database deletion requires confirmation.
+    /// With `expected_uid`, only the pod with that UID is deleted.
     async fn delete_observed_pod(
         &self,
         sandbox_id: SandboxId,
         guard: &ClassifyGuard,
         reason: &'static str,
+        expected_uid: Option<&PodUid>,
     ) -> bool {
         let Some(pod_cleaner) = &self.pod_cleaner else {
             return true;
@@ -2245,11 +2296,14 @@ impl SubstrateActionSink {
             return true;
         };
 
-        match pod_cleaner.delete_projection_pod(&pod_name).await {
+        match pod_cleaner
+            .delete_projection_pod(&pod_name, expected_uid)
+            .await
+        {
             Ok(K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound) => true,
-            // `PreconditionFailed` is unreachable here — this cleanup sends no
-            // UID precondition — but treated like an unconfirmed outcome so a
-            // future precondition-carrying caller degrades safely.
+            // `PreconditionFailed` comes only from a delete with
+            // `expected_uid`: the pod of that name has another UID and was
+            // left alone, so the observed pod's cleanup is unconfirmed.
             Ok(
                 outcome @ (K8sBlockingDeleteOutcome::TimedOut
                 | K8sBlockingDeleteOutcome::ObserveError

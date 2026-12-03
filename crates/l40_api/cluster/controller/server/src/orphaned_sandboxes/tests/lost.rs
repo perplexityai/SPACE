@@ -597,24 +597,29 @@ async fn pods_are_read_in_the_recorded_namespace_and_a_live_one_keeps_its_row() 
     );
 }
 
-/// An answer read ahead stands only when it says the pod is gone. A pod read
-/// ahead as unready or terminated is read again when its row is evaluated,
-/// and judged on what it is then: here running, so nothing acts on it.
+/// An answer read ahead stands when it says the pod is gone or that it
+/// couldn't be read. A pod read ahead as unready or terminated is read again
+/// when its row is evaluated, and judged on what it is then: here running,
+/// so nothing acts on it. A pod read ahead as unknown is read once, and its
+/// row defers.
 #[tokio::test]
 async fn a_pod_read_ahead_as_present_in_some_form_is_read_again_at_evaluation() {
     let sink = FakeSink::new(Vec::new());
     let mut candidates = lost_candidates(&sink, 1, 1);
     candidates.push(candidate_with_id(2, "recover-2"));
+    candidates.extend(lost_candidates(&sink, 3, 1));
     *sink.candidates.lock().unwrap() = candidates;
     let ns = |name: &str| (KUBERNETES_NAMESPACE.to_string(), name.to_string());
     let presence = ScriptedPresence {
         read: HashMap::from([
             (ns("lost-1"), PodPresenceStatus::Unready),
             (ns("recover-2"), PodPresenceStatus::TerminalFailed),
+            (ns("lost-3"), PodPresenceStatus::Unknown),
         ]),
         later: HashMap::from([
             (ns("lost-1"), PodPresenceStatus::Present),
             (ns("recover-2"), PodPresenceStatus::Present),
+            (ns("lost-3"), PodPresenceStatus::Missing),
         ]),
         ..ScriptedPresence::default()
     };
@@ -625,14 +630,63 @@ async fn a_pod_read_ahead_as_present_in_some_form_is_read_again_at_evaluation() 
     let mut reconciler = Reconciler::new(config, presence, sink);
 
     let report = reconciler.tick(Instant::now()).await;
-    assert_eq!((report.pod_present, report.pod_unready), (2, 0));
+    assert_eq!(
+        (report.pod_present, report.pod_unready, report.pod_unknown),
+        (2, 0, 1)
+    );
+    assert_eq!(reconciler.sink.action_count(), 0);
+    let reads = reconciler.presence.reads.lock().unwrap().clone();
+    let count = |name: &str| reads.iter().filter(|read| **read == ns(name)).count();
+    assert_eq!(
+        (count("lost-1"), count("recover-2"), count("lost-3")),
+        (2, 2, 1)
+    );
+}
+
+/// A confirmation read that finds the cached terminated pod alive, running
+/// or unready, starts the row's grace window again: its next sighting not
+/// present, a grace period after the first, is inside a new window, and
+/// nothing acts on it.
+#[tokio::test]
+async fn a_confirmation_read_that_finds_the_pod_alive_starts_the_grace_window_again() {
+    let sink = FakeSink::new(Vec::new());
+    let candidates = lost_candidates(&sink, 1, 2);
+    *sink.candidates.lock().unwrap() = candidates;
+    let ns = |name: &str| (KUBERNETES_NAMESPACE.to_string(), name.to_string());
+    let presence = ScriptedPresence {
+        cached: HashMap::from([
+            ("lost-1".to_string(), PodPresenceStatus::TerminalFailed),
+            ("lost-2".to_string(), PodPresenceStatus::TerminalSucceeded),
+        ]),
+        confirm: HashMap::from([
+            (ns("lost-1"), PodPresenceStatus::Present),
+            (ns("lost-2"), PodPresenceStatus::Unready),
+        ]),
+        ..ScriptedPresence::default()
+    };
+    let mut reconciler = Reconciler::new(lost_config(false, 60), presence, sink);
+    let now = Instant::now();
+
+    let first = reconciler.tick(now).await;
+    assert_eq!((first.pod_present, first.lost), (1, 0));
+    assert_eq!(reconciler.presence.confirms.lock().unwrap().len(), 2);
+
+    for status in reconciler.presence.cached.values_mut() {
+        *status = PodPresenceStatus::Unready;
+    }
+    let second = reconciler.tick(now + Duration::from_secs(60)).await;
+    assert_eq!(second.within_grace, 2);
     assert_eq!(reconciler.sink.action_count(), 0);
 }
 
 /// The reflector presence answers a cache miss with an uncached read by name
 /// in the namespace it is given, with no label selector: a running pod
 /// without the sandbox label, in a namespace other than the configured one,
-/// reads as present there and absent in the configured one.
+/// reads as present there and absent in the configured one. The cache, which
+/// holds the configured namespace's pods, answers only for that namespace: a
+/// cached pod's name in another namespace is read there, and a blank
+/// namespace answers unknown with no read. A read by name alone still takes
+/// the cache's answer.
 #[tokio::test]
 async fn reflector_presence_reads_by_name_in_the_given_namespace() -> TestResult {
     let requests: ApiserverRequests = Arc::default();
@@ -668,11 +722,17 @@ async fn reflector_presence_reads_by_name_in_the_given_namespace() -> TestResult
     });
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy(&format!("postgres://127.0.0.1:{CLOSED_PORT}/unused"))?;
+    let cached = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "cached", "namespace": KUBERNETES_NAMESPACE, "uid": "u-2"},
+        "status": {"phase": "Running", "podIP": "10.0.0.8"},
+    }))?;
     let substrate = KubernetesSubstrate::with_seeded_caches(
         pool,
         kube::Client::new(apiserver, KUBERNETES_NAMESPACE),
         CLOSED_PORT,
-        Vec::new(),
+        vec![cached],
     );
     let presence = ReflectorPresence::new(Arc::new(substrate));
 
@@ -699,6 +759,23 @@ async fn reflector_presence_reads_by_name_in_the_given_namespace() -> TestResult
         presence.confirm_pod("  ", "unlabelled").await,
         PodPresenceStatus::Unknown
     );
+    // The cache answers for the configured namespace, and for no other.
+    assert_eq!(
+        presence.check_pod_in(KUBERNETES_NAMESPACE, "cached").await,
+        PodPresenceStatus::Present
+    );
+    assert_eq!(
+        presence.check_pod_in("recorded-ns", "cached").await,
+        PodPresenceStatus::Missing
+    );
+    assert_eq!(
+        presence.check_pod_in(" ", "cached").await,
+        PodPresenceStatus::Unknown
+    );
+    assert_eq!(
+        presence.check_pod("cached").await,
+        PodPresenceStatus::Present
+    );
     let requests = requests.lock().unwrap().clone();
     assert_eq!(
         requests,
@@ -706,6 +783,7 @@ async fn reflector_presence_reads_by_name_in_the_given_namespace() -> TestResult
             "GET /api/v1/namespaces/recorded-ns/pods/unlabelled".to_string(),
             "GET /api/v1/namespaces/recorded-ns/pods/unlabelled".to_string(),
             format!("GET /api/v1/namespaces/{KUBERNETES_NAMESPACE}/pods/unlabelled"),
+            "GET /api/v1/namespaces/recorded-ns/pods/cached".to_string(),
         ],
         "one read by name each, with no label selector"
     );
@@ -795,35 +873,67 @@ async fn mark_lost_drops_the_queue_state_and_the_claimed_slot() -> TestResult {
 }
 
 /// After the lost write, a terminated pod is deleted only when it was read
-/// in the namespace the cleaner deletes in; a pod read in another namespace
+/// in the namespace the cleaner deletes in, and only on the execution's
+/// recorded pod UID, so a pod of that name with another UID is left alone.
+/// A pod read in another namespace, or one whose execution recorded no UID,
 /// is left as it is, and nothing is deleted in its stead.
 #[tokio::test(flavor = "current_thread")]
 async fn mark_lost_deletes_a_terminated_pod_only_where_it_was_read() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    for (pod_namespace, deleted) in [("recorded-ns", false), (KUBERNETES_NAMESPACE, true)] {
+    for (pod_namespace, uid_recorded, deleted) in [
+        ("recorded-ns", true, false),
+        (KUBERNETES_NAMESPACE, true, true),
+        (KUBERNETES_NAMESPACE, false, false),
+    ] {
+        let case = format!("{pod_namespace}, uid recorded: {uid_recorded}");
         let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
         let cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
         let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone())
             .with_lost_idle(Duration::ZERO);
-        let guard = match missing_pod_guard(sandbox_id) {
-            ClassifyGuard::PodName { name, uid, .. } => ClassifyGuard::PodName {
-                name,
-                uid,
-                gone: PodGone::Terminal,
-            },
-            other => other,
+        let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
         };
-        let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
+        let uid = if uid_recorded {
+            uid
+        } else {
+            clear_pod_uid(&db.pool, sandbox_id).await?;
+            None
+        };
+        let guard = ClassifyGuard::PodName {
+            name: name.clone(),
+            uid: uid.clone(),
+            gone: PodGone::Terminal,
+        };
 
         let outcome = sink.mark_lost(sandbox_id, guard, pod_namespace).await?;
         assert!(
             matches!(outcome, ClassifyOutcome::Lost { .. }),
-            "{pod_namespace}: {outcome:?}"
+            "{case}: {outcome:?}"
         );
-        let expected = if deleted { vec![pod_name] } else { Vec::new() };
-        assert_eq!(cleaner.calls(), expected, "{pod_namespace}");
+        let (names, uids) = if deleted {
+            (vec![name], vec![uid])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        assert_eq!(cleaner.calls(), names, "{case}");
+        assert_eq!(cleaner.expected_uids(), uids, "{case}");
+    }
+    Ok(())
+}
+
+/// The sandbox's execution recorded no pod UID.
+async fn clear_pod_uid(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let cleared = sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if cleared != 1 {
+        return Err("the sandbox has no active execution".into());
     }
     Ok(())
 }

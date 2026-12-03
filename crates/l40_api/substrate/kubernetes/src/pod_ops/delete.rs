@@ -130,6 +130,22 @@ impl KubernetesSubstrate {
             .await
     }
 
+    /// [`Self::delete_sandbox_pod_for_projection_cleanup`] with a UID
+    /// precondition: a pod of that name with another UID is left alone, as
+    /// [`K8sBlockingDeleteOutcome::PreconditionFailed`].
+    pub async fn delete_sandbox_pod_for_projection_cleanup_if_uid(
+        &self,
+        pod_name: &str,
+        expected_uid: &PodUid,
+    ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
+        self.k8s_blocking_delete_sandbox_pod_for_operation(
+            pod_name,
+            "projection_cleanup",
+            Some((expected_uid.as_str(), None)),
+        )
+        .await
+    }
+
     /// Confirm every pod of `sandbox_id` from a generation strictly older than
     /// `generation` gone, deleting each first (see
     /// [`Self::delete_lingering_prior_generation_pod`]). A pod not confirmed
