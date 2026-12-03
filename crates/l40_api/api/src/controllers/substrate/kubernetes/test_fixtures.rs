@@ -3,13 +3,23 @@
 //! builders, the row helpers they seed with, and the scripted Kubernetes
 //! apiserver double, which answers each request from a test-supplied closure
 //! and records it. The scripted node-api double is
-//! `pplx_space_node_api_sim::scripted_worker`.
+//! `pplx_space_node_api_sim::scripted_worker`, and the simulated worker is
+//! `pplx_space_node_api_sim::start_sim_worker`.
 //!
 //! Each submodule holds the fixtures of the adapter test module it is named
 //! after that `controllers::substrate::kubernetes_tests` also uses. The
 //! exception is `unscheduled_backlog`, named after the test module under
 //! `kubernetes_tests::cluster_admission`: its helpers serve only those tests
 //! and sit here because they write private `KubernetesSubstrate` fields.
+//!
+//! The module builds behind `test-support` too, so it names no database driver
+//! and no test-support crate, which a normal build can't depend on: the row
+//! helpers take any pool that converts into a [`Db`], and the reply builders
+//! return any reply type that wraps an encoded message, as the scripted
+//! node-api double's `ScriptedReply` does. Row seeds that need the driver or
+//! a test-fixtures crate live in `pplx-space-sandbox-test-fixtures` and
+//! `pplx-space-node-test-fixtures`, and a caller that needs one before a
+//! helper here runs it first.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -28,29 +38,33 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::client::{Body, Body as KubeBody, ClientBuilder};
 use kube::runtime::{reflector, watcher::Event};
 use pplx_space_accounts::{NodeId, OrgId, SandboxOwnerSource, UserId};
-use pplx_space_node_api_sim::{SimWorkerHarness, WORKER_NODE};
 use pplx_space_node_model::NodeRole as SpaceNodeRole;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_pod::{
     SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION, SANDBOX_NETWORK_SLOTS_RESOURCE,
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
 use pplx_space_template_model::TemplateName;
-use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::Semaphore;
 
-use super::tests::insert_test_sandbox_row;
 use super::*;
 use crate::controllers::substrate::SubstrateAdapter;
 use crate::controllers::substrate::kubernetes::test_substrate::assemble_substrate;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 
-pub(crate) use super::test_substrate::seeded_substrate;
+pub use super::pool::resolve_pool_template_release_for_tests;
+pub use super::test_substrate::seeded_substrate;
 
-pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-pub(crate) fn node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
+/// The Kubernetes node the simulated worker and every sandbox pod run on: the
+/// Node name `pplx_space_node_api_sim::WORKER_NODE` reports.
+pub const WORKER_NODE: &str = "node-a";
+/// The pod IP the node-api simulator answers on.
+pub const POD_IP: &str = "127.0.0.1";
+
+pub fn node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
     Pod {
         metadata: kube::api::ObjectMeta {
             name: Some(name.to_string()),
@@ -75,7 +89,7 @@ pub(crate) fn node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
     }
 }
 
-pub(crate) fn substrate_with_inventory_caches_and_pool(
+pub fn substrate_with_inventory_caches_and_pool(
     pods: Vec<Pod>,
     nodes: Vec<Node>,
     pool: impl Into<Db>,
@@ -89,7 +103,7 @@ pub(crate) fn substrate_with_inventory_caches_and_pool(
     )
 }
 
-pub(crate) fn node_with_network_slots(
+pub fn node_with_network_slots(
     name: &str,
     labels: BTreeMap<String, String>,
     capacity: Option<u64>,
@@ -126,12 +140,7 @@ pub(crate) fn node_with_network_slots(
     })
 }
 
-pub(crate) fn sandbox_pod_on_node(
-    name: &str,
-    node_name: &str,
-    slots: u64,
-    phase: &str,
-) -> Arc<Pod> {
+pub fn sandbox_pod_on_node(name: &str, node_name: &str, slots: u64, phase: &str) -> Arc<Pod> {
     Arc::new(Pod {
         metadata: kube::api::ObjectMeta {
             name: Some(name.to_string()),
@@ -159,14 +168,14 @@ pub(crate) fn sandbox_pod_on_node(
     })
 }
 
-pub(crate) fn inert_kubernetes_client() -> Client {
+pub fn inert_kubernetes_client() -> Client {
     let service = tower::service_fn(|_req: Request<Body>| async {
         Ok::<_, BoxError>(Response::new(Body::from(Vec::new())))
     });
     ClientBuilder::new(service, "space").build()
 }
 
-pub(crate) fn blocking_failed_pod_create_kubernetes_client(
+pub fn blocking_failed_pod_create_kubernetes_client(
     request_count: Arc<AtomicUsize>,
     request_started: Arc<Semaphore>,
     release_request: Arc<Semaphore>,
@@ -236,13 +245,11 @@ pub(crate) fn blocking_failed_pod_create_kubernetes_client(
     ClientBuilder::new(service, "space").build()
 }
 
-pub(crate) fn mock_kubernetes_client(
-    captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
-) -> Client {
+pub fn mock_kubernetes_client(captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>) -> Client {
     mock_kubernetes_client_with_pod_create_assertion(captured_pod_creates, |_| {})
 }
 
-pub(crate) fn mock_kubernetes_client_with_pod_create_assertion(
+pub fn mock_kubernetes_client_with_pod_create_assertion(
     captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
     assert_pod: impl Fn(&serde_json::Value) + Send + Sync + 'static,
 ) -> Client {
@@ -332,7 +339,7 @@ pub(crate) fn mock_kubernetes_client_with_pod_create_assertion(
     ClientBuilder::new(service, "space").build()
 }
 
-pub(crate) fn running_pod_kubernetes_client(
+pub fn running_pod_kubernetes_client(
     captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
     pod_ip: &'static str,
 ) -> Client {
@@ -345,7 +352,7 @@ pub(crate) fn running_pod_kubernetes_client(
     )
 }
 
-pub(crate) fn blocking_running_pod_kubernetes_client(
+pub fn blocking_running_pod_kubernetes_client(
     captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
     pod_ip: &'static str,
     request_started: Arc<Semaphore>,
@@ -360,7 +367,7 @@ pub(crate) fn blocking_running_pod_kubernetes_client(
     )
 }
 
-pub(crate) fn existing_then_created_running_pod_kubernetes_client(
+pub fn existing_then_created_running_pod_kubernetes_client(
     captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
     existing_pod_name: &str,
 ) -> Client {
@@ -387,7 +394,7 @@ pub(crate) fn existing_then_created_running_pod_kubernetes_client(
     )
 }
 
-pub(crate) fn running_pod_kubernetes_client_with_create_barrier(
+pub fn running_pod_kubernetes_client_with_create_barrier(
     captured_pod_creates: Arc<Mutex<Vec<serde_json::Value>>>,
     pod_ip: &'static str,
     create_barrier: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
@@ -518,7 +525,7 @@ pub(crate) fn running_pod_kubernetes_client_with_create_barrier(
     ClientBuilder::new(service, "space").build()
 }
 
-pub(crate) fn deleted_pod_kubernetes_client(
+pub fn deleted_pod_kubernetes_client(
     pod_name: &'static str,
     pod_uid: &'static str,
     delete_attempts: Arc<AtomicUsize>,
@@ -592,27 +599,19 @@ pub(crate) fn deleted_pod_kubernetes_client(
     ClientBuilder::new(service, "space").build()
 }
 
-pub(crate) fn substrate_with_unreachable_store() -> KubernetesSubstrate {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_millis(1))
-        .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")
-        .expect("lazy pool should parse");
-    substrate_with_store(pool)
+pub fn substrate_with_unreachable_store() -> KubernetesSubstrate {
+    substrate_with_store(Db::unreachable_for_tests())
 }
 
-pub(crate) fn substrate_with_store(pool: impl Into<Db>) -> KubernetesSubstrate {
+pub fn substrate_with_store(pool: impl Into<Db>) -> KubernetesSubstrate {
     substrate_with_store_and_client(pool, inert_kubernetes_client())
 }
 
-pub(crate) fn substrate_with_store_and_client(
-    pool: impl Into<Db>,
-    client: Client,
-) -> KubernetesSubstrate {
+pub fn substrate_with_store_and_client(pool: impl Into<Db>, client: Client) -> KubernetesSubstrate {
     substrate_with_store_client_and_proxy_port(pool, client, DEFAULT_SANDBOX_PROXY_PORT)
 }
 
-pub(crate) fn substrate_with_store_client_and_proxy_port(
+pub fn substrate_with_store_client_and_proxy_port(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
@@ -620,7 +619,7 @@ pub(crate) fn substrate_with_store_client_and_proxy_port(
     substrate_with_store_client_proxy_port_and_pod(pool, client, sandbox_proxy_port, None)
 }
 
-pub(crate) fn substrate_with_store_client_proxy_port_and_pod(
+pub fn substrate_with_store_client_proxy_port_and_pod(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
@@ -635,7 +634,7 @@ pub(crate) fn substrate_with_store_client_proxy_port_and_pod(
     )
 }
 
-pub(crate) fn substrate_with_store_client_proxy_port_pod_and_nodes(
+pub fn substrate_with_store_client_proxy_port_pod_and_nodes(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
@@ -656,7 +655,7 @@ pub(crate) fn substrate_with_store_client_proxy_port_pod_and_nodes(
 /// node's node-api pod and a sandbox pod on it at once. As there, the
 /// reflectors are not fed afterwards: pods `client` later creates or
 /// deletes reach the substrate only through its uncached reads.
-pub(crate) fn substrate_with_store_client_proxy_port_and_pods(
+pub fn substrate_with_store_client_proxy_port_and_pods(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
@@ -673,7 +672,7 @@ pub(crate) fn substrate_with_store_client_proxy_port_and_pods(
 
 /// [`substrate_with_store_and_client`] whose pod and Node reflectors start
 /// warm with `pods` and `nodes`.
-pub(crate) fn substrate_with_store_client_pods_and_nodes(
+pub fn substrate_with_store_client_pods_and_nodes(
     pool: impl Into<Db>,
     client: Client,
     pods: Vec<Pod>,
@@ -688,7 +687,7 @@ pub(crate) fn substrate_with_store_client_pods_and_nodes(
     )
 }
 
-pub(crate) fn substrate_with_store_client_proxy_port_pods_and_nodes(
+pub fn substrate_with_store_client_proxy_port_pods_and_nodes(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,
@@ -726,42 +725,37 @@ pub(crate) fn substrate_with_store_client_proxy_port_pods_and_nodes(
     )
 }
 
-pub(crate) async fn start_sim_worker() -> Result<SimWorkerHarness, BoxError> {
-    Ok(SimWorkerHarness::builder("node-a")
-        .with_internal_api()
-        .as_sandbox_pod()
-        .start()
-        .await?)
-}
-
-pub(crate) async fn sandbox_record(
-    pool: &PgPool,
+pub async fn sandbox_record(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord, BoxError> {
-    pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+    let db: Db = pool.clone().into();
+    pplx_space_sandbox_store::debug_reads::record(&db, sandbox_id)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} has no row").into())
 }
 
-pub(crate) async fn sandbox_lifecycle(
-    pool: &PgPool,
+pub async fn sandbox_lifecycle(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<String, BoxError> {
-    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+    let db: Db = pool.clone().into();
+    Ok(pplx_space_sandbox_store::get(&db, sandbox_id)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?
         .lifecycle)
 }
 
-pub(crate) async fn execution_rows(
-    pool: &PgPool,
+pub async fn execution_rows(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<Vec<pplx_space_sandbox_store::debug_reads::ExecutionRow>, BoxError> {
-    Ok(pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?)
+    let db: Db = pool.clone().into();
+    Ok(pplx_space_sandbox_store::debug_reads::executions(&db, sandbox_id).await?)
 }
 
-pub(crate) async fn active_execution_row(
-    pool: &PgPool,
+pub async fn active_execution_row(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<pplx_space_sandbox_store::debug_reads::ExecutionRow, BoxError> {
     execution_rows(pool, sandbox_id)
@@ -773,21 +767,22 @@ pub(crate) async fn active_execution_row(
 
 /// The sandbox's `restore_lease_token`, read under its row lock in a
 /// transaction of its own.
-pub(crate) async fn restore_lease_token(
-    pool: &PgPool,
+pub async fn restore_lease_token(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<Option<Uuid>, BoxError> {
-    let mut tx = pool.begin().await?;
+    let db: Db = pool.clone().into();
+    let mut tx = db.begin().await?;
     let token =
-        pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
+        pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut tx, sandbox_id)
             .await?
             .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
     tx.commit().await?;
     Ok(token)
 }
 
-pub(crate) async fn active_execution_count(
-    pool: &PgPool,
+pub async fn active_execution_count(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<usize, BoxError> {
     Ok(execution_rows(pool, sandbox_id)
@@ -797,8 +792,8 @@ pub(crate) async fn active_execution_count(
         .count())
 }
 
-pub(crate) async fn executions_by_generation(
-    pool: &PgPool,
+pub async fn executions_by_generation(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<Vec<pplx_space_sandbox_store::debug_reads::ExecutionRow>, BoxError> {
     let mut executions = execution_rows(pool, sandbox_id).await?;
@@ -808,13 +803,14 @@ pub(crate) async fn executions_by_generation(
 
 /// Record `node_id` as the node the sandbox landed on (its active node),
 /// stamping its placement clock; fails when the row didn't take it.
-pub(crate) async fn place_test_sandbox(
-    pool: &PgPool,
+pub async fn place_test_sandbox(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> Result<(), BoxError> {
-    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
-    let placed = pplx_space_sandbox_store::get(pool, sandbox_id)
+    let db: Db = pool.clone().into();
+    pplx_space_sandbox_store::create::record_created_placement(&db, sandbox_id, node_id).await?;
+    let placed = pplx_space_sandbox_store::get(&db, sandbox_id)
         .await?
         .and_then(|record| record.active_node_id);
     if placed != Some(node_id) {
@@ -826,17 +822,18 @@ pub(crate) async fn place_test_sandbox(
 /// Register a Kubernetes worker node named `name` at `address` in
 /// `state`, its `nodes` and `node_k8s` rows, as the node inventory sync
 /// (the node's lifecycle owner) does. Fails when it changed no row.
-pub(crate) async fn register_test_k8s_node(
-    pool: &PgPool,
+pub async fn register_test_k8s_node(
+    pool: &(impl Clone + Into<Db>),
     node_id: NodeId,
     name: &str,
     address: &str,
     state: &str,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     let uid = format!("{name}-uid");
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let changed = pplx_space_node_registration_store::register_k8s_node(
-        &mut *tx,
+        &mut tx,
         pplx_space_node_registration_store::K8sNodeRegistration {
             node_id,
             name,
@@ -860,8 +857,8 @@ pub(crate) async fn register_test_k8s_node(
 /// Register a Kubernetes worker node at `address` in `state`, named
 /// `worker-<node id>` ([`register_test_k8s_node`]), for a test that
 /// names no Kubernetes node.
-pub(crate) async fn register_test_worker_node(
-    pool: &PgPool,
+pub async fn register_test_worker_node(
+    pool: &(impl Clone + Into<Db>),
     node_id: NodeId,
     address: &str,
     state: &str,
@@ -871,12 +868,13 @@ pub(crate) async fn register_test_worker_node(
 
 /// Stamp `stamp`'s lifecycle onto the sandbox, failing when the row's
 /// lifecycle refused it.
-pub(crate) async fn stamp_test_lifecycle(
-    pool: &PgPool,
+pub async fn stamp_test_lifecycle(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
 ) -> Result<(), BoxError> {
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
+    let db: Db = pool.clone().into();
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(&db, sandbox_id, stamp)
         .await?
     {
         return Err(format!("sandbox {sandbox_id} refused the {stamp:?} stamp").into());
@@ -887,8 +885,8 @@ pub(crate) async fn stamp_test_lifecycle(
 /// A delete's teardown in the caller's open transaction `tx`: the row
 /// goes `deleting` and unplaced, and with `retire_execution` its active
 /// execution is retired as `terminated`.
-pub(crate) async fn tear_down_for_delete(
-    tx: &mut sqlx::PgConnection,
+pub async fn tear_down_for_delete(
+    tx: &mut Tx<'_>,
     sandbox_id: SandboxId,
     retire_execution: bool,
 ) -> Result<(), BoxError> {
@@ -914,14 +912,15 @@ pub(crate) async fn tear_down_for_delete(
 }
 
 /// Insert the sandbox's active `creating` execution claim at `generation`.
-pub(crate) async fn insert_creating_execution(
-    pool: &PgPool,
+pub async fn insert_creating_execution(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     generation: i64,
     pod_name: &str,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
-        pool, sandbox_id, generation, pod_name, "space",
+        &db, sandbox_id, generation, pod_name, "space",
     )
     .await?
     .ok_or_else(|| {
@@ -935,15 +934,16 @@ pub(crate) async fn insert_creating_execution(
 /// Record `pod_uid` and `pod_ip` on the sandbox's active execution at
 /// `generation`, as a create does once its pod exists: `created` with a
 /// UID alone, `running` once it has an IP. Fails when no row took it.
-pub(crate) async fn record_test_pod(
-    pool: &PgPool,
+pub async fn record_test_pod(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     generation: i64,
     pod_uid: Option<&str>,
     pod_ip: Option<&str>,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
-        pool, sandbox_id, generation, pod_uid, pod_ip,
+        &db, sandbox_id, generation, pod_uid, pod_ip,
     )
     .await?
     {
@@ -954,8 +954,8 @@ pub(crate) async fn record_test_pod(
 
 /// Insert the sandbox's active execution at `generation` as a creating
 /// claim and record its pod ([`record_test_pod`]).
-pub(crate) async fn insert_materialized_execution(
-    pool: &PgPool,
+pub async fn insert_materialized_execution(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     generation: i64,
     pod_name: &str,
@@ -969,8 +969,8 @@ pub(crate) async fn insert_materialized_execution(
 /// Register the full snapshot `snapshot_id`, in `state` and timestamped
 /// now, that a suspend of the sandbox on `source_node_id` uploads to
 /// `storage_uri` for its `artifact_id`.
-pub(crate) async fn insert_suspend_snapshot(
-    pool: &PgPool,
+pub async fn insert_suspend_snapshot(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     snapshot_id: SnapshotId,
     storage_uri: &str,
@@ -978,6 +978,7 @@ pub(crate) async fn insert_suspend_snapshot(
     state: pplx_space_snapshot_model::SnapshotState,
     source_node_id: Option<NodeId>,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     let snapshot = pplx_space_snapshot_store::NewSnapshot::new(
         snapshot_id,
         sandbox_id,
@@ -993,8 +994,8 @@ pub(crate) async fn insert_suspend_snapshot(
         ArtifactOrigin::Suspend,
         None,
     )?);
-    let mut tx = pool.begin().await?;
-    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    let mut tx = db.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut tx, &snapshot).await?;
     tx.commit().await?;
     if outcome != pplx_space_snapshot_store::InsertOutcome::Created {
         return Err(format!("snapshot {snapshot_id} was already registered").into());
@@ -1002,11 +1003,14 @@ pub(crate) async fn insert_suspend_snapshot(
     Ok(())
 }
 
-/// Seed a row whose restore lease another request holds, and spawn the
-/// "owner": a task that completes the restore out-of-band (routable
-/// execution + `started` flip) while the caller under test waits.
-pub(crate) async fn seed_leased_restore_with_completer(
-    pool: &PgPool,
+/// Lease the restore of the caller's seeded `suspended` sandbox row to
+/// another request, and spawn the "owner": a task that completes the
+/// restore out-of-band (routable execution + `started` flip) while the
+/// caller under test waits. Seed the row with
+/// `pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox`, which
+/// this module can't call.
+pub async fn seed_leased_restore_with_completer(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     lifecycle: SandboxLifecycle,
 ) -> Result<tokio::task::JoinHandle<Result<(), BoxError>>, BoxError> {
@@ -1020,23 +1024,23 @@ pub(crate) async fn seed_leased_restore_with_completer(
     .await
 }
 
-pub(crate) async fn seed_leased_restore_with_delayed_completer(
-    pool: &PgPool,
+pub async fn seed_leased_restore_with_delayed_completer(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     lifecycle: SandboxLifecycle,
     lease_duration: Duration,
     completion_delay: Duration,
 ) -> Result<tokio::task::JoinHandle<Result<(), BoxError>>, BoxError> {
+    let db: Db = pool.clone().into();
     if lifecycle != SandboxLifecycle::Restoring {
         return Err(format!("a leased restore is restoring, not {lifecycle:?}").into());
     }
-    insert_test_sandbox_row(pool, sandbox_id, SandboxLifecycle::Suspended.as_str()).await?;
     if lease_duration.subsec_nanos() != 0 {
         return Err(format!("a restore claim leases whole seconds, not {lease_duration:?}").into());
     }
     let restore_lease_token =
-        claim_test_user_restore(pool, sandbox_id, i64::try_from(lease_duration.as_secs())?).await?;
-    let completer_pool = pool.clone();
+        claim_test_user_restore(&db, sandbox_id, i64::try_from(lease_duration.as_secs())?).await?;
+    let completer_pool = db.clone();
     Ok(tokio::spawn(async move {
         tokio::time::sleep(completion_delay).await;
         complete_test_restore(&completer_pool, sandbox_id, restore_lease_token).await
@@ -1045,14 +1049,15 @@ pub(crate) async fn seed_leased_restore_with_delayed_completer(
 
 /// Claim the user restore of the `suspended` sandbox (`restoring`, with a
 /// restore lease of `lease_ttl_secs`), and return the lease's token.
-pub(crate) async fn claim_test_user_restore(
-    pool: &PgPool,
+pub async fn claim_test_user_restore(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     lease_ttl_secs: i64,
 ) -> Result<Uuid, BoxError> {
+    let db: Db = pool.clone().into();
     let restore_lease_token = Uuid::now_v7();
     pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        pool,
+        &db,
         sandbox_id,
         lease_ttl_secs,
         restore_lease_token,
@@ -1067,13 +1072,14 @@ pub(crate) async fn claim_test_user_restore(
 /// The restore owner holding `restore_lease_token` finishes: its
 /// generation-2 pod `space-sbx-owner-g2` runs and the sandbox commits
 /// `started`.
-pub(crate) async fn complete_test_restore(
-    pool: &PgPool,
+pub async fn complete_test_restore(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     insert_materialized_execution(
-        pool,
+        &db,
         sandbox_id,
         2,
         "space-sbx-owner-g2",
@@ -1082,7 +1088,7 @@ pub(crate) async fn complete_test_restore(
     )
     .await?;
     if !pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
-        pool,
+        &db,
         sandbox_id,
         restore_lease_token,
     )
@@ -1097,15 +1103,16 @@ pub(crate) async fn complete_test_restore(
 /// sandbox to completion: it takes the restore lease
 /// ([`claim_test_user_restore`], or the markerless re-drive's lease) and
 /// finishes ([`complete_test_restore`]).
-pub(crate) async fn publish_completed_restore(
-    pool: &PgPool,
+pub async fn publish_completed_restore(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     let restore_lease_token =
-        if sandbox_lifecycle(pool, sandbox_id).await? == SandboxLifecycle::Restoring.as_str() {
+        if sandbox_lifecycle(&db, sandbox_id).await? == SandboxLifecycle::Restoring.as_str() {
             let restore_lease_token = Uuid::now_v7();
             pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
-                pool,
+                &db,
                 sandbox_id,
                 120,
                 restore_lease_token,
@@ -1115,12 +1122,58 @@ pub(crate) async fn publish_completed_restore(
             .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore lease"))?;
             restore_lease_token
         } else {
-            claim_test_user_restore(pool, sandbox_id, 120).await?
+            claim_test_user_restore(&db, sandbox_id, 120).await?
         };
-    complete_test_restore(pool, sandbox_id, restore_lease_token).await
+    complete_test_restore(&db, sandbox_id, restore_lease_token).await
 }
 
-pub(crate) fn substrate_with_failed_pod_creates(
+/// The substrate's task tracker, which its detached work (a restore leader,
+/// a coalesced wake run) joins, so a test can wait for that work to end.
+pub fn task_tracker(substrate: &KubernetesSubstrate) -> TaskTracker {
+    substrate.task_tracker.clone()
+}
+
+/// A user restore of `sandbox_id` to `target`, charged with `charge`: the
+/// restore path's `RestoreIntent::user` with an explicit wake target.
+pub async fn restore_for_user(
+    substrate: &KubernetesSubstrate,
+    metric_identity: SandboxApiMetricIdentity,
+    sandbox_id: SandboxId,
+    options: ActivationOptions,
+    charge: crate::controllers::substrate::RecoveryCharge,
+    target: SandboxLifecycle,
+) -> Result<ActivationCompletion, SubstrateError> {
+    substrate
+        .restore_execution_inner(
+            metric_identity,
+            sandbox_id,
+            options,
+            RestoreIntent::user(charge, WakeTarget::Explicit(target)),
+        )
+        .await
+}
+
+/// A wake of `sandbox` that records `activity`, as the access paths run it.
+pub async fn wake_with_activity(
+    substrate: &KubernetesSubstrate,
+    sandbox: &Sandbox,
+    timeout: Duration,
+    metric_identity: SandboxApiMetricIdentity,
+    charge: crate::controllers::substrate::RecoveryCharge,
+    activity: Option<ExecutionActivityKind>,
+) -> Result<ExecutionActivation, SubstrateError> {
+    substrate
+        .wake_execution_with_metric_identity_and_activity(
+            sandbox,
+            timeout,
+            metric_identity,
+            charge,
+            activity,
+        )
+        .await
+}
+
+pub fn substrate_with_failed_pod_creates(
     pool: impl Into<Db>,
 ) -> (KubernetesSubstrate, Arc<AtomicUsize>) {
     let request_count = Arc::new(AtomicUsize::new(0));
@@ -1132,7 +1185,7 @@ pub(crate) fn substrate_with_failed_pod_creates(
     (substrate_with_store_and_client(pool, client), request_count)
 }
 
-pub(crate) fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
+pub fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
     Sandbox {
         id: SandboxId::from_uuid(Uuid::nil()),
         name: None,
@@ -1192,26 +1245,27 @@ pub(crate) fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
 /// `running` ([`insert_materialized_execution`]); without one it is a
 /// started recovery of the claim (after its UID, if any, was recorded)
 /// that completed as `running`.
-pub(crate) async fn insert_running_execution(
-    pool: &PgPool,
+pub async fn insert_running_execution(
+    pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     generation: i64,
     pod_name: &str,
     pod_uid: Option<&str>,
     pod_ip: Option<&str>,
 ) -> Result<(), BoxError> {
+    let db: Db = pool.clone().into();
     if pod_ip.is_some() {
         return insert_materialized_execution(
-            pool, sandbox_id, generation, pod_name, pod_uid, pod_ip,
+            &db, sandbox_id, generation, pod_name, pod_uid, pod_ip,
         )
         .await;
     }
-    insert_creating_execution(pool, sandbox_id, generation, pod_name).await?;
+    insert_creating_execution(&db, sandbox_id, generation, pod_name).await?;
     if pod_uid.is_some() {
-        record_test_pod(pool, sandbox_id, generation, pod_uid, None).await?;
+        record_test_pod(&db, sandbox_id, generation, pod_uid, None).await?;
     }
     pplx_space_sandbox_store::k8s_executions::started_recovery::claim(
-        pool,
+        &db,
         sandbox_id,
         generation,
         pod_uid.is_none(),
@@ -1220,7 +1274,7 @@ pub(crate) async fn insert_running_execution(
     .await?
     .ok_or_else(|| format!("sandbox {sandbox_id} refused the recovery claim"))?;
     if pplx_space_sandbox_store::k8s_executions::started_recovery::complete(
-        pool,
+        &db,
         sandbox_id,
         generation,
         "running",
@@ -1235,7 +1289,10 @@ pub(crate) async fn insert_running_execution(
 }
 
 /// The row's `placement_changed_at`, exactly.
-pub(crate) async fn placement_changed_at(pool: &PgPool, sandbox_id: SandboxId) -> OffsetDateTime {
+pub async fn placement_changed_at(
+    pool: &(impl Clone + Into<Db>),
+    sandbox_id: SandboxId,
+) -> OffsetDateTime {
     sandbox_record(pool, sandbox_id)
         .await
         .expect("placement clock must be queryable")
@@ -1246,15 +1303,15 @@ pub(crate) async fn placement_changed_at(pool: &PgPool, sandbox_id: SandboxId) -
 // ── Scripted Kubernetes apiserver ───────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-pub(crate) struct KubeRequest {
-    pub(crate) method: Method,
-    pub(crate) path: String,
+pub struct KubeRequest {
+    pub method: Method,
+    pub path: String,
     /// The query string, when the request has one.
-    pub(crate) query: Option<String>,
-    pub(crate) body: Option<serde_json::Value>,
+    pub query: Option<String>,
+    pub body: Option<serde_json::Value>,
 }
 
-pub(crate) enum KubeReply {
+pub enum KubeReply {
     Json(StatusCode, serde_json::Value),
     /// A watch that sends these `{"type": ..., "object": ...}` events, then
     /// ends.
@@ -1266,10 +1323,10 @@ pub(crate) enum KubeReply {
     Hang,
 }
 
-pub(crate) type KubeLog = Arc<Mutex<Vec<KubeRequest>>>;
+pub type KubeLog = Arc<Mutex<Vec<KubeRequest>>>;
 
 /// A kube client whose every request is recorded and answered by `reply`.
-pub(crate) fn scripted_kube_client(
+pub fn scripted_kube_client(
     reply: impl Fn(&KubeRequest) -> KubeReply + Send + Sync + 'static,
 ) -> (Client, KubeLog) {
     scripted_kube_client_async(move |request| std::future::ready(reply(&request)))
@@ -1277,7 +1334,7 @@ pub(crate) fn scripted_kube_client(
 
 /// [`scripted_kube_client`] for replies that must first observe or change
 /// other test state, such as the database, at the moment a request arrives.
-pub(crate) fn scripted_kube_client_async<F, Fut>(reply: F) -> (Client, KubeLog)
+pub fn scripted_kube_client_async<F, Fut>(reply: F) -> (Client, KubeLog)
 where
     F: Fn(KubeRequest) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = KubeReply> + Send + 'static,
@@ -1302,7 +1359,9 @@ where
                 query,
                 body,
             };
-            log.lock().unwrap().push(request.clone());
+            log.lock()
+                .expect("kube log mutex poisoned")
+                .push(request.clone());
             let once_body = |bytes: Vec<u8>| {
                 http_body_util::Full::new(Bytes::from(bytes))
                     .map_err(|never: Infallible| -> BoxError { match never {} })
@@ -1349,7 +1408,7 @@ where
     (ClientBuilder::new(service, "space").build(), log)
 }
 
-pub(crate) fn kube_status(code: StatusCode, reason: &str) -> KubeReply {
+pub fn kube_status(code: StatusCode, reason: &str) -> KubeReply {
     KubeReply::Json(
         code,
         serde_json::json!({
@@ -1363,20 +1422,20 @@ pub(crate) fn kube_status(code: StatusCode, reason: &str) -> KubeReply {
     )
 }
 
-pub(crate) fn pod_reply(pod: &Pod) -> KubeReply {
+pub fn pod_reply(pod: &Pod) -> KubeReply {
     KubeReply::Json(
         StatusCode::OK,
         serde_json::to_value(pod).expect("pod serializes"),
     )
 }
 
-pub(crate) fn pod_path(pod_name: &str) -> String {
+pub fn pod_path(pod_name: &str) -> String {
     format!("/api/v1/namespaces/space/pods/{pod_name}")
 }
 
-pub(crate) fn requests_matching(log: &KubeLog, method: &Method) -> Vec<KubeRequest> {
+pub fn requests_matching(log: &KubeLog, method: &Method) -> Vec<KubeRequest> {
     log.lock()
-        .unwrap()
+        .expect("kube log mutex poisoned")
         .iter()
         .filter(|request| request.method == *method)
         .cloned()
@@ -1384,7 +1443,7 @@ pub(crate) fn requests_matching(log: &KubeLog, method: &Method) -> Vec<KubeReque
 }
 
 /// Decoded `fieldSelector` values from a Kubernetes query string.
-pub(crate) fn query_field_selectors(query: Option<&str>) -> Vec<String> {
+pub fn query_field_selectors(query: Option<&str>) -> Vec<String> {
     query
         .unwrap_or_default()
         .split('&')
@@ -1402,7 +1461,7 @@ pub(crate) fn query_field_selectors(query: Option<&str>) -> Vec<String> {
 }
 
 /// A sandbox pod stamped with the identity annotations the create path writes.
-pub(crate) fn sandbox_pod(
+pub fn sandbox_pod(
     pod_name: &str,
     pod_uid: &str,
     sandbox_id: SandboxId,
@@ -1437,29 +1496,23 @@ pub(crate) fn sandbox_pod(
     }
 }
 
-pub(crate) mod slot_headroom {
+pub mod slot_headroom {
     use super::*;
     use std::sync::Arc;
 
     use k8s_openapi::api::core::v1::{Node, Pod};
     use kube::runtime::reflector;
-    use sqlx::postgres::PgPoolOptions;
-    /// Every read under test is a cache read, so the pool is lazy and never dials.
-    pub(crate) fn lazy_pool() -> sqlx::PgPool {
-        PgPoolOptions::new()
-            .connect_lazy("postgres://unused@localhost/unused")
-            .expect("lazy pool builds without connecting")
-    }
 
     /// A substrate whose caches hold `nodes` and `pods`, warm or cold as asked.
-    pub(crate) fn substrate_with_caches(
+    /// Every read under test is a cache read, so its store never dials.
+    pub fn substrate_with_caches(
         nodes: &[Arc<Node>],
         pods: &[Arc<Pod>],
         nodes_ready: bool,
         pods_ready: bool,
     ) -> KubernetesSubstrate {
         let mut substrate = seeded_substrate(
-            lazy_pool(),
+            Db::unreachable_for_tests(),
             inert_kubernetes_client(),
             DEFAULT_SANDBOX_PROXY_PORT,
             pods.iter().map(|pod| (**pod).clone()).collect(),
@@ -1476,59 +1529,61 @@ pub(crate) mod slot_headroom {
         substrate
     }
 
-    pub(crate) fn worker(name: &str, slots: Option<u64>) -> Arc<Node> {
+    pub fn worker(name: &str, slots: Option<u64>) -> Arc<Node> {
         let labels = SandboxPodConfigValues::default()
             .base_node_selector()
             .into_labels();
         node_with_network_slots(name, labels, slots, None, true, false)
     }
 
-    pub(crate) fn running(name: &str, node: &str) -> Arc<Pod> {
+    pub fn running(name: &str, node: &str) -> Arc<Pod> {
         sandbox_pod_on_node(name, node, 1, "Running")
     }
 }
 
-pub(crate) mod pooled_adoption {
+pub mod pooled_adoption {
     use super::*;
 
+    use axum::http::StatusCode;
     use pplx_space_k8s_ids::PodUid;
     use pplx_space_net_common::NetworkPolicyV1;
-    use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorker};
     use pplx_space_sbx_mgr_client::proto as sbx;
 
     use super::adapter_characterization_tests::*;
 
     use crate::controllers::substrate::{PooledExecutionClaim, PooledExecutionClaimRequest};
-    pub(crate) const POOLED_POD_NAME: &str = "space-sbx-pooled-g1";
+    pub const POOLED_POD_NAME: &str = "space-sbx-pooled-g1";
 
-    pub(crate) const POOLED_POD_UID: &str = "pooled-pod-uid";
+    pub const POOLED_POD_UID: &str = "pooled-pod-uid";
 
-    pub(crate) const UPDATE: &str = "WorkerApi/UpdateSandbox";
+    pub const UPDATE: &str = "WorkerApi/UpdateSandbox";
 
-    pub(crate) const SET_NETWORK_POLICY: &str = "WorkerApi/SetSandboxNetworkPolicy";
+    pub const SET_NETWORK_POLICY: &str = "WorkerApi/SetSandboxNetworkPolicy";
 
-    pub(crate) const SET_AUTO_LIFECYCLE: &str = "WorkerApi/SetSandboxAutoLifecyclePolicy";
+    pub const SET_AUTO_LIFECYCLE: &str = "WorkerApi/SetSandboxAutoLifecyclePolicy";
 
-    pub(crate) const WAKE: &str = "WorkerApiInternal/WakeSandbox";
+    pub const WAKE: &str = "WorkerApiInternal/WakeSandbox";
 
     /// The per-sandbox setup steps, in the order adoption applies them.
-    pub(crate) const SETUP_STEPS: [&str; 3] = [UPDATE, SET_NETWORK_POLICY, SET_AUTO_LIFECYCLE];
+    pub const SETUP_STEPS: [&str; 3] = [UPDATE, SET_NETWORK_POLICY, SET_AUTO_LIFECYCLE];
 
     /// The status the node-api client returns when its own budget for `command`
     /// runs out.
-    pub(crate) fn client_deadline(command: &str) -> tonic::Status {
+    pub fn client_deadline(command: &str) -> tonic::Status {
         tonic::Status::deadline_exceeded(format!(
             "worker-node-api/{command} deadline exceeded while running RPC"
         ))
     }
 
-    pub(crate) struct PooledInputs {
-        pub(crate) create: CreateInputs,
-        pub(crate) claim: PooledExecutionClaim,
+    pub struct PooledInputs {
+        pub create: CreateInputs,
+        pub claim: PooledExecutionClaim,
     }
 
     impl PooledInputs {
-        pub(crate) fn new() -> Self {
+        // Each call mints a fresh claim and slot, so there is no one default.
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
             let mut create = CreateInputs::new();
             create
                 .env
@@ -1555,7 +1610,7 @@ pub(crate) mod pooled_adoption {
             }
         }
 
-        pub(crate) fn request(&self) -> PooledExecutionClaimRequest<'_> {
+        pub fn request(&self) -> PooledExecutionClaimRequest<'_> {
             PooledExecutionClaimRequest {
                 metric_identity: SandboxApiMetricIdentity::native("create"),
                 actor: &self.create.actor,
@@ -1578,9 +1633,9 @@ pub(crate) mod pooled_adoption {
 
         /// The route-adoption Wake acknowledgement for this claim: its slot's
         /// route identity, optionally carrying the worker's node id.
-        pub(crate) fn route_adoption_ack(&self, current_node_id: Option<&str>) -> ScriptedReply {
+        pub fn route_adoption_ack<R: From<Bytes>>(&self, current_node_id: Option<&str>) -> R {
             let claim = &self.claim;
-            ScriptedReply::message(&sbx::WakeResponse {
+            message(&sbx::WakeResponse {
                 sandbox_id: claim.sandbox_id.to_string(),
                 transition: sbx::WakeTransition::Noop as i32,
                 route_identity: Some(sbx::SpaceApiRouteIdentity {
@@ -1597,19 +1652,16 @@ pub(crate) mod pooled_adoption {
 
         /// Every setup step accepted, and the route-adoption Wake acknowledged
         /// with the worker's node id.
-        pub(crate) fn accepted(&self) -> Vec<(&'static str, ScriptedReply)> {
+        pub fn accepted<R: From<Bytes>>(&self) -> Vec<(&'static str, R)> {
             vec![
-                (
-                    UPDATE,
-                    ScriptedReply::message(&sbx::UpdateResponse::default()),
-                ),
+                (UPDATE, message(&sbx::UpdateResponse::default())),
                 (
                     SET_NETWORK_POLICY,
                     network_policy_confirmed(&self.create.template_policy),
                 ),
                 (
                     SET_AUTO_LIFECYCLE,
-                    ScriptedReply::message(&sbx::SetAutoLifecyclePolicyResponse::default()),
+                    message(&sbx::SetAutoLifecyclePolicyResponse::default()),
                 ),
                 (
                     WAKE,
@@ -1619,28 +1671,102 @@ pub(crate) mod pooled_adoption {
         }
     }
 
-    pub(crate) fn network_policy_confirmed(policy: &NetworkPolicyV1) -> ScriptedReply {
-        ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+    /// A reply carrying `reply` encoded, as the scripted node-api double's
+    /// `ScriptedReply::message` encodes it; `R` is that reply type, which this
+    /// module doesn't name.
+    fn message<R: From<Bytes>>(reply: &impl prost::Message) -> R {
+        R::from(Bytes::from(reply.encode_to_vec()))
+    }
+
+    pub fn network_policy_confirmed<R: From<Bytes>>(policy: &NetworkPolicyV1) -> R {
+        message(&sbx::SetNetworkPolicyResponse {
             effective_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(policy)),
             ..Default::default()
         })
     }
 
     /// Replace the scripted reply for `method`.
-    pub(crate) fn with_reply(
-        mut replies: Vec<(&'static str, ScriptedReply)>,
+    pub fn with_reply<R>(
+        mut replies: Vec<(&'static str, R)>,
         method: &'static str,
-        reply: ScriptedReply,
-    ) -> Vec<(&'static str, ScriptedReply)> {
+        reply: R,
+    ) -> Vec<(&'static str, R)> {
         replies.retain(|(scripted, _)| *scripted != method);
         replies.push((method, reply));
         replies
     }
 
-    /// The readiness budget [`prepare`] hands the adoption.
-    pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The claimed warm-pool execution row as the pool claim binds it: generation
+    /// 1, `running` on [`WORKER_NODE`], routed by `route_activation_id` (the pool
+    /// slot id). `None` seeds the same execution with no route, as a create's
+    /// claim records it until an activation initializes one: the legacy route
+    /// the adoption adopts. The caller seeds the `started` sandbox row first,
+    /// with `pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox`.
+    pub async fn insert_claimed_pool_execution(
+        pool: &(impl Clone + Into<Db>),
+        claim: &PooledExecutionClaim,
+        route_activation_id: Option<Uuid>,
+    ) -> TestResult {
+        let db: Db = pool.clone().into();
+        let Some(route_activation_id) = route_activation_id else {
+            return insert_execution(
+                &db,
+                claim.sandbox_id,
+                ExecutionSeed {
+                    pod_ip: Some(&claim.pod_ip),
+                    ..ExecutionSeed::running(&claim.pod_name, POOLED_POD_UID)
+                },
+            )
+            .await;
+        };
+        let mut tx = db.begin().await?;
+        pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+            &mut tx,
+            claim.sandbox_id,
+            &pplx_space_cluster_pool::ClaimedSlotBindSource {
+                pod_name: claim.pod_name.clone(),
+                pod_namespace: "space".to_string(),
+                pod_uid: Some(POOLED_POD_UID.to_string()),
+                pod_ip: Some(claim.pod_ip.clone()),
+                k8s_node_name: Some(WORKER_NODE.to_string()),
+            },
+            route_activation_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
-    pub(crate) async fn prepare(
+    /// Started adoption leaves the route-adoption Wake to the worker's own
+    /// identity echo, so only the setup steps are scripted.
+    pub fn started_setup<R: From<Bytes>>(inputs: &PooledInputs) -> Vec<(&'static str, R)> {
+        let mut replies = inputs.accepted();
+        replies.retain(|(method, _)| *method != WAKE);
+        replies
+    }
+
+    /// A substrate over `pool` that reaches the worker on `worker_port` as the
+    /// claimed pod, whose apiserver refuses every request.
+    pub fn substrate_with_claimed_pod_store(
+        pool: &(impl Clone + Into<Db>),
+        worker_port: u16,
+    ) -> KubernetesSubstrate {
+        let (client, _log) =
+            scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+        substrate_with_store_client_proxy_port_and_pod(pool.clone(), client, worker_port, None)
+    }
+
+    pub const SPACED_WAIT_READY: &str = "WorkerApi/SpacedWaitReady";
+
+    /// Cap how long a started adoption waits for the guest's command readiness.
+    pub fn set_pooled_command_ready_budget(substrate: &mut KubernetesSubstrate, budget: Duration) {
+        substrate.budgets.pooled_command_ready = budget;
+    }
+
+    /// The readiness budget [`prepare`] hands the adoption.
+    pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    pub async fn prepare(
         substrate: &KubernetesSubstrate,
         inputs: &PooledInputs,
         wait_until_ready: bool,
@@ -1657,23 +1783,23 @@ pub(crate) mod pooled_adoption {
             .await
     }
 
-    /// A substrate that reaches `worker` as the claimed pod and whose store dials
-    /// only a closed loopback port and fails fast, for paths that must not touch
-    /// the database.
-    pub(crate) fn substrate_without_store(worker: &ScriptedWorker) -> KubernetesSubstrate {
+    /// A substrate that reaches the worker on `worker_port` as the claimed pod
+    /// and whose store dials only a closed loopback port and fails fast, for
+    /// paths that must not touch the database.
+    pub fn substrate_without_store(worker_port: u16) -> KubernetesSubstrate {
         let mut substrate = substrate_with_unreachable_store();
-        substrate.k8s.sandbox_proxy_port = worker.port;
+        substrate.k8s.sandbox_proxy_port = worker_port;
         substrate
     }
 }
 
-pub(crate) mod hydration_and_suspend {
+pub mod hydration_and_suspend {
     use super::*;
 
-    pub(crate) const HYDRATE_POD: &str = "space-sbx-hydrate-g2";
+    pub const HYDRATE_POD: &str = "space-sbx-hydrate-g2";
 
     #[derive(Debug, Clone, Copy)]
-    pub(crate) enum HydrationPod {
+    pub enum HydrationPod {
         /// The apiserver has no pod at the execution's name.
         Absent,
         /// A Running pod with an IP whose annotations name this execution.
@@ -1686,8 +1812,8 @@ pub(crate) mod hydration_and_suspend {
 
     /// A substrate whose reflector already holds a stale, settled pod at the
     /// execution's name, so only an authoritative read sees the apiserver's pod.
-    pub(crate) fn substrate_with_stale_cached_pod(
-        pool: &PgPool,
+    pub fn substrate_with_stale_cached_pod(
+        pool: &(impl Clone + Into<Db>),
         client: Client,
         sandbox_id: SandboxId,
     ) -> KubernetesSubstrate {
@@ -1707,16 +1833,16 @@ pub(crate) mod hydration_and_suspend {
     }
 }
 
-pub(crate) mod k8s_store_postgres_tests {
+pub mod k8s_store_postgres_tests {
     use super::*;
 
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
-    use pplx_space_test_env::TestResult;
-    use sqlx::PgPool;
-    pub(crate) const SEED_USER_ID: Uuid = Uuid::from_u128(0x10);
 
-    pub(crate) const SEED_ORG_ID: Uuid = Uuid::from_u128(0x1);
+    type TestResult = Result<(), BoxError>;
+    pub const SEED_USER_ID: Uuid = Uuid::from_u128(0x10);
+
+    pub const SEED_ORG_ID: Uuid = Uuid::from_u128(0x1);
 
     /// Create `sandbox_id` unplaced as the create path does (`creating`), then
     /// move it to `lifecycle` with a post-action stamp that admits `creating`
@@ -1728,15 +1854,16 @@ pub(crate) mod k8s_store_postgres_tests {
     /// claimed from `suspended` and its lease released, as a clean failure
     /// leaves it. Other lifecycles need an execution or a node, so their tests
     /// reach them on their own.
-    pub(crate) async fn seed_sandbox(
-        pool: &PgPool,
+    pub async fn seed_sandbox(
+        pool: &(impl Clone + Into<Db>),
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
     ) -> TestResult {
+        let db: Db = pool.clone().into();
         let network_policy =
             serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
         pplx_space_sandbox_store::insert_unplaced(
-            pool,
+            &db,
             &pplx_space_sandbox_store::SandboxCreate {
                 id: sandbox_id,
                 name: None,
@@ -1770,56 +1897,135 @@ pub(crate) mod k8s_store_postgres_tests {
             other => return Err(format!("seed_sandbox does not reach {other}").into()),
         };
         if let Some(stamp) = stamp
-            && !action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+            && !action_stamp::stamp_action_lifecycle(&db, sandbox_id, stamp).await?
         {
             return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
         }
         if lifecycle == SandboxLifecycle::Restoring {
             let token = Uuid::now_v7();
             pplx_space_sandbox_store::restore_lease::claim_user_restore(
-                pool, sandbox_id, 60, token, 60, None,
+                &db, sandbox_id, 60, token, 60, None,
             )
             .await?
             .ok_or("the user restore claim matched nothing")?;
             pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-                pool, sandbox_id, token,
+                &db, sandbox_id, token,
             )
             .await?;
         }
         Ok(())
     }
+
+    /// Register a `ready` Kubernetes worker node named `name` at `address`, as
+    /// the node inventory sync does.
+    pub async fn seed_ready_k8s_node(
+        pool: &(impl Clone + Into<Db>),
+        node_id: NodeId,
+        name: &str,
+        address: &str,
+    ) -> TestResult {
+        let db: Db = pool.clone().into();
+        let uid = format!("uid-{name}");
+        let mut tx = db.begin().await?;
+        let changed = pplx_space_node_registration_store::register_k8s_node(
+            &mut tx,
+            pplx_space_node_registration_store::K8sNodeRegistration {
+                node_id,
+                name,
+                uid: &uid,
+                role: SpaceNodeRole::Worker,
+                address: Some(address),
+                state: NodeLifecycleState::Ready.as_str(),
+                manage_state: true,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?;
+        tx.commit().await?;
+        if !changed {
+            return Err("the node registration wrote nothing".into());
+        }
+        Ok(())
+    }
+
+    /// Register a ready Kubernetes worker named `node_name`, then create
+    /// `sandbox_id` as the create path does and finalize it `started` on that
+    /// node.
+    pub async fn seed_started_on_node(
+        pool: &(impl Clone + Into<Db>),
+        sandbox_id: SandboxId,
+        node_id: NodeId,
+        node_name: &str,
+    ) -> TestResult {
+        let db: Db = pool.clone().into();
+        seed_ready_k8s_node(&db, node_id, node_name, "10.0.0.61").await?;
+        seed_sandbox(&db, sandbox_id, SandboxLifecycle::Creating).await?;
+        if !pplx_space_sandbox_store::create::finalize_created(
+            &db,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create finalize matched nothing".into());
+        }
+        Ok(())
+    }
+
+    /// Claim the user restore of the `suspended` sandbox through the Kubernetes
+    /// store (`begin_restore_lifecycle`, not a re-drive), and return the restore
+    /// lease token of the fresh claim it must make.
+    pub async fn begin_user_restore(
+        pool: &(impl Clone + Into<Db>),
+        sandbox_id: SandboxId,
+    ) -> Result<Uuid, BoxError> {
+        let store = K8sStore::new(
+            pool.clone(),
+            "space".to_string(),
+            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        );
+        match store.begin_restore_lifecycle(sandbox_id, false).await? {
+            RestoreClaim::FreshFromSuspended {
+                restore_lease_token: Some(token),
+            } => Ok(token),
+            other => Err(format!("expected user fresh restore claim, got {other:?}").into()),
+        }
+    }
 }
 
-pub(crate) mod adapter_characterization_tests {
+pub mod adapter_characterization_tests {
     use super::*;
     use pplx_space_accounts::{Email, OrgId, UserId};
     use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_net_common::NetworkPolicyV1;
-    use pplx_space_node_api_sim::WORKER_NODE;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::debug_reads;
-    use sqlx::PgPool;
 
     use crate::controllers::substrate::{ActorRef, CreateBootMode, SandboxResources, TemplateRef};
-    pub(crate) type TestResult = Result<(), BoxError>;
+    pub type TestResult = Result<(), BoxError>;
 
     /// A documentation-range (TEST-NET-1) address for pods no test intends to
     /// dial, so a regression that reaches for a runtime fails to connect instead
     /// of reaching whatever listens on this host's loopback.
-    pub(crate) const UNDIALED_POD_IP: &str = "192.0.2.1";
+    pub const UNDIALED_POD_IP: &str = "192.0.2.1";
 
     /// The columns these tests vary on an active `sandbox_k8s_executions` row.
-    pub(crate) struct ExecutionSeed<'a> {
-        pub(crate) generation: i64,
-        pub(crate) pod_name: &'a str,
-        pub(crate) pod_uid: Option<&'a str>,
-        pub(crate) pod_ip: Option<&'a str>,
-        pub(crate) k8s_node_name: Option<&'a str>,
-        pub(crate) state: &'a str,
+    pub struct ExecutionSeed<'a> {
+        pub generation: i64,
+        pub pod_name: &'a str,
+        pub pod_uid: Option<&'a str>,
+        pub pod_ip: Option<&'a str>,
+        pub k8s_node_name: Option<&'a str>,
+        pub state: &'a str,
     }
 
     impl<'a> ExecutionSeed<'a> {
-        pub(crate) fn running(pod_name: &'a str, pod_uid: &'a str) -> Self {
+        pub fn running(pod_name: &'a str, pod_uid: &'a str) -> Self {
             Self {
                 generation: 1,
                 pod_name,
@@ -1836,30 +2042,31 @@ pub(crate) mod adapter_characterization_tests {
     /// it tracks recorded, and its state moved by the writer that moves it there
     /// (the replacement's recovery CAS for `recovering`, the suspend commit for
     /// `suspended`).
-    pub(crate) async fn insert_execution(
-        pool: &PgPool,
+    pub async fn insert_execution(
+        pool: &(impl Clone + Into<Db>),
         sandbox_id: SandboxId,
         seed: ExecutionSeed<'_>,
     ) -> TestResult {
+        let db: Db = pool.clone().into();
         use pplx_space_sandbox_store::k8s_executions::{
             claim, materialize, retire, suspend, transition,
         };
 
         for generation in 1..seed.generation {
             let replaced = format!("{}-replaced-g{generation}", seed.pod_name);
-            claim::insert_creating_claim(pool, sandbox_id, generation, &replaced, "space")
+            claim::insert_creating_claim(&db, sandbox_id, generation, &replaced, "space")
                 .await?
                 .ok_or("an earlier generation's claim conflicted")?;
-            if !retire::finish_generation(pool, sandbox_id, generation, "replaced").await? {
+            if !retire::finish_generation(&db, sandbox_id, generation, "replaced").await? {
                 return Err("no earlier generation to replace".into());
             }
         }
-        claim::insert_creating_claim(pool, sandbox_id, seed.generation, seed.pod_name, "space")
+        claim::insert_creating_claim(&db, sandbox_id, seed.generation, seed.pod_name, "space")
             .await?
             .ok_or("the execution claim conflicted")?;
         if seed.state == "recovering"
             && transition::compare_and_set_active_state(
-                pool,
+                &db,
                 sandbox_id,
                 seed.generation,
                 "recovering",
@@ -1872,7 +2079,7 @@ pub(crate) mod adapter_characterization_tests {
         }
         if (seed.pod_uid.is_some() || seed.pod_ip.is_some())
             && !materialize::record_pod_metadata(
-                pool,
+                &db,
                 sandbox_id,
                 seed.generation,
                 seed.pod_uid,
@@ -1883,14 +2090,14 @@ pub(crate) mod adapter_characterization_tests {
             return Err("no execution to record the pod on".into());
         }
         if let Some(node_name) = seed.k8s_node_name
-            && !materialize::record_node_name(pool, sandbox_id, node_name).await?
+            && !materialize::record_node_name(&db, sandbox_id, node_name).await?
         {
             return Err("no active execution to record the node on".into());
         }
         if seed.state == "suspended" {
             let pod_uid = seed.pod_uid.ok_or("a committed suspend tracks a pod")?;
             if suspend::mark_committed(
-                pool,
+                &db,
                 sandbox_id,
                 seed.generation,
                 pod_uid,
@@ -1903,7 +2110,7 @@ pub(crate) mod adapter_characterization_tests {
                 return Err("no running execution to commit the suspend on".into());
             }
         }
-        let state = execution_row(pool, sandbox_id, seed.generation).await?.0;
+        let state = execution_row(&db, sandbox_id, seed.generation).await?.0;
         if state != seed.state {
             return Err(format!("seeded {state}, not {}", seed.state).into());
         }
@@ -1912,12 +2119,13 @@ pub(crate) mod adapter_characterization_tests {
 
     /// `(state, active, pod_uid, pod_ip)` of one execution generation, with a
     /// blank UID read as absent.
-    pub(crate) async fn execution_row(
-        pool: &PgPool,
+    pub async fn execution_row(
+        pool: &(impl Clone + Into<Db>),
         sandbox_id: SandboxId,
         generation: i64,
     ) -> Result<(String, bool, Option<String>, Option<String>), BoxError> {
-        let execution = debug_reads::executions(pool, sandbox_id)
+        let db: Db = pool.clone().into();
+        let execution = debug_reads::executions(&db, sandbox_id)
             .await?
             .into_iter()
             .find(|execution| execution.generation == generation)
@@ -1931,17 +2139,23 @@ pub(crate) mod adapter_characterization_tests {
     }
 
     /// The caller-owned inputs a create or a warm-pool claim borrows.
-    pub(crate) struct CreateInputs {
-        pub(crate) actor: ActorRef,
-        pub(crate) template: TemplateName,
-        pub(crate) resources: SandboxResources,
-        pub(crate) env: BTreeMap<String, String>,
-        pub(crate) auto_lifecycle: AutoLifecyclePolicy,
-        pub(crate) template_policy: NetworkPolicyV1,
+    pub struct CreateInputs {
+        pub actor: ActorRef,
+        pub template: TemplateName,
+        pub resources: SandboxResources,
+        pub env: BTreeMap<String, String>,
+        pub auto_lifecycle: AutoLifecyclePolicy,
+        pub template_policy: NetworkPolicyV1,
+    }
+
+    impl Default for CreateInputs {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl CreateInputs {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 actor: ActorRef::new(
                     UserId::from_uuid(Uuid::from_u128(0x10)),
@@ -1960,7 +2174,7 @@ pub(crate) mod adapter_characterization_tests {
             }
         }
 
-        pub(crate) fn template_ref(&self) -> TemplateRef<'_> {
+        pub fn template_ref(&self) -> TemplateRef<'_> {
             TemplateRef {
                 template: &self.template,
                 content_hash: Some("sha256:seed"),
@@ -1969,7 +2183,7 @@ pub(crate) mod adapter_characterization_tests {
             }
         }
 
-        pub(crate) fn create_request<'a>(
+        pub fn create_request<'a>(
             &'a self,
             sandbox_id: SandboxId,
             template_ref: &'a TemplateRef<'a>,
@@ -1998,27 +2212,21 @@ pub(crate) mod adapter_characterization_tests {
     }
 }
 
-pub(crate) mod unscheduled_backlog {
+pub mod unscheduled_backlog {
     use super::*;
     use std::sync::Arc;
 
     use k8s_openapi::api::core::v1::{Node, Pod};
     use kube::runtime::reflector;
-    use sqlx::postgres::PgPoolOptions;
-    pub(crate) fn lazy_pool() -> sqlx::PgPool {
-        PgPoolOptions::new()
-            .connect_lazy("postgres://unused@localhost/unused")
-            .expect("lazy pool builds without connecting")
-    }
 
-    pub(crate) fn substrate_with_caches(
+    pub fn substrate_with_caches(
         nodes: &[Arc<Node>],
         pods: &[Pod],
         nodes_ready: bool,
         pods_ready: bool,
     ) -> KubernetesSubstrate {
         let mut substrate = seeded_substrate(
-            lazy_pool(),
+            Db::unreachable_for_tests(),
             inert_kubernetes_client(),
             DEFAULT_SANDBOX_PROXY_PORT,
             pods.to_vec(),

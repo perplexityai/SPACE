@@ -1,8 +1,9 @@
-//! Raw writes of `sandboxes` and `sandbox_k8s_executions` rows for tests,
-//! for the states that are real but that no store verb can put a row into
-//! from a test.
+//! Writes of `sandboxes` and `sandbox_k8s_executions` rows for tests: raw
+//! writes, for the states that are real but that no store verb can put a row
+//! into from a test, and the verb compositions below that two crates' tests
+//! share.
 //!
-//! Five kinds of state need one:
+//! Five kinds of state need a raw write:
 //!
 //! - **Time passed.** A tombstone eight days old, a transition stuck for two
 //!   hours, an execution created an hour ago. Production code reaches these
@@ -21,6 +22,16 @@
 //!
 //! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
 //! and [`force_execution`] patch one with no guard.
+//!
+//! At the top level, two helpers compose the verbs instead, for the
+//! Kubernetes rows that `pplx-space-api`'s tests and the Kubernetes
+//! adapter's tests share: [`insert_unplaced_k8s_sandbox`] and
+//! [`insert_running_k8s_execution`]. They reach a state the verbs can
+//! produce, in the order production writes it, rather than a raw write.
+//!
+//! The top-level verb compositions return `TestDbResult`, naming the step
+//! that refused; the seeds in the reason modules, single statements, return
+//! [`DbError`], `NotFound` when nothing matched.
 //!
 //! # Scenarios
 //!
@@ -90,11 +101,13 @@ pub use pplx_space_postgres_pool::{DbError, Executor};
 pub mod aged;
 pub mod corrupt;
 mod executions;
+mod kubernetes;
 pub mod matrix;
 pub mod other_release;
 mod sandboxes;
 
 pub use executions::{ExecutionForce, ExecutionSeed, force_execution, seed_execution};
+pub use kubernetes::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
 pub use sandboxes::{Lifecycle, Placement, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox};
 
 /// A timestamp relative to the database clock: `NOW()`, the start time of

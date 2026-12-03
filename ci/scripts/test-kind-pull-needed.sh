@@ -137,8 +137,12 @@ assert_needed true crates/l30_storage/x/src/snapshots/restore.rs
 # test_support.rs is not excluded: here, in the sandbox store, a test-support
 # feature compiles it into the library, which the exclusion check rejects.
 assert_needed true crates/l30_storage/sandbox/store/src/test_support.rs
-# So is test_fixtures.rs outside crates/l40_api/, for the same reason.
+# So is every test_fixtures.rs but the two `#[cfg(test)]` ones in
+# crates/l40_api/api, for the same reason: the Kubernetes adapter's builds
+# behind a test-support feature.
 assert_needed true crates/l30_storage/sbx/mgr/store/src/db/test_fixtures.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_needed true crates/l40_api/api/src/controllers/substrate/kubernetes/test_fixtures.rs
 # Only Rust files under tests/ and benches/ are excluded: a build script or an
 # image can read a fixture there, and dep-info would not show it.
 assert_needed true crates/l30_storage/x/tests/fixtures/x.json

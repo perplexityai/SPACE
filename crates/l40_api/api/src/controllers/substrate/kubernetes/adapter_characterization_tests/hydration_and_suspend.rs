@@ -21,10 +21,10 @@ use super::super::test_fixtures::{
     deleted_pod_kubernetes_client, node_api_pod_on_node, substrate_with_store_and_client,
     substrate_with_store_client_proxy_port_and_pod,
 };
-use super::super::tests::insert_test_sandbox_row;
 use super::*;
 use crate::controllers::substrate::kubernetes::test_fixtures::hydration_and_suspend::*;
 use crate::controllers::substrate::{PublishedLocalArtifact, Substrate};
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 /// Long enough that a correct suspend retirement never misses it on a slow
 /// runner; the doubles answer the DELETE and the absence check immediately.
@@ -76,7 +76,7 @@ async fn hydrate_restored_execution_copies_only_the_apiservers_verified_pod(
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -138,7 +138,7 @@ async fn hydrate_restored_execution_skips_the_apiserver_without_an_unroutable_ex
 
     // No execution row at all.
     let unknown = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, unknown, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, unknown, "restoring").await?;
     assert_eq!(
         substrate
             .hydrate_restored_execution(unknown, Duration::from_secs(5))
@@ -148,7 +148,7 @@ async fn hydrate_restored_execution_skips_the_apiserver_without_an_unroutable_ex
 
     // An execution that is already `running` with a pod IP.
     let routable = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, routable, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, routable, "restoring").await?;
     insert_execution(
         &db.pool,
         routable,
@@ -175,7 +175,7 @@ async fn hydrate_restored_execution_skips_the_apiserver_without_an_unroutable_ex
 async fn hydrate_restored_execution_fails_on_a_wedged_apiserver() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -208,7 +208,7 @@ async fn hydrate_restored_execution_does_not_hydrate_an_execution_retired_mid_re
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-retired-mid-read-g1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -365,7 +365,7 @@ async fn suspend_execution_refuses_before_claiming_without_retiring_the_pod(
         SuspendRefusal::SandboxNotSuspendable => "stopping",
         _ => "started",
     };
-    insert_test_sandbox_row(&db.pool, sandbox_id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, lifecycle).await?;
     let seed = ExecutionSeed::running(pod_name, "suspend-refusal-uid");
     let seed = match refusal {
         SuspendRefusal::NoExecution => None,
@@ -422,7 +422,7 @@ async fn suspend_execution_resumes_retirement_of_a_committed_suspend() -> TestRe
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
-    insert_test_sandbox_row(&db.pool, sandbox_id, "suspending").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspending").await?;
     mark_suspend_artifact(&db.pool, sandbox_id, artifact.id).await?;
     insert_execution(
         &db.pool,
@@ -466,7 +466,7 @@ async fn substrate_suspend_finishes_after_its_waiter_disconnects() -> TestResult
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-detached-suspend-g1";
     let artifact = LocalArtifactId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "suspending").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspending").await?;
     mark_suspend_artifact(&db.pool, sandbox_id, artifact).await?;
     insert_execution(
         &db.pool,
@@ -633,7 +633,7 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-node-suspend-g1";
     let node_artifact = LocalArtifactId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -760,7 +760,7 @@ async fn suspend_execution_keeps_the_pod_when_the_node_refuses() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-node-refuses-suspend-g1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -826,7 +826,7 @@ async fn suspend_execution_polls_the_node_within_its_durability_budget(
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-suspend-budget-g1";
     let node_artifact = LocalArtifactId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     insert_execution(
         &db.pool,
         sandbox_id,

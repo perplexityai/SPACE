@@ -2,6 +2,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::TestDbResult;
+use pplx_space_k8s_node_id::space_k8s_node_id;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use sqlx::PgPool;
@@ -53,4 +54,39 @@ pub async fn insert_ready_worker_node(pool: &PgPool, node_id: NodeId) -> TestDbR
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Register a `ready` Kubernetes node named `name` in `role` at `address`,
+/// with a `node_k8s` identity (UID `<name>-uid`, no instance), through
+/// `register_k8s_node`, and return its id.
+///
+/// Unlike [`insert_ready_worker_node`], the id is the one the Kubernetes node
+/// inventory derives from the Node name and role
+/// (`pplx_space_k8s_node_id::space_k8s_node_id`), so a test whose code under
+/// test derives an id from a Node name finds this row.
+pub async fn register_k8s_node_fixture(
+    pool: &PgPool,
+    name: &str,
+    role: NodeRole,
+    address: &str,
+) -> TestDbResult<NodeId> {
+    let node_id = space_k8s_node_id(name, role.as_str());
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name,
+            uid: &format!("{name}-uid"),
+            role,
+            address: Some(address),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(node_id)
 }

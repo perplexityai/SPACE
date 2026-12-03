@@ -59,7 +59,7 @@ async fn sandbox(
     published_environment: Option<&str>,
 ) -> Result<Sandbox, BoxError> {
     let id = SandboxId::new();
-    insert_test_sandbox_row(pool, id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
     record_work(
         pool,
         id,

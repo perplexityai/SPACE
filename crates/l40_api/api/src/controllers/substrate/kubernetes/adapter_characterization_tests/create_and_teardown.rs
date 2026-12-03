@@ -11,10 +11,10 @@ use super::super::test_fixtures::{
     substrate_with_store_and_client, substrate_with_store_client_proxy_port_and_pod,
     substrate_with_store_client_proxy_port_and_pods,
 };
-use super::super::tests::insert_test_sandbox_row;
 use super::*;
 use crate::controllers::substrate::{PodIdentityFence, RecordedExecution};
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 // ── create_execution ────────────────────────────────────────────────────────
 
@@ -35,7 +35,7 @@ async fn create_execution_backpressure_refuses_before_claiming_an_execution(
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let mut substrate = match backpressure {
         CreateBackpressure::CancelStorm => {
             substrate_with_inventory_caches_and_pool(Vec::new(), Vec::new(), db.pool.clone())
@@ -104,7 +104,7 @@ async fn create_execution_labels_the_pod_with_the_creating_client(
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let (client, log) = scripted_kube_client(|request| match request.method {
         Method::POST => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
         _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
@@ -140,7 +140,7 @@ async fn create_execution_labels_the_pod_with_the_creating_client(
 async fn create_execution_releases_tracking_when_the_pod_create_is_rejected() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let (client, log) = scripted_kube_client(|request| match request.method {
         Method::POST => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
         _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
@@ -184,7 +184,7 @@ async fn cold_create_seeds_the_network_policy_generation_on_the_sandbox_lineage(
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     // The pod is recorded, then refused, so the create stops at the POST.
     let (client, log) = scripted_kube_client(|request| match request.method {
         Method::POST => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
@@ -265,7 +265,7 @@ fn created_pod(log: &KubeLog) -> serde_json::Value {
 async fn cold_create_requires_the_release_environment_when_the_gate_is_on() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let (substrate, log) = gated_create_fixture(&db.pool).await?;
     let inputs = CreateInputs::new();
     let template_ref = inputs.template_ref();
@@ -287,7 +287,7 @@ async fn cold_create_requires_the_release_environment_when_the_gate_is_on() -> T
 async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let source = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, source, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, source, "suspended").await?;
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
     let source_uri = "s3://synthetic-bucket/fork-source?region=us-east-1";
     let mut tx = db.pool.begin().await?;
@@ -313,7 +313,7 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
         return Err("the snapshot was already registered".into());
     }
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let (substrate, log) = gated_create_fixture(&db.pool).await?;
     let inputs = CreateInputs::new();
     let template_ref = inputs.template_ref();
@@ -418,7 +418,7 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
         | TeardownCase::DeleteNodeReportedAddressUnconfirmed => UNDIALED_POD_IP,
         _ => "127.0.0.1",
     };
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -615,7 +615,7 @@ async fn a_delete_reaches_the_node_api_when_its_pod_worker_is_gone() -> TestResu
         let sandbox_id = SandboxId::new();
         let pod_name = "space-sbx-teardown-node-route-g1";
         let pod_uid = "teardown-node-route-uid";
-        insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
         // The execution names its node, and its pod sits at an address
         // nothing answers on.
         insert_execution(
@@ -720,7 +720,7 @@ async fn teardown_continues_past_a_best_effort_node_failure(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-teardown-continue-g1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -851,7 +851,7 @@ async fn teardown_continues_past_a_best_effort_node_failure(
 async fn teardown_propagates_an_apiserver_fault_while_resolving_the_runtime() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "deleting").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "deleting").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
@@ -905,7 +905,7 @@ async fn without_retirement_the_sweeper_cleanup_keeps_a_restore_pod_that_came_up
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-late-serve-g1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
     claim_user_restore(&db.pool, sandbox_id).await?;
     insert_execution(
         &db.pool,
@@ -971,7 +971,7 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-late-bind-g1";
     let source_uri = "s3://space-test/pre-restore?region=us-east-1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
     let mut tx = db.pool.begin().await?;
     let (_, outcome) = pplx_space_snapshot_store::insert(
         &mut *tx,

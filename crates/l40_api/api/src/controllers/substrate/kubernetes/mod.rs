@@ -66,7 +66,7 @@ mod unscheduled_pods;
 use budgets::SubstrateBudgets;
 pub use pod_reflector::ReflectorReady;
 use sandbox_pod_view::NodeNetworkSlots;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 use sandbox_pod_view::SandboxPodIndexes;
 pub use sandbox_pod_view::{
     SandboxContainerState, SandboxContainerStatuses, SandboxContainerTerminated,
@@ -1474,9 +1474,12 @@ mod pool;
 mod restore_intent;
 mod runtime_upgrade;
 mod support;
-#[cfg(test)]
-pub(crate) mod test_fixtures;
-#[cfg(any(test, feature = "test-hooks"))]
+// Public behind `test-support` so tests outside this module can build the
+// adapter with them, from this crate or another.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_fixtures;
+#[cfg(any(test, feature = "test-support"))]
 mod test_substrate;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -1488,7 +1491,7 @@ pub use node_sync::SyncNodeInventoryError;
 use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{
     TEST_SANDBOX_NAMESPACE, release_stopped_evacuation_placement,
     retire_executions_predating_current_stop,

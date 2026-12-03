@@ -30,10 +30,7 @@ use crate::controllers::substrate::kubernetes::test_fixtures::{
     node_api_pod_on_node, substrate_with_store_client_proxy_port_and_pods,
 };
 
-/// The Kubernetes node the simulated worker and every sandbox pod run on.
-pub(crate) const WORKER_NODE: &str = "node-a";
-/// The pod IP the node-api simulator answers on.
-pub(crate) const POD_IP: &str = "127.0.0.1";
+pub(crate) use crate::controllers::substrate::kubernetes::test_fixtures::{POD_IP, WORKER_NODE};
 const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
 
 /// The one place tests built on these fixtures construct a `Substrate`.
@@ -374,28 +371,52 @@ pub(crate) fn substrate_over_pods(
     Ok((substrate, log))
 }
 
-/// Registers [`WORKER_NODE`] as a ready Kubernetes worker node and returns
-/// its id.
-pub(crate) async fn insert_kubernetes_worker_node(pool: &PgPool) -> TestResult<NodeId> {
-    let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    let mut tx = pool.begin().await?;
-    pplx_space_node_registration_store::register_k8s_node(
-        &mut *tx,
-        pplx_space_node_registration_store::K8sNodeRegistration {
-            node_id,
-            name: WORKER_NODE,
-            uid: &format!("{WORKER_NODE}-uid"),
-            role: pplx_space_node_model::NodeRole::Worker,
-            address: Some(POD_IP),
-            state: "ready",
-            manage_state: true,
-            instance_id: None,
-        },
-        |_| {},
+/// Register a `ready` full suspend snapshot of the sandbox, with no source
+/// node, taken `timestamp_offset_secs` from its last lifecycle change: the
+/// snapshot verb, then
+/// `pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change`,
+/// which must date exactly that row.
+pub(crate) async fn insert_ready_full_snapshot_relative_to_lifecycle(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    storage_uri: &str,
+    timestamp_offset_secs: i64,
+    artifact_id: Uuid,
+) -> TestResult {
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    crate::controllers::substrate::kubernetes::test_fixtures::insert_suspend_snapshot(
+        pool,
+        sandbox_id,
+        snapshot_id,
+        storage_uri,
+        artifact_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
     )
     .await?;
-    tx.commit().await?;
-    Ok(node_id)
+    let dated = pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        timestamp_offset_secs,
+    )
+    .await?;
+    if dated != 1 {
+        return Err(format!("dating snapshot {snapshot_id} updated {dated} rows, not 1").into());
+    }
+    Ok(())
+}
+
+/// Registers [`WORKER_NODE`] as a ready Kubernetes worker node at [`POD_IP`]
+/// and returns its id.
+pub(crate) async fn insert_kubernetes_worker_node(pool: &PgPool) -> TestResult<NodeId> {
+    pplx_space_node_test_fixtures::register_k8s_node_fixture(
+        pool,
+        WORKER_NODE,
+        pplx_space_node_model::NodeRole::Worker,
+        POD_IP,
+    )
+    .await
 }
 
 /// A Kubernetes worker node backed by the in-process simulator. Callers must

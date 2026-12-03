@@ -23,13 +23,18 @@ use crate::controllers::sandbox::{SandboxController, fetch_sandbox};
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
     BoxError, active_execution_row, blocking_failed_pod_create_kubernetes_client,
-    claim_test_user_restore, mock_kubernetes_client, node_with_network_slots, sandbox_pod_on_node,
+    claim_test_user_restore, inert_kubernetes_client, mock_kubernetes_client,
+    node_with_network_slots, restore_for_user, sandbox_pod_on_node,
     seed_leased_restore_with_completer, stamp_test_lifecycle, substrate_with_store_and_client,
-    test_sandbox_with_lifecycle,
+    task_tracker, test_sandbox_with_lifecycle, wake_with_activity,
 };
-use crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row;
-use crate::controllers::substrate::{Substrate, SubstrateAdapter};
+use crate::controllers::substrate::{
+    ActivationOptions, ExecutionActivityKind, Substrate, SubstrateAdapter,
+};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::test_support::kubernetes::insert_ready_full_snapshot_relative_to_lifecycle;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+use uuid::Uuid;
 
 /// An enabled admission gate over an empty cluster (no eligible start
 /// nodes) deterministically rejects every activation charge — no Redis
@@ -57,7 +62,7 @@ async fn stale_start_snapshot_cannot_bypass_admission_after_lifecycle_refresh()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
     let stale_sandbox = fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
@@ -109,7 +114,7 @@ async fn start_restore_takeover_charges_admission() -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "restoring").await?;
     let sandbox = fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
@@ -155,6 +160,7 @@ async fn joining_follower_never_charges_admission() -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, SandboxLifecycle::Suspended.as_str()).await?;
     let completer =
         seed_leased_restore_with_completer(&pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     let sandbox = fetch_sandbox(&pool, sandbox_id)
@@ -213,7 +219,7 @@ async fn lease_takeover_charges_admission_and_releases_claim_on_rejection() -> R
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
     claim_test_user_restore(&pool, sandbox_id, 1).await?;
     // Time only: the owner's lease runs out 300 ms from now.
     pplx_space_sandbox_test_fixtures::aged::restore_lease_nearly_lapsed(&pool, sandbox_id).await?;
@@ -279,7 +285,7 @@ async fn rejected_fresh_restore_claim_reverts_to_suspended() -> Result<(), BoxEr
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
     let sandbox = fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
@@ -341,7 +347,7 @@ async fn rejected_admission_blocks_pod_recreation_for_started_sandbox_with_lost_
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
     // No sandbox_k8s_executions row → `resolve_pod_ip` misses → recovery.
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
 
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
     let substrate = substrate_with_store_and_client(
@@ -400,7 +406,7 @@ async fn no_activity_spaced_path_charges_recovery_for_lost_pod() -> Result<(), B
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
 
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
     let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
@@ -459,7 +465,7 @@ async fn control_runtime_client_propagates_admission_rejection_without_recreatin
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
 
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
     let substrate = Substrate::from_kubernetes(substrate_with_store_and_client(
@@ -507,5 +513,281 @@ async fn control_runtime_client_propagates_admission_rejection_without_recreatin
             .is_empty(),
         "no pod may be recreated when the control-path recovery is admission-rejected",
     );
+    Ok(())
+}
+
+/// Admits every charge and decides only the live cap, through a real cap.
+struct LiveCapOnly(crate::client_live_cap::ClientLiveCap);
+
+fn live_cap_rejection(
+    refusal: crate::client_live_cap::LiveCapRefusal,
+) -> crate::controllers::substrate::ActivationAdmissionRejection {
+    crate::controllers::substrate::ActivationAdmissionRejection::new(
+        refusal.message,
+        Some(refusal.retry_after),
+        crate::controllers::substrate::ActivationRejectionKind::LiveCap,
+    )
+}
+
+impl crate::controllers::substrate::ActivationAdmission for LiveCapOnly {
+    fn admit(
+        &self,
+        _class: crate::controllers::substrate::ActivationAdmissionClass,
+    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reserve_live(
+        &self,
+        client: pplx_space_accounts::ClientId,
+        sandbox: SandboxId,
+    ) -> crate::controllers::substrate::LiveCapFuture<'_> {
+        Box::pin(async move {
+            self.0
+                .reserve(&client, sandbox)
+                .await
+                .map_err(live_cap_rejection)
+        })
+    }
+
+    fn precheck_live(
+        &self,
+        client: pplx_space_accounts::ClientId,
+        sandbox: SandboxId,
+    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+        Box::pin(async move {
+            self.0
+                .precheck(&client, sandbox)
+                .await
+                .map_err(live_cap_rejection)
+        })
+    }
+
+    fn live_cap_configured(&self) -> bool {
+        true
+    }
+}
+
+/// The member TTL the disconnected-reservation tests give their cap.
+/// Redis's clock decides expiry, so they wait out real time.
+///
+/// The renewer ticks every third of a TTL from when it starts, after the
+/// reservation lands, while the member's expiry already runs in Redis.
+/// The member lapses only if no renewal reaches Redis within a full TTL
+/// of the previous write, and the renewer's startup, scheduling and Redis
+/// latency all come out of that TTL.
+///
+/// The tests check two TTLs after the cancel. A renewal refuses a member
+/// that has already lapsed, so a member renewed only once expires less
+/// than two TTLs after its reservation, before the check: only repeated
+/// renewal keeps it counted that long.
+const DISCONNECTED_RESERVATION_TTL: Duration = Duration::from_millis(600);
+
+/// A restore's live-cap reservation moves into its detached leader, so a
+/// caller that disconnects while the pod is still being created doesn't
+/// stop its renewal: past the member's TTL the restore still counts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_disconnected_restore_keeps_its_live_cap_reservation() -> Result<(), BoxError> {
+    let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
+        return Ok(());
+    };
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
+    insert_ready_full_snapshot_relative_to_lifecycle(
+        &pool,
+        sandbox_id,
+        "s3://space-test/suspend-snapshots/disconnected-reservation?region=us-east-1",
+        0,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let request_started = Arc::new(Semaphore::new(0));
+    let release_request = Arc::new(Semaphore::new(0));
+    let substrate = substrate_with_store_and_client(
+        pool.clone(),
+        blocking_failed_pod_create_kubernetes_client(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&request_started),
+            Arc::clone(&release_request),
+        ),
+    );
+    let leader_tasks = task_tracker(&substrate);
+    let ttl = DISCONNECTED_RESERVATION_TTL;
+    let cap = crate::client_live_cap::ClientLiveCap::for_tests(
+        Substrate::from_kubernetes(KubernetesSubstrate::with_seeded_caches(
+            pool.clone(),
+            inert_kubernetes_client(),
+            1,
+            Vec::new(),
+        )),
+        &redis_url,
+        "alpha",
+        std::num::NonZeroU64::new(1).expect("nonzero"),
+        ttl,
+    );
+    let admission = Arc::new(LiveCapOnly(cap.clone()));
+    let alpha = pplx_space_accounts::ClientId::parse("alpha")?;
+    let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+        Some(&admission),
+        crate::controllers::substrate::CapPolicy::ReserveAtClaim,
+        crate::controllers::substrate::ActivationAttribution::resolve(
+            crate::controllers::substrate::ActivationClient::Client(alpha.clone()),
+            None,
+        ),
+    );
+
+    let handler = tokio::spawn(async move {
+        restore_for_user(
+            &substrate,
+            SandboxApiMetricIdentity::ecw("resume"),
+            sandbox_id,
+            ActivationOptions {
+                blocking: true,
+                ready_timeout: Duration::from_secs(5),
+            },
+            charge,
+            SandboxLifecycle::Started,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), request_started.acquire())
+        .await
+        .expect("the restore must reach its pod create")?
+        .forget();
+    handler.abort();
+    assert!(
+        handler
+            .await
+            .expect_err("handler must be cancelled")
+            .is_cancelled()
+    );
+    tokio::time::sleep(ttl * 2).await;
+    cap.precheck(&alpha, SandboxId::new())
+        .await
+        .expect_err("the detached restore still holds its slot past the TTL");
+
+    release_request.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !leader_tasks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached restore leader must finish");
+    Ok(())
+}
+
+/// A reservation a request took at entry rides in its charge, so a wake
+/// that goes on in a detached task after the request disconnects (the
+/// implicit wake's leader, or a coalesced run) keeps it renewed: past the
+/// member's TTL the wake still counts.
+#[rstest::rstest]
+#[case::implicit_wake(Some(ExecutionActivityKind::Access))]
+#[case::coalesced_wake(None)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_disconnected_wake_keeps_the_reservation_its_request_took(
+    #[case] activity: Option<ExecutionActivityKind>,
+) -> Result<(), BoxError> {
+    let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
+        return Ok(());
+    };
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
+    insert_ready_full_snapshot_relative_to_lifecycle(
+        &pool,
+        sandbox_id,
+        "s3://space-test/suspend-snapshots/disconnected-wake-reservation?region=us-east-1",
+        0,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let sandbox = fetch_sandbox(&pool, sandbox_id)
+        .await?
+        .expect("inserted sandbox must be visible");
+    let request_started = Arc::new(Semaphore::new(0));
+    let release_request = Arc::new(Semaphore::new(0));
+    let substrate = substrate_with_store_and_client(
+        pool.clone(),
+        blocking_failed_pod_create_kubernetes_client(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&request_started),
+            Arc::clone(&release_request),
+        ),
+    );
+    let leader_tasks = task_tracker(&substrate);
+    let ttl = DISCONNECTED_RESERVATION_TTL;
+    let cap = crate::client_live_cap::ClientLiveCap::for_tests(
+        Substrate::from_kubernetes(KubernetesSubstrate::with_seeded_caches(
+            pool.clone(),
+            inert_kubernetes_client(),
+            1,
+            Vec::new(),
+        )),
+        &redis_url,
+        "alpha",
+        std::num::NonZeroU64::new(1).expect("nonzero"),
+        ttl,
+    );
+    let admission = Arc::new(LiveCapOnly(cap.clone()));
+    let alpha = pplx_space_accounts::ClientId::parse("alpha")?;
+    // As an entry site does: reserve, mark that the substrate call comes
+    // next, and hand the reservation to the charge.
+    let mut entry = cap
+        .reserve(&alpha, sandbox_id)
+        .await?
+        .expect("admitted under the cap");
+    entry.pod_may_exist();
+    let live = crate::client_live_cap::LiveHandoff::new(Some(entry));
+    let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+        Some(&admission),
+        crate::controllers::substrate::CapPolicy::Reserved,
+        crate::controllers::substrate::ActivationAttribution::resolve(
+            crate::controllers::substrate::ActivationClient::Client(alpha.clone()),
+            None,
+        ),
+    )
+    .with_live(&live);
+
+    let handler = tokio::spawn(async move {
+        // The request's own handle goes with it when it's cancelled.
+        let _live = live;
+        wake_with_activity(
+            &substrate,
+            &sandbox,
+            Duration::from_secs(5),
+            SandboxApiMetricIdentity::ecw("connect"),
+            charge,
+            activity,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), request_started.acquire())
+        .await
+        .expect("the wake must reach its pod create")?
+        .forget();
+    handler.abort();
+    assert!(
+        handler
+            .await
+            .expect_err("handler must be cancelled")
+            .is_cancelled()
+    );
+    tokio::time::sleep(ttl * 2).await;
+    cap.precheck(&alpha, SandboxId::new())
+        .await
+        .expect_err("the detached wake still holds its slot past the TTL");
+
+    release_request.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !leader_tasks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the detached wake must finish");
     Ok(())
 }

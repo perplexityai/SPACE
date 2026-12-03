@@ -16,9 +16,7 @@ use super::*;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
     deleted_pod_kubernetes_client, substrate_with_store_and_client,
 };
-use crate::controllers::substrate::kubernetes::tests::{
-    insert_k8s_execution, insert_test_sandbox_row,
-};
+use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
 
 const POD_NAME: &str = "space-sbx-suspend-race-g1";
 const POD_UID: &str = "suspend-race-uid";
@@ -38,7 +36,7 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(pool, sandbox_id, "suspending").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspending").await?;
     // The node already committed the suspend, so the substrate only retires
     // the pod and finalizes the row; it never reaches the node.
     let artifact_id = LocalArtifactId::new();
@@ -55,7 +53,7 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
     if pinned != Some(artifact_id) {
         return Err("the suspending row takes the artifact pin".into());
     }
-    insert_k8s_execution(pool, sandbox_id, 1, POD_NAME, POD_UID, None, true).await?;
+    insert_running_k8s_execution(pool, sandbox_id, 1, POD_NAME, POD_UID, None, true).await?;
     if compare_and_set_active_state(pool, sandbox_id, 1, "suspended", "running").await? != 1 {
         return Err("the seeded execution is not running".into());
     }

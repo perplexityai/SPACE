@@ -51,4 +51,5 @@ ci/scripts/kind-pull-needed.sh
 !crates/**/*_test_fixture.rs
 !crates/**/*_test_fixtures.rs
 !crates/**/*_test_support.rs
-!crates/l40_api/**/test_fixtures.rs
+!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/api/src/routes/admin/test_fixtures.rs

@@ -11,7 +11,8 @@ use pplx_space_test_env::TestResult;
 
 use super::*;
 use crate::controllers::sandbox::fetch_sandbox;
-use crate::test_support::kubernetes::{WORKER_NODE, insert_kubernetes_worker_node};
+use crate::controllers::substrate::kubernetes::test_fixtures::{POD_IP, WORKER_NODE};
+use pplx_space_node_test_fixtures::register_k8s_node_fixture;
 
 /// The start that meets the stale pod retires its execution and creates no
 /// pod, but the row stays `stopped` on the node holding its disk. The retry
@@ -21,8 +22,14 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
-    let node_id = insert_kubernetes_worker_node(&pool).await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
+    let node_id = register_k8s_node_fixture(
+        &pool,
+        WORKER_NODE,
+        pplx_space_node_model::NodeRole::Worker,
+        POD_IP,
+    )
+    .await?;
     pplx_space_sandbox_store::create::record_created_placement(&pool, sandbox_id, node_id).await?;
     // The execution the stop left active: claimed before the stop, its pod
     // recorded, and recording no node, so only the row's placement says

@@ -360,9 +360,9 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
     use crate::controllers::substrate::kubernetes::test_fixtures::{
         kube_status, pod_reply, scripted_kube_client,
     };
-    use crate::controllers::substrate::kubernetes::tests::insert_k8s_execution;
     use crate::metrics::sandbox::api::WakeCompletionAction;
     use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
+    use pplx_space_sandbox_test_fixtures::insert_running_k8s_execution;
 
     let db = pg_test_db().await?;
     let pool = &db.pool;
@@ -371,7 +371,7 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
         let sandbox_id = SandboxId::new();
         let pod_name = format!("space-sbx-{sandbox_id}-g1");
         insert_sandbox(pool, sandbox_id, "restoring").await?;
-        insert_k8s_execution(pool, sandbox_id, 1, &pod_name, "", None, true).await?;
+        insert_running_k8s_execution(pool, sandbox_id, 1, &pod_name, "", None, true).await?;
         if compare_and_set_active_state(pool, sandbox_id, 1, "creating", "running").await? != 1 {
             return Err("the seeded execution is not running".into());
         }

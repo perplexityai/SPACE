@@ -33,13 +33,13 @@ use crate::controllers::substrate::kubernetes::test_fixtures::{
     BoxError, active_execution_count, active_execution_row, blocking_running_pod_kubernetes_client,
     execution_rows, executions_by_generation, insert_creating_execution, place_test_sandbox,
     publish_completed_restore, register_test_worker_node, running_pod_kubernetes_client,
-    sandbox_lifecycle, start_sim_worker, substrate_with_failed_pod_creates,
+    sandbox_lifecycle, substrate_with_failed_pod_creates,
     substrate_with_store_client_and_proxy_port, tear_down_for_delete,
 };
-use crate::controllers::substrate::kubernetes::tests::{
-    insert_ready_full_snapshot_relative_to_lifecycle, insert_test_sandbox_row,
-};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::test_support::kubernetes::insert_ready_full_snapshot_relative_to_lifecycle;
+use pplx_space_node_api_sim::start_sim_worker;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 fn start_process_request(sandbox_id: SandboxId) -> SpacedStartProcessRequest {
     SpacedStartProcessRequest {
@@ -60,7 +60,7 @@ async fn process_start_requires_sandbox_connect_to_create_k8s_execution() -> Res
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "paused").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "paused").await?;
     let active_node_id = test_worker_node_id();
     register_test_worker_node(&pool, active_node_id, "10.0.0.10", "ready").await?;
     place_test_sandbox(&pool, sandbox_id, active_node_id).await?;
@@ -202,7 +202,7 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "restoring").await?;
     let stale_sandbox = Arc::new(
         fetch_sandbox(&pool, sandbox_id)
             .await?
@@ -214,8 +214,10 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
 
     // Hold the row lock so the joined follower pauses after observing the
     // owner's binding but before its controller completion write lands.
-    let mut teardown = pool.begin().await?;
-    pplx_space_sandbox_store::row_locks::lock_id(&mut *teardown, sandbox_id)
+    let mut teardown = pplx_space_postgres_pool::Db::from(pool.clone())
+        .begin()
+        .await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut teardown, sandbox_id)
         .await?
         .ok_or("sandbox row must exist")?;
 
@@ -287,7 +289,7 @@ async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxE
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &pool,
         sandbox_id,
@@ -354,7 +356,9 @@ async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxE
     let teardown_locked_signal = Arc::clone(&teardown_locked);
     let release_teardown_signal = Arc::clone(&release_teardown);
     let teardown = tokio::spawn(async move {
-        let mut tx = teardown_pool.begin().await?;
+        let mut tx = pplx_space_postgres_pool::Db::from(teardown_pool)
+            .begin()
+            .await?;
         tear_down_for_delete(&mut tx, sandbox_id, true).await?;
         teardown_locked_signal.add_permits(1);
         release_teardown_signal.acquire().await?.forget();
@@ -405,7 +409,7 @@ async fn process_start_does_not_replace_stale_k8s_execution() -> Result<(), BoxE
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
     insert_creating_execution(&pool, sandbox_id, 1, "space-sbx-old-g1").await?;
     // The claim was made ten minutes ago.
     pplx_space_sandbox_test_fixtures::aged::active_execution_claimed_ten_minutes_ago(

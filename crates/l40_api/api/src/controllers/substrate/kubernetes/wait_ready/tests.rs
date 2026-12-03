@@ -21,9 +21,9 @@ use super::super::test_fixtures::{
     scripted_kube_client,
 };
 use super::super::test_fixtures::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
-use super::super::tests::{insert_k8s_execution, insert_test_sandbox_row};
 use super::*;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
 
 const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
 
@@ -179,8 +179,8 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let (pod_name, pod_uid) = ("space-sbx-reflector-ready-g1", "reflector-ready-uid");
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
 
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
     if mode == HealthyReflectorResolution::NodeReportedBeforePublish {
@@ -280,8 +280,8 @@ async fn reflector_recovers_relist_and_lag_without_kube_gets(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let (pod_name, pod_uid) = ("space-sbx-reflector-edge-g1", "reflector-edge-uid");
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
 
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
@@ -368,7 +368,7 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
     } else {
         "creating"
     };
-    insert_test_sandbox_row(&db.pool, sandbox_id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, lifecycle).await?;
     match case {
         DegradedWatchCase::UnpersistedCreateMetadata => {
             insert_execution_state(&db.pool, sandbox_id, pod_name, None, "creating").await?;
@@ -378,7 +378,8 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
                 .await?;
         }
         _ => {
-            insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+            insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true)
+                .await?;
         }
     }
 
@@ -536,13 +537,15 @@ async fn stale_waiter_fallback_preserves_replacement_execution(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-successor-g1";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     match case {
         StaleWaiterGuardCase::SuccessorGeneration => {
-            insert_k8s_execution(&db.pool, sandbox_id, 2, "sbx-g2", "gen2-uid", None, true).await?;
+            insert_running_k8s_execution(&db.pool, sandbox_id, 2, "sbx-g2", "gen2-uid", None, true)
+                .await?;
         }
         StaleWaiterGuardCase::SameGenerationReplacedUid => {
-            insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, "gen1-new", None, true).await?;
+            insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, "gen1-new", None, true)
+                .await?;
         }
         StaleWaiterGuardCase::SameGenerationCreatingReplacement404 => {
             insert_execution_state(&db.pool, sandbox_id, pod_name, None, "creating").await?;
@@ -605,8 +608,8 @@ async fn terminal_verification_retries_after_bounded_get_timeout() -> Result<(),
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let (pod_name, pod_uid) = ("space-sbx-terminal-retry-g1", "terminal-retry-uid");
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
 
     let (get_attempts, deleted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let delete_notify = Arc::new(tokio::sync::Notify::new());
@@ -662,8 +665,8 @@ async fn reflector_fails_fast_when_cached_pod_turns_unschedulable() -> Result<()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     let (pod_name, pod_uid) = ("space-sbx-unschedulable-g1", "unschedulable-uid");
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
 
     let (client, log) =
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));

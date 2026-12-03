@@ -1,15 +1,21 @@
 //! `prepare_pooled_execution` failures that the sandbox controller's
 //! `pooled_prepare_error_is_reclaimable` classifies.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_api_sim::{ScriptedReply, ScriptedWorkerConfig, start_scripted_worker};
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+use tokio::time::Instant;
 
 use crate::controllers::sandbox::pooled_prepare_error_is_reclaimable;
 use crate::controllers::substrate::kubernetes::test_fixtures::adapter_characterization_tests::TestResult;
 use crate::controllers::substrate::kubernetes::test_fixtures::pooled_adoption::{
-    PooledInputs, SET_AUTO_LIFECYCLE, SET_NETWORK_POLICY, SETUP_STEPS, UPDATE, WAKE,
-    client_deadline, network_policy_confirmed, prepare, substrate_without_store, with_reply,
+    PREPARE_TIMEOUT, PooledInputs, SET_AUTO_LIFECYCLE, SET_NETWORK_POLICY, SETUP_STEPS,
+    SPACED_WAIT_READY, UPDATE, WAKE, client_deadline, insert_claimed_pool_execution,
+    network_policy_confirmed, prepare, set_pooled_command_ready_budget, started_setup,
+    substrate_with_claimed_pod_store, substrate_without_store, with_reply,
 };
 
 /// Zero-hint rate limits that spend the node-api client's whole retry count.
@@ -131,7 +137,7 @@ async fn pooled_adoption_stops_at_a_failed_setup_step(
     )))
     .await?;
 
-    let error = prepare(&substrate_without_store(&worker), &inputs, false)
+    let error = prepare(&substrate_without_store(worker.port), &inputs, false)
         .await
         .expect_err("a failed setup step must fail the adoption");
 
@@ -200,7 +206,7 @@ async fn pooled_route_adoption_requires_a_complete_acknowledgement(
     })
     .await?;
 
-    let outcome = prepare(&substrate_without_store(&worker), &inputs, false).await;
+    let outcome = prepare(&substrate_without_store(worker.port), &inputs, false).await;
 
     match (expected, &outcome) {
         (RouteAdoption::Succeeds, Ok(())) => {}
@@ -221,5 +227,47 @@ async fn pooled_route_adoption_requires_a_complete_acknowledgement(
         (expected, outcome) => panic!("expected {expected:?}, got {outcome:?}"),
     }
     assert!(!worker.received(WAKE).is_empty(), "the Wake must be sent");
+    Ok(())
+}
+
+/// A started adoption whose guest never reports command readiness after the
+/// pool's Wake gives up at the adoption's own readiness cap, not at the end of
+/// the create's readiness budget, so a fallthrough create reaches its cold
+/// create without that stall. The timeout stays non-reclaimable.
+#[tokio::test(flavor = "current_thread")]
+async fn started_pooled_adoption_stops_waiting_for_a_never_ready_guest_at_its_cap() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let inputs = PooledInputs::new();
+    insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+    insert_claimed_pool_execution(&db.pool, &inputs.claim, inputs.claim.pool_slot_id).await?;
+    // The node holds every probe for a guest that is not ready.
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+        started_setup(&inputs),
+        SPACED_WAIT_READY,
+        ScriptedReply::Hang,
+    )))
+    .await?;
+    let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+    set_pooled_command_ready_budget(&mut substrate, Duration::from_millis(300));
+
+    let started = Instant::now();
+    let outcome = prepare(&substrate, &inputs, true).await;
+
+    let Err(error) = outcome else {
+        panic!("a guest that never reports ready must fail the adoption");
+    };
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+    assert!(
+        !pooled_prepare_error_is_reclaimable(&error),
+        "the create path must not spend another readiness wait on this pod: {error}"
+    );
+    assert!(
+        started.elapsed() < PREPARE_TIMEOUT,
+        "the adoption's readiness cap, not the create's budget, must end the wait"
+    );
+    assert!(!worker.received(SPACED_WAIT_READY).is_empty());
     Ok(())
 }

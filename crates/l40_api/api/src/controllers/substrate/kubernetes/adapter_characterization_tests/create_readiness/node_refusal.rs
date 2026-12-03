@@ -101,7 +101,7 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     };
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let worker = if pod_has_ip {
         start_scripted_worker(ScriptedWorkerConfig::new([])).await?
     } else {
@@ -647,7 +647,7 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-refusal-boundary-g1";
     let pod_uid = "space-sbx-refusal-boundary-g1-uid";
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     // The create recorded its pod: with an IP it is `running`, without one
     // `created`, waiting for the IP.
     let recorded_ip =

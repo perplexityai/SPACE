@@ -790,6 +790,21 @@ async fn resolve_pool_template_release(
     .map_err(|err| db_contention_error("failed to resolve pool template release", &err))
 }
 
+/// [`resolve_pool_template_release`]'s `(id, content_hash)`, for tests
+/// outside this module.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn resolve_pool_template_release_for_tests(
+    tx: &mut Tx<'_>,
+    template_name: &str,
+    content_hash: Option<&str>,
+) -> Result<Option<(Uuid, String)>, ControllerError> {
+    Ok(
+        resolve_pool_template_release(tx, template_name, content_hash)
+            .await?
+            .map(|row| (row.id, row.content_hash)),
+    )
+}
+
 /// The release `release_id` names, when it's a release of `template_name`
 /// (and of `content_hash`, when given).
 async fn named_pool_template_release(

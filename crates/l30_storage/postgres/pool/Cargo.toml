@@ -14,6 +14,12 @@ postgres = []
 [lints]
 workspace = true
 
+[features]
+default = []
+# Test-only constructors other crates' test fixtures use, enabled only from
+# `[dev-dependencies]` or a dependent's own test feature.
+test-support = []
+
 [dependencies]
 futures-core = { workspace = true }
 log = { workspace = true }

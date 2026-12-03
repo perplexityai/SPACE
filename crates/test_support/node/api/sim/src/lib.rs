@@ -18,7 +18,9 @@ pub mod templates;
 pub mod test_process;
 pub mod worker;
 
-pub use harness::{SimWorkerHarness, SimWorkerHarnessBuilder, SimWorkerHarnessError};
+pub use harness::{
+    SimWorkerHarness, SimWorkerHarnessBuilder, SimWorkerHarnessError, start_sim_worker,
+};
 pub use node_info::SimNodeInfoService;
 pub use processes::{SimProcessError, SimProcessSpec, SimProcessTable};
 pub use scripted_worker::{
