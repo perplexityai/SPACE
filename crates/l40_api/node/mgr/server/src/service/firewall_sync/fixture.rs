@@ -344,13 +344,24 @@ impl FirewallSync {
             .await;
         let attempt = match report {
             Ok(SlotFirewallReport::Attempted(attempt)) if attempt.verified() => attempt,
-            report => return Err(refused(format!("{report:?}"))),
+            report => {
+                tracing::warn!(
+                    generation = accepted.generation,
+                    slot_id = lease.slot,
+                    sandbox_id = %lease.sandbox_id,
+                    ?report,
+                    "launch refused: no conclusive firewall match on its slot"
+                );
+                return Err(refused("no conclusive match on the launch's slot".into()));
+            }
         };
         // The launcher opens the namespace by this path.
-        let entry = std::fs::metadata(namespace).map(|entry| NamespaceIdentity {
-            device: entry.dev(),
-            inode: entry.ino(),
-        });
+        let entry = tokio::fs::metadata(namespace)
+            .await
+            .map(|entry| NamespaceIdentity {
+                device: entry.dev(),
+                inode: entry.ino(),
+            });
         if entry.ok() != Some(attempt.namespace) {
             return Err(refused("the launch names another namespace".into()));
         }

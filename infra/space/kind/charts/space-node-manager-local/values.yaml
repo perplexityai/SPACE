@@ -49,11 +49,11 @@ loopDeviceTarget: ""
 diskIoMaxOperationsPerSec: ""
 
 # SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED on worker node-managers
-# (docs/configuration.md). Empty renders nothing, which leaves it off. On, a
-# worker refuses every sandbox launch until it accepts a firewall assignment,
-# so only a scenario that delivers one turns it on, for its own run. The
-# caller-provided-cluster chart (infra/space/cluster/chart) keeps this default
-# and refuses any other.
+# (docs/configuration.md). Empty renders nothing and null renders it with an
+# empty value; either leaves it off. On, a worker refuses every sandbox launch
+# until it accepts a firewall assignment, so only a scenario that delivers one
+# turns it on, for its own run. The caller-provided-cluster chart
+# (infra/space/cluster/chart) keeps this default and refuses any other.
 firewallRulesSyncEnabled: ""
 
 # The node's network-slot count (SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS), which
