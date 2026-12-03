@@ -143,7 +143,8 @@ pub enum Failure {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
-    /// Not a slot the apply takes.
+    /// Not a slot the apply takes, or an idle one with no table and no install
+    /// pending or refused there.
     Ineligible,
     NamespaceMissing,
     NamespaceUnreadable,

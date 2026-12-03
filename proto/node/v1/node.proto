@@ -600,7 +600,8 @@ enum FirewallRulesSlotReason {
   FIREWALL_RULES_SLOT_REASON_UNSPECIFIED = 0;
   // FAILED: the table lists other rules.
   FIREWALL_RULES_SLOT_REASON_RULES_MISMATCH = 1;
-  // UNKNOWN: not a slot the apply takes.
+  // UNKNOWN: not a slot the apply takes, or an idle one with no table and no
+  // install pending or refused there.
   FIREWALL_RULES_SLOT_REASON_INELIGIBLE = 2;
   // UNKNOWN: the slot's namespace is gone.
   FIREWALL_RULES_SLOT_REASON_NAMESPACE_MISSING = 3;

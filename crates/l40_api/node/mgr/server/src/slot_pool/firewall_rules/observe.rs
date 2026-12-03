@@ -32,7 +32,7 @@ use super::{
 use crate::firewall::assignment::FirewallAssignments;
 use crate::firewall::rules::verify::{Verification, verify_with};
 use crate::firewall::rules::{Nft, nft};
-use crate::slot_pool::{NetworkPool, SlotRecord};
+use crate::slot_pool::{NetworkPool, SlotRecord, SlotState};
 
 #[cfg(test)]
 mod tests;
@@ -123,7 +123,8 @@ pub(crate) enum Apply {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unknown {
-    /// Not a slot the apply takes, such as a transitional one.
+    /// Not a slot the apply takes, such as a transitional one, or an idle one
+    /// with no table and no install pending or refused there.
     Ineligible,
     NamespaceMissing,
     NamespaceUnreadable,
@@ -239,8 +240,10 @@ fn observe_blocking(
             SlotOutcome::Unknown(Unknown::Unconfirmed)
         } else {
             let path = host.namespace_path(&record.info);
+            // Eligible, so a ready slot is healthy and holds no sandbox.
+            let idle = record.state == SlotState::Ready;
             let applied = || applying(slot_id, &target);
-            let (outcome, pinned) = read(&desired.revision, &path, nft, applied);
+            let (outcome, pinned) = read(&desired.revision, &path, nft, idle, applied);
             target.namespace = pinned.as_ref().map(|(_, namespace)| *namespace);
             reached.push(Reached {
                 index: slots.len(),
@@ -274,6 +277,7 @@ fn read(
     revision: &FirewallRuleRevision,
     path: &Path,
     nft: &Nft<'_>,
+    idle: bool,
     applied: impl Fn() -> Option<Apply>,
 ) -> (SlotOutcome, Option<(File, NamespaceIdentity)>) {
     let (netns, namespace) = match pin(path) {
@@ -294,8 +298,14 @@ fn read(
         (Verification::Match, _) => SlotOutcome::Verified,
         (_, Some(Apply::Refused(error))) => SlotOutcome::Failed(Failure::InstallRefused { error }),
         (Verification::Inconclusive(_), _) => SlotOutcome::Unknown(Unknown::TableUnreadable),
-        (Verification::Mismatch(_), Some(Apply::Pending)) => SlotOutcome::Applying,
-        (Verification::Mismatch(_), None) => SlotOutcome::Failed(Failure::RulesMismatch),
+        // Blank on purpose after a reset; its launch installs and checks.
+        (Verification::Absent, None) if idle => SlotOutcome::Unknown(Unknown::Ineligible),
+        (Verification::Mismatch(_) | Verification::Absent, Some(Apply::Pending)) => {
+            SlotOutcome::Applying
+        }
+        (Verification::Mismatch(_) | Verification::Absent, None) => {
+            SlotOutcome::Failed(Failure::RulesMismatch)
+        }
     };
     if readback != Verification::Match {
         tracing::debug!(path = %path.display(), ?readback, "observed firewall table differs");

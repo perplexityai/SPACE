@@ -101,10 +101,10 @@ fn no_such_table() -> io::Result<Output> {
 }
 
 // Catches a verifier that accepts an absent table or one differing from the
-// revision or SPACE's placement, or that rejects a table differing only in
-// handles.
+// revision or SPACE's placement, takes either for the other, or rejects a
+// table differing only in handles.
 #[test]
-fn every_semantic_drift_is_a_mismatch() {
+fn every_semantic_drift_is_a_mismatch_and_no_table_is_absent() {
     let judged = |stdout: &[u8]| {
         observed(&revision(), listed(stdout), || {
             panic!("listed the tables after the table listed")
@@ -123,10 +123,7 @@ fn every_semantic_drift_is_a_mismatch() {
         let verification = observed(&revision(), no_such_table(), || {
             listed(tables.to_string().as_bytes())
         });
-        assert!(
-            matches!(verification, Verification::Mismatch(_)),
-            "{tables}: {verification:?}"
-        );
+        assert_eq!(verification, Verification::Absent, "{tables}");
     }
     let renumbered = changed(|listing| {
         for (index, kind, handle) in [

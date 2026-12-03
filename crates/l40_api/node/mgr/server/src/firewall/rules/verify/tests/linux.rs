@@ -32,7 +32,8 @@ fn committed(construction: &TableConstruction, netns: &File) {
 }
 
 // Catches a verifier that misreads a correct live table, depends on kernel
-// handles, or matches an absent or differently ordered table.
+// handles, matches a differently ordered table, or reads an absent one as
+// anything but absent.
 #[test]
 fn live_tables_match_only_their_revision() {
     if !pplx_space_test_env::root_or_skip(PRIVILEGE) {
@@ -42,10 +43,7 @@ fn live_tables_match_only_their_revision() {
     let netns = pinned(&target);
     let empty = decoded(&[]);
     let both = decoded(&[DNS, WEB]);
-    assert!(matches!(
-        contained(|| verify(&empty, &netns)),
-        Verification::Mismatch(_)
-    ));
+    assert_eq!(contained(|| verify(&empty, &netns)), Verification::Absent);
 
     committed(&render(&empty), &netns);
     assert_eq!(contained(|| verify(&empty, &netns)), Verification::Match);

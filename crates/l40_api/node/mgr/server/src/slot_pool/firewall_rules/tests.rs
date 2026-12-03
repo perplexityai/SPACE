@@ -644,7 +644,7 @@ async fn submit_outcome_and_readback_are_reported_separately() {
     for (fault, submitted, readback, commands) in [
         (Fault::Rejects, "rejected", "match", listed),
         (Fault::TimesOut, "unknown", "match", listed),
-        (Fault::Drops, "committed", "mismatch", fell_back),
+        (Fault::Drops, "committed", "absent", fell_back),
         (Fault::Unlistable, "committed", "inconclusive", fell_back),
     ] {
         let (pool, _jobs) = pool(1);
@@ -661,6 +661,7 @@ async fn submit_outcome_and_readback_are_reported_separately() {
             },
             match attempt.readback {
                 Verification::Match => "match",
+                Verification::Absent => "absent",
                 Verification::Mismatch(_) => "mismatch",
                 Verification::Inconclusive(_) => "inconclusive",
             },

@@ -29,8 +29,10 @@
 //! A node-wide binding also gates each runtime launch (`start`). A start waits
 //! for the pass to settle, then applies the accepted assignment to its own slot
 //! and launches only on a conclusive match there. A refused, dropped or failed
-//! start affects nothing else. Nothing signals a slot created after its pass
-//! listed.
+//! start affects nothing else. A census doesn't judge an idle slot with no
+//! table and no install pending or refused there, such as one created or reset
+//! after its pass listed: a reset leaves a slot blank on purpose, and every
+//! launch installs and checks.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
@@ -630,6 +632,7 @@ fn dispatch(report: &Result<SlotFirewallReport, JoinError>) -> FirewallSlotDispa
             (_, Err(stale)) => (Outcome::Stale, format!("{stale:?}")),
             (Verification::Match, Ok(())) => (Outcome::Matched, String::new()),
             (Verification::Mismatch(why), Ok(())) => (Outcome::Mismatched, why.clone()),
+            (Verification::Absent, Ok(())) => (Outcome::Mismatched, "no owned table".into()),
         },
     };
     FirewallSlotDispatch {

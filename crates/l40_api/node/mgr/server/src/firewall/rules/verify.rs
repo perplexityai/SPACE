@@ -16,7 +16,9 @@ use super::{CHAIN, FAMILY, Nft, PRIORITY, TABLE, nft, rule_comment};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verification {
     Match,
-    /// Linux listed no owned table, or one that breaks the contract.
+    /// Linux listed no owned table.
+    Absent,
+    /// Linux listed an owned table that breaks the contract.
     Mismatch(String),
     /// The table could not be read or understood, so it may or may not match.
     Inconclusive(String),
@@ -51,7 +53,7 @@ fn observed(
     let checked = stdout(table)
         .map_err(|failed| {
             match stdout(tables()).and_then(|tables| owned_table_listed(&tables)) {
-                Ok(false) => mismatch(format!("no table {FAMILY} {TABLE}")),
+                Ok(false) => Verification::Absent,
                 // Listed, or unreadable too: only the first failure says why.
                 Ok(true) | Err(_) => failed,
             }

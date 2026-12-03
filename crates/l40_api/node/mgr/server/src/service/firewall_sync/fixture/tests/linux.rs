@@ -7,6 +7,9 @@ use std::sync::Mutex;
 use super::*;
 use crate::firewall::rules::{PRIORITY, render};
 use crate::netns_tests::{TestNamespace, contained, inside, link_guest};
+use crate::proto::{
+    FirewallRulesCensus, FirewallRulesSlotOutcome as Slot, FirewallRulesSlotReason as Reason,
+};
 use crate::runtime_supervisor_client::tests::{SupervisorScript, scripted_in_process_client};
 use crate::slot_pool::firewall_rules::tests::linux::{Redirected, list, owned_table};
 
@@ -250,4 +253,229 @@ fn a_start_s_first_guest_traffic_meets_the_accepted_assignment() {
     assert_eq!(counted["after-12"], 0, "{counted:?}");
     assert!(counted["after-13"] >= 1, "{counted:?}");
     assert_eq!(owned_table(&fresh), installed(12));
+}
+
+/// One pause: after the first nft call into the namespace, fires `entered`
+/// and waits for `release`.
+type Pause = (u64, oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+/// Real nft, with at most one pause armed, refusing every submission into
+/// the `refused` namespace without running it.
+#[derive(Clone, Default)]
+struct Paused {
+    pause: Arc<Mutex<Option<Pause>>>,
+    refused: Option<u64>,
+}
+
+impl Paused {
+    fn arm(&self, namespace: &TestNamespace) -> Held {
+        let (enter, entered) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.pause.lock().unwrap() = Some((inode(namespace.name()), enter, released));
+        Held { entered, release }
+    }
+
+    fn nft(&self) -> Arc<crate::firewall::rules::Nft<'static>> {
+        let (pause, refused) = (self.pause.clone(), self.refused);
+        Arc::new(move |netns: &File, args: &[&str], stdin: &[u8], budget| {
+            let ino = std::os::unix::fs::MetadataExt::ino(&netns.metadata().unwrap());
+            if refused == Some(ino) && args == ["-j", "-f", "-"] {
+                return Ok(std::process::Output {
+                    status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"Error: Could not process rule".to_vec(),
+                });
+            }
+            let output = crate::firewall::rules::nft(netns, args, stdin, budget);
+            let mut armed = pause.lock().unwrap();
+            if armed.as_ref().is_some_and(|(at, ..)| *at == ino) {
+                let (_, enter, released) = armed.take().unwrap();
+                drop(armed);
+                let _ = enter.send(());
+                let _ = released.recv_timeout(BOUND);
+            }
+            output
+        })
+    }
+}
+
+struct Held {
+    entered: oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+fn inode(namespace: &str) -> u64 {
+    let entry = std::fs::metadata(format!("/run/netns/{namespace}")).unwrap();
+    std::os::unix::fs::MetadataExt::ino(&entry)
+}
+
+/// A slot per namespace in each of `states`, bound node-wide through
+/// `paused`'s nft.
+async fn bind_real(
+    namespaces: &[TestNamespace],
+    states: &[SlotState],
+    path: &Path,
+    paused: &Paused,
+    wait: Duration,
+) -> NodeManagerService {
+    let names = namespaces.iter().map(|namespace| namespace.name().into());
+    let mut service = service_for_unit_tests().await;
+    let count = u32::try_from(namespaces.len()).unwrap();
+    service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(count));
+    for (slot, state) in (0..).zip(states) {
+        set_slot(&service.pool, slot, *state, 1);
+    }
+    service.with_firewall_sync(FirewallSyncFixture {
+        slots: BoundSlots::All,
+        assignment_path: path.to_owned(),
+        host: Arc::new(Redirected(names.collect())),
+        nft: paused.nft(),
+        wait,
+        manager_epoch: EPOCH,
+    })
+}
+
+fn run<T: Send>(test: impl Future<Output = T> + Send) -> T {
+    // A blocking thread the runtime starts inherits this contained namespace.
+    contained(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(test)
+    })
+}
+
+/// `round`'s census of 12 and each slot's outcome and reason.
+async fn census(
+    service: &NodeManagerService,
+    round: u64,
+) -> (FirewallRulesCensus, Vec<(Slot, Reason)>) {
+    let request = SyncFirewallRulesRequest {
+        node_id: NODE.to_string(),
+        assignment: None,
+        question: ask(round, 12),
+    };
+    let observation = sync(service, request).await.unwrap().observation.unwrap();
+    let slots = observation.slots.iter();
+    let outcomes = slots.map(|slot| (slot.outcome(), slot.reason())).collect();
+    (observation.census(), outcomes)
+}
+
+/// Writes `batch` into `namespace` with nft.
+fn written(namespace: &TestNamespace, batch: &str) {
+    let netns = File::open(format!("/run/netns/{}", namespace.name())).unwrap();
+    let budget = crate::host_command::PROBE_BUDGET;
+    let output = crate::firewall::rules::nft(&netns, &["-f", "-"], batch.as_bytes(), budget);
+    assert!(output.unwrap().status.success(), "{batch}");
+}
+
+const VERIFIED: (Slot, Reason) = (Slot::Verified, Reason::Unspecified);
+const INELIGIBLE: (Slot, Reason) = (Slot::Unknown, Reason::Ineligible);
+const MISMATCHED: (Slot, Reason) = (Slot::Failed, Reason::RulesMismatch);
+
+// Catches a slot created or reset after the pass failing the round, or one
+// a sandbox then takes launched without its rules installed and checked.
+#[test]
+fn blank_idle_slots_are_not_judged_until_a_launch_installs() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let namespaces = [(); 2].map(|()| TestNamespace::create());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.json");
+    let (blank, launched) = run(async {
+        // Slot 1 isn't ready yet when the pass lists.
+        let states = [SlotState::Ready, SlotState::Dirty];
+        let mut service = bind_real(&namespaces, &states, &path, &Paused::default(), WAIT).await;
+        sync_all(&service, 12).await;
+        passed(&service, 12).await.unwrap();
+        crate::firewall::scrub_namespace_tables(namespaces[0].name()).unwrap();
+        set_slot(&service.pool, 1, SlotState::Ready, 1);
+        let blank = census(&service, 7).await;
+
+        let lease = super::start::pooled(&service).await;
+        assert_eq!(lease.slot, 0);
+        service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
+            launch: Some(Arc::new(|_| super::start::acknowledged())),
+            ..Default::default()
+        });
+        let entry = format!("/run/netns/{}", namespaces[0].name());
+        super::start::start(&service, &lease, Path::new(&entry))
+            .await
+            .unwrap();
+        (blank, census(&service, 8).await)
+    });
+    let complete = FirewallRulesCensus::Complete;
+    assert_eq!(blank, (complete, vec![INELIGIBLE, INELIGIBLE]));
+    assert_eq!(launched, (complete, vec![VERIFIED, INELIGIBLE]));
+    assert_eq!(owned_table(&namespaces[0]), installed(12));
+}
+
+// Catches an idle slot whose table is older, empty or only partly built, or
+// whose install was refused, reading as blank and going unjudged.
+#[test]
+fn idle_slots_that_differ_or_were_refused_still_fail() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let namespaces = [(); 4].map(|()| TestNamespace::create());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.json");
+    let paused = Paused {
+        refused: Some(inode(namespaces[3].name())),
+        ..Paused::default()
+    };
+    let outcomes = run(async {
+        let ready = [SlotState::Ready; 4];
+        let service = bind_real(&namespaces, &ready, &path, &paused, WAIT).await;
+        sync_all(&service, 12).await;
+        passed(&service, 12).await.unwrap();
+        let netns = File::open(format!("/run/netns/{}", namespaces[0].name())).unwrap();
+        let eleven = pplx_space_firewall_rules_protocol::decode_revision(&document(11)).unwrap();
+        let outcome = crate::firewall::rules::install::install(&render(&eleven), &netns);
+        assert!(matches!(outcome, InstallOutcome::Committed), "{outcome:?}");
+        let (table, chain) = ("ip space_firewall_rules", "guest_drop");
+        written(
+            &namespaces[1],
+            &format!("delete table {table}\nadd table {table}"),
+        );
+        written(
+            &namespaces[2],
+            &format!(
+                "delete table {table}\nadd table {table}\nadd chain {table} {chain} \
+                 {{ type filter hook prerouting priority {PRIORITY}; policy accept; }}"
+            ),
+        );
+        census(&service, 7).await
+    });
+    let refused = (Slot::Failed, Reason::InstallRefused);
+    let failed = vec![MISMATCHED, MISMATCHED, MISMATCHED, refused];
+    assert_eq!(outcomes, (FirewallRulesCensus::Complete, failed));
+}
+
+// Catches a blank idle slot the pass has yet to reach read as unjudged, so a
+// round could finish before its install lands.
+#[test]
+fn a_blank_slot_the_pass_has_yet_to_reach_reads_applying() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let namespaces = [(); 2].map(|()| TestNamespace::create());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.json");
+    let paused = Paused::default();
+    let outcomes = run(async {
+        let ready = [SlotState::Ready; 2];
+        // No wait, so the round reads the held pass as it stands.
+        let service = bind_real(&namespaces, &ready, &path, &paused, Duration::ZERO).await;
+        let held = paused.arm(&namespaces[0]);
+        sync_all(&service, 12).await;
+        bounded(held.entered).await.unwrap();
+        let outcomes = census(&service, 7).await;
+        held.release.send(()).unwrap();
+        outcomes
+    });
+    let applying = (Slot::Applying, Reason::Unspecified);
+    assert_eq!(outcomes, (FirewallRulesCensus::Complete, vec![applying; 2]));
 }
