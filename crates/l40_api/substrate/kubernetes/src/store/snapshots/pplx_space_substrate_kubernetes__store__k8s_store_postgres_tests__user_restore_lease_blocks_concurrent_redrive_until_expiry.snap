@@ -1,5 +1,5 @@
 ---
-source: crates/l40_api/api/src/controllers/substrate/kubernetes/store/k8s_store_postgres_tests.rs
+source: crates/l40_api/substrate/kubernetes/src/store/k8s_store_postgres_tests.rs
 expression: "sandbox_lease_row(&fixture.pool, sandbox_id).await?"
 ---
 lifecycle: restoring
