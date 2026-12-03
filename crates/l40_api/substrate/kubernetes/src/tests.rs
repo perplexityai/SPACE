@@ -3938,13 +3938,14 @@ mod kubernetes_tests {
                 matches!(&error, SubstrateError::Conflict { message } if message.contains(refusal)),
                 "{target}/evacuation={evacuation}: got {error:?}"
             );
-            let row: (String, Option<String>, i32) = sqlx::query_as(
-                "SELECT lifecycle, evacuation_restore_target, restore_attempt_count
-                   FROM sandboxes WHERE id = $1",
-            )
-            .bind(sandbox_id)
-            .fetch_one(&pool)
-            .await?;
+            let record = pplx_space_sandbox_store::get(&pool, sandbox_id)
+                .await?
+                .ok_or("the sandboxes row is missing")?;
+            let row = (
+                record.lifecycle,
+                record.evacuation_restore_target,
+                record.restore_attempt_count,
+            );
             assert_eq!(
                 row,
                 ("suspended".to_string(), Some("started".to_string()), 3),
@@ -4187,17 +4188,17 @@ mod kubernetes_tests {
                     .await;
             }
 
-            let (held, ended, target): (Option<Uuid>, Option<bool>, Option<String>) =
-                sqlx::query_as(sql!(
-                    "SELECT activation_attempt_id,
-                            activation_attempt_expires_at <= NOW(),
-                            activation_attempt_target_state
-                       FROM sandbox_k8s_executions
-                      WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+            // The clock is read first, so an expiry that has ended by it
+            // ended by the execution read too.
+            let now = database_now(&db.pool).await?;
+            let execution = active_execution_row(&db.pool, sandbox_id).await?;
+            let (held, ended, target) = (
+                execution.activation_attempt_id,
+                execution
+                    .activation_attempt_expires_at
+                    .map(|expires_at| expires_at <= now),
+                execution.activation_attempt_target_state,
+            );
             let case = format!("gives up: {gives_up}");
             assert_eq!(held, None, "{case}");
             assert_eq!(target, None, "{case}");
@@ -4250,14 +4251,12 @@ mod kubernetes_tests {
             .give_up_activation_attempt_best_effort(sandbox_id, execution.generation, attempt_id)
             .await;
 
-        let ended_an_hour_ago: bool = sqlx::query_scalar(sql!(
-            "SELECT activation_attempt_expires_at < NOW() - INTERVAL '59 minutes'
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let now = database_now(&db.pool).await?;
+        let expires_at = active_execution_row(&db.pool, sandbox_id)
+            .await?
+            .activation_attempt_expires_at
+            .ok_or("the give-up must keep an expiry")?;
+        let ended_an_hour_ago = expires_at < now - time::Duration::minutes(59);
         assert!(ended_an_hour_ago);
         Ok(())
     }
@@ -4335,16 +4334,17 @@ mod kubernetes_tests {
                     "{error:?}"
                 );
             }
-            let (lease_live, attempt_held, end_recorded): (bool, bool, bool) =
-                sqlx::query_as(sql!(
-                    "SELECT COALESCE(activation_attempt_expires_at > NOW(), FALSE),
-                            activation_attempt_id IS NOT NULL,
-                            activation_attempt_expires_at IS NOT NULL
-                     FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+            // The clock is read first, so a lease that has ended by it ended
+            // by the execution read too.
+            let now = database_now(&db.pool).await?;
+            let execution = active_execution_row(&db.pool, sandbox_id).await?;
+            let (lease_live, attempt_held, end_recorded) = (
+                execution
+                    .activation_attempt_expires_at
+                    .is_some_and(|expires_at| expires_at > now),
+                execution.activation_attempt_id.is_some(),
+                execution.activation_attempt_expires_at.is_some(),
+            );
             assert!(
                 !lease_live && !attempt_held,
                 "a retry must recover the pod, not join an abandoned activation (source_pending={source_pending})"
@@ -4933,13 +4933,20 @@ mod kubernetes_tests {
 
         // Assert.
         assert_eq!(binding.completion, ActivationCompletion::Owned);
-        let fenced: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND restore_dispatch_fence_token IS NOT NULL"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&pool)
-        .await?;
+        let mut fenced = 0;
+        for execution in execution_rows(&pool, sandbox_id).await? {
+            if pplx_space_sandbox_store::test_support::reads::stored_restore_dispatch_fence_token(
+                &pool,
+                sandbox_id,
+                execution.generation,
+            )
+            .await?
+            .ok_or("an execution the debug read listed is gone")?
+            .is_some()
+            {
+                fenced += 1;
+            }
+        }
         assert_eq!(fenced, 0, "the Wake's dispatch clears the fence");
         assert_eq!(wake_attempts.load(Ordering::SeqCst), 1);
         Ok(())
@@ -7440,16 +7447,10 @@ mod kubernetes_tests {
                 (2, true, "recovery_failed".to_string()),
             ]
         );
-        let activation_attempt_cleared: bool = sqlx::query_scalar(sql!(
-            "SELECT activation_attempt_id IS NULL
-                    AND activation_attempt_expires_at IS NULL
-                    AND activation_attempt_target_state IS NULL
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&pool)
-        .await?;
+        let active = active_execution_row(&pool, sandbox_id).await?;
+        let activation_attempt_cleared = active.activation_attempt_id.is_none()
+            && active.activation_attempt_expires_at.is_none()
+            && active.activation_attempt_target_state.is_none();
         assert!(activation_attempt_cleared);
 
         Ok(())

@@ -987,13 +987,18 @@ async fn a_stopped_re_placement_that_never_confirms_backs_off_out_of_the_only_sl
         (1, 0),
         "the first sweep's only slot goes to the stuck re-placement"
     );
-    let backoff: (i32, bool) = sqlx::query_as(sql!(
-        "SELECT restore_attempt_count, COALESCE(next_restore_attempt_at > NOW(), FALSE)
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(stuck)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, stuck)
+        .await?
+        .ok_or("the sandboxes row is missing")?;
+    // The clock is read after the row, so a retry still ahead of it was
+    // ahead of the row read too.
+    let now = database_now(pool).await?;
+    let backoff = (
+        record.restore_attempt_count,
+        record
+            .next_restore_attempt_at
+            .is_some_and(|next_attempt_at| next_attempt_at > now),
+    );
     assert_eq!(
         backoff,
         (1, true),
@@ -1049,16 +1054,35 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
             None,
         ))
     };
+    // Per active execution, whether its activation attempt is held with a
+    // lease that hasn't ended (or has no end). The database clock is read on
+    // both sides of the execution read: `Some(true)` when the lease is live
+    // even at the later reading, `Some(false)` when it isn't even at the
+    // earlier one, `None` when it ended between them.
     let live_attempts = || async {
-        sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT activation_attempt_id IS NOT NULL
-                    AND COALESCE(activation_attempt_expires_at > NOW(), TRUE)
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_all(pool)
-        .await
+        let before = database_now(pool).await?;
+        let executions =
+            pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?;
+        let after = database_now(pool).await?;
+        TestResult::Ok(
+            executions
+                .into_iter()
+                .filter(|execution| execution.active)
+                .map(|execution| {
+                    let held = execution.activation_attempt_id.is_some();
+                    let live_at = |now: time::OffsetDateTime| {
+                        held && execution
+                            .activation_attempt_expires_at
+                            .is_none_or(|expires_at| expires_at > now)
+                    };
+                    match (live_at(before), live_at(after)) {
+                        (_, true) => Some(true),
+                        (false, _) => Some(false),
+                        (true, false) => None,
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
     };
 
     stalled_wakes
@@ -1073,7 +1097,7 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
     );
     assert_eq!(
         live_attempts().await?,
-        vec![true],
+        vec![Some(true)],
         "fixture precondition: the timed-out wait leaves its attempt inside its lease, so the \
          retry joins it rather than taking its own"
     );
@@ -1117,7 +1141,7 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
     );
     assert_eq!(
         live_attempts().await?,
-        vec![false],
+        vec![Some(false)],
         "the settled re-placement must leave no attempt on its execution, joined or owned"
     );
     Ok(())
@@ -1295,4 +1319,12 @@ fn describe(result: &Result<RestoreOutcome, EvacuateError>) -> String {
         Ok(RestoreOutcome::Converging { detail, .. }) => format!("converging: {detail}"),
         Err(error) => error.to_string(),
     }
+}
+
+/// The database clock now, to compare a stored lease or backoff with the
+/// `NOW()` its writers and readers use.
+async fn database_now(pool: &PgPool) -> TestResult<time::OffsetDateTime> {
+    Ok(sqlx::query_scalar(sql!("SELECT NOW()"))
+        .fetch_one(pool)
+        .await?)
 }

@@ -223,6 +223,15 @@ pub struct ExecutionRow {
     pub terminated_at: Option<OffsetDateTime>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub route_activation_id: Option<SandboxActivationAttemptId>,
+    /// The set-once record that the execution materialized a pod: stamped
+    /// when a non-blank pod UID is recorded or cleared, never cleared. NULL
+    /// on a row that predates its writers, even one that ran a pod.
+    pub pod_materialized_at: Option<OffsetDateTime>,
+    /// When the activation attempt's lease ends, or when a given-up
+    /// attempt's ownership ended.
+    pub activation_attempt_expires_at: Option<OffsetDateTime>,
+    /// The lifecycle the activation attempt is for, as stored.
+    pub activation_attempt_target_state: Option<String>,
 }
 
 /// Every execution of `sandbox_id`, newest first.
@@ -245,7 +254,10 @@ pub async fn executions(
                 updated_at,
                 terminated_at,
                 activation_attempt_id,
-                route_activation_id
+                route_activation_id,
+                pod_materialized_at,
+                activation_attempt_expires_at,
+                activation_attempt_target_state
            FROM sandbox_k8s_executions
           WHERE sandbox_id = $1
           ORDER BY created_at DESC, generation DESC"
