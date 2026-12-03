@@ -9,7 +9,6 @@ use pplx_space_spaced_update as model;
 use std::path::Path;
 use tonic::Status;
 
-const POLICY: &str = "/etc/space/guest-update/policy.json";
 const BUNDLES: &str = "/opt/space/guest-update";
 
 pub(super) struct Bundle {
@@ -60,9 +59,11 @@ fn metadata(path: &Path) -> Result<Vec<u8>, Status> {
 }
 
 pub(super) async fn catalog() -> Result<Catalog, Status> {
-    tokio::task::spawn_blocking(|| Catalog::parse(&metadata(Path::new(POLICY))?).map_err(internal))
-        .await
-        .map_err(internal)?
+    tokio::task::spawn_blocking(|| {
+        Catalog::parse(&metadata(Path::new(model::INSTALLED_POLICY_PATH))?).map_err(internal)
+    })
+    .await
+    .map_err(internal)?
 }
 
 pub(super) async fn load(target: model::ArtifactDigest) -> Result<Bundle, Status> {

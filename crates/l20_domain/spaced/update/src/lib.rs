@@ -20,6 +20,8 @@ pub const WINDOWS_SEED_CONTRACT: &str = "windows-scm-two-slot-v1";
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
 /// Bound each agent payload before transfer or hashing begins.
 pub const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+/// Node-installed promotion policy that the manager reads and the CLI's `apply` defaults to.
+pub const INSTALLED_POLICY_PATH: &str = "/etc/space/guest-update/policy.json";
 
 #[cfg(test)]
 mod tests;
