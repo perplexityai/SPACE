@@ -52,6 +52,8 @@ pub mod direct;
 pub mod observed_gc;
 pub mod observed_states;
 pub mod observed_status;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub fn sandbox_reconcile_cleanup_refs(sandbox_id: SandboxId) -> Vec<ReconcileElementRef> {
     vec![

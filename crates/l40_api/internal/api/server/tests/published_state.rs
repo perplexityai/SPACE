@@ -54,6 +54,7 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
 use pplx_space_sandbox_teardown::direct::observed_reads;
 use pplx_space_sandbox_teardown::observed_states::{self, ObservedStateWithNode};
 use pplx_space_sandbox_teardown::observed_status::{self, ObservedStatusKey};
+use pplx_space_sandbox_teardown::test_support::facet_status;
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
@@ -521,18 +522,73 @@ async fn facet_updated_at(
     facet: &str,
     element: &str,
 ) -> TestResult<time::OffsetDateTime> {
-    Ok(sqlx::query_scalar(
-        "SELECT updated_at
-         FROM node_facet_observed_status
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3",
+    Ok(facet_status(pool, node_id, facet, element)
+        .await?
+        .ok_or_else(|| format!("node {node_id} has no {facet} row for {element}"))?
+        .updated_at)
+}
+
+/// The payload, `observed_at` and `updated_at` of `node_id`'s desired-state
+/// row for `sandbox_id`; a missing row or a SQL NULL payload is a fixture
+/// error.
+async fn desired_state_row(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult<(
+    serde_json::Value,
+    time::OffsetDateTime,
+    time::OffsetDateTime,
+)> {
+    let status = facet_status(
+        pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
     )
-    .bind(node_id)
-    .bind(facet)
-    .bind(element)
-    .fetch_one(pool)
-    .await?)
+    .await?
+    .ok_or_else(|| format!("node {node_id} has no desired-state row for {sandbox_id}"))?;
+    let payload = status
+        .observed_payload
+        .ok_or_else(|| format!("node {node_id}'s desired-state row for {sandbox_id} is NULL"))?;
+    Ok((payload, status.observed_at, status.updated_at))
+}
+
+/// The payload of `node_id`'s desired-state row for `sandbox_id`, as
+/// [`desired_state_row`] reads it.
+async fn desired_state_payload(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult<serde_json::Value> {
+    Ok(desired_state_row(pool, node_id, sandbox_id).await?.0)
+}
+
+/// Whether `node_id` has a desired-state row for `sandbox_id` whose payload
+/// carries `key`.
+async fn desired_state_has(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+    key: &str,
+) -> TestResult<bool> {
+    Ok(facet_status(
+        pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
+    )
+    .await?
+    .and_then(|status| status.observed_payload)
+    .is_some_and(|payload| payload.get(key).is_some()))
+}
+
+/// Member `key` of the payload's failure episode, if both are present.
+fn failure_episode_member<'a>(
+    payload: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    payload.get(SANDBOX_FAILURE_EPISODE_KEY)?.get(key)
 }
 
 /// Re-open the sandbox's quarantine episode under the same quarantine id with
@@ -969,17 +1025,7 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     publish_sandbox_states(&mut tx, node_id, &[failed]).await?;
     tx.commit().await?;
 
-    let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> =
-        sqlx::query_scalar(sql!(
-            "SELECT observed_payload
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-        ))
-        .bind(node_id)
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string())
-        .fetch_one(&db.pool)
-        .await?;
+    let payload = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
     assert_eq!(
         payload,
         serde_json::json!({
@@ -997,18 +1043,10 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     publish_sandbox_states(&mut tx, node_id, &[degraded]).await?;
     tx.commit().await?;
 
-    let preserved_generation: Option<i64> = sqlx::query_scalar(sql!(
-        "SELECT jsonb_extract_path_text(observed_payload, $4::TEXT, $5::TEXT)::BIGINT
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-    .fetch_one(&db.pool)
-    .await?;
+    let payload = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
+    let preserved_generation =
+        failure_episode_member(&payload, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
+            .and_then(serde_json::Value::as_i64);
     assert_eq!(preserved_generation, Some(7));
 
     let mut malformed = published_sandbox_state(sandbox_id, "failed");
@@ -1018,18 +1056,10 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     publish_sandbox_states(&mut tx, node_id, &[malformed.clone()]).await?;
     tx.commit().await?;
 
-    let preserved_generation: Option<i64> = sqlx::query_scalar(sql!(
-        "SELECT jsonb_extract_path_text(observed_payload, $4::TEXT, $5::TEXT)::BIGINT
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-    .fetch_one(&db.pool)
-    .await?;
+    let payload = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
+    let preserved_generation =
+        failure_episode_member(&payload, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
+            .and_then(serde_json::Value::as_i64);
     assert_eq!(preserved_generation, Some(7));
 
     malformed.status = Some("started".to_string());
@@ -1037,17 +1067,10 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     publish_sandbox_states(&mut tx, node_id, &[malformed]).await?;
     tx.commit().await?;
 
-    let has_episode: bool = sqlx::query_scalar(sql!(
-        "SELECT observed_payload ? $4::TEXT
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .fetch_one(&db.pool)
-    .await?;
+    let has_episode = desired_state_payload(&db.pool, node_id, sandbox_id)
+        .await?
+        .get(SANDBOX_FAILURE_EPISODE_KEY)
+        .is_some();
     assert!(!has_episode);
 
     // A Direct sandbox whose route names the publishing node while its row
@@ -1082,21 +1105,14 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
         tx.commit().await?;
     }
 
-    let (direct_generation, observed_attempt): (Option<i64>, Option<String>) =
-        sqlx::query_as(sql!(
-            "SELECT jsonb_extract_path_text(observed_payload, $4::TEXT, $5::TEXT)::BIGINT,
-                jsonb_extract_path_text(observed_payload, $4::TEXT, $6::TEXT)
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-        ))
-        .bind(node_id)
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(direct_sandbox_id.to_string())
-        .bind(SANDBOX_FAILURE_EPISODE_KEY)
-        .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-        .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-        .fetch_one(&db.pool)
-        .await?;
+    let payload = desired_state_payload(&db.pool, node_id, direct_sandbox_id).await?;
+    let direct_generation =
+        failure_episode_member(&payload, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
+            .and_then(serde_json::Value::as_i64);
+    let observed_attempt =
+        failure_episode_member(&payload, SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
     assert_eq!(direct_generation, Some(9));
     assert_eq!(observed_attempt, Some(direct_attempt_id.to_string()));
     let direct_status = observed_state(&db.pool, direct_sandbox_id).await?.status;
@@ -1107,17 +1123,10 @@ async fn sandbox_failure_episode_provenance_is_recorded_and_cleared() -> TestRes
     publish_sandbox_states(&mut tx, node_id, &[direct_failed]).await?;
     tx.commit().await?;
 
-    let has_episode: bool = sqlx::query_scalar(sql!(
-        "SELECT observed_payload ? $4::TEXT
-         FROM node_facet_observed_status
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(direct_sandbox_id.to_string())
-    .bind(SANDBOX_FAILURE_EPISODE_KEY)
-    .fetch_one(&db.pool)
-    .await?;
+    let has_episode = desired_state_payload(&db.pool, node_id, direct_sandbox_id)
+        .await?
+        .get(SANDBOX_FAILURE_EPISODE_KEY)
+        .is_some();
     assert!(!has_episode);
     Ok(())
 }
@@ -1160,22 +1169,8 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
 
-    let (payload, first_observed_at, first_updated_at): (
-        serde_json::Value,
-        time::OffsetDateTime,
-        time::OffsetDateTime,
-    ) = sqlx::query_as(
-        "SELECT observed_payload, observed_at, updated_at
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let (payload, first_observed_at, first_updated_at) =
+        desired_state_row(&db.pool, node_id, sandbox_id).await?;
     let observed = &payload["quarantine_recovery"];
     assert_eq!(observed["schema_version"], 1);
     assert_eq!(
@@ -1191,22 +1186,8 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let (unchanged_payload, unchanged_observed_at, unchanged_updated_at): (
-        serde_json::Value,
-        time::OffsetDateTime,
-        time::OffsetDateTime,
-    ) = sqlx::query_as(
-        "SELECT observed_payload, observed_at, updated_at
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let (unchanged_payload, unchanged_observed_at, unchanged_updated_at) =
+        desired_state_row(&db.pool, node_id, sandbox_id).await?;
     assert_eq!(unchanged_payload, payload);
     assert_eq!(unchanged_observed_at, first_observed_at);
     assert_eq!(unchanged_updated_at, first_updated_at);
@@ -1224,34 +1205,12 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     .bind(sandbox_id.to_string())
     .execute(&db.pool)
     .await?;
-    let stale_observed_at: time::OffsetDateTime = sqlx::query_scalar(
-        "SELECT observed_at
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let (_, stale_observed_at, _) = desired_state_row(&db.pool, node_id, sandbox_id).await?;
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let (refreshed_payload, refreshed_observed_at): (serde_json::Value, time::OffsetDateTime) =
-        sqlx::query_as(
-            "SELECT observed_payload, observed_at
-               FROM node_facet_observed_status
-              WHERE node_id = $1
-                AND facet = $2
-                AND element = $3",
-        )
-        .bind(node_id)
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string())
-        .fetch_one(&db.pool)
-        .await?;
+    let (refreshed_payload, refreshed_observed_at, _) =
+        desired_state_row(&db.pool, node_id, sandbox_id).await?;
     assert_eq!(refreshed_payload, payload);
     assert!(refreshed_observed_at > stale_observed_at);
 
@@ -1265,19 +1224,11 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let preserved: Option<String> = sqlx::query_scalar(
-        "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(preserved, Some(local_quarantine_id.to_string()));
+    let preserved = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
+    assert_eq!(
+        preserved["quarantine_recovery"],
+        payload["quarantine_recovery"]
+    );
 
     state.network_tx_bytes = Some(8_675_309);
     state.quarantine_recovery = Some(
@@ -1289,26 +1240,16 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let preserved_after_degraded_worker_pass: Option<String> = sqlx::query_scalar(
-        "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let preserved_after_degraded_worker_pass =
+        desired_state_payload(&db.pool, node_id, sandbox_id).await?;
     let observed = observed_state(&db.pool, sandbox_id).await?;
     if observed.node_id != Some(node_id) {
         return Err(format!("sandbox {sandbox_id} is observed on {:?}", observed.node_id).into());
     }
     let updated_network_tx_bytes = observed.network_tx_bytes;
     assert_eq!(
-        preserved_after_degraded_worker_pass,
-        Some(local_quarantine_id.to_string())
+        preserved_after_degraded_worker_pass["quarantine_recovery"],
+        payload["quarantine_recovery"]
     );
     assert_eq!(updated_network_tx_bytes, Some(8_675_309));
 
@@ -1316,18 +1257,10 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state]).await?;
     tx.commit().await?;
-    let cleared: bool = sqlx::query_scalar(
-        "SELECT observed_payload ? 'quarantine_recovery'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let cleared = desired_state_payload(&db.pool, node_id, sandbox_id)
+        .await?
+        .get("quarantine_recovery")
+        .is_some();
     assert!(!cleared);
     Ok(())
 }
@@ -1368,21 +1301,16 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     publish_sandbox_states(&mut tx, publishing_node_id, &[state]).await?;
     tx.commit().await?;
 
-    let observed_local_quarantine_id: Option<String> = sqlx::query_scalar(
-        "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(publishing_node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let observed = desired_state_payload(&db.pool, publishing_node_id, sandbox_id).await?;
     assert_eq!(
-        observed_local_quarantine_id,
-        Some(local_quarantine_id.to_string())
+        observed["quarantine_recovery"],
+        serde_json::json!({
+            "schema_version": 1,
+            "local_quarantine_id": local_quarantine_id,
+            "observed_owner": "legacy_recovery",
+            "attempt_count": 0,
+            "next_attempt_at": null,
+        })
     );
 
     let canonical_node_id = observed_states::get_with_node(&db.pool, sandbox_id)
@@ -1399,18 +1327,7 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     .await?;
     tx.commit().await?;
 
-    let payload: serde_json::Value = sqlx::query_scalar(
-        "SELECT observed_payload
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(publishing_node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let payload = desired_state_payload(&db.pool, publishing_node_id, sandbox_id).await?;
     assert!(
         !payload
             .as_object()
@@ -1447,22 +1364,16 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
 
-    let observed_local_quarantine_id: Option<String> = sqlx::query_scalar(
-        "SELECT observed_payload #>> '{quarantine_recovery,local_quarantine_id}'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_optional(&db.pool)
-    .await?
-    .flatten();
+    let observed = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
     assert_eq!(
-        observed_local_quarantine_id,
-        Some(local_quarantine_id.to_string())
+        observed["quarantine_recovery"],
+        serde_json::json!({
+            "schema_version": 1,
+            "local_quarantine_id": local_quarantine_id,
+            "observed_owner": "legacy_recovery",
+            "attempt_count": 0,
+            "next_attempt_at": null,
+        })
     );
 
     state.quarantine_recovery = None;
@@ -1470,19 +1381,19 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
     publish_sandbox_states(&mut tx, node_id, &[state]).await?;
     tx.commit().await?;
 
-    let recovery_key_present: Option<bool> = sqlx::query_scalar(
-        "SELECT observed_payload ? 'quarantine_recovery'
-           FROM node_facet_observed_status
-          WHERE node_id = $1
-            AND facet = $2
-            AND element = $3",
+    let recovery_key_present = facet_status(
+        &db.pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
     )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_optional(&db.pool)
-    .await?;
-    assert_eq!(recovery_key_present, Some(false));
+    .await?
+    .map(|status| {
+        status
+            .observed_payload
+            .map(|payload| payload.get("quarantine_recovery").is_some())
+    });
+    assert_eq!(recovery_key_present, Some(Some(false)));
     Ok(())
 }
 
@@ -2441,19 +2352,8 @@ async fn publishing_local_suspend_handoff_records_only_kubernetes_rows() -> Test
     tx.commit().await?;
 
     for (sandbox_id, recorded) in sandboxes {
-        let handoff: bool = sqlx::query_scalar(sql!(
-            "SELECT EXISTS (
-                 SELECT 1 FROM node_facet_observed_status
-                  WHERE node_id = $1 AND facet = $2 AND element = $3
-                    AND observed_payload ? $4
-             )"
-        ))
-        .bind(node_id)
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string())
-        .bind(SANDBOX_LOCAL_SUSPEND_KEY)
-        .fetch_one(&db.pool)
-        .await?;
+        let handoff =
+            desired_state_has(&db.pool, node_id, sandbox_id, SANDBOX_LOCAL_SUSPEND_KEY).await?;
         assert_eq!(handoff, recorded, "sandbox {sandbox_id}");
     }
     Ok(())
@@ -2486,19 +2386,8 @@ async fn publishing_local_suspend_handoff_clears_once_node_reports_running() -> 
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         publish_sandbox_states(&mut tx, node_id, &[published]).await?;
         tx.commit().await?;
-        let handoff: bool = sqlx::query_scalar(sql!(
-            "SELECT EXISTS (
-                 SELECT 1 FROM node_facet_observed_status
-                  WHERE node_id = $1 AND facet = $2 AND element = $3
-                    AND observed_payload ? $4
-             )"
-        ))
-        .bind(node_id)
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string())
-        .bind(SANDBOX_LOCAL_SUSPEND_KEY)
-        .fetch_one(&db.pool)
-        .await?;
+        let handoff =
+            desired_state_has(&db.pool, node_id, sandbox_id, SANDBOX_LOCAL_SUSPEND_KEY).await?;
         handoffs.push(handoff);
     }
     assert_eq!(handoffs, [true, false]);

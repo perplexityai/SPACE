@@ -12783,11 +12783,16 @@ mod kubernetes_tests {
         assert_eq!(after.route_activation_id, execution.route_activation_id);
         assert_eq!(after.pod_uid, execution.pod_uid);
         assert_eq!(after.pod_ip, execution.pod_ip);
-        let payload: serde_json::Value = sqlx::query_scalar(sql!(
-            "SELECT observed_payload FROM node_facet_observed_status WHERE node_id = $1 AND facet = $2 AND element = $3"
-        ))
-        .bind(node_id).bind(pplx_space_state_reconciliation::FACET_SANDBOX_DESIRED_STATE)
-        .bind(sandbox_id.to_string()).fetch_one(&db.pool).await?;
+        let payload = pplx_space_sandbox_teardown::test_support::facet_status(
+            &db.pool,
+            node_id,
+            pplx_space_state_reconciliation::FACET_SANDBOX_DESIRED_STATE,
+            &sandbox_id.to_string(),
+        )
+        .await?
+        .ok_or("no desired-state observation")?
+        .observed_payload
+        .ok_or("NULL desired-state payload")?;
         assert_eq!(
             payload.get("preserve"),
             Some(&serde_json::Value::Bool(true))

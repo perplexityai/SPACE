@@ -69,18 +69,12 @@ async fn unobserved_apply_failed(
     node_id: NodeId,
     element: &str,
 ) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM node_facet_conditions
-             WHERE node_id = $1 AND facet = $2 AND element = $3
-               AND condition_type = 'ApplyFailed'
-         )"
-    ))
-    .bind(node_id)
-    .bind(FACET)
-    .bind(element)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_teardown::test_support::facet_conditions(pool, node_id, FACET, element)
+            .await?
+            .iter()
+            .any(|condition| condition.condition_type == "ApplyFailed"),
+    )
 }
 
 /// A node claims its refs, reports one applied and one failed, reports two

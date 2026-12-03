@@ -17,6 +17,17 @@ postgres = [
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes `test_support::facet_status` and `test_support::facet_conditions`,
+# reads of one node's `node_facet_observed_status` row for a facet/element
+# pair and of that pair's `node_facet_conditions` rows, to other crates' test
+# suites as a dev-dependency feature: the api's Kubernetes suspend-evidence
+# test, the cluster controller's observed-projection GC tests, and the
+# internal api's publication and reconcile-completion tests. This crate's
+# unit tests get them under `cfg(test)`.
+test-support = []
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
