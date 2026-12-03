@@ -29,8 +29,8 @@ use super::{
     project_disk_metadata,
 };
 
-const BUCKET: &str = "test-bucket";
-const PARENT: &str = "suspend_snapshots/00";
+pub(super) const BUCKET: &str = "test-bucket";
+pub(super) const PARENT: &str = "suspend_snapshots/00";
 
 fn candidate_at(storage_connection_string: String) -> MemoryDropCandidate {
     MemoryDropCandidate {
@@ -217,8 +217,9 @@ fn a_full_rootfs_artifact_projects_to_the_rootfs_object() {
 fn an_artifact_the_projection_cant_vouch_for_is_refused() {
     let sandbox_id = SandboxId::new();
     let candidate = candidate_under(sandbox_id, PARENT);
-    let edits: [(&str, Value); 8] = [
-        ("version", json!(1)),
+    let edits: [(&str, Value); 9] = [
+        ("version", json!(0)),
+        ("version", json!(3)),
         ("sandbox_id", json!(SandboxId::new().to_string())),
         ("encrypted", json!(true)),
         ("artifact_kind", json!("disk")),
@@ -235,6 +236,15 @@ fn an_artifact_the_projection_cant_vouch_for_is_refused() {
             "{field} should refuse"
         );
     }
+    // Un-normalized v1 metadata lacks `execution` and is refused; v1 metadata
+    // normalized on upload carries `execution` and projects to v2.
+    let mut v1 = full_metadata(sandbox_id, &candidate);
+    v1["version"] = json!(1);
+    let (projected_v1, _, _) = project(&v1, sandbox_id, &candidate).expect("normalized v1");
+    assert_eq!(projected_v1["version"], 2);
+    v1.as_object_mut().expect("object").remove("execution");
+    project(&v1, sandbox_id, &candidate).unwrap_err();
+
     project_disk_metadata(b"not json", sandbox_id, &candidate, LocalArtifactId::new())
         .expect_err("not JSON should refuse");
 }
@@ -243,28 +253,28 @@ fn an_artifact_the_projection_cant_vouch_for_is_refused() {
 /// metadata write lands, standing in for whatever happens to the row while
 /// the copy runs.
 #[derive(Default)]
-struct MapObjects {
-    objects: Mutex<HashMap<String, Vec<u8>>>,
+pub(super) struct MapObjects {
+    pub(super) objects: Mutex<HashMap<String, Vec<u8>>>,
     /// How many object copies the drops made.
-    copies: AtomicUsize,
+    pub(super) copies: AtomicUsize,
     /// How many object-store calls of any kind the drops made.
-    calls: AtomicUsize,
-    on_write: Option<Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
+    pub(super) calls: AtomicUsize,
+    pub(super) on_write: Option<Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
 }
 
 impl MapObjects {
-    fn path(prefix: &StorageUri, file: SnapshotFile) -> String {
+    pub(super) fn path(prefix: &StorageUri, file: SnapshotFile) -> String {
         format!("{}/{}", prefix.bucket, object_key(prefix, file))
     }
 
-    fn put(&self, prefix: &StorageUri, file: SnapshotFile, body: Vec<u8>) {
+    pub(super) fn put(&self, prefix: &StorageUri, file: SnapshotFile, body: Vec<u8>) {
         self.objects
             .lock()
             .expect("objects")
             .insert(Self::path(prefix, file), body);
     }
 
-    fn get(&self, prefix: &StorageUri, file: SnapshotFile) -> Option<Vec<u8>> {
+    pub(super) fn get(&self, prefix: &StorageUri, file: SnapshotFile) -> Option<Vec<u8>> {
         self.objects
             .lock()
             .expect("objects")
@@ -339,14 +349,14 @@ impl MemoryDropObjects for MapObjects {
 
 /// An eligible row: a Kubernetes sandbox suspended off a node that's gone,
 /// pinned to a full suspend artifact whose objects are in the map.
-struct Fixture {
-    sandbox_id: SandboxId,
-    artifact_id: LocalArtifactId,
-    snapshot_id: SnapshotId,
+pub(super) struct Fixture {
+    pub(super) sandbox_id: SandboxId,
+    pub(super) artifact_id: LocalArtifactId,
+    pub(super) snapshot_id: SnapshotId,
 }
 
 impl Fixture {
-    async fn insert(pool: &PgPool, objects: &MapObjects) -> TestResult<Self> {
+    pub(super) async fn insert(pool: &PgPool, objects: &MapObjects) -> TestResult<Self> {
         let sandbox_id = SandboxId::new();
         let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
         // Its last run's node, `worker-gone`, has no `node_k8s` mapping: gone.
@@ -384,7 +394,7 @@ impl Fixture {
 
     /// Point the full snapshot's location at `endpoint`. The objects stay
     /// where they are: the fake store keys them by bucket and key alone.
-    async fn set_endpoint(&self, pool: &PgPool, endpoint: &str) -> TestResult {
+    pub(super) async fn set_endpoint(&self, pool: &PgPool, endpoint: &str) -> TestResult {
         sqlx::query(sql!(
             "UPDATE snapshot_storage_locations SET storage_connection_string = $2
               WHERE snapshot_id = $1"
@@ -399,11 +409,14 @@ impl Fixture {
         Ok(())
     }
 
-    fn source(&self) -> StorageUri {
+    pub(super) fn source(&self) -> StorageUri {
         StorageUri::parse(&storage_uri(self.sandbox_id, self.snapshot_id)).expect("uri")
     }
 
-    async fn lifecycle(&self, pool: &PgPool) -> TestResult<(String, LocalArtifactId, String)> {
+    pub(super) async fn lifecycle(
+        &self,
+        pool: &PgPool,
+    ) -> TestResult<(String, LocalArtifactId, String)> {
         Ok(sqlx::query_as(sql!(
             "SELECT lifecycle, current_local_artifact_id, current_local_artifact_kind
                FROM sandboxes WHERE id = $1"
@@ -413,7 +426,7 @@ impl Fixture {
         .await?)
     }
 
-    async fn lifecycle_changed_at(&self, pool: &PgPool) -> TestResult<OffsetDateTime> {
+    pub(super) async fn lifecycle_changed_at(&self, pool: &PgPool) -> TestResult<OffsetDateTime> {
         Ok(sqlx::query_scalar(sql!(
             "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1"
         ))
@@ -422,14 +435,18 @@ impl Fixture {
         .await?)
     }
 
-    /// The owning snapshot id (`None` for an orphan) of each location of this
-    /// sandbox's snapshots and of orphans named after it, by connection
-    /// string.
-    async fn locations(&self, pool: &PgPool) -> TestResult<HashMap<String, Option<SnapshotId>>> {
+    /// The owning snapshot id (`None` for an orphan) of each owned or orphaned
+    /// location of this sandbox's snapshots, by connection string. Unowned,
+    /// un-orphaned staged prefixes aren't included.
+    pub(super) async fn locations(
+        &self,
+        pool: &PgPool,
+    ) -> TestResult<HashMap<String, Option<SnapshotId>>> {
         let rows: Vec<(String, Option<SnapshotId>)> = sqlx::query_as(sql!(
             "SELECT storage_connection_string, snapshot_id
                FROM snapshot_storage_locations
-              WHERE storage_connection_string LIKE '%' || $1::TEXT || '%'"
+              WHERE storage_connection_string LIKE '%' || $1::TEXT || '%'
+                AND (snapshot_id IS NOT NULL OR orphaned_at IS NOT NULL)"
         ))
         .bind(self.sandbox_id.to_string())
         .fetch_all(pool)
@@ -483,7 +500,7 @@ async fn insert_full_snapshot_in(
     Ok(snapshot_id)
 }
 
-fn storage_uri(sandbox_id: SandboxId, snapshot_id: SnapshotId) -> String {
+pub(super) fn storage_uri(sandbox_id: SandboxId, snapshot_id: SnapshotId) -> String {
     format!("s3://{BUCKET}/{PARENT}/{sandbox_id}/{snapshot_id}?region=us-east-1")
 }
 
@@ -998,12 +1015,19 @@ async fn the_commit_refuses_a_copied_prefix_handed_to_the_sweeper() -> TestResul
         panic!("the row seals");
     };
     let plan = CopyPlan::new(fixture.sandbox_id, &candidate).expect("plan");
+    let stage = pplx_space_snapshot_store::orphan_locations::stage_unowned_location(
+        &db.pool,
+        plan.disk_snapshot_id,
+        &plan.dest,
+        candidate.org_id,
+    )
+    .await?
+    .expect("staged");
     assert!(
-        pplx_space_snapshot_store::orphan_locations::orphan_unowned_location(
+        pplx_space_snapshot_store::orphan_locations::orphan_staged_unowned_location(
             &db.pool,
             plan.disk_snapshot_id,
-            &plan.dest,
-            candidate.org_id,
+            stage,
         )
         .await?
     );
@@ -1016,7 +1040,8 @@ async fn the_commit_refuses_a_copied_prefix_handed_to_the_sweeper() -> TestResul
             &candidate,
             &plan,
             CommitDisk::Copied {
-                rootfs_size: Some(4)
+                rootfs_size: Some(4),
+                stage,
             }
         )
         .await?,
@@ -1368,8 +1393,9 @@ async fn a_drop_that_lost_its_seal_on_the_same_pin_keeps_its_prefix() -> TestRes
     })
     .await?;
 
-    // A retry derives the same prefix, so it stays unregistered.
-    assert_eq!(disk, None);
+    // A retry derives the same prefix, so the staged row stays unowned and
+    // un-orphaned (`snapshot_id = NULL, orphaned_at = NULL`).
+    assert_eq!(disk, Some((None, false)));
     assert_eq!(
         MemoryDrop::eligibility(&Db::from(db.pool.clone()), fixture.sandbox_id).await?,
         None
@@ -1759,13 +1785,69 @@ async fn a_copy_whose_seal_was_taken_stops_at_the_next_renewal() -> TestResult {
         (lifecycle.as_str(), pin, kind.as_str()),
         ("suspended", fixture.artifact_id, "full")
     );
-    // Still on the same pin, so the prefix stays for a retry.
-    assert_eq!(fixture.locations(&db.pool).await?.get(dest.as_wire()), None);
+    // Still on the same pin, so the staged row stays present, unowned and
+    // non-orphaned (`snapshot_id = NULL, orphaned_at = NULL`) for a retry.
+    let staged: Option<(Option<SnapshotId>, bool)> = sqlx::query_as(sql!(
+        "SELECT snapshot_id, orphaned_at IS NOT NULL
+           FROM snapshot_storage_locations
+          WHERE storage_connection_string = $1"
+    ))
+    .bind(dest.as_wire())
+    .fetch_optional(&db.pool)
+    .await?;
+    assert_eq!(staged, Some((None, false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_whose_staged_location_was_orphaned_stops_and_lifts_its_seal() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let slot: Arc<Mutex<Option<SandboxId>>> = Arc::default();
+    // Staged location is marked orphaned mid-copy while this drop still holds
+    // its seal: renewal extends the seal first, then `refresh_staged_on_renew`
+    // sees the stage gone and aborts, so `copy_disk` must lift its own seal.
+    let objects = slow_objects(db.pool.clone(), slot.clone(), |pool, sandbox_id| {
+        async move {
+            sqlx::query(sql!(
+                "UPDATE snapshot_storage_locations
+                    SET orphaned_at = NOW()
+                  WHERE snapshot_id IS NULL
+                    AND storage_connection_string LIKE '%' || $1::TEXT || '%'"
+            ))
+            .bind(sandbox_id.to_string())
+            .execute(&pool)
+            .await
+            .expect("orphan staged location");
+        }
+        .boxed()
+    });
+    let fixture = Fixture::insert(&db.pool, &objects).await?;
+    *slot.lock().expect("slot") = Some(fixture.sandbox_id);
+
+    let drop = MemoryDrop::new(objects.clone()).with_seal_timing(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(50),
+    );
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        drop.drop_memory(&Db::from(db.pool.clone()), fixture.sandbox_id),
+    )
+    .await
+    .expect("a renewal cancels the copy")
+    .expect_err("staged location was lost");
+
+    assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !memory_drop::sealed(&db.pool, fixture.sandbox_id).await?,
+        "lost stage lifts the freshly renewed seal"
+    );
     Ok(())
 }
 
 /// A queued fork whose source is `sandbox_id`.
-async fn queue_fork(pool: &PgPool, sandbox_id: SandboxId) {
+pub(super) async fn queue_fork(pool: &PgPool, sandbox_id: SandboxId) {
     sqlx::query(sql!(
         "INSERT INTO public_operations
              (operation_id, org_id, kind, target_type, target_id, state)

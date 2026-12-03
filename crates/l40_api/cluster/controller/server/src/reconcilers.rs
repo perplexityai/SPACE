@@ -578,8 +578,10 @@ pub async fn run_reconcilers(
         // The sweeper's candidate scan joins the credential-fenced
         // snapshot_storage_location_encrypted_fields sidecar, so its store
         // runs on the credentials lane rather than the rollout-default pool.
-        let sink =
-            snapshot_storage_sweeper::SnapshotStorageDbStore::new(credentials_pool.pool().clone());
+        let sink = snapshot_storage_sweeper::SnapshotStorageDbStore::with_scoped_bucket(
+            credentials_pool.pool().clone(),
+            sweeper_config.scoped_bucket.clone(),
+        );
         handles.push(tokio::spawn(snapshot_storage_sweeper::run(
             sweeper_config,
             sink,

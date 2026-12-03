@@ -31,6 +31,9 @@
 //! - `t14_rate_limited_rows_visited_on_next_tick_not_after_wrap`
 //! - `t15_concurrency_bounds_parallel_deletes`
 //! - `t16_short_rate_limited_page_advances_cursor`
+//!
+//! ## D — `SnapshotStorageDbStore`
+//! - `d1_db_store_expires_abandoned_staged_locations_only_in_scoped_bucket_on_wrap`
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -793,4 +796,71 @@ async fn t16_short_rate_limited_page_advances_cursor() {
         "short pages with rate-limited rows must resume after the selected prefix"
     );
     assert_eq!(sink.delete_calls(), vec![orphan]);
+}
+
+#[tokio::test]
+async fn d1_db_store_expires_abandoned_staged_locations_only_in_scoped_bucket_on_wrap()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_accounts::OrgId;
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
+    use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_snapshot_store::orphan_locations::stage_unowned_location;
+    use pplx_space_sql_locator::sql;
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    const BUCKET: &str = "test-snapshots";
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let stale_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let fresh_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let other_bucket_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let stale_uri =
+        ExactStorageUri::parse(&format!("s3://{BUCKET}/staged/{stale_id}?region=us-east-1"))
+            .unwrap();
+    let fresh_uri =
+        ExactStorageUri::parse(&format!("s3://{BUCKET}/staged/{fresh_id}?region=us-east-1"))
+            .unwrap();
+    let other_uri = ExactStorageUri::parse(&format!(
+        "s3://other-bucket/staged/{other_bucket_id}?region=us-east-1"
+    ))
+    .unwrap();
+
+    for (id, uri) in [
+        (stale_id, &stale_uri),
+        (fresh_id, &fresh_uri),
+        (other_bucket_id, &other_uri),
+    ] {
+        assert!(
+            stage_unowned_location(&db.pool, id, uri, org_id)
+                .await?
+                .is_some()
+        );
+    }
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET created_at = NOW() - INTERVAL '2 hours'
+          WHERE id = ANY($1)"
+    ))
+    .bind(vec![stale_id.as_uuid(), other_bucket_id.as_uuid()])
+    .execute(&db.pool)
+    .await?;
+
+    let store =
+        SnapshotStorageDbStore::with_scoped_bucket(db.pool.clone(), Some(BUCKET.to_string()));
+    // Mid-sweep pages (`after.is_some()`) don't re-run expiry.
+    let mid_page = store.list_candidates(10, Some(Uuid::nil()), None).await?;
+    assert!(!mid_page.iter().any(|row| row.id == stale_id.as_uuid()));
+
+    // Wrap (`after = None`) expires the stale row in BUCKET alone.
+    let candidates = store.list_candidates(10, None, None).await?;
+    assert!(candidates.iter().any(|row| row.id == stale_id.as_uuid()));
+    assert!(!candidates.iter().any(|row| row.id == fresh_id.as_uuid()));
+    assert!(
+        !candidates
+            .iter()
+            .any(|row| row.id == other_bucket_id.as_uuid())
+    );
+    Ok(())
 }
