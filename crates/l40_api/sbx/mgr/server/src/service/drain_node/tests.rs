@@ -1881,7 +1881,9 @@ async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
     let service = SandboxManagerService::for_test(conn);
     let first = service.begin_drain(7, HOLD).unwrap();
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     let mut entries: Vec<_> = report
         .pending
         .iter()
@@ -1898,19 +1900,23 @@ async fn a_pending_entry_says_whether_it_is_a_warm_pool_member() {
 #[tokio::test]
 async fn an_empty_sealed_node_is_finished_unless_a_scan_failed() {
     let (service, first) = sealed_service(7);
-    let done = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let done = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(finished(&done), "{done:?}");
     assert_eq!(service.activation_seal.status().sealed_generation, Some(7));
 
-    let blocked = service.finish_drain(
-        7,
-        &first,
-        DrainScans {
-            blocked: vec!["can't scan the cache".into()],
-            ..DrainScans::default()
-        },
-        work_of(&service),
-    );
+    let blocked = service
+        .finish_drain(
+            7,
+            &first,
+            DrainScans {
+                blocked: vec!["can't scan the cache".into()],
+                ..DrainScans::default()
+            },
+            work_of(&service),
+        )
+        .await;
     assert!(!finished(&blocked));
     assert_eq!(
         blocked.blocked,
@@ -1932,7 +1938,9 @@ async fn an_activation_in_flight_before_the_seal_is_pending() {
         .unwrap();
     service.begin_drain(7, EVACUATE).unwrap();
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report));
     assert_eq!(
         kinds(&report.pending),
@@ -1941,12 +1949,11 @@ async fn an_activation_in_flight_before_the_seal_is_pending() {
 
     drop(token);
     let first = service.activation_seal.status();
-    assert!(finished(&service.finish_drain(
-        7,
-        &first,
-        DrainScans::default(),
-        work_of(&service)
-    )));
+    assert!(finished(
+        &service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await
+    ));
 }
 
 /// A seal that didn't hold under the call's generation from the walk's first
@@ -1957,16 +1964,17 @@ async fn an_activation_in_flight_before_the_seal_is_pending() {
 async fn a_seal_that_did_not_hold_for_the_whole_call_blocks() {
     let (service, first) = sealed_service(7);
     service.activation_seal.unseal(&service.db, 7).unwrap();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(report.blocked.len(), 1, "{report:?}");
     let first = service.activation_seal.status();
-    assert!(!finished(&service.finish_drain(
-        7,
-        &first,
-        DrainScans::default(),
-        work_of(&service)
-    )));
+    assert!(!finished(
+        &service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await
+    ));
 }
 
 /// Every condition under which the node isn't finished is an entry of the
@@ -1979,17 +1987,19 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
     let conn = crate::db::test_conn();
     let started = started_sandbox(&conn);
     let (service, sealed) = sealed_service_with(conn, 7);
-    let report = |first: &ActivationSealStatus, scans: DrainScans| {
-        service.finish_drain(7, first, scans, work_of(&service))
+    let report = async |first: &ActivationSealStatus, scans: DrainScans| {
+        service
+            .finish_drain(7, first, scans, work_of(&service))
+            .await
     };
     // A started VM, held: pending, and running.
     service.drain_actions.stop_evacuating();
-    let held = report(&sealed, DrainScans::default());
+    let held = report(&sealed, DrainScans::default()).await;
     assert_eq!(kinds(&held.pending), [kind(&started, WireWait::Hold, true)]);
     assert!(held.blocked.is_empty());
     // The sandbox is deleted: Delete admission, then its completion.
     delete_sandbox(&service.db.lock().unwrap(), &started);
-    assert!(finished(&report(&sealed, DrainScans::default())));
+    assert!(finished(&report(&sealed, DrainScans::default()).await));
 
     // An activation in flight at the first read.
     let refused = service
@@ -2000,7 +2010,12 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
         in_flight: vec!["sbx-a".into()],
         ..sealed.clone()
     };
-    assert!(!report(&in_flight, DrainScans::default()).pending.is_empty());
+    assert!(
+        !report(&in_flight, DrainScans::default())
+            .await
+            .pending
+            .is_empty()
+    );
 
     // A scan outside the rows that failed.
     let scanned = report(
@@ -2009,7 +2024,8 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
             blocked: vec!["orphan inventory failed".into()],
             ..DrainScans::default()
         },
-    );
+    )
+    .await;
     assert!(!scanned.blocked.is_empty());
 
     // An artifact without a durable copy.
@@ -2021,7 +2037,12 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
         "/tmp/a",
         false,
     );
-    assert!(!report(&sealed, DrainScans::default()).blocked.is_empty());
+    assert!(
+        !report(&sealed, DrainScans::default())
+            .await
+            .blocked
+            .is_empty()
+    );
     assert_eq!(
         crate::db::local_artifact_leases::delete_orphan_artifact_row(
             &service.db.lock().unwrap(),
@@ -2038,7 +2059,12 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
         .unwrap()
         .execute_batch("ALTER TABLE sandboxes RENAME TO sandboxes_hidden")
         .unwrap();
-    assert!(!report(&sealed, DrainScans::default()).blocked.is_empty());
+    assert!(
+        !report(&sealed, DrainScans::default())
+            .await
+            .blocked
+            .is_empty()
+    );
     service
         .db
         .lock()
@@ -2051,9 +2077,14 @@ async fn the_report_has_an_entry_for_every_reason_the_node_isnt_finished() {
         sealed_generation: None,
         ..sealed.clone()
     };
-    assert!(!report(&unsealed, DrainScans::default()).blocked.is_empty());
+    assert!(
+        !report(&unsealed, DrainScans::default())
+            .await
+            .blocked
+            .is_empty()
+    );
 
-    assert!(finished(&report(&sealed, DrainScans::default())));
+    assert!(finished(&report(&sealed, DrainScans::default()).await));
 }
 
 /// A suspended sandbox whose pinned snapshot is durable is evacuated with
@@ -2069,7 +2100,9 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
     insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, true);
 
     let (service, first) = sealed_service_with(conn, 7);
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     let expected = [DrainEvacuated {
         sandbox_id: "sbx-a".into(),
         artifact_kind: crate::proto::ArtifactKind::Full as i32,
@@ -2081,21 +2114,23 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
     // node-manager knows only its slots, so it names the suspended row's
     // cache directory a candidate; the row accounts for it. A directory with
     // no row blocks.
-    let report = service.finish_drain(
-        7,
-        &first,
-        DrainScans {
-            orphan_dirs: vec![
-                ("sbx-a".into(), "orphan cache directory /cache/sbx-a".into()),
-                (
-                    "sbx-gone".into(),
-                    "orphan cache directory /cache/sbx-gone".into(),
-                ),
-            ],
-            ..DrainScans::default()
-        },
-        work_of(&service),
-    );
+    let report = service
+        .finish_drain(
+            7,
+            &first,
+            DrainScans {
+                orphan_dirs: vec![
+                    ("sbx-a".into(), "orphan cache directory /cache/sbx-a".into()),
+                    (
+                        "sbx-gone".into(),
+                        "orphan cache directory /cache/sbx-gone".into(),
+                    ),
+                ],
+                ..DrainScans::default()
+            },
+            work_of(&service),
+        )
+        .await;
     assert!(!finished(&report));
     assert_eq!(
         report.blocked,
@@ -2112,7 +2147,9 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
         Some(7),
         "the seal survives the restart"
     );
-    let report = restarted.finish_drain(7, &first, DrainScans::default(), work_of(&restarted));
+    let report = restarted
+        .finish_drain(7, &first, DrainScans::default(), work_of(&restarted))
+        .await;
     assert_eq!(report.evacuated, expected);
 }
 
@@ -2158,7 +2195,9 @@ async fn a_stopped_sandbox_is_pending_from_its_row_whatever_it_pins() {
         }
     }
     let (service, first) = sealed_service_with(conn, 7);
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(report.evacuated.is_empty(), "{report:?}");
     assert!(report.blocked.is_empty(), "{report:?}");
     let mut pending: Vec<_> = report
@@ -2231,6 +2270,7 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
     assert_eq!(
         service
             .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await
             .evacuated,
         evacuated
     );
@@ -2239,7 +2279,9 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
             .write_gate
             .lock_for_read(id, crate::service::write_gate::Reader::Test)
             .await;
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert_eq!(
             kinds(&report.pending),
             [kind(id, WireWait::External, false)],
@@ -2256,7 +2298,9 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
         }
         drop(writer);
     }
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(finished(&report), "{report:?}");
     assert_eq!(report.evacuated, evacuated);
 }
@@ -2274,7 +2318,9 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let read = |service: &SandboxManagerService| service.read_plan_reads().unwrap();
     let unchanged = read(&service);
     let mut kept = plan(&unchanged.rows, &unchanged.inputs);
-    service.confirm_finished_rows(&mut kept, &unchanged.rows, &unchanged.inputs);
+    service
+        .confirm_finished_rows(&mut kept, &unchanged.rows, &unchanged.inputs)
+        .await;
     assert!(kept.pending.is_empty(), "{kept:?}");
     assert_eq!(kept.evacuated.len(), 1, "{kept:?}");
 
@@ -2287,7 +2333,9 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
         insert_named_artifact(&db, "sbx-a", &late, "late-a", "/tmp/a-late", false);
         insert_named_artifact(&db, "sbx-f", NAMED_ARTIFACT, "late", "/tmp/f", false);
     }
-    service.confirm_finished_rows(&mut demoted, &stale.rows, &stale.inputs);
+    service
+        .confirm_finished_rows(&mut demoted, &stale.rows, &stale.inputs)
+        .await;
     let mut pending: Vec<_> = demoted
         .pending
         .iter()
@@ -2364,7 +2412,9 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     );
     let (service, first) = sealed_service_with(conn, 7);
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(
         kinds(&report.pending),
@@ -2375,7 +2425,9 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     crate::db::mark_local_artifact_backup_completed(&service.db.lock().unwrap(), NAMED_ARTIFACT)
         .unwrap();
     service.drain_actions.wait_idle().await;
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(finished(&report), "{report:?}");
 }
 
@@ -3005,7 +3057,9 @@ async fn a_hold_keeps_a_running_sandbox_running_while_a_paused_one_is_suspended(
     let (service, started, paused) = holding_node();
     let wake = service.auto_lifecycle.wake_lock(&paused).lock_owned().await;
     let first = service.begin_drain(7, HOLD).unwrap();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(
         running_kinds(&service),
         BTreeMap::from([(paused.clone(), DrainAction::Suspend)]),
@@ -3068,7 +3122,9 @@ async fn an_evacuating_call_suspends_running_sandboxes_in_that_call() {
         .lock_owned()
         .await;
     let first = service.begin_drain(7, EVACUATE).unwrap();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(
         running_kinds(&service).get(&started),
         Some(&DrainAction::Suspend),
@@ -3115,7 +3171,9 @@ async fn an_evacuating_drain_stays_evacuating_whatever_a_later_call_under_its_ge
     service.begin_drain(7, EVACUATE).unwrap();
     let first = service.begin_drain(7, HOLD).unwrap();
     assert!(service.drain_actions.evacuating(7));
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(
         running_kinds(&service).get(&started),
         Some(&DrainAction::Suspend),
@@ -3154,7 +3212,9 @@ async fn a_restart_while_evacuating_holds_until_the_next_call() {
         "the seal survives the restart"
     );
     assert!(!after.drain_actions.evacuating(7), "its evacuating doesn't");
-    let report = after.finish_drain(7, &first, DrainScans::default(), work_of(&after));
+    let report = after
+        .finish_drain(7, &first, DrainScans::default(), work_of(&after))
+        .await;
     assert!(after.drain_actions.running().is_empty(), "{report:?}");
     assert_eq!(
         kinds(&report.pending),
@@ -3163,7 +3223,9 @@ async fn a_restart_while_evacuating_holds_until_the_next_call() {
 
     let wake = after.auto_lifecycle.wake_lock(&started).lock_owned().await;
     let first = after.begin_drain(7, EVACUATE).unwrap();
-    after.finish_drain(7, &first, DrainScans::default(), work_of(&after));
+    after
+        .finish_drain(7, &first, DrainScans::default(), work_of(&after))
+        .await;
     assert_eq!(
         running_kinds(&after).get(&started),
         Some(&DrainAction::Suspend)
@@ -3190,7 +3252,9 @@ async fn a_cancel_ends_the_evacuating_and_a_later_generation_holds() {
         .wake_lock(&started)
         .lock_owned()
         .await;
-    let report = service.finish_drain(9, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(9, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(
         !service.drain_actions.running().contains_key(&started),
         "{report:?}"
@@ -3254,7 +3318,9 @@ async fn a_drain_action_runs_as_a_state_writer() {
     // The suspend waits on the wake lock this test holds.
     let wake_lock = service.auto_lifecycle.wake_lock(&id);
     let held = wake_lock.lock_owned().await;
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(report.pending.len(), 1, "{report:?}");
     assert!(
         service
@@ -3285,7 +3351,9 @@ async fn a_suspend_while_holding_still_suspends_a_paused_row() {
         crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
         let service = service_with_node_manager(conn, &node_manager);
         let first = service.begin_drain(7, evacuate).unwrap();
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert_eq!(
             kinds(&report.pending),
             [kind(&id, WireWait::Moving, false)],
@@ -3321,7 +3389,9 @@ async fn a_queued_suspend_while_holding_leaves_a_sandbox_a_resume_started() {
         // The resume in flight holds the wake lock while the drain plans.
         let wake_lock = service.auto_lifecycle.wake_lock(&id);
         let resume = wake_lock.lock_owned().await;
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert_eq!(
             running_kinds(&service).get(&id),
             Some(&DrainAction::Suspend),
@@ -3353,7 +3423,9 @@ async fn a_queued_suspend_while_holding_leaves_a_sandbox_a_resume_started() {
                 service.lookup_sandbox(&id).unwrap().state,
                 SandboxStatus::from(SandboxState::Started)
             );
-            let next = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+            let next = service
+                .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+                .await;
             assert_eq!(kinds(&next.pending), [kind(&id, WireWait::Hold, true)]);
             assert!(service.drain_actions.running().is_empty());
         } else {
@@ -3405,7 +3477,9 @@ async fn a_drain_suspend_acts_only_on_its_own_resident_under_its_own_seal() {
         SandboxStatus::from(SandboxState::Started)
     );
     let first = service.activation_seal.status();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(kinds(&report.pending), [kind(&id, WireWait::Moving, true)]);
 }
 
@@ -3495,7 +3569,9 @@ async fn a_pending_upload_becomes_an_evacuation() {
     insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
     let (service, first) = sealed_service_with(conn, 7);
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report));
     assert!(report.evacuated.is_empty());
     assert_eq!(
@@ -3508,7 +3584,9 @@ async fn a_pending_upload_becomes_an_evacuation() {
         .local_artifacts()
         .mark_backup_completed(FULL_ARTIFACT.parse().unwrap())
         .unwrap();
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert_eq!(
         report.evacuated,
         [DrainEvacuated {
@@ -3546,12 +3624,16 @@ async fn an_unpinned_suspended_sandbox_keeps_the_drain_from_done() {
     crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Suspended);
     let (service, first) = sealed_service_with(conn, 7);
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert_eq!(kinds(&report.pending), [kind(&id, WireWait::Moving, false)]);
     service.drain_actions.wait_idle().await;
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(!finished(&report), "{report:?}");
     assert!(report.evacuated.is_empty() && report.blocked.is_empty());
     assert_eq!(report.pending.len(), 1, "{report:?}");
@@ -3797,7 +3879,9 @@ async fn a_restart_handoff_starts_no_drain_action() {
         if handing_off {
             service.begin_draining_for_restart();
         }
-        let report = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
         assert_eq!(
             running_kinds(&service).get(&id),
             (!handing_off).then_some(&DrainAction::Suspend),
@@ -3842,7 +3926,9 @@ async fn a_restart_handoff_refuses_a_seal_or_cancel_and_changes_nothing() {
         let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
         if sealed_before {
             let first = service.begin_drain(7, EVACUATE).unwrap();
-            service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+            service
+                .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+                .await;
             assert_eq!(
                 running_kinds(&service).get(&id),
                 Some(&DrainAction::Suspend)
@@ -4003,7 +4089,9 @@ async fn work_that_ends_between_its_read_and_the_rows_still_holds_its_slot() {
     let work = work_of(&service);
     service.drain_actions.finish(7, &suspending, None);
 
-    let report = service.finish_drain(7, &first, DrainScans::default(), work);
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work)
+        .await;
     assert!(service.drain_actions.running().is_empty(), "{report:?}");
     let reasons: BTreeMap<_, _> = report
         .pending
@@ -4593,7 +4681,9 @@ async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) 
         .unwrap();
     service.begin_drain(7, EVACUATE).unwrap();
     let first = service.activation_seal.status();
-    let drain = service.finish_drain(7, &first, scans, work_of(service));
+    let drain = service
+        .finish_drain(7, &first, scans, work_of(service))
+        .await;
     // The work the call started runs only once this test yields, and finds
     // the drain over.
     service.cancel_drain(7).unwrap();
@@ -4761,7 +4851,9 @@ async fn a_preview_reports_when_each_row_entered_its_state() {
 
     service.begin_drain(7, EVACUATE).unwrap();
     let first = service.activation_seal.status();
-    let drain = service.finish_drain(7, &first, DrainScans::default(), work_of(&service));
+    let drain = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+        .await;
     assert!(drain.blocked.is_empty(), "{drain:?}");
     assert_eq!(stamped(drain.pending), expected);
 }
@@ -5626,6 +5718,220 @@ async fn a_read_plan_reads_given_up_stops_at_its_check() {
             _ => 0,
         };
         assert_eq!(asked.get(), k + after, "false at check {k}");
+    }
+}
+
+/// A drain call whose confirm stalls on its read under the artifact locks,
+/// here inside the database's scans, answers `DeadlineExceeded` by its
+/// timeout while the confirm still holds a finished row's lock, and starts
+/// nothing: the upload its plan asks for never runs, nor is it queued. Once
+/// the stall ends the read, given up, drops the lock, and the next call
+/// confirms the finished row and starts the upload.
+///
+/// The service's background loops run on a runtime of their own, so one
+/// that waits for the stalled database, as the watchdog's sweep does, never
+/// stops the runtime that runs the call and its deadline. The stall is the
+/// first statement run on a thread other than the call's and the background
+/// loops': the confirm's blocking thread, whose first statement is its read,
+/// after it has taken the lock; the lookups counted are that thread's too.
+#[tokio::test]
+async fn a_stalled_drain_confirm_answers_by_its_deadline_and_starts_nothing() {
+    use crate::db::fixture::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock, mpsc};
+    struct Stall {
+        stalled: mpsc::Sender<()>,
+        released: mpsc::Receiver<()>,
+    }
+    static STALL: Mutex<Option<Stall>> = Mutex::new(None);
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+    static JOB_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    static CALL_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    const BACKGROUND: &str = "drain-stall-test-background";
+    // The confirm's first statement waits there, holding the database, until
+    // the test releases it. While counting, its upload-job lookups are
+    // counted.
+    fn stall_the_confirm(event: TraceEvent<'_>) {
+        let thread = std::thread::current();
+        if thread.name() == Some(BACKGROUND) || CALL_THREAD.get() == Some(&thread.id()) {
+            return;
+        }
+        if let TraceEvent::Stmt(_, sql) = event
+            && COUNTING.load(Ordering::SeqCst)
+            && sql.contains("FROM jobs")
+        {
+            JOB_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        }
+        let stall = STALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(Stall { stalled, released }) = stall {
+            let _ = stalled.send(());
+            // Bounded, so a confirm that blocks the call fails rather than hangs.
+            let _ = released.recv_timeout(Duration::from_secs(3));
+        }
+    }
+    CALL_THREAD.set(std::thread::current().id()).unwrap();
+    let node_manager = orphan_inventory(Default::default());
+    let mut conn = crate::db::test_conn();
+    // A failed row, finished, and a suspended one whose pinned snapshot has
+    // no durable copy, which the drain uploads.
+    insert_row(
+        &conn,
+        "sbx-f",
+        "uuid9",
+        "u",
+        None,
+        SandboxState::Failed,
+        false,
+    );
+    insert_suspended_row(&conn, "sbx-a", FULL_ARTIFACT, false);
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(stall_the_confirm))
+        .unwrap();
+    let background = BackgroundRuntime::named(BACKGROUND);
+    let mut service = background.build(|| service_with_node_manager(conn, &node_manager));
+    let mut actions = DrainActions::default();
+    actions.call_timeout = Duration::from_secs(1);
+    service.drain_actions = std::sync::Arc::new(actions);
+    let (stalled, stall_seen) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *STALL.lock().unwrap() = Some(Stall { stalled, released });
+    let read_lock = || {
+        service
+            .write_gate
+            .try_lock_for_read("sbx-f", crate::service::write_gate::Reader::Test)
+    };
+    assert!(
+        read_lock().is_some(),
+        "the row's lock is free before the call"
+    );
+
+    let begun = std::time::Instant::now();
+    let error = service
+        .drain_node(drain_request(7, EVACUATE))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
+    assert!(
+        begun.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        begun.elapsed()
+    );
+    // The answer may come just before the stall, once the confirm's read has
+    // passed its last check before the database.
+    stall_seen
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the confirm stalled in its read under the lock within 2 s");
+    assert!(read_lock().is_none(), "the stalled confirm holds its lock");
+    assert!(service.drain_actions.running().is_empty());
+
+    // Given up, the read finishes its scans and stops before it looks up
+    // `sbx-a`'s upload job, which its pinned artifact without a durable copy
+    // would otherwise have it do.
+    COUNTING.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while read_lock().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the lock stayed held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    COUNTING.store(false, Ordering::SeqCst);
+    assert_eq!(
+        JOB_LOOKUPS.load(Ordering::SeqCst),
+        0,
+        "the read given up looked up no upload job"
+    );
+    assert!(service.drain_actions.running().is_empty());
+    assert!(service.drain_actions.failures(7).is_empty());
+    assert!(
+        !service.upload_job_active(FULL_ARTIFACT),
+        "no upload is queued"
+    );
+
+    let report = drained(
+        service
+            .drain_node(drain_request(7, EVACUATE))
+            .await
+            .unwrap(),
+        7,
+    );
+    assert_eq!(
+        kinds(&report.pending),
+        [kind("sbx-a", WireWait::Moving, false)]
+    );
+    assert_eq!(
+        running_kinds(&service).get("sbx-a"),
+        Some(&DrainAction::Upload)
+    );
+    service.drain_actions.wait_idle().await;
+}
+
+/// A drain confirm given up ([`SandboxManagerService::confirm_rows_while`])
+/// asks before each row's lock, inside its read and before each row's
+/// comparison. A false at any check stops it there, confirming nothing, and
+/// drops every lock it took; every later check answers false, though the
+/// predicate answers true again.
+#[tokio::test]
+async fn a_drain_confirm_given_up_stops_at_its_check_and_drops_its_locks() {
+    use std::cell::Cell;
+    const ROWS: usize = 2;
+    let conn = crate::db::test_conn();
+    insert_row(
+        &conn,
+        "sbx-f",
+        "uuid9",
+        "u",
+        None,
+        SandboxState::Failed,
+        false,
+    );
+    insert_row(
+        &conn,
+        "sbx-g",
+        "uuid7",
+        "u",
+        None,
+        SandboxState::Failed,
+        false,
+    );
+    let service = SandboxManagerService::for_test(conn);
+    let reads = service.read_plan_reads().unwrap();
+    let confirm = |wanted: &dyn Fn() -> bool| {
+        service.confirm_rows_while(
+            &reads.rows,
+            &reads.inputs.local_only,
+            &reads.inputs.pending_backups,
+            wanted,
+        )
+    };
+    // The locks, the read's (before the database, each row's reads, the
+    // end), then the comparisons.
+    let checks = ROWS + (1 + ROWS + 1) + ROWS;
+    let asked = Cell::new(0);
+    let confirmed = confirm(&|| {
+        asked.set(asked.get() + 1);
+        true
+    });
+    assert_eq!(confirmed, Some(Vec::new()));
+    assert_eq!(asked.get(), checks);
+    for k in 1..=checks {
+        let asked = Cell::new(0);
+        let given_up = confirm(&|| {
+            asked.set(asked.get() + 1);
+            asked.get() != k
+        });
+        assert_eq!(given_up, None, "false at check {k}");
+        assert_eq!(asked.get(), k, "false at check {k}");
+        for id in ["sbx-f", "sbx-g"] {
+            assert!(
+                service
+                    .write_gate
+                    .try_lock_for_read(id, crate::service::write_gate::Reader::Test)
+                    .is_some(),
+                "false at check {k}: {id}'s lock is free"
+            );
+        }
     }
 }
 
