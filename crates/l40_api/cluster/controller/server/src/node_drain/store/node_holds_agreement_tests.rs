@@ -25,6 +25,7 @@ use pplx_space_sandbox_residency::CENSUS_PLACEMENT_SETTLE;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::node_holds;
 use pplx_space_sandbox_store::test_support::NON_CANONICAL_ROWS;
+use pplx_space_sandbox_test_fixtures::matrix::{self, SettledNodeHoldCell};
 use serde_json::Value;
 
 use super::tests::seed;
@@ -126,27 +127,17 @@ async fn insert_cell(pool: &PgPool, node: NodeId, cell: Cell) -> TestResult<Sand
     let id = SandboxId::new();
     let active = matches!(cell.placement, Placement::Active | Placement::Both);
     let target = matches!(cell.placement, Placement::Target | Placement::Both);
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id,
-             placement_changed_at, lifecycle_changed_at, network_policy_generation
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, 'placed', 'k8s',
-             CASE WHEN $3 THEN $5::UUID END, CASE WHEN $4 THEN $5::UUID END,
-             NOW() - make_interval(secs => $6), NOW() - INTERVAL '1 hour', 1
-         )"
-    ))
-    .bind(id)
-    .bind(cell.lifecycle)
-    .bind(active)
-    .bind(target)
-    .bind(node)
-    .bind((CENSUS_PLACEMENT_SETTLE * 2).as_secs_f64())
-    .execute(pool)
+    matrix::node_hold_cell_settled(
+        pool,
+        SettledNodeHoldCell {
+            id,
+            node,
+            lifecycle: cell.lifecycle,
+            active,
+            target,
+        },
+        CENSUS_PLACEMENT_SETTLE * 2,
+    )
     .await?;
     if cell.reported {
         sqlx::query(sql!(

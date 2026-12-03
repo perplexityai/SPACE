@@ -31,6 +31,7 @@ use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::create;
 use pplx_space_sandbox_teardown::observed_states;
+use pplx_space_sandbox_test_fixtures::{aged, matrix};
 use serde_json::Value;
 
 use crate::node_drain::PHASE_TERMINATING;
@@ -229,14 +230,11 @@ async fn insert_sandbox(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> Test
 /// Backdate `sandbox_id`'s placement past [`CENSUS_PLACEMENT_SETTLE`]: the
 /// time a placement takes to settle, which no writer can stamp in the past.
 async fn settle_placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = NOW() - make_interval(secs => $2)
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind((CENSUS_PLACEMENT_SETTLE * 2).as_secs() as f64)
-    .execute(pool)
+    aged::placement_settled_for(
+        pool,
+        sandbox_id,
+        Duration::from_secs((CENSUS_PLACEMENT_SETTLE * 2).as_secs()),
+    )
     .await?;
     Ok(())
 }
@@ -252,23 +250,13 @@ async fn insert_stored_lifecycle(
     lifecycle: &str,
 ) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, network_policy_generation, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'on_node', 'k8s', $2, 1,
-             NOW() - make_interval(secs => $4)
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(lifecycle)
-    .bind((CENSUS_PLACEMENT_SETTLE * 2).as_secs() as f64)
-    .execute(pool)
+    matrix::kubernetes_row_settled_on_node(
+        pool,
+        sandbox_id,
+        node_id,
+        lifecycle,
+        Duration::from_secs((CENSUS_PLACEMENT_SETTLE * 2).as_secs()),
+    )
     .await?;
     Ok(sandbox_id)
 }

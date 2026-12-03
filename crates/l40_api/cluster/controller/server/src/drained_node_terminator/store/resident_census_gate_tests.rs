@@ -29,6 +29,8 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use pplx_space_sandbox_test_fixtures::aged;
+
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_sandbox_residency::{CENSUS_INVENTORY_MAX_AGE, CENSUS_PLACEMENT_SETTLE};
 use pplx_space_sql_locator::sql;
@@ -252,19 +254,8 @@ async fn insert_started_sandbox_placed(
     }
     if let Some(ago) = placed_ago {
         // Time passes after the placement.
-        let aged = sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET placement_changed_at = NOW() - make_interval(secs => $2)
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(ago.as_secs() as f64)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if aged != 1 {
-            return Err(format!("the sandbox {sandbox_id} row is gone").into());
-        }
+        // Fails with `NotFound` when the sandbox row is gone.
+        aged::placement_settled_for(pool, sandbox_id, Duration::from_secs(ago.as_secs())).await?;
     }
     Ok(sandbox_id)
 }

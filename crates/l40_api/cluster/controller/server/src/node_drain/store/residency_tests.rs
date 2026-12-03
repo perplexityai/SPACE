@@ -14,6 +14,8 @@ use pplx_space_sandbox_model::SandboxId;
 
 use std::time::Duration;
 
+use pplx_space_sandbox_test_fixtures::aged;
+
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_node_model::NodeRole;
@@ -245,15 +247,7 @@ async fn insert_sandbox_placed_by(
 
 /// Backdate `sandbox_id`'s `placement_changed_at` by `secs`.
 async fn place_ago(pool: &PgPool, sandbox_id: SandboxId, secs: f64) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = NOW() - make_interval(secs => $2)
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(secs)
-    .execute(pool)
-    .await?;
+    aged::placement_settled_for(pool, sandbox_id, Duration::try_from_secs_f64(secs)?).await?;
     Ok(())
 }
 

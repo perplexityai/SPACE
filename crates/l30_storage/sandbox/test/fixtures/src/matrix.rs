@@ -9,6 +9,8 @@
 //! fixed one, and none reaches the non-canonical ones, so the matrix writes
 //! the value itself.
 
+use std::time::Duration;
+
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
 use pplx_space_node_model::SubstrateKind;
@@ -17,7 +19,7 @@ use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{DbError, Executor, wrote_a_row};
+use crate::{DbError, Executor, whole_secs, wrote_a_row};
 
 /// Store `stored`, a matrix row's value, as `sandbox_id`'s lifecycle,
 /// through the lifecycle triggers. Fails with `DbErrorKind::NotFound` when
@@ -244,4 +246,268 @@ pub async fn node_hold_cells(
     .execute(executor.into_sqlx())
     .await?;
     wrote_a_row(inserted)
+}
+
+/// Put `sandbox_id`'s `lifecycle_changed_at` back to `changed_at`, the
+/// stamp the row held before a lifecycle writer moved it, leaving every
+/// other column as it is. Fails with `DbErrorKind::NotFound` when the row
+/// doesn't exist.
+///
+/// Stands in for a lifecycle writer whose transaction began at the same
+/// instant as the write a token names, so the lifecycle trigger's `NOW()`
+/// stamps the same time and the token still names the row's last write. A
+/// sweep stores every value of the vocabulary that way; no verb chooses its
+/// transaction's start time.
+pub async fn lifecycle_stamp_put_back(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    changed_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(changed_at)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// The row [`writer_sweep_row`] inserts.
+#[derive(Clone, Copy, Debug)]
+pub struct WriterSweepRow<'a> {
+    /// A matrix row's value.
+    pub lifecycle: &'a str,
+    pub managed_by: SubstrateKind,
+    /// The active node; the row is `on_node` when it has one, else unplaced.
+    pub active_node_id: Option<NodeId>,
+    pub target_node_id: Option<NodeId>,
+    /// The `evacuation_restore_target` marker, stored as given whatever the
+    /// lifecycle: an insert fires no `BEFORE UPDATE` trigger.
+    pub marker: Option<&'a str>,
+    /// How long ago the lifecycle last changed. The placement changed an
+    /// hour before that.
+    pub lifecycle_age: Duration,
+}
+
+/// Insert `row` as `sandbox_id`, of the migrations' seed user and org, of
+/// template `app-runtime` with a synthetic content hash.
+///
+/// Stands in for whichever writers leave a row in each cell of a
+/// lifecycle-writer sweep: every stored value, the non-canonical rows
+/// included, crossed with a substrate, the node columns and the evacuation
+/// marker, settled `lifecycle_age` ago. The writers reach most cells only on
+/// rows shaped differently (the marker's claims take only a resident row
+/// that is `suspended`, `stopped` or about to be, and a placement sets both
+/// node columns to one node), and their clocks are `NOW()` when written, so
+/// only waiting ages them.
+pub async fn writer_sweep_row(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    row: WriterSweepRow<'_>,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes (
+             id, user_id, org_id, managed_by, lifecycle, placement,
+             active_node_id, target_node_id, evacuation_restore_target,
+             network_policy_generation, template_id, content_hash,
+             lifecycle_changed_at, placement_changed_at
+         ) VALUES (
+             $1,
+             '00000000-0000-0000-0000-000000000010',
+             '00000000-0000-0000-0000-000000000001',
+             $2, $3, CASE WHEN $4::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END,
+             $4, $5, $6, 1, 'app-runtime', 'sha256:synthetic',
+             NOW() - make_interval(secs => $7::BIGINT),
+             NOW() - make_interval(secs => $7::BIGINT + 3600)
+         )"
+        ))
+        .bind(sandbox_id)
+        .bind(row.managed_by)
+        .bind(row.lifecycle)
+        .bind(row.active_node_id)
+        .bind(row.target_node_id)
+        .bind(row.marker)
+        .bind(whole_secs(row.lifecycle_age))
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Set `sandbox_id`'s target node to `target`, leaving its active node and
+/// placement as they are. Fails with `DbErrorKind::NotFound` when the row
+/// doesn't exist.
+///
+/// Stands in for the writers that leave a target node apart from the active
+/// one: a suspend's finalize (`suspend::finalize_with_committed_artifact`)
+/// clears the active node and keeps the target as the wake-affinity pin, and
+/// a create's placement (`create::record_created_placement`) on another node
+/// then moves only the active node. The sweep sets the target on every
+/// stored value and placement, which those writers reach only on rows shaped
+/// differently.
+pub async fn target_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    target: NodeId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(target)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Clear `sandbox_id`'s target node, leaving its active node and placement
+/// as they are. Fails with `DbErrorKind::NotFound` when the row doesn't
+/// exist.
+///
+/// Stands in for a create's placement (`create::record_created_placement`),
+/// which records the node the sandbox landed on as its active node alone,
+/// on a matrix row in each stored lifecycle; the placement runs only during
+/// a create, so it reaches the other values only on rows shaped differently.
+pub async fn target_node_cleared(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Insert a `managed_by` sandbox `sandbox_id` of the migrations' seed user
+/// and org, `on_node` with `node` as both its active and target node, with
+/// `stored`, a matrix row's value, as its lifecycle.
+///
+/// Stands in for whichever writer leaves a resident row in that lifecycle,
+/// as [`stored_lifecycle`] does for an existing row: a census sweep reads
+/// each stored value and non-canonical row on the same resident shape, and
+/// verbs reach many of them only on rows shaped differently.
+pub async fn resident_row(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    node: NodeId,
+    stored: &str,
+    managed_by: SubstrateKind,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes (
+                 id, user_id, org_id, lifecycle, placement, active_node_id,
+                 target_node_id, managed_by, network_policy_generation
+             )
+             VALUES ($1, $2, $3, $4, 'on_node', $5, $5, $6, 1)"
+        ))
+        .bind(sandbox_id)
+        .bind(SEED_USER_ID)
+        .bind(SEED_ORG_ID)
+        .bind(stored)
+        .bind(node)
+        .bind(managed_by)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Insert a Kubernetes sandbox `sandbox_id` of the migrations' seed user and
+/// org, `on_node` on `node` as its active node only, with `stored`, a matrix
+/// row's value, as its lifecycle, placed `settled_for` ago, to the
+/// microsecond.
+///
+/// Stands in for whichever writer leaves a resident row in that lifecycle,
+/// its placement (`wake::record_pod_node_placement`) settled past a census
+/// window: a terminate-gate sweep holds every stored value, those no
+/// current writer stores included, on the same row, and the placement
+/// stamps `NOW()`, so only waiting settles it.
+pub async fn kubernetes_row_settled_on_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    node: NodeId,
+    stored: &str,
+    settled_for: Duration,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes (
+             id, user_id, org_id, lifecycle, placement, managed_by,
+             active_node_id, network_policy_generation, placement_changed_at
+         ) VALUES (
+             $1,
+             '00000000-0000-0000-0000-000000000010',
+             '00000000-0000-0000-0000-000000000001',
+             $3, 'on_node', 'k8s', $2, 1,
+             NOW() - make_interval(secs => $4)
+         )"
+        ))
+        .bind(sandbox_id)
+        .bind(node)
+        .bind(stored)
+        .bind(settled_for.as_secs_f64())
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// One row [`node_hold_cell_settled`] inserts.
+#[derive(Clone, Copy, Debug)]
+pub struct SettledNodeHoldCell<'a> {
+    pub id: SandboxId,
+    pub node: NodeId,
+    /// A matrix row's value.
+    pub lifecycle: &'a str,
+    /// Whether `node` is the row's `active_node_id`.
+    pub active: bool,
+    /// Whether `node` is the row's `target_node_id`.
+    pub target: bool,
+}
+
+/// Insert `cell` as a Kubernetes sandbox of the migrations' seed user and
+/// org: its lifecycle, its node as the active node, the target node, both or
+/// neither, placed `settled_for` ago (to the microsecond) and its lifecycle
+/// changed an hour ago, with placement text `placed`.
+///
+/// Stands in for the same writers as [`node_hold_cells`], one cell per
+/// statement, with the placement settled past the census window the caller
+/// names: the placement verb stamps `NOW()` and sets both node columns, the
+/// sweep needs each column alone, and none writes `placed`, which no reader
+/// of these cells reads.
+pub async fn node_hold_cell_settled(
+    executor: impl Executor<'_>,
+    cell: SettledNodeHoldCell<'_>,
+    settled_for: Duration,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes (
+             id, user_id, org_id, lifecycle, placement, managed_by,
+             active_node_id, target_node_id,
+             placement_changed_at, lifecycle_changed_at, network_policy_generation
+         ) VALUES (
+             $1,
+             '00000000-0000-0000-0000-000000000010',
+             '00000000-0000-0000-0000-000000000001',
+             $2, 'placed', 'k8s',
+             CASE WHEN $3 THEN $5::UUID END, CASE WHEN $4 THEN $5::UUID END,
+             NOW() - make_interval(secs => $6), NOW() - INTERVAL '1 hour', 1
+         )"
+        ))
+        .bind(cell.id)
+        .bind(cell.lifecycle)
+        .bind(cell.active)
+        .bind(cell.target)
+        .bind(cell.node)
+        .bind(settled_for.as_secs_f64())
+        .execute(executor.into_sqlx())
+        .await?,
+    )
 }

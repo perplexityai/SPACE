@@ -256,15 +256,9 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
     // Time passing: the executions, the backup and the episode each outlive
     // the windows the candidate scan waits out, in the order they were
     // written.
-    let aged = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET created_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != executions {
+    pplx_space_sandbox_test_fixtures::aged::executions_created_an_hour_ago(pool, id).await?;
+    let aged = pplx_space_sandbox_store::debug_reads::executions(pool, id).await?;
+    if u64::try_from(aged.len())? != executions {
         return Err("an execution is gone".into());
     }
     let backup_age_minutes = if history.backup_after_episode { 15 } else { 21 };

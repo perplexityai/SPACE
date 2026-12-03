@@ -24,6 +24,7 @@ use pplx_space_sandbox_store::k8s_executions::active_execution;
 use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
 use pplx_space_sandbox_store::row_locks;
 use pplx_space_sandbox_store::sweeper::repair_failed_active_execution;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{PgConnection, PgPool};
@@ -215,14 +216,11 @@ pub(super) async fn end_attempt_lease_ago(
     sandbox_id: SandboxId,
     secs: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(secs)
-    .execute(pool)
+    aged::activation_attempt_ended_ago(
+        pool,
+        sandbox_id,
+        std::time::Duration::from_secs(u64::try_from(secs)?),
+    )
     .await?;
     Ok(())
 }
@@ -414,14 +412,7 @@ async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResul
     claim_markerless_restoring_lease(pool, sandbox_id, 300, Uuid::now_v7(), 0)
         .await?
         .ok_or("the restore lease claim matched no row")?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::restore_lease_lapsed_an_hour_ago(pool, sandbox_id).await?;
     Ok(())
 }
 

@@ -76,13 +76,7 @@ async fn stale_creating_on(
 
 /// Backdate `id`'s last lifecycle change by an hour.
 async fn age_lifecycle(pool: &PgPool, id: pplx_space_sandbox_model::SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::aged::lifecycle_changed_an_hour_ago(pool, id).await?;
     Ok(())
 }
 

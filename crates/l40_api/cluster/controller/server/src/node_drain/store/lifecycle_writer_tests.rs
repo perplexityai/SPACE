@@ -34,6 +34,7 @@ use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node}
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_test_fixtures::{DbError, matrix};
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -180,7 +181,7 @@ fn evacuation_sink(
         let pool = suspend_pool.clone();
         let recorded = Arc::clone(&recorded);
         async move {
-            let to_substrate = |error: sqlx::Error| SubstrateError::Failed {
+            let to_substrate = |error: DbError| SubstrateError::Failed {
                 message: error.to_string(),
             };
             let seed_failed =
@@ -226,10 +227,7 @@ fn evacuation_sink(
                 }
             };
             if let Some(lifecycle) = concurrent_lifecycle {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(lifecycle)
-                    .execute(&pool)
+                matrix::stored_lifecycle(&pool, sandbox_id, lifecycle)
                     .await
                     .map_err(to_substrate)?;
             }
@@ -793,13 +791,7 @@ async fn cohort_restore_defers_rows_the_restore_sweep_would_not_list() -> TestRe
 // ---------------------------------------------------------------------------
 
 async fn set_target_node(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    matrix::target_node(pool, sandbox_id, node_id).await?;
     Ok(())
 }
 

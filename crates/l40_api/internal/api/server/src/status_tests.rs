@@ -611,20 +611,13 @@ async fn complete_inventory_tombstones_every_stored_lifecycle_but_the_delete_sta
     for (stored, [(_, tombstoned)]) in stored_lifecycle_matrix(["census"], EXPECTED) {
         let tombstoned = tombstoned.applies();
         let sandbox_id = SandboxId::new();
-        sqlx::query(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, active_node_id,
-                 target_node_id, managed_by, network_policy_generation
-             )
-             VALUES ($1, $2, $3, $4, 'on_node', $5, $5, $6, 1)",
+        pplx_space_sandbox_test_fixtures::matrix::resident_row(
+            &db.pool,
+            sandbox_id,
+            node_id,
+            stored,
+            SubstrateKind::Space,
         )
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(stored)
-        .bind(node_id)
-        .bind(SubstrateKind::Space)
-        .execute(&db.pool)
         .await?;
         rows.push((stored, sandbox_id, tombstoned));
     }

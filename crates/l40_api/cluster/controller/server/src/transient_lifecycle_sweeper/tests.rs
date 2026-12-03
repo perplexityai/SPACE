@@ -2920,6 +2920,7 @@ mod postgres_backed {
         list_unrestorable_restoring, reap_command_ready_pending, repair_failed_active_execution,
         revert_to_suspended, undo_revert_to_suspended,
     };
+    use pplx_space_sandbox_test_fixtures::aged;
     use pplx_space_snapshot_model::{
         ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
     };
@@ -3032,15 +3033,8 @@ mod postgres_backed {
 
     /// Let `secs` seconds pass since the row's last lifecycle change.
     async fn age_lifecycle(pool: &PgPool, sandbox_id: SandboxId, secs: i64) -> TestResult {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .bind(secs)
-        .execute(pool)
-        .await?;
+        aged::lifecycle_changed_ago(pool, sandbox_id, Duration::from_secs(u64::try_from(secs)?))
+            .await?;
         Ok(())
     }
 
@@ -3054,15 +3048,11 @@ mod postgres_backed {
         lifecycle_changed_at_offset_secs: i64,
     ) -> TestResult {
         insert_created(pool, sandbox_id, managed_by, Some(Uuid::now_v7())).await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                    restore_lease_expires_at = NOW() - INTERVAL '1 hour'
-              WHERE id = $1",
+        aged::lifecycle_changed_ago_with_lease_lapsed_an_hour_ago(
+            pool,
+            sandbox_id,
+            Duration::from_secs(u64::try_from(lifecycle_changed_at_offset_secs)?),
         )
-        .bind(sandbox_id)
-        .bind(lifecycle_changed_at_offset_secs)
-        .execute(pool)
         .await?;
         Ok(())
     }
@@ -3245,14 +3235,11 @@ mod postgres_backed {
         if !active && !finish_generation(pool, sandbox_id, 1, "replaced").await? {
             return Err("the retire matched no execution".into());
         }
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE sandbox_id = $1",
+        aged::executions_idle_for(
+            pool,
+            sandbox_id,
+            Duration::from_secs(u64::try_from(updated_at_offset_secs)?),
         )
-        .bind(sandbox_id)
-        .bind(updated_at_offset_secs)
-        .execute(pool)
         .await?;
         Ok(())
     }
@@ -3370,10 +3357,20 @@ mod postgres_backed {
             .ok_or("sandbox row")?
             .lifecycle_changed_at;
 
-        sqlx::query("UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1")
-            .bind(id)
-            .execute(&db.pool)
-            .await?;
+        // The create's finalize, which moves a plain create to `started`.
+        if !finalize_created(
+            &db.pool,
+            id,
+            "started",
+            "on_node",
+            Some(NodeId::new()),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize matched no row".into());
+        }
 
         let after = pplx_space_sandbox_store::get(&db.pool, id)
             .await?
@@ -3401,17 +3398,23 @@ mod postgres_backed {
             .ok_or("sandbox row")?
             .lifecycle_changed_at;
 
-        sqlx::query("UPDATE sandboxes SET placement = 'on_node' WHERE id = $1")
-            .bind(id)
-            .execute(&db.pool)
-            .await?;
+        // A placement write, which leaves the lifecycle alone.
+        let node = NodeId::new();
+        pplx_space_sandbox_store::wake::record_pod_node_placement(
+            &mut *db.pool.acquire().await?,
+            id,
+            node,
+        )
+        .await?;
 
-        let after = pplx_space_sandbox_store::get(&db.pool, id)
+        let after_row = pplx_space_sandbox_store::get(&db.pool, id)
             .await?
-            .ok_or("sandbox row")?
-            .lifecycle_changed_at;
+            .ok_or("sandbox row")?;
+        if after_row.active_node_id != Some(node) {
+            return Err("the placement write matched no row".into());
+        }
         assert_eq!(
-            before, after,
+            before, after_row.lifecycle_changed_at,
             "lifecycle_changed_at must be untouched when lifecycle did not change"
         );
         Ok(())
@@ -4373,15 +4376,8 @@ mod postgres_backed {
 
     /// Let `secs` seconds pass since the row's restore lease ended.
     async fn end_restore_lease_ago(pool: &PgPool, sandbox_id: SandboxId, secs: i64) -> TestResult {
-        sqlx::query(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .bind(secs)
-        .execute(pool)
-        .await?;
+        aged::restore_lease_ended_ago(pool, sandbox_id, Duration::from_secs(u64::try_from(secs)?))
+            .await?;
         Ok(())
     }
 
@@ -5017,14 +5013,11 @@ mod postgres_backed {
                 relabel(pool, sandbox_id, SandboxLifecycle::Restoring).await?;
             }
         }
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        aged::placement_changed_ago(
+            pool,
+            sandbox_id,
+            Duration::from_secs(u64::try_from(placement_offset_secs)?),
         )
-        .bind(sandbox_id)
-        .bind(placement_offset_secs)
-        .execute(pool)
         .await?;
         Ok(())
     }
@@ -5230,14 +5223,7 @@ mod postgres_backed {
         insert_restoring_row(pool, wedged, 600, true, None).await?;
         // Backdate the lifecycle clock past the aged threshold, keeping the
         // active lease — the shape between two doomed wakes.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - INTERVAL '600 seconds'
-              WHERE id = $1",
-        )
-        .bind(wedged)
-        .execute(pool)
-        .await?;
+        aged::lifecycle_changed_600_seconds_ago(pool, wedged).await?;
 
         assert!(
             !fail_candidate(pool, wedged, SandboxLifecycle::Restoring, 60).await?,

@@ -31,6 +31,7 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_residency::CENSUS_INVENTORY_MAX_AGE;
 use pplx_space_sandbox_store::node_local_backup_pending;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
 use pplx_space_test_env::TestResult;
@@ -128,15 +129,7 @@ async fn insert_node_with_gate(pool: &PgPool, gate: Gate) -> TestResult<NodeId> 
 /// suspended 30 days ago. Returns its id.
 async fn insert_suspended_row(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
     let id = seed::suspended_markerless(pool, node).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = NOW() - INTERVAL '30 days',
-                lifecycle_changed_at = NOW() - INTERVAL '30 days'
-          WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
+    aged::placed_and_changed_30_days_ago(pool, id).await?;
     Ok(id)
 }
 

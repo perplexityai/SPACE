@@ -4,13 +4,13 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::create::{SandboxCreate, insert_unplaced};
+use pplx_space_sandbox_test_fixtures::aged;
 
 use std::collections::BTreeMap;
 
 use crate::metrics::sandbox::transient_lifecycle::LifecycleAge;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_metrics_emit::test_capture::{CapturedValue, capture_values_guard};
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
@@ -65,14 +65,7 @@ async fn a_tick_reports_every_pair_from_the_rows() -> TestResult {
             600,
         )
         .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - INTERVAL '2 minutes'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        aged::lifecycle_changed_two_minutes_ago(&db.pool, sandbox_id).await?;
 
         let capture = capture_values_guard();
         tick(&Db::from(db.pool.clone())).await?;

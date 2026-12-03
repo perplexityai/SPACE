@@ -38,6 +38,7 @@ use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active
 use pplx_space_sandbox_store::restore_lease::{self, restore_ownership_snapshot};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::{debug_reads, drain, wake};
+use pplx_space_sandbox_test_fixtures::matrix;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -141,12 +142,7 @@ fn quarantined_report(sandbox_id: SandboxId) -> PublishedSandboxState {
 }
 
 async fn clear_target_node(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    matrix::target_node_cleared(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -1210,13 +1206,7 @@ async fn recovery_receipt_suspends_only_a_still_quarantined_row(
                 )
                 .await?;
             }
-            other => {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(other)
-                    .execute(pool)
-                    .await?;
-            }
+            other => matrix::stored_lifecycle(pool, sandbox_id, other).await?,
         }
         let before = row(pool, sandbox_id).await?;
         if before.lifecycle != stored {
