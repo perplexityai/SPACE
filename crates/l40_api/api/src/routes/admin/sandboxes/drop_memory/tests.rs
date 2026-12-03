@@ -5,9 +5,10 @@
 use std::str::FromStr;
 
 use axum::http::{Method, StatusCode};
-use pplx_space_accounts::{NodeId, OrgId, UserId};
-use pplx_space_node_model::SubstrateKind;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_public_api::{OperationId, PublicSandboxId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 use serde_json::json;
 use uuid::Uuid;
@@ -29,34 +30,14 @@ async fn droppable_sandbox(
 ) -> TestResult<PublicSandboxId> {
     let id = Uuid::now_v7();
     let artifact_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, placement,
-             target_node_id, network_policy_generation,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin)
-         VALUES ($1, $2, $3, $4, 'suspended', 'unplaced', $5, 1, $6, 'full',
-                 'suspend')"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .bind(SubstrateKind::Kubernetes)
-    .bind(NodeId::new())
-    .bind(artifact_id)
-    .execute(pool)
-    .await?;
-    // The last run's node, which has no `node_k8s` mapping: gone.
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-             state, active, terminated_at)
-         VALUES ($1, 1, $2, 'space-sandboxes', 'worker-gone', 'terminated',
-                 FALSE, NOW() - INTERVAL '1 hour')"
-    ))
-    .bind(id)
-    .bind(format!("sbx-{id}"))
-    .execute(pool)
+    // Its last run's node, `worker-gone`, has no `node_k8s` mapping: gone.
+    crate::test_support::seed_suspended_off_a_gone_node(
+        pool,
+        SandboxId::from_uuid(id),
+        user_id,
+        org_id,
+        LocalArtifactId::from_uuid(artifact_id),
+    )
     .await?;
     let snapshot_id = Uuid::now_v7();
     sqlx::query(sql!(
@@ -181,16 +162,16 @@ async fn a_sealed_sandbox_is_refused_as_retryable() -> TestResult {
     };
     let sandbox =
         droppable_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
-    // The write keeps the row `suspended`, so the trigger keeps the lease.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET restore_lease_token = gen_random_uuid(),
-             restore_lease_expires_at = NOW() + INTERVAL '1 minute'
-         WHERE id = $1"
-    ))
-    .bind(sandbox.as_uuid())
-    .execute(&harness.db.pool)
-    .await?;
+    // Another drop's seal, which keeps the row `suspended`, so the trigger
+    // keeps the lease.
+    pplx_space_sandbox_store::memory_drop::seal(
+        &mut *harness.db.pool.acquire().await?,
+        SandboxId::from_uuid(sandbox.as_uuid()),
+        Uuid::now_v7(),
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the other drop seals the row")?;
     let (status, error) = harness
         .as_operator(
             Method::POST,
@@ -224,12 +205,23 @@ async fn an_ineligible_sandbox_is_refused_with_the_reason() -> TestResult {
     };
     let sandbox =
         droppable_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started', placement = 'placed' WHERE id = $1"
-    ))
-    .bind(sandbox.as_uuid())
-    .execute(&harness.db.pool)
-    .await?;
+    // A wake restored it: the user restore claim, then the wake's
+    // completion CAS (`wake::complete_wake`), which leaves it `started` and
+    // `on_node`.
+    let sandbox_id = SandboxId::from_uuid(sandbox.as_uuid());
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        &harness.db.pool,
+        sandbox_id,
+        60,
+        Uuid::now_v7(),
+        60,
+        None,
+    )
+    .await?
+    .ok_or("the wake claims the row")?;
+    if !pplx_space_sandbox_store::wake::complete_wake(&harness.db.pool, sandbox_id, true).await? {
+        return Err("the wake completes".into());
+    }
     let (status, error) = harness
         .as_operator(
             Method::POST,
@@ -326,16 +318,29 @@ async fn an_already_dropped_sandbox_is_accepted() -> TestResult {
     };
     let sandbox =
         droppable_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = gen_random_uuid(),
-                current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'
-          WHERE id = $1"
-    ))
-    .bind(sandbox.as_uuid())
-    .execute(&harness.db.pool)
-    .await?;
+    // The first drop's seal and commit, which repin it to its `disk` `stop`
+    // artifact.
+    let sandbox_id = SandboxId::from_uuid(sandbox.as_uuid());
+    let token = Uuid::now_v7();
+    let candidate = pplx_space_sandbox_store::memory_drop::seal(
+        &mut *harness.db.pool.acquire().await?,
+        sandbox_id,
+        token,
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the first drop seals the row")?;
+    if !pplx_space_sandbox_store::memory_drop::commit(
+        &harness.db.pool,
+        sandbox_id,
+        token,
+        &candidate,
+        LocalArtifactId::new(),
+    )
+    .await?
+    {
+        return Err("the first drop commits".into());
+    }
     let (status, accepted) = harness
         .as_operator(
             Method::POST,

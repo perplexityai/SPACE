@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_artifact_model::ExactStorageUri;
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
@@ -32,7 +32,6 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
 };
 use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::NewSnapshot;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -147,39 +146,25 @@ async fn insert_cells(pool: &PgPool, placements: &[(NodeId, Cell)]) -> TestResul
             return Err(format!("{node}'s census wrote {written:?} of {states:?}").into());
         }
     }
-    let nodes: Vec<Uuid> = placements.iter().map(|(node, _)| node.as_uuid()).collect();
-    let lifecycles: Vec<&str> = placements.iter().map(|(_, cell)| cell.lifecycle).collect();
-    let active: Vec<bool> = placements
+    let cells: Vec<_> = ids
         .iter()
-        .map(|(_, cell)| matches!(cell.placement, Placement::Active | Placement::Both))
+        .zip(placements)
+        .map(
+            |(id, (node, cell))| pplx_space_sandbox_test_fixtures::matrix::NodeHoldCell {
+                id: SandboxId::from_uuid(*id),
+                node: *node,
+                lifecycle: cell.lifecycle,
+                active: matches!(cell.placement, Placement::Active | Placement::Both),
+                target: matches!(cell.placement, Placement::Target | Placement::Both),
+                marker: cell.marker,
+            },
+        )
         .collect();
-    let target: Vec<bool> = placements
-        .iter()
-        .map(|(_, cell)| matches!(cell.placement, Placement::Target | Placement::Both))
-        .collect();
-    let markers: Vec<Option<&str>> = placements.iter().map(|(_, cell)| cell.marker).collect();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id, evacuation_restore_target,
-             placement_changed_at, lifecycle_changed_at, network_policy_generation
-         )
-         SELECT c.id, $7, $8, c.lifecycle, 'placed', $9,
-                CASE WHEN c.active THEN c.node END, CASE WHEN c.target THEN c.node END,
-                c.marker, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour', 1
-           FROM UNNEST($1::UUID[], $2::UUID[], $3::TEXT[], $4::BOOL[], $5::BOOL[], $6::TEXT[])
-                AS c(id, node, lifecycle, active, target, marker)"
-    ))
-    .bind(&ids)
-    .bind(&nodes)
-    .bind(&lifecycles)
-    .bind(&active)
-    .bind(&target)
-    .bind(&markers)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(SubstrateKind::Kubernetes)
-    .execute(pool)
+    pplx_space_sandbox_test_fixtures::matrix::node_hold_cells(
+        pool,
+        &cells,
+        SubstrateKind::Kubernetes,
+    )
     .await?;
     for (id, (node, cell)) in ids.iter().zip(placements) {
         let state = match cell.snapshot {

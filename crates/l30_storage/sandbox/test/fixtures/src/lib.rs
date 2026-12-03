@@ -58,8 +58,12 @@
 //! A scenario that stands for one fixed age writes it in its statement, as
 //! `NOW() - INTERVAL '1 hour'`, and names it: the same database clock, with
 //! nothing to bind. A matrix that holds a stamp fixed puts back the stamp
-//! its caller read from the row, the one absolute instant here, which came
-//! from the database clock.
+//! its caller read from the row, which came from the database clock. The
+//! only other absolute instant is `aged::created_at`'s, for rows a reader
+//! only orders by creation and compares with no `NOW()`.
+//! `aged::direct_resident_since` takes its age as a `Duration`, bound in
+//! whole seconds against the same `NOW()`, to keep the statement it
+//! replaced.
 //!
 //! # Triggers
 //!

@@ -26,7 +26,7 @@ mod direct_worker_tests;
 mod kubernetes;
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, pg_test_db};
+use pplx_space_db_test_fixtures::{SEED_USER_ID, TestDb, pg_test_db};
 use pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
@@ -284,24 +284,13 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
             let sandbox_id = SandboxId::new();
             let restore_lease_token = (shape == "leased").then(OperationId::new);
             let placed_on = (shape == "on_node").then_some(node_id);
-            sqlx::query(sql!(
-                "INSERT INTO sandboxes (
-                     id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-                     network_policy_generation, restore_lease_token, restore_lease_expires_at
-                 )
-                 VALUES (
-                     $1, $2, $3, 'k8s', $4,
-                     CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1,
-                     $6, CASE WHEN $6::uuid IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END
-                 )"
-            ))
-            .bind(sandbox_id)
-            .bind(SEED_USER_ID)
-            .bind(SEED_ORG_ID)
-            .bind(stored)
-            .bind(placed_on)
-            .bind(restore_lease_token.map(|token| token.as_uuid()))
-            .execute(&db.pool)
+            pplx_space_sandbox_test_fixtures::matrix::kubernetes_row_for_finalize(
+                &db.pool,
+                sandbox_id,
+                stored,
+                placed_on,
+                restore_lease_token.map(|token| token.as_uuid()),
+            )
             .await?;
 
             let finalized = finalize_created_sandbox(

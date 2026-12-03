@@ -669,6 +669,56 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
     Ok(())
 }
 
+/// Create `sandbox_id` as the row a memory drop seals, and seal it: a
+/// Kubernetes sandbox suspended off a node that's gone
+/// ([`crate::test_support::seed_suspended_off_a_gone_node`]), the ready full
+/// snapshot of its pinned artifact that the suspend's upload registers, then
+/// the drop's seal (`memory_drop::seal`), which takes the row's restore lease
+/// for a minute and leaves it `suspended`.
+async fn seal_for_a_memory_drop(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
+
+    let artifact_id = LocalArtifactId::new();
+    crate::test_support::seed_suspended_off_a_gone_node(
+        pool,
+        sandbox_id,
+        pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
+        OrgId::from_uuid(SEED_ORG_ID),
+        artifact_id,
+    )
+    .await?;
+    let snapshot_id = SnapshotId::new();
+    crate::test_support::insert_snapshot(
+        pool,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            OrgId::from_uuid(SEED_ORG_ID),
+            pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+                "s3://test-bucket/{snapshot_id}?region=us-east-1"
+            ))?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(artifact_id),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?),
+    )
+    .await?;
+    pplx_space_sandbox_store::memory_drop::seal(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        uuid::Uuid::now_v7(),
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the drop seals the row")?;
+    Ok(())
+}
+
 /// Fork admission refuses a source a memory drop holds sealed with a
 /// retryable error, and queues nothing, so the drop's commit can't find a
 /// fork it would have to give up for.
@@ -677,31 +727,7 @@ async fn fork_admission_refuses_a_source_a_memory_drop_holds_sealed() -> TestRes
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
     let org_id = SEED_ORG_ID;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 $2,
-                 'space', 'suspended', 'unplaced', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
-    // The write keeps the row `suspended`, so the trigger keeps the lease.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET restore_lease_token = gen_random_uuid(),
-             restore_lease_expires_at = NOW() + INTERVAL '1 minute'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    seal_for_a_memory_drop(&db.pool, sandbox_id).await?;
 
     let request = crate::fork_operations::ForkRequest::from_wire(Some(300), Some(1))?;
     let key = pplx_space_guest_process::IdempotencyKey::parse("fork-of-a-sealed-source")?;
@@ -1178,31 +1204,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
 async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1, '00000000-0000-0000-0000-000000000010', $2,
-                 'space', 'suspended', 'unplaced', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
-    // The seal's shape; the trigger keeps it on a write that stays
-    // `suspended`.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '1 minute'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(uuid::Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    seal_for_a_memory_drop(&db.pool, sandbox_id).await?;
 
     let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id)
         .await
@@ -1215,13 +1217,7 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
             .await?;
     assert_eq!(lifecycle, "suspended");
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
     let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         previous,

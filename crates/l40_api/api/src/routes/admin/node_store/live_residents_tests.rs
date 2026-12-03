@@ -25,7 +25,6 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
 use pplx_space_snapshot_store::SnapshotArtifact;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -188,26 +187,13 @@ async fn insert_sandbox_as(
     lifecycle: &str,
     lifecycle_age: Duration,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, lifecycle_changed_at, placement_changed_at,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'on_node', 'space',
-             $2, NOW() - make_interval(secs => $4::BIGINT),
-             NOW() - INTERVAL '2 hours', 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(active_node_id)
-    .bind(lifecycle)
-    .bind(i64::try_from(lifecycle_age.as_secs())?)
-    .execute(pool)
+    pplx_space_sandbox_test_fixtures::aged::direct_resident_since(
+        pool,
+        sandbox_id,
+        active_node_id,
+        lifecycle,
+        lifecycle_age,
+    )
     .await?;
     Ok(())
 }

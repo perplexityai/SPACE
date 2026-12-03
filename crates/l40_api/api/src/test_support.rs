@@ -642,6 +642,70 @@ where
     check_seeded(connection, seed).await
 }
 
+/// Create `sandbox_id` as the Kubernetes sandbox a memory drop accepts,
+/// short of its snapshot rows: `suspended` and unplaced, pinned to the `full`
+/// `suspend` artifact `artifact_id`, off a node that's gone. Returns that
+/// node, the row's target node.
+///
+/// It runs the writers a Kubernetes sandbox's life runs: a create that
+/// finishes `started` on the node and the suspend claim of its running pod
+/// ([`seed_sandbox_in`]), the pod's node name and placement
+/// (`materialize::record_node_name`, `wake::record_pod_node_placement`), then
+/// the suspend's committed artifact and finalize
+/// (`suspend::record_committed_artifact`,
+/// `suspend::finalize_with_committed_artifact`), which retires the execution
+/// and leaves the row unplaced with that node as its target. The node is
+/// never registered: the terminate path's delete of its `nodes` row, which
+/// cascades to `node_k8s`, leaves the same rows.
+pub(crate) async fn seed_suspended_off_a_gone_node(
+    pool: &PgPool,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+    user_id: pplx_space_accounts::UserId,
+    org_id: pplx_space_accounts::OrgId,
+    artifact_id: pplx_space_snapshot_model::LocalArtifactId,
+) -> pplx_space_db_test_fixtures::TestDbResult<pplx_space_accounts::NodeId> {
+    use pplx_space_sandbox_store::{k8s_executions::materialize, suspend, wake};
+    use pplx_space_snapshot_model::ArtifactKind;
+
+    let node_id = pplx_space_accounts::NodeId::new();
+    let mut tx = pool.begin().await?;
+    seed_sandbox_in(
+        &mut *tx,
+        SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                pplx_space_sandbox_model::SandboxLifecycle::Suspending,
+            ),
+            placement: SeedPlacement::OnNode(Some(node_id)),
+            ..SandboxSeed::new(
+                sandbox_id,
+                user_id,
+                org_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Suspending,
+            )
+        },
+    )
+    .await?;
+    if !materialize::record_node_name(&mut *tx, sandbox_id, "worker-gone").await? {
+        return Err("the suspending row has no active execution".into());
+    }
+    wake::record_pod_node_placement(&mut *tx, sandbox_id, node_id).await?;
+    if !suspend::record_committed_artifact(&mut *tx, sandbox_id, artifact_id, ArtifactKind::Full)
+        .await?
+    {
+        return Err("the row left `suspending` before its artifact was recorded".into());
+    }
+    suspend::finalize_with_committed_artifact(
+        &mut *tx,
+        sandbox_id,
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(node_id)
+}
+
 /// Record a running execution of `sandbox_id`, generation 1, and claim its
 /// suspend from `started`, as a Kubernetes suspend does.
 async fn claim_suspend_of_running_execution<C>(

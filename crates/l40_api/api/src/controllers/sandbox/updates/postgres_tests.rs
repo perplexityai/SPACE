@@ -154,11 +154,7 @@ async fn seed_timeout_sandbox(
             // Values no verb chain reaches on this row (transient values,
             // claims and give-ups whose writers also write leases, markers or
             // executions, and the tombstone) keep one raw lifecycle write.
-            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                .bind(id)
-                .bind(lifecycle)
-                .execute(pool)
-                .await?;
+            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, id, lifecycle).await?;
             true
         }
     };

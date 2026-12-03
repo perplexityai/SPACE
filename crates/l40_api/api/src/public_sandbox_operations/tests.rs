@@ -420,21 +420,21 @@ async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId>
 /// `pplx_space_sandbox_store::action_stamp` and the transient-lifecycle
 /// sweeper). Such rows can remain in the database.
 async fn seed_left_by_older_writer(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
+    use pplx_space_sandbox_test_fixtures::other_release::{LegacyLifecycle, LegacyRow, legacy_row};
+
     let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', $4, $5, $6, 1)"
-    ))
-    .bind(id)
-    .bind(seed.user_id)
-    .bind(seed.org_id)
-    .bind(seed.lifecycle.as_str())
-    .bind(seed.placement.as_str())
-    .bind(seed.placement.active_node_id())
-    .execute(pool)
+    let lifecycle = LegacyLifecycle::from_stored(seed.lifecycle.as_str())
+        .ok_or_else(|| format!("production writes {}", seed.lifecycle))?;
+    legacy_row(
+        pool,
+        LegacyRow {
+            id,
+            user_id: seed.user_id,
+            org_id: seed.org_id,
+            lifecycle,
+            active_node_id: seed.placement.active_node_id(),
+        },
+    )
     .await?;
     Ok(id)
 }
