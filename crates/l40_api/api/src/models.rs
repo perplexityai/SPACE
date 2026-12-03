@@ -966,7 +966,5 @@ fn default_network_policy() -> NetworkPolicyV1 {
     NetworkPolicyV1::default()
 }
 
-// --- Query params ---
-
 #[cfg(test)]
 mod tests;

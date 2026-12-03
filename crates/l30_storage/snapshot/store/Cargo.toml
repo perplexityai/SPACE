@@ -8,6 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.space.state]
+# snapshot_storage_location_encrypted_fields is a storage location's
+# credential-fenced encryption sidecar, one row (and DEK) per replica. No
+# production code writes it. Contract for a future writer (not enforced by
+# the schema): while a sidecar row exists, the parent location's
+# `storage_connection_string` holds its default and the sidecar is the source
+# of truth. Locations whose `org_id` is still NULL can't have one.
 postgres = [
   "snapshot_artifact_digests",
   "snapshot_storage_location_encrypted_fields",

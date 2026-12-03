@@ -12,6 +12,12 @@ publish.workspace = true
 # sidecar. No production code writes it; its rows go with their template's
 # delete, by foreign-key cascade. pplx-space-template-release-store's
 # template_has_owner_encryption reads it, on the credentials pool.
+# Contract for a future writer (the schema doesn't enforce it): one wrapped
+# DEK encrypts both `description` and `network_policy_json`; while a sidecar
+# row exists, the parent `templates` row's plaintext columns hold their
+# defaults, not the real values, and the sidecar is the source of truth.
+# System templates (`templates.org_id IS NULL`) have no org key, so they can't
+# have a sidecar.
 postgres = [
     "template_base_snapshot_policies",
     "template_build_base_grants",
