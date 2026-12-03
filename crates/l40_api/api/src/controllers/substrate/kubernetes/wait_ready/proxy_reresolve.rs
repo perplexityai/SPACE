@@ -8,7 +8,6 @@ use super::store::PlacementRetryDisposition;
 use super::{BoxedReadinessFuture, PodProxyWaitTarget, *};
 
 const POST_IP_MAX_WAIT: Duration = Duration::from_millis(250);
-const POST_IP_MAX_GET: Duration = Duration::from_secs(1);
 
 fn pod_rv(pod: &SandboxPodView) -> Option<u64> {
     pod.resource_version()?.parse().ok()
@@ -94,13 +93,9 @@ impl PostIpProxyState {
         let cached = sub
             .lookup_sandbox_pod(target.pod_name)
             .filter(|p| target.names(p));
-        let cached_ip = cached
-            .as_deref()
-            .and_then(|p| assigned_pod_ip(p).ok().flatten());
-        let stale_cached = source == PodIpSource::Published && cached_ip.is_some_and(|c| c != ip);
         let healthy = sub.pod_reflector_watch_healthy();
         let live_published = (source == PodIpSource::Published)
-            .then(|| handoff.live_rv().or_else(|| stale_cached.then_some(None)))
+            .then(|| handoff.live_rv())
             .flatten()
             .map(|rv| (ip, rv));
         Self {
@@ -369,14 +364,13 @@ impl KubernetesSubstrate {
                 return Ok(());
             };
             let (observed, _) = tokio::sync::watch::channel(None);
-            let get_dl = deadline.min(Instant::now() + POST_IP_MAX_GET);
             let retry_at = || deadline.min(Instant::now() + start_wait_poll_interval(started_at));
             let mut unseen_dispatched = false;
             let res = self
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    (get_dl, true, unverified_term.is_some()),
+                    (deadline, true, unverified_term.is_some()),
                     &permit,
                     &observed,
                     (&mut state.fallback_since, &mut unseen_dispatched),

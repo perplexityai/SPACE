@@ -414,6 +414,10 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
                 3 => kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
                 4 => pod_reply(&pod_with_rv(None, "5", false)),
                 5 => pod_reply(&rfailed),
+                6 => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    pod_reply(&rfailed)
+                }
                 _ => pod_reply(&pod_with_rv(Some("10.0.4.3"), "200", false)),
             }
         }
@@ -613,9 +617,12 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     apply!(Some("10.0.4.3"), "22", false);
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
+    let mut refl_init = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::Published), &def_h);
+    step!(far, Instant::now(), refl_init);
+    assert_eq!(refl_init.candidate, Some((ip3, PodIpSource::Published)));
 
-    // Terminal pod A resolved as live pod B via GET keeps A's key, while terminal B triggers confirmation;
-    // pacing cancellation releases the GET permit before post-IP reflector Postgres persistence.
+    // Terminal pod A resolved as live pod B via GET keeps A's key, while terminal B triggers confirmation
+    // with per-GET timeout windows; pacing cancellation releases the GET permit before Postgres persistence.
     let term_pod = |rv: &str| {
         let mut p = sandbox_pod(name, uid, id, 1, "Failed", Some("10.0.4.2"));
         p.metadata.resource_version = Some(rv.to_string());
@@ -631,12 +638,12 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     );
     step!(far, Instant::now(), state);
     assert_eq!(gets(), g_before + 1);
-    mode.store(5, Ordering::SeqCst);
+    mode.store(6, Ordering::SeqCst);
     apply_pod(&writer, &tx, name, term_pod("31"));
     let term_b = sub
         .reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut state)
         .await;
-    assert!(matches!(term_b, Err(SubstrateError::Unavailable { .. })) && gets() > g_before + 1);
+    assert!(matches!(term_b, Err(SubstrateError::Unavailable { .. })) && gets() >= g_before + 3);
 
     apply!(None, "215", false);
     let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
@@ -673,6 +680,28 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
         drop(pace_guard);
     }
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
+
+    {
+        writer.lock().unwrap().apply_watcher_event(&Event::Init);
+        writer.lock().unwrap().apply_watcher_event(&Event::InitDone);
+        mode.store(0, Ordering::SeqCst);
+        let mut h4 = Vec::new();
+        for _ in 0..4 {
+            h4.push(gate.acquire_until(far).await.unwrap());
+        }
+        let unpinned = PodProxyWaitTarget {
+            pod_uid: None,
+            ..target
+        };
+        let mut ufut = Box::pin(sub.resolve_cached_pod_ip_for_readiness(id, &unpinned, far, None));
+        tokio::select! { r = &mut ufut => panic!("early: {r:?}"), () = gate.wait_queued(true) => {} }
+        let mut stale_u = pod_with_rv(None, "225", true);
+        stale_u.metadata.uid = Some("uid-stale".to_string());
+        apply_pod(&writer, &tx, name, stale_u);
+        tokio::task::yield_now().await;
+        h4.pop();
+        assert_eq!(ufut.await?, Some((ip3, PodIpSource::Published)));
+    }
 
     use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
     assert!(finish_active(&db.pool, id, "forgotten").await?);

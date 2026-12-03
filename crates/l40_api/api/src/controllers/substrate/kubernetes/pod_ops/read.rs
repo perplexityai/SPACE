@@ -657,7 +657,7 @@ impl KubernetesSubstrate {
                 .held_permit()
                 .is_none()
                 .then(|| {
-                    self.lookup_cached_pod(pod_name, None, CacheTrustPolicy::SettledOnly)
+                    self.lookup_cached_pod(pod_name, expected_uid, CacheTrustPolicy::SettledOnly)
                         .or_else(|| {
                             nr.then(|| {
                                 self.lookup_cached_pod(
