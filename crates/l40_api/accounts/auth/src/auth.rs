@@ -61,7 +61,10 @@ fn password_verification_slots() -> usize {
 #[error("password verification could not run")]
 pub struct VerifierUnavailable;
 
-/// Wait for a password-verification slot; see [`PASSWORD_VERIFICATIONS`].
+/// Wait for a password-verification slot. At most half the available cores,
+/// rounded up, can verify passwords concurrently. Acquire a slot before
+/// opening a database transaction, so waiting for one holds no connection or
+/// row lock.
 pub async fn password_verification_slot()
 -> Result<tokio::sync::SemaphorePermit<'static>, VerifierUnavailable> {
     PASSWORD_VERIFICATIONS
