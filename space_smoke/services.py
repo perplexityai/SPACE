@@ -234,9 +234,21 @@ class SmokeServices:
             fixture._execution_environment_control = cast(Any, kind)
             fixture._campaign_control = cast(Any, kind)
             fixture._environment_placement_gate_control = cast(Any, kind)
+            fixture._firewall_rules_control = cast(Any, kind)
             if isinstance(ecw, EcwSdk):
                 fixture._ecw_creator = ecw
                 fixture._warm_pool_policy_ecw = ecw
+                # Nothing is created until the scenario asks for a sandbox.
+                fixture._probe_sandboxes = _ScenarioSandboxes(
+                    context=context,
+                    ecw=ecw,
+                    scenario_id=scenario_id,
+                    template=self.template_override or sandbox.template,
+                    timeout=sandbox.timeout,
+                    lifecycle=sandbox.lifecycle,
+                    allow_internet_access=None,
+                    network=None,
+                )
             fixture._warm_pool_policy_control = cast(Any, kind)
             if isinstance(kind, KindHarness) and isinstance(ecw, EcwSdk):
                 from space_smoke.private_template_build import PrivateTemplateBuildAssertions
