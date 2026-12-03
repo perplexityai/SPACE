@@ -784,7 +784,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     let deg_join = {
         let sub = Arc::clone(&sub);
         tokio::spawn(async move {
-            wait_create_ip(&sub, id1, &join_tgt(n1), Duration::from_secs(2)).await
+            wait_create_ip(&sub, id1, &join_tgt(n1), Duration::from_secs(10)).await
         })
     };
     tokio::time::sleep(Duration::from_millis(70)).await;
@@ -797,7 +797,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     let wait_released = |want: usize| {
         let (released, rel_notify) = (Arc::clone(&released), Arc::clone(&rel_notify));
         async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let notified = rel_notify.notified();
                     tokio::pin!(notified);
@@ -818,7 +818,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
         tokio::time::resume();
     };
     let mut hsub = build_reflector_substrate(counted_pool.clone(), sub.k8s.client.clone(), None).0;
-    hsub.budgets.readiness_unseen_pod_fallback = Duration::from_secs(2);
+    hsub.budgets.readiness_unseen_pod_fallback = Duration::from_secs(15);
     hsub.budgets.readiness_pod_get = Duration::from_millis(200);
     let hsub = Arc::new(hsub);
     let (q0, r0) = (
@@ -828,22 +828,25 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     let healthy_join = {
         let hsub = Arc::clone(&hsub);
         tokio::spawn(async move {
-            wait_create_ip(&hsub, id2, &join_tgt(n2), Duration::from_secs(30)).await
+            wait_create_ip(&hsub, id2, &join_tgt(n2), Duration::from_secs(60)).await
         })
     };
     wait_released(r0 + 1).await;
-    jump(Duration::from_millis(1500)).await;
+    tokio::task::yield_now().await;
+    let after_r1 = Instant::now();
+    jump(Duration::from_secs(8)).await;
     tokio::task::yield_now().await;
     assert_eq!(acquires.load(Ordering::SeqCst) - q0, 1);
-    jump(Duration::from_millis(600)).await;
+    jump((after_r1 + Duration::from_secs(16)).saturating_duration_since(Instant::now())).await;
     wait_released(r0 + 2).await;
-    jump(Duration::from_millis(180)).await;
+    tokio::task::yield_now().await;
+    jump(Duration::from_millis(250)).await;
     tokio::task::yield_now().await;
     assert_eq!(acquires.load(Ordering::SeqCst) - q0, 2);
-    jump(Duration::from_millis(80)).await;
+    jump(Duration::from_millis(900)).await;
     wait_released(r0 + 3).await;
     assert!(record_pod_metadata(&db.pool, id2, 1, Some(u2), None).await?);
-    jump(Duration::from_millis(260)).await;
+    jump(Duration::from_millis(1100)).await;
     assert_eq!(healthy_join.await??, Some((ip9, PodIpSource::Published)));
     assert_eq!(
         requests_matching(&log, &Method::GET)
@@ -856,31 +859,44 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     // 3. Non-dispatched pacing timeout before deadline parks at deadline instead of spinning.
     let mut paced_sub = build_reflector_substrate(counted_pool, sub.k8s.client.clone(), None).0;
     paced_sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(15);
-    paced_sub.readiness_fallback_gate = ReadinessFallbackGate::new(4, Duration::from_millis(250));
-    let far = Instant::now() + Duration::from_secs(5);
+    paced_sub.readiness_fallback_gate = ReadinessFallbackGate::new(4, Duration::from_secs(30));
+    let gate_far = Instant::now() + Duration::from_secs(60);
     assert!(
         paced_sub
             .readiness_fallback_gate
-            .pace_until(far)
+            .pace_until(gate_far)
             .await
             .map(|s| s.commit())
             .is_some()
     );
-    let q1 = acquires.load(Ordering::SeqCst);
-    let (obs_tx, _) = tokio::sync::watch::channel(None);
-    let timed_out = paced_sub
-        .reflect_until_pod_ip_assigned(
-            id4,
-            &tgt(n4, u4),
-            Instant::now() + Duration::from_millis(90),
-            &obs_tx,
-            None,
-        )
-        .await?;
+    let (q1, r1) = (
+        acquires.load(Ordering::SeqCst),
+        released.load(Ordering::SeqCst),
+    );
+    let paced_wait = tokio::spawn(async move {
+        let (obs_tx, _) = tokio::sync::watch::channel(None);
+        paced_sub
+            .reflect_until_pod_ip_assigned(
+                id4,
+                &tgt(n4, u4),
+                Instant::now() + Duration::from_secs(10),
+                &obs_tx,
+                None,
+            )
+            .await
+    });
+    wait_released(r1 + 1).await;
+    tokio::task::yield_now().await;
+    jump(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(acquires.load(Ordering::SeqCst) - q1, 1);
+    jump(Duration::from_secs(9)).await;
+    let timed_out = paced_wait.await??;
     let delta_paced = acquires.load(Ordering::SeqCst) - q1;
     assert_eq!((timed_out, delta_paced), (None, 1));
 
     // 4. Post-IP Creating row with pod_uid == None skips unfenced placement without retiring, backfills metadata, then records placement.
+    let far = Instant::now() + Duration::from_secs(30);
     let t3 = tgt(n3, u3);
     let mut post = PostIpProxyState::new(
         &sub,
