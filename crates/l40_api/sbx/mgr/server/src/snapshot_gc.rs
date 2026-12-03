@@ -21,10 +21,10 @@
 //!    at the artifact as either its committed current artifact or the
 //!    rollback predecessor of an in-progress suspend.
 //! 3. **Idle.** `now - last_touched_at >= idle`
-//!    (1 day). `last_touched_at` is bumped on every
-//!    lifecycle transition that opens the artifact's `local_path`,
-//!    so an artifact that hasn't been touched for a day is genuinely
-//!    cold.
+//!    (1 day). `last_touched_at` is set when the artifact row is
+//!    written (publication, or a suspend re-staging the same
+//!    identity) and moves forward when an in-place restore from it
+//!    returns success; a refused or failed restore leaves it alone.
 //! 4. **Outside the grace period.** Per [`pplx_space_lru_reaper`]'s
 //!    grace rule: `now - max(created_at, last_touched_at) >= grace`.
 //!    The grace period (default 1800 s, floor 60 s) defends against

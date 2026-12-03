@@ -1753,14 +1753,24 @@ impl SandboxManagerService {
         );
         drop(resume_span);
 
-        if let Some(lease) = restore_lease
-            && let Err(error) = lease.release()
-        {
-            tracing::warn!(
-                sandbox_id = %sandbox.id,
-                %error,
-                "failed to release restore lease after start_from_checkpoint; row may be stuck in 'restoring' until manual intervention",
-            );
+        if let Some(lease) = restore_lease {
+            if result.is_ok() {
+                if let Err(error) = lease.release() {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        "failed to release restore lease after start_from_checkpoint; row may be stuck in 'restoring' until manual intervention",
+                    );
+                }
+            } else {
+                // Touch only when `start_from_checkpoint` returns `Ok`. A
+                // refused or failed restore drops the lease, which returns
+                // the artifact to `ready` without resetting the reaper's idle
+                // clock, even one that loaded the snapshot before it failed.
+                // A non-blocking restore returns `Ok` once the VM has loaded
+                // its snapshot, so a later finalizer failure keeps the touch.
+                drop(lease);
+            }
         }
         match &result {
             Ok(_) => crate::metrics::snapshot::restore_completed(

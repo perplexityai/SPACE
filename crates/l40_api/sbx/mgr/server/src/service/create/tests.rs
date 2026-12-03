@@ -512,31 +512,27 @@ enum Seal {
     Unreadable,
 }
 
-/// A restore of a suspended sandbox from its local snapshot passes the VM
-/// launch-time admission as a restore activation before it asks node-manager
-/// to launch Firecracker. Node-manager refuses the launch, so the restore
-/// stops there. While the node refuses activations, sealed or with a seal
-/// row its startup couldn't read, the restore is refused before its claim:
-/// it requests no admission, allocates no network, begins no cleanup
-/// episode and leaves every row as it was, and node-manager is never asked
-/// to launch.
-#[rstest::rstest]
-#[tokio::test]
-async fn suspend_restore_is_admitted_before_the_vm_launches(
-    #[values(Seal::Unsealed, Seal::Sealed, Seal::Unreadable)] seal: Seal,
-) {
-    use crate::node_manager_transport::fake::FakeNodeManager;
-    use crate::service::start_support::{ActivationAdmissionKind, REQUESTED_VM_ACTIVATIONS};
+/// A suspended pool member whose restore source is its registered local
+/// suspend snapshot. The snapshot's artifact was last touched at the epoch,
+/// so a touch shows whichever second it lands in.
+struct SuspendedLocalSnapshot {
+    id: String,
+    local_artifact_id: String,
+    definition: pplx_space_execution_common::environment::EnvironmentDefinition,
+    producer: pplx_space_execution_spec::ExecutionMetadata,
+}
+
+/// Inserts a [`SuspendedLocalSnapshot`] and writes the files its restore
+/// reads under `cache`.
+fn suspended_local_snapshot(
+    conn: &crate::db::Connection,
+    cache: &std::path::Path,
+) -> SuspendedLocalSnapshot {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_content_digest::ContentHash;
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_spec::{RuntimeKind, SnapshotExecutionMetadata};
-    use pplx_space_node_mgr_client::proto::{
-        AllocateRequest, AllocateResponse, ExecutionEnvironmentSelection, LaunchSandboxResponse,
-        NetworkPoolStatusRequest, NetworkPoolStatusResponse, PrepareSandboxResponse,
-        ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
-    };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
 
     let compiled =
@@ -544,14 +540,11 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
             .unwrap();
     let definition = compiled[0].definition().clone();
     let producer = definition.execution_requirements().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let cache = directory.path().join("cache");
-    let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
     let template_hash: ContentHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
     crate::db::insert_sandbox(
-        &conn,
+        conn,
         crate::db::InsertSandboxParams {
             id: &id,
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
@@ -576,8 +569,10 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
         },
     )
     .unwrap();
-    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &producer).unwrap();
-    crate::service::tests::service_tests::register_full_suspend_artifact(&conn, &id);
+    crate::db::upsert_sandbox_execution_metadata(conn, &id, &producer).unwrap();
+    let local_artifact_id =
+        crate::service::tests::service_tests::register_full_suspend_artifact(conn, &id).to_string();
+    crate::db::test_fixtures::aged::local_artifact_idle_since_epoch(conn, &local_artifact_id);
     let instance = cache.join(&id).join("instance");
     let snapshot = cache.join(&id).join("snapshot");
     std::fs::create_dir_all(&instance).unwrap();
@@ -601,20 +596,30 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
     .unwrap();
     std::fs::write(snapshot.join("vmstate"), b"vmstate").unwrap();
     std::fs::write(snapshot.join("memory"), b"memory").unwrap();
-
-    if seal == Seal::Unreadable {
-        conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
-            .unwrap();
+    SuspendedLocalSnapshot {
+        id,
+        local_artifact_id,
+        definition,
+        producer,
     }
-    let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let admitted_at_launch = Arc::new(std::sync::Mutex::new(None));
-    let in_flight_at_launch = Arc::new(std::sync::Mutex::new(None));
-    let seal_slot = Arc::new(std::sync::Mutex::new(
-        None::<Arc<crate::activation_seal::ActivationSeal>>,
-    ));
-    let selected = producer.clone();
-    let node = FakeNodeManager::default()
+}
+
+/// A node-manager that answers a restore of `snapshot` up to its VM launch,
+/// counting the network allocations it makes in `allocations`.
+fn restore_node_manager(
+    snapshot: &SuspendedLocalSnapshot,
+    allocations: &Arc<std::sync::atomic::AtomicUsize>,
+) -> crate::node_manager_transport::fake::FakeNodeManager {
+    use pplx_space_node_mgr_client::proto::{
+        AllocateRequest, AllocateResponse, ExecutionEnvironmentSelection, NetworkPoolStatusRequest,
+        NetworkPoolStatusResponse, PrepareSandboxResponse, ResolveExecutionEnvironmentRequest,
+        ResolveExecutionEnvironmentResponse,
+    };
+
+    let definition = snapshot.definition.clone();
+    let selected = snapshot.producer.clone();
+    let allocations = Arc::clone(allocations);
+    crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
             Ok(NetworkPoolStatusResponse {
                 sandbox_cgroup_memory_mib: 4096,
@@ -633,15 +638,12 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
                 })
             },
         )
-        .unary("Allocate", {
-            let allocations = Arc::clone(&allocations);
-            move |_: AllocateRequest| {
-                allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(AllocateResponse {
-                    sandbox_uid: 10_000,
-                    ..Default::default()
-                })
-            }
+        .unary("Allocate", move |_: AllocateRequest| {
+            allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(AllocateResponse {
+                sandbox_uid: 10_000,
+                ..Default::default()
+            })
         })
         .unary("PrepareSandbox", |request: PrepareSandboxRequest| {
             Ok(PrepareSandboxResponse {
@@ -649,6 +651,62 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
                 ..Default::default()
             })
         })
+}
+
+/// The snapshot artifact's state and the second it was last touched.
+fn local_artifact_state_and_touch(
+    service: &SandboxManagerService,
+    snapshot: &SuspendedLocalSnapshot,
+) -> (String, i64) {
+    let db = service.db.lock().unwrap();
+    let (_, state) =
+        crate::db::local_artifact_leases::artifact_path_and_state(&db, &snapshot.local_artifact_id)
+            .unwrap()
+            .unwrap();
+    let (_, last_touched_at, _, _) = crate::db::local_artifact_leases::gc_checkout_evidence(
+        &db,
+        &snapshot.local_artifact_id,
+        &snapshot.id,
+    )
+    .unwrap()
+    .unwrap();
+    (state, last_touched_at.get())
+}
+
+/// A restore of a suspended sandbox from its local snapshot passes the VM
+/// launch-time admission as a restore activation before it asks node-manager
+/// to launch Firecracker. Node-manager refuses the launch, so the restore
+/// stops there. While the node refuses activations, sealed or with a seal
+/// row its startup couldn't read, the restore is refused before its claim:
+/// it requests no admission, allocates no network, begins no cleanup
+/// episode and leaves every row as it was, and node-manager is never asked
+/// to launch. Refused before the VM launch, the restore read no snapshot
+/// state, so its artifact is `ready` again and still idle from the epoch.
+#[rstest::rstest]
+#[tokio::test]
+async fn suspend_restore_is_admitted_before_the_vm_launches(
+    #[values(Seal::Unsealed, Seal::Sealed, Seal::Unreadable)] seal: Seal,
+) {
+    use crate::service::start_support::{ActivationAdmissionKind, REQUESTED_VM_ACTIVATIONS};
+    use pplx_space_node_mgr_client::proto::LaunchSandboxResponse;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let conn = crate::db::test_conn();
+    let snapshot = suspended_local_snapshot(&conn, &cache);
+    let id = snapshot.id.clone();
+    if seal == Seal::Unreadable {
+        conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
+            .unwrap();
+    }
+    let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let admitted_at_launch = Arc::new(std::sync::Mutex::new(None));
+    let in_flight_at_launch = Arc::new(std::sync::Mutex::new(None));
+    let seal_slot = Arc::new(std::sync::Mutex::new(
+        None::<Arc<crate::activation_seal::ActivationSeal>>,
+    ));
+    let node = restore_node_manager(&snapshot, &allocations)
         .unary("LaunchSandbox", {
             let admitted = Arc::clone(&admitted);
             let admitted_at_launch = Arc::clone(&admitted_at_launch);
@@ -749,7 +807,88 @@ async fn suspend_restore_is_admitted_before_the_vm_launches(
             vec![ActivationAdmissionKind::Restore]
         );
     }
+    assert_eq!(
+        local_artifact_state_and_touch(&service, &snapshot),
+        ("ready".to_owned(), 0),
+        "{seal:?}: the restore returns its artifact untouched"
+    );
     service.activation_seal.assert_quiesced();
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(30), service.task_tracker.wait())
+        .await
+        .expect("service tasks stop within 30 seconds of shutdown");
+}
+
+/// A restore that succeeds used its local snapshot: it returns the snapshot's
+/// artifact to `ready` and touches it, so the reaper's idle clock restarts.
+/// A blocking restore to `Paused` waits for no guest, so node-manager
+/// accepting each call is enough for it to succeed.
+#[tokio::test]
+async fn a_successful_restore_touches_its_local_snapshot_artifact() {
+    use pplx_space_node_mgr_client::proto::{
+        LaunchRequest, LaunchResponse, LaunchSandboxResponse, RestoreVmStateRequest,
+        RestoreVmStateResponse,
+    };
+    use pplx_space_sbx_mgr_client::proto::WakeTargetState;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let conn = crate::db::test_conn();
+    let snapshot = suspended_local_snapshot(&conn, &cache);
+    let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let node = restore_node_manager(&snapshot, &allocations)
+        .unary("LaunchSandbox", |_: LaunchSandboxRequest| {
+            Ok(LaunchSandboxResponse {
+                pid: 4242,
+                ..Default::default()
+            })
+        })
+        .unary("Launch", |_: LaunchRequest| {
+            Ok(LaunchResponse {
+                pid: 4243,
+                ..Default::default()
+            })
+        })
+        .unary("RestoreVmState", |_: RestoreVmStateRequest| {
+            Ok(RestoreVmStateResponse {})
+        })
+        .serve();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.start_sandbox_with_upgrade_authority(
+            StartRequest {
+                sandbox_id: snapshot.id.clone(),
+                checkpoint: Some("suspend".into()),
+                blocking: true,
+                target_state: WakeTargetState::Paused as i32,
+                ..Default::default()
+            },
+            false,
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+            crate::service::start::StartAdmission::default(),
+        ),
+    )
+    .await
+    .expect("the restore finishes within 30 seconds")
+    .expect("node-manager accepts every call of the restore");
+
+    assert_eq!(
+        service.lookup_sandbox(&snapshot.id).unwrap().state,
+        SandboxStatus::from(SandboxState::Paused)
+    );
+    let (state, last_touched_at) = local_artifact_state_and_touch(&service, &snapshot);
+    assert_eq!(state, "ready");
+    assert_ne!(last_touched_at, 0, "the restore did not touch its artifact");
     service.shutdown_token.cancel();
     service.task_tracker.close();
     tokio::time::timeout(Duration::from_secs(30), service.task_tracker.wait())
