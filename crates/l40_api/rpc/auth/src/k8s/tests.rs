@@ -449,24 +449,41 @@ async fn peer_node_identity_is_confined_to_template_export() {
 #[tokio::test]
 async fn service_port_identity_is_confined_to_port_and_bridge_calls() {
     let username = "system:serviceaccount:space:space-internal-api";
-    let mut config = test_k8s_config();
-    config
-        .node_api_allowed_usernames
-        .insert(username.to_owned());
-    config
-        .node_api_service_port_usernames
-        .insert(username.to_owned());
-    // Listing the account for policy or wait-ready trust, or on the internal
-    // surface, must not widen what the service-port caller may call.
-    config
-        .node_api_trusted_policy_usernames
-        .insert(username.to_owned());
-    config
-        .node_api_trusted_wait_ready_usernames
-        .insert(username.to_owned());
-    config
-        .node_api_internal_allowed_usernames
-        .insert(username.to_owned());
+    // Built from the documented settings, with the bare account name, so the
+    // restriction is the one a deployment configures. Listing the account for
+    // policy or wait-ready trust, or on the internal surface, must not widen
+    // what the service-port caller may call.
+    let mut env = pplx_space_test_env::TestEnv::default();
+    for (name, value) in [
+        ("SPACE_K8S_TOKEN_AUTH_ENABLED", "true"),
+        ("KUBERNETES_SERVICE_HOST", "unused.invalid"),
+        ("SPACE_K8S_TOKEN_AUTH_NAMESPACE", "space"),
+        (
+            "SPACE_NODE_API_AUTH_ALLOWED_SERVICE_ACCOUNTS",
+            "space-internal-api",
+        ),
+        (
+            "SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS",
+            "space-internal-api",
+        ),
+        (
+            "SPACE_NODE_API_AUTH_TRUSTED_POLICY_SERVICE_ACCOUNTS",
+            "space-internal-api",
+        ),
+        (
+            "SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS",
+            "space-internal-api",
+        ),
+        (
+            "SPACE_NODE_API_INTERNAL_AUTH_ALLOWED_SERVICE_ACCOUNTS",
+            "space-internal-api",
+        ),
+    ] {
+        env.set(name, value);
+    }
+    let config = K8sTokenAuthConfig::from_environment(&env)
+        .unwrap()
+        .expect("Kubernetes auth is enabled");
     let (reviewer, calls) =
         reviewer_returning_status(config, token_review_status("space-node-api", username));
     let token = projected_token();
@@ -492,7 +509,13 @@ async fn service_port_identity_is_confined_to_port_and_bridge_calls() {
             .authenticate(NodeRole::Worker, AuthSurface::Normal, method, &token)
             .await;
         if allowed {
-            result.unwrap_or_else(|error| panic!("{method}: {error}"));
+            let caller = result.unwrap_or_else(|error| panic!("{method}: {error}"));
+            // Wait-ready trust never lets a service-port caller skip the route token.
+            assert_eq!(
+                caller.wait_ready_lifecycle_authority(),
+                WaitReadyLifecycleAuthority::Denied,
+                "{method}"
+            );
         } else {
             assert_eq!(
                 result.unwrap_err().code(),

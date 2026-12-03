@@ -334,6 +334,12 @@ impl K8sTokenReviewer {
         if policy.service_port_usernames.contains(username)
             && !service_port_method(policy.role, method)
         {
+            crate::metrics::node_api_decision(
+                "k8s",
+                surface.as_str(),
+                "deny",
+                "service_port_method_not_allowed",
+            );
             return Err(Status::permission_denied(
                 "service-port service account is not allowed for this node-api method",
             ));
@@ -765,6 +771,7 @@ impl AuthPolicy<'_> {
             .trusted_wait_ready_usernames
             .is_some_and(|usernames| usernames.contains(username))
             && !self.guest_bridge_usernames.contains(username)
+            && !self.service_port_usernames.contains(username)
         {
             WaitReadyLifecycleAuthority::Granted
         } else {
