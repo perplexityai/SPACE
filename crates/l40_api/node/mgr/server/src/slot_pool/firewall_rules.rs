@@ -24,6 +24,10 @@ pub mod observe;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Longest install error a report carries, so 16,384 slots stay well inside
+/// a 4 MiB message; the report store keeps no more.
+pub const MAX_INSTALL_ERROR_BYTES: usize = 128;
+
 #[derive(Clone, Debug)]
 pub struct SlotFirewallRequest {
     pub node_id: NodeId,
@@ -143,6 +147,21 @@ impl SlotFirewallAttempt {
     /// check. It admits no traffic; a later reader revalidates.
     pub fn verified(&self) -> bool {
         self.readback == Verification::Match && self.current.is_ok()
+    }
+
+    /// nft's error, cut to [`MAX_INSTALL_ERROR_BYTES`], when the submission
+    /// failed or never reported and the readback then didn't match.
+    pub fn refused(&self) -> Option<String> {
+        let mut error = match &self.submitted {
+            Some(InstallOutcome::Rejected { stderr }) => stderr.clone(),
+            Some(InstallOutcome::Unknown { error }) => error.to_string(),
+            Some(InstallOutcome::Committed) | None => return None,
+        };
+        if self.readback == Verification::Match {
+            return None;
+        }
+        error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
+        Some(error)
     }
 }
 

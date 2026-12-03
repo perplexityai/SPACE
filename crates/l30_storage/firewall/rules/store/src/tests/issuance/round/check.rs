@@ -150,10 +150,10 @@ async fn report(
     let slots = slots
         .iter()
         .zip(0..)
-        .map(|(&outcome, slot_id)| SlotEvidence {
+        .map(|(outcome, slot_id)| SlotEvidence {
             slot_id,
             slot_generation: 1,
-            outcome,
+            outcome: outcome.clone(),
         })
         .collect();
     Ok(Report::new(
@@ -543,7 +543,7 @@ async fn a_held_wakeup_is_waited_on_and_left_as_it_is() -> TestResult {
     assert_eq!(
         check_queued(&db.pool, &target, Queue::HeldAdvancesClock(ahead * 2)).await?,
         Check::Charged {
-            unproven,
+            unproven: unproven.clone(),
             attempts: 1
         }
     );
@@ -805,7 +805,14 @@ async fn incomplete_answers_settle_rather_than_match() -> TestResult {
     for (census, outcome, done) in cases {
         let target = due(&db.pool, rollout).await?;
         let question = opened(&db.pool, &target).await?;
-        let answer = report(&db.pool, rollout, question, census, &[outcome]).await?;
+        let answer = report(
+            &db.pool,
+            rollout,
+            question,
+            census,
+            std::slice::from_ref(&outcome),
+        )
+        .await?;
         accepted(&db.pool, node, &answer).await?;
         let expected = if done {
             Check::Done {

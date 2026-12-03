@@ -27,8 +27,8 @@ use crate::lease::{requeue_item, stored_error};
 use crate::report::{CensusV1, ReportV1, SlotV1};
 use crate::round::{Locked, Pending, Unasked, lock_question, open_asked};
 use crate::{
-    CensusGap, ItemPhase, LeasedTarget, OpenRefusal, REPORT_MAX_AGE, Requeue, UnknownReason,
-    Wakeup, roll_back,
+    CensusGap, Failure, ItemPhase, LeasedTarget, OpenRefusal, REPORT_MAX_AGE, Requeue,
+    UnknownReason, Wakeup, roll_back,
 };
 
 /// How a check paces and judges its node. No production values are approved.
@@ -96,7 +96,7 @@ pub trait RecheckWakeup: Wakeup {
 }
 
 /// What [`check_target`] did. `attempts` is the item's count after the write.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Check {
     /// This call opened the round and queued the wakeup; the lease ended
     /// waiting.
@@ -136,10 +136,17 @@ pub enum Wait {
 }
 
 /// Why a check didn't prove its assignment, as the item's `last_error` says.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Unproven {
     /// A slot enforced other rules with no apply pending.
     RulesMismatch { round: u64 },
+    /// An install of the assignment failed on a slot and none has verified
+    /// there since, with nft's error.
+    InstallRefused {
+        round: u64,
+        slot_id: u32,
+        error: String,
+    },
     /// Past the attempt deadline, nothing in `round` counted.
     NoProof { round: u64 },
     /// The host names no directory only managed namespaces occupy, so no
@@ -156,6 +163,14 @@ impl fmt::Display for Unproven {
             Self::RulesMismatch { round } => {
                 write!(f, "round {round} found a slot enforcing other rules")
             }
+            Self::InstallRefused {
+                round,
+                slot_id,
+                error,
+            } => write!(
+                f,
+                "round {round}: slot {slot_id} refused the install: {error}"
+            ),
             Self::NoProof { round } => write!(
                 f,
                 "no current proof by the attempt deadline; last round {round}"
@@ -208,6 +223,9 @@ enum Answer {
     Match,
     /// A slot enforces other rules with no apply pending.
     Mismatch,
+    /// An install of the assignment failed on a slot and none has verified
+    /// there since.
+    Refused { slot_id: u32, error: String },
     /// The host names no directory only managed namespaces occupy.
     Unowned,
     /// None of these yet.
@@ -290,6 +308,14 @@ async fn check(
                         let unproven = Unproven::RulesMismatch { round };
                         return charge(tx, &judged, policy, unproven, wakeup).await;
                     }
+                    Some(Answer::Refused { slot_id, error }) if fresh => {
+                        let unproven = Unproven::InstallRefused {
+                            round,
+                            slot_id,
+                            error,
+                        };
+                        return charge(tx, &judged, policy, unproven, wakeup).await;
+                    }
                     Some(Answer::Unowned) if fresh => {
                         let unproven = Unproven::CensusUnowned { round };
                         return finish(tx, &judged, Outcome::Failed(unproven)).await;
@@ -357,6 +383,18 @@ fn answer(
         return Ok(None);
     }
     let failed = |slot: &SlotV1| matches!(slot, SlotV1::Failed { .. });
+    // Named over a mismatch: it says why the slot lacks the rules.
+    let refused = report.slots.iter().find_map(|slot| match slot {
+        SlotV1::Failed {
+            slot_id,
+            reason: Failure::InstallRefused { error },
+            ..
+        } => Some(Answer::Refused {
+            slot_id: *slot_id,
+            error: error.clone(),
+        }),
+        _ => None,
+    });
     let verified = |slot: &SlotV1| {
         matches!(
             slot,
@@ -367,7 +405,9 @@ fn answer(
                 }
         )
     };
-    Ok(Some(if report.slots.iter().any(failed) {
+    Ok(Some(if let Some(refused) = refused {
+        refused
+    } else if report.slots.iter().any(failed) {
         Answer::Mismatch
     } else if report.census_gaps.contains(&CensusGap::Unowned) {
         Answer::Unowned
@@ -505,7 +545,7 @@ async fn finish(
     outcome: Outcome,
 ) -> Result<Check, sqlx::Error> {
     let target = judged.target;
-    let (phase, error) = match outcome {
+    let (phase, error) = match &outcome {
         Outcome::Done { .. } => (ItemPhase::Done, None),
         Outcome::Failed(unproven) => (ItemPhase::Failed, stored_error(&unproven.to_string())),
     };

@@ -272,7 +272,12 @@ pub(crate) enum Fault {
     Drops,
     /// Commits, then fails every listing.
     Unlistable,
+    /// Refuses without committing, as nft does a ruleset the kernel rejects.
+    Refuses,
 }
+
+/// What nft says when it refuses a submission.
+pub(crate) const REFUSAL: &str = "Error: Could not process rule: Operation not supported";
 
 /// The nft commands the fake answers, as [`FakeHost::commands`] records them.
 const SUBMIT: &str = "-j -f -";
@@ -294,7 +299,7 @@ fn fire(slot: &Hook) {
 
 pub(crate) struct FakeHost {
     links: TempDir,
-    fault: Option<Fault>,
+    pub(crate) fault: Mutex<Option<Fault>>,
     pub(crate) tables: Mutex<HashMap<NamespaceIdentity, Vec<Value>>>,
     /// Each install's namespace and the table it submitted.
     installs: Mutex<Vec<(NamespaceIdentity, Vec<Value>)>>,
@@ -312,7 +317,7 @@ impl FakeHost {
     pub(crate) fn new(fault: Option<Fault>) -> Arc<Self> {
         Arc::new(Self {
             links: tempfile::tempdir().unwrap(),
-            fault,
+            fault: Mutex::new(fault),
             tables: Mutex::default(),
             installs: Mutex::default(),
             calls: Mutex::default(),
@@ -357,6 +362,7 @@ impl FakeHost {
     pub(crate) fn reply(&self, netns: &File, args: &[&str], stdin: &[u8]) -> Option<Output> {
         let namespace = identity(netns.metadata()).unwrap();
         let command = args.join(" ");
+        let fault = *self.fault.lock().unwrap();
         self.calls
             .lock()
             .unwrap()
@@ -367,17 +373,21 @@ impl FakeHost {
                 .lock()
                 .unwrap()
                 .push((namespace, table.clone()));
-            if self.fault != Some(Fault::Drops) {
+            if !matches!(fault, Some(Fault::Drops | Fault::Refuses)) {
                 self.tables.lock().unwrap().insert(namespace, table);
             }
             fire(&self.installed);
-            return match self.fault {
+            return match fault {
                 Some(Fault::Rejects) => Some(output(1, Vec::new())),
+                Some(Fault::Refuses) => Some(Output {
+                    stderr: REFUSAL.into(),
+                    ..output(1, Vec::new())
+                }),
                 Some(Fault::TimesOut) => None,
                 _ => Some(output(0, Vec::new())),
             };
         }
-        if self.fault == Some(Fault::Unlistable) {
+        if fault == Some(Fault::Unlistable) {
             return Some(output(1, Vec::new()));
         }
         let table = self.tables.lock().unwrap().get(&namespace).cloned();
@@ -659,6 +669,58 @@ async fn submit_outcome_and_readback_are_reported_separately() {
         assert_eq!(attempt.verified(), readback == "match", "{fault:?}");
         assert_eq!(host.installs().len(), 1, "{fault:?}: submitted once");
         assert_eq!(host.commands(), commands, "{fault:?}");
+    }
+}
+
+// Catches a failed install left unremembered, a timed-out, killed or stale one
+// among them; one remembered though its readback matched or nft reported
+// success; or an error kept past its bound or cut inside a character.
+#[test]
+fn only_a_failed_install_left_unmatched_is_refused() {
+    let long = format!("nos{}", "\u{20ac}".repeat(50));
+    let cut = format!("nos{}", "\u{20ac}".repeat(41));
+    let rejected = || {
+        Some(InstallOutcome::Rejected {
+            stderr: long.clone(),
+        })
+    };
+    let timed_out = || {
+        Some(InstallOutcome::Unknown {
+            error: io::ErrorKind::TimedOut.into(),
+        })
+    };
+    let mismatch = || Verification::Mismatch(String::new());
+    let inconclusive = || Verification::Inconclusive(String::new());
+    let (current, stale) = (|| Ok(()), || Err(Stale::Slot));
+    for (submitted, readback, current, refused) in [
+        (rejected(), mismatch(), current(), Some(cut.clone())),
+        (rejected(), inconclusive(), stale(), Some(cut)),
+        (
+            timed_out(),
+            mismatch(),
+            current(),
+            Some("timed out".to_owned()),
+        ),
+        (rejected(), Verification::Match, current(), None),
+        (timed_out(), Verification::Match, current(), None),
+        (Some(InstallOutcome::Committed), mismatch(), current(), None),
+    ] {
+        let attempt = SlotFirewallAttempt {
+            node_id: NODE,
+            assignment_generation: 12,
+            revision_id: Uuid::from_u128(12),
+            slot_id: 0,
+            slot_generation: 1,
+            sandbox_id: None,
+            namespace: NamespaceIdentity {
+                device: 1,
+                inode: 1,
+            },
+            submitted,
+            readback,
+            current,
+        };
+        assert_eq!(attempt.refused(), refused, "{attempt:?}");
     }
 }
 

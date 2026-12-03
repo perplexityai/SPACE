@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::proto::node_manager_server::NodeManagerServer;
+use crate::slot_pool::firewall_rules::tests::REFUSAL;
 
 const TOKEN_PATH: &str = "SPACE_CLUSTER_API_TOKEN_PATH";
 
@@ -54,9 +55,9 @@ async fn observation_and_item(pool: &sqlx::PgPool) -> (serde_json::Value, String
     (serde_json::from_str(&observation).unwrap(), item)
 }
 
-// Catches a pending round left for a wake, evidence lost or made favorable on
-// the way, an answer not stored for its round, or a report that touches the
-// rollout.
+// Catches a pending round left for a wake, evidence (a refusal's error too)
+// lost or made favorable on the way, an answer not stored for its round, or a
+// report that touches the rollout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,11 +109,12 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     };
     let (_, item) = observation_and_item(pool).await;
 
-    // Slot 1 is bound; leased slot 0 and idle slot 2 keep another ruleset, and
-    // leased slot 3's namespace is gone.
+    // Slot 1 is bound and refuses the install; leased slot 0 and idle slot 2
+    // keep another ruleset, and leased slot 3's namespace is gone.
     use SlotState::{Leased, Ready};
     let states = [Leased, Leased, Ready, Leased];
-    let bound = bind_slots(BoundSlots::One(SLOT), None, None, WAIT, &states).await;
+    let refuses = Some(Fault::Refuses);
+    let bound = bind_slots(BoundSlots::One(SLOT), refuses, None, WAIT, &states).await;
     // Each slot its own lifecycle, so evidence given another slot's shows.
     let lifecycle = |slot: u32| 10 + i64::from(slot);
     for (slot, state) in (0..).zip(states) {
@@ -169,14 +171,14 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let assignment = instructions.assignment.unwrap();
     let (observation, item_after) = observation_and_item(pool).await;
     assert_eq!(observation["accepted_round"], round.round);
-    let slot = |slot_id, outcome: &str, reason: Option<&str>| {
+    let slot = |slot_id, outcome: &str, reason: Option<serde_json::Value>| {
         let mut slot = serde_json::json!({
             "slot_id": slot_id,
             "slot_generation": lifecycle(slot_id),
             "outcome": outcome,
         });
         if let Some(reason) = reason {
-            slot["reason"] = reason.into();
+            slot["reason"] = reason;
         }
         slot
     };
@@ -192,10 +194,10 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
             "census_gaps": [{"gap": "missing", "slot_id": 3}],
             "extra_namespaces": 0,
             "slots": [
-                slot(0, "failed", Some("rules_mismatch")),
-                slot(1, "verified", None),
-                slot(2, "failed", Some("rules_mismatch")),
-                slot(3, "unknown", Some("namespace_missing")),
+                slot(0, "failed", Some("rules_mismatch".into())),
+                slot(1, "failed", Some(serde_json::json!({"install_refused": {"error": REFUSAL}}))),
+                slot(2, "failed", Some("rules_mismatch".into())),
+                slot(3, "unknown", Some("namespace_missing".into())),
             ],
         })
     );
