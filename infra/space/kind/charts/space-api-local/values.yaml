@@ -241,8 +241,9 @@ dataPlaneInternalUrl: http://space-data-plane:8090
 # Observe needs no allowlist to classify traffic: an id outside
 # SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS, or none, lands in the shared
 # `unspecified` bucket, which is metered like any other
-# (`ClientKey::classify` in crates/l40_api/api/src/client_concurrency), so the
-# allowlist stays at its empty default.
+# (`ClientKey::classify` in
+# crates/l40_api/sandbox/admission/src/client_concurrency), so the allowlist
+# stays at its empty default.
 clusterActivationAdmission:
   enabled: ""
 clientConcurrency:

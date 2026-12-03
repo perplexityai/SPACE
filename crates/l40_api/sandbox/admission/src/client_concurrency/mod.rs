@@ -86,16 +86,18 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
-use crate::metrics::sandbox::api::ClientIdTag;
-use crate::metrics::sandbox::api::client_limit::{self, Decision, Operation, Reason};
+use crate::metrics::client_limit::{self, Decision, Operation, Reason};
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_API_CLIENT_CONCURRENCY_LIMITER_FLAG,
     SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG,
 };
 use pplx_space_k8s_ids::LabelValue;
+use pplx_space_substrate::metrics::sandbox::api::ClientIdTag;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -387,7 +389,7 @@ fn intern_override_client_id(id: &str) -> Option<&'static str> {
 /// work that runs outside the admitting request's scope. Admission persists
 /// only an ID it already resolved, so the executing process need not hold the
 /// allowlist; the ID is interned like an override key, under the same cap.
-pub(crate) fn persisted_client_id_tag(client_id: Option<&str>) -> ClientIdTag {
+pub fn persisted_client_id_tag(client_id: Option<&str>) -> ClientIdTag {
     match ClientKey::normalize(client_id) {
         Some(id) if check_client_id(id).is_ok() => {
             intern_override_client_id(id).map_or(ClientIdTag::OVERFLOW, ClientIdTag::allowlisted)
@@ -803,7 +805,7 @@ impl ClientConcurrencyLimiter {
             interval_secs = crate::limiter_liveness::HEARTBEAT_INTERVAL.as_secs(),
             "per-client concurrency limiter liveness heartbeat starting"
         );
-        crate::limiter_liveness::run_heartbeat(
+        pplx_space_service_lifecycle::run_heartbeat(
             crate::limiter_liveness::HEARTBEAT_INTERVAL,
             shutdown_token,
             client_limit::heartbeat,

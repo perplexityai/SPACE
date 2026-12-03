@@ -591,6 +591,41 @@ impl Substrate {
     }
 }
 
+/// The admission engines read the substrate through these, each the inherent
+/// method of the same name.
+impl pplx_space_sandbox_admission::AdmissionSignals for Substrate {
+    fn activation_client_attribution(&self) -> ActivationClientAttribution {
+        Substrate::activation_client_attribution(self)
+    }
+
+    fn live_sandboxes_for_client(
+        &self,
+        ids: &CountedIds,
+        activating: Option<SandboxId>,
+        already_pending: &std::collections::HashSet<SandboxId>,
+    ) -> LiveSandboxCount {
+        Substrate::live_sandboxes_for_client(self, ids, activating, already_pending)
+    }
+
+    fn eligible_start_node_count(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<u64>, SubstrateError>> {
+        Box::pin(Substrate::eligible_start_node_count(self))
+    }
+
+    fn network_slot_headroom(&self) -> NetworkSlotHeadroom {
+        Substrate::network_slot_headroom(self)
+    }
+
+    fn unscheduled_pod_backlog(&self) -> UnscheduledPodBacklog {
+        Substrate::unscheduled_pod_backlog(self)
+    }
+
+    fn set_unscheduled_pod_reconfirm_threshold(&self, threshold: Option<std::num::NonZeroU64>) {
+        Substrate::set_unscheduled_pod_reconfirm_threshold(self, threshold);
+    }
+}
+
 // A forwarding impl that omits a defaulted method silently gives both substrates the default.
 #[deny(clippy::missing_trait_methods)]
 impl SubstrateAdapter for Substrate {

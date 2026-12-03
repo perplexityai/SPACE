@@ -4,7 +4,7 @@
 //! A cap check counts the client's live sandboxes from two places
 //! (RFC "Per-client admission independent of the substrate", Decision 5):
 //!
-//! - the substrate, through [`Substrate::live_sandboxes_for_client`]: on
+//! - the substrate, through [`AdmissionSignals::live_sandboxes_for_client`]: on
 //!   Kubernetes, the sandbox and restore pods the reflector shows labeled with
 //!   the client's id. Direct can't count and answers unknown, so the cap
 //!   admits there.
@@ -53,7 +53,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::metrics::sandbox::api::client_live_cap::{self, Check, Decision, Reason};
+use crate::metrics::client_live_cap::{self, Check, Decision, Reason};
 use pplx_space_accounts::ClientId;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG,
@@ -63,7 +63,8 @@ use pplx_space_sandbox_admission_store::{
 };
 use pplx_space_sandbox_model::SandboxId;
 
-use crate::controllers::substrate::{LiveSandboxCount, LiveSandboxCountUnknown, Substrate};
+use crate::AdmissionSignals;
+use pplx_space_substrate::{LiveSandboxCount, LiveSandboxCountUnknown};
 
 #[cfg(test)]
 mod tests;
@@ -312,7 +313,7 @@ pub struct ClientLiveCap {
 }
 
 struct Inner {
-    substrate: Substrate,
+    substrate: Box<dyn AdmissionSignals>,
     store: Option<LivePendingSet>,
     config: ClientLiveCapConfig,
     feature_flags: FeatureFlagClient,
@@ -382,12 +383,12 @@ fn unknown_reason(reason: LiveSandboxCountUnknown) -> Reason {
 }
 
 impl ClientLiveCap {
-    pub fn new(substrate: Substrate, feature_flags: FeatureFlagClient) -> Self {
+    pub fn new(substrate: impl AdmissionSignals, feature_flags: FeatureFlagClient) -> Self {
         Self::with_config(substrate, ClientLiveCapConfig::from_env(), feature_flags)
     }
 
     pub fn with_config(
-        substrate: Substrate,
+        substrate: impl AdmissionSignals,
         config: ClientLiveCapConfig,
         feature_flags: FeatureFlagClient,
     ) -> Self {
@@ -403,7 +404,7 @@ impl ClientLiveCap {
         };
         Self {
             inner: Arc::new(Inner {
-                substrate,
+                substrate: Box::new(substrate),
                 store,
                 config,
                 feature_flags,
@@ -420,9 +421,9 @@ impl ClientLiveCap {
     /// A cap of `per_client` on the listed `client`, over its own pending-set
     /// prefix in the Redis at `redis_url`, whose members lapse after `ttl`:
     /// for other modules' tests that need a real cap.
-    #[cfg(all(test, feature = "kubernetes"))]
-    pub(crate) fn for_tests(
-        substrate: Substrate,
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(
+        substrate: impl AdmissionSignals,
         redis_url: &str,
         client: &str,
         per_client: NonZeroU64,
@@ -462,8 +463,8 @@ impl ClientLiveCap {
     }
 
     /// This cap with its pending set under its own prefix, and `timing`.
-    #[cfg(test)]
-    fn isolated(mut self, name: &str, timing: PendingTiming) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn isolated(mut self, name: &str, timing: PendingTiming) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("isolated before the cap is shared");
         inner.store = inner.store.take().map(|store| store.isolated(name));
         inner.timing = timing;

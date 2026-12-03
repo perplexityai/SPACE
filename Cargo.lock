@@ -5015,6 +5015,7 @@ dependencies = [
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-runtime-upgrade-campaign-store",
  "pplx-space-rustls-provider",
+ "pplx-space-sandbox-admission",
  "pplx-space-sandbox-admission-store",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
@@ -8525,6 +8526,44 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-sandbox-admission"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-cluster-id",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-env-vars",
+ "pplx-space-feature-flags",
+ "pplx-space-k8s-ids",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api-http",
+ "pplx-space-sandbox-admission-model",
+ "pplx-space-sandbox-admission-store",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-service-lifecycle",
+ "pplx-space-substrate",
+ "pplx-space-substrate-direct",
+ "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

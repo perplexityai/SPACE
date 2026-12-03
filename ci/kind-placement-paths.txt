@@ -12,6 +12,9 @@ crates/l40_api/substrate/direct/src/**
 crates/l40_api/substrate/placement/src/**
 crates/l40_api/api/src/cluster_admission.rs
 crates/l40_api/api/src/cluster_admission/**
+# Cluster admission and the substrate signals it reads, moved out of the api crate.
+crates/l40_api/sandbox/admission/src/cluster_admission/**
+crates/l40_api/sandbox/admission/src/signals.rs
 # The activation bucket's script and wrapper, moved out of cluster_admission/:
 # local.node_selector_extras_render_and_enforce enables cluster admission, so
 # each create it lets through spends a token from that bucket.

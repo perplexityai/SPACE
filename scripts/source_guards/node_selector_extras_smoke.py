@@ -52,7 +52,7 @@ from collections.abc import Sequence
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCENARIO_MODULE = "space_smoke.node_selector_extras"
-ADMISSION = REPO_ROOT / "crates/l40_api/api/src/cluster_admission/mod.rs"
+ADMISSION = REPO_ROOT / "crates/l40_api/sandbox/admission/src/cluster_admission/mod.rs"
 CRATES = REPO_ROOT / "crates"
 
 # The Rust construction whose call sites are the renderers that must be

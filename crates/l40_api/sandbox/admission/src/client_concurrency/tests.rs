@@ -4,6 +4,7 @@ use pplx_space_db_test_fixtures::try_redis_url;
 use pplx_space_feature_flags::FeatureFlagClient;
 use uuid::Uuid;
 
+use super::test_support::{HOLD, known_set, limiter_with, redis_limiter, tight_enforce};
 use super::*;
 use pplx_space_sandbox_admission_store::{ConcurrencySlots, SlotOutcome};
 
@@ -12,10 +13,6 @@ use pplx_space_test_env::TestResult;
 // ---------------------------------------------------------------------------
 // Pure config / classification / cap-resolution logic (no Redis).
 // ---------------------------------------------------------------------------
-
-fn known_set(ids: &[&str]) -> BTreeSet<String> {
-    ids.iter().map(|s| s.to_string()).collect()
-}
 
 /// [`ClientKey::classify`] against `config`'s static allowlist, as the
 /// limiter built from `config` would resolve it.
@@ -52,7 +49,7 @@ fn config_defaults_are_conservative_observe_mode() {
     assert!(config.max_in_flight_unspecified < config.max_in_flight_per_client);
     assert!(config.known_clients.is_empty());
     assert_eq!(config.max_hold, DEFAULT_MAX_HOLD);
-    assert!(config.max_hold > crate::controllers::substrate::NODE_RPC_TIMEOUT);
+    assert!(config.max_hold > pplx_space_substrate::NODE_RPC_TIMEOUT);
     assert!(config.redis_url.is_none());
 }
 
@@ -403,10 +400,6 @@ fn assert_rejected(decision: ClientConcurrencyDecision) {
     }
 }
 
-fn limiter_with(config: ClientConcurrencyConfig) -> ClientConcurrencyLimiter {
-    ClientConcurrencyLimiter::with_config(config, FeatureFlagClient::disabled())
-}
-
 #[tokio::test]
 async fn missing_store_fails_open() {
     let limiter = limiter_with(ClientConcurrencyConfig {
@@ -578,31 +571,7 @@ fn override_only_ids_keep_their_bucket_past_the_interning_cap() {
 // Redis-backed behavior (testcontainers, or SPACE_TEST_REDIS_URL).
 // ---------------------------------------------------------------------------
 
-const HOLD: Duration = Duration::from_secs(60);
 const KEY_TTL: Duration = Duration::from_secs(120);
-
-pub(crate) fn redis_limiter(
-    url: &str,
-    config: ClientConcurrencyConfig,
-) -> ClientConcurrencyLimiter {
-    limiter_with(ClientConcurrencyConfig {
-        redis_url: Some(url.to_string()),
-        ..config
-    })
-}
-
-/// An enforce-mode config keyed to a single allowlisted `client`, sized so one
-/// slot fills the per-client and unspecified caps.
-pub(crate) fn tight_enforce(client: &str) -> ClientConcurrencyConfig {
-    ClientConcurrencyConfig {
-        mode: Mode::Enforce,
-        max_in_flight_per_client: 1,
-        max_in_flight_unspecified: 1,
-        known_clients: known_set(&[client]),
-        max_hold: HOLD,
-        redis_url: None,
-    }
-}
 
 #[tokio::test]
 async fn disabled_limiter_short_circuits_before_the_store() -> TestResult {

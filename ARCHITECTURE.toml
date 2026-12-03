@@ -559,7 +559,7 @@ pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-cluster-controller-server",
 ]
 pplx-space-sandbox-admission-store = [
-  "pplx-space-api",
+  "pplx-space-sandbox-admission",
 ]
 pplx-space-sandbox-portability = [
   "pplx-space-api",

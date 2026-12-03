@@ -112,6 +112,9 @@ SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
     assert_needed true crates/l10_foundation/redis/limiter/src/token_bucket.lua
 SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
     assert_needed true crates/l30_storage/sandbox/admission/store/src/activation.rs
+# And cluster admission itself into the sandbox admission crate.
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_needed true crates/l40_api/sandbox/admission/src/cluster_admission/mod.rs
 # An exclusion applies wherever it stands, trailing comment and all.
 printf '%s\n' '!crates/**/tests.rs # test modules' 'crates/l30_storage/**' >"${tmp_dir}/exclusion-first.txt"
 SPACE_KIND_PULL_PATHS="${tmp_dir}/exclusion-first.txt" \
