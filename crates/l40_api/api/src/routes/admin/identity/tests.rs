@@ -754,26 +754,11 @@ async fn insert_orphaned_encrypted_location(
     conn: &mut sqlx::PgConnection,
     org_id: OrgId,
     master_key_id: Uuid,
-) -> Result<Uuid, sqlx::Error> {
-    let location_id: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO snapshot_storage_locations (storage_connection_string, org_id, orphaned_at)
-         VALUES ('', $1, NOW())
-         RETURNING id"
-    ))
-    .bind(org_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_location_encrypted_fields (
-             snapshot_storage_location_id, org_id, master_key_id, wrapped_dek,
-             storage_connection_string
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
-    ))
-    .bind(location_id)
-    .bind(org_id)
-    .bind(master_key_id)
-    .execute(conn)
-    .await?;
+) -> Result<Uuid, DbError> {
+    use pplx_space_snapshot_test_fixtures::other_release;
+    let location_id = other_release::insert_orphaned_encrypted_location(&mut *conn, org_id).await?;
+    other_release::insert_location_encrypted_fields(conn, location_id, org_id, master_key_id)
+        .await?;
     Ok(location_id)
 }
 

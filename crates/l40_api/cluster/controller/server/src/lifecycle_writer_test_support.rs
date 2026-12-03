@@ -225,30 +225,22 @@ pub(crate) async fn insert_snapshot(
     state: &str,
     offset_secs: i64,
 ) -> TestResult {
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES (
-             $1, $2, 'full', $3, $4,
-             (SELECT lifecycle_changed_at + make_interval(secs => $5::BIGINT)
-                FROM sandboxes WHERE id = $2)
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(NodeId::new())
-    .bind(offset_secs)
-    .execute(pool)
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::from_uuid(Uuid::now_v7());
+    pplx_space_snapshot_test_fixtures::aged::insert_full_snapshot_after_lifecycle_change(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        state,
+        NodeId::new(),
+        offset_secs,
+    )
     .await?;
     if state == "ready" {
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(snapshot_id)
-        .bind(format!("s3://synthetic-bucket/{snapshot_id}"))
-        .execute(pool)
+        pplx_space_snapshot_test_fixtures::aged::insert_location_without_org(
+            pool,
+            snapshot_id,
+            &format!("s3://synthetic-bucket/{snapshot_id}"),
+        )
         .await?;
     }
     Ok(())

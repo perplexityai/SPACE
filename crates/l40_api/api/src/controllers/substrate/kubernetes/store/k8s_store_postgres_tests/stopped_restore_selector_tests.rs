@@ -68,34 +68,35 @@ async fn insert_disk_snapshot_with_id(
 ) -> TestResult<SnapshotId> {
     let artifact_kind = local_artifact_id.map(|_| "disk");
     let artifact_origin = local_artifact_id.map(|_| "stop");
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'disk', $3,
-                 NOW() - ($4 * INTERVAL '1 second'),
-                 $5, $6, $7, $8)"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(age_seconds)
-    .bind(SEED_ORG_ID)
-    .bind(local_artifact_id)
-    .bind(artifact_kind)
-    .bind(artifact_origin)
-    .execute(pool)
+    let org_id = pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID);
+    pplx_space_snapshot_test_fixtures::aged::insert_disk_snapshot(
+        pool,
+        pplx_space_snapshot_test_fixtures::aged::DiskSnapshot {
+            snapshot_id,
+            sandbox_id,
+            state,
+            taken: pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(age_seconds.into()),
+            org_id,
+            local_artifact_id,
+            artifact_kind,
+            artifact_origin,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(snapshot_id)
-    .bind(uri)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
+    // The snapshot stays raw for its age; its location goes through the
+    // snapshot store's attach, which writes the row `insert` would for a new
+    // id.
+    if !pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
+        pool,
+        uuid::Uuid::now_v7(),
+        snapshot_id,
+        uri,
+        org_id,
+    )
+    .await?
+    {
+        return Err(format!("{snapshot_id}: the location attached nothing").into());
+    }
     Ok(snapshot_id)
 }
 
@@ -386,14 +387,8 @@ pub(super) async fn stopped_disk_selector_requires_the_pinned_ready_disk_artifac
     // microseconds — enough for `timestamp DESC` to decide and leave the
     // tiebreak untested. Collapse them onto one instant explicitly; the guard
     // below is what caught this when the fixture relied on `NOW()`.
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = (SELECT MIN(timestamp) FROM snapshots WHERE sandbox_id = $1)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(tie_sandbox)
-    .execute(&fixture.pool)
-    .await?;
+    pplx_space_snapshot_test_fixtures::aged::tie_sandbox_snapshots(&fixture.pool, tie_sandbox)
+        .await?;
     let tied = pplx_space_snapshot_store::listing::stored_for_sandbox(&fixture.pool, tie_sandbox)
         .await?
         .into_iter()

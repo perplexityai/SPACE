@@ -2163,14 +2163,12 @@ async fn classify_missing_pod_with_stale_artifact_quarantines_and_preserves_row(
     insert_ready_full_snapshot(&db.pool, sandbox_id, artifact_id).await?;
     // Time passes: the upload finished ten minutes before the node's
     // latest activity, on the database clock.
-    let aged = sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '10 minutes'
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?
-    .rows_affected();
+    let aged = pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots(
+        &db.pool,
+        sandbox_id,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(10 * 60)),
+    )
+    .await?;
     if aged != 1 {
         return Err("the backup is gone".into());
     }

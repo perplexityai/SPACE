@@ -744,15 +744,13 @@ async fn insert_suspended_with_creating_upload_from(
 /// Backdate a sandbox's snapshot heartbeats past [`DEAD_UPLOAD_SETTLE`]
 /// so the settle guard treats its `creating` rows as provably dead.
 async fn age_snapshots_past_dead_upload_settle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = NOW() - make_interval(secs => $2),
-                last_attempt_at = NULL
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(DEAD_UPLOAD_SETTLE.as_secs() as i64 + 60)
-    .execute(pool)
+    pplx_space_snapshot_test_fixtures::aged::date_sandbox_uploads_unattempted(
+        pool,
+        sandbox_id,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(
+            DEAD_UPLOAD_SETTLE + std::time::Duration::from_secs(60),
+        ),
+    )
     .await?;
     Ok(())
 }

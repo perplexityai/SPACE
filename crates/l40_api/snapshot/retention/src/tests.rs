@@ -1900,25 +1900,23 @@ mod postgres {
 
     /// Time passing: date each snapshot its age in seconds before now, as
     /// the database clock reads it.
-    async fn backdate_snapshots<'c>(
-        executor: impl sqlx::PgExecutor<'c>,
+    async fn backdate_snapshots(
+        executor: impl pplx_space_snapshot_test_fixtures::Executor<'_>,
         ages: &[(SnapshotId, i64)],
     ) -> TestResult {
-        let (ids, ages): (Vec<Uuid>, Vec<i64>) =
-            ages.iter().map(|(id, age)| (id.as_uuid(), *age)).unzip();
-        let updated = sqlx::query(sql!(
-            "UPDATE snapshots s
-                SET timestamp = NOW() - make_interval(secs => aged.age_secs)
-               FROM UNNEST($1::UUID[], $2::BIGINT[]) AS aged(id, age_secs)
-              WHERE s.id = aged.id"
-        ))
-        .bind(&ids)
-        .bind(&ages)
-        .execute(executor)
-        .await?
-        .rows_affected();
-        if updated != ids.len() as u64 {
-            return Err(format!("backdated {updated} of {} snapshots", ids.len()).into());
+        let taken: Vec<_> = ages
+            .iter()
+            .map(|(id, age)| {
+                (
+                    *id,
+                    pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(*age),
+                )
+            })
+            .collect();
+        let updated =
+            pplx_space_snapshot_test_fixtures::aged::date_each_snapshot(executor, &taken).await?;
+        if updated != taken.len() as u64 {
+            return Err(format!("backdated {updated} of {} snapshots", taken.len()).into());
         }
         Ok(())
     }

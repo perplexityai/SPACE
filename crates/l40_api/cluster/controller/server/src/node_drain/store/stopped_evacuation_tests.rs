@@ -2680,12 +2680,11 @@ async fn a_stopped_evacuation_wedged_before_its_teardown_reports_an_age() -> Tes
     let wedged = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
     let wedged_pin = LocalArtifactId::new();
     claim_and_publish(&db.pool, wedged, node_id, wedged_pin, "creating").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(hours => 2)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(wedged)
-    .execute(&db.pool)
+    pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_hours(
+        &db.pool,
+        wedged,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(2 * 60 * 60)),
+    )
     .await?;
 
     let stalled = stall_secs(&sink).await?;
@@ -2763,12 +2762,11 @@ async fn the_stall_names_the_row_whose_age_it_published() -> TestResult {
         "creating",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(hours => 2)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(younger)
-    .execute(&db.pool)
+    pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_hours(
+        &db.pool,
+        younger,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(2 * 60 * 60)),
+    )
     .await?;
     let stall = sink
         .stopped_evacuation_stall()
@@ -2785,12 +2783,11 @@ async fn the_stall_names_the_row_whose_age_it_published() -> TestResult {
     // it must also be the one named.
     let older = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
     claim_and_publish(&db.pool, older, node_id, LocalArtifactId::new(), "creating").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(hours => 9)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(older)
-    .execute(&db.pool)
+    pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_hours(
+        &db.pool,
+        older,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(9 * 60 * 60)),
+    )
     .await?;
     let stall = sink
         .stopped_evacuation_stall()
@@ -2817,18 +2814,8 @@ async fn the_stall_names_the_row_whose_age_it_published() -> TestResult {
     // between pinning determinism and pinning nothing.
     let twin = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
     claim_and_publish(&db.pool, twin, node_id, LocalArtifactId::new(), "creating").await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots sn
-            SET timestamp = (
-                SELECT MIN(inner_sn.timestamp) FROM snapshots inner_sn
-                 WHERE inner_sn.sandbox_id = $2
-            )
-          WHERE sn.sandbox_id = $1"
-    ))
-    .bind(twin)
-    .bind(older)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_snapshot_test_fixtures::aged::tie_snapshots_to_sandbox(&db.pool, twin, older)
+        .await?;
     let expected = older.max(twin);
     for attempt in 1..=5 {
         let stall = sink
@@ -2881,13 +2868,15 @@ async fn the_stall_age_is_silent_where_no_claim_could_have_run() -> TestResult {
         "ready",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(hours => 9)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(unmarked)
-    .execute(&db.pool)
+    let aged = pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_hours(
+        &db.pool,
+        unmarked,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(9 * 60 * 60)),
+    )
     .await?;
+    if aged != 1 {
+        return Err("the backup is gone".into());
+    }
     assert_eq!(
         marker_of(&db.pool, unmarked).await?,
         None,
@@ -2912,12 +2901,11 @@ async fn the_stall_age_is_silent_where_no_claim_could_have_run() -> TestResult {
         "creating",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(hours => 3)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(claimed)
-    .execute(&db.pool)
+    pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_hours(
+        &db.pool,
+        claimed,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(3 * 60 * 60)),
+    )
     .await?;
     assert!(
         stall_secs(&sink).await? > 10000,

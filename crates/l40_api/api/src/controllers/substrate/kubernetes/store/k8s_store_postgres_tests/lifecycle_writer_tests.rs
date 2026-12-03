@@ -302,27 +302,19 @@ async fn insert_suspend_snapshot(
 ) -> TestResult {
     let snapshot_id = SnapshotId::new();
     let (artifact, origin) = seed.artifact.unzip();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, source_node_id, timestamp, org_id,
-              local_artifact_id, artifact_kind, artifact_origin)
-         VALUES ($1, $2, $3, $4, $5,
-                 (SELECT lifecycle_changed_at + ($6 * INTERVAL '1 minute')
-                    FROM sandboxes WHERE id = $2),
-                 '00000000-0000-0000-0000-000000000001',
-                 $7,
-                 CASE WHEN $7::uuid IS NULL THEN NULL ELSE 'full' END,
-                 $8)"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(seed.snapshot_type)
-    .bind(seed.state)
-    .bind(seed.source_node_id)
-    .bind(seed.offset_minutes)
-    .bind(artifact)
-    .bind(origin)
-    .execute(pool)
+    pplx_space_snapshot_test_fixtures::aged::insert_snapshot_minutes_after_lifecycle_change(
+        pool,
+        pplx_space_snapshot_test_fixtures::aged::MinutesAfterLifecycleChange {
+            snapshot_id,
+            sandbox_id,
+            snapshot_type: seed.snapshot_type,
+            state: seed.state,
+            source_node_id: seed.source_node_id,
+            offset_minutes: seed.offset_minutes,
+            local_artifact_id: artifact,
+            artifact_origin: origin,
+        },
+    )
     .await?;
     let location_id = Uuid::now_v7();
     // The snapshot stays raw for its dated timestamp; its location goes

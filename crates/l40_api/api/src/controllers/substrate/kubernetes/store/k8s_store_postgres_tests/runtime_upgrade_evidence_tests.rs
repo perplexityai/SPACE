@@ -38,34 +38,31 @@ async fn insert_full_snapshot(
     execution_metadata: serde_json::Value,
 ) -> TestResult<SnapshotId> {
     let snapshot_id = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-             (id, sandbox_id, type, state, timestamp, org_id, local_artifact_id,
-              artifact_kind, artifact_origin, runtime, runtime_version,
-              state_format_name, state_format_version, execution_metadata)
-         VALUES ($1, $2, 'full', 'ready', NOW() - ($3 * INTERVAL '1 second'), $4, $5,
-                 CASE WHEN $5::uuid IS NULL THEN NULL ELSE 'full' END,
-                 CASE WHEN $5::uuid IS NULL THEN NULL ELSE 'suspend' END,
-                 'firecracker', '1.15.1', 'firecracker-snapshot', '9.0.0', $6)"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(age_seconds)
-    .bind(SEED_ORG_ID)
-    .bind(local_artifact_id)
-    .bind(sqlx::types::Json(execution_metadata))
-    .execute(pool)
+    let org_id = pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID);
+    pplx_space_snapshot_test_fixtures::aged::insert_ready_full_snapshot_with_runtime_columns(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(age_seconds.into()),
+        org_id,
+        local_artifact_id,
+        execution_metadata,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(snapshot_id)
-    .bind(uri)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
+    // The snapshot stays raw for its age; its location goes through the
+    // snapshot store's attach, which writes the row `insert` would for a new
+    // id.
+    if !pplx_space_snapshot_store::disk_artifact::attach_fork_copy_location(
+        pool,
+        uuid::Uuid::now_v7(),
+        snapshot_id,
+        uri,
+        org_id,
+    )
+    .await?
+    {
+        return Err(format!("{snapshot_id}: the location attached nothing").into());
+    }
     Ok(snapshot_id)
 }
 
