@@ -211,11 +211,12 @@ pub(super) fn node_api_client(
 /// status, whose delete runs to completion when its caller goes away. A node
 /// that can't be reached at all is an `Unavailable` too, and a 500 with it:
 /// the node-api client reports a failed connect without the error source
-/// that would set it apart.
-/// `Aborted` and `ResourceExhausted` stay 503: on these RPCs the node sends
-/// them only before acting (a busy template claim, admission or load
-/// shedding), and tonic infers them on the client only for a request it
-/// never sent or an HTTP/2 `ENHANCE_YOUR_CALM` from a peer shedding load.
+/// that would set it apart. `ResourceExhausted` is a 500 as well: tonic also
+/// reports an HTTP/2 `ENHANCE_YOUR_CALM` stream reset or GOAWAY with it, and
+/// either can arrive after the node applied the RPC.
+/// `Aborted` stays 503: on these RPCs the node sends it only before acting,
+/// when another operation holds the template or build, and tonic never
+/// infers it on the client.
 ///
 /// No wildcard arm, so a new gRPC code fails to compile here until it is
 /// placed.
@@ -241,10 +242,10 @@ pub(super) fn node_rpc_error(
         | Code::AlreadyExists
         | Code::OutOfRange => StatusCode::INTERNAL_SERVER_ERROR,
         // The node may have applied the RPC.
-        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => {
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::ResourceExhausted => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
-        Code::Aborted | Code::ResourceExhausted => StatusCode::SERVICE_UNAVAILABLE,
+        Code::Aborted => StatusCode::SERVICE_UNAVAILABLE,
     };
     api_error(status, format!("{operation} failed: {err}"))
 }

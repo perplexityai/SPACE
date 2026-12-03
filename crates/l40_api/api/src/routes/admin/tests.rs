@@ -504,8 +504,8 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
 /// for the cost that leaves on the idempotency-keyed surfaces. A node RPC
 /// whose outcome is unknown answers 500 so no retry is advertised:
 /// `node_rpc_error` maps a template pull or delete that timed out, was
-/// cancelled or lost the node mid-call to 500, because the node may have
-/// applied it.
+/// cancelled, lost the node mid-call or was reset by an HTTP/2
+/// `ENHANCE_YOUR_CALM` to 500, because the node may have applied it.
 ///
 /// Unless the handler committed: a response carrying `HandlerCommitted`
 /// withholds the retry whatever its status. `nodes.rs` `apply_drain_action`

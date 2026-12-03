@@ -545,8 +545,8 @@ async fn require_admin_auth(
 ///   its reload arm *after* `tx.commit()` returned. Likewise a node RPC whose
 ///   outcome is unknown answers 500 so no retry is advertised:
 ///   `node_maintenance` `node_rpc_error` maps a template pull or delete that
-///   timed out, was cancelled or lost the node mid-call to 500, because the
-///   node may have applied it.
+///   timed out, was cancelled, lost the node mid-call or was reset by an
+///   HTTP/2 `ENHANCE_YOUR_CALM` to 500, because the node may have applied it.
 ///
 /// **The cost, stated because it is real, and it is a regression from before
 /// this change:** on the surfaces that require a caller-supplied

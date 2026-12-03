@@ -80,11 +80,11 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
 /// A node-api RPC failure answers 400, 404 or 409 where the code has that
 /// meaning, 501 for an RPC the node doesn't implement, 500 for a definite
 /// failure on the node or one whose outcome is unknown (`Unavailable`,
-/// `DeadlineExceeded`, `Cancelled`), so no retry is advertised when the audit
-/// write fails, and 503 for a refusal before the node acted, with the error
-/// in the body. Never a 502 or 504: an edge proxy in front of the console may
-/// replace those with its own page, and the console then can't show the
-/// error.
+/// `DeadlineExceeded`, `Cancelled`, `ResourceExhausted`), so no retry is
+/// advertised when the audit write fails, and 503 for a refusal before the
+/// node acted (`Aborted`), with the error in the body. Never a 502 or 504: an
+/// edge proxy in front of the console may replace those with its own page,
+/// and the console then can't show the error.
 #[test]
 fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
     use tonic::Code;
@@ -98,7 +98,7 @@ fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
         (Code::NotFound, StatusCode::NOT_FOUND),
         (Code::AlreadyExists, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
-        (Code::ResourceExhausted, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::ResourceExhausted, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::FailedPrecondition, StatusCode::CONFLICT),
         (Code::Aborted, StatusCode::SERVICE_UNAVAILABLE),
         (Code::OutOfRange, StatusCode::INTERNAL_SERVER_ERROR),
