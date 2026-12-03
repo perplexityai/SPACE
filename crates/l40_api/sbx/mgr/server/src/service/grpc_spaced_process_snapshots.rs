@@ -537,11 +537,7 @@ impl SandboxManagerService {
                 );
             }
         }
-        Ok(Response::new(SpacedOpenLoopbackBridgeResponse {
-            status: response.status,
-            detail: response.detail,
-            service_generation: response.service_generation,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_close_loopback_bridge(

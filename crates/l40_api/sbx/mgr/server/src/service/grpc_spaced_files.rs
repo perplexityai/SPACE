@@ -744,9 +744,7 @@ impl SandboxManagerService {
                 ));
             }
         };
-        Ok(Response::new(SpacedWriteResponse {
-            bytes_written: response.bytes_written,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_write_batch(
@@ -973,13 +971,10 @@ impl SandboxManagerService {
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client.get_watcher_events(operation.watcher_id).await?;
-        Ok(Response::new(SpacedGetWatcherEventsResponse {
-            events: response
-                .events
-                .into_iter()
-                .map(file_event_to_spaced)
-                .collect::<Result<_, Status>>()?,
-        }))
+        for event in &response.events {
+            file_event_kind_to_spaced(event.kind)?;
+        }
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_remove_watcher(
