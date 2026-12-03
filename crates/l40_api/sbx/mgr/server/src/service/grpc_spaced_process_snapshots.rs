@@ -258,15 +258,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedConnectProcessRequest>,
     ) -> Result<Response<BoxedStatusStream<SpacedProcessEvent>>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ConnectProcess.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ConnectProcess)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ConnectProcess,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -274,16 +272,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedConnectProcess",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
@@ -319,15 +308,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedListProcessesRequest>,
     ) -> Result<Response<SpacedListProcessesResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ListProcesses.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ListProcesses)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ListProcesses,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let Some(operation) = req.operation.as_ref() else {
             return Err(Status::invalid_argument(
                 "spaced operation payload is required",
@@ -335,16 +322,7 @@ impl SandboxManagerService {
         };
         let include_exited = operation.include_exited;
         let process_id = operation.process_id.clone();
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedListProcesses",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let processes = client
@@ -360,15 +338,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedSendSignalRequest>,
     ) -> Result<Response<SpacedSendSignalResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::SendSignal.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::SendSignal)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::SendSignal,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -380,15 +356,7 @@ impl SandboxManagerService {
         if signal <= 0 {
             return Err(Status::invalid_argument("signal must be greater than 0"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -401,15 +369,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedSendInputRequest>,
     ) -> Result<Response<SpacedSendInputResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::SendInput.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::SendInput)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::SendInput,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -417,15 +383,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -438,15 +396,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedCloseStdinRequest>,
     ) -> Result<Response<SpacedCloseStdinResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::CloseStdin.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::CloseStdin)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::CloseStdin,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -454,15 +410,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.close_stdin(operation.process_id.clone()).await?;
@@ -473,15 +421,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedResizePtyRequest>,
     ) -> Result<Response<SpacedResizePtyResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ResizePty.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ResizePty)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ResizePty,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -492,15 +438,7 @@ impl SandboxManagerService {
         let size = operation
             .size
             .ok_or_else(|| Status::invalid_argument("pty size is required"))?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -513,15 +451,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedKillProcessRequest>,
     ) -> Result<Response<SpacedKillProcessResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::KillProcess.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::KillProcess)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::KillProcess,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -529,15 +465,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.kill_process(operation.process_id.clone()).await?;

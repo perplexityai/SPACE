@@ -5,6 +5,9 @@ use pplx_space_events::{
 };
 
 pub(super) mod endpoint_proof_flights;
+mod guest_call;
+
+pub(super) use guest_call::GuestWake;
 
 pub(super) async fn launch_spaced_host_via_node(
     node_client: &mut NodeManagerGrpcClient,
