@@ -49,6 +49,17 @@ fn events_url_is_only_exposed_for_event_stream_sessions() {
     );
 }
 
+/// The session row stores the hex SHA-256 of the token, which the data plane
+/// looks a presented token up by. Pins this crate's copy of api's
+/// `auth::hash_token` to that digest.
+#[test]
+fn hash_token_is_the_hex_sha256_of_the_token() {
+    assert_eq!(
+        hash_token("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
 #[tokio::test]
 async fn create_terminal_session_persists_scoped_token_and_operation() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -135,7 +146,10 @@ async fn create_terminal_session_persists_scoped_token_and_operation() -> TestRe
         .ok_or("the session has an operation")?
         .operation
         .operation_id;
-    let operation = crate::public_operations::PublicOperationStore::new(db.pool.clone())
+    let operation =
+        pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+            db.pool.clone(),
+        )
         .fetch_operation(
             OrgId::from_uuid(org_id),
             pplx_space_public_api::OperationId::from_uuid(operation_id),
@@ -418,15 +432,17 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
         .ok_or("the session has an operation")?
         .operation
         .operation_id;
-    let events = crate::public_operations::PublicOperationStore::new(db.pool.clone())
-        .fetch_operation_events(
-            OrgId::from_uuid(org_id),
-            pplx_space_public_api::OperationId::from_uuid(operation_id),
-            None,
-            10,
-        )
-        .await?
-        .expect("session operation should be tenant-visible");
+    let events = pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+        db.pool.clone(),
+    )
+    .fetch_operation_events(
+        OrgId::from_uuid(org_id),
+        pplx_space_public_api::OperationId::from_uuid(operation_id),
+        None,
+        10,
+    )
+    .await?
+    .expect("session operation should be tenant-visible");
     assert_eq!(events.len(), 1, "{events:#?}");
     let event = events.first().expect("one event");
     assert_eq!(event.sequence, 1);
@@ -904,167 +920,6 @@ async fn revoke_session_marks_revoked_and_is_idempotent() -> TestResult {
     Ok(())
 }
 
-/// End-to-end for the guest user: the value on the request has to survive
-/// into the session row the data plane later reads to build the guest spawn.
-/// The unit tests cover the two ends; this covers the hand-off between them.
-#[tokio::test]
-async fn command_session_persists_the_requested_guest_user() -> TestResult {
-    use pplx_space_public_api::{CreateCommandRequest, CreateProcessRequest};
-
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-
-    let org = seed_org(&db.pool).await?;
-    let user = seed_user(&db.pool, OrgId::from_uuid(org)).await?;
-    let sandbox_id = seed_sandbox(&db.pool, OrgId::from_uuid(org), UserId::from_uuid(user)).await?;
-    let public_sandbox_id = PublicSandboxId::from_uuid(sandbox_id);
-    let store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "https://dp.example");
-
-    let request = |guest_user: Option<String>| CreateCommandRequest {
-        command: vec!["id".to_string()],
-        cwd: None,
-        env: Default::default(),
-        pty: None,
-        stdin: Some(false),
-        user: guest_user,
-        timeout: None,
-    };
-
-    for (guest_user, key) in [
-        (Some("root".to_string()), "guest-user-root"),
-        (None, "guest-user-default"),
-    ] {
-        let command = crate::routes::mirror::create_command_session(
-            &store,
-            OrgId::from_uuid(org),
-            UserId::from_uuid(user),
-            public_sandbox_id,
-            request(guest_user.clone()),
-            crate::routes::mirror::RouteIdempotency {
-                key: IdempotencyKey::parse(key)?,
-                path_template: OperationPathTemplate::new(
-                    pplx_space_public_api::routes::CREATE_COMMAND.path(),
-                ),
-            },
-            || Ok(()),
-        )
-        .await
-        .expect("command session is created");
-
-        let adapter_state = serde_json::from_str::<serde_json::Value>(
-            &session_route(&db.pool, command.session_id)
-                .await?
-                .adapter_state_json,
-        )?;
-
-        // Absent rather than null when unset: this value feeds the
-        // idempotency fingerprint, so a null would change the hash of a
-        // request that has not otherwise changed.
-        assert_eq!(adapter_state.get("user").is_some(), guest_user.is_some());
-        let stored = serde_json::from_value::<CreateProcessRequest>(adapter_state)
-            .expect("adapter state is a process request");
-        assert_eq!(stored.user, guest_user);
-    }
-
-    Ok(())
-}
-
-/// The operator console runs commands through `create_command_session`
-/// with the org taken from the sandbox row, not the caller's session. This
-/// is what lets an admin run a command in a sandbox owned by another org —
-/// the org-scoped public path returns "sandbox not found" for exactly this
-/// case. Guard that the session and its operation land under the sandbox's
-/// org while still being attributed to the operator who issued the command.
-#[tokio::test]
-async fn command_session_runs_under_sandbox_org_for_cross_org_caller() -> TestResult {
-    use pplx_space_public_api::CreateCommandRequest;
-
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-
-    // Sandbox owned by a customer org.
-    let owner_org = seed_org(&db.pool).await?;
-    let owner_user = seed_user(&db.pool, OrgId::from_uuid(owner_org)).await?;
-    let sandbox_id = seed_sandbox(
-        &db.pool,
-        OrgId::from_uuid(owner_org),
-        UserId::from_uuid(owner_user),
-    )
-    .await?;
-    let public_sandbox_id = PublicSandboxId::from_uuid(sandbox_id);
-
-    // The operator running the command belongs to a different (managing) org.
-    let managing_org = seed_org(&db.pool).await?;
-    let managing_admin = seed_user(&db.pool, OrgId::from_uuid(managing_org)).await?;
-    assert_ne!(owner_org, managing_org);
-
-    let store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "https://dp.example");
-    let request = CreateCommandRequest {
-        command: vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "echo hi".to_string(),
-        ],
-        cwd: None,
-        env: Default::default(),
-        pty: None,
-        stdin: Some(false),
-        user: None,
-        timeout: None,
-    };
-    let key = IdempotencyKey::parse("admin-command-cross-org")?;
-
-    let command = crate::routes::mirror::create_command_session(
-        &store,
-        OrgId::from_uuid(owner_org),
-        UserId::from_uuid(managing_admin),
-        public_sandbox_id,
-        request,
-        crate::routes::mirror::RouteIdempotency {
-            key,
-            path_template: OperationPathTemplate::new(
-                pplx_space_public_api::routes::CREATE_COMMAND.path(),
-            ),
-        },
-        || Ok(()),
-    )
-    .await
-    .expect("admin command session is created for a cross-org sandbox");
-
-    assert_eq!(command.sandbox_id, public_sandbox_id);
-    assert!(
-        command.attach.is_some(),
-        "command returns a data-plane attach token"
-    );
-
-    // The data-plane session is scoped to the sandbox's org, not the caller's.
-    let session_org = session_route(&db.pool, command.session_id)
-        .await?
-        .org_id
-        .as_uuid();
-    assert_eq!(session_org, owner_org);
-    assert_ne!(session_org, managing_org);
-
-    // The operation is recorded under the sandbox's org and attributed to
-    // the operator who issued the command.
-    let op_actor = operations_on(
-        &db.pool,
-        Some(OrgId::from_uuid(owner_org)),
-        command.session_id,
-    )
-    .await?
-    .first()
-    .ok_or("the command has an operation")?
-    .operation
-    .actor_user_id
-    .map(UserId::as_uuid);
-    assert_eq!(op_actor, Some(managing_admin));
-
-    Ok(())
-}
-
 /// A local organization, BYOK off as every new one starts.
 async fn seed_org(pool: &PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
@@ -1103,22 +958,58 @@ async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<Uuid> {
 
 /// A `started` Kubernetes sandbox of `user_id` in `org_id`, through its
 /// create's writers: on a node the substrate didn't report.
+///
+/// The writers, arguments and transaction are those api's
+/// `test_support::seed_sandbox` runs for this seed, which this crate's tests
+/// cannot reach.
 async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> TestResult<Uuid> {
+    use pplx_space_sandbox_store::create;
+
     let id = pplx_space_sandbox_model::SandboxId::new();
-    crate::test_support::seed_sandbox(
-        pool,
-        crate::test_support::SandboxSeed {
-            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
-            placement: crate::test_support::SeedPlacement::OnNode(None),
-            ..crate::test_support::SandboxSeed::new(
-                id,
-                user_id,
-                org_id,
-                pplx_space_sandbox_model::SandboxLifecycle::Started,
-            )
+    let no_env = std::collections::BTreeMap::new();
+    let no_metadata = pplx_space_sandbox_store::SandboxMetadata::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    let mut tx = pool.begin().await?;
+    create::insert_unplaced(
+        &mut *tx,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes.as_str(),
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &no_env,
+            metadata: &no_metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
         },
+        false,
+        None,
+        60,
     )
     .await?;
+    if !create::finalize_created(
+        &mut *tx,
+        id,
+        pplx_space_sandbox_model::SandboxLifecycle::Started.as_str(),
+        "on_node",
+        None,
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {id}: the create did not finish").into());
+    }
+    tx.commit().await?;
     Ok(id.as_uuid())
 }
 

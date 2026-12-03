@@ -114,8 +114,6 @@ crates/l20_domain/public/api/**
 crates/l40_api/api/src/routes/public*
 crates/l40_api/api/src/routes/public/**
 crates/l40_api/api/src/routes/public_docs/**
-crates/l40_api/api/src/public_sessions*
-crates/l40_api/api/src/public_sessions/**
 crates/l40_api/api/src/public_sandbox_operations*
 crates/l40_api/api/src/public_sandbox_operations/**
 crates/l40_api/api/src/public_sandbox_projection.rs

@@ -1,6 +1,8 @@
 //! The public API's answer for the engine's store and admission errors. The
 //! conversions live here, beside the errors, because neither those errors nor
 //! `PublicApiError` belong to the api crate that returns them.
+//! `pplx-space-data-plane-sessions` answers its session store's database
+//! errors through [`database_error`] too.
 
 use pplx_space_public_api_http::PublicApiError;
 use pplx_space_substrate::controller_error::DbErrorLike;
@@ -43,7 +45,7 @@ fn lock_contention_error(error: &impl DbErrorLike) -> Option<PublicApiError> {
 
 /// The public answer for a failed database statement: a retryable 503 for a
 /// lost lock race, otherwise a logged 500.
-fn database_error(error: impl DbErrorLike) -> PublicApiError {
+pub fn database_error(error: impl DbErrorLike) -> PublicApiError {
     if let Some(contended) = lock_contention_error(&error) {
         return contended;
     }

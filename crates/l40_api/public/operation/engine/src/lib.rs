@@ -22,7 +22,7 @@ pub mod metrics {
     pub mod operations;
     pub mod sandbox_fork;
 }
-mod public_api_error;
+pub mod public_api_error;
 pub mod public_operation_driver;
 pub mod public_operations;
 
