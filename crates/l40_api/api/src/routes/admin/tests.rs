@@ -501,7 +501,11 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
 ///
 /// What survives: without `HandlerCommitted`, any 4xx or a 503 keeps the
 /// retry; a 2xx or a 500/502/504 withholds it. See `audit_failure_response`
-/// for the cost that leaves on the idempotency-keyed surfaces.
+/// for the cost that leaves on the idempotency-keyed surfaces. A node RPC
+/// whose outcome is unknown answers 500 so no retry is advertised:
+/// `node_rpc_error` maps a template pull or delete that timed out, was
+/// cancelled or lost the node mid-call to 500, because the node may have
+/// applied it.
 ///
 /// Unless the handler committed: a response carrying `HandlerCommitted`
 /// withholds the retry whatever its status. `nodes.rs` `apply_drain_action`

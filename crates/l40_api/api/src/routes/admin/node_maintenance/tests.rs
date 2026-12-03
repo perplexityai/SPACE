@@ -79,20 +79,22 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
 
 /// A node-api RPC failure answers 400, 404 or 409 where the code has that
 /// meaning, 501 for an RPC the node doesn't implement, 500 for a definite
-/// failure on the node and 503 for one that didn't finish or may succeed
-/// later, with the error in the body. Never a 502 or 504: an edge proxy in
-/// front of the console may replace those with its own page, and the console
-/// then can't show the error.
+/// failure on the node or one whose outcome is unknown (`Unavailable`,
+/// `DeadlineExceeded`, `Cancelled`), so no retry is advertised when the audit
+/// write fails, and 503 for a refusal before the node acted, with the error
+/// in the body. Never a 502 or 504: an edge proxy in front of the console may
+/// replace those with its own page, and the console then can't show the
+/// error.
 #[test]
 fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
     use tonic::Code;
 
     let cases = [
         (Code::Ok, StatusCode::INTERNAL_SERVER_ERROR),
-        (Code::Cancelled, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::Cancelled, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::Unknown, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::InvalidArgument, StatusCode::BAD_REQUEST),
-        (Code::DeadlineExceeded, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::DeadlineExceeded, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::NotFound, StatusCode::NOT_FOUND),
         (Code::AlreadyExists, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
@@ -102,7 +104,7 @@ fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
         (Code::OutOfRange, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::Unimplemented, StatusCode::NOT_IMPLEMENTED),
         (Code::Internal, StatusCode::INTERNAL_SERVER_ERROR),
-        (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::Unavailable, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::DataLoss, StatusCode::INTERNAL_SERVER_ERROR),
         (Code::Unauthenticated, StatusCode::INTERNAL_SERVER_ERROR),
     ];

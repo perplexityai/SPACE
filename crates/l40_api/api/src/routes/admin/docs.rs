@@ -619,9 +619,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "200": { "description": "Template pull result" },
                     "404": { "description": "Node not found" },
-                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange), or an internal error such as a node with no node_api_endpoint" },
+                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange); the RPC's outcome is unknown, so it may have been applied (gRPC Unavailable, DeadlineExceeded or Cancelled; Unavailable also covers a node that could not be reached at all): read the node's templates before repeating it; or an internal error such as a node with no node_api_endpoint" },
                     "501": { "description": "Not available on the active substrate, or the node does not implement the RPC" },
-                    "503": { "description": "The node did not answer or may succeed later (gRPC Unavailable, DeadlineExceeded, Cancelled, Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
+                    "503": { "description": "The node refused the RPC before acting and may accept it later (gRPC Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
                 }
             }
         }),
@@ -634,9 +634,9 @@ fn insert_node_maintenance_paths(paths: &mut Map<String, Value>) {
                 "responses": {
                     "204": { "description": "Deleted" },
                     "404": { "description": "Node or template not found" },
-                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange), or an internal error such as a node with no node_api_endpoint" },
+                    "500": { "description": "The node failed the RPC (gRPC Internal, Unknown, DataLoss, PermissionDenied, Unauthenticated, AlreadyExists or OutOfRange); the RPC's outcome is unknown, so it may have been applied (gRPC Unavailable, DeadlineExceeded or Cancelled; Unavailable also covers a node that could not be reached at all): read the node's templates before repeating it; or an internal error such as a node with no node_api_endpoint" },
                     "501": { "description": "Not available on the active substrate, or the node does not implement the RPC" },
-                    "503": { "description": "The node did not answer or may succeed later (gRPC Unavailable, DeadlineExceeded, Cancelled, Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
+                    "503": { "description": "The node refused the RPC before acting and may accept it later (gRPC Aborted or ResourceExhausted), or a database lock timeout. Never 502 or 504." }
                 }
             }
         }),

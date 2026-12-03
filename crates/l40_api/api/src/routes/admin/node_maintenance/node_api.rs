@@ -109,7 +109,9 @@ fn transport_setup_status(
 ///
 /// A node that can't be reached, or that answers unusably, is a 503, never a
 /// 502 or 504: an edge proxy in front of the console may replace those with
-/// its own page and hide the error body. Setting up the transport fails as
+/// its own page and hide the error body. NodeInfo writes nothing, so a probe
+/// whose outcome is unknown is still safe to repeat and stays a 503, unlike
+/// [`node_rpc_error`]. Setting up the transport fails as
 /// [`transport_setup_status`] says.
 pub(super) async fn verify_node_endpoint(
     endpoint: &str,
@@ -195,9 +197,25 @@ pub(super) fn node_api_client(
 
 /// Map a node-api RPC failure to the admin response: a node that does not
 /// implement the RPC is a 501, as the drain preview answers an old node; a
-/// definite failure on the node is a 500; one that did not finish, or that
-/// may succeed later, is a 503. Never a 502 or 504, for the reason given on
+/// definite failure on the node is a 500; a refusal the node made before
+/// acting is a 503. Never a 502 or 504, for the reason given on
 /// [`verify_node_endpoint`].
+///
+/// A failure whose outcome is unknown is a 500 too, so that the admin audit
+/// layer advertises no retry when its write fails: a template pull or delete
+/// may have been applied, and a name-based delete repeated later can remove
+/// what was put there since. `DeadlineExceeded` and `Cancelled` (tonic's code
+/// for the client's own request timeout) can follow an applied RPC whose
+/// answer was lost, and so can `Unavailable`: tonic also reports a keep-alive
+/// timeout mid-call with it, and the node passes on the template-manager's
+/// status, whose delete runs to completion when its caller goes away. A node
+/// that can't be reached at all is an `Unavailable` too, and a 500 with it:
+/// the node-api client reports a failed connect without the error source
+/// that would set it apart.
+/// `Aborted` and `ResourceExhausted` stay 503: on these RPCs the node sends
+/// them only before acting (a busy template claim, admission or load
+/// shedding), and tonic infers them on the client only for a request it
+/// never sent or an HTTP/2 `ENHANCE_YOUR_CALM` from a peer shedding load.
 ///
 /// No wildcard arm, so a new gRPC code fails to compile here until it is
 /// placed.
@@ -222,11 +240,11 @@ pub(super) fn node_rpc_error(
         | Code::Unauthenticated
         | Code::AlreadyExists
         | Code::OutOfRange => StatusCode::INTERNAL_SERVER_ERROR,
-        Code::Unavailable
-        | Code::DeadlineExceeded
-        | Code::Cancelled
-        | Code::Aborted
-        | Code::ResourceExhausted => StatusCode::SERVICE_UNAVAILABLE,
+        // The node may have applied the RPC.
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        Code::Aborted | Code::ResourceExhausted => StatusCode::SERVICE_UNAVAILABLE,
     };
     api_error(status, format!("{operation} failed: {err}"))
 }

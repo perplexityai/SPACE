@@ -542,7 +542,11 @@ async fn require_admin_auth(
 ///   id the caller never learns, which `internal()`'s unconditional
 ///   `retryable: true` used to invite. On the rest, whether the handler
 ///   committed is not knowable: `templates::update_template` answers 500 from
-///   its reload arm *after* `tx.commit()` returned.
+///   its reload arm *after* `tx.commit()` returned. Likewise a node RPC whose
+///   outcome is unknown answers 500 so no retry is advertised:
+///   `node_maintenance` `node_rpc_error` maps a template pull or delete that
+///   timed out, was cancelled or lost the node mid-call to 500, because the
+///   node may have applied it.
 ///
 /// **The cost, stated because it is real, and it is a regression from before
 /// this change:** on the surfaces that require a caller-supplied
