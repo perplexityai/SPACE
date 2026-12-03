@@ -94,6 +94,7 @@ fn answer(
             slot(3, 5, Slot::Verified, Reason::Unspecified),
         ],
         extra_namespaces: Some(0),
+        install_refused: String::new(),
     }
 }
 
@@ -879,8 +880,11 @@ async fn malformed_reports_write_nothing() -> TestResult {
     ];
     let before = row(pool, r.node).await?;
     type Malform = fn(&mut ReportFirewallRulesRequest);
-    let malformations: [(&str, Malform); 21] = [
+    let malformations: [(&str, Malform); 22] = [
         ("node_id unset", |q| q.node_id.clear()),
+        ("refusal with a census", |q| {
+            q.install_refused = "refused".into()
+        }),
         ("round unset", |q| q.round = None),
         ("generation unset", |q| q.assignment_generation = None),
         ("epoch unset", |q| q.manager_epoch = None),

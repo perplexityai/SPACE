@@ -23,6 +23,21 @@ async fn answer(
     accepted(pool, node, &answer).await
 }
 
+/// `node` answers `question` that it refused the ruleset before accepting it,
+/// with `error`.
+async fn node_refused(
+    pool: &PgPool,
+    rollout: RolloutId,
+    node: NodeId,
+    question: PendingRound,
+    error: &str,
+) -> TestResult {
+    let revision = RevisionId(revision_of(pool, rollout).await?);
+    let (round, generation) = (question.round, question.assignment_generation);
+    let refusal = Report::install_refused(round, generation, revision, EPOCH, error.into())?;
+    accepted(pool, node, &refusal).await
+}
+
 /// `node`'s item: phase, attempts, last error, and whether a check is
 /// scheduled.
 async fn outcome_of(
@@ -201,19 +216,24 @@ async fn a_mismatch_charges_once_per_round() -> TestResult {
 }
 
 struct Settled {
-    /// The answer, or none before the round expires past the deadline.
-    answer: Option<(Census, Vec<SlotOutcome>)>,
+    /// The answer, the node's refusal before acceptance, or none before the
+    /// round expires past the deadline.
+    answer: Option<Result<(Census, Vec<SlotOutcome>), NodeRefused>>,
     /// Attempts charged before the check's lease.
     charged: i64,
     unproven: fn(u64) -> Unproven,
     fails: bool,
 }
 
+/// The node's answer that it refused the ruleset before accepting it.
+#[derive(Debug)]
+struct NodeRefused;
+
 /// Catches an unowned census retried rather than failed, a last lease not
 /// failed or failed with a round or wakeup, and a failure miscounted; an
 /// install refusal judged as a mismatch, without its slot and error, or more
-/// harshly than one. Also a failed item that a repeated call or a redrive
-/// touches.
+/// harshly than one, and a node's refusal not judged as one. Also a failed
+/// item that a repeated call or a redrive touches.
 #[tokio::test(flavor = "current_thread")]
 async fn settled_answers_take_their_outcome() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -235,7 +255,12 @@ async fn settled_answers_take_their_outcome() -> TestResult {
     };
     let install_refused = |round| Unproven::InstallRefused {
         round,
-        slot_id: 1,
+        slot_id: Some(1),
+        error: "nft said no".into(),
+    };
+    let refused_by_node = |round| Unproven::InstallRefused {
+        round,
+        slot_id: None,
         error: "nft said no".into(),
     };
     assert_eq!(
@@ -245,48 +270,58 @@ async fn settled_answers_take_their_outcome() -> TestResult {
     assert_eq!(
         Unproven::InstallRefused {
             round: 3,
-            slot_id: 1,
+            slot_id: Some(1),
             error: String::new(),
         }
         .to_string(),
         "round 3: slot 1 refused the install"
     );
+    assert_eq!(
+        refused_by_node(3).to_string(),
+        "round 3: the node refused the install: nft said no"
+    );
     let cases = [
         Settled {
-            answer: Some((
+            answer: Some(Ok((
                 unowned(),
                 vec![
                     SlotOutcome::Applying,
                     SlotOutcome::Failed(Failure::RulesMismatch),
                 ],
-            )),
+            ))),
             charged: 0,
             unproven: |round| Unproven::RulesMismatch { round },
             fails: false,
         },
         Settled {
-            answer: Some((unowned(), vec![SlotOutcome::Applying])),
+            answer: Some(Ok((unowned(), vec![SlotOutcome::Applying]))),
             charged: 0,
             unproven: |round| Unproven::CensusUnowned { round },
             fails: true,
         },
         Settled {
-            answer: Some((Census::Complete, MISMATCH.to_vec())),
+            answer: Some(Ok((Census::Complete, MISMATCH.to_vec()))),
             charged: last,
             unproven: |round| Unproven::RulesMismatch { round },
             fails: true,
         },
         Settled {
-            answer: Some((Census::Complete, refused())),
+            answer: Some(Ok((Census::Complete, refused()))),
             charged: 0,
             unproven: install_refused,
             fails: false,
         },
         Settled {
-            answer: Some((Census::Complete, refused())),
+            answer: Some(Ok((Census::Complete, refused()))),
             charged: last,
             unproven: install_refused,
             fails: true,
+        },
+        Settled {
+            answer: Some(Err(NodeRefused)),
+            charged: 0,
+            unproven: refused_by_node,
+            fails: false,
         },
         Settled {
             answer: None,
@@ -309,8 +344,11 @@ async fn settled_answers_take_their_outcome() -> TestResult {
         let target = due(&db.pool, rollout).await?;
         let question = opened(&db.pool, &target).await?;
         match case.answer {
-            Some((census, slots)) => {
+            Some(Ok((census, slots))) => {
                 answer(&db.pool, rollout, node, question, census, &slots).await?;
+            }
+            Some(Err(NodeRefused)) => {
+                node_refused(&db.pool, rollout, node, question, "nft said no").await?;
             }
             None => {
                 age(&db.pool, AGE_ROUND, node, REPORT_MAX_AGE).await?;

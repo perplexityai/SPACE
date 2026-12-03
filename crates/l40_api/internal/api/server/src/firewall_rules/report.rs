@@ -40,6 +40,29 @@ fn decode(request: ReportFirewallRulesRequest) -> Result<(NodeId, Report), Statu
         .parse::<uuid::Uuid>()
         .map_err(|_| malformed("revision_id isn't a UUID"))?;
     let extra_namespaces = required(request.extra_namespaces, "extra_namespaces")?;
+    let round = required(request.round, "round")?;
+    let generation = required(request.assignment_generation, "assignment_generation")?;
+    let epoch = required(request.manager_epoch, "manager_epoch")?;
+    if !request.install_refused.is_empty() {
+        let unset =
+            FirewallRulesCensus::try_from(request.census) == Ok(FirewallRulesCensus::Unspecified);
+        if !unset
+            || !request.census_gaps.is_empty()
+            || !request.slots.is_empty()
+            || extra_namespaces != 0
+        {
+            return Err(malformed("a refusal describes a census"));
+        }
+        let report = Report::install_refused(
+            round,
+            generation,
+            RevisionId(revision),
+            epoch,
+            request.install_refused,
+        )
+        .map_err(|error: InvalidReport| malformed(error))?;
+        return Ok((named, report));
+    }
     let census = match FirewallRulesCensus::try_from(request.census) {
         Ok(FirewallRulesCensus::Complete)
             if request.census_gaps.is_empty() && extra_namespaces == 0 =>
@@ -69,10 +92,10 @@ fn decode(request: ReportFirewallRulesRequest) -> Result<(NodeId, Report), Statu
         .map(slot)
         .collect::<Result<Vec<_>, Status>>()?;
     let report = Report::new(
-        required(request.round, "round")?,
-        required(request.assignment_generation, "assignment_generation")?,
+        round,
+        generation,
         RevisionId(revision),
-        required(request.manager_epoch, "manager_epoch")?,
+        epoch,
         census,
         slots,
     )

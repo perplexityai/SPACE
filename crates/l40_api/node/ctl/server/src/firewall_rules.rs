@@ -327,6 +327,7 @@ impl Question {
             census_gaps,
             slots,
             extra_namespaces,
+            install_refused,
         } = observation;
         let answers = observed == node_id
             && round == Some(self.round)
@@ -341,6 +342,7 @@ impl Question {
             census_gaps,
             slots,
             extra_namespaces,
+            install_refused,
         })
     }
 }
@@ -367,7 +369,9 @@ async fn deliver(hops: &impl Hops, reporting: Report) -> Result<(), Unanswered> 
 
 /// Sync what a Fetch answered and report node-manager's answer to its round.
 /// Every refusal is retried: node-manager can come to accept without a wake,
-/// by a restart with its binding on, an upgrade or a deleted record.
+/// by a restart with its binding on, an upgrade or a deleted record. A
+/// ruleset node-manager tried and refused is an answer, not a refusal: the
+/// control plane's next round delivers it again.
 async fn sync_and_report(
     hops: &impl Hops,
     reporting: Report,

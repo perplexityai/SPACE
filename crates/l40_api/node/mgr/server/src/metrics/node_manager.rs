@@ -366,3 +366,27 @@ pub fn execution_policy_record_unreadable(unreadable: bool) {
 pub fn execution_consumer_fallback() {
     counter("node_mgr.execution.consumer_fallback", 1, &[]);
 }
+
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// How trying a firewall ruleset before acceptance ended.
+    FirewallTrial {
+        Holds => "holds",
+        /// nft or the kernel refused it, or it lists as other rules.
+        Refused => "refused",
+        Untested => "untested",
+    }
+);
+
+/// Firewall rulesets tried before acceptance, by outcome.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::Trial) {
+    use crate::firewall::rules::trial::Trial;
+    let outcome = match trial {
+        Trial::Holds => FirewallTrial::Holds,
+        Trial::Refused(_) => FirewallTrial::Refused,
+        Trial::Untested(_) => FirewallTrial::Untested,
+    };
+    let tags = [tag("outcome", outcome)];
+    counter("node_mgr.firewall_rules.assignment_trial", 1, &tags);
+}

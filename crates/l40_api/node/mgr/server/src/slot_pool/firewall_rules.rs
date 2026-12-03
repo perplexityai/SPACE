@@ -160,9 +160,14 @@ impl SlotFirewallAttempt {
         if self.readback == Verification::Match {
             return None;
         }
-        error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
+        cut_install_error(&mut error);
         Some(error)
     }
+}
+
+/// Cuts nft's `error` to [`MAX_INSTALL_ERROR_BYTES`] on a character boundary.
+pub(crate) fn cut_install_error(error: &mut String) {
+    error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
 }
 
 /// What the operation reaches beyond the pool and nft; tests substitute it.
@@ -172,6 +177,16 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn looked_up(&self) {}
     /// Test seam between an observation's last read and its final checks.
     fn observed(&self) {}
+    /// A new network namespace no sandbox can name, gone once the file drops.
+    fn scratch_namespace(&self) -> io::Result<File> {
+        std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).map_err(io::Error::from)?;
+            // /proc/self follows the thread-group leader, not this thread.
+            File::open("/proc/thread-self/ns/net")
+        })
+        .join()
+        .map_err(|_| io::Error::other("the namespace thread panicked"))?
+    }
 }
 
 struct Live;
