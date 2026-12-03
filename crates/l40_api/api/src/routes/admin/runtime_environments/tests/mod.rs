@@ -861,28 +861,22 @@ async fn insert_snapshot(
     let local_artifact_id = origin
         .filter(|origin| *origin != "fork")
         .map(|_| Uuid::now_v7());
-    let snapshot_id: Uuid = sqlx::query_scalar(sql!(
-        "INSERT INTO snapshots (sandbox_id, type, state, artifact_origin, artifact_kind,
-                                local_artifact_id, timestamp, execution_metadata)
-         VALUES ($1, 'full', $2, $3, CASE WHEN $3::TEXT IS NULL THEN NULL ELSE 'full' END,
-                 $4, NOW() - make_interval(secs => $5), $6)
-         RETURNING id"
-    ))
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(origin)
-    .bind(local_artifact_id)
-    .bind(age_secs as f64)
-    .bind(execution_metadata.map(sqlx::types::Json))
-    .fetch_one(pool)
+    let snapshot_id = pplx_space_snapshot_test_fixtures::aged::insert_full_snapshot_with_metadata(
+        pool,
+        sandbox_id,
+        state,
+        origin,
+        local_artifact_id.map(pplx_space_snapshot_model::LocalArtifactId::from_uuid),
+        pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(age_secs),
+        execution_metadata,
+    )
     .await?;
     if located {
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, 's3://synthetic-bucket/snapshot')"
-        ))
-        .bind(snapshot_id)
-        .execute(pool)
+        pplx_space_snapshot_test_fixtures::aged::insert_location_without_org(
+            pool,
+            snapshot_id,
+            "s3://synthetic-bucket/snapshot",
+        )
         .await?;
     }
     Ok(local_artifact_id)

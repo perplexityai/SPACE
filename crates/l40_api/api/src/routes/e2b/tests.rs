@@ -601,11 +601,11 @@ async fn missing_pod_suspend_fixture(
     .bind(sandbox_id)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '2 minutes' WHERE id = $1"
-    ))
-    .bind(old_snapshot_id)
-    .execute(pool)
+    pplx_space_snapshot_test_fixtures::aged::date_snapshot(
+        pool,
+        old_snapshot_id,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(2 * 60)),
+    )
     .await?;
     let org = seed_organization(pool).await?;
     let app = e2b_api_routes()
@@ -4673,11 +4673,10 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
     .await?
     .ok_or("the upload attempt is open")?;
     // Time passing: the attempt came a second after the ready snapshot.
-    sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() + INTERVAL '1 second' WHERE id = $1"
-    ))
-    .bind(failed_attempt)
-    .execute(&fixture.app_state.pool)
+    pplx_space_snapshot_test_fixtures::aged::date_snapshot_a_second_ahead(
+        &fixture.app_state.pool,
+        failed_attempt,
+    )
     .await?;
 
     // Act.
@@ -4749,17 +4748,14 @@ async fn runtime_client_recovers_missing_suspending_pod(
         MissingPodSuspendMarker::BetweenLifecycleAndActivity => {
             // Time passing: the marker's snapshot was taken after the
             // lifecycle changed.
-            sqlx::query(
-                "UPDATE snapshots sn
-                    SET timestamp = s.lifecycle_changed_at + INTERVAL '1 second'
-                   FROM sandboxes s
-                  WHERE sn.sandbox_id = s.id
-                    AND s.id = $1
-                    AND sn.local_artifact_id = s.current_local_artifact_id",
+            let dated = pplx_space_snapshot_test_fixtures::aged::date_marked_snapshot_a_second_after_lifecycle_change(
+                &fixture.app_state.pool,
+                fixture.sandbox_id,
             )
-            .bind(fixture.sandbox_id)
-            .execute(&fixture.app_state.pool)
             .await?;
+            if dated == 0 {
+                return Err("the marker's snapshot was not dated".into());
+            }
         }
     }
 

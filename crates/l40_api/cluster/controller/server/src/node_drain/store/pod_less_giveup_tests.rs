@@ -1139,16 +1139,12 @@ async fn date_snapshot(
     sandbox_id: SandboxId,
     offset_secs: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE snapshots
-            SET timestamp = (SELECT lifecycle_changed_at + make_interval(secs => $3::BIGINT)
-                               FROM sandboxes WHERE id = $2)
-          WHERE id = $1"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(offset_secs)
-    .execute(pool)
+    pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        offset_secs,
+    )
     .await?;
     Ok(())
 }

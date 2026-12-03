@@ -861,14 +861,11 @@ mod postgres_backed {
             .storage_location()
             .ok_or("the snapshot has no storage location")?
             .id();
-        sqlx::query(
-            "UPDATE snapshots
-                SET timestamp = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        pplx_space_snapshot_test_fixtures::aged::date_snapshot_in_seconds(
+            pool,
+            snapshot_id,
+            pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(snapshot_age_secs),
         )
-        .bind(snapshot_id)
-        .bind(snapshot_age_secs)
-        .execute(pool)
         .await?;
         Ok((snapshot_id, location_id))
     }

@@ -60,7 +60,9 @@ is a store.
   raw `sandboxes` and `sandbox_k8s_executions` writes for states no store
   verb can produce from a test; `pplx-space-node-test-fixtures` (path
   `node/test/fixtures`), Kubernetes worker nodes registered through the
-  node-registration store's writer.
+  node-registration store's writer; `pplx-space-snapshot-test-fixtures`
+  (path `snapshot/test/fixtures`), raw snapshot-catalog writes for states no
+  snapshot-store verb can produce from a test, one module per reason.
 - Does not belong: a fixture only the owning crate's tests use (those
   tests); test doubles and fixtures that are not one area's rows or objects
   (`test_support`, as `pplx-space-db-test-fixtures` holds the database setup

@@ -4095,17 +4095,12 @@ mod postgres_backed {
         sandbox_id: SandboxId,
         timestamp_offset_secs: i64,
     ) -> TestResult {
-        sqlx::query(
-            "UPDATE snapshots
-                SET timestamp = (SELECT lifecycle_changed_at
-                                        + make_interval(secs => $3::BIGINT)
-                                   FROM sandboxes WHERE id = $2)
-              WHERE id = $1",
+        pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change(
+            pool,
+            snapshot_id,
+            sandbox_id,
+            timestamp_offset_secs,
         )
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(timestamp_offset_secs)
-        .execute(pool)
         .await?;
         Ok(())
     }

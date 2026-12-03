@@ -258,15 +258,12 @@ async fn mark_lost_converges_created_and_unbacked_stopped_residents_for_reap() -
     }
     // Time passing: every upload has been quiet for longer than the settle
     // window.
-    let aged = sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE id = ANY($1)"
-    ))
-    .bind(&up_ids[..])
-    .bind(q_age)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let aged = pplx_space_snapshot_test_fixtures::aged::date_snapshots_in_seconds(
+        pool,
+        &up_ids[..],
+        pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(q_age),
+    )
+    .await?;
     if aged != 4 {
         return Err("an upload is gone".into());
     }

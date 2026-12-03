@@ -578,7 +578,6 @@ mod postgres_backed {
     use pplx_space_snapshot_store as snapshot_store;
     use pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location;
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact, delete_snapshot_catalog};
-    use pplx_space_sql_locator::sql;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -813,14 +812,24 @@ mod postgres_backed {
             .storage_location()
             .ok_or("the snapshot has no storage location")?
             .id();
-        sqlx::query(sql!(
-            "UPDATE snapshots SET timestamp = NOW() - $2::INTERVAL WHERE id = $1"
-        ))
-        .bind(snapshot_id)
-        .bind(age)
-        .execute(pool)
-        .await?;
+        pplx_space_snapshot_test_fixtures::aged::date_snapshot(pool, snapshot_id, db_age(age)?)
+            .await?;
         Ok((snapshot_id, location_id))
+    }
+
+    /// `age`, a count and a unit such as `"2 hours"`, as an age on the
+    /// database clock.
+    fn db_age(age: &str) -> TestResult<pplx_space_snapshot_test_fixtures::DbTime> {
+        let (count, unit) = age.split_once(' ').ok_or("an age is `<count> <unit>`")?;
+        let unit_secs = match unit.trim_end_matches('s') {
+            "minute" => 60,
+            "hour" => 60 * 60,
+            "day" => 24 * 60 * 60,
+            _ => return Err(format!("{age}: unknown unit").into()),
+        };
+        Ok(pplx_space_snapshot_test_fixtures::DbTime::Ago(
+            std::time::Duration::from_secs(count.parse::<u64>()? * unit_secs),
+        ))
     }
 
     async fn listed(store: &LostStartedDbStore) -> TestResult<Vec<LostCandidate>> {

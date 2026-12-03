@@ -4958,12 +4958,7 @@ async fn placed_sandbox_locations_resolve_for_its_node_only() -> TestResult {
     if !check(sandbox_id, exact(latest_artifact, full), Some(worker_a_ip)).await? {
         return Err(format!("artifact {latest_artifact} has no ready backup").into());
     }
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
-    ))
-    .bind(latest)
-    .execute(pool)
-    .await?;
+    pplx_space_snapshot_test_fixtures::corrupt::orphan_attached_location(pool, latest).await?;
     assert!(!check(sandbox_id, exact(latest_artifact, full), Some(worker_a_ip)).await?);
     assert!(
         !check(

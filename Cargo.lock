@@ -5029,6 +5029,7 @@ dependencies = [
  "pplx-space-service-lifecycle",
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-substrate",
@@ -5561,6 +5562,7 @@ dependencies = [
  "pplx-space-snapshot-retention",
  "pplx-space-snapshot-storage",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-template-manifest",
@@ -6736,6 +6738,7 @@ dependencies = [
  "pplx-space-semver",
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-template-mgr-client",
@@ -9126,6 +9129,7 @@ dependencies = [
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-storage",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde_json",
@@ -9175,6 +9179,27 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-snapshot-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "time",
+ "tokio",
 ]
 
 [[package]]

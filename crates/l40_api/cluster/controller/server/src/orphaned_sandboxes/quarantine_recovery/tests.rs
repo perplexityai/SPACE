@@ -268,15 +268,14 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
         return Err("an execution is gone".into());
     }
     let backup_age_minutes = if history.backup_after_episode { 15 } else { 21 };
-    let aged = sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - make_interval(mins => $2::INTEGER)
-          WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .bind(backup_age_minutes)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let aged = pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots_in_minutes(
+        pool,
+        id,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(
+            backup_age_minutes * 60,
+        )),
+    )
+    .await?;
     if aged != 1 {
         return Err("the backup is gone".into());
     }
@@ -435,13 +434,12 @@ async fn direct_rows_are_not_recovery_candidates() -> TestResult {
         .ok_or("the Direct node's episode was not recorded")?;
     // Time passing, as in `seed`: the backup predates the episode, and both
     // outlive the scan's windows.
-    let aged = sqlx::query(sql!(
-        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '21 minutes' WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let aged = pplx_space_snapshot_test_fixtures::aged::date_sandbox_snapshots(
+        pool,
+        id,
+        pplx_space_snapshot_test_fixtures::DbTime::Ago(std::time::Duration::from_secs(21 * 60)),
+    )
+    .await?;
     if aged != 1 {
         return Err("the backup is gone".into());
     }
