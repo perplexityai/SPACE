@@ -21,6 +21,7 @@ fn test_k8s_config() -> K8sTokenAuthConfig {
             "system:serviceaccount:space:space-data-plane".to_string(),
         ]),
         node_api_peer_node_usernames: BTreeSet::new(),
+        node_api_service_port_usernames: BTreeSet::new(),
         node_api_trusted_wait_ready_usernames: BTreeSet::from([
             "system:serviceaccount:space:space-api".to_string(),
         ]),
@@ -425,6 +426,104 @@ async fn peer_node_identity_is_confined_to_template_export() {
             false,
         );
         assert_eq!(result.is_ok(), allowed, "{method}");
+    }
+    let internal_policy = reviewer
+        .config
+        .policy(NodeRole::Worker, AuthSurface::WorkerInternal)
+        .unwrap();
+    assert_eq!(
+        reviewer
+            .authorize_username(
+                &internal_policy,
+                AuthSurface::WorkerInternal,
+                "/space.node.api.v1.WorkerApiInternal/WakeSandbox",
+                username,
+                false,
+            )
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn service_port_identity_is_confined_to_port_and_bridge_calls() {
+    let username = "system:serviceaccount:space:space-internal-api";
+    let mut config = test_k8s_config();
+    config
+        .node_api_allowed_usernames
+        .insert(username.to_owned());
+    config
+        .node_api_service_port_usernames
+        .insert(username.to_owned());
+    // Listing the account for policy or wait-ready trust, or on the internal
+    // surface, must not widen what the service-port caller may call.
+    config
+        .node_api_trusted_policy_usernames
+        .insert(username.to_owned());
+    config
+        .node_api_trusted_wait_ready_usernames
+        .insert(username.to_owned());
+    config
+        .node_api_internal_allowed_usernames
+        .insert(username.to_owned());
+    let (reviewer, calls) =
+        reviewer_returning_status(config, token_review_status("space-node-api", username));
+    let token = projected_token();
+    for (method, allowed) in [
+        ("/space.node.api.v1.WorkerApi/AllowPort", true),
+        (
+            "/space.node.api.v1.WorkerApi/SpacedOpenLoopbackBridge",
+            true,
+        ),
+        ("/space.node.api.v1.WorkerApi/SpacedWaitReady", true),
+        ("/space.node.api.v1.WorkerApi/CreateSandboxSnapshot", false),
+        ("/space.node.api.v1.WorkerApi/StopSandbox", false),
+        ("/space.node.api.v1.WorkerApi/DeleteSandbox", false),
+        ("/space.node.api.v1.WorkerApi/SpacedRead", false),
+        (
+            "/space.node.api.v1.WorkerApi/SetSandboxNetworkPolicy",
+            false,
+        ),
+        ("/space.node.api.v1.WorkerApi/NodeExportTemplate", false),
+        ("/space.node.api.v1.NodeInfo/GetNodeInfo", false),
+    ] {
+        let result = reviewer
+            .authenticate(NodeRole::Worker, AuthSurface::Normal, method, &token)
+            .await;
+        if allowed {
+            result.unwrap_or_else(|error| panic!("{method}: {error}"));
+        } else {
+            assert_eq!(
+                result.unwrap_err().code(),
+                tonic::Code::PermissionDenied,
+                "{method}"
+            );
+        }
+    }
+    // One cached identity; the method decision is made on every call.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let builder_policy = reviewer
+        .config
+        .policy(NodeRole::Builder, AuthSurface::Normal)
+        .unwrap();
+    for method in [
+        "/space.node.api.v1.BuilderApi/DeleteTemplate",
+        "/space.node.api.v1.WorkerApi/AllowPort",
+    ] {
+        assert!(
+            reviewer
+                .authorize_username(
+                    &builder_policy,
+                    AuthSurface::Normal,
+                    method,
+                    username,
+                    false
+                )
+                .is_err(),
+            "{method}"
+        );
     }
     let internal_policy = reviewer
         .config
