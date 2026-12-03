@@ -26,6 +26,8 @@ use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+use pplx_space_sandbox_test_fixtures::aged::{self, HourOldExecution};
+use pplx_space_sandbox_test_fixtures::matrix::{self, WriterSweepRow};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -79,35 +81,25 @@ impl SandboxSeed {
     }
 }
 
+/// Insert `seed` as `sandbox_id`: a cell of the lifecycle-writer sweeps
+/// (`matrix::writer_sweep_row`).
 pub(crate) async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
     seed: &SandboxSeed,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, evacuation_restore_target,
-             network_policy_generation, template_id, content_hash,
-             lifecycle_changed_at, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, $3, CASE WHEN $4::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END,
-             $4, $5, $6, 1, 'app-runtime', 'sha256:synthetic',
-             NOW() - make_interval(secs => $7::BIGINT),
-             NOW() - make_interval(secs => $7::BIGINT + 3600)
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(seed.managed_by)
-    .bind(&seed.lifecycle)
-    .bind(seed.active_node_id)
-    .bind(seed.target_node_id)
-    .bind(seed.marker)
-    .bind(seed.lifecycle_age_secs)
-    .execute(pool)
+    matrix::writer_sweep_row(
+        pool,
+        sandbox_id,
+        WriterSweepRow {
+            lifecycle: &seed.lifecycle,
+            managed_by: seed.managed_by.parse()?,
+            active_node_id: seed.active_node_id,
+            target_node_id: seed.target_node_id,
+            marker: seed.marker,
+            lifecycle_age: Duration::from_secs(u64::try_from(seed.lifecycle_age_secs)?),
+        },
+    )
     .await?;
     Ok(())
 }
@@ -192,26 +184,24 @@ pub(crate) fn pod_uid(sandbox_id: SandboxId, generation: i64) -> String {
 }
 
 /// Insert an execution an hour old, with the pod name and UID
-/// [`pod_name`] and [`pod_uid`] derive for its generation.
+/// [`pod_name`] and [`pod_uid`] derive for its generation
+/// (`aged::execution_written_an_hour_ago`).
 pub(crate) async fn insert_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
     execution: ExecutionSeed,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             state, active, created_at, updated_at)
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5, $6,
-                 NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .bind(pod_name(sandbox_id, execution.generation))
-    .bind(pod_uid(sandbox_id, execution.generation))
-    .bind(execution.state)
-    .bind(execution.active)
-    .execute(pool)
+    aged::execution_written_an_hour_ago(
+        pool,
+        sandbox_id,
+        HourOldExecution {
+            generation: execution.generation,
+            pod_name: &pod_name(sandbox_id, execution.generation),
+            pod_uid: &pod_uid(sandbox_id, execution.generation),
+            state: execution.state,
+            active: execution.active,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -292,10 +282,12 @@ pub(crate) async fn relabel_on(
     Ok(())
 }
 
-/// Store `lifecycle` on a row and put `lifecycle_changed_at` back, so a writer
-/// whose other guards age the row sees the stored lifecycle as the only
-/// change. The trigger stamps the column only when the lifecycle moves, so
-/// the second write sticks.
+/// Store `lifecycle`, a stored-lifecycle matrix row's value, on a row and
+/// put `lifecycle_changed_at` back
+/// (`matrix::stored_lifecycle_keeping_its_stamp`), so a writer whose other
+/// guards age the row sees the stored lifecycle as the only change. The
+/// trigger stamps the column only when the lifecycle moves, so the second
+/// write sticks.
 pub(crate) async fn relabel_keeping_lifecycle_age(
     pool: &PgPool,
     sandbox_id: SandboxId,
@@ -306,18 +298,7 @@ pub(crate) async fn relabel_keeping_lifecycle_age(
         .await?
         .ok_or("the sandbox row is gone")?
         .lifecycle_changed_at;
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(changed_at)
-    .execute(&mut *tx)
-    .await?;
+    matrix::stored_lifecycle_keeping_its_stamp(&mut *tx, sandbox_id, lifecycle, changed_at).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -1,14 +1,15 @@
-//! Rows an older release wrote: a value or a column combination the current
-//! writers no longer produce, which this release still reads after an
-//! upgrade or a rollback.
+//! Rows another release wrote: a value or a column combination the current
+//! writers no longer produce, or one a newer release adds, which this
+//! release still reads after an upgrade or a rollback.
 //!
-//! Each function names the older release's writer it stands in for. No
-//! current verb writes these rows, since the writer changed.
+//! Each function names the other release's writer it stands in for. No
+//! current verb writes these rows, since the writer changed or is newer.
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
+use uuid::Uuid;
 
 use crate::{DbError, Executor, wrote_a_row};
 
@@ -194,6 +195,143 @@ pub async fn stopped_row_unplaced_by_pod_teardown(
                     target_node_id = NULL,
                     placement_changed_at = NOW()
               WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Put a restore lease under `token`, expiring five minutes from now, on
+/// `sandbox_id`'s row, but only while it is `restoring` with an evacuation
+/// marker. Fails with `DbErrorKind::NotFound` when no such row exists.
+///
+/// Stands in for an earlier release's evacuation restore claim, which kept
+/// the lease a memory drop's seal (`memory_drop::seal`) held on the
+/// `suspended` row as it moved the row to `restoring`. This release's claim
+/// (`restore_lease::claim_evacuation_restore`) refuses a sealed row, so no
+/// current verb leaves a marked `restoring` row leased.
+pub async fn evacuation_restore_kept_seal_lease(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET restore_lease_token = $2,
+                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE id = $1
+            AND lifecycle = 'restoring'
+            AND evacuation_restore_target IS NOT NULL"
+        ))
+        .bind(sandbox_id)
+        .bind(token)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Clear `pod_materialized_at` on `sandbox_id`'s execution at `generation`,
+/// only while it holds a pod UID. Fails with `DbErrorKind::NotFound` when no
+/// such execution exists.
+///
+/// Stands in for an execution whose pod UID the initial public release's
+/// execution store recorded before the `pod_materialized_at` column existed,
+/// and which no backfill has stamped since. Today's writers
+/// (`materialize::record_pod_metadata` and the writers that clear a UID)
+/// stamp the column in the statement that records or clears the UID, so no
+/// current verb leaves a UID without it.
+pub async fn pod_recorded_before_materialization_record(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET pod_materialized_at = NULL
+              WHERE sandbox_id = $1 AND generation = $2 AND pod_uid IS NOT NULL"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Record pod UID `pod-uid-6` on `sandbox_id`'s execution at generation 6,
+/// leaving `pod_materialized_at` as it is. Fails with
+/// `DbErrorKind::NotFound` when that execution doesn't exist.
+///
+/// Stands in for the same older writer as
+/// [`pod_recorded_before_materialization_record`], on an execution retired
+/// without a pod: the initial public release's execution store recorded a
+/// UID without stamping a column it didn't have yet, which no current verb
+/// does.
+pub async fn generation_6_pod_uid_recorded_unstamped(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-uid-6'
+                  WHERE sandbox_id = $1 AND generation = 6"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Store `text`, a lifecycle outside the stored vocabulary, on `sandbox_id`'s
+/// row through the lifecycle triggers. Fails with `DbErrorKind::NotFound`
+/// when the row doesn't exist.
+///
+/// Stands in for two kinds of row a reader meets after an upgrade or a
+/// rollback. One is a non-canonical spelling of a stored value (padded or
+/// differently cased), which writers before the stored vocabulary could
+/// leave: `sandboxes.lifecycle` has no CHECK, and the readers have compared
+/// it trimmed and lower-cased since the initial public release. The other
+/// is a lifecycle a newer release adds, read by a binary that predates it,
+/// which the reader under test has an unknown-lifecycle arm for. No current
+/// writer stores either.
+pub async fn unrecognized_lifecycle(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    text: &str,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(sandbox_id)
+            .bind(text)
+            .execute(executor.into_sqlx())
+            .await?,
+    )
+}
+
+/// Replace the action of the first stage of `sandbox_id`'s stored
+/// auto-lifecycle policy with `future_delete`. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// Stands in for a policy a newer release's create or update stored, with an
+/// action this build's `AutoLifecyclePolicy` can't parse, read by this
+/// binary after a rollback: the delete-completion consumer defers such a
+/// receipt as an unreadable policy rather than acknowledging it. This
+/// release's writers store only the actions it parses.
+pub async fn auto_lifecycle_action_from_a_newer_release(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET auto_lifecycle_json = jsonb_set(
+                auto_lifecycle_json,
+                '{stages,0,action}',
+                '\"future_delete\"'::jsonb
+            )
+          WHERE id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())

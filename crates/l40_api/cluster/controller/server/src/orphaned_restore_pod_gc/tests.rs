@@ -1861,6 +1861,7 @@ mod postgres_backed {
     use pplx_space_node_model::{NodeRole, SubstrateKind};
     use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_postgres_pool::DbErrorKind;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
     use pplx_space_sandbox_store::create::{
@@ -1875,7 +1876,7 @@ mod postgres_backed {
         retire::{abandon_unmaterialized_create_claim, finish_generation},
     };
     use pplx_space_sandbox_store::restore_lease::claim_user_restore;
-    use pplx_space_sql_locator::sql;
+    use pplx_space_sandbox_test_fixtures::{corrupt, other_release};
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -1895,21 +1896,21 @@ mod postgres_backed {
         sandbox_id: Uuid,
         generation: i64,
     ) -> TestResult {
-        let cleared = sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET pod_materialized_at = NULL
-              WHERE sandbox_id = $1 AND generation = $2 AND pod_uid IS NOT NULL"
-        ))
-        .bind(sandbox_id)
-        .bind(generation)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if cleared != 1 {
+        let cleared = other_release::pod_recorded_before_materialization_record(
+            pool,
+            SandboxId::from_uuid(sandbox_id),
+            generation,
+        )
+        .await;
+        if cleared
+            .as_ref()
+            .is_err_and(|error| error.kind() == DbErrorKind::NotFound)
+        {
             return Err(
                 format!("{sandbox_id}: generation {generation} has no recorded pod UID").into(),
             );
         }
+        cleared?;
         Ok(())
     }
 
@@ -2118,16 +2119,12 @@ mod postgres_backed {
         .await?;
         tx.commit().await?;
         create_started(pool, k8s_node, cleanup_required, "k8s").await?;
-        let relabeled = sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'cleanup_required' WHERE id = $1"
-        ))
-        .bind(cleanup_required)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if relabeled != 1 {
-            return Err("the cleanup_required row is gone".into());
-        }
+        // Fails with `NotFound` when the cleanup_required row is gone.
+        corrupt::node_local_cleanup_status_as_lifecycle(
+            pool,
+            SandboxId::from_uuid(cleanup_required),
+        )
+        .await?;
         recorded_before_materialization_record(pool, suspended, 2).await?;
 
         let states = store

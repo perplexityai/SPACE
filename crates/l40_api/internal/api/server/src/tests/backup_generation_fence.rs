@@ -604,12 +604,9 @@ async fn only_a_newer_execution_that_ran_supersedes() -> TestResult {
             // The execution store before `pod_materialized_at` existed
             // recorded a pod UID without stamping it.
             retired_execution(pool, sandbox_id, 6, "replaced").await?;
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-uid-6'
-                  WHERE sandbox_id = $1 AND generation = 6"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
+            pplx_space_sandbox_test_fixtures::other_release::generation_6_pod_uid_recorded_unstamped(
+                pool, sandbox_id,
+            )
             .await?;
         } else {
             // The pod is recorded, then the claim is reset to `creating`,

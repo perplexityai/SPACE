@@ -24,6 +24,7 @@ use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::k8s_executions::{claim, pool_claim::insert_first_generation};
 use pplx_space_sandbox_store::test_support::reads::{SandboxRowVersion, sandbox_row_version};
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
@@ -721,12 +722,7 @@ async fn a_markerless_suspended_row_is_recorded_once_its_artifact_and_a_fresh_sn
     // A row marked for an evacuation restore waits for its newest full
     // snapshot, which that restore takes, though the reported one is ready
     // and newer than its placement.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(marked)
-    .execute(pool)
-    .await?;
+    aged::placement_changed_an_hour_ago(pool, marked).await?;
     let reported = catalog(pool, marked, artifact, "full", "ready").await?;
     let newer = catalog(pool, marked, Uuid::now_v7(), "full", "creating").await?;
     sqlx::query(sql!(
@@ -791,12 +787,7 @@ async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
     let pool = &db.pool;
     let (node, generation) = draining(pool).await?;
     let id = stamped(pool, node, ActionStamp::Stop).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
+    aged::lifecycle_changed_an_hour_ago(pool, id).await?;
     let disk = Uuid::now_v7();
     catalog(pool, id, disk, "disk", "ready").await?;
     let before = row_version(pool, id).await?;
@@ -1204,12 +1195,7 @@ async fn heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
 /// A durable full snapshot of the row, taken now.
 async fn durable(pool: &PgPool, id: SandboxId) -> TestResult {
     catalog(pool, id, Uuid::now_v7(), "full", "ready").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
-    .await?;
+    aged::placement_changed_an_hour_ago(pool, id).await?;
     Ok(())
 }
 
@@ -1265,12 +1251,7 @@ async fn the_drained_tick_counts_each_durable_suspended_row_once_and_writes_no_s
     suspended_with_id(pool, recorded, node_id).await?;
     durable(pool, recorded).await?;
     let stopped = stamped(pool, node_id, ActionStamp::Stop).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(stopped)
-    .execute(pool)
-    .await?;
+    aged::lifecycle_changed_an_hour_ago(pool, stopped).await?;
     catalog(pool, stopped, Uuid::now_v7(), "disk", "ready").await?;
     // Suspended on the node with no ready snapshot: only durability keeps it
     // out of the count.

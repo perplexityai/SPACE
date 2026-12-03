@@ -595,6 +595,7 @@ mod postgres_backed {
     use pplx_space_sandbox_store::port_exposures::{self, BridgeObservation};
     use pplx_space_sandbox_store::restore_lease::claim_user_restore;
     use pplx_space_sandbox_store::wake::record_pod_node_placement;
+    use pplx_space_sandbox_test_fixtures::aged;
     use pplx_space_snapshot_model::{
         ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
     };
@@ -733,14 +734,11 @@ mod postgres_backed {
         // Backdate the suspend. A direct write survives the
         // `sandboxes_touch_lifecycle_changed_at` trigger because the
         // lifecycle column itself does not change in this UPDATE.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        aged::lifecycle_changed_ago(
+            pool,
+            sandbox_id,
+            Duration::from_secs(u64::try_from(spec.lifecycle_age_secs)?),
         )
-        .bind(sandbox_id)
-        .bind(spec.lifecycle_age_secs)
-        .execute(pool)
         .await?;
         // Only the Kubernetes substrate writes executions: a Direct row has
         // none.
@@ -765,15 +763,12 @@ mod postgres_backed {
             {
                 return Err("the retire matched no execution".into());
             }
-            sqlx::query(
-                "UPDATE sandbox_k8s_executions
-                    SET created_at = NOW() - make_interval(secs => $3::BIGINT)
-                  WHERE sandbox_id = $1 AND generation = $2",
+            aged::execution_created_ago(
+                pool,
+                sandbox_id,
+                spec.generation,
+                Duration::from_secs(u64::try_from(spec.execution_age_secs)?),
             )
-            .bind(sandbox_id)
-            .bind(spec.generation)
-            .bind(spec.execution_age_secs)
-            .execute(pool)
             .await?;
         }
         if spec.durable_suspend_snapshot {
@@ -995,14 +990,11 @@ mod postgres_backed {
         let node_id = NodeId::new();
         let spec = StaleSandboxSpec::stale(SandboxId::new(), node_id);
         insert_stale_sandbox(&db.pool, &spec).await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        aged::placement_changed_ago(
+            &db.pool,
+            spec.sandbox_id,
+            Duration::from_secs(u64::try_from(4 * HOUR_SECS)?),
         )
-        .bind(spec.sandbox_id)
-        .bind(4 * HOUR_SECS)
-        .execute(&db.pool)
         .await?;
         port_exposures::upsert_open(&db.pool, spec.sandbox_id, "tcp", 8080, "public", "user")
             .await?;

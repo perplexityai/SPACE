@@ -1753,23 +1753,15 @@ mod postgres {
         lifecycle_changed_secs: Option<i64>,
         placement_changed_secs: Option<i64>,
     ) -> TestResult {
-        let updated = sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = COALESCE(
-                        NOW() - make_interval(secs => $2::BIGINT), lifecycle_changed_at),
-                    placement_changed_at = COALESCE(
-                        NOW() - make_interval(secs => $3::BIGINT), placement_changed_at)
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(lifecycle_changed_secs)
-        .bind(placement_changed_secs)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if updated != 1 {
-            return Err(format!("no sandbox {sandbox_id} to backdate").into());
-        }
+        let secs = |secs: i64| u64::try_from(secs).map(std::time::Duration::from_secs);
+        // Fails with `NotFound` when there is no such sandbox to backdate.
+        pplx_space_sandbox_test_fixtures::aged::lifecycle_and_placement_changed_ago_or_kept(
+            pool,
+            sandbox_id,
+            lifecycle_changed_secs.map(secs).transpose()?,
+            placement_changed_secs.map(secs).transpose()?,
+        )
+        .await?;
         Ok(())
     }
 

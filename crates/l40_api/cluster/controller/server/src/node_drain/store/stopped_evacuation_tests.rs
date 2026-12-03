@@ -28,6 +28,8 @@ use pplx_space_sandbox_store::{
     SandboxCreate, artifact_marker, insert_unplaced, pod_tracking, repair, restore_lease,
     row_locks, stopped_evacuations, suspend,
 };
+use pplx_space_sandbox_test_fixtures::aged;
+use pplx_space_sandbox_test_fixtures::other_release::{self, LegacyLifecycle};
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::listing::stored_for_sandbox;
 use pplx_space_snapshot_store::upload::finalize_attempt;
@@ -139,13 +141,7 @@ pub(super) async fn insert_sandbox_with(
         other => return Err(format!("no fixture path leaves a row {other}").into()),
     }
     // Time passing: the placement is four hours old.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() - make_interval(hours => 4)
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_four_hours_ago(pool, sandbox_id).await?;
     Ok(sandbox_id)
 }
 
@@ -512,12 +508,7 @@ async fn a_user_takeover_ends_the_evacuation() -> TestResult {
     // into `starting` alone drops the marker, before any `started` stamp.
     let older_start = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
     claim(&db.pool, older_start, node_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'starting' WHERE id = $1"
-    ))
-    .bind(older_start)
-    .execute(&db.pool)
-    .await?;
+    other_release::legacy_lifecycle(&db.pool, older_start, LegacyLifecycle::Starting).await?;
     assert_eq!(
         marker_of(&db.pool, older_start).await?,
         None,
@@ -2569,25 +2560,13 @@ async fn the_sweep_reaches_a_torn_down_sandbox_before_one_that_still_has_a_copy(
     claim_and_publish(&db.pool, long_stopped, node_id, pin, "ready").await?;
     release(&db.pool, long_stopped, node_id).await?;
     // Time passing: the user's stop was three weeks ago.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(weeks => 3)
-          WHERE id = $1"
-    ))
-    .bind(long_stopped)
-    .execute(&db.pool)
-    .await?;
+    aged::lifecycle_changed_three_weeks_ago(&db.pool, long_stopped).await?;
 
     // Suspended a minute ago: still restorable from its own snapshot.
     let suspend_pin = LocalArtifactId::new();
     let fresh_suspend = suspended_evacuation(&db.pool, node_id, suspend_pin).await?;
     // Time passing: the suspend was a minute ago.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(mins => 1)
-          WHERE id = $1"
-    ))
-    .bind(fresh_suspend)
-    .execute(&db.pool)
-    .await?;
+    aged::lifecycle_changed_a_minute_ago(&db.pool, fresh_suspend).await?;
     register_backup(
         &db.pool,
         fresh_suspend,

@@ -17,6 +17,7 @@ use sqlx::PgPool;
 use super::*;
 
 mod aged;
+mod corrupt;
 mod matrix;
 mod other_release;
 
@@ -48,6 +49,14 @@ async fn oldest_in(pool: &PgPool, lifecycle: SandboxLifecycle) -> TestResult<Opt
         .find(|ages| ages.lifecycle == lifecycle)
         .ok_or("not a transient lifecycle")?
         .oldest_age)
+}
+
+/// A scenario that matched no row fails as a `force_*` does.
+fn assert_not_found(result: Result<(), crate::DbError>) {
+    assert_eq!(
+        result.err().map(|error| error.kind()),
+        Some(DbErrorKind::NotFound)
+    );
 }
 
 fn assert_age(age: Option<Duration>, expected: Duration) {

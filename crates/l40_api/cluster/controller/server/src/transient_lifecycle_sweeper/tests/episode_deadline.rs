@@ -24,7 +24,7 @@ use pplx_space_sandbox_store::debug_reads::executions;
 use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
 use pplx_space_sandbox_store::k8s_executions::pod_placement::refresh_selected_route_pod_ip;
 use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
-use pplx_space_sql_locator::sql;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_test_env::{TestEnv, TestResult};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -353,22 +353,8 @@ async fn a_direct_row_nobody_owns_is_still_reverted() -> TestResult {
 /// End the row's restore lease and its activation attempt an hour ago, well
 /// past any age window: whoever owned the restore is gone.
 async fn end_owners(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::restore_lease_lapsed_an_hour_ago(pool, sandbox_id).await?;
+    aged::activation_attempt_lapsed_an_hour_ago(pool, sandbox_id).await?;
     Ok(())
 }
 

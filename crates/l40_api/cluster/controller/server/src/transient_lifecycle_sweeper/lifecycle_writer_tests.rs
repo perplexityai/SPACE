@@ -61,6 +61,7 @@ use pplx_space_sandbox_store::restore_lease::{
 use pplx_space_sandbox_store::sweeper::unplace_reverted_restore;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::wake::record_pod_node_placement;
+use pplx_space_sandbox_test_fixtures::{aged, matrix, other_release};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -257,18 +258,11 @@ async fn insert_row_managed_by(
     };
     // The row's shape as `SandboxSeed::new` inserts it, an hour into its
     // lifecycle; a lease expired as long ago.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                placement_changed_at = NOW() - make_interval(secs => $2::BIGINT + 3600),
-                restore_lease_expires_at = CASE
-                    WHEN restore_lease_token IS NOT NULL THEN NOW() - INTERVAL '1 hour'
-                END
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(seed.lifecycle_age_secs)
-    .execute(pool)
+    aged::settled_with_lease_lapsed_an_hour_ago(
+        pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(seed.lifecycle_age_secs)?),
+    )
     .await?;
     Ok(token)
 }
@@ -283,22 +277,8 @@ pub(super) async fn lease_evacuation_restoring(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> TestResult {
-    let leased = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE id = $1
-            AND lifecycle = 'restoring'
-            AND evacuation_restore_target IS NOT NULL"
-    ))
-    .bind(sandbox_id)
-    .bind(token)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if leased != 1 {
-        return Err("the lease matched no marked restoring row".into());
-    }
+    // Fails with `NotFound` when no marked `restoring` row matched.
+    other_release::evacuation_restore_kept_seal_lease(pool, sandbox_id, token).await?;
     Ok(())
 }
 
@@ -394,13 +374,7 @@ async fn relabel_keeping_write_token(
         .ok_or("sandbox row")?
         .lifecycle_changed_at;
     set_lifecycle(pool, sandbox_id, stored).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(token)
-    .execute(pool)
-    .await?;
+    matrix::lifecycle_stamp_put_back(pool, sandbox_id, token).await?;
     Ok(())
 }
 
@@ -821,13 +795,7 @@ async fn revert_cas_moves_only_restoring_rows() -> TestResult {
         insert_row_managed_by(pool, sandbox_id, &Row::bare("restoring"), managed_by).await?;
         insert_snapshot(pool, sandbox_id, "ready", -60).await?;
         if case != "another substrate" {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '10 seconds'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
+            aged::lifecycle_changed_10_seconds_ago(pool, sandbox_id).await?;
         }
         let claimed = sink
             .revert_to_suspended(
@@ -997,14 +965,7 @@ async fn without_retirement_the_revert_moves_only_the_lifecycle() -> TestResult 
     insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
     // The restore's pod bound 30 s into the restore.
     place_on(pool, sandbox_id, NodeId::new()).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
     let placement_clock = || async {
         record(pool, sandbox_id)
             .await
@@ -1058,14 +1019,7 @@ async fn placed_then_reverted_restore_is_durably_restorable_at_once() -> TestRes
     insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     // The restore's pod bound after the pre-restore snapshot was taken.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
 
     let reverted = sink
         .revert_to_suspended(
@@ -1145,14 +1099,7 @@ async fn revert_undo_restores_the_placement_clock() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_row(pool, sandbox_id, &Row::bare("restoring").leased()).await?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
     let placement_clock = || async {
         record(pool, sandbox_id)
             .await
@@ -1284,14 +1231,7 @@ async fn unrestorable_fail_cas_moves_only_unplaced_restoring_rows_of_its_substra
             _ => {}
         }
         // Placed as long ago as the seed's unplacement.
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET placement_changed_at = lifecycle_changed_at - INTERVAL '1 hour'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        aged::placed_an_hour_before_lifecycle_change(pool, sandbox_id).await?;
 
         assert!(
             !sink.fail_unrestorable_restoring(sandbox_id, age()).await?,

@@ -155,18 +155,8 @@ async fn insert_started_sandbox(pool: &PgPool, node_id: NodeId) -> TestResult<Sa
         return Err(format!("the create of {sandbox_id} did not finalize").into());
     }
     // Time passes after the placement.
-    let aged = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err(format!("the sandbox {sandbox_id} row is gone").into());
-    }
+    // Fails with `NotFound` when the sandbox row is gone.
+    pplx_space_sandbox_test_fixtures::aged::placement_changed_an_hour_ago(pool, sandbox_id).await?;
     Ok(sandbox_id)
 }
 

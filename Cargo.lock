@@ -6757,6 +6757,7 @@ dependencies = [
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
  "pplx-space-semver",
  "pplx-space-snapshot-model",
@@ -8765,6 +8766,7 @@ name = "pplx-space-sandbox-test-fixtures"
 version = "0.8.2"
 dependencies = [
  "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
  "pplx-space-db-test-fixtures",
  "pplx-space-node-model",
  "pplx-space-postgres-pool",
@@ -9178,6 +9180,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-storage",
  "pplx-space-snapshot-store",

@@ -29,6 +29,7 @@ use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotKind, SnapshotState,
@@ -200,15 +201,11 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     .await?;
     relabel(pool, sandbox_id, spec.lifecycle.parse()?).await?;
     // Both clocks postdate the canonical snapshot (inserted below, 60s older).
-    sqlx::query(
-        "UPDATE sandboxes
-            SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                placement_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE id = $1",
+    aged::lifecycle_and_placement_changed_ago(
+        pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(spec.lifecycle_age_secs)?),
     )
-    .bind(sandbox_id)
-    .bind(spec.lifecycle_age_secs)
-    .execute(pool)
     .await?;
 
     // Only the Kubernetes substrate writes executions: a Direct row has none.

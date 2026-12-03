@@ -33,6 +33,7 @@ use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, port_exposures};
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     DegradedObservedState, write_degraded_observed_states,
 };
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
@@ -965,20 +966,13 @@ async fn begin_suspend(
 
 /// The sandbox's active execution was last updated `age_secs` ago.
 async fn age_active_execution(pool: &PgPool, sandbox_id: SandboxId, age_secs: i64) -> TestResult {
-    let aged = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1
-            AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(age_secs)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandbox has no active execution".into());
-    }
+    // Fails with `NotFound` when the sandbox has no active execution.
+    aged::active_execution_idle_for(
+        pool,
+        sandbox_id,
+        std::time::Duration::from_secs(u64::try_from(age_secs)?),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1063,18 +1057,14 @@ async fn split_operation_expired_stopped_row_has_no_orphan_owner_proof() -> Test
     if !stamp_action_lifecycle(&db.pool, sandbox_id, ActionStamp::Stop).await? {
         return Err("the stamp refused the started row".into());
     }
-    let expired = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour',
-                updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?
-    .rows_affected();
-    if expired != 1 {
-        return Err("the execution is gone".into());
+    // Fails with `NotFound` when the execution is gone.
+    aged::activation_attempts_lapsed_and_idle_an_hour(&db.pool, sandbox_id).await?;
+    if pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .len()
+        != 1
+    {
+        return Err("the sandbox must hold exactly one execution".into());
     }
     for _ in 0..3 {
         let candidates = list_candidates_after(

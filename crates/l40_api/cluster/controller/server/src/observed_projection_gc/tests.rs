@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
@@ -20,6 +21,7 @@ use pplx_space_sandbox_teardown::observed_status::{
     keys_in_window, touch, upsert_quarantine_recovery,
 };
 use pplx_space_sandbox_teardown::test_support::facet_conditions;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 
@@ -199,19 +201,13 @@ async fn insert_sandbox_with_state(
     }
     // The sweep compares the row's last change against its age, and no writer
     // stamps one in the past.
-    let backdated = sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET updated_at = NOW() - make_interval(mins => $2::INTEGER)
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(i32::try_from(age_minutes)?)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if backdated != 1 {
-        return Err("the sandbox row is gone".into());
-    }
+    // Fails with `NotFound` when the sandbox row is gone.
+    aged::last_updated_ago(
+        pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(age_minutes)? * 60),
+    )
+    .await?;
     Ok(())
 }
 

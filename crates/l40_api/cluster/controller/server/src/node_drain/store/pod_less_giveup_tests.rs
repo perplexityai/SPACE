@@ -26,6 +26,7 @@ use pplx_space_sandbox_teardown::direct::observed_publication::{
     PublishedObservedState, write_published_observed_states,
 };
 use pplx_space_sandbox_teardown::observed_states;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::upload::finalize_attempt;
 use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
@@ -166,20 +167,14 @@ async fn insert_pod_less_execution(
         return Err(format!("generation {} must be active to retire", row.generation).into());
     }
     tx.commit().await?;
-    let dated = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET created_at = NOW() - make_interval(secs => $3::BIGINT + 60),
-                updated_at = NOW() - make_interval(secs => $3::BIGINT)
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(row.generation)
-    .bind(row.idle_secs)
-    .execute(pool)
+    // Fails with `NotFound` when the generation doesn't exist to date.
+    aged::execution_created_and_idle_for(
+        pool,
+        sandbox_id,
+        row.generation,
+        Duration::from_secs(u64::try_from(row.idle_secs)?),
+    )
     .await?;
-    if dated.rows_affected() != 1 {
-        return Err(format!("generation {} must exist to date", row.generation).into());
-    }
     let stored = debug_reads::executions(pool, sandbox_id)
         .await?
         .into_iter()
@@ -1025,14 +1020,11 @@ async fn generation_created_after_the_pod_reads_backs_out() -> TestResult {
     if !retire::finish_active(&pool, sandbox_id, "replaced").await? {
         return Err("the stalled recovery must be the active execution".into());
     }
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1 AND generation = 2"
-    ))
-    .bind(sandbox_id)
-    .bind(Execution::STALLED_RECOVERY.idle_secs)
-    .execute(&pool)
+    aged::second_generation_idle_for(
+        &pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(Execution::STALLED_RECOVERY.idle_secs)?),
+    )
     .await?;
     insert_pod_less_execution(
         &pool,

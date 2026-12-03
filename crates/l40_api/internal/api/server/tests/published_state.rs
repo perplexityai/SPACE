@@ -3205,11 +3205,11 @@ async fn node_publish_recovers_pause_failed_rows_past_a_non_canonical_one() -> T
         publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
         tx.commit().await?;
     }
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = ' Quarantined' WHERE id = $1"
-    ))
-    .bind(padded)
-    .execute(&db.pool)
+    pplx_space_sandbox_test_fixtures::other_release::unrecognized_lifecycle(
+        &db.pool,
+        padded,
+        " Quarantined",
+    )
     .await?;
 
     let mut request = Request::new(PublishNodeStateRequest {

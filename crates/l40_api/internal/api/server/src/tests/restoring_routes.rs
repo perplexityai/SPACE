@@ -4,6 +4,32 @@
 //! retryable `Unavailable`, never the backend endpoint of the restoring pod.
 
 use super::*;
+use pplx_space_sandbox_model::SandboxLifecycle;
+
+/// Store `lifecycle` on `sandbox_id`'s row through two production writes: a
+/// delete's mark (`delete::mark_deleting`) and its compensation
+/// (`delete::restore_lifecycle_from_deleting`), which puts back whatever it
+/// is given. It stands in for the restore's own writes: its claim, which
+/// moves the row to `restoring`, and its completion, which moves it to
+/// `started`. On these rows, which hold no restore lease, evacuation marker
+/// or pending readiness, both writes leave what a direct lifecycle write
+/// would: the lifecycle and its trigger-stamped clock.
+async fn relabel(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> Result<(), pplx_space_postgres_pool::DbError> {
+    pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, sandbox_id)
+        .await?;
+    if !pplx_space_sandbox_store::delete::restore_lifecycle_from_deleting(
+        pool, sandbox_id, lifecycle,
+    )
+    .await?
+    {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
+    Ok(())
+}
 
 /// An activation owner whose restore completes while it is waited on.
 struct CompletingActivation {
@@ -15,9 +41,7 @@ struct CompletingActivation {
 impl crate::ingress_activation::IngressActivation for CompletingActivation {
     async fn prepare(&self, sandbox_id: SandboxId, _: std::time::Duration) -> Result<(), Status> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        sqlx::query("UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1")
-            .bind(sandbox_id)
-            .execute(&self.pool)
+        relabel(&self.pool, sandbox_id, SandboxLifecycle::Started)
             .await
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(())
@@ -93,10 +117,7 @@ async fn direct_route_to_a_restoring_sandbox_waits_for_its_restore() -> TestResu
         insert_data_plane_active_sandbox(&pool, sandbox_id, node_id).await?;
         insert_active_execution(&pool, sandbox_id, "10.90.0.43", 1).await?;
         insert_e2b_api_key(&pool, api_key_hash.as_str()).await?;
-        sqlx::query("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1")
-            .bind(sandbox_id)
-            .execute(&pool)
-            .await?;
+        relabel(&pool, sandbox_id, SandboxLifecycle::Restoring).await?;
 
         let resolved = fixture
             .service
@@ -166,10 +187,7 @@ async fn session_route_to_a_restoring_sandbox_waits_for_its_restore() -> TestRes
         insert_data_plane_active_sandbox(&pool, sandbox_id, node_id).await?;
         insert_active_execution(&pool, sandbox_id, "10.80.0.44", 44).await?;
         insert_data_plane_session(&pool, &session_id, sandbox_id).await?;
-        sqlx::query("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1")
-            .bind(sandbox_id)
-            .execute(&pool)
-            .await?;
+        relabel(&pool, sandbox_id, SandboxLifecycle::Restoring).await?;
 
         let resolved = fixture
             .service

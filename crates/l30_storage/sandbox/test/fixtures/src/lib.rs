@@ -2,19 +2,22 @@
 //! for the states that are real but that no store verb can put a row into
 //! from a test.
 //!
-//! Four kinds of state need one:
+//! Five kinds of state need one:
 //!
 //! - **Time passed.** A tombstone eight days old, a transition stuck for two
 //!   hours, an execution created an hour ago. Production code reaches these
 //!   by waiting; a test backdates a timestamp instead.
 //! - **A crash mid-transition.** A row left half-way by a process that died
 //!   between two writes, which no single verb leaves behind.
-//! - **A row an older release wrote.** A value or column combination the
+//! - **A row another release wrote.** A value or column combination the
 //!   current code no longer writes but still reads, such as a lifecycle
-//!   outside the stored vocabulary.
+//!   outside the stored vocabulary, or one a newer release adds and this
+//!   one reads after a rollback.
 //! - **A stored-lifecycle matrix.** Every value of the stored vocabulary on
 //!   an otherwise fixed row, which verbs reach only on rows shaped
 //!   differently.
+//! - **A value no release writes.** One a reader still has a refusal or
+//!   decode-failure arm for, which a test covers by writing the value.
 //!
 //! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
 //! and [`force_execution`] patch one with no guard.
@@ -27,9 +30,10 @@
 //! for and why no verb reaches the state:
 //!
 //! - [`aged`]: time passed, the first kind above;
-//! - [`other_release`]: an older release wrote the row, the third kind;
+//! - [`other_release`]: another release wrote the row, the third kind;
 //! - [`matrix`]: a stored-lifecycle matrix stores each value of the
-//!   vocabulary on an otherwise fixed row.
+//!   vocabulary on an otherwise fixed row;
+//! - [`corrupt`]: a value no release writes, the fifth kind.
 //!
 //! A test should reach a state through `pplx-space-sandbox-store`'s verbs
 //! whenever one can produce it, and use these only for what none can: a
@@ -61,9 +65,9 @@
 //! its caller read from the row, which came from the database clock. The
 //! only other absolute instant is `aged::created_at`'s, for rows a reader
 //! only orders by creation and compares with no `NOW()`.
-//! `aged::direct_resident_since` takes its age as a `Duration`, bound in
-//! whole seconds against the same `NOW()`, to keep the statement it
-//! replaced.
+//! The `aged` and `matrix` scenarios that keep the statement they replaced
+//! take their age as a `Duration` and bind it as that statement did, in
+//! whole or fractional seconds, against the same `NOW()`.
 //!
 //! # Triggers
 //!
@@ -84,6 +88,7 @@ use std::time::Duration;
 pub use pplx_space_postgres_pool::{DbError, Executor};
 
 pub mod aged;
+pub mod corrupt;
 mod executions;
 pub mod matrix;
 pub mod other_release;
@@ -119,6 +124,13 @@ impl DbTime {
             Self::FromNow(ahead) => micros(ahead),
         }
     }
+}
+
+/// `age` in whole seconds, as a scenario binds it to
+/// `make_interval(secs => $n::BIGINT)`; an age past `i64::MAX` seconds
+/// saturates, and the interval it builds overflows, so the statement fails.
+fn whole_secs(age: Duration) -> i64 {
+    i64::try_from(age.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// `Ok` when the statement wrote a row; otherwise the `DbErrorKind::NotFound`

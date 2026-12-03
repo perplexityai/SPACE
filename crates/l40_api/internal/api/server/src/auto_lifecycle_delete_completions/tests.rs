@@ -45,6 +45,7 @@ use pplx_space_sandbox_store::wake::record_pod_node_placement;
 use pplx_space_sandbox_store::{
     SandboxCreate, debug_reads, insert_pooled, set_auto_lifecycle_policy,
 };
+use pplx_space_sandbox_test_fixtures::{aged, matrix, other_release};
 use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::NewSnapshot;
 use pplx_space_sql_locator::sql;
@@ -533,18 +534,7 @@ async fn forward_incompatible_policy_defers_without_aborting_publication() -> Te
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET auto_lifecycle_json = jsonb_set(
-                auto_lifecycle_json,
-                '{stages,0,action}',
-                '\"future_delete\"'::jsonb
-            )
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    other_release::auto_lifecycle_action_from_a_newer_release(&db.pool, sandbox_id).await?;
     let receipt = completion(
         AutoLifecycleDeleteReceiptId::generate(),
         sandbox_id,
@@ -1295,11 +1285,7 @@ async fn delete_completion_applies_only_from_settled_owned_lifecycles() -> TestR
                 .then_some(())
                 .ok_or("the started row unplaces")?;
             }
-            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                .bind(sandbox_id)
-                .bind(stored)
-                .execute(&db.pool)
-                .await?;
+            matrix::stored_lifecycle(&db.pool, sandbox_id, stored).await?;
 
             let mut tx = Db::from(db.pool.clone()).begin().await?;
             consume_auto_lifecycle_delete_completions(
@@ -1338,12 +1324,7 @@ async fn unknown_lifecycle_is_acknowledged_without_poisoning_publication() -> Te
     let node_id = NodeId::new();
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'future_lifecycle' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    other_release::unrecognized_lifecycle(&db.pool, sandbox_id, "future_lifecycle").await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     let consumption = consume_auto_lifecycle_delete_completions(
@@ -1714,17 +1695,11 @@ async fn ownership_evidence_deferral_expires_into_acknowledgement() -> TestResul
         .await?
         .then_some(())
         .ok_or("the started row unplaces")?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = NOW() - $2::INTERVAL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(format!(
-        "{} seconds",
-        AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE.as_secs() + 60
-    ))
-    .execute(&db.pool)
+    aged::placement_changed_interval_ago(
+        &db.pool,
+        sandbox_id,
+        AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE + std::time::Duration::from_secs(60),
+    )
     .await?;
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
