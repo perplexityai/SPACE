@@ -449,7 +449,7 @@ async fn assert_db_error_classifies_alike(
 /// two dispositions are asserted here rather than at each call site. The
 /// consumer halves are asserted separately —
 /// `a_lost_lock_race_reaches_the_surface_as_a_marked_retryable_503` below for
-/// the HTTP disposition, `controllers::sandbox::lifecycle::reconnect::tests` for
+/// the HTTP disposition, `pplx_space_sandbox_lifecycle::reconnect::tests` for
 /// the reconnect metric — because a mapper can classify correctly into a
 /// variant nothing downstream reads.
 #[tokio::test(flavor = "current_thread")]

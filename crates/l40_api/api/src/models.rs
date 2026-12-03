@@ -61,6 +61,7 @@ impl ConsoleSignIn for User {
 }
 
 mod sandbox_state;
+pub use pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest;
 use pplx_space_substrate::models::default_cluster_pool_enabled;
 pub use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 pub use sandbox_state::{SandboxStateInput, TerminalSandboxState};
@@ -554,15 +555,6 @@ impl SandboxPortVisibility {
             Self::Public => "public",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SandboxActivationRequest {
-    #[serde(default)]
-    pub blocking: Option<bool>,
-    #[serde(default)]
-    pub ready_timeout_secs: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

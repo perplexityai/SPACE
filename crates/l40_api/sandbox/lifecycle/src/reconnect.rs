@@ -1,14 +1,15 @@
 use std::time::Duration;
 
-use crate::controllers::ControllerError;
-use crate::controllers::sandbox::DEFAULT_BLOCKING_WAIT_TIMEOUT;
-use crate::controllers::substrate::{ActivationOptions, SubstrateError, WaitReadyTimeoutPhase};
-use crate::metrics::sandbox::api::{
+use crate::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use crate::metrics::reconnect::{
     ReconnectAttempt, ReconnectEntrypoint, ReconnectOutcome, ReconnectReason,
-    ReconnectTerminalPhase, SandboxApiMetricIdentity, SandboxApiSurface,
+    ReconnectTerminalPhase,
 };
-use crate::models::SandboxActivationRequest;
 use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_substrate::ControllerError;
+use pplx_space_substrate::metrics::sandbox::api::{SandboxApiMetricIdentity, SandboxApiSurface};
+use pplx_space_substrate::{ActivationOptions, SubstrateError, WaitReadyTimeoutPhase};
+use serde::Deserialize;
 
 fn reconnect_entrypoint(identity: SandboxApiMetricIdentity) -> Option<ReconnectEntrypoint> {
     match (identity.surface, identity.op) {
@@ -196,7 +197,7 @@ fn reconnect_error_outcome(
 /// passes what `admit_action_cluster_activation` returns: a live-cap refusal,
 /// or a cluster-activation 429. That check never runs the cold-create capacity
 /// gates, so `NoFreeSlot` and `UnscheduledPodBacklog` 503s don't arrive here.
-pub(super) fn reconnect_admission_refusal_outcome(
+pub fn reconnect_admission_refusal_outcome(
     err: &ControllerError,
 ) -> (ReconnectOutcome, ReconnectTerminalPhase, ReconnectReason) {
     // A client at its live cap is a per-client refusal, recorded like the
@@ -253,7 +254,7 @@ fn reconnect_attempt_tags(
     })
 }
 
-pub(crate) fn record_reconnect_attempt(
+pub fn record_reconnect_attempt(
     identity: SandboxApiMetricIdentity,
     initial_lifecycle: &str,
     outcome: ReconnectOutcome,
@@ -266,7 +267,7 @@ pub(crate) fn record_reconnect_attempt(
     else {
         return;
     };
-    crate::metrics::sandbox::api::reconnect_attempt(ReconnectAttempt {
+    crate::metrics::reconnect::reconnect_attempt(ReconnectAttempt {
         entrypoint: tags.entrypoint,
         outcome: tags.outcome,
         initial_lifecycle: tags.initial_lifecycle,
@@ -282,7 +283,7 @@ pub(crate) fn record_reconnect_attempt(
     });
 }
 
-pub(super) fn record_reconnect_substrate_error(
+pub fn record_reconnect_substrate_error(
     identity: SandboxApiMetricIdentity,
     initial_lifecycle: &str,
     err: &SubstrateError,
@@ -299,7 +300,16 @@ pub(super) fn record_reconnect_substrate_error(
     );
 }
 
-pub(super) fn resolve_activation_options(
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxActivationRequest {
+    #[serde(default)]
+    pub blocking: Option<bool>,
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u32>,
+}
+
+pub fn resolve_activation_options(
     request: Option<&SandboxActivationRequest>,
     default_blocking: bool,
 ) -> Result<ActivationOptions, ControllerError> {

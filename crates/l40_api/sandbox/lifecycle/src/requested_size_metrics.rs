@@ -1,6 +1,6 @@
 //! Maps create, activation and resume outcomes onto the requested vCPU,
 //! memory and disk distributions
-//! (`crate::metrics::sandbox::api::requested_size`).
+//! (`crate::metrics::requested_size::requested_size`).
 //! The emit sites stay one call each; what counts and how it is tagged is
 //! decided here.
 
@@ -8,12 +8,12 @@ use pplx_space_events::CreateShapeSource;
 use pplx_space_public_api::limits::MAX_SANDBOX_MEMORY_MIB;
 use pplx_space_sandbox_metrics::admission::AdmissionDecision;
 
-use super::ControllerError;
-use crate::controllers::substrate::SandboxResources;
-use crate::metrics::sandbox::api::{
-    RequestedCompute, RequestedKind, RequestedSize, SandboxApiSurface, requested_size,
+use crate::metrics::requested_size::{
+    RequestedCompute, RequestedKind, RequestedSize, requested_size,
 };
-use crate::models::Sandbox;
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::metrics::sandbox::api::SandboxApiSurface;
+use pplx_space_substrate::{ControllerError, SandboxResources};
 
 /// The template tag for a sandbox row that names none.
 const UNKNOWN_TEMPLATE: &str = "unknown";
@@ -21,9 +21,7 @@ const UNKNOWN_TEMPLATE: &str = "unknown";
 /// The admission tag for a call's result: accepted on success, rejected when
 /// cluster activation admission refused it, and `None` (emit nothing) for
 /// any other failure.
-pub(in crate::controllers::sandbox) fn admission<T>(
-    result: &Result<T, ControllerError>,
-) -> Option<AdmissionDecision> {
+pub fn admission<T>(result: &Result<T, ControllerError>) -> Option<AdmissionDecision> {
     match result {
         Ok(_) => Some(AdmissionDecision::Accepted),
         Err(error) if error.is_cluster_admission_rejection() => Some(AdmissionDecision::Rejected),
@@ -34,7 +32,7 @@ pub(in crate::controllers::sandbox) fn admission<T>(
 /// Record a cold create's known disk size independently of its compute shape.
 /// `source` gates only compute samples: a direct create does not resolve its
 /// compute shape here but can still carry an explicit disk size.
-pub(in crate::controllers::sandbox) fn record_create(
+pub fn record_create(
     surface: SandboxApiSurface,
     admission: AdmissionDecision,
     template: &str,
@@ -76,11 +74,7 @@ fn create_disk(resources: &SandboxResources) -> Option<u32> {
 /// Record a warm-pool claim's size, read from the claimed sandbox row. The
 /// pool config chose the compute size, so the compute samples are always
 /// defaulted. A claim spends no cluster admission, so it is always accepted.
-pub(in crate::controllers::sandbox) fn record_pool_claim(
-    surface: SandboxApiSurface,
-    template: &str,
-    sandbox: &Sandbox,
-) {
+pub fn record_pool_claim(surface: SandboxApiSurface, template: &str, sandbox: &Sandbox) {
     emit(
         RequestedKind::Create,
         surface,
@@ -93,7 +87,7 @@ pub(in crate::controllers::sandbox) fn record_pool_claim(
 }
 
 /// Record an eligible activation or resume on success or admission rejection.
-pub(super) fn record_lifecycle_action<T>(
+pub fn record_lifecycle_action<T>(
     kind: Option<RequestedKind>,
     surface: SandboxApiSurface,
     sandbox: &Sandbox,
@@ -175,7 +169,7 @@ fn positive(value: Option<i32>) -> Option<u32> {
 
 /// A resource request as the `integer` column stores it. A value past
 /// `i32::MAX` is rejected rather than wrapped to a negative.
-pub(in crate::controllers::sandbox) fn stored_resource(
+pub fn stored_resource(
     value: Option<u32>,
     field: &'static str,
 ) -> Result<Option<i32>, ControllerError> {

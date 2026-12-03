@@ -1,0 +1,41 @@
+[package]
+name = "pplx-space-sandbox-lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The record of user lifecycle admissions and the drain gate's state read,
+# which other crates' tests use through a dev-dependency.
+test-support = []
+
+[dependencies]
+axum = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# internal
+pplx-space-accounts = { workspace = true }
+pplx-space-auto-lifecycle = { workspace = true }
+pplx-space-cluster-trigger-queue = { workspace = true }
+pplx-space-events = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-node-drain = { workspace = true }
+pplx-space-node-model = { workspace = true }
+pplx-space-node-registration-store = { workspace = true }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-public-api = { workspace = true }
+pplx-space-sandbox-metrics = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-sandbox-store = { workspace = true }
+pplx-space-sbx-mgr-client = { workspace = true }
+pplx-space-snapshot-store = { workspace = true }
+pplx-space-state-reconciliation = { workspace = true }
+pplx-space-substrate = { workspace = true }

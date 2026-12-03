@@ -212,6 +212,7 @@ members = [
     "crates/l10_foundation/metrics/emit",
     "crates/l10_foundation/grpc/metrics",
     "crates/l10_foundation/reconcile/metrics",
+    "crates/l40_api/sandbox/lifecycle",
     "crates/l40_api/sandbox/metrics",
     "crates/l10_foundation/observability",
     "crates/l10_foundation/stream/relay",
@@ -597,6 +598,7 @@ pplx-space-public-api-http = { path = "crates/l40_api/public/api/http" }
 pplx-space-metrics-emit = { path = "crates/l10_foundation/metrics/emit" }
 pplx-space-grpc-metrics = { path = "crates/l10_foundation/grpc/metrics" }
 pplx-space-reconcile-metrics = { path = "crates/l10_foundation/reconcile/metrics" }
+pplx-space-sandbox-lifecycle = { path = "crates/l40_api/sandbox/lifecycle" }
 pplx-space-sandbox-metrics = { path = "crates/l40_api/sandbox/metrics" }
 pplx-space-sandbox-model = { path = "crates/l20_domain/sandbox/model" }
 pplx-space-observability = { path = "crates/l10_foundation/observability", default-features = false }

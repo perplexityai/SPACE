@@ -5,7 +5,7 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store as sandbox_store;
 
-use super::SandboxAction;
+use crate::action::SandboxAction;
 
 /// Which start stamp this substrate needs. On a substrate whose start of a
 /// `suspended` row claims no `restoring` (Direct), a start of a `suspended`
@@ -15,8 +15,8 @@ use super::SandboxAction;
 /// Kubernetes a start of a `suspended` row delegates to the wake, which
 /// claims `restoring` and normally commits `started` itself, so a
 /// `suspended` the stamp finds is a newer suspend's.
-pub(super) fn start_substrate(
-    capabilities: crate::controllers::substrate::SubstrateCapabilities,
+pub fn start_substrate(
+    capabilities: pplx_space_substrate::SubstrateCapabilities,
 ) -> sandbox_store::action_stamp::StartSubstrate {
     use sandbox_store::action_stamp::StartSubstrate;
     if capabilities.start_of_suspended_claims_restoring {
@@ -33,9 +33,9 @@ pub(super) fn start_substrate(
 /// suspend commits the lifecycle itself writes none (see
 /// `SubstrateCapabilities::suspend_commits_lifecycle`), and the rest leave
 /// the lifecycle alone.
-pub(super) fn post_action_stamp(
+pub fn post_action_stamp(
     action: SandboxAction,
-    capabilities: crate::controllers::substrate::SubstrateCapabilities,
+    capabilities: pplx_space_substrate::SubstrateCapabilities,
 ) -> Option<sandbox_store::action_stamp::ActionStamp> {
     use sandbox_store::action_stamp::ActionStamp;
     match action {
@@ -80,7 +80,7 @@ pub(super) fn post_action_stamp(
 /// is another writer winning, so it is logged and the action still succeeds
 /// rather than 5xx-ing. Long-running paths that *should* surface a CAS-loss
 /// (Restore, Wake) carry their own dedicated CAS upstream of this helper.
-pub(super) async fn maybe_update_sandbox_lifecycle(
+pub async fn maybe_update_sandbox_lifecycle(
     db: &Db,
     id: SandboxId,
     stamp: sandbox_store::action_stamp::ActionStamp,
@@ -115,7 +115,7 @@ pub(super) async fn maybe_update_sandbox_lifecycle(
 /// which a stopped re-placement's finalize keeps in place. A `full` pin is
 /// kept: this write also completes a start that restored a suspended sandbox,
 /// and the node keeps that pin across a restore (`mark_restore_succeeded`).
-pub(super) async fn maybe_mark_started_after_start(
+pub async fn maybe_mark_started_after_start(
     db: &Db,
     id: SandboxId,
     substrate: sandbox_store::action_stamp::StartSubstrate,
