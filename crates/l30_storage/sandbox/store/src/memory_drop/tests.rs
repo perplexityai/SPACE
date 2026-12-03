@@ -24,12 +24,14 @@ struct Fixture {
     sandbox_id: SandboxId,
     artifact_id: LocalArtifactId,
     snapshot_id: SnapshotId,
+    target_node_id: NodeId,
 }
 
 impl Fixture {
     async fn insert(pool: &PgPool) -> TestResult<Self> {
         let sandbox_id = SandboxId::new();
         let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
+        let target_node_id = NodeId::new();
         sqlx::query(sql!(
             "INSERT INTO sandboxes
                 (id, user_id, org_id, managed_by, lifecycle, placement,
@@ -43,7 +45,7 @@ impl Fixture {
         .bind(SEED_USER_ID)
         .bind(SEED_ORG_ID)
         .bind(SubstrateKind::Kubernetes)
-        .bind(NodeId::new())
+        .bind(target_node_id)
         .bind(artifact_id)
         .execute(pool)
         .await?;
@@ -64,6 +66,7 @@ impl Fixture {
             sandbox_id,
             artifact_id,
             snapshot_id,
+            target_node_id,
         })
     }
 
@@ -972,3 +975,6 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
     Ok(())
 }
+
+#[path = "restore_tests.rs"]
+mod restore_tests;

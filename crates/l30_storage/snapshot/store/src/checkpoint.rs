@@ -72,7 +72,7 @@ pub async fn restore_execution(
                               WHERE ssl.snapshot_id = sn.id
                                 AND ssl.storage_connection_string = $2)
                     END
-              ORDER BY sn.timestamp DESC
+              ORDER BY sn.timestamp DESC, sn.id DESC
               LIMIT 1"
     ))
     .bind(sandbox_id)

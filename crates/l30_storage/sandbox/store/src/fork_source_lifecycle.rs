@@ -27,6 +27,24 @@ where
     Ok(())
 }
 
+/// Non-blocking form of [`lock_fork_source_lifecycle`] for best-effort cleanup
+/// paths that must not stall behind an active fork, delete, or retention tx.
+pub async fn try_lock_fork_source_lifecycle<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, $2))"
+    ))
+    .bind(sandbox_id)
+    .bind(FORK_SOURCE_LIFECYCLE_LOCK_SEED)
+    .fetch_one(tx.into_sqlx())
+    .await?)
+}
+
 /// Return whether a queued or running fork still depends on this source.
 ///
 /// A fork names its source in `target_id` by the bare UUID or, from
