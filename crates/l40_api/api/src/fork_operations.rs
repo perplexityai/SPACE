@@ -435,8 +435,8 @@ pub struct ForkFederatedCreateContext {
 }
 
 impl ForkFederatedCreateContext {
-    pub(crate) fn owner(&self) -> crate::federated_identity::FederatedOwner {
-        crate::federated_identity::FederatedOwner {
+    pub(crate) fn owner(&self) -> pplx_space_federated_identity_resolver::FederatedOwner {
+        pplx_space_federated_identity_resolver::FederatedOwner {
             issuer: self.issuer.clone(),
             org_id: self.org_id.clone(),
             subject_id: self.subject_id.clone(),
@@ -444,8 +444,8 @@ impl ForkFederatedCreateContext {
     }
 
     pub(crate) fn from_request(
-        owner: &crate::federated_identity::FederatedOwner,
-        service_grant: &crate::federated_identity::FederatedServiceGrant,
+        owner: &pplx_space_federated_identity_resolver::FederatedOwner,
+        service_grant: &pplx_space_federated_identity_resolver::FederatedServiceGrant,
     ) -> Self {
         Self {
             egress_profiles: None,
@@ -464,8 +464,8 @@ impl ForkFederatedCreateContext {
         &self,
     ) -> Result<
         (
-            crate::federated_identity::FederatedOwner,
-            crate::federated_identity::FederatedServiceGrant,
+            pplx_space_federated_identity_resolver::FederatedOwner,
+            pplx_space_federated_identity_resolver::FederatedServiceGrant,
         ),
         ForkFederatedCreateContextError,
     > {
@@ -479,18 +479,19 @@ impl ForkFederatedCreateContext {
         let service_grant = BASE64_STANDARD
             .decode(encoded)
             .map_err(ForkFederatedCreateContextError::Decode)?;
-        let mut grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
-            service_grant,
-            expires_at_unix,
-        )
-        .map_err(ForkFederatedCreateContextError::Grant)?;
+        let mut grant =
+            pplx_space_federated_identity_resolver::FederatedServiceGrant::from_unix_expiry(
+                service_grant,
+                expires_at_unix,
+            )
+            .map_err(ForkFederatedCreateContextError::Grant)?;
         if let Some(issued_at_unix) = self.service_grant_issued_at_unix {
             grant = grant
                 .with_issued_at_unix(issued_at_unix)
                 .map_err(ForkFederatedCreateContextError::Grant)?;
         }
         Ok((
-            crate::federated_identity::FederatedOwner {
+            pplx_space_federated_identity_resolver::FederatedOwner {
                 issuer: self.issuer.clone(),
                 org_id: self.org_id.clone(),
                 subject_id: self.subject_id.clone(),
@@ -513,7 +514,7 @@ pub enum ForkFederatedCreateContextError {
     #[error("federated service grant encoding is invalid: {0}")]
     Decode(#[source] base64::DecodeError),
     #[error("federated service grant is invalid: {0}")]
-    Grant(#[source] crate::federated_identity::FederatedServiceGrantError),
+    Grant(#[source] pplx_space_federated_identity_resolver::FederatedServiceGrantError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,17 +710,17 @@ impl ForkSandboxPayloadV1 {
     /// Whose activation the fork target is: the forking client, or, for a
     /// payload written before forks carried their client, an inheriting
     /// activation, which a new sandbox resolves to no client at all.
-    pub fn activating_client(&self) -> crate::controllers::substrate::ActivationClient {
+    pub fn activating_client(&self) -> pplx_space_substrate::ActivationClient {
         self.client_id.clone().map_or(
-            crate::controllers::substrate::ActivationClient::Inherit,
-            crate::controllers::substrate::ActivationClient::Client,
+            pplx_space_substrate::ActivationClient::Inherit,
+            pplx_space_substrate::ActivationClient::Client,
         )
     }
 
     fn set_federated_create(
         &mut self,
-        owner: &crate::federated_identity::FederatedOwner,
-        service_grant: &crate::federated_identity::FederatedServiceGrant,
+        owner: &pplx_space_federated_identity_resolver::FederatedOwner,
+        service_grant: &pplx_space_federated_identity_resolver::FederatedServiceGrant,
         egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
     ) {
         let mut context = ForkFederatedCreateContext::from_request(owner, service_grant);
@@ -1018,8 +1019,9 @@ pub struct AdmitForkOperation<'a> {
     pub request: ForkRequest,
     pub ecw_host_domain: &'a str,
     pub hard_deadline: std::time::Duration,
-    pub federated_owner: Option<&'a crate::federated_identity::FederatedOwner>,
-    pub federated_service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
+    pub federated_owner: Option<&'a pplx_space_federated_identity_resolver::FederatedOwner>,
+    pub federated_service_grant:
+        Option<&'a pplx_space_federated_identity_resolver::FederatedServiceGrant>,
     pub idempotency_key: &'a IdempotencyKey,
     /// The forking ECW client's id.
     pub client_id: &'a ClientId,

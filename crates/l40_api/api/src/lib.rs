@@ -42,7 +42,6 @@ pub mod public_operations;
 pub mod public_sandbox_operations;
 mod public_sandbox_projection;
 pub mod public_sessions;
-mod public_store;
 pub mod public_template_operations;
 pub mod reconcile_queue;
 pub use pplx_space_substrate::retry_deferral;

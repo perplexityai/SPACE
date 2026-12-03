@@ -3,6 +3,7 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use std::time::Duration;
 
+use pplx_space_accounts_store::User;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{OperationId, OperationState};
 use pplx_space_public_operation_store as operation_store;
@@ -15,7 +16,6 @@ use crate::{
         ForkPayloadDecodeError, ForkSandboxPayload, ForkSandboxPayloadV1, ForkSourceLifecycle,
         decode_fork_payload,
     },
-    models::User,
     public_operations::{
         ClaimedPublicOperation, PublicOperationStore, UpdateClaimedPublicOperationPayload,
     },

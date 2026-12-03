@@ -21,7 +21,7 @@ use crate::public_operations::{
     FailClaimedPublicOperation, OverdueQueuedPublicOperations, PublicOperationRequeueReason,
     PublicOperationStore, PublicOperationStoreError, ReleaseClaimedPublicOperation, ReleasedClaim,
 };
-use crate::retry_deferral::RetryDeferral;
+use pplx_space_substrate::retry_deferral::RetryDeferral;
 
 use crate::metrics::operations::ExecutionOutcome;
 pub use crate::metrics::operations::OperationExecutor;
@@ -354,7 +354,9 @@ where
     // Heap-pin `execution` before embedding it into the driver state machines so
     // large operation futures (`ForkSandbox`, `CreateSandbox`, `RestoreSandbox`)
     // never blow Tokio's 2 MiB worker stack in unoptimized builds.
-    let execution = Box::pin(crate::retry_deferral::scope(deferral, execution));
+    let execution = Box::pin(pplx_space_substrate::retry_deferral::scope(
+        deferral, execution,
+    ));
     Box::pin(drive_claimed_operation(
         store,
         claim_token,

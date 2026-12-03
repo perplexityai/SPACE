@@ -148,17 +148,17 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                   "tls_interception_exemptions":[{"domain":"sensor.example.test"}]}
     }"#,
     )?;
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("profile-org")?,
         subject_id: UpstreamSubjectId::parse("profile-subject")?,
     };
-    let effective_owner = crate::federated_identity::materialize_owner(
+    let effective_owner = pplx_space_federated_identity_resolver::materialize_owner(
         &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         &owner,
     )
     .await?;
-    let grant = crate::federated_identity::FederatedServiceGrant::new(
+    let grant = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
         b"test-profile-grant".to_vec(),
         time::OffsetDateTime::now_utc() + time::Duration::hours(1),
     )?;
@@ -486,12 +486,12 @@ async fn unconfirmed_creating_row_retries_through_executor() -> TestResult {
 async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
     let db = pg_test_db().await?;
     let controller = direct_sandbox_controller(&db.pool);
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("renewal-org")?,
         subject_id: UpstreamSubjectId::parse("renewal-subject")?,
     };
-    let effective = crate::federated_identity::materialize_owner(
+    let effective = pplx_space_federated_identity_resolver::materialize_owner(
         &pplx_space_postgres_pool::Db::from(db.pool.clone()),
         &owner,
     )
@@ -517,7 +517,7 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             },
         )
         .await?;
-        let stored = crate::federated_identity::FederatedServiceGrant::new(
+        let stored = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
             b"first-attempt-grant".to_vec(),
             expires_at,
         )?
@@ -530,7 +530,7 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
                 &stored,
             )
             .await?;
-        let renewed = crate::federated_identity::FederatedServiceGrant::new(
+        let renewed = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
             b"renewed-grant".to_vec(),
             expires_at,
         )?
@@ -564,8 +564,8 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
         let stored = pplx_space_federated_grant_store::live_federated_grant_prefer_sandbox(
             &db.pool,
             org_id,
-            crate::federated_identity::DEFAULT_FEDERATED_GRANT_AUDIENCE,
-            crate::federated_identity::FEDERATED_OWNER_GRANT_PURPOSE,
+            pplx_space_federated_identity_resolver::DEFAULT_FEDERATED_GRANT_AUDIENCE,
+            pplx_space_federated_identity_resolver::FEDERATED_OWNER_GRANT_PURPOSE,
             sandbox_id,
         )
         .await?
@@ -759,7 +759,7 @@ fn generic_429_is_not_marked_admission_backpressure() {
     // re-queue it forever without ever exhausting the transient-error
     // budget. Backpressure keys off the admission cause, not the status.
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::rate_limited("slow down")
+    let err = ControllerError::rate_limited("slow down")
         .with_retry_after_header(std::time::Duration::from_secs(1));
     let result = controller_error_result(&op, err);
     assert_eq!(
@@ -773,7 +773,7 @@ fn generic_429_is_not_marked_admission_backpressure() {
 /// record if the deferral window or the age deadline ends the wait.
 #[test]
 fn a_node_drain_refusal_defers_without_spending_an_attempt() {
-    use crate::controllers::substrate::SubstrateError;
+    use pplx_space_substrate::SubstrateError;
     let op = claimed_create_operation();
     for (producer, error) in [
         (
@@ -817,7 +817,7 @@ fn a_node_drain_refusal_defers_without_spending_an_attempt() {
 /// budget and carries no error of its own.
 #[test]
 fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
-    use crate::controllers::substrate::SubstrateError;
+    use pplx_space_substrate::SubstrateError;
     let op = claimed_create_operation();
     for (case, error) in [
         (
@@ -855,7 +855,7 @@ fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
 /// drain's error for the driver to record when the budget runs out.
 #[test]
 fn a_refusal_until_the_undrain_spends_an_attempt_with_the_drains_error() {
-    use crate::controllers::substrate::SubstrateError;
+    use pplx_space_substrate::SubstrateError;
     let op = claimed_create_operation();
     let sealed_status = tonic::Status::failed_precondition(format!(
         "{}: synthetic node",
@@ -1093,11 +1093,9 @@ async fn create_executor_retries_unpinned_transient_substrate_failure() {
 #[test]
 fn cluster_admission_429_is_marked_backpressure() {
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::rate_limited("cluster admission rate limited")
+    let err = ControllerError::rate_limited("cluster admission rate limited")
         .with_retry_after_header(std::time::Duration::from_secs(1))
-        .with_retry_after_cause(
-            crate::controllers::ControllerRetryAfterCause::ClusterActivationAdmission,
-        );
+        .with_retry_after_cause(ControllerRetryAfterCause::ClusterActivationAdmission);
     let result = controller_error_result(&op, err);
     assert_eq!(
         result.requeue_reason,
@@ -1110,7 +1108,7 @@ fn cluster_admission_429_is_marked_backpressure() {
 /// spend the transient-error budget. The hint is the admission's own.
 #[test]
 fn activation_rejection_kinds_requeue_as_their_kind_says() {
-    use crate::controllers::substrate::ActivationRejectionKind;
+    use pplx_space_substrate::ActivationRejectionKind;
     let op = claimed_create_operation();
     let hint = std::time::Duration::from_secs(4);
     for (kind, reason) in [
@@ -1494,11 +1492,9 @@ fn firecracker_snapshot_restore_incompatibility_is_terminal() {
 fn create_precondition_is_terminal_with_controller_evidence() {
     let operation = claimed_create_operation();
     let evidence = "federated service grant is required";
-    let error = ControllerError::from(
-        crate::controllers::substrate::SubstrateError::FailedPrecondition {
-            message: evidence.to_string(),
-        },
-    );
+    let error = ControllerError::from(pplx_space_substrate::SubstrateError::FailedPrecondition {
+        message: evidence.to_string(),
+    });
 
     let result = controller_error_result(&operation, error);
 
@@ -1522,7 +1518,7 @@ fn create_precondition_is_terminal_with_controller_evidence() {
 /// a reason per cause; any other not-found keeps the generic dependency answer.
 #[test]
 fn create_from_a_template_with_no_release_fails_with_its_own_reason() {
-    use crate::controllers::TemplateReleaseMiss;
+    use pplx_space_substrate::controller_error::TemplateReleaseMiss;
     let operation = claimed_create_operation();
     let message = "no release found for template 'synthetic' runtime 'fc' tag 'latest'";
     for (error, code, progress, reason) in [
@@ -1691,9 +1687,9 @@ fn create_operation_payload_pool_claim_is_optional_on_the_wire() {
 #[test]
 fn pool_slot_release_wait_is_workflow_progress() {
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::service_unavailable("slot still held")
+    let err = ControllerError::service_unavailable("slot still held")
         .with_retry_after_header(std::time::Duration::from_secs(15))
-        .with_retry_after_cause(crate::controllers::ControllerRetryAfterCause::PoolSlotRelease);
+        .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease);
     let result = controller_error_result(&op, err);
     assert_eq!(result.state, OperationState::Queued);
     assert_eq!(
@@ -1940,9 +1936,12 @@ async fn native_delete_waits_behind_an_in_flight_snapshot_upload_then_succeeds()
     );
     let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
 
-    let deferral = crate::retry_deferral::RetryDeferral::new();
-    let deferring =
-        crate::retry_deferral::scope(Some(deferral.clone()), executor.execute(&operation)).await;
+    let deferral = pplx_space_substrate::retry_deferral::RetryDeferral::new();
+    let deferring = pplx_space_substrate::retry_deferral::scope(
+        Some(deferral.clone()),
+        executor.execute(&operation),
+    )
+    .await;
     assert_waits_for_the_upload("under a deferral scope", &deferring);
     assert!(
         !deferral.deferred(),

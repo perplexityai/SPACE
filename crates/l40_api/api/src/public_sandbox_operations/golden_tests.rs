@@ -92,12 +92,12 @@ fn create_request() -> TestResult<CreateSandboxRequest> {
 }
 
 fn federated_create() -> TestResult<crate::fork_operations::ForkFederatedCreateContext> {
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: pplx_space_accounts::UpstreamIssuer::parse("example-issuer")?,
         org_id: pplx_space_accounts::UpstreamOrgId::parse("upstream-org")?,
         subject_id: pplx_space_accounts::UpstreamSubjectId::parse("upstream-user")?,
     };
-    let grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
+    let grant = pplx_space_federated_identity_resolver::FederatedServiceGrant::from_unix_expiry(
         b"opaque-grant".to_vec(),
         1_797_120_000,
     )?
