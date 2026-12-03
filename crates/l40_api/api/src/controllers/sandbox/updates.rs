@@ -1,10 +1,27 @@
-use super::*;
-use crate::controllers::db_contention_error;
-use crate::controllers::substrate::{RuntimeCall, RuntimeRpcError};
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use super::{SandboxController, sandbox_store_db_error};
+use crate::controllers::auto_lifecycle::validate_v1_policy;
+use crate::controllers::substrate::{
+    RuntimeCall, RuntimeClient, RuntimeRpcError, SubstrateAdapter, SubstrateError,
+};
+use crate::controllers::{ControllerError, db_contention_error};
+use crate::models::Sandbox;
+use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
+use pplx_space_sandbox_teardown::{
+    delete_reconcile_state_for_elements, sandbox_reconcile_cleanup_refs,
+};
+use pplx_space_sbx_mgr_client::proto::RollbackRequest as SbxRollbackRequest;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
+use pplx_space_sbx_mgr_client::proto::{
+    AutoLifecycleTouchResult, TouchAutoLifecycleRequest, TouchAutoLifecycleResponse,
+};
 use pplx_space_state_reconciliation::ReconcileReason;
+#[cfg(test)]
+use pplx_space_substrate::fetch_sandbox;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoLifecycleTouchOutcome {

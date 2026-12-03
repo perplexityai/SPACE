@@ -1,39 +1,66 @@
 use crate::client_live_cap::LiveReservation;
 use crate::controllers::substrate::{
-    ActivationAttribution, ActivationClient, AdoptionLabelOutcome, AdoptionLabelTransient,
-    CapPolicy, RecoveryCharge,
+    ActivationAttribution, ActivationClient, ActivationOptions, ActorRef, AdoptionLabelOutcome,
+    AdoptionLabelTransient, CapPolicy, CreateExecutionRequest, RecoveryCharge, SandboxResources,
+    SubstrateAdapter, TemplateRef,
 };
-use pplx_space_accounts::{ClientId, OrgId, UserId};
+use pplx_space_accounts::{ClientId, Email, OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
 use super::lifecycle::requested_size_metrics::{self, stored_resource};
-use super::*;
+use super::responses::{
+    fetch_observed_only_sandboxes, fetch_sandbox_observed_states, observed_only_sandbox_response,
+    sandbox_to_cached_response, sandbox_to_response, update_and_fetch_post_wake_sandbox,
+};
+use super::{
+    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, ReleaseMissReport, ResolvedCreateTemplate,
+    SandboxController, SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
+    load_create_template_defaults, resolve_create_release, sandbox_store_db_error,
+};
 use crate::controllers::substrate::{
     AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, CreateBootMode,
     PooledClaimRefusal, PooledExecutionClaim, PooledExecutionClaimRequest,
     PooledExecutionPoolShape, PooledPrepareFailureCleanup, SubstrateCapabilities,
 };
-use crate::controllers::{db_contention_error, internal_error, pool_store_error};
+#[cfg(test)]
+use crate::controllers::substrate::{
+    ExecutionActivityKind, NodeApiTarget, NodeInventoryEntry, RuntimeClient, SubstrateError,
+};
+use crate::controllers::{
+    ControllerError, ControllerRetryAfterCause, db_contention_error, internal_error,
+    pool_store_error,
+};
+use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::models::{CreateSandboxRequest, Sandbox, SandboxResponse, User};
+use crate::reconcile_queue::{ReconcileRef, enqueue_node_reconcile_refs_and_trigger_tx};
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
 use pplx_space_api_route::wait_ready_lifecycle_request;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_events::{
     CreateShapeSource, SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger,
     SandboxEventType,
 };
-use pplx_space_execution_spec::DiskIoLimits;
-use pplx_space_net_common::TlsInterception;
+use pplx_space_execution_spec::{DiskIoLimits, RuntimeKind};
+use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
+use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::OperationId;
 use pplx_space_sandbox_store::{self as sandbox_store, delete::delete_with_dependents};
-use pplx_space_state_reconciliation::ReconcileReason;
+use pplx_space_sbx_mgr_client::operations as spaced_ops;
+use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWaitReadyRequest};
+use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileReason};
+use pplx_space_substrate::fetch_sandbox;
+use pplx_space_template_model::{TemplateName, TemplateReference};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::Instrument;
+use uuid::Uuid;
 
 const MAX_POOLED_PREPARE_RECLAIM_ATTEMPTS: usize = 3;
 const MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS: usize = 2;
