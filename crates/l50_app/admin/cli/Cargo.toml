@@ -22,7 +22,7 @@ pplx-space-node-model = { workspace = true }
 pplx-space-template-model = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 uuid = { workspace = true, features = ["serde"] }
@@ -38,6 +38,7 @@ nix = { workspace = true, features = ["term"] }
 [dev-dependencies]
 axum = { workspace = true }
 insta = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 pplx-space-accounts = { workspace = true, features = ["serde"] }
 
