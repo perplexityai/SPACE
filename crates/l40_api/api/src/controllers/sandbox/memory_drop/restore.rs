@@ -66,9 +66,7 @@ impl MemoryDrop {
                     .copy_disk_for_restore(db, sandbox_id, restore_lease_token, &candidate, &plan)
                     .await?
                 {
-                    Copied::Written { rootfs_size, stage } => {
-                        CommitDisk::Copied { rootfs_size, stage }
-                    }
+                    Copied::Written { written, stage } => CommitDisk::Copied { written, stage },
                     Copied::Outcome(outcome) => return Ok(outcome),
                 }
             }
@@ -187,15 +185,12 @@ impl MemoryDrop {
             )
             .await?;
         match written {
-            Some(Ok(Ok(rootfs_size))) => {
+            Some(Ok(Ok(written))) => {
                 let stage = staged_slot
                     .lock()
                     .expect("staged slot")
                     .expect("write_disk stages destination before copying");
-                Ok(Copied::Written {
-                    rootfs_size: Some(rootfs_size),
-                    stage,
-                })
+                Ok(Copied::Written { written, stage })
             }
             Some(Ok(Err(why))) => Ok(Copied::Outcome(MemoryDropOutcome::NotEligible(
                 MemoryDropIneligible::Metadata(why),

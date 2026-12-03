@@ -152,6 +152,25 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     ptx.commit().await?;
     let (p_lc, _, p_tok, p_exp) = lease_state(p, parked.sandbox_id).await?;
     assert_eq!((p_lc.as_str(), p_tok, p_exp), ("suspended", None, None));
+
+    let enc = Fixture::insert(p).await?;
+    exec! { p, "UPDATE sandboxes SET volume_encryption = TRUE, content_hash = 'sha256:enc' WHERE id = $1", enc.sandbox_id };
+    let enc_tok = claim_restore(p, enc.sandbox_id).await;
+    assert_eq!(refusal_for_restore(p, enc.sandbox_id, enc_tok).await?, None);
+    let enc_cand = candidate_for_restore(p, enc.sandbox_id, enc_tok)
+        .await?
+        .expect("encrypted restore candidate");
+    assert!(enc_cand.volume_encryption);
+    assert_eq!(enc_cand.sandbox_content_hash.as_deref(), Some("sha256:enc"));
+    let (enc_disk, _) = insert_ready_disk_stop(p, enc.sandbox_id).await?;
+    let mut bad_enc = enc_cand.clone();
+    bad_enc.volume_encryption = false;
+    assert!(!commit_tx(p, enc.sandbox_id, enc_tok, &bad_enc, enc_disk).await?);
+    let mut bad_hash = enc_cand.clone();
+    bad_hash.sandbox_content_hash = Some("sha256:other".to_owned());
+    assert!(!commit_tx(p, enc.sandbox_id, enc_tok, &bad_hash, enc_disk).await?);
+    assert!(commit_tx(p, enc.sandbox_id, enc_tok, &enc_cand, enc_disk).await?);
+    assert!(dropped(p, enc.sandbox_id).await?);
     Ok(())
 }
 
@@ -247,6 +266,9 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
         pinned_artifact_id: ow_art,
         full_snapshot_id: ow_snap,
         storage_connection_string: storage_uri(ow.sandbox_id, ow_snap),
+        volume_encryption: false,
+        sandbox_content_hash: None,
+        snapshot_content_hash: None,
     };
     let (ow_disk, _) = insert_ready_disk_stop(p, ow.sandbox_id).await?;
     assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth, ow_disk).await?);
