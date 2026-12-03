@@ -426,10 +426,11 @@ impl DataPlaneToken {
     }
 }
 
-/// The hex SHA-256 of `raw_token`, which the session row stores and the data
-/// plane looks a presented token up by. A copy of `pplx_space_api::auth::
-/// hash_token`, which this crate cannot depend on;
-/// `hash_token_is_the_hex_sha256_of_the_token` pins the digest.
+/// The hex SHA-256 of `raw_token`, stored as the session row's `token_hash`.
+/// It must stay the same function as the data plane's `token_sha256`
+/// (`pplx-space-data-plane-server`, `src/native/auth.rs`), which hashes a
+/// presented token for the internal API to compare with this one.
+/// `hash_token_is_the_hex_sha256_of_the_token` pins this side.
 fn hash_token(raw_token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw_token.as_bytes());

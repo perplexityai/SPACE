@@ -21,9 +21,9 @@ async fn renders_retryable(error: PublicApiError) -> bool {
 /// database error on this surface used to become a 500 — telling an ECW client
 /// the request is broken when in fact the identical retry succeeds and lands on
 /// the committed idempotency record. Covers all four conversions, because each
-/// is reachable from a different handler. The admission error goes through the
-/// operation engine's private copy of [`database_error`], so it must map
-/// exactly as api's own does.
+/// is reachable from a different handler. The admission and session-store
+/// errors go through the operation engine's copy of [`database_error`], so they
+/// must map exactly as api's own does.
 #[tokio::test(flavor = "current_thread")]
 async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
 -> pplx_space_test_env::TestResult {

@@ -43,7 +43,7 @@ pub mod public_sandbox_memory_operations;
 pub mod public_sandbox_operations;
 mod public_sandbox_projection;
 // The public session store moved to `pplx-space-data-plane-sessions`; this
-// path is kept for mains that link the api.
+// path keeps resolving for api's own modules and for mains that link the api.
 pub use pplx_space_data_plane_sessions as public_sessions;
 pub mod public_template_operations;
 pub mod reconcile_queue {

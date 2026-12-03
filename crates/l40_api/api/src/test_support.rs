@@ -403,8 +403,10 @@ pub(crate) async fn seed_sandbox(
 /// its `target_node_id`.
 ///
 /// A copy of this lives in
-/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
-/// until they move into the area test-fixture crates.
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`, and
+/// `crates/l40_api/data/plane/sessions/src/tests.rs`'s `seed_sandbox` copies
+/// its `started` case; change them together until they move into the area
+/// test-fixture crates.
 pub(crate) async fn seed_sandbox_in<C>(
     connection: &mut C,
     seed: SandboxSeed<'_>,

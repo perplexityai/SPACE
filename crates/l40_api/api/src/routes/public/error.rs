@@ -1,7 +1,7 @@
 //! The Native error contract lives in `pplx-space-public-api-http`; this
-//! module adds the conversions from this crate's own store and database
-//! errors. `pplx-space-public-operation-engine` and
-//! `pplx-space-data-plane-sessions` convert their own.
+//! module answers api's own store and database errors.
+//! `pplx-space-public-operation-engine` and `pplx-space-data-plane-sessions`
+//! convert their own store errors.
 
 pub use pplx_space_public_api_http::{
     PublicApiError, error_contract, normalize_public_error_response, public_route_not_found,

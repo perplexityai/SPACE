@@ -4,6 +4,18 @@ use pplx_space_api_route::{RouteIdentityRemediation, set_route_identity_rejectio
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// The internal API compares this hash of a presented token with the
+/// `token_hash` that `pplx-space-data-plane-sessions`' `hash_token` stored, so
+/// the two must stay the same function. Pins this side to the SHA-256 test
+/// vector; the sessions crate pins its side to the same one.
+#[test]
+fn token_sha256_is_the_hex_sha256_of_the_token() {
+    assert_eq!(
+        token_sha256("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
 #[tokio::test]
 async fn process_start_http_errors_preserve_permanent_guest_failures() {
     use http_body_util::BodyExt;

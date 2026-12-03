@@ -49,9 +49,10 @@ fn events_url_is_only_exposed_for_event_stream_sessions() {
     );
 }
 
-/// The session row stores the hex SHA-256 of the token, which the data plane
-/// looks a presented token up by. Pins this crate's copy of api's
-/// `auth::hash_token` to that digest.
+/// The session row stores the hex SHA-256 of the token, which the data plane's
+/// `token_sha256` (`pplx-space-data-plane-server`) must reproduce from a
+/// presented token. Pins this side to the SHA-256 test vector; the data plane
+/// pins its side to the same one.
 #[test]
 fn hash_token_is_the_hex_sha256_of_the_token() {
     assert_eq!(
