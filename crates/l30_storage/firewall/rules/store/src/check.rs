@@ -6,7 +6,8 @@
 //! Each round is charged at most once while its node can be asked. Past the
 //! attempt deadline, a check whose node's trigger is held is charged on every
 //! lease without asking, so it fails at `max_attempts` even if the hold never
-//! clears. A retry re-observes the node; it doesn't repair a mismatched slot.
+//! clears. A retry re-observes the node; its delivery lets node-manager
+//! reapply any slot without a conclusive match.
 //!
 //! Done is final for its assignment generation and manager epoch: promotion and
 //! completion trust it, and only an epoch change reopens it.

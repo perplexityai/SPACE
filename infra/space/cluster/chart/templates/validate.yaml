@@ -202,6 +202,13 @@ rejects the Kind value itself.
 {{- if ne (toString $nmInstalls) (toString $rtInstalls) -}}
 {{- $fail = append $fail "space-node-manager-local.artifactInstalls.enabled and space-runtime-manager-local.artifactInstalls.enabled must be the same" -}}
 {{- end -}}
+{{- /* Firewall rule sync stays off outside Kind until it is ready to
+       enable. No default: it would pass false and null, and only an empty
+       value leaves the subchart's variable unrendered. */ -}}
+{{- $nmFirewall := toString (index (index $v "space-node-manager-local" | default dict) "firewallRulesSyncEnabled") -}}
+{{- if ne $nmFirewall "" -}}
+{{- $fail = append $fail (printf "space-node-manager-local.firewallRulesSyncEnabled must be empty, got %q: it gates every sandbox launch on a firewall assignment, and firewall rule sync is not enabled outside Kind yet" $nmFirewall) -}}
+{{- end -}}
 {{- $snap :=((index $v "space-sandbox-manager-local" | default dict).snapshots | default dict) -}}
 {{- if or (not $snap.endpoint) (eq (toString $snap.endpoint) "http://object-store:8333") -}}
 {{- $fail = append $fail "space-sandbox-manager-local.snapshots.endpoint is required (the Kind object store is not installed)" -}}

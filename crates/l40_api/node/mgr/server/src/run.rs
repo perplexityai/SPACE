@@ -705,6 +705,7 @@ pub async fn run(
     crate::slot_pool::NetworkPool::validate_startup(&pool_config, db_path)
         .map_err(RunNodeMgrError::ValidateStartup)?;
 
+    let firewall_rules_sync = std::env::var(crate::service::FIREWALL_RULES_SYNC_ENABLED_ENV).ok();
     let activate_runtime_supervisor = std::env::var(ENV_ACTIVATE_RUNTIME_SUPERVISOR_ON_START).ok();
     if runtime_supervisor_activation_enabled(activate_runtime_supervisor.as_deref()) {
         activate_runtime_supervisor_on_start()?;
@@ -840,7 +841,10 @@ pub async fn run(
             service_mutex.clone(),
         )
         .await {
-            Ok(service) => service.with_disk_io_ceiling(disk_io_ceiling),
+            // After the service mutex, which the assignment record requires.
+            Ok(service) => service
+                .with_disk_io_ceiling(disk_io_ceiling)
+                .with_firewall_rules_sync(firewall_rules_sync.as_deref()),
             Err(crate::slot_pool::PoolOpenError::StartupCancelled) => return Ok(()),
             Err(error) => return Err(RunNodeMgrError::NodeManagerService(error)),
         };

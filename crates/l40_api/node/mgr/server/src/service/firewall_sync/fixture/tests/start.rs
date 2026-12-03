@@ -125,14 +125,17 @@ enum Refusal {
     OtherNamespace,
     /// The node-wide pass is held past the start's wait.
     PassRunning,
+    /// An acceptance holds the order past the start's wait.
+    AcceptanceRunning,
 }
 
 // Catches a start launched without a usable assignment, on an idle slot's
 // earlier result, on a readback that mismatched, was inconclusive or never
 // ran, for an occupant or namespace other than the launch's own, or while the
-// pass still runs; a refusal that ends the binding, or an unavailable store a
-// later delivery doesn't reopen, or whose newer record no pass reaches when
-// that delivery is refused.
+// pass still runs; a start that waits past its bound for an acceptance, a
+// refusal that ends the binding, or an unavailable store a later delivery
+// doesn't reopen, or whose newer record no pass reaches when that delivery is
+// refused.
 #[tokio::test]
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
@@ -145,11 +148,15 @@ async fn a_start_that_does_not_verify_never_launches() {
         LeasedAgain,
         OtherNamespace,
         PassRunning,
+        AcceptanceRunning,
     ] {
         let fault = matches!(case, Inconclusive).then_some(Fault::Unlistable);
-        let accepted = (!matches!(case, NoAssignment | MatchedIdleThenMismatched)).then_some(12);
+        // Unaccepted where a delivery must commit and run a pass.
+        let unaccepted = matches!(case, NoAssignment | MatchedIdleThenMismatched | PassRunning);
+        let accepted = (!unaccepted).then_some(12);
+        // No wait: what the start waits for is held throughout.
         let wait = match case {
-            PassRunning => Duration::from_millis(100),
+            PassRunning | AcceptanceRunning => Duration::ZERO,
             _ => WAIT,
         };
         let ready = [SlotState::Ready; 2];
@@ -163,7 +170,7 @@ async fn a_start_that_does_not_verify_never_launches() {
         let lease = pooled(&bound.service).await;
         let launched = launcher(&mut bound, &lease, acknowledged);
         let mut link = bound.host.link(0);
-        let mut pass = None;
+        let (mut pass, mut accepting) = (None, None);
         match case {
             NoAssignment | Inconclusive => {}
             Unavailable => {
@@ -187,10 +194,14 @@ async fn a_start_that_does_not_verify_never_launches() {
                 bounded(entered).await.unwrap();
                 pass = Some(release);
             }
+            AcceptanceRunning => {
+                let order = bound.service.firewall_sync.clone().unwrap().order.clone();
+                accepting = Some(order.try_write_owned().unwrap());
+            }
         }
         let installs = bound.host.installs().len();
         let refused = start(&bound.service, &lease, &link).await.unwrap_err();
-        drop(pass);
+        drop((pass, accepting));
         assert_eq!(
             refused.code(),
             Code::FailedPrecondition,
@@ -213,9 +224,14 @@ async fn a_start_that_does_not_verify_never_launches() {
             let swept = passed(&bound.service, 13).await.unwrap();
             assert_eq!(swept, [(0, matched), (1, matched)]);
         }
-        if let PassRunning = case {
-            // The held pass owns the slot, so an apply would be refused too.
-            assert!(refused.message().contains("still running"), "{refused}");
+        // Either refusal, not the apply's: a held pass owns the slot too.
+        let waited = match case {
+            PassRunning => Some("pass is still running"),
+            AcceptanceRunning => Some("acceptance is still running"),
+            _ => None,
+        };
+        if let Some(waited) = waited {
+            assert!(refused.message().contains(waited), "{refused}");
         }
         if let MatchedIdleThenMismatched = case {
             assert_eq!(
@@ -232,7 +248,8 @@ async fn a_start_that_does_not_verify_never_launches() {
 // verification of 13.
 #[tokio::test(flavor = "multi_thread")]
 async fn acceptance_is_ordered_against_a_start() {
-    // 13 is accepted first, so the start verifies 13 itself after 13's sweep.
+    // 13 is accepted first, so the start verifies 13 itself after 13's sweep,
+    // which follows 12's startup pass.
     let mut bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
     let launched = launcher(&mut bound, &lease, acknowledged);
@@ -247,7 +264,14 @@ async fn acceptance_is_ordered_against_a_start() {
     let [first, second] = bound.namespaces[..] else {
         unreachable!()
     };
-    let expected = [first, second, first].map(|namespace| (namespace, installed(13)));
+    let expected = [
+        (first, 12),
+        (second, 12),
+        (first, 13),
+        (second, 13),
+        (first, 13),
+    ]
+    .map(|(namespace, generation)| (namespace, installed(generation)));
     assert_eq!(bound.host.submissions(), expected);
 
     // The start wins: 13 queues behind it from its install of 12 to its launch.

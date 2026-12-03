@@ -248,6 +248,11 @@ spec:
             - name: SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC
               value: {{ .Values.diskIoMaxOperationsPerSec | quote }}
             {{- end }}
+            {{- /* Workers only, and only when set (values.yaml). */}}
+            {{- if and (eq (include "space-node-service.role" .) "worker") (ne (toString .Values.firewallRulesSyncEnabled) "") }}
+            - name: SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED
+              value: {{ .Values.firewallRulesSyncEnabled | quote }}
+            {{- end }}
             # The node image stages a protected copy of the developer-owned
             # vendor downloads on this hostPath before kubelet starts.
             - name: SPACE_FIRECRACKER_VENDOR_DIR

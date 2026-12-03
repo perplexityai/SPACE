@@ -157,6 +157,11 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
 
 struct Live;
 
+/// The host a production binding applies through.
+pub(crate) fn live_host() -> Arc<dyn SlotHost> {
+    Arc::new(Live)
+}
+
 impl SlotHost for Live {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
         slot.ns_path().into()

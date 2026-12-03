@@ -213,6 +213,13 @@ included, so node-ctl renders without the variable and delivery stays off. A
 delivery task that keeps panicking would restart node-ctl in a loop and
 interrupt its node-status publishing.
 
+`space-node-manager-local.firewallRulesSyncEnabled`
+(`SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED`) stays empty, as the subchart
+ships it, so worker node-managers run without firewall rule sync. On, a worker
+refuses every sandbox launch until it accepts a firewall assignment.
+`templates/validate.yaml` refuses any other value here, `false` and `null`
+included, until firewall rule sync is ready to enable outside Kind.
+
 Telemetry follows `global.observability` through the space-kind-telemetry
 helper. A chart's `telemetry.traceExporter: "off"` still vetoes its traces,
 which is how build-manager keeps them off. Producers get no identity from the
