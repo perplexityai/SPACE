@@ -1583,13 +1583,17 @@ async fn the_grant_reads_return_every_recorded_grant_whole() -> TestResult {
     // differ from id order.
     let (lower, higher) = (Uuid::now_v7(), Uuid::now_v7());
 
-    let before = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    // The database clock, read once before the writes: every grant is
+    // recorded at or after it, and within a minute of it.
+    let before: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db.pool)
+        .await?;
+    let after = before + time::Duration::minutes(1);
     crate::build_base_grants::insert(&db.pool, higher, &name("child"), &name("base"), seed_org())
         .await?;
     crate::build_base_grants::insert(&db.pool, lower, &name("other-child"), &name("base"), other)
         .await?;
     crate::build_base_grants::pin_to_builder(&db.pool, higher, builder).await?;
-    let after = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
     let base = crate::test_support::base_grants(&db.pool).await?;
     assert_eq!(
         base.iter()
@@ -1627,7 +1631,6 @@ async fn the_grant_reads_return_every_recorded_grant_whole() -> TestResult {
     );
     publication_grants::insert_system(&db.pool, higher, &name("seed")).await?;
     publication_grants::insert_system(&db.pool, lower, &name("code-runtime")).await?;
-    let after = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
     let system = crate::test_support::system_publication_grants(&db.pool).await?;
     assert_eq!(
         system

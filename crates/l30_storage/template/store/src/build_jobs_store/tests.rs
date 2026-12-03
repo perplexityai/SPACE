@@ -497,6 +497,11 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
     let fixture = store_fixture.await?;
     let pool = &fixture.db.pool;
     let seed = TemplateName::parse("seed").unwrap();
+    // The database clock, read before the writes: the grants' ages are
+    // database times.
+    let clock: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT clock_timestamp()"))
+        .fetch_one(pool)
+        .await?;
     let stale = pplx_space_accounts::SystemPublicationGrantId::new();
     crate::publication_grants::insert_system(pool, stale, &seed).await?;
     // Backdated past the longest validity: only time passing ages a grant.
@@ -511,7 +516,7 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
 
     let first = fixture.store.record_system_publication_grant(&seed).await?;
     let second = fixture.store.record_system_publication_grant(&seed).await?;
-    let recent = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let recent = clock - time::Duration::minutes(1);
     let grants: Vec<(uuid::Uuid, bool)> = crate::test_support::system_publication_grants(pool)
         .await?
         .into_iter()

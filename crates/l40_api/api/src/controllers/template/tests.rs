@@ -268,6 +268,11 @@ async fn build_submission_grants_the_base_before_dispatch(
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     let child = TemplateName::parse("child").unwrap();
     let base = TemplateName::parse("private-base").unwrap();
+    // The database clock, read before the writes: the grants' ages are
+    // database times.
+    let clock: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT clock_timestamp()"))
+        .fetch_one(&db.pool)
+        .await?;
     let stale_grant = Uuid::now_v7();
     pplx_space_template_store::build_base_grants::insert(
         &db.pool,
@@ -290,7 +295,7 @@ async fn build_submission_grants_the_base_before_dispatch(
     let second = store
         .record_base_grant(OrgId::from_uuid(owner), &child, &base)
         .await?;
-    let recent = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let recent = clock - time::Duration::minutes(1);
     let grants: Vec<(Uuid, bool, Option<Uuid>)> =
         pplx_space_template_store::test_support::base_grants(&db.pool)
             .await?
