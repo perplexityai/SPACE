@@ -533,8 +533,8 @@ fn executor_wait_preserves_retry_budget() {
 
 #[test]
 fn copy_admission_refusal_preserves_the_failure_retry_budget() {
-    use crate::controllers::substrate::durable_snapshot_rpc_error;
     use pplx_space_common_grpc::{rate_limited_status, refused_before_start};
+    use pplx_space_substrate::durable_snapshot_rpc_error;
 
     let hint = Duration::from_secs(1);
     let busy = refused_before_start(

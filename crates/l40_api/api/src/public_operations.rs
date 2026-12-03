@@ -21,7 +21,6 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::public_operation_driver::with_carried_error;
-use crate::public_store::{InvalidStoredEnum, parse_stored_enum};
 use pplx_space_sandbox_store::fork_source_lifecycle::lock_fork_source_lifecycle;
 
 const DEFAULT_OPERATION_GC_DAYS: i64 = 7;
@@ -144,6 +143,22 @@ impl From<InvalidStoredEnum> for PublicOperationStoreError {
             value: error.value,
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidStoredEnum {
+    pub(crate) field: &'static str,
+    pub(crate) value: String,
+}
+
+pub(crate) fn parse_stored_enum<T>(field: &'static str, value: &str) -> Result<T, InvalidStoredEnum>
+where
+    T: FromStr,
+{
+    value.parse::<T>().map_err(|_| InvalidStoredEnum {
+        field,
+        value: value.to_string(),
+    })
 }
 
 #[derive(Clone)]

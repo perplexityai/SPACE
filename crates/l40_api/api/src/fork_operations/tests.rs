@@ -267,15 +267,16 @@ fn egress_profile_selection_json_and_fork_fingerprint_are_stable() -> TestResult
 
 #[test]
 fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
         subject_id: UpstreamSubjectId::parse("upstream-user")?,
     };
-    let service_grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
-        b"opaque-grant".to_vec(),
-        1_797_120_000,
-    )?;
+    let service_grant =
+        pplx_space_federated_identity_resolver::FederatedServiceGrant::from_unix_expiry(
+            b"opaque-grant".to_vec(),
+            1_797_120_000,
+        )?;
     let additions = crate::egress_profiles::EgressProfiles::from_config(
         r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
     )?
@@ -300,18 +301,19 @@ fn federated_fork_payload_persists_egress_profile_additions() -> TestResult {
 
 #[test]
 fn payload_round_trips_and_scrubs_federated_create_credentials() -> TestResult {
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
         subject_id: UpstreamSubjectId::parse("upstream-user")?,
     };
     // The expiry and issued-at ride along with the blob, so the equality
     // assertion below also covers them surviving the round trip.
-    let service_grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
-        b"opaque-grant".to_vec(),
-        1_797_120_000,
-    )?
-    .with_issued_at_unix(1_796_515_200)?;
+    let service_grant =
+        pplx_space_federated_identity_resolver::FederatedServiceGrant::from_unix_expiry(
+            b"opaque-grant".to_vec(),
+            1_797_120_000,
+        )?
+        .with_issued_at_unix(1_796_515_200)?;
     let mut payload = ForkSandboxPayloadV1::new_with_deadline(
         SandboxId::new(),
         ForkRequest::from_wire(Some(60), Some(1))?,
@@ -343,16 +345,17 @@ fn payload_round_trips_and_scrubs_federated_create_credentials() -> TestResult {
 /// restore, yielding an unstamped grant.
 #[test]
 fn old_fork_payloads_without_issued_at_still_restore() -> TestResult {
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
         subject_id: UpstreamSubjectId::parse("upstream-user")?,
     };
-    let service_grant = crate::federated_identity::FederatedServiceGrant::from_unix_expiry(
-        b"opaque-grant".to_vec(),
-        1_797_120_000,
-    )?
-    .with_issued_at_unix(1_796_515_200)?;
+    let service_grant =
+        pplx_space_federated_identity_resolver::FederatedServiceGrant::from_unix_expiry(
+            b"opaque-grant".to_vec(),
+            1_797_120_000,
+        )?
+        .with_issued_at_unix(1_796_515_200)?;
     let mut payload = ForkSandboxPayloadV1::new_with_deadline(
         SandboxId::new(),
         ForkRequest::from_wire(Some(60), Some(1))?,
@@ -954,8 +957,8 @@ async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> TestResult<Uuid> {
 /// client inherits instead.
 #[test]
 fn a_fork_payload_carries_its_activating_client() -> TestResult {
-    use crate::controllers::substrate::ActivationClient;
     use pplx_space_accounts::ClientId;
+    use pplx_space_substrate::ActivationClient;
 
     let idempotency_key = IdempotencyKey::parse("fork-client")?;
     let forker = ClientId::parse("forker")?;
