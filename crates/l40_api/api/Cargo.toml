@@ -68,7 +68,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 subtle = { workspace = true }
-sqlx = { workspace = true, features = ["derive", "json", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "time"] }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -204,6 +203,7 @@ pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 rstest = { workspace = true }
+sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "time", "uuid"] }
 tempfile = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["redis"] }
