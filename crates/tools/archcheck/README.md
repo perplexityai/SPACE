@@ -1071,6 +1071,75 @@ so a new table is declared by its owner before its migration lands (see
   member paths of `[crate_names]` baseline entries. `scripts/move_crates.py`
   does this, and rewrites every other reference, from a reviewed mapping.
 
+## Test features
+
+`test_features` keeps test-only features out of release binaries. Most
+release image builds run `cargo build --release` from the workspace root
+without `-p`, which selects every member, and Cargo unifies a package's
+features across the members a build selects, so a `test-support` that one
+member enables on a normal dependency of another workspace crate is in every
+binary those builds link with that crate. One enabled on a build dependency
+is in the copy of that crate that build scripts use: Cargo keeps
+build-dependency features apart from normal ones.
+`ci/scripts/check-release-build-features.sh` fails a release build selection
+in `docker/Dockerfile.rust-build-common` that resolves `test-hooks` or
+`test-support` on any package, or another `test-*` feature on a crate built
+from this checkout; this rule reports the dependency edge that enables one,
+in any member, on its manifest line.
+
+```toml
+[rules.test_features.normal_edges]
+mode = "required"
+```
+
+A feature of a workspace crate is test-only when its name starts with
+`test-`, as `test-support`, `test-hooks` and `test-capture` do.
+
+- `normal_edges` (required): a workspace member's `[dependencies]` or
+  `[build-dependencies]` entry, or one in a `[target.<target>.…]` table, that
+  enables a test-only feature of another workspace crate, shown on the
+  manifest line that declares the dependency. Several test-only features on
+  one edge are one finding. Test-fixtures, test_support and tools crates get
+  no exemption, since a build from the workspace root selects them too, and
+  neither does an optional dependency that only the crate's own test-only
+  feature turns on. The fix is to enable the feature on a
+  `[dev-dependencies]` entry instead; or, where the crate's own test-only
+  code needs it, to gate that code behind a feature of the crate that
+  forwards it, such as `test-support = ["b/test-support"]`, which also turns
+  `b` on if it is optional, and which its dependents enable from their
+  `[dev-dependencies]`; or, if production code needs what it gates, to take
+  that code out from behind the feature.
+
+The edges are the ones `cargo metadata` reports, so a feature a member's
+`b.workspace = true` inherits from the root manifest's
+`[workspace.dependencies]` entry counts as the member's own, and is shown on
+the member's line. Allowed:
+
+- a `[dev-dependencies]` entry, in a target's table too, which only tests,
+  examples and benchmarks build with; Cargo's feature resolver keeps its
+  features out of other builds;
+- a crate's own feature that forwards one, such as `test-hooks =
+  ["pplx-space-test-hooks/test-hooks"]`: it is not an edge, and is on only
+  when something enables that feature;
+- a feature of a package outside the workspace, whatever its name.
+
+Not checked: a workspace crate whose `default` feature enables a test-only
+feature, which every edge with default features then turns on, and a
+non-test feature of a member that forwards to one (`k8s =
+["b/test-support"]`). Neither happens today. For the release builds in
+`docker/Dockerfile.rust-build-common`,
+`ci/scripts/check-release-build-features.sh` fails either case whenever a
+build selection turns the feature on, since it reads the features each
+selection resolves. A test-only feature whose name does not start with
+`test-` is not checked either. `conformance` in
+`pplx-space-credential-provider-proto`, a suite for broker implementations
+to run, is not a test-only feature of SPACE's own tests.
+
+There is no baseline table and no exception list: no edge enabled a
+test-only feature when the rule was added, so a finding is fixed, not
+listed. `tests/repository.rs` fails if the table is removed or its mode
+lowered, since without `[rules.test_features]` the rule checks nothing.
+
 ## Configuration and modes
 
 Each behaviour has a `mode`: `advisory` findings are reported, `required` ones
@@ -1202,6 +1271,7 @@ at the entry's line in the baseline. `layers` findings point at a crate's `name
 edge), the entry's line in `ARCHITECTURE.toml` (a new or changed `unmoved`
 entry, `stale_entries`, `policy_changed`), the edge's line in the baseline
 or, for a codec facade's source findings, line 1 of the source file.
+`test_features` findings point at the manifest line declaring the edge.
 `pattern_ratchet`'s `no_crossing`, `listed_no_growth` and shrank
 `stale_entries` findings point at the file's first matching line; one for a
 file with no matches left, at its line 1. Required findings are `ERROR`,
