@@ -493,5 +493,12 @@ async fn unscheduled_pod_backlog_refuses_before_spending_redis_bucket_token()
 
     // The single token in the bucket must still be available for a non-cold activation.
     adm.admit_activation(ClusterActivationClass::Cold).await?;
+    // That activation spent it: with a working one-token bucket the next one is
+    // refused, so the bucket really reached the limiter.
+    let error = adm
+        .admit_activation(ClusterActivationClass::Cold)
+        .await
+        .expect_err("the follow-up activation spent the bucket's only token");
+    assert_eq!(error.kind(), ActivationRejectionKind::RateLimited);
     Ok(())
 }
