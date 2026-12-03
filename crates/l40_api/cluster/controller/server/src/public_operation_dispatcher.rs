@@ -16,6 +16,7 @@ use pplx_space_api::public_sandbox_operations::{
 use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
 #[cfg(test)]
 use pplx_space_public_operation_engine::public_operation_driver::{
@@ -34,7 +35,6 @@ use pplx_space_public_operation_engine::public_operations::{
     PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
     ReleasedClaim, TEARDOWN_KINDS,
 };
-use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
@@ -248,7 +248,7 @@ pub struct NativePublicOperationExecutor {
 
 impl NativePublicOperationExecutor {
     pub fn new(
-        pool: PgPool,
+        db: impl Into<Db>,
         substrate: Substrate,
         feature_flags: FeatureFlagClient,
         grant_audience: pplx_space_accounts::FederatedGrantAudience,
@@ -259,7 +259,7 @@ impl NativePublicOperationExecutor {
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_required_from_env()?,
         );
         Ok(Self::with_cluster_admission(
-            pool,
+            db,
             substrate.clone(),
             ClusterSandboxAdmission::with_config(
                 substrate.clone(),
@@ -278,7 +278,7 @@ impl NativePublicOperationExecutor {
     }
 
     fn with_cluster_admission(
-        pool: PgPool,
+        db: impl Into<Db>,
         substrate: Substrate,
         cluster_admission: ClusterSandboxAdmission,
         route_ed25519_authority: Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
@@ -286,6 +286,7 @@ impl NativePublicOperationExecutor {
         tls_interception_exemptions: Option<TlsInterceptionExemptions>,
         egress_profiles: EgressProfiles,
     ) -> Self {
+        let db = db.into();
         let controller =
             SandboxController::with_cluster_admission(substrate.clone(), cluster_admission.clone())
                 .with_route_ed25519_authority(Some(route_ed25519_authority))
@@ -294,18 +295,18 @@ impl NativePublicOperationExecutor {
                 .with_egress_profiles(egress_profiles);
         Self {
             cluster_admission,
-            create_sandbox: CreateSandboxOperationExecutor::new(pool.clone(), controller.clone()),
-            update_sandbox: UpdateSandboxOperationExecutor::new(pool.clone(), controller.clone()),
+            create_sandbox: CreateSandboxOperationExecutor::new(db.clone(), controller.clone()),
+            update_sandbox: UpdateSandboxOperationExecutor::new(db.clone(), controller.clone()),
             sandbox_lifecycle: SandboxLifecycleOperationExecutor::new(
-                pool.clone(),
+                db.clone(),
                 controller.clone(),
             ),
-            delete_template: DeleteTemplateOperationExecutor::new(pool.clone()),
+            delete_template: DeleteTemplateOperationExecutor::new(db.clone()),
             drop_sandbox_memory: SandboxMemoryDropOperationExecutor::new(
-                pool.clone(),
+                db.clone(),
                 crate::memory_drop_objects::from_env(),
             ),
-            fork_sandbox: ForkSandboxOperationExecutor::new(pool, substrate, controller),
+            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, controller),
         }
     }
 
