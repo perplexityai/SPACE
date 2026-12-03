@@ -92,33 +92,43 @@ pub(super) fn reject_incompatible_template_arch(
     )))
 }
 
-pub(super) fn template_metadata_arch(template_dir: &str) -> Option<String> {
-    let metadata_path = std::path::Path::new(template_dir).join("metadata.json");
-    let metadata_json = std::fs::read_to_string(metadata_path).ok()?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata_json).ok()?;
-    metadata
-        .get("arch")
-        .and_then(serde_json::Value::as_str)
-        .map(|arch| normalize_arch(arch).to_string())
+/// What a template lookup takes from `<template_dir>/metadata.json`, all
+/// from one read of the document.
+pub(super) struct TemplateLookupMetadata {
+    /// The document's `arch`, normalised, else template-manager's answer.
+    pub(super) arch: String,
+    pub(super) spaced: TemplateSpacedCompatibility,
+    pub(super) runtime_defaults: TemplateRuntimeDefaults,
+    pub(super) execution: pplx_space_execution_spec::ExecutionMetadata,
 }
 
-pub(super) fn template_execution_metadata(
+/// Read a template's `metadata.json` once. Without the document, `arch` is
+/// template-manager's answer and the other values are their defaults. A
+/// document that cannot be read, is not one JSON object, fails the typed
+/// schema, or records an `arch` that does not match its execution's guest
+/// architecture is refused.
+pub(super) fn template_lookup_metadata(
     template_dir: &str,
-    fallback_arch: &str,
-) -> Result<pplx_space_execution_spec::ExecutionMetadata, Status> {
+    response_arch: &str,
+) -> Result<TemplateLookupMetadata, Status> {
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_spec::ExecutionMetadata;
     use pplx_space_template_manifest::TemplateMetadata;
 
     let metadata_path = std::path::Path::new(template_dir).join("metadata.json");
-    let metadata = match std::fs::read(&metadata_path) {
-        Ok(bytes) => serde_json::from_slice::<TemplateMetadata>(&bytes).map_err(|error| {
-            Status::failed_precondition(format!(
-                "parse template execution metadata {}: {error}",
-                metadata_path.display()
-            ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TemplateMetadata::default(),
+    let (metadata, bytes) = match std::fs::read(&metadata_path) {
+        Ok(bytes) => (
+            serde_json::from_slice::<TemplateMetadata>(&bytes).map_err(|error| {
+                Status::failed_precondition(format!(
+                    "parse template execution metadata {}: {error}",
+                    metadata_path.display()
+                ))
+            })?,
+            Some(bytes),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (TemplateMetadata::default(), None)
+        }
         Err(error) => {
             return Err(Status::internal(format!(
                 "read template execution metadata {}: {error}",
@@ -126,20 +136,80 @@ pub(super) fn template_execution_metadata(
             )));
         }
     };
-    match metadata.execution_metadata().map_err(|error| {
-        Status::failed_precondition(format!(
-            "invalid template execution metadata {}: {error}",
-            metadata_path.display()
-        ))
-    })? {
-        Some(execution) => Ok(execution.clone()),
+    let recorded = metadata
+        .execution_metadata()
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "invalid template execution metadata {}: {error}",
+                metadata_path.display()
+            ))
+        })?
+        .cloned();
+    let arch = metadata
+        .arch
+        .as_deref()
+        .map_or(response_arch, normalize_arch)
+        .to_owned();
+    let execution = match recorded {
+        Some(execution) => execution,
         None => {
-            let architecture = normalize_arch(metadata.arch.as_deref().unwrap_or(fallback_arch))
+            let architecture = normalize_arch(&arch)
                 .parse::<Arch>()
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
-            Ok(ExecutionMetadata::initial_firecracker(architecture, vec![]))
+            ExecutionMetadata::initial_firecracker(architecture, vec![])
+        }
+    };
+    // The typed parse skips fields it does not model; every value in the
+    // document must still parse, and the document must be one object.
+    if let Some(bytes) = bytes {
+        let document = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|error| {
+            Status::failed_precondition(format!(
+                "parse template metadata {}: {error}",
+                metadata_path.display()
+            ))
+        })?;
+        if !document.is_object() {
+            return Err(Status::failed_precondition(format!(
+                "invalid template metadata {}: the document is not a JSON object",
+                metadata_path.display()
+            )));
         }
     }
+    let guest_architecture = execution.guest().architecture;
+    if let Some(recorded_arch) = metadata.arch.as_deref()
+        && metadata.execution.is_some()
+        && arch != guest_architecture.as_str()
+    {
+        return Err(Status::failed_precondition(format!(
+            "invalid template metadata {}: arch {recorded_arch:?} does not match the execution's guest architecture \"{guest_architecture}\"",
+            metadata_path.display()
+        )));
+    }
+    let (vcpu, memory_mib, _) = metadata.runtime_defaults();
+    Ok(TemplateLookupMetadata {
+        arch,
+        spaced: TemplateSpacedCompatibility {
+            version: metadata.spaced_version,
+            compatibility_family: metadata.spaced_compatibility_family,
+        },
+        runtime_defaults: TemplateRuntimeDefaults {
+            vcpu,
+            memory_mib,
+            balloon: metadata
+                .balloon
+                .map_or(TemplateBalloon::Absent, TemplateBalloon::Configured),
+        },
+        execution,
+    })
+}
+
+/// The execution [`template_lookup_metadata`] reads from `template_dir`.
+#[cfg(test)]
+pub(super) fn template_execution_metadata(
+    template_dir: &str,
+    fallback_arch: &str,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, Status> {
+    template_lookup_metadata(template_dir, fallback_arch).map(|metadata| metadata.execution)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -224,28 +294,6 @@ pub(super) fn template_runtime_defaults(template_dir: &str) -> TemplateRuntimeDe
 pub(super) struct TemplateSpacedCompatibility {
     pub(super) version: Option<String>,
     pub(super) compatibility_family: Option<String>,
-}
-
-pub(super) fn template_metadata_spaced_compatibility(
-    template_dir: &str,
-) -> TemplateSpacedCompatibility {
-    let metadata_path = std::path::Path::new(template_dir).join("metadata.json");
-    let Ok(metadata_json) = std::fs::read_to_string(metadata_path) else {
-        return TemplateSpacedCompatibility::default();
-    };
-    let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&metadata_json) else {
-        return TemplateSpacedCompatibility::default();
-    };
-    TemplateSpacedCompatibility {
-        version: metadata
-            .get("spaced_version")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned),
-        compatibility_family: metadata
-            .get("spaced_compatibility_family")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned),
-    }
 }
 
 pub(super) fn reject_incompatible_template_spaced_compatibility(

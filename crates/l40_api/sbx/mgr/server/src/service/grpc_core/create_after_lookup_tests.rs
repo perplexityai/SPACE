@@ -761,6 +761,9 @@ async fn explicit_selection_checks_legacy_base_evidence_before_create() {
                 .unwrap();
         metadata["schema_version"] = 2.into();
         metadata["execution"] = serde_json::to_value(&evidence).unwrap();
+        // Recipe builds record their execution and no `arch`; the lookup
+        // then takes template-manager's.
+        metadata.as_object_mut().unwrap().remove("arch");
         std::fs::write(
             build.dir.path().join("metadata.json"),
             serde_json::to_vec(&metadata).unwrap(),
@@ -847,6 +850,9 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
                 .unwrap();
         metadata["schema_version"] = if firecracker { 2 } else { 3 }.into();
         metadata["execution"] = serde_json::to_value(&legacy).unwrap();
+        // Recipe builds record their execution and no `arch`; the lookup
+        // then takes template-manager's.
+        metadata.as_object_mut().unwrap().remove("arch");
         let metadata_bytes = serde_json::to_vec(&metadata).unwrap();
         std::fs::write(build.dir.path().join("metadata.json"), &metadata_bytes).unwrap();
         let response = ResolveExecutionEnvironmentResponse {
@@ -1054,6 +1060,9 @@ async fn unpinned_create_selects_before_admitting_a_non_default_source() {
             .unwrap();
     metadata["schema_version"] = 3.into();
     metadata["execution"] = serde_json::to_value(&source).unwrap();
+    // Recipe builds record their execution and no `arch`; the lookup then
+    // takes template-manager's.
+    metadata.as_object_mut().unwrap().remove("arch");
     std::fs::write(
         build.dir.path().join("metadata.json"),
         serde_json::to_vec(&metadata).unwrap(),
