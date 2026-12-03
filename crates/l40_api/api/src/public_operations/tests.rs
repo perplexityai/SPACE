@@ -2027,6 +2027,7 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
         .gc_expired(PublicOperationGcRequest {
             max_records: 100,
             payload_scrub_rules: &[],
+            after_operation: None,
         })
         .await?;
 
@@ -2035,6 +2036,7 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
         PublicOperationGcReport {
             operations_deleted: 1,
             idempotency_records_deleted: 1,
+            next_operation_cursor: None,
         }
     );
     assert!(
@@ -2115,6 +2117,7 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
         .gc_expired(PublicOperationGcRequest {
             max_records: 100,
             payload_scrub_rules: &[],
+            after_operation: None,
         })
         .await?;
 
@@ -2123,6 +2126,7 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
         PublicOperationGcReport {
             operations_deleted: 1,
             idempotency_records_deleted: 1,
+            next_operation_cursor: None,
         }
     );
     assert!(
@@ -2632,6 +2636,7 @@ async fn gc_scrubs_failed_fork_credentials_before_row_retention_expires() -> Tes
         .gc_expired(PublicOperationGcRequest {
             max_records: 100,
             payload_scrub_rules: crate::fork_operations::FORK_OPERATION_PAYLOAD_SCRUB_RULES,
+            after_operation: None,
         })
         .await?;
 
@@ -2965,6 +2970,7 @@ async fn the_retention_sweep_keeps_a_record_renewed_while_it_waits() -> TestResu
             .gc_expired(PublicOperationGcRequest {
                 max_records: 100,
                 payload_scrub_rules: &[],
+                after_operation: None,
             })
             .await
             .map(drop)

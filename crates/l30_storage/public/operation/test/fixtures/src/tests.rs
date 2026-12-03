@@ -414,13 +414,20 @@ async fn operation_retention_ended_makes_a_finished_operation_collectable() -> T
         operations::complete_claimed(&db.pool, kept, &kept_token, "done", serde_json::json!({}))
             .await?
     );
-    assert!(operations::due_for_gc(&db.pool, 10).await?.is_empty());
+    assert!(
+        operations::delete_due_for_gc(&db.pool, 10)
+            .await?
+            .operations
+            .is_empty()
+    );
 
     aged::operation_retention_ended(&db.pool, finished).await?;
     aged::operation_retention_ended(&db.pool, still_queued).await?;
 
     assert_eq!(
-        operations::due_for_gc(&db.pool, 10).await?,
+        operations::delete_due_for_gc(&db.pool, 10)
+            .await?
+            .operations,
         [finished.as_uuid()],
         "only the finished operation past its retention"
     );

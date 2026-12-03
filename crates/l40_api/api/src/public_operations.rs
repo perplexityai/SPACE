@@ -1964,9 +1964,16 @@ pub enum ReleasedClaim {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicOperationGcCursor {
+    pub gc_after: OffsetDateTime,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicOperationGcRequest {
     pub max_records: u32,
     pub payload_scrub_rules: &'static [PublicOperationPayloadScrubRule],
+    pub after_operation: Option<PublicOperationGcCursor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1997,6 +2004,7 @@ pub const FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES: &[PublicOperationPayloadScrub
 pub struct PublicOperationGcReport {
     pub operations_deleted: u64,
     pub idempotency_records_deleted: u64,
+    pub next_operation_cursor: Option<PublicOperationGcCursor>,
 }
 
 impl PublicOperationGcReport {
@@ -2774,27 +2782,36 @@ async fn gc_expired(
         .await?;
     }
 
-    let operation_ids = operation_store::operations::due_for_gc(&mut tx, max_records).await?;
-
     let idempotency_rows =
         operation_store::idempotency::delete_expired_batch(&mut tx, max_records).await?;
 
-    let dependent_idempotency_rows =
-        operation_store::idempotency::delete_for_operations(&mut tx, &operation_ids).await?;
-
-    let operation_rows =
-        operation_store::operations::delete_by_ids(&mut tx, &operation_ids).await?;
+    operation_store::operations::share_lock_campaign_retention(&mut tx).await?;
+    let deleted = operation_store::operations::delete_due_for_gc_after(
+        &mut tx,
+        input
+            .after_operation
+            .map(|cursor| operation_store::operations::GcCursor {
+                gc_after: cursor.gc_after,
+                operation_id: cursor.operation_id.as_uuid(),
+            }),
+        max_records,
+    )
+    .await?;
 
     tx.commit().await?;
 
     Ok(PublicOperationGcReport {
-        operations_deleted: u64::try_from(operation_rows.len()).unwrap_or(u64::MAX),
+        operations_deleted: u64::try_from(deleted.operations.len()).unwrap_or(u64::MAX),
         idempotency_records_deleted: u64::try_from(
             idempotency_rows
                 .len()
-                .saturating_add(dependent_idempotency_rows.len()),
+                .saturating_add(deleted.idempotency_records.len()),
         )
         .unwrap_or(u64::MAX),
+        next_operation_cursor: deleted.next_cursor.map(|cursor| PublicOperationGcCursor {
+            gc_after: cursor.gc_after,
+            operation_id: OperationId::from_uuid(cursor.operation_id),
+        }),
     })
 }
 

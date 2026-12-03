@@ -1,5 +1,9 @@
 use std::sync::{Arc, Mutex};
 
+use pplx_space_public_api::OperationId;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
 use super::*;
 
 #[derive(Clone, Default)]
@@ -40,6 +44,7 @@ fn batch(operations_deleted: u64, idempotency_records_deleted: u64) -> PublicOpe
     PublicOperationGcReport {
         operations_deleted,
         idempotency_records_deleted,
+        next_operation_cursor: None,
     }
 }
 
@@ -47,7 +52,7 @@ fn batch(operations_deleted: u64, idempotency_records_deleted: u64) -> PublicOpe
 async fn tick_uses_configured_batch_and_reports_counts() {
     let sink = FakeSink::default();
     sink.push_report(batch(3, 5));
-    let reconciler = Reconciler::new(config(42, 20), sink.clone());
+    let mut reconciler = Reconciler::new(config(42, 20), sink.clone());
 
     let report = reconciler.tick().await.expect("tick should succeed");
 
@@ -56,6 +61,7 @@ async fn tick_uses_configured_batch_and_reports_counts() {
         vec![PublicOperationGcRequest {
             max_records: 42,
             payload_scrub_rules: FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES,
+            after_operation: None,
         }]
     );
     assert_eq!(
@@ -77,7 +83,7 @@ async fn tick_keeps_deleting_while_batches_come_back_full() {
     for report in [batch(1, 2), batch(10, 3), batch(0, 10)] {
         sink.push_report(report);
     }
-    let reconciler = Reconciler::new(config(10, 20), sink.clone());
+    let mut reconciler = Reconciler::new(config(10, 20), sink.clone());
 
     let report = reconciler.tick().await.expect("tick should succeed");
 
@@ -99,10 +105,54 @@ async fn tick_stops_at_its_batch_budget() {
     for _ in 0..5 {
         sink.push_report(batch(0, 10));
     }
-    let reconciler = Reconciler::new(config(10, 3), sink.clone());
+    let mut reconciler = Reconciler::new(config(10, 3), sink.clone());
 
     let report = reconciler.tick().await.expect("tick should succeed");
 
     assert_eq!(sink.requests().len(), 3);
     assert_eq!(report.idempotency_records_deleted, 30);
+}
+
+fn cursor(secs: i64, id: u128) -> PublicOperationGcCursor {
+    PublicOperationGcCursor {
+        gc_after: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(secs),
+        operation_id: OperationId::from_uuid(Uuid::from_u128(id)),
+    }
+}
+
+fn retained_batch(next: PublicOperationGcCursor) -> PublicOperationGcReport {
+    PublicOperationGcReport {
+        operations_deleted: 0,
+        idempotency_records_deleted: 0,
+        next_operation_cursor: Some(next),
+    }
+}
+
+#[tokio::test]
+async fn tick_advances_operation_cursor_past_retained_batches_and_wraps() {
+    let (c1, c2) = (cursor(10, 1), cursor(20, 2));
+    let sink = FakeSink::default();
+    for report in [
+        batch(0, 0),
+        batch(4, 1),
+        retained_batch(c2),
+        retained_batch(c1),
+    ] {
+        sink.push_report(report);
+    }
+    let mut reconciler = Reconciler::new(config(10, 2), sink.clone());
+    assert_eq!(reconciler.tick().await.unwrap(), TickReport::default());
+    assert_eq!(
+        reconciler.tick().await.unwrap(),
+        TickReport {
+            operations_deleted: 4,
+            idempotency_records_deleted: 1,
+        }
+    );
+    let afters: Vec<_> = sink
+        .requests()
+        .into_iter()
+        .map(|r| r.after_operation)
+        .collect();
+    assert_eq!(afters, vec![None, Some(c1), Some(c2), None]);
 }
