@@ -36,6 +36,8 @@ const SPACE_NODE_API_AUTH_GUEST_BRIDGE_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_GUEST_BRIDGE_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS";
+const SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_TRUSTED_POLICY_SERVICE_ACCOUNTS_ENV: &str =
@@ -329,6 +331,20 @@ impl K8sTokenReviewer {
             ));
         }
 
+        if policy.service_port_usernames.contains(username)
+            && !service_port_method(policy.role, method)
+        {
+            crate::metrics::node_api_decision(
+                "k8s",
+                surface.as_str(),
+                "deny",
+                "service_port_method_not_allowed",
+            );
+            return Err(Status::permission_denied(
+                "service-port service account is not allowed for this node-api method",
+            ));
+        }
+
         if log_accept {
             tracing::info!(
                 service_account = username,
@@ -403,6 +419,7 @@ pub(super) struct K8sTokenAuthConfig {
     node_api_allowed_usernames: BTreeSet<String>,
     node_api_guest_bridge_usernames: BTreeSet<String>,
     node_api_peer_node_usernames: BTreeSet<String>,
+    node_api_service_port_usernames: BTreeSet<String>,
     node_api_trusted_wait_ready_usernames: BTreeSet<String>,
     node_api_trusted_policy_usernames: BTreeSet<String>,
     template_transfer_usernames: BTreeSet<String>,
@@ -464,6 +481,9 @@ impl K8sTokenAuthConfig {
             node_api_guest_bridge_usernames: guest_bridge_usernames,
             node_api_peer_node_usernames: qualified_env_set(
                 SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS_ENV,
+            ),
+            node_api_service_port_usernames: qualified_env_set(
+                SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS_ENV,
             ),
             node_api_trusted_wait_ready_usernames: qualified_env_set(
                 SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS_ENV,
@@ -600,6 +620,7 @@ impl K8sTokenAuthConfig {
             trusted_wait_ready_usernames,
             guest_bridge_usernames: &self.node_api_guest_bridge_usernames,
             peer_node_usernames: &self.node_api_peer_node_usernames,
+            service_port_usernames: &self.node_api_service_port_usernames,
             trusted_policy_usernames,
             template_transfer_usernames: &self.template_transfer_usernames,
             firewall_rules_fetch_usernames: &self.firewall_rules_fetch_usernames,
@@ -637,6 +658,7 @@ struct AuthPolicy<'a> {
     trusted_wait_ready_usernames: Option<&'a BTreeSet<String>>,
     guest_bridge_usernames: &'a BTreeSet<String>,
     peer_node_usernames: &'a BTreeSet<String>,
+    service_port_usernames: &'a BTreeSet<String>,
     trusted_policy_usernames: Option<&'a BTreeSet<String>>,
     template_transfer_usernames: &'a BTreeSet<String>,
     firewall_rules_fetch_usernames: &'a BTreeSet<String>,
@@ -731,12 +753,25 @@ fn peer_node_method(role: NodeRole, path: &str) -> bool {
     }
 }
 
+/// The service-port caller (internal-api's `sandbox_service_ports.rs` and
+/// `data_plane_sessions/service_route.rs`) opens a sandbox port and its
+/// loopback bridge on a worker. Every other RPC stays refused for a
+/// service-port account, whatever else lists it.
+fn service_port_method(role: NodeRole, path: &str) -> bool {
+    role == NodeRole::Worker
+        && matches!(
+            path.strip_prefix("/space.node.api.v1.WorkerApi/"),
+            Some("AllowPort" | "SpacedOpenLoopbackBridge" | "SpacedWaitReady")
+        )
+}
+
 impl AuthPolicy<'_> {
     fn wait_ready_lifecycle_authority(&self, username: &str) -> WaitReadyLifecycleAuthority {
         if self
             .trusted_wait_ready_usernames
             .is_some_and(|usernames| usernames.contains(username))
             && !self.guest_bridge_usernames.contains(username)
+            && !self.service_port_usernames.contains(username)
         {
             WaitReadyLifecycleAuthority::Granted
         } else {

@@ -94,6 +94,11 @@ auth:
   SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS:
     - space-node-api
     - space-builder-node-api
+  # What internal-api may call here: AllowPort, SpacedOpenLoopbackBridge and
+  # SpacedWaitReady for its service-port and session routes
+  # (service_port_method, auth/k8s.rs). Admission above still applies.
+  SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS:
+    - space-internal-api
 
 # Lifetimes of the projected tokens node-api presents, as deployed: its
 # NodeApi token, and on builders its build-manager token, which outlasts a
