@@ -37,6 +37,7 @@ PAIRS: tuple[tuple[str, type], ...] = tuple(
         ("SandboxNetworkIsolationControl", adapters.KindHarness),
         ("ConcurrentRestoreControl", adapters.KindHarness),
         ("DrainV2Control", adapters.KindHarness),
+        ("WarmPoolWorkerReadinessControl", adapters.KindHarness),
         ("RawCallSandbox", native._NativeSandbox),
         ("ConsoleControl", adapters.KindHarness),
     )

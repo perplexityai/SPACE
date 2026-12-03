@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import hashlib
 import importlib
 import io
@@ -105,6 +106,7 @@ from space_smoke.capabilities import (
     ColdEvictionConfig,
     SnapshotReaperConfig,
     SandboxPodPlacement,
+    ScenarioWarmPoolRow,
     SnapshotRecord,
     StorageExchangeOutcome,
     StorageObject,
@@ -169,6 +171,12 @@ from space_smoke.stopped_replacement import (
     validate_stopped_replacement_keys,
     validate_stopped_replacement_overrides,
 )
+from space_smoke.warm_pool_worker_readiness import (
+    NODE_SERVICES_READY_LABEL,
+    READINESS_ENV_KEYS as WARM_POOL_READINESS_ENV_KEYS,
+    validate_readiness_keys as validate_warm_pool_readiness_keys,
+    validate_readiness_overrides as validate_warm_pool_readiness_overrides,
+)
 from space_smoke.runtime import (
     background,
     CommandExecutor,
@@ -182,6 +190,9 @@ from space_smoke.runtime import (
 )
 
 _DEFAULT_URL_OPEN = _URL_OPEN
+_KUBECTL_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "space_smoke_kubectl_deadline", default=None
+)
 
 
 class _DeadlineSocketIO(socket.SocketIO):
@@ -701,13 +712,21 @@ def _recorded_network_pool_max_slots(recorded: str) -> tuple[str | None, dict[st
     return env, {str(node): int(count) for node, count in capacities.items()}
 
 
-def _is_slot_pool_node_manager_lease(document: Mapping[str, object]) -> bool:
+def _has_lease_holder_marker(document: Mapping[str, object], annotation_key: str) -> bool:
     # The marker carries the holder that stamped it, so a marker left behind
-    # by a dead slot-pool holder doesn't vouch for a later holder that kept it.
-    marker = _lease_annotations(document).get(NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION)
+    # by a dead holder doesn't vouch for a later holder that kept it.
+    marker = _lease_annotations(document).get(annotation_key)
     spec = document.get("spec")
     holder = spec.get("holderIdentity") if isinstance(spec, dict) else None
     return isinstance(marker, str) and bool(marker) and marker == holder
+
+
+def _is_slot_pool_node_manager_lease(document: Mapping[str, object]) -> bool:
+    return _has_lease_holder_marker(document, NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION)
+
+
+def _is_warm_pool_readiness_controller_lease(document: Mapping[str, object]) -> bool:
+    return _has_lease_holder_marker(document, CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION)
 
 
 def _append_lease_annotation_ops(
@@ -1111,6 +1130,9 @@ NETWORK_POOL_MAX_SLOTS_ENV = "SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS"
 DEFAULT_NETWORK_POOL_MAX_SLOTS = 300
 _NODE_CTL_SLOT_RECONCILE_NUDGE_SECONDS = 5.0
 NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION = "space.pplx.net/smoke-node-manager-slot-pool-holder"
+CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION = (
+    "space.pplx.net/smoke-controller-warm-pool-readiness-holder"
+)
 REDIS_REPLICAS_ANNOTATION = "space.pplx.net/smoke-redis-replicas"
 # The floor of a strict Redis rollout budget held back for the Lease read and
 # patch that clear the Redis record once the rollout is confirmed. Each takes
@@ -1724,6 +1746,8 @@ class KindHarness:
         self.config = config
         self.environment = dict(environment or os.environ)
         self._retention_lease_ownership: _LeaseOwnership | None = None
+        self._held_readiness_workers: dict[str, str] = {}
+        self._recorded_readiness_pool_id: str | None = None
         # The controller Deployment and container the liveness-budget override
         # was written to, so its restore needs no lookup.
         self._liveness_budget_target: tuple[str, str] | None = None
@@ -1754,6 +1778,12 @@ class KindHarness:
     ) -> CommandResult:
         if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
             raise ValueError(f"refusing kubectl in namespace {namespace!r}")
+        deadline = _KUBECTL_DEADLINE.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"timed out before kubectl {' '.join(args[:2])}")
+            timeout = remaining if timeout is None else min(timeout, remaining)
         return self.executor.run(
             [
                 "kubectl",
@@ -2104,6 +2134,7 @@ class KindHarness:
             KIND_CONTROLLER_SELECTOR,
             "-o",
             "jsonpath={.items[0].metadata.name}",
+            timeout=15,
         )
         name = _require_ok(result, "resolve cluster-controller deployment").strip()
         if not name:
@@ -2178,7 +2209,7 @@ class KindHarness:
             "acquireTime": _kube_timestamp(acquired_at),
             "renewTime": _kube_timestamp(acquired_at),
         }
-        observed = self.kubectl("get", "lease", name, "-o", "json")
+        observed = self.kubectl("get", "lease", name, "-o", "json", timeout=15)
         if observed.returncode != 0:
             if "notfound" not in observed.detail().lower():
                 raise SmokeConfigurationError(
@@ -2198,7 +2229,7 @@ class KindHarness:
                 "spec": spec,
             }
             created = self.kubectl(
-                "create", "-f", "-", "-o", "json", input_text=json.dumps(document)
+                "create", "-f", "-", "-o", "json", input_text=json.dumps(document), timeout=15
             )
             if created.returncode != 0:
                 detail = created.detail()
@@ -2206,6 +2237,9 @@ class KindHarness:
                     raise SmokeConfigurationError(
                         f"another smoke holds the {subject} Lease on this kind cluster"
                     )
+                self._reconcile_ambiguous_lease_write(
+                    name, holder, subject, restore_annotations=dict.fromkeys(initial_annotations, None)
+                )
                 raise SmokeConfigurationError(
                     f"could not create the {subject} Lease: {detail or '<no output>'}"
                 )
@@ -2236,9 +2270,17 @@ class KindHarness:
                         f"cluster (owner {current_holder})"
                     )
             previous = lease
-            lease = self._replace_lease_spec(
-                name, metadata, spec, subject=subject, annotations=annotations
-            )
+            prev_ann = _lease_annotations(previous)
+            try:
+                lease = self._replace_lease_spec(
+                    name, metadata, spec, subject=subject, annotations=annotations, timeout=15
+                )
+            except SmokeConfigurationError:
+                self._reconcile_ambiguous_lease_write(
+                    name, holder, subject, expected_uid=str(metadata["uid"]),
+                    restore_annotations={k: prev_ann.get(k) for k in (annotations or {})},
+                )
+                raise
 
         metadata, _ = _lease_parts(lease)
         ownership = _LeaseOwnership(
@@ -2256,6 +2298,25 @@ class KindHarness:
                     self._release_lease(ownership)
                 raise
         return ownership
+
+    def _reconcile_ambiguous_lease_write(
+        self, name: str, holder: str, subject: str, *,
+        expected_uid: str | None = None, restore_annotations: Mapping[str, str | None] | None = None,
+    ) -> None:
+        tok = _KUBECTL_DEADLINE.set(None)
+        try:
+            with contextlib.suppress(Exception):
+                check = self.kubectl("get", "lease", name, "-o", "json", timeout=CLEANUP_REQUEST_SECONDS)
+                if check.returncode != 0:
+                    return
+                chk_meta, chk_spec = _lease_parts(_lease_document(check.stdout))
+                if chk_spec.get("holderIdentity") == holder and (expected_uid is None or chk_meta["uid"] == expected_uid):
+                    self._replace_lease_spec(
+                        name, chk_meta, {**chk_spec, "holderIdentity": ""},
+                        subject=subject, annotations=restore_annotations or None, timeout=CLEANUP_REQUEST_SECONDS,
+                    )
+        finally:
+            _KUBECTL_DEADLINE.reset(tok)
 
     def _release_lease(self, ownership: _LeaseOwnership) -> None:
         # Bounded: it runs in scenario cleanup, after compensations that may
@@ -2391,13 +2452,9 @@ class KindHarness:
         annotations: Mapping[str, str | None] | None = None,
         timeout: float | None = None,
     ) -> dict[str, object]:
-        patch = [
+        patch: list[dict[str, object]] = [
             {"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
-            {
-                "op": "test",
-                "path": "/metadata/resourceVersion",
-                "value": metadata["resourceVersion"],
-            },
+            {"op": "test", "path": "/metadata/resourceVersion", "value": metadata["resourceVersion"]},
             {"op": "replace", "path": "/spec", "value": dict(spec)},
         ]
         _append_lease_annotation_ops(patch, metadata, annotations)
@@ -2421,21 +2478,57 @@ class KindHarness:
 
     # ----- Retention: thin wrappers over the generic Lease -----------------------
 
-    def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
-        """Hold one cluster-visible Lease per kind context until release."""
-
+    def _acquire_controller_mutation_lease(
+        self,
+        *,
+        holder_annotations: Sequence[str] = (),
+        clear_on_release: Sequence[str] = (),
+    ) -> Callable[[], None]:
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+
+        def repair_orphaned_controller_mutations(
+            previous: Mapping[str, object], ownership: _LeaseOwnership
+        ) -> None:
+            prev_ann = _lease_annotations(previous)
+            self._undo_recorded_warm_pool_readiness_writes(ownership, prev_ann)
+            if not holder_annotations and prev_ann.get(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION) is not None:
+                self._renew_lease(
+                    ownership,
+                    "clearing the warm-pool readiness holder marker",
+                    {CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION: None},
+                )
+
         ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-retention-{context_hash}", "retention controller mutation"
+            f"space-smoke-retention-{context_hash}",
+            "retention controller mutation",
+            repair=repair_orphaned_controller_mutations,
+            reclaim_dead_holder=_is_warm_pool_readiness_controller_lease,
+            holder_annotations=holder_annotations,
+            clear_on_release=clear_on_release,
         )
         self._retention_lease_ownership = ownership
+        self._held_readiness_workers = {}
+        self._recorded_readiness_pool_id = None
 
         def release() -> None:
-            self._release_lease(ownership)
-            if self._retention_lease_ownership is ownership:
-                self._retention_lease_ownership = None
+            try:
+                self._release_lease(ownership)
+            finally:
+                if self._retention_lease_ownership is ownership:
+                    self._retention_lease_ownership = None
+                    self._held_readiness_workers = {}
+                    self._recorded_readiness_pool_id = None
 
         return release
+
+    def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
+        return self._acquire_controller_mutation_lease()
+
+    def acquire_warm_pool_readiness_mutation(self) -> Callable[[], None]:
+        return self._acquire_controller_mutation_lease(
+            holder_annotations=(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION,),
+            clear_on_release=(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION,),
+        )
 
     def _assert_retention_lease_owned(self) -> None:
         ownership = self._retention_lease_ownership
@@ -3505,11 +3598,12 @@ class KindHarness:
             raise SmokeConfigurationError(f"{action} refused a changed Kind cluster identity")
 
     def _node_shell_exec(
-        self, node_name: str, script: str, *, timeout: float = 120
+        self, node_name: str, script: str, *args: str, timeout: float = 120
     ) -> CommandResult:
         """Run a script in the node's operator shell, as root on the node."""
 
         self._require_isolated_kind("on-node operations")
+        shell_args = ("space-smoke-node-shell", *args) if args else ()
         return self.kubectl(
             "exec",
             self._node_shell_pod(node_name),
@@ -3519,6 +3613,7 @@ class KindHarness:
             "bash",
             "-c",
             script,
+            *shell_args,
             timeout=timeout,
         )
 
@@ -4388,6 +4483,20 @@ class KindHarness:
         return True
 
     def _await_deployment_rollout(self, name: str, *, timeout: float) -> None:
+        deadline = _KUBECTL_DEADLINE.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"await rollout of {name} exhausted its {timeout:g}s budget")
+            _require_ok(
+                self.kubectl(
+                    "rollout", "status", f"deploy/{name}",
+                    f"--timeout={max(1, math.ceil(remaining))}s", timeout=remaining,
+                ),
+                f"await rollout of {name}",
+            )
+            self._wait_deployment_pods_drained(name, timeout=timeout, deadline=deadline)
+            return
         _require_ok(
             self.kubectl("rollout", "status", f"deploy/{name}", f"--timeout={int(timeout)}s", timeout=timeout + 30),
             f"await rollout of {name}",
@@ -5229,7 +5338,7 @@ class KindHarness:
         except (URLError, OSError):
             raise RuntimeError("admin DELETE node-groups failed") from None
 
-    def worker_boundary_labels(self) -> dict[str, str | None]:
+    def _worker_node_label_values(self, label_key: str) -> dict[str, str | None]:
         result = self.kubectl(
             "get", "nodes", "-l", KIND_WORKER_NODE_SELECTOR, "-o", "json", timeout=15,
         )
@@ -5238,9 +5347,15 @@ class KindHarness:
         for item in json.loads(result.stdout or "{}").get("items", []):
             metadata = item.get("metadata", {})
             name = _kube_node_name(str(metadata.get("name", "")))
-            value = (metadata.get("labels") or {}).get(NODE_GROUP_BOUNDARY_LABEL)
+            value = (metadata.get("labels") or {}).get(label_key)
             labels[name] = value if isinstance(value, str) else None
         return labels
+
+    def worker_boundary_labels(self) -> dict[str, str | None]:
+        return self._worker_node_label_values(NODE_GROUP_BOUNDARY_LABEL)
+
+    def worker_service_readiness_labels(self) -> dict[str, str | None]:
+        return self._worker_node_label_values(NODE_SERVICES_READY_LABEL)
 
     def set_worker_boundary_label(self, node_name: str, group_name: str | None) -> None:
         self._require_isolated_kind("worker boundary label mutation")
@@ -7359,9 +7474,9 @@ class KindHarness:
         )
 
     def _admin(
-        self, method: str, resource: str, *, expect: Collection[int], body: Any = None
+        self, method: str, resource: str, *, expect: Collection[int], body: Any = None, timeout: float = 20
     ) -> Any:
-        status, _, raw = self._admin_request(method, resource, body=body)
+        status, _, raw = self._admin_request(method, resource, body=body, timeout=timeout)
         if status not in expect:
             raise RuntimeError(f"admin {method} {resource} returned HTTP {status}")
         return json.loads(raw) if raw else None
@@ -7859,11 +7974,461 @@ class KindHarness:
     def _apply_orphaned_restore_pod_gc_env(self, values: Mapping[str, str | None]) -> None:
         self._set_controller_env(values, "an orphaned-restore-pod GC controller deployment write")
 
+    # --- warm-pool worker readiness & SIGTERM handover -----------------------
+
+    _WARM_POOL_READINESS_ENV_ANNOTATION = "space.pplx.net/warm-pool-readiness-standing-env"
+    _WARM_POOL_READINESS_WORKERS_ANNOTATION = "space.pplx.net/warm-pool-readiness-workers"
+    _WARM_POOL_READINESS_POOL_ANNOTATION = "space.pplx.net/warm-pool-readiness-pool-id"
+
+    def _held_controller_lease(self, action: str) -> _LeaseOwnership:
+        ownership = self._retention_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError(f"refusing {action} without the caller's live mutation Lease")
+        return ownership
+
+    def warm_pool_worker_readiness_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), WARM_POOL_READINESS_ENV_KEYS)
+
+    def set_warm_pool_worker_readiness_env(self, overrides: Mapping[str, str], *, standing: Mapping[str, str | None]) -> None:
+        validate_warm_pool_readiness_overrides(overrides)
+        validate_warm_pool_readiness_keys(standing)
+        ownership = self._held_controller_lease("warm-pool readiness write")
+        ann = {self._WARM_POOL_READINESS_ENV_ANNOTATION: json.dumps(dict(standing), sort_keys=True)}
+        self._renew_lease(ownership, "record standing warm-pool readiness state", annotations=ann)
+        self._set_controller_env(overrides, "a warm-pool worker readiness controller deployment write")
+
+    def restore_warm_pool_worker_readiness_env(
+        self, standing: Mapping[str, str | None], *, workers: Collection[str],
+        rollout_timeout: float = 180.0, release_held_workers: bool = True, shared_deadline: bool = False,
+    ) -> None:
+        validate_warm_pool_readiness_keys(standing)
+        checked_workers = [_kube_node_name(w) for w in workers]
+        ownership = self._held_controller_lease("restore standing warm-pool worker readiness state")
+        prev_dl = _KUBECTL_DEADLINE.get()
+        raw_dl = time.monotonic() + rollout_timeout if shared_deadline else None
+        deadline = min(prev_dl, raw_dl) if prev_dl is not None and raw_dl is not None else (raw_dl if raw_dl is not None else prev_dl)
+        token = _KUBECTL_DEADLINE.set(deadline) if raw_dl is not None else None
+        try:
+            failed_workers: dict[str, str] = {}
+            first_error: Exception | None = None
+            if release_held_workers:
+                for worker, expected_token in sorted(self._held_readiness_workers.items()):
+                    try:
+                        self._release_worker_template_manager_or_container(worker, ownership, expected_token=expected_token)
+                        self._held_readiness_workers.pop(worker, None)
+                    except ScenarioTimedOut:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - still restore controller env
+                        failed_workers[worker] = expected_token
+                        first_error = first_error or error
+            else:
+                failed_workers = dict(sorted(self._held_readiness_workers.items()))
+            self._set_controller_env(standing, "restore the standing warm-pool worker readiness controller env", timeout=rollout_timeout)
+            restored = self.warm_pool_worker_readiness_env()
+            if restored != dict(standing):
+                raise RuntimeError(f"controller warm-pool readiness env is {restored}, not standing {dict(standing)}")
+            self._finish_warm_pool_readiness_restore(ownership, standing, checked_workers, pending_workers=failed_workers, deadline=deadline)
+            if first_error is not None:
+                raise first_error
+        finally:
+            if token is not None:
+                _KUBECTL_DEADLINE.reset(token)
+
+    def _finish_warm_pool_readiness_restore(
+        self, ownership: _LeaseOwnership, standing: Mapping[str, str | None] | None,
+        workers: Collection[str], *, pending_workers: Mapping[str, str] | None = None,
+        deadline: float | None = None, clear_env: bool = True,
+    ) -> None:
+        pending = dict(sorted((pending_workers or {}).items()))
+        if standing is not None and not _truthy_default(standing.get("SPACE_NODE_SERVICE_READINESS_ENABLED"), False):
+            labeled = {w for w, v in self.worker_service_readiness_labels().items() if v is not None}
+            for worker in sorted((set(workers) | labeled) - set(pending)):
+                self._renew_lease(ownership, f"clear {NODE_SERVICES_READY_LABEL} on {worker}", deadline=deadline)
+                self.admin_label_node(worker, NODE_SERVICES_READY_LABEL, None)
+        annotations: dict[str, str | None] = {self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(pending) if pending else None}
+        if clear_env and not pending:
+            annotations[self._WARM_POOL_READINESS_ENV_ANNOTATION] = None
+        self._renew_lease(ownership, "update warm-pool readiness env and worker repair records", annotations=annotations, deadline=deadline)
+
+    def _wait_scenario_warm_pool_open_slots_drained(
+        self, pool_id: str, ownership: _LeaseOwnership, *, deadline: float, disabled_at: float | None = None
+    ) -> None:
+        checked = _sql_uuid(pool_id)
+        pending_adopted: set[str] = set()
+        template_name, checked_template_sandboxes, empty_polls, slot_rows = "", False, 0, -1
+        settle_until = (disabled_at + 15.0) if disabled_at is not None else 0.0
+        row: ScenarioWarmPoolRow | None = None
+        renders: dict[str, SandboxPodRender] = {}
+        last_delete_error: Exception | None = None
+
+        def _budget(cap: float = 15.0) -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                detail = f", last_delete_error={last_delete_error!r}" if last_delete_error is not None else ""
+                raise RuntimeError(
+                    f"scenario warm pool {checked} retained slots, pods, or adopted sandboxes: "
+                    f"row={row}, slot_rows={slot_rows}, pods={sorted(renders)}, "
+                    f"pending_adopted={sorted(pending_adopted)}{detail}"
+                ) from last_delete_error
+            return min(cap, left)
+
+        while True:
+            row = self.scenario_warm_pool_row(checked, timeout=_budget())
+            if row is not None and row.template_name.startswith("space-smoke-parent-"):
+                template_name = row.template_name
+            slot_rows = int(
+                self._psql(
+                    f"SELECT COUNT(*) FROM kubernetes_pool_slots WHERE config_id = '{checked}';",
+                    action="count scenario warm-pool slots", timeout=_budget(),
+                ) or "0"
+            )
+            config_disabled = row is None or (not row.enabled and row.target_ready_slots == 0)
+            open_drained = config_disabled and (row is None or (row.warming_slots + row.ready_slots) == 0)
+            renders = self.warm_pool_pod_renders(checked, include_terminating=True, timeout=_budget())
+            if open_drained:
+                for render in renders.values():
+                    if sandbox_id := render.annotations.get("space.pplx.net/sandbox-id", ""):
+                        pending_adopted.add(sandbox_id)
+                if template_name and (not checked_template_sandboxes or (slot_rows > 0 and not pending_adopted)):
+                    cursor, listed_all = "", True
+                    for _ in range(5):
+                        query = urlencode({"cursor": cursor, "limit": 100, "template": template_name})
+                        listed = self.console_api("GET", f"/admin/api/v1/sandboxes?{query}", timeout=_budget())
+                        if listed.status != 200 or not isinstance(listed.body, dict):
+                            listed_all = False
+                            break
+                        for sbx in listed.body.get("sandboxes") or []:
+                            if isinstance(sbx, dict) and sbx.get("status") != "deleted" and sbx.get("id"):
+                                pending_adopted.add(str(sbx["id"]))
+                        if not (cursor := str(listed.body.get("next_cursor") or "")):
+                            break
+                    checked_template_sandboxes = checked_template_sandboxes or (listed_all and not cursor)
+                for sandbox_id in sorted(pending_adopted):
+                    call_timeout = _budget()
+                    try:
+                        if self.admin_force_delete_sandbox(sandbox_id, timeout=call_timeout):
+                            pending_adopted.discard(sandbox_id)
+                    except ScenarioTimedOut:
+                        raise
+                    except SmokeConfigurationError as error:
+                        if "timed out" in str(error) or time.monotonic() >= deadline:
+                            raise
+                        last_delete_error = error
+                    except Exception as error:  # noqa: BLE001 - try remaining adopted sandboxes before retrying
+                        if time.monotonic() >= deadline:
+                            raise
+                        last_delete_error = error
+            drained_now = (
+                config_disabled and slot_rows == 0 and not renders and not pending_adopted
+                and (not template_name or checked_template_sandboxes)
+            )
+            empty_polls = empty_polls + 1 if drained_now else 0
+            if empty_polls >= 2 and (row is None or time.monotonic() >= settle_until):
+                return
+            sleep_s = _budget(1.0)
+            self._renew_lease(ownership, f"wait for scenario warm pool {checked} to drain", deadline=deadline)
+            time.sleep(sleep_s)
+
+    def _drain_scenario_warm_pool_with_lease(
+        self, checked: str, ownership: _LeaseOwnership, *, timeout_seconds: float = 60.0
+    ) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        self._renew_lease(ownership, f"disable scenario warm pool {checked}", deadline=deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"timed out before disabling scenario warm pool {checked}")
+        existing = self.scenario_warm_pool_row(checked, timeout=min(15.0, remaining))
+        if existing is not None and not existing.template_name.startswith("space-smoke-parent-"):
+            raise SmokeConfigurationError(f"refusing to disable non-smoke warm pool {checked} ({existing.template_name!r})")
+        if (remaining := deadline - time.monotonic()) <= 0:
+            raise RuntimeError(f"timed out before disabling scenario warm pool {checked}")
+        status, _, _ = self._admin_request("DELETE", f"warm-pools/{checked}", timeout=min(20.0, remaining))
+        if status not in (200, 404):
+            raise RuntimeError(f"admin DELETE warm-pools/{checked} returned HTTP {status}")
+        self._wait_scenario_warm_pool_open_slots_drained(checked, ownership, deadline=deadline, disabled_at=time.monotonic())
+        self._renew_lease(
+            ownership, f"clear recorded scenario warm pool {checked}",
+            annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: None}, deadline=deadline,
+        )
+        if self._recorded_readiness_pool_id == checked:
+            self._recorded_readiness_pool_id = None
+
+    def repair_orphaned_warm_pool_readiness_faults(self) -> bool:
+        if self._kind_context_missing():
+            return False
+        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        lease_name = f"space-smoke-retention-{context_hash}"
+        observed = self.kubectl("get", "lease", lease_name, "-o", "json", timeout=15)
+        if observed.returncode != 0:
+            if "notfound" in (observed.stdout + observed.stderr).lower():
+                return False
+            _require_ok(observed, f"read {lease_name}")
+        document = json.loads(observed.stdout or "{}")
+        annotations = _lease_annotations(document)
+        recorded_keys = (self._WARM_POOL_READINESS_ENV_ANNOTATION, self._WARM_POOL_READINESS_WORKERS_ANNOTATION, self._WARM_POOL_READINESS_POOL_ANNOTATION)
+        if not any(annotations.get(key) for key in recorded_keys):
+            return False
+        self._require_isolated_kind("orphaned warm-pool readiness repair")
+        try:
+            release = self.acquire_warm_pool_readiness_mutation()
+        except SmokeConfigurationError as error:
+            _, spec = _lease_parts(document)
+            raise SmokeConfigurationError(
+                f"refusing to run while the controller mutation Lease records warm-pool worker-readiness state (holder {spec.get('holderIdentity') or '<none>'}): {error}"
+            ) from error
+        release()
+        return True
+
+    def _release_container_template_manager(self, worker: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> bool:
+        container = self._kind_worker_container(worker)
+        inspected = self.executor.run(["docker", "inspect", "-f", "{{.State.Running}}", container], timeout=15)
+        if inspected.returncode != 0:
+            if "no such object" in (inspected.stdout + inspected.stderr).lower():
+                return False
+            _require_ok(inspected, f"inspect Kind worker container {container}")
+        if inspected.stdout.strip() == "true":
+            action = f"release template-manager in container {container}"
+            self._renew_lease(ownership, action)
+            cmd = ["docker", "exec", container, "bash", "-c", _RELEASE_TEMPLATE_MANAGER_SCRIPT, "space-smoke-node-shell", expected_token]
+            _require_ok(self.executor.run(cmd, timeout=30), action)
+            return True
+        return False
+
+    def _await_worker_template_manager_ready(
+        self, worker: str, ownership: _LeaseOwnership, *, timeout_seconds: float = 90.0
+    ) -> None:
+        target = _kube_node_name(worker)
+        step_left = cleanup_seconds_left()
+        budget = min(timeout_seconds, max(5.0, step_left - 3.0)) if step_left is not None else timeout_seconds
+        deadline = time.monotonic() + budget
+        selector = _node_service_selector(NODE_TEMPLATE_MANAGER)
+        restarted_backoff = False
+
+        def _left(cap: float = 15.0) -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"template-manager pod on {target} didn't become Ready within {budget:.0f}s")
+            return min(cap, remaining)
+
+        while True:
+            self._renew_lease(ownership, f"wait for template-manager Ready on {target}", deadline=deadline)
+            observed = self.kubectl(
+                "get", "pods", "-l", selector, "--field-selector", f"spec.nodeName={target}", "-o", "json",
+                timeout=_left(),
+            )
+            raw = _require_ok(observed, f"list {NODE_TEMPLATE_MANAGER} pods on {target}")
+            live = [
+                p for p in (json.loads(raw or "{}").get("items") or [])
+                if not (p.get("metadata") or {}).get("deletionTimestamp")
+            ]
+            if sum(
+                any(c.get("type") == "Ready" and c.get("status") == "True" for c in ((p.get("status") or {}).get("conditions") or []))
+                for p in live
+            ) == 1:
+                return
+            if not restarted_backoff:
+                for item in live:
+                    pod_name = str((item.get("metadata") or {}).get("name") or "")
+                    statuses = (item.get("status") or {}).get("containerStatuses") or []
+                    if pod_name and any(
+                        ((st.get("state") or {}).get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+                        for st in statuses
+                    ):
+                        deleted = self.kubectl("delete", "pod", pod_name, "--wait=false", timeout=_left())
+                        if deleted.returncode == 0 or "notfound" in (deleted.stdout + deleted.stderr).lower():
+                            restarted_backoff = True
+                        break
+            time.sleep(_left(1.0))
+
+    def _release_worker_template_manager_or_container(self, worker: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> None:
+        released_live = False
+        if self.node_exists(worker):
+            try:
+                self._release_template_manager_with_lease(worker, ownership, expected_token=expected_token)
+                released_live = True
+            except ScenarioTimedOut:
+                raise
+            except Exception:  # noqa: BLE001 - fall back to container check (e.g. stopped worker with keep_node=True)
+                pass
+        if not released_live:
+            released_live = self._release_container_template_manager(worker, ownership, expected_token=expected_token)
+        if released_live and self.node_exists(worker):
+            self._await_worker_template_manager_ready(worker, ownership)
+
+    def _undo_recorded_warm_pool_readiness_writes(self, ownership: _LeaseOwnership, annotations: Mapping[str, object]) -> None:
+        recorded_env = annotations.get(self._WARM_POOL_READINESS_ENV_ANNOTATION)
+        recorded_workers = annotations.get(self._WARM_POOL_READINESS_WORKERS_ANNOTATION)
+        recorded_pool = annotations.get(self._WARM_POOL_READINESS_POOL_ANNOTATION)
+        if recorded_env is None and recorded_workers is None and recorded_pool is None:
+            return
+        self._require_isolated_kind("an orphaned warm-pool readiness repair")
+        workers: list[str] = []
+        failed_workers: dict[str, str] = {}
+        first_error: Exception | None = None
+        def _parse_json(raw: object) -> object:
+            try:
+                return json.loads(raw) if isinstance(raw, str) else None
+            except ValueError:
+                return None
+
+        def _capture(fn: Callable[[], None], *, failed_worker: tuple[str, str] | None = None) -> bool:
+            nonlocal first_error
+            try:
+                fn()
+                return True
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:  # noqa: BLE001 - continue remaining repair steps
+                if failed_worker is not None:
+                    failed_workers[failed_worker[0]] = failed_worker[1]
+                first_error = first_error or error
+                return False
+
+        if recorded_workers is not None:
+            parsed = _parse_json(recorded_workers)
+            hex_list = re.compile(r"[0-9a-f]+(?:,[0-9a-f]+)*")
+            if isinstance(parsed, dict) and all(isinstance(k, str) and isinstance(v, str) and (v == "" or bool(hex_list.fullmatch(v))) for k, v in parsed.items()):
+                worker_tokens = {_kube_node_name(k): v for k, v in parsed.items()}
+            elif isinstance(parsed, list) and all(isinstance(i, str) for i in parsed):
+                worker_tokens = {_kube_node_name(i): "" for i in parsed}
+            else:
+                raise SmokeConfigurationError("malformed worker list on warm-pool readiness Lease")
+            workers = sorted(worker_tokens)
+            for worker in workers:
+                tok = worker_tokens[worker]
+                _capture(partial(self._release_worker_template_manager_or_container, worker, ownership, expected_token=tok), failed_worker=(worker, tok))
+        if recorded_pool is not None:
+            if not isinstance(recorded_pool, str):
+                raise SmokeConfigurationError("malformed warm-pool ID on warm-pool readiness Lease")
+            _capture(partial(self._drain_scenario_warm_pool_with_lease, _sql_uuid(recorded_pool), ownership))
+        standing: dict[str, str | None] | None = None
+        env_restored = recorded_env is None
+        if recorded_env is not None:
+            loaded = _parse_json(recorded_env)
+            if not isinstance(loaded, dict) or not all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in loaded.items()):
+                raise SmokeConfigurationError("malformed standing env on warm-pool readiness Lease")
+            validate_warm_pool_readiness_keys(loaded)
+            standing, env_deadline = loaded, time.monotonic() + 180.0
+
+            def _restore_env() -> None:
+                token = _KUBECTL_DEADLINE.set(env_deadline)
+                try:
+                    self._renew_lease(ownership, "an orphaned warm-pool readiness controller restore", deadline=env_deadline)
+                    self._set_deployment_env(self._controller_deployment(), standing, timeout=180)
+                finally:
+                    _KUBECTL_DEADLINE.reset(token)
+
+            env_restored = _capture(_restore_env)
+        _capture(lambda: self._finish_warm_pool_readiness_restore(ownership, standing if env_restored else None, workers, pending_workers=failed_workers, clear_env=env_restored))
+        if first_error is not None:
+            raise first_error
+
+    def hold_template_manager(self, node_name: str) -> None:
+        target, action = _kube_node_name(node_name), f"hold template-manager on {_kube_node_name(node_name)}"
+        ownership, token = self._held_controller_lease(action), secrets.token_hex(16)
+        prev = self._held_readiness_workers.get(target)
+        next_workers = dict(sorted({**self._held_readiness_workers, target: f"{prev},{token}" if prev else token}.items()))
+        self._renew_lease(ownership, action, annotations={self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(next_workers)})
+        self._held_readiness_workers = next_workers
+        _require_ok(self._node_shell_exec(target, _ARM_TEMPLATE_MANAGER_HOLD_SCRIPT, token, timeout=15), f"arm {action}")
+        _require_ok(self._node_shell_exec(target, _HOLD_TEMPLATE_MANAGER_SCRIPT, token, timeout=30), action)
+
+    def release_template_manager(self, node_name: str) -> None:
+        target, action = _kube_node_name(node_name), f"release template-manager on {_kube_node_name(node_name)}"
+        ownership = self._held_controller_lease(action)
+        if (expected_token := self._held_readiness_workers.get(target)) is None:
+            return
+        self._release_worker_template_manager_or_container(target, ownership, expected_token=expected_token)
+        remaining = dict(sorted((w, t) for w, t in self._held_readiness_workers.items() if w != target))
+        self._renew_lease(ownership, f"record released template-manager on {target}", annotations={self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(remaining) if remaining else None})
+        self._held_readiness_workers = remaining
+
+    def _release_template_manager_with_lease(self, node_name: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> None:
+        target, action = _kube_node_name(node_name), f"release template-manager on {_kube_node_name(node_name)}"
+        self._renew_lease(ownership, action)
+        _require_ok(self._node_shell_exec(target, _RELEASE_TEMPLATE_MANAGER_SCRIPT, expected_token, timeout=30), action)
+
+    def upsert_scenario_warm_pool(
+        self, template_name: str, *, vcpu: int, memory_mib: int, target_ready_slots: int, enabled: bool
+    ) -> ScenarioWarmPoolRow:
+        alias = _template_alias(template_name)
+        if not alias.startswith("space-smoke-parent-"):
+            raise SmokeConfigurationError(f"refusing scenario warm pool on non-dedicated template {alias!r}")
+        ownership = self._held_controller_lease("upsert scenario warm pool")
+        body = {
+            "template_name": alias, "vcpu": vcpu, "memory_mib": memory_mib,
+            "namespace": KIND_SANDBOX_NAMESPACE, "target_ready_slots": target_ready_slots,
+            "refill_per_tick": 1, "max_warming_slots": 1, "enabled": enabled, "encryptable": False,
+        }
+        if enabled and self._recorded_readiness_pool_id is None:
+            # Seed disabled first so a lost response leaves no enabled pool, and
+            # record the pool ID on the Lease before flipping enabled=True.
+            self._renew_lease(ownership, "seed disabled scenario warm pool")
+            seeded = _scenario_warm_pool_row(self._admin("PUT", "warm-pools", expect=(200,), body={**body, "enabled": False}))
+            self._renew_lease(ownership, f"record scenario warm pool {seeded.id}", annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: seeded.id})
+            self._recorded_readiness_pool_id = seeded.id
+        self._renew_lease(ownership, "upsert scenario warm pool")
+        row = _scenario_warm_pool_row(self._admin("PUT", "warm-pools", expect=(200,), body=body))
+        if self._recorded_readiness_pool_id != row.id:
+            if self._recorded_readiness_pool_id is not None:
+                self._admin("DELETE", f"warm-pools/{self._recorded_readiness_pool_id}", expect=(200, 404))
+            self._renew_lease(ownership, f"record scenario warm pool {row.id}", annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: row.id})
+            self._recorded_readiness_pool_id = row.id
+        return row
+
+    def scenario_warm_pool_row(self, pool_id: str, *, timeout: float = 20) -> ScenarioWarmPoolRow | None:
+        checked = _sql_uuid(pool_id)
+        rows = self._admin("GET", "warm-pools", expect=(200,), timeout=timeout)
+        if not isinstance(rows, list):
+            raise RuntimeError("GET /admin/api/v1/warm-pools didn't return a list")
+        for item in rows:
+            if isinstance(item, Mapping) and item.get("id") == checked:
+                return _scenario_warm_pool_row(item)
+        return None
+
+    def drain_scenario_warm_pool(self, pool_id: str, *, timeout_seconds: float = 90.0) -> None:
+        checked = _sql_uuid(pool_id)
+        ownership = self._held_controller_lease(f"drain scenario warm pool {checked}")
+        self._drain_scenario_warm_pool_with_lease(checked, ownership, timeout_seconds=timeout_seconds)
+
+    def warm_pool_pod_renders(
+        self, config_id: str, *, include_terminating: bool = False, timeout: float = 15
+    ) -> dict[str, SandboxPodRender]:
+        checked = _sql_uuid(config_id)
+        selector = f"space.pplx.net/pool-config-id={checked},space.pplx.net/pool-role=warm"
+        result = self.kubectl(
+            "get", "pods", "-l", selector, "-o", "json", timeout=timeout, namespace=KIND_SANDBOX_NAMESPACE
+        )
+        _require_ok(result, "list warm-pool pods by config_id")
+        renders: dict[str, SandboxPodRender] = {}
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            uid = str(metadata.get("uid") or "")
+            if uid and (include_terminating or not metadata.get("deletionTimestamp")):
+                renders[uid] = _pod_render_from_item(pod)
+        return renders
+
+    def warm_pool_pod_uids(self, config_id: str) -> tuple[str, ...]:
+        return tuple(sorted(self.warm_pool_pod_renders(config_id)))
+
+    def terminate_controller_pod(self, pod_name: str) -> float:
+        self._require_isolated_kind("terminate a cluster-controller pod")
+        ownership = self._held_controller_lease("terminate a cluster-controller pod")
+        live_names = {pod.name for pod in self.controller_pods()}
+        if pod_name not in live_names:
+            raise SmokeConfigurationError(f"refusing to delete {pod_name!r}; not among cluster-controller pods {sorted(live_names)}")
+        self._renew_lease(ownership, f"terminate cluster-controller pod {pod_name}")
+        started_at = time.monotonic()
+        _require_ok(self.kubectl("delete", "pod", pod_name, "--wait=false", timeout=15), f"send SIGTERM to cluster-controller pod {pod_name}")
+        return started_at
+
     # --- controller env for the drain ---------------------------------------
     #
     # The key/value lists live in `space_smoke.drain_v2`.
 
-    def _set_controller_env(self, values: Mapping[str, str | None], purpose: str) -> None:
+    def _set_controller_env(
+        self, values: Mapping[str, str | None], purpose: str, *, timeout: float = 180
+    ) -> None:
         """Write `values` (None unsets) to the cluster-controller Deployment and
         await its rollout, under the caller's live controller-mutation Lease.
 
@@ -7878,8 +8443,8 @@ class KindHarness:
             raise SmokeConfigurationError(
                 f"refusing {purpose} without the caller's live mutation Lease"
             )
-        self._assert_lease_owned(ownership, purpose)
-        self._set_deployment_env(self._controller_deployment(), values, timeout=180)
+        self._assert_lease_owned(ownership, purpose, timeout=15)
+        self._set_deployment_env(self._controller_deployment(), values, timeout=timeout)
 
     def drain_v2_switches(self) -> dict[str, str | None]:
         api = self._deployment_env_literals(self._public_api_deployment(), (DRAIN_V2_ENABLED_ENV,))
@@ -10653,6 +11218,91 @@ for d in /proc/[0-9]*; do
 done
 true
 """
+_ARM_TEMPLATE_MANAGER_HOLD_SCRIPT = r"""set -eu
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+printf "%s\n" "$1" > /space/run/space-smoke-hold-tmplmgr.token
+[ -f /space/run/space-smoke-hold-tmplmgr.held ] && printf "%s\n" "$1" > /space/run/space-smoke-hold-tmplmgr.held || true
+"""
+_HOLD_TEMPLATE_MANAGER_SCRIPT = r"""set -eu
+token="$1"
+pids=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pids=""
+  for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && pids="$pids ${d#/proc/}"; done
+  [ -n "$pids" ] && break
+  sleep 0.5
+done
+set -- $pids
+[ "$#" -ge 1 ] || { echo "expected at least one template-manager, found [$pids]" >&2; exit 3; }
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+tag="space-smoke-hold-tmplmgr-keeper"
+[ "$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || true)" = "$token" ] || exit 0
+for d in /proc/[0-9]*; do
+  kpid="${d#/proc/}"
+  [ "$kpid" != "$$" ] && [ "$(cat "$d/cmdline" 2>/dev/null | tr '\0' '\n' | tail -n 1 || true)" = "$tag" ] && kill "$kpid" 2>/dev/null || true
+done
+printf "%s\n" "$token" > /space/run/space-smoke-hold-tmplmgr.held
+for pid in "$@"; do kill -STOP "$pid" 2>/dev/null || true; done
+nohup bash -c 'trap "exit 0" TERM INT; tok="$1"; n=0; while [ "$n" -lt 4500 ]; do
+  flock -s /space/run/space-smoke-hold-tmplmgr.lock bash -c '\''
+    [ "$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || true)" = "$1" ] || exit 3
+    for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && kill -STOP "${d#/proc/}" 2>/dev/null || true; done
+  '\'' keeper "$tok" || exit 0
+  sleep 0.2; n=$((n + 1))
+done' _ "$token" "$tag" </dev/null >/dev/null 2>&1 9>&- &
+"""
+_RELEASE_TEMPLATE_MANAGER_SCRIPT = r"""set -eu
+expected="${1:-}"
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+owner="$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || cat /space/run/space-smoke-hold-tmplmgr.held 2>/dev/null || true)"
+if [ -n "$expected" ]; then
+  case ",$expected," in *",$owner,"*) [ -n "$owner" ] || exit 0 ;; *) exit 0 ;; esac
+fi
+tag="space-smoke-hold-tmplmgr-keeper"
+was_held=0
+[ -f /space/run/space-smoke-hold-tmplmgr.held ] && was_held=1
+rm -f /space/run/space-smoke-hold-tmplmgr.token
+keepers=""
+for d in /proc/[0-9]*; do
+  kpid="${d#/proc/}"
+  if [ "$kpid" != "$$" ] && [ "$(cat "$d/cmdline" 2>/dev/null | tr '\0' '\n' | tail -n 1 || true)" = "$tag" ]; then
+    kill "$kpid" 2>/dev/null || true; keepers="$keepers $kpid"; was_held=1
+  fi
+done
+for kpid in $keepers; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -d "/proc/$kpid" ] || break; sleep 0.05; done
+  if [ -d "/proc/$kpid" ]; then
+    kill -KILL "$kpid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -d "/proc/$kpid" ] || break; sleep 0.05; done
+  fi
+done
+if [ "$was_held" -eq 1 ]; then
+  for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && kill -CONT "${d#/proc/}" 2>/dev/null || true; done
+  for d in /proc/[0-9]*; do
+    if [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && grep -q '^State:[[:space:]]*T' "$d/status" 2>/dev/null; then
+      echo "template-manager ${d#/proc/} remained stopped after SIGCONT" >&2; exit 4
+    fi
+  done
+fi
+rm -f /space/run/space-smoke-hold-tmplmgr.held
+"""
+
+
+def _scenario_warm_pool_row(payload: Any) -> ScenarioWarmPoolRow:
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(f"warm-pool admin response isn't an object: {payload!r}")
+    return ScenarioWarmPoolRow(
+        id=str(payload["id"]),
+        template_name=str(payload["template_name"]),
+        enabled=bool(payload["enabled"]),
+        target_ready_slots=int(payload["target_ready_slots"]),
+        warming_slots=int(payload.get("warming_slots") or 0),
+        ready_slots=int(payload.get("ready_slots") or 0),
+        claimed_slots=int(payload.get("claimed_slots") or 0),
+    )
 # Kills only the process the sandbox's own `fc.pid` link names, and only if it
 # is Firecracker.
 _KILL_SANDBOX_RUNTIME_SCRIPT = r"""set -eu
@@ -10903,18 +11553,13 @@ def _parse_pod_boundary_render(pod: dict[str, Any]) -> SandboxPodBoundaryRender:
     )
 
 
-def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
-    """The newest non-terminating pod: a generation bump can leave two for one sandbox."""
-
-    newest = _newest_live_pod_item(pod_list_json)
-    if newest is None:
-        return None
-    metadata = newest.get("metadata") or {}
-    spec = newest.get("spec") or {}
+def _pod_render_from_item(item: Mapping[str, Any]) -> SandboxPodRender:
+    metadata = item.get("metadata") or {}
+    spec = item.get("spec") or {}
     return SandboxPodRender(
         pod_name=str(metadata.get("name", "")),
         node_selector={str(k): str(v) for k, v in (spec.get("nodeSelector") or {}).items()},
-        phase=(newest.get("status") or {}).get("phase"),
+        phase=(item.get("status") or {}).get("phase"),
         node_name=spec.get("nodeName") or None,
         pool_role=(metadata.get("labels") or {}).get("space.pplx.net/pool-role"),
         annotations={str(k): str(v) for k, v in (metadata.get("annotations") or {}).items()},
@@ -10927,6 +11572,13 @@ def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
             )
         ),
     )
+
+
+def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
+    """The newest non-terminating pod: a generation bump can leave two for one sandbox."""
+
+    newest = _newest_live_pod_item(pod_list_json)
+    return None if newest is None else _pod_render_from_item(newest)
 
 
 def _smoke_template_name(value: str) -> str:

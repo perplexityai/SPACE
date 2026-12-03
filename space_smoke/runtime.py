@@ -152,13 +152,17 @@ class Compensation:
         *,
         critical: bool,
         timeout_seconds: float | None = None,
+        reserve_after_seconds: float = 0.0,
     ) -> None:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("compensation timeout must be positive")
+        if reserve_after_seconds < 0:
+            raise ValueError("compensation reserve must be non-negative")
         self.name = name
         self.callback = callback
         self.critical = critical
         self.timeout_seconds = timeout_seconds
+        self.reserve_after_seconds = reserve_after_seconds
         self.armed = True
 
     def release(self) -> None:
@@ -569,9 +573,14 @@ class ResourceScope:
         *,
         critical: bool = False,
         timeout_seconds: float | None = None,
+        reserve_after_seconds: float = 0.0,
     ) -> Compensation:
         compensation = Compensation(
-            name, callback, critical=critical, timeout_seconds=timeout_seconds
+            name,
+            callback,
+            critical=critical,
+            timeout_seconds=timeout_seconds,
+            reserve_after_seconds=reserve_after_seconds,
         )
         self._compensations.append(compensation)
         return compensation
@@ -609,16 +618,18 @@ class ResourceScope:
             if not compensation.armed:
                 continue
             remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                failures.append(
-                    CleanupFailure(
-                        compensation.name,
-                        "cleanup deadline exhausted before compensation ran",
-                        compensation.critical,
-                    )
+            available = (
+                None if remaining is None else remaining - compensation.reserve_after_seconds
+            )
+            if available is not None and available <= 0:
+                detail = (
+                    "cleanup deadline exhausted before compensation ran"
+                    if remaining is not None and remaining <= 0
+                    else f"cleanup deadline leaves {remaining:.1f}s, reserved for downstream cleanup"
                 )
+                failures.append(CleanupFailure(compensation.name, detail, compensation.critical))
                 continue
-            step_timeout = _compensation_deadline_seconds(remaining, compensation.timeout_seconds)
+            step_timeout = _compensation_deadline_seconds(available, compensation.timeout_seconds)
             token = _CLEANUP_DEADLINE.set(
                 None if step_timeout is None else time.monotonic() + step_timeout
             )
