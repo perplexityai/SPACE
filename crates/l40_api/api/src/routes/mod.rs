@@ -352,7 +352,8 @@ impl AppState {
                 crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
                 false,
             ),
-            memory_drop_endpoint_policy: memory_drop_endpoint_policy_from_env(),
+            memory_drop_endpoint_policy:
+                crate::controllers::sandbox::memory_drop::MemoryDrop::endpoint_policy_from_env(),
             disk_pinned_restore_supported: admin::DISK_PINNED_RESTORE_SUPPORTED,
         })
     }
@@ -362,22 +363,6 @@ impl AppState {
             self.pool.clone(),
             self.data_plane_base_url.clone(),
         )
-    }
-}
-
-fn memory_drop_endpoint_policy_from_env()
--> pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy {
-    use crate::controllers::sandbox::memory_drop::{
-        MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR, MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR,
-    };
-    use pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy;
-
-    if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR, false) {
-        MemoryDropEndpointPolicy::AllowPlaintextEndpoints
-    } else if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR, false) {
-        MemoryDropEndpointPolicy::AllowHttpsOverrides
-    } else {
-        MemoryDropEndpointPolicy::DefaultEndpoints
     }
 }
 

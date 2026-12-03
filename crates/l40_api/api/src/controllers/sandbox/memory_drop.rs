@@ -28,11 +28,18 @@
 //! takes the full snapshot's `timestamp`, so it orders with the artifact it
 //! was copied from rather than with the drop.
 //!
-//! The cluster controller runs it as the `drop_sandbox_memory` operation an
-//! admin route enqueues; it's the only process with the object store.
+//! The cluster controller constructs [`MemoryDrop`] via [`MemoryDrop::from_env`]
+//! and runs [`MemoryDrop::drop_memory`] for the `drop_sandbox_memory` operation
+//! an admin route enqueues; [`MemoryDrop::drop_for_restore`] exposes the
+//! restore-lease-guarded entry point for inline drops when a restore arrives
+//! for an environment whose checkpoint memory was retired before a campaign
+//! reached the row.
+
+mod objects;
+mod restore;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -47,7 +54,8 @@ use pplx_space_sandbox_store::memory_drop::{self, MemoryDropCandidate, MemoryDro
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
-use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
+use pplx_space_snapshot_store::orphan_locations::StagedLocation;
+use pplx_space_snapshot_store::{InsertSnapshotError, NewSnapshot, SnapshotArtifact};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -84,9 +92,11 @@ const SEAL_TTL: Duration = Duration::from_secs(60);
 /// the copy ends.
 const SEAL_RENEW_EVERY: Duration = Duration::from_secs(20);
 
-/// The `metadata.json` schema version whose `execution` block the projection
-/// carries over. Older artifacts aren't dropped.
+/// The `metadata.json` schema version projected disk artifacts write, and the
+/// legacy version accepted when upload normalization already populated
+/// `execution`.
 const SNAPSHOT_METADATA_VERSION: u64 = 2;
+const LEGACY_NORMALIZED_SNAPSHOT_METADATA_VERSION: u64 = 1;
 
 /// The `rootfs_diff_format` that names the `rootfs.btrfs-send` object.
 const ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1: &str = "btrfs-send-v1";
@@ -227,6 +237,38 @@ impl MemoryDropIneligible {
             Self::Metadata(why) => format!("metadata: {why}"),
         }
     }
+
+    /// Whether retrying later without changing the sandbox or its snapshot can
+    /// clear this refusal (an in-flight fork or seal).
+    pub const fn is_retryable(self) -> bool {
+        match self {
+            Self::ForkActive | Self::Row(MemoryDropRefusal::Sealed) => true,
+            Self::UnsupportedLocation
+            | Self::EndpointOverride
+            | Self::PlaintextEndpoint
+            | Self::Metadata(_)
+            | Self::Row(
+                MemoryDropRefusal::NotFound
+                | MemoryDropRefusal::NotKubernetes
+                | MemoryDropRefusal::NotSuspended
+                | MemoryDropRefusal::AlreadyDropped
+                | MemoryDropRefusal::Placed
+                | MemoryDropRefusal::Encrypted
+                | MemoryDropRefusal::NotFullSuspendPin
+                | MemoryDropRefusal::NoDurableCopy
+                | MemoryDropRefusal::NewerFullSnapshot
+                | MemoryDropRefusal::NodeNotGone,
+            ) => false,
+        }
+    }
+
+    /// Like [`Self::is_retryable`] on the inline restore path: a `Placed`
+    /// refusal on a `restoring` row means an earlier execution or placement
+    /// record hasn't finished retiring yet, which clears on retry rather than
+    /// permanently stranding the sandbox with a 412.
+    pub const fn is_retryable_for_restore(self) -> bool {
+        matches!(self, Self::Row(MemoryDropRefusal::Placed)) || self.is_retryable()
+    }
 }
 
 /// What [`MemoryDrop::drop_memory`] did.
@@ -268,6 +310,39 @@ impl MemoryDrop {
         self.allow_endpoint_overrides = true;
         self.allow_plaintext_endpoints = true;
         self
+    }
+
+    /// Read the active object-store `endpoint=` policy from
+    /// [`MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR`] and
+    /// [`MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR`].
+    pub fn endpoint_policy_from_env()
+    -> pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy {
+        use pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy;
+
+        if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR, false) {
+            MemoryDropEndpointPolicy::AllowPlaintextEndpoints
+        } else if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR, false)
+        {
+            MemoryDropEndpointPolicy::AllowHttpsOverrides
+        } else {
+            MemoryDropEndpointPolicy::DefaultEndpoints
+        }
+    }
+
+    /// Apply `endpoint_policy` to this [`MemoryDrop`].
+    pub fn with_endpoint_policy(
+        self,
+        endpoint_policy: pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy,
+    ) -> Self {
+        use pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy;
+
+        match endpoint_policy {
+            MemoryDropEndpointPolicy::DefaultEndpoints => self,
+            MemoryDropEndpointPolicy::AllowHttpsOverrides => self.allowing_endpoint_overrides(),
+            MemoryDropEndpointPolicy::AllowPlaintextEndpoints => {
+                self.allowing_plaintext_endpoints()
+            }
+        }
     }
 
     /// Why `location`'s endpoint isn't allowed, if it isn't. Anything that
@@ -327,33 +402,13 @@ impl MemoryDrop {
             Sealed::Candidate(candidate) => candidate,
             Sealed::Outcome(outcome) => return Ok(outcome),
         };
-        let Some(plan) = CopyPlan::new(sandbox_id, &candidate) else {
-            tracing::warn!(
-                %sandbox_id,
-                snapshot_id = %candidate.full_snapshot_id,
-                "memory drop refused: the suspend artifact's location isn't a per-attempt prefix"
-            );
-            self.release(db, sandbox_id, token).await;
-            return Ok(MemoryDropOutcome::NotEligible(
-                MemoryDropIneligible::UnsupportedLocation,
-            ));
+        let plan = match self.plan_checked_copy(sandbox_id, &candidate, "memory drop") {
+            Ok(plan) => plan,
+            Err(ineligible) => {
+                self.release(db, sandbox_id, token).await;
+                return Ok(MemoryDropOutcome::NotEligible(ineligible));
+            }
         };
-        // Every object request below is signed with the controller's
-        // credentials and sent to the location's endpoint, and a node chose
-        // that location when it registered the backup.
-        // `dest` is derived from `source`, so it names the same endpoint.
-        if let Some(refused) = self.refused_endpoint(plan.source.parsed()) {
-            tracing::warn!(
-                %sandbox_id,
-                snapshot_id = %candidate.full_snapshot_id,
-                reason = %refused.reason(),
-                "memory drop refused: the suspend artifact's location names an object-store \
-                 endpoint that isn't allowed ({MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR}, \
-                 {MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR})"
-            );
-            self.release(db, sandbox_id, token).await;
-            return Ok(MemoryDropOutcome::NotEligible(refused));
-        }
         let earlier = match self.earlier_disk(db, &plan).await {
             Ok(earlier) => earlier,
             Err(error) => {
@@ -368,7 +423,9 @@ impl MemoryDrop {
                     .copy_disk(db, sandbox_id, token, &candidate, &plan)
                     .await?
                 {
-                    Copied::Size(rootfs_size) => CommitDisk::Copied { rootfs_size },
+                    Copied::Written { rootfs_size, stage } => {
+                        CommitDisk::Copied { rootfs_size, stage }
+                    }
                     Copied::Outcome(outcome) => return Ok(outcome),
                 }
             }
@@ -389,6 +446,7 @@ impl MemoryDrop {
                 ));
             }
         };
+        let copied_stage = disk.copied_stage();
 
         let committed = match self
             .commit(db, sandbox_id, token, &candidate, &plan, disk)
@@ -448,11 +506,44 @@ impl MemoryDrop {
                 ));
             }
         }
-        self.release_lost_prefix(db, sandbox_id, &candidate, &plan)
+        self.release_lost_prefix(db, sandbox_id, &candidate, &plan, copied_stage)
             .await?;
         Err(ControllerError::service_unavailable(
             "the sandbox changed while its disk was being written; retry the memory drop",
         ))
+    }
+
+    /// Derive the destination prefix and enforce the endpoint policy for `candidate`.
+    ///
+    /// Every object request is signed with the controller's credentials and sent
+    /// to the location's endpoint; `dest` is derived from `source`, so checking
+    /// `source` covers both.
+    fn plan_checked_copy(
+        &self,
+        sandbox_id: SandboxId,
+        candidate: &MemoryDropCandidate,
+        label: &str,
+    ) -> Result<CopyPlan, MemoryDropIneligible> {
+        let Some(plan) = CopyPlan::new(sandbox_id, candidate) else {
+            tracing::warn!(
+                %sandbox_id,
+                snapshot_id = %candidate.full_snapshot_id,
+                "{label} refused: the suspend artifact's location isn't a per-attempt prefix"
+            );
+            return Err(MemoryDropIneligible::UnsupportedLocation);
+        };
+        if let Some(refused) = self.refused_endpoint(plan.source.parsed()) {
+            tracing::warn!(
+                %sandbox_id,
+                snapshot_id = %candidate.full_snapshot_id,
+                reason = %refused.reason(),
+                "{label} refused: the suspend artifact's location names an object-store \
+                 endpoint that isn't allowed ({MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR}, \
+                 {MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR})"
+            );
+            return Err(refused);
+        }
+        Ok(plan)
     }
 
     /// What an earlier drop of the same pin left under the disk ids, read
@@ -468,10 +559,13 @@ impl MemoryDrop {
     async fn earlier_disk(&self, db: &Db, plan: &CopyPlan) -> Result<EarlierDisk, ControllerError> {
         let registered = pplx_space_snapshot_store::get(db, plan.disk_snapshot_id)
             .await
-            .map_err(|error| {
-                ControllerError::internal(format!(
-                    "failed to load an earlier drop's disk snapshot: {error}"
-                ))
+            .map_err(|error| match error {
+                pplx_space_snapshot_store::GetSnapshotError::Database(db_err) => {
+                    db_error("load an earlier drop's disk snapshot", &db_err)
+                }
+                other => ControllerError::internal(format!(
+                    "failed to load an earlier drop's disk snapshot: {other}"
+                )),
             })?;
         if let Some(registered) = registered {
             return Ok(if disk_usable(&registered) {
@@ -490,9 +584,9 @@ impl MemoryDrop {
         })
     }
 
-    /// Copy the disk under a renewing seal. Returns its rootfs size, or the
-    /// outcome when the copy can't go ahead; every path but the size lifts
-    /// or has lost the seal.
+    /// Copy the disk under a renewing seal. Returns its rootfs size and staged
+    /// location token, or the outcome when the copy can't go ahead; every path
+    /// but [`Copied::Written`] lifts or has lost the seal.
     async fn copy_disk(
         &self,
         db: &Db,
@@ -501,12 +595,32 @@ impl MemoryDrop {
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
     ) -> Result<Copied, ControllerError> {
+        let disk_snapshot_id = plan.disk_snapshot_id;
+        let staged_slot: Arc<Mutex<Option<StagedLocation>>> = Arc::new(Mutex::new(None));
+        let staged_for_renew = Arc::clone(&staged_slot);
         let written = match self
-            .renewing_seal(
-                db,
-                sandbox_id,
-                token,
-                self.write_disk(sandbox_id, candidate, plan),
+            .renewing(
+                write_disk(
+                    Arc::clone(&self.objects),
+                    db.clone(),
+                    sandbox_id,
+                    candidate.clone(),
+                    plan.clone(),
+                    Arc::clone(&staged_slot),
+                ),
+                move |ttl| {
+                    let staged = Arc::clone(&staged_for_renew);
+                    let db = db.clone();
+                    async move {
+                        let renewed = memory_drop::renew(&db, sandbox_id, token, ttl)
+                            .await
+                            .map_err(|error| db_error("renew the memory drop seal", &error))?;
+                        if !renewed {
+                            return Ok(false);
+                        }
+                        refresh_staged_on_renew(&db, disk_snapshot_id, &staged).await
+                    }
+                },
             )
             .await
         {
@@ -520,7 +634,16 @@ impl MemoryDrop {
             }
         };
         match written {
-            Some(Ok(Ok(rootfs_size))) => Ok(Copied::Size(Some(rootfs_size))),
+            Some(Ok(Ok(rootfs_size))) => {
+                let stage = staged_slot
+                    .lock()
+                    .expect("staged slot")
+                    .expect("write_disk stages destination before copying");
+                Ok(Copied::Written {
+                    rootfs_size: Some(rootfs_size),
+                    stage,
+                })
+            }
             Some(Ok(Err(why))) => {
                 self.release(db, sandbox_id, token).await;
                 Ok(Copied::Outcome(MemoryDropOutcome::NotEligible(
@@ -529,13 +652,9 @@ impl MemoryDrop {
             }
             Some(Err(error)) => {
                 // The row stays on its full pin, so a retry derives the same
-                // disk prefix and rewrites it. Nothing registers the copied
-                // bytes for the sweeper while another attempt may still own
-                // them: the sweeper doesn't check whether a live snapshot row
-                // shares a prefix before deleting it, so an orphan registered
-                // now could delete a concurrent winner's disk. If the pin
-                // moves some other way, such as a wake, nothing reuses the
-                // prefix and it leaks: at most one per pinned artifact.
+                // disk prefix and re-stages it; if the pin moves later without
+                // another drop claiming the stage, `expire_abandoned_staged_locations`
+                // hands the staged prefix to the sweeper once its lease ages out.
                 tracing::warn!(
                     %sandbox_id,
                     snapshot_id = %candidate.full_snapshot_id,
@@ -547,13 +666,17 @@ impl MemoryDrop {
                     "writing the disk artifact failed; retry: {error}"
                 )))
             }
-            // The seal was lost mid-copy: it expired and something took the
-            // row, or a write moved its lifecycle.
+            // The seal or staged location was lost mid-copy: lift our seal if
+            // we still hold `token` (for example after `renew` succeeded and
+            // `refresh_staged_on_renew` saw the staged row gone), then retire
+            // the prefix when the pin moved.
             None => {
-                self.release_lost_prefix(db, sandbox_id, candidate, plan)
+                let stage = *staged_slot.lock().expect("staged slot");
+                self.release(db, sandbox_id, token).await;
+                self.release_lost_prefix(db, sandbox_id, candidate, plan, stage)
                     .await?;
                 Err(ControllerError::service_unavailable(
-                    "the memory drop lost its seal while its disk was being written; retry",
+                    "the memory drop lost its seal or staged disk prefix while its disk was being written; retry",
                 ))
             }
         }
@@ -622,34 +745,55 @@ impl MemoryDrop {
         Ok(Sealed::Candidate(candidate))
     }
 
-    /// Run `work` while renewing the seal every `renew_every`. Returns its
-    /// output, or `None` when a renewal finds the seal gone; `work` is then
-    /// dropped, which cancels whatever object-store call it was awaiting.
-    ///
-    /// `tokio::pin!` is needed because `select!` polls `work` through a
-    /// `&mut` on every iteration: polling a future requires it to stay at one
-    /// address (`Pin`), and pinning it on the stack here promises that
-    /// without a heap allocation.
-    async fn renewing_seal<T>(
+    /// Run `work` on a spawned task while calling `renew(ttl)` every
+    /// `renew_every`. Returns `work`'s output, or `None` when a renewal finds
+    /// the seal, lease or staged location gone; on `None` or renewal error the
+    /// spawned task is aborted and joined before returning so no in-flight S3
+    /// copy or metadata write outlives stage retirement.
+    async fn renewing<T, R>(
         &self,
-        db: &Db,
-        sandbox_id: SandboxId,
-        token: Uuid,
-        work: impl Future<Output = T>,
-    ) -> Result<Option<T>, ControllerError> {
-        tokio::pin!(work);
+        work: impl Future<Output = T> + Send + 'static,
+        mut renew: impl FnMut(Duration) -> R,
+    ) -> Result<Option<T>, ControllerError>
+    where
+        T: Send + 'static,
+        R: Future<Output = Result<bool, ControllerError>>,
+    {
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let mut task = tokio::spawn(work);
+        let _abort_on_drop = AbortOnDrop(task.abort_handle());
         let mut renewals = tokio::time::interval(self.seal.renew_every);
-        // The first tick completes at once; the seal was just taken.
+        renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick completes at once; the seal or lease was just taken.
         renewals.tick().await;
         loop {
             tokio::select! {
-                output = &mut work => return Ok(Some(output)),
+                joined = &mut task => {
+                    return joined.map(Some).map_err(|error| {
+                        ControllerError::internal(format!(
+                            "memory drop copy task failed: {error}"
+                        ))
+                    });
+                }
                 _ = renewals.tick() => {
-                    let renewed = memory_drop::renew(db, sandbox_id, token, self.seal.ttl)
-                        .await
-                        .map_err(|error| db_error("renew the memory drop seal", &error))?;
-                    if !renewed {
-                        return Ok(None);
+                    match renew(self.seal.ttl).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            task.abort();
+                            let _ = (&mut task).await;
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            task.abort();
+                            let _ = (&mut task).await;
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -666,64 +810,6 @@ impl MemoryDrop {
                 "memory drop: lifting the seal failed; it lapses when it expires"
             );
         }
-    }
-
-    /// Copy the rootfs into the disk prefix and write its `metadata.json`
-    /// last, as the publication marker. Returns the rootfs's logical size, or
-    /// `Ok(Err(why))` when the full artifact's metadata can't project to a
-    /// disk.
-    async fn write_disk(
-        &self,
-        sandbox_id: SandboxId,
-        candidate: &MemoryDropCandidate,
-        plan: &CopyPlan,
-    ) -> Result<Result<u64, &'static str>, MemoryDropObjectsError> {
-        let metadata = self
-            .objects
-            .read(plan.source.parsed(), SnapshotFile::Metadata)
-            .await?;
-        let projection = match project_disk_metadata(
-            &metadata,
-            sandbox_id,
-            candidate,
-            plan.disk_artifact_id,
-        ) {
-            Ok(projection) => projection,
-            Err(reason) => {
-                tracing::warn!(
-                    %sandbox_id,
-                    snapshot_id = %candidate.full_snapshot_id,
-                    reason,
-                    "memory drop refused: the suspend artifact's metadata can't project to a disk"
-                );
-                return Ok(Err(reason));
-            }
-        };
-        let stored = self
-            .objects
-            .head(plan.source.parsed(), projection.rootfs)
-            .await?
-            .ok_or_else(|| {
-                MemoryDropObjectsError(format!("no {} object", projection.rootfs.file_name()))
-            })?;
-        self.objects
-            .copy(
-                plan.source.parsed(),
-                plan.dest.parsed(),
-                projection.rootfs,
-                &stored,
-            )
-            .await?;
-        self.objects
-            .write(
-                plan.dest.parsed(),
-                SnapshotFile::Metadata,
-                // Moved, not cloned: `projection` isn't used for its bytes
-                // again, only for the `Copy` size read after this.
-                projection.metadata,
-            )
-            .await?;
-        Ok(Ok(projection.rootfs_size))
     }
 
     /// Register the disk snapshot, re-pin the row to it and lift the seal, if
@@ -760,96 +846,13 @@ impl MemoryDrop {
             .begin()
             .await
             .map_err(|error| db_error("begin the memory drop", &error))?;
-        lock_fork_source_lifecycle(&mut tx, sandbox_id)
-            .await
-            .map_err(|error| db_error("lock the fork source lifecycle", &error))?;
-        if active_fork_source_operation_exists(&mut tx, sandbox_id)
-            .await
-            .map_err(|error| db_error("check for an active fork", &error))?
+        if let Some(outcome) =
+            prepare_commit_disk(&mut tx, sandbox_id, candidate, plan, disk).await?
         {
-            return Ok(CommitOutcome::ForkActive);
-        }
-        // No snapshot of the sandbox registers from here to the commit, so
-        // the retained-snapshot check in `repin` holds at `COMMIT`. A missing
-        // row fails the re-pin's token check.
-        memory_drop::hold_snapshot_registration(&mut tx, sandbox_id)
-            .await
-            .map_err(|error| db_error("hold snapshot registration", &error))?;
-        if pplx_space_snapshot_store::orphan_locations::orphan_pending(&mut tx, &plan.dest)
-            .await
-            .map_err(|error| db_error("check for an unswept disk prefix", &error))?
-        {
-            return Ok(CommitOutcome::DiskRetiring);
-        }
-        let rootfs_size = match disk {
-            CommitDisk::Copied { rootfs_size } => rootfs_size,
-            CommitDisk::Reused => {
-                let earlier = pplx_space_snapshot_store::get(&mut tx, plan.disk_snapshot_id)
-                    .await
-                    .map_err(|error| {
-                        ControllerError::internal(format!(
-                            "failed to load an earlier drop's disk snapshot: {error}"
-                        ))
-                    })?;
-                if !earlier.as_ref().is_some_and(disk_usable) {
-                    return Ok(CommitOutcome::DiskRetiring);
-                }
-                return self.repin(tx, sandbox_id, token, candidate, plan).await;
-            }
-        };
-        let full = pplx_space_snapshot_store::get(&mut tx, candidate.full_snapshot_id)
-            .await
-            .map_err(|error| {
-                ControllerError::internal(format!("failed to load the suspend snapshot: {error}"))
-            })?
-            .ok_or_else(|| {
-                ControllerError::internal("the pinned suspend snapshot disappeared".to_string())
-            })?;
-        let artifact = SnapshotArtifact::new(
-            Some(plan.disk_artifact_id),
-            ArtifactKind::Disk,
-            ArtifactOrigin::Stop,
-            None,
-        )
-        .map_err(|error| ControllerError::internal(format!("disk artifact identity: {error}")))?;
-        let mut snapshot = NewSnapshot::new(
-            plan.disk_snapshot_id,
-            sandbox_id,
-            SnapshotKind::Disk,
-            SnapshotState::Ready,
-            candidate.org_id,
-            plan.dest.clone(),
-        )
-        .with_resources(full.vcpu(), full.memory_mib())
-        .with_size_bytes(rootfs_size.and_then(|size| i64::try_from(size).ok()))
-        .with_template(full.template_id().cloned(), full.content_hash().cloned())
-        .with_artifact(artifact)
-        .with_generation(full.generation())
-        // The bytes are the full snapshot's, so the row orders with it.
-        .with_timestamp(full.timestamp())
-        // The control plane wrote this disk, not a node: no node holds a local
-        // copy of it.
-        .written_off_node();
-        if let Some(execution) = full.execution_metadata() {
-            // A disk carries no vCPU state, so no capture CPU constrains where
-            // it boots.
-            snapshot = snapshot.with_execution_metadata(execution.clone().with_host_cpu(None));
-        }
-        let (registered, _) = pplx_space_snapshot_store::insert(&mut tx, &snapshot)
-            .await
-            .map_err(|error| {
-                ControllerError::internal(format!("failed to register the disk snapshot: {error}"))
-            })?;
-        // The ids are derived from the pin, so an earlier drop of this pin
-        // registered the same row. If the row was repointed back to the full
-        // since, retention may already be deleting that disk: re-pinning to it
-        // would leave the row on bytes being deleted.
-        if !registered.state().is_ready()
-            || registered
-                .storage_location()
-                .is_none_or(|location| location.orphaned_at().is_some())
-        {
-            return Ok(CommitOutcome::DiskRetiring);
+            tx.rollback()
+                .await
+                .map_err(|error| db_error("roll back the memory drop", &error))?;
+            return Ok(outcome);
         }
         self.repin(tx, sandbox_id, token, candidate, plan).await
     }
@@ -868,34 +871,12 @@ impl MemoryDrop {
             .await
             .map_err(|error| db_error("re-pin the sandbox", &error))?
         {
+            tx.rollback()
+                .await
+                .map_err(|error| db_error("roll back the lost memory drop", &error))?;
             return Ok(CommitOutcome::Lost);
         }
-        // A backup may have registered during the copy. A newer one of the
-        // same pin is the snapshot retention keeps, so report it; a newer one
-        // of another artifact would outrank the retained artifact once the
-        // row is on its disk, so roll back and refuse, as eligibility would.
-        let retained_snapshot_id = match memory_drop::retained_full_snapshot(
-            &mut tx,
-            sandbox_id,
-            candidate.pinned_artifact_id,
-        )
-        .await
-        .map_err(|error| db_error("read the retained full snapshot", &error))?
-        {
-            Ok(id) => id,
-            Err(refusal) => {
-                tx.rollback()
-                    .await
-                    .map_err(|error| db_error("roll back the memory drop", &error))?;
-                return Ok(CommitOutcome::Refused(refusal));
-            }
-        };
-        tx.commit()
-            .await
-            .map_err(|error| db_error("commit the memory drop", &error))?;
-        Ok(CommitOutcome::Committed {
-            retained_snapshot_id,
-        })
+        finish_repin(tx, sandbox_id, candidate, "memory drop").await
     }
 
     /// After a lost commit, give the disk prefix to the storage sweeper unless
@@ -904,8 +885,9 @@ impl MemoryDrop {
     /// Two cases keep it. While the row is still pinned to the same artifact,
     /// a later attempt derives the same prefix and copies into it again. And
     /// a concurrent attempt that won registered a snapshot row for it, which
-    /// [`pplx_space_snapshot_store::orphan_locations::orphan_unowned_location`] checks
-    /// in the same statement that registers the orphan.
+    /// [`pplx_space_snapshot_store::orphan_locations::orphan_staged_or_unowned_location`]
+    /// and [`pplx_space_snapshot_store::orphan_locations::orphan_unowned_location`]
+    /// check in the same statement that registers the orphan.
     ///
     /// Both checks and the orphan's insert run in one transaction under the
     /// fork-source lock, which a drop's seal and commit also take. Another
@@ -922,6 +904,7 @@ impl MemoryDrop {
         sandbox_id: SandboxId,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
+        stage: Option<StagedLocation>,
     ) -> Result<(), ControllerError> {
         let mut tx = db
             .begin()
@@ -936,19 +919,290 @@ impl MemoryDrop {
         if pin_held {
             return Ok(());
         }
-        pplx_space_snapshot_store::orphan_locations::orphan_unowned_location(
-            &mut tx,
-            plan.disk_snapshot_id,
-            &plan.dest,
-            candidate.org_id,
-        )
-        .await
-        .map_err(|error| db_error("hand the disk prefix to the sweeper", &error))?;
+        if let Some(stage) = stage {
+            pplx_space_snapshot_store::orphan_locations::orphan_staged_or_unowned_location(
+                &mut tx,
+                plan.disk_snapshot_id,
+                &plan.dest,
+                candidate.org_id,
+                stage,
+            )
+            .await
+            .map_err(|error| db_error("hand the staged disk prefix to the sweeper", &error))?;
+        } else {
+            pplx_space_snapshot_store::orphan_locations::orphan_unowned_location(
+                &mut tx,
+                plan.disk_snapshot_id,
+                &plan.dest,
+                candidate.org_id,
+            )
+            .await
+            .map_err(|error| db_error("hand the disk prefix to the sweeper", &error))?;
+        }
         tx.commit()
             .await
             .map_err(|error| db_error("commit the disk prefix release", &error))?;
         Ok(())
     }
+}
+
+/// Stage the destination prefix in `snapshot_storage_locations`, copy the
+/// rootfs into it, and write `metadata.json` last as the publication marker.
+/// Returns the rootfs's logical size, or `Ok(Err(why))` when the full
+/// artifact's metadata can't project to a disk.
+async fn write_disk(
+    objects: Arc<dyn MemoryDropObjects>,
+    db: Db,
+    sandbox_id: SandboxId,
+    candidate: MemoryDropCandidate,
+    plan: CopyPlan,
+    staged_slot: Arc<Mutex<Option<StagedLocation>>>,
+) -> Result<Result<u64, &'static str>, MemoryDropObjectsError> {
+    let metadata = objects
+        .read(plan.source.parsed(), SnapshotFile::Metadata)
+        .await?;
+    let projection =
+        match project_disk_metadata(&metadata, sandbox_id, &candidate, plan.disk_artifact_id) {
+            Ok(projection) => projection,
+            Err(reason) => {
+                tracing::warn!(
+                    %sandbox_id,
+                    snapshot_id = %candidate.full_snapshot_id,
+                    reason,
+                    "memory drop refused: the suspend artifact's metadata can't project to a disk"
+                );
+                return Ok(Err(reason));
+            }
+        };
+    let stored = objects
+        .head(plan.source.parsed(), projection.rootfs)
+        .await?
+        .ok_or_else(|| {
+            MemoryDropObjectsError(format!("no {} object", projection.rootfs.file_name()))
+        })?;
+    let stage = pplx_space_snapshot_store::orphan_locations::stage_unowned_location(
+        &db,
+        plan.disk_snapshot_id,
+        &plan.dest,
+        candidate.org_id,
+    )
+    .await
+    .map_err(|error| MemoryDropObjectsError(format!("failed to stage disk location: {error}")))?
+    .ok_or_else(|| {
+        MemoryDropObjectsError("destination prefix is already owned or pending sweep".to_string())
+    })?;
+    *staged_slot.lock().expect("staged slot") = Some(stage);
+    objects
+        .copy(
+            plan.source.parsed(),
+            plan.dest.parsed(),
+            projection.rootfs,
+            &stored,
+        )
+        .await?;
+    objects
+        .write(
+            plan.dest.parsed(),
+            SnapshotFile::Metadata,
+            // Moved, not cloned: `projection` isn't used for its bytes again,
+            // only for the `Copy` size read after this.
+            projection.metadata,
+        )
+        .await?;
+    Ok(Ok(projection.rootfs_size))
+}
+
+/// Refresh the staged destination prefix on each seal or lease renewal tick so
+/// `expire_abandoned_staged_locations` never sweeps a live long-running copy,
+/// and return `Ok(false)` to abort the copy if another writer retired or
+/// replaced the stage.
+async fn refresh_staged_on_renew(
+    db: &Db,
+    disk_snapshot_id: SnapshotId,
+    staged_slot: &Mutex<Option<StagedLocation>>,
+) -> Result<bool, ControllerError> {
+    let current = *staged_slot.lock().expect("staged slot");
+    let Some(stage) = current else {
+        return Ok(true);
+    };
+    match pplx_space_snapshot_store::orphan_locations::refresh_staged_unowned_location(
+        db,
+        disk_snapshot_id,
+        stage,
+    )
+    .await
+    .map_err(|error| db_error("refresh the staged disk prefix", &error))?
+    {
+        Some(next) => {
+            *staged_slot.lock().expect("staged slot") = Some(next);
+            Ok(true)
+        }
+        None => {
+            *staged_slot.lock().expect("staged slot") = None;
+            Ok(false)
+        }
+    }
+}
+
+/// Shared commit pre-checks and disk-snapshot registration under `tx`: locks
+/// the fork-source lifecycle, checks for an active fork, holds snapshot
+/// registration, verifies the prefix isn't pending sweep, and ensures a usable
+/// disk `snapshots` row exists. Returns `Some(outcome)` when the commit must
+/// stop before re-pinning, or `None` when the caller should proceed to re-pin.
+async fn prepare_commit_disk(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    candidate: &MemoryDropCandidate,
+    plan: &CopyPlan,
+    disk: CommitDisk,
+) -> Result<Option<CommitOutcome>, ControllerError> {
+    lock_fork_source_lifecycle(&mut *tx, sandbox_id)
+        .await
+        .map_err(|error| db_error("lock the fork source lifecycle", &error))?;
+    if active_fork_source_operation_exists(&mut *tx, sandbox_id)
+        .await
+        .map_err(|error| db_error("check for an active fork", &error))?
+    {
+        return Ok(Some(CommitOutcome::ForkActive));
+    }
+    memory_drop::hold_snapshot_registration(&mut *tx, sandbox_id)
+        .await
+        .map_err(|error| db_error("hold snapshot registration", &error))?;
+    if pplx_space_snapshot_store::orphan_locations::orphan_pending(&mut *tx, &plan.dest)
+        .await
+        .map_err(|error| db_error("check for an unswept disk prefix", &error))?
+    {
+        return Ok(Some(CommitOutcome::DiskRetiring));
+    }
+    let (rootfs_size, stage) = match disk {
+        CommitDisk::Copied { rootfs_size, stage } => (rootfs_size, stage),
+        CommitDisk::Reused => {
+            let earlier = pplx_space_snapshot_store::get(&mut *tx, plan.disk_snapshot_id)
+                .await
+                .map_err(|error| match error {
+                    pplx_space_snapshot_store::GetSnapshotError::Database(db_err) => {
+                        db_error("load an earlier drop's disk snapshot", &db_err)
+                    }
+                    other => ControllerError::internal(format!(
+                        "failed to load an earlier drop's disk snapshot: {other}"
+                    )),
+                })?;
+            return Ok(
+                (!earlier.as_ref().is_some_and(disk_usable)).then_some(CommitOutcome::DiskRetiring)
+            );
+        }
+    };
+    if !insert_disk_snapshot(tx, sandbox_id, candidate, plan, rootfs_size, stage).await? {
+        return Ok(Some(CommitOutcome::DiskRetiring));
+    }
+    Ok(None)
+}
+
+async fn insert_disk_snapshot(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    candidate: &MemoryDropCandidate,
+    plan: &CopyPlan,
+    rootfs_size: Option<u64>,
+    stage: StagedLocation,
+) -> Result<bool, ControllerError> {
+    let full = pplx_space_snapshot_store::get(&mut *tx, candidate.full_snapshot_id)
+        .await
+        .map_err(|error| match error {
+            pplx_space_snapshot_store::GetSnapshotError::Database(db_err) => {
+                db_error("load the suspend snapshot", &db_err)
+            }
+            other => {
+                ControllerError::internal(format!("failed to load the suspend snapshot: {other}"))
+            }
+        })?
+        .ok_or_else(|| {
+            ControllerError::internal("the pinned suspend snapshot disappeared".to_string())
+        })?;
+    let artifact = SnapshotArtifact::new(
+        Some(plan.disk_artifact_id),
+        ArtifactKind::Disk,
+        ArtifactOrigin::Stop,
+        None,
+    )
+    .map_err(|error| ControllerError::internal(format!("disk artifact identity: {error}")))?;
+    let mut snapshot = NewSnapshot::new(
+        plan.disk_snapshot_id,
+        sandbox_id,
+        SnapshotKind::Disk,
+        SnapshotState::Ready,
+        candidate.org_id,
+        plan.dest.clone(),
+    )
+    .with_staged_location(stage)
+    .with_resources(full.vcpu(), full.memory_mib())
+    .with_size_bytes(rootfs_size.and_then(|size| i64::try_from(size).ok()))
+    .with_template(full.template_id().cloned(), full.content_hash().cloned())
+    .with_artifact(artifact)
+    .with_generation(full.generation())
+    // The bytes are the full snapshot's, so the row orders with it.
+    .with_timestamp(full.timestamp())
+    // The control plane wrote this disk, not a node: no node holds a local
+    // copy of it.
+    .written_off_node();
+    if let Some(execution) = full.execution_metadata() {
+        // A disk carries no vCPU state, so no capture CPU constrains where
+        // it boots.
+        snapshot = snapshot.with_execution_metadata(execution.clone().with_host_cpu(None));
+    }
+    match pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await {
+        Ok((registered, _)) => Ok(disk_usable(&registered)),
+        Err(
+            InsertSnapshotError::LocationOrphaned { .. }
+            | InsertSnapshotError::StorageLocationConflict { .. },
+        ) => Ok(false),
+        Err(
+            InsertSnapshotError::Database(db_err)
+            | InsertSnapshotError::Load {
+                source: pplx_space_snapshot_store::GetSnapshotError::Database(db_err),
+                ..
+            },
+        ) => Err(db_error("register the disk snapshot", &db_err)),
+        Err(error) => Err(ControllerError::internal(format!(
+            "failed to register the disk snapshot: {error}"
+        ))),
+    }
+}
+
+/// Verify the retained full snapshot still outranks every other full snapshot
+/// of `sandbox_id` and commit `tx` after the caller's re-pin `UPDATE` matched.
+async fn finish_repin(
+    mut tx: Tx<'_>,
+    sandbox_id: SandboxId,
+    candidate: &MemoryDropCandidate,
+    label: &str,
+) -> Result<CommitOutcome, ControllerError> {
+    // A backup may have registered during the copy. A newer one of the same
+    // pin is the snapshot retention keeps, so report it; a newer one of
+    // another artifact would outrank the retained artifact once the row is on
+    // its disk, so roll back and refuse, as eligibility would.
+    let retained_snapshot_id = match memory_drop::retained_full_snapshot(
+        &mut tx,
+        sandbox_id,
+        candidate.pinned_artifact_id,
+    )
+    .await
+    .map_err(|error| db_error("read the retained full snapshot", &error))?
+    {
+        Ok(id) => id,
+        Err(refusal) => {
+            tx.rollback()
+                .await
+                .map_err(|error| db_error(&format!("roll back the {label}"), &error))?;
+            return Ok(CommitOutcome::Refused(refusal));
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|error| db_error(&format!("commit the {label}"), &error))?;
+    Ok(CommitOutcome::Committed {
+        retained_snapshot_id,
+    })
 }
 
 /// What [`MemoryDrop::seal`] decided.
@@ -994,13 +1248,26 @@ enum EarlierDisk {
 }
 
 /// Where the disk [`MemoryDrop::commit`] pins came from.
+#[derive(Clone, Copy)]
 enum CommitDisk {
-    /// This drop copied it, with the rootfs's logical size when known; the
-    /// commit registers it.
-    Copied { rootfs_size: Option<u64> },
+    /// This drop copied it under `stage`, with the rootfs's logical size when
+    /// known; the commit registers it.
+    Copied {
+        rootfs_size: Option<u64>,
+        stage: StagedLocation,
+    },
     /// An earlier drop of the same pin registered it; the commit re-checks
     /// that it's still usable.
     Reused,
+}
+
+impl CommitDisk {
+    fn copied_stage(self) -> Option<StagedLocation> {
+        match self {
+            Self::Copied { stage, .. } => Some(stage),
+            Self::Reused => None,
+        }
+    }
 }
 
 /// Whether an earlier drop's disk row is `ready` with an attached location,
@@ -1014,9 +1281,12 @@ fn disk_usable(disk: &pplx_space_snapshot_store::SnapshotRecord) -> bool {
 
 /// The result of [`MemoryDrop::copy_disk`].
 enum Copied {
-    /// The disk's bytes are in place, with the rootfs's logical size when
-    /// known.
-    Size(Option<u64>),
+    /// The disk's bytes are in place under `stage`, with the rootfs's logical
+    /// size when known.
+    Written {
+        rootfs_size: Option<u64>,
+        stage: StagedLocation,
+    },
     /// The drop ends here with this outcome.
     Outcome(MemoryDropOutcome),
 }
@@ -1102,7 +1372,10 @@ fn project_disk_metadata(
 ) -> Result<DiskProjection, &'static str> {
     let mut metadata: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON")?;
     let object = metadata.as_object_mut().ok_or("not a JSON object")?;
-    if object.get("version").and_then(Value::as_u64) != Some(SNAPSHOT_METADATA_VERSION) {
+    if !matches!(
+        object.get("version").and_then(Value::as_u64),
+        Some(SNAPSHOT_METADATA_VERSION | LEGACY_NORMALIZED_SNAPSHOT_METADATA_VERSION)
+    ) {
         return Err("unsupported metadata version");
     }
     if object.get("sandbox_id").and_then(Value::as_str) != Some(sandbox_id.to_string().as_str()) {
@@ -1141,6 +1414,7 @@ fn project_disk_metadata(
     let execution = serde_json::to_value(execution.with_host_cpu(None))
         .map_err(|_| "invalid execution metadata")?;
 
+    object.insert("version".to_string(), SNAPSHOT_METADATA_VERSION.into());
     object.insert("execution".to_string(), execution);
     object.insert("size_bytes".to_string(), rootfs_size.into());
     object.insert(
@@ -1188,5 +1462,7 @@ fn db_error(what: &str, error: &impl crate::controllers::DbErrorLike) -> Control
     crate::controllers::db_contention_error(&format!("failed to {what}"), error)
 }
 
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod tests;

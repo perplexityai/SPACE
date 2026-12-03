@@ -1,14 +1,15 @@
 //! Postgres-backed implementation of [`super::SweeperSink`].
 //!
-//! Each method below calls one
-//! `pplx_space_snapshot_store::orphan_locations` verb:
+//! Each method below calls `pplx_space_snapshot_store::orphan_locations` verbs:
 //!
-//! - [`SnapshotStorageDbStore::list_candidates`] — scans
-//!   `snapshot_storage_locations` with `orphaned_at IS NOT NULL`,
-//!   `LEFT JOIN`ed against
-//!   `snapshot_storage_location_encrypted_fields` so each row carries
-//!   a precomputed `has_encrypted_fields` flag. Ordered by `id` ASC
-//!   with a cursor on `id > $after` so the reconciler can sweep past
+//! - [`SnapshotStorageDbStore::list_candidates`] — at the start of each full
+//!   pass (`after.is_none()`), marks abandoned staged memory-drop locations in
+//!   the sweeper's `scoped_bucket` whose lease aged past
+//!   [`STAGED_LOCATION_ABANDON_AFTER`] as orphaned, then scans unowned
+//!   `snapshot_storage_locations` rows (`orphaned_at IS NOT NULL AND snapshot_id IS NULL`)
+//!   with an `EXISTS` check against `snapshot_storage_location_encrypted_fields`
+//!   so each row carries a precomputed `has_encrypted_fields` flag. Ordered by
+//!   `id` ASC with a cursor on `id > $after` so the reconciler can sweep past
 //!   stuck rows without re-scanning the same prefix every tick.
 //! - [`SnapshotStorageDbStore::delete_storage_location_if_orphan`] —
 //!   conditional DELETE re-asserts `orphaned_at IS NOT NULL` under
@@ -23,13 +24,23 @@ use uuid::Uuid;
 
 use super::{SweepCandidate, SweeperSink};
 
+/// How long an unowned, un-orphaned staged memory-drop location row must sit
+/// without a renewal (`created_at`) before the sweeper marks it orphaned.
+/// Live memory drops refresh their staged location every 20 seconds alongside
+/// their seal or restore lease.
+const STAGED_LOCATION_ABANDON_AFTER: Duration = Duration::from_secs(3600);
+
 pub struct SnapshotStorageDbStore {
     db: Db,
+    scoped_bucket: Option<String>,
 }
 
 impl SnapshotStorageDbStore {
-    pub fn new(db: impl Into<Db>) -> Self {
-        Self { db: db.into() }
+    pub fn with_scoped_bucket(db: impl Into<Db>, scoped_bucket: Option<String>) -> Self {
+        Self {
+            db: db.into(),
+            scoped_bucket,
+        }
     }
 }
 
@@ -40,6 +51,16 @@ impl SweeperSink for SnapshotStorageDbStore {
         after: Option<Uuid>,
         min_age: Option<Duration>,
     ) -> Result<Vec<SweepCandidate>, DbError> {
+        if after.is_none()
+            && let Some(bucket) = self.scoped_bucket.as_deref()
+        {
+            pplx_space_snapshot_store::orphan_locations::expire_abandoned_staged_locations(
+                &self.db,
+                STAGED_LOCATION_ABANDON_AFTER,
+                bucket,
+            )
+            .await?;
+        }
         // The page's `EXISTS` subquery against the sidecar is what powers the
         // sweeper's encrypted-row short-circuit. Joining would also
         // work, but `EXISTS` keeps the result shape one row per
