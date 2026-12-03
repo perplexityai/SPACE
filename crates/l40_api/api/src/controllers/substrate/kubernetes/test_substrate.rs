@@ -159,6 +159,7 @@ pub(super) fn assemble_substrate(
         pod_get_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
             task_tracker.clone(),
         )),
+        readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
         store: K8sStore::new(
             pool.clone(),
             TEST_SANDBOX_NAMESPACE.to_string(),
@@ -181,6 +182,7 @@ pub(super) fn assemble_substrate(
         runtime_policy: RuntimePolicyCache::default(),
         budgets: SubstrateBudgets {
             reflector_wait: TEST_REFLECTOR_WAIT,
+            readiness_quiet_reflector: TEST_REFLECTOR_WAIT,
             ..SubstrateBudgets::DEFAULT
         },
         shutdown_token,

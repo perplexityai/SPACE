@@ -206,6 +206,12 @@ const K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT: Duration = Duration::from_secs(2
 /// A short wait can avoid an apiserver GET when the reflector is catching up,
 /// while bounding the delay before falling back to a direct read.
 const REFLECTOR_WAIT_BUDGET: Duration = Duration::from_millis(250);
+/// Sustained watch-fault or re-list duration before readiness opens per-replica
+/// gated fallback `GET /pods/{name}` reads.
+const READINESS_QUIET_REFLECTOR: Duration = Duration::from_secs(5);
+/// Grace window for a newly created pod to enter the shared reflector store on
+/// a healthy watch before readiness issues a single fallback `GET /pods/{name}`.
+const READINESS_UNSEEN_POD_FALLBACK: Duration = Duration::from_secs(5);
 
 /// How long a source-pinned restore waits to observe the scheduler's first
 /// placement decision before it re-drives cross-node in-request. A required
@@ -938,6 +944,9 @@ pub struct KubernetesSubstrate {
     /// reads so concurrent callers missing the reflector cache share one
     /// apiserver request under their own deadlines.
     pod_get_coalescer: PodGetCoalescer,
+    /// Per-replica concurrency and spacing cap for readiness fallback
+    /// `GET /pods/{name}` reads during reflector brownouts.
+    readiness_fallback_gate: wait_ready::ReadinessFallbackGate,
     /// Node-api channels kept per sandbox pod instance for runtime RPCs.
     pod_worker_channels: Arc<pod_worker_channels::PodWorkerChannels>,
     /// Resolves each pod build's node-group candidate set. Gated by
@@ -1023,6 +1032,7 @@ impl KubernetesSubstrate {
                             task_tracker.clone(),
                         ),
                     ),
+                    readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
                     store,
                     pod_store,
                     pod_network_slots: pod_indexes.network_slots,

@@ -1,3 +1,5 @@
+mod fallback_and_proxy;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -144,6 +146,7 @@ async fn wait_create_ip(
             sandbox_id,
             target,
             Instant::now() + budget,
+            None,
             None,
         )
         .await

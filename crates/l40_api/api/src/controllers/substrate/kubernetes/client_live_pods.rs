@@ -60,7 +60,7 @@ pub(super) struct ClientLivePods {
 #[derive(Default)]
 struct ClientLivePodsState {
     live: ClientLivePodIndex,
-    rebuilding: Option<ClientLivePodIndex>,
+    rebuilding: Option<(ClientLivePodIndex, Instant)>,
     /// Onset of the current watch error or stream end; cleared by the next live
     /// event or the re-list's swap, and preserved across repeated errors until
     /// recovery so callers can measure continuous outage duration.
@@ -181,16 +181,25 @@ impl ClientLivePods {
                 true
             }
             watcher::Event::Init => {
-                state.rebuilding = Some(ClientLivePodIndex::default());
+                let since = state.rebuilding.as_ref().map_or_else(Instant::now, |p| p.1);
+                state.rebuilding = Some((ClientLivePodIndex::default(), since));
                 state.watch_generation = state.watch_generation.wrapping_add(1);
                 false
             }
             watcher::Event::InitApply(pod) => {
-                state.rebuilding.get_or_insert_default().upsert(pod);
+                state
+                    .rebuilding
+                    .get_or_insert_with(|| (ClientLivePodIndex::default(), Instant::now()))
+                    .0
+                    .upsert(pod);
                 false
             }
             watcher::Event::InitDone => {
-                state.live = state.rebuilding.take().unwrap_or_default();
+                state.live = state
+                    .rebuilding
+                    .take()
+                    .map(|(index, _)| index)
+                    .unwrap_or_default();
                 state.watch_generation = state.watch_generation.wrapping_add(1);
                 true
             }
@@ -220,6 +229,20 @@ impl ClientLivePods {
         let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
         (state.watch_failing_since.is_none() && state.rebuilding.is_none())
             .then_some(state.watch_generation)
+    }
+
+    /// Earliest continuous timestamp since which the watch has been faulted or
+    /// mid-re-list (`Init` through `InitDone`), or `None` when delivering.
+    pub(super) fn unhealthy_since(&self) -> Option<Instant> {
+        let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        match (
+            state.watch_failing_since,
+            state.rebuilding.as_ref().map(|(_, since)| *since),
+        ) {
+            (Some(err_at), Some(relist_at)) => Some(err_at.min(relist_at)),
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (None, None) => None,
+        }
     }
 
     /// True from a watch error or stream end until the next live event or
