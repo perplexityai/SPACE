@@ -754,7 +754,9 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
             Arc::clone(&rel_notify),
         );
         sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .before_acquire(move |_, _| {
                 acquires.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Ok(true) })
@@ -766,6 +768,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
             })
             .connect_lazy_with((*db.pool.connect_options()).clone())
     };
+    sqlx::query("SELECT 1").execute(&counted_pool).await?;
     let (mut sub, writer, tx) = build_reflector_substrate(counted_pool.clone(), client, None);
     sub.budgets.readiness_quiet_reflector = Duration::from_millis(20);
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
@@ -817,9 +820,11 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
         tokio::time::advance(d).await;
         tokio::time::resume();
     };
-    let mut hsub = build_reflector_substrate(counted_pool.clone(), sub.k8s.client.clone(), None).0;
+    let (mut hsub, _hwriter, htx) =
+        build_reflector_substrate(counted_pool.clone(), sub.k8s.client.clone(), None);
     hsub.budgets.readiness_unseen_pod_fallback = Duration::from_secs(15);
     hsub.budgets.readiness_pod_get = Duration::from_millis(200);
+    assert!(!hsub.pod_events.is_closed());
     let hsub = Arc::new(hsub);
     let (q0, r0) = (
         acquires.load(Ordering::SeqCst),
@@ -835,19 +840,20 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     tokio::task::yield_now().await;
     let after_r1 = Instant::now();
     jump(Duration::from_secs(8)).await;
-    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(acquires.load(Ordering::SeqCst) - q0, 1);
     jump((after_r1 + Duration::from_secs(16)).saturating_duration_since(Instant::now())).await;
     wait_released(r0 + 2).await;
     tokio::task::yield_now().await;
     jump(Duration::from_millis(250)).await;
-    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(acquires.load(Ordering::SeqCst) - q0, 2);
     jump(Duration::from_millis(900)).await;
     wait_released(r0 + 3).await;
     assert!(record_pod_metadata(&db.pool, id2, 1, Some(u2), None).await?);
     jump(Duration::from_millis(1100)).await;
     assert_eq!(healthy_join.await??, Some((ip9, PodIpSource::Published)));
+    drop(htx);
     assert_eq!(
         requests_matching(&log, &Method::GET)
             .iter()
@@ -857,9 +863,11 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     );
 
     // 3. Non-dispatched pacing timeout before deadline parks at deadline instead of spinning.
-    let mut paced_sub = build_reflector_substrate(counted_pool, sub.k8s.client.clone(), None).0;
+    let (mut paced_sub, _pwriter, ptx) =
+        build_reflector_substrate(counted_pool, sub.k8s.client.clone(), None);
     paced_sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(15);
     paced_sub.readiness_fallback_gate = ReadinessFallbackGate::new(4, Duration::from_secs(30));
+    assert!(!paced_sub.pod_events.is_closed());
     let gate_far = Instant::now() + Duration::from_secs(60);
     assert!(
         paced_sub
@@ -888,10 +896,11 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     wait_released(r1 + 1).await;
     tokio::task::yield_now().await;
     jump(Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(acquires.load(Ordering::SeqCst) - q1, 1);
     jump(Duration::from_secs(9)).await;
     let timed_out = paced_wait.await??;
+    drop(ptx);
     let delta_paced = acquires.load(Ordering::SeqCst) - q1;
     assert_eq!((timed_out, delta_paced), (None, 1));
 
