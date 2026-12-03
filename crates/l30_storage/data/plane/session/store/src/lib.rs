@@ -29,6 +29,8 @@
 //! substrate's tables.
 
 pub mod direct;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};

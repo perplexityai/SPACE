@@ -694,13 +694,14 @@ async fn native_command_capabilities_are_subject_scoped_through_get_and_revoke()
         .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    // No session read returns the actor.
-    let actor: Uuid = sqlx::query_scalar(sql!(
-        "SELECT actor_user_id FROM data_plane_sessions WHERE session_id = $1"
-    ))
-    .bind(session_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    // No production session read returns the actor.
+    let actor =
+        pplx_space_data_plane_session_store::test_support::stored_sessions(&fixture.db.pool)
+            .await?
+            .into_iter()
+            .find(|row| row.session_id == session_id)
+            .ok_or("the session is recorded")?
+            .actor_user_id;
     let sandbox_owner = pplx_space_sandbox_store::get(&fixture.db.pool, sandbox.into())
         .await?
         .ok_or("the sandbox is recorded")?
@@ -712,7 +713,7 @@ async fn native_command_capabilities_are_subject_scoped_through_get_and_revoke()
     )
     .await?
     .ok_or("the session is recorded")?;
-    assert_eq!(actor, sandbox_owner.as_uuid());
+    assert_eq!(actor, Some(sandbox_owner));
     assert!(revocation.revocation_status == "revoked");
     Ok(())
 }

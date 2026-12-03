@@ -1131,21 +1131,33 @@ mod cross_org_routes {
         assert_eq!(session["kind"], "terminal");
         assert_eq!(session["scopes"], json!(["terminal:connect"]));
         let token = session["attach"]["token"].as_str().expect("attach token");
-        let rows: Vec<(String, Uuid, Option<Uuid>, String, bool)> = sqlx::query_as(sql!(
-            "SELECT session_id, org_id, actor_user_id, kind,
-                    token_expires_at <= NOW() + INTERVAL '5 minutes'
-             FROM data_plane_sessions
-             WHERE token_hash = $1"
-        ))
-        .bind(crate::auth::hash_token(token))
-        .fetch_all(&harness.db.pool)
-        .await?;
+        let token_hash = crate::auth::hash_token(token);
+        // The route stamps the token's expiry from this process's clock when
+        // it mints the token, so the bound is read from the same clock, after
+        // the create returned.
+        let attach_window_end = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let rows: Vec<_> =
+            pplx_space_data_plane_session_store::test_support::stored_sessions(&harness.db.pool)
+                .await?
+                .into_iter()
+                .filter(|row| row.token_hash.as_deref() == Some(token_hash.as_str()))
+                .map(|row| {
+                    (
+                        row.session_id,
+                        row.org_id,
+                        row.actor_user_id,
+                        row.kind,
+                        row.token_expires_at
+                            .is_some_and(|expires_at| expires_at <= attach_window_end),
+                    )
+                })
+                .collect();
         assert_eq!(
             rows,
             vec![(
                 session["id"].as_str().expect("session id").to_owned(),
-                harness.tenant_org.as_uuid(),
-                Some(harness.operator.id.as_uuid()),
+                harness.tenant_org,
+                Some(harness.operator.id),
                 "terminal".to_owned(),
                 true,
             )],
