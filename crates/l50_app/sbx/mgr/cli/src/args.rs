@@ -30,7 +30,7 @@ pub(super) enum GuestUpdateCommand {
         #[command(flatten)]
         args: GuestMaintenanceArgs,
         /// Local promotion document; the manager independently verifies its authority.
-        #[arg(long, default_value = "/etc/space/guest-update/policy.json")]
+        #[arg(long, default_value = pplx_space_spaced_update::INSTALLED_POLICY_PATH)]
         policy: std::path::PathBuf,
     },
 }
