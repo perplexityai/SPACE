@@ -10,7 +10,11 @@ publish.workspace = true
 [package.metadata.space.state]
 # template_release_storage_location_encrypted_fields is a storage location's
 # credential-fenced encryption sidecar. No production code writes it; its rows
-# go with their location's delete, by foreign-key cascade.
+# go with their location's delete, by foreign-key cascade. Same contract as
+# pplx-space-template-store's template_encrypted_fields: while a sidecar row
+# exists, the parent location's plaintext column holds its default and the
+# sidecar is the source of truth. A system template's releases (org NULL)
+# can't have one.
 postgres = [
   "template_release_storage_location_encrypted_fields",
   "template_release_storage_locations",

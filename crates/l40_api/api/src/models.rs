@@ -88,15 +88,6 @@ impl From<User> for AdminUserResponse {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Session {
-    pub id: Uuid,
-    pub user_id: UserId,
-    pub token_hash: String,
-    pub expires_at: OffsetDateTime,
-    pub created_at: OffsetDateTime,
-}
-
 /// A sandbox's response row, owned by the sandbox store with the
 /// statements that read it; this crate-internal alias keeps the api's
 /// `crate::models::Sandbox` paths resolving.
@@ -137,72 +128,6 @@ impl From<pplx_space_byok_store::MasterKeyRecord> for OrgMasterKey {
             updated_at: record.updated_at,
         }
     }
-}
-
-/// Per-template encryption sidecar. Keyed on `templates.name`
-/// (templates have no UUID PK). Presence-of-row IS the encryption
-/// invariant; one `wrapped_dek` encrypts both encrypted columns,
-/// `description` (BYTEA, nullable like its parent) and
-/// `network_policy_json` (BYTEA, NOT NULL like its parent).
-/// Cross-tenant binding is impossible structurally — two composite FKs
-/// on `(template_name, org_id)` and `(master_key_id, org_id)` enforce
-/// `template.org_id = master_key.org_id`.
-///
-/// **Stand-in convention** (application contract, not schema-
-/// enforced): when this row exists, the parent's plaintext columns
-/// MUST hold their default, not the real value. The sidecar is the
-/// source of truth.
-///
-/// **System templates** (`templates.org_id IS NULL`) cannot have a
-/// sidecar — intentional, shared-infra templates have no org KEK.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TemplateEncryptedFields {
-    pub id: Uuid,
-    pub template_name: String,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub description: Option<Vec<u8>>,
-    pub network_policy_json: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-/// Per-storage-location encryption sidecar for a snapshot replica.
-/// Same shape and invariants as [`TemplateEncryptedFields`]. One row
-/// per storage location (per-replica DEK). The encrypted column
-/// `storage_connection_string` is BYTEA NOT NULL, mirroring the
-/// parent's `text NOT NULL`; stand-in convention applies.
-///
-/// Storage_locations whose `org_id` is still NULL (pre-rollout
-/// callers) cannot have a sidecar — gates encryption on the caller-
-/// update having happened.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SnapshotStorageLocationEncryptedFields {
-    pub id: Uuid,
-    pub snapshot_storage_location_id: Uuid,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub storage_connection_string: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-/// Per-storage-location encryption sidecar for a template-release
-/// artifact replica. Same shape and invariants as
-/// [`SnapshotStorageLocationEncryptedFields`]; system templates
-/// (org_id NULL) propagate NULL down the chain and cannot have one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TemplateReleaseStorageLocationEncryptedFields {
-    pub id: Uuid,
-    pub template_release_storage_location_id: Uuid,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub storage_connection_string: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -378,16 +303,6 @@ impl From<pplx_space_sandbox_store::port_exposures::PortExposureRecord> for Sand
             updated_at,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Template {
-    pub name: String,
-    pub description: Option<String>,
-    pub org_id: Option<OrgId>,
-    pub network_policy_generation: i64,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -641,22 +556,6 @@ impl SandboxPortVisibility {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenSandboxPortRequest {
-    #[serde(default)]
-    pub protocol: Option<SandboxPortProtocol>,
-    #[serde(default)]
-    pub visibility: Option<SandboxPortVisibility>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CloseSandboxPortRequest {
-    #[serde(default)]
-    pub protocol: Option<SandboxPortProtocol>,
-}
-
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxActivationRequest {
@@ -664,13 +563,6 @@ pub struct SandboxActivationRequest {
     pub blocking: Option<bool>,
     #[serde(default)]
     pub ready_timeout_secs: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterSandboxRequest {
-    pub id: SandboxId,
-    pub active_node_id: Option<NodeId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1072,54 +964,6 @@ fn default_warm_pool_policy_max_warming_slots() -> u32 {
 
 fn default_network_policy() -> NetworkPolicyV1 {
     NetworkPolicyV1::default()
-}
-
-// --- Query params ---
-
-#[derive(Debug, Deserialize)]
-pub struct SandboxFilters {
-    pub user_id: Option<UserId>,
-    pub org_id: Option<OrgId>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TemplateFilters {
-    pub org_id: Option<OrgId>,
-}
-
-/// An opaque credential-provider grant stored for a federated-owned sandbox.
-///
-/// `grant_blob` is opaque bearer-style material SPACE never parses; it is a secret
-/// (replayable at the credential provider until expiry). It is therefore never
-/// serialized and is omitted from the manual `Debug` below — keep it out of any log,
-/// metric, trace, event, or error path. Owner binding is resolved through the sandbox's
-/// mapped organization and user rows.
-#[derive(Clone)]
-pub struct SandboxFederatedServiceGrant {
-    pub sandbox_id: SandboxId,
-    pub grant_audience: String,
-    pub grant_purpose: String,
-    pub grant_blob: Vec<u8>,
-    pub grant_expires_at: OffsetDateTime,
-    pub created_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
-}
-
-impl std::fmt::Debug for SandboxFederatedServiceGrant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxFederatedServiceGrant")
-            .field("sandbox_id", &self.sandbox_id)
-            .field("grant_audience", &self.grant_audience)
-            .field("grant_purpose", &self.grant_purpose)
-            .field(
-                "grant_blob",
-                &format_args!("[redacted {} bytes]", self.grant_blob.len()),
-            )
-            .field("grant_expires_at", &self.grant_expires_at)
-            .field("created_at", &self.created_at)
-            .field("updated_at", &self.updated_at)
-            .finish()
-    }
 }
 
 #[cfg(test)]
