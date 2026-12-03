@@ -36,6 +36,7 @@
 //! reached the row.
 
 mod objects;
+mod projection;
 mod restore;
 
 use std::future::Future;
@@ -44,7 +45,6 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact as SnapshotFile, StorageUri};
-use pplx_space_execution_spec::SnapshotExecutionMetadata;
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::fork_source_lifecycle::{
@@ -52,14 +52,17 @@ use pplx_space_sandbox_store::fork_source_lifecycle::{
 };
 use pplx_space_sandbox_store::memory_drop::{self, MemoryDropCandidate, MemoryDropRefusal};
 use pplx_space_snapshot_model::{
-    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotContentHash, SnapshotId, SnapshotKind,
+    SnapshotState,
 };
 use pplx_space_snapshot_store::orphan_locations::StagedLocation;
 use pplx_space_snapshot_store::{InsertSnapshotError, NewSnapshot, SnapshotArtifact};
-use serde_json::Value;
+use pplx_space_template_model::TemplateArtifactDigest;
 use uuid::Uuid;
 
 use crate::controllers::ControllerError;
+
+use self::projection::{WrittenDisk, project_disk_metadata};
 
 /// The switch, read by the API (whether its route accepts a drop) and the
 /// cluster controller (whether its executor runs one). Off by default.
@@ -91,15 +94,6 @@ const SEAL_TTL: Duration = Duration::from_secs(60);
 /// whole copy, so a delete or restore of the row answers a retryable 503 until
 /// the copy ends.
 const SEAL_RENEW_EVERY: Duration = Duration::from_secs(20);
-
-/// The `metadata.json` schema version projected disk artifacts write, and the
-/// legacy version accepted when upload normalization already populated
-/// `execution`.
-const SNAPSHOT_METADATA_VERSION: u64 = 2;
-const LEGACY_NORMALIZED_SNAPSHOT_METADATA_VERSION: u64 = 1;
-
-/// The `rootfs_diff_format` that names the `rootfs.btrfs-send` object.
-const ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1: &str = "btrfs-send-v1";
 
 /// An object-store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -253,7 +247,6 @@ impl MemoryDropIneligible {
                 | MemoryDropRefusal::NotSuspended
                 | MemoryDropRefusal::AlreadyDropped
                 | MemoryDropRefusal::Placed
-                | MemoryDropRefusal::Encrypted
                 | MemoryDropRefusal::NotFullSuspendPin
                 | MemoryDropRefusal::NoDurableCopy
                 | MemoryDropRefusal::NewerFullSnapshot
@@ -423,9 +416,7 @@ impl MemoryDrop {
                     .copy_disk(db, sandbox_id, token, &candidate, &plan)
                     .await?
                 {
-                    Copied::Written { rootfs_size, stage } => {
-                        CommitDisk::Copied { rootfs_size, stage }
-                    }
+                    Copied::Written { written, stage } => CommitDisk::Copied { written, stage },
                     Copied::Outcome(outcome) => return Ok(outcome),
                 }
             }
@@ -584,9 +575,9 @@ impl MemoryDrop {
         })
     }
 
-    /// Copy the disk under a renewing seal. Returns its rootfs size and staged
-    /// location token, or the outcome when the copy can't go ahead; every path
-    /// but [`Copied::Written`] lifts or has lost the seal.
+    /// Copy the disk under a renewing seal. Returns its recorded summary and
+    /// staged location token, or the outcome when the copy can't go ahead;
+    /// every path but [`Copied::Written`] lifts or has lost the seal.
     async fn copy_disk(
         &self,
         db: &Db,
@@ -634,15 +625,12 @@ impl MemoryDrop {
             }
         };
         match written {
-            Some(Ok(Ok(rootfs_size))) => {
+            Some(Ok(Ok(written))) => {
                 let stage = staged_slot
                     .lock()
                     .expect("staged slot")
                     .expect("write_disk stages destination before copying");
-                Ok(Copied::Written {
-                    rootfs_size: Some(rootfs_size),
-                    stage,
-                })
+                Ok(Copied::Written { written, stage })
             }
             Some(Ok(Err(why))) => {
                 self.release(db, sandbox_id, token).await;
@@ -948,8 +936,8 @@ impl MemoryDrop {
 
 /// Stage the destination prefix in `snapshot_storage_locations`, copy the
 /// rootfs into it, and write `metadata.json` last as the publication marker.
-/// Returns the rootfs's logical size, or `Ok(Err(why))` when the full
-/// artifact's metadata can't project to a disk.
+/// Returns the projected disk's recorded size and template digest, or
+/// `Ok(Err(why))` when the full artifact's metadata can't project to a disk.
 async fn write_disk(
     objects: Arc<dyn MemoryDropObjects>,
     db: Db,
@@ -957,7 +945,7 @@ async fn write_disk(
     candidate: MemoryDropCandidate,
     plan: CopyPlan,
     staged_slot: Arc<Mutex<Option<StagedLocation>>>,
-) -> Result<Result<u64, &'static str>, MemoryDropObjectsError> {
+) -> Result<Result<WrittenDisk, &'static str>, MemoryDropObjectsError> {
     let metadata = objects
         .read(plan.source.parsed(), SnapshotFile::Metadata)
         .await?;
@@ -1005,11 +993,11 @@ async fn write_disk(
             plan.dest.parsed(),
             SnapshotFile::Metadata,
             // Moved, not cloned: `projection` isn't used for its bytes again,
-            // only for the `Copy` size read after this.
+            // only for the `Copy` summary read after this.
             projection.metadata,
         )
         .await?;
-    Ok(Ok(projection.rootfs_size))
+    Ok(Ok(projection.written))
 }
 
 /// Refresh the staged destination prefix on each seal or lease renewal tick so
@@ -1074,8 +1062,8 @@ async fn prepare_commit_disk(
     {
         return Ok(Some(CommitOutcome::DiskRetiring));
     }
-    let (rootfs_size, stage) = match disk {
-        CommitDisk::Copied { rootfs_size, stage } => (rootfs_size, stage),
+    let (written, stage) = match disk {
+        CommitDisk::Copied { written, stage } => (written, stage),
         CommitDisk::Reused => {
             let earlier = pplx_space_snapshot_store::get(&mut *tx, plan.disk_snapshot_id)
                 .await
@@ -1092,7 +1080,7 @@ async fn prepare_commit_disk(
             );
         }
     };
-    if !insert_disk_snapshot(tx, sandbox_id, candidate, plan, rootfs_size, stage).await? {
+    if !insert_disk_snapshot(tx, sandbox_id, candidate, plan, written, stage).await? {
         return Ok(Some(CommitOutcome::DiskRetiring));
     }
     Ok(None)
@@ -1103,7 +1091,7 @@ async fn insert_disk_snapshot(
     sandbox_id: SandboxId,
     candidate: &MemoryDropCandidate,
     plan: &CopyPlan,
-    rootfs_size: Option<u64>,
+    written: WrittenDisk,
     stage: StagedLocation,
 ) -> Result<bool, ControllerError> {
     let full = pplx_space_snapshot_store::get(&mut *tx, candidate.full_snapshot_id)
@@ -1126,6 +1114,11 @@ async fn insert_disk_snapshot(
         None,
     )
     .map_err(|error| ControllerError::internal(format!("disk artifact identity: {error}")))?;
+    let content_hash = written
+        .content_hash
+        .map(TemplateArtifactDigest::from)
+        .map(SnapshotContentHash::from)
+        .or_else(|| full.content_hash().cloned());
     let mut snapshot = NewSnapshot::new(
         plan.disk_snapshot_id,
         sandbox_id,
@@ -1136,8 +1129,12 @@ async fn insert_disk_snapshot(
     )
     .with_staged_location(stage)
     .with_resources(full.vcpu(), full.memory_mib())
-    .with_size_bytes(rootfs_size.and_then(|size| i64::try_from(size).ok()))
-    .with_template(full.template_id().cloned(), full.content_hash().cloned())
+    .with_size_bytes(
+        written
+            .rootfs_size
+            .and_then(|size| i64::try_from(size).ok()),
+    )
+    .with_template(full.template_id().cloned(), content_hash)
     .with_artifact(artifact)
     .with_generation(full.generation())
     // The bytes are the full snapshot's, so the row orders with it.
@@ -1250,10 +1247,10 @@ enum EarlierDisk {
 /// Where the disk [`MemoryDrop::commit`] pins came from.
 #[derive(Clone, Copy)]
 enum CommitDisk {
-    /// This drop copied it under `stage`, with the rootfs's logical size when
-    /// known; the commit registers it.
+    /// This drop copied it under `stage`, with its recorded summary; the
+    /// commit registers it.
     Copied {
-        rootfs_size: Option<u64>,
+        written: WrittenDisk,
         stage: StagedLocation,
     },
     /// An earlier drop of the same pin registered it; the commit re-checks
@@ -1281,10 +1278,10 @@ fn disk_usable(disk: &pplx_space_snapshot_store::SnapshotRecord) -> bool {
 
 /// The result of [`MemoryDrop::copy_disk`].
 enum Copied {
-    /// The disk's bytes are in place under `stage`, with the rootfs's logical
-    /// size when known.
+    /// The disk's bytes are in place under `stage`, with its recorded
+    /// summary.
     Written {
-        rootfs_size: Option<u64>,
+        written: WrittenDisk,
         stage: StagedLocation,
     },
     /// The drop ends here with this outcome.
@@ -1348,96 +1345,6 @@ fn derived_id(candidate: &MemoryDropCandidate, kind: &[u8]) -> Uuid {
     let mut name = b"memory-drop/".to_vec();
     name.extend_from_slice(kind);
     Uuid::new_v5(&candidate.pinned_artifact_id.as_uuid(), &name)
-}
-
-/// The disk artifact's `metadata.json` and the rootfs object it describes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DiskProjection {
-    metadata: Vec<u8>,
-    rootfs: SnapshotFile,
-    rootfs_size: u64,
-}
-
-/// Project the full artifact's `metadata.json` onto the disk artifact, the
-/// way a fork projects a disk: same rootfs and environment, `disk` `stop`
-/// identity, sizes of the rootfs alone, and nothing that names the full
-/// artifact's node-local bundle. Fields this doesn't know are kept.
-///
-/// `Err` names why the artifact can't be projected; the drop then refuses.
-fn project_disk_metadata(
-    bytes: &[u8],
-    sandbox_id: SandboxId,
-    candidate: &MemoryDropCandidate,
-    disk_artifact_id: LocalArtifactId,
-) -> Result<DiskProjection, &'static str> {
-    let mut metadata: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON")?;
-    let object = metadata.as_object_mut().ok_or("not a JSON object")?;
-    if !matches!(
-        object.get("version").and_then(Value::as_u64),
-        Some(SNAPSHOT_METADATA_VERSION | LEGACY_NORMALIZED_SNAPSHOT_METADATA_VERSION)
-    ) {
-        return Err("unsupported metadata version");
-    }
-    if object.get("sandbox_id").and_then(Value::as_str) != Some(sandbox_id.to_string().as_str()) {
-        return Err("metadata names another sandbox");
-    }
-    if object.get("encrypted").and_then(Value::as_bool) == Some(true) {
-        return Err("encrypted artifact");
-    }
-    if object.get("artifact_kind").and_then(Value::as_str) != Some(ArtifactKind::Full.as_str()) {
-        return Err("not a full artifact");
-    }
-    let pinned = object
-        .get("local_artifact_id")
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok());
-    if pinned != Some(candidate.pinned_artifact_id.as_uuid()) {
-        return Err("metadata names another local artifact");
-    }
-    let rootfs_size = object
-        .get("rootfs_size_bytes")
-        .and_then(Value::as_u64)
-        .ok_or("rootfs size unknown")?;
-    let rootfs = match object.get("rootfs_diff_format") {
-        None | Some(Value::Null) => SnapshotFile::Rootfs,
-        Some(Value::String(format)) if format == ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1 => {
-            SnapshotFile::RootfsBtrfsSend
-        }
-        Some(_) => return Err("unknown rootfs format"),
-    };
-    let execution: SnapshotExecutionMetadata = object
-        .get("execution")
-        .cloned()
-        .map(serde_json::from_value)
-        .ok_or("no execution metadata")?
-        .map_err(|_| "invalid execution metadata")?;
-    let execution = serde_json::to_value(execution.with_host_cpu(None))
-        .map_err(|_| "invalid execution metadata")?;
-
-    object.insert("version".to_string(), SNAPSHOT_METADATA_VERSION.into());
-    object.insert("execution".to_string(), execution);
-    object.insert("size_bytes".to_string(), rootfs_size.into());
-    object.insert(
-        "artifact_kind".to_string(),
-        ArtifactKind::Disk.as_str().into(),
-    );
-    object.insert(
-        "artifact_origin".to_string(),
-        ArtifactOrigin::Stop.as_str().into(),
-    );
-    object.insert(
-        "local_artifact_id".to_string(),
-        disk_artifact_id.to_string().into(),
-    );
-    // The disk has the stream, never the full artifact's node-local bundle.
-    object.remove("rootfs_send_source_id");
-    object.remove("artifact_snapshot_name");
-    let metadata = serde_json::to_vec_pretty(&metadata).map_err(|_| "unserializable")?;
-    Ok(DiskProjection {
-        metadata,
-        rootfs,
-        rootfs_size,
-    })
 }
 
 /// Whether a queued or running fork of the sandbox may read its full
