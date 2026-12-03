@@ -35,6 +35,9 @@ expression: paths_by_method
   "/firewall-rollouts/{rollout_id}:resume": [
     "post"
   ],
+  "/firewall-rollouts:rollback": [
+    "post"
+  ],
   "/firewall-rules": [
     "get"
   ],

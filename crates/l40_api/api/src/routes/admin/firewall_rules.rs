@@ -1,6 +1,6 @@
 //! `/firewall-rules` and `/firewall-rollouts`: read the adopted firewall
-//! revision, start a rollout of a reviewed candidate against it, and pause,
-//! resume, promote or abort that rollout.
+//! revision, start a rollout of a reviewed candidate or a former default
+//! against it, and pause, resume, promote or abort that rollout.
 //!
 //! `pplx_space_firewall_rules_store` compares the precondition under its lock
 //! and owns every write. A started rollout adopts nothing.
@@ -24,13 +24,14 @@ use pplx_space_firewall_rules_model::RuleChange;
 use pplx_space_firewall_rules_protocol::{decode_revision, encode_revision};
 use pplx_space_firewall_rules_store::{
     self as store, AdoptedRevision, ChangePhaseError, PhaseChange, PhaseRefusal, Review,
-    RevisionId, RolloutId, StartError, StartRollout, StartedRollout, StoredStateError,
+    RevisionId, RolloutId, StartError, StartRollback, StartRollout, StartedRollout,
+    StoredStateError,
 };
 use pplx_space_postgres_pool::DbError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
-use super::audit::{self, AdminFirewallRolloutAuditEntry};
+use super::audit::{self, AdminFirewallRollbackAuditEntry, AdminFirewallRolloutAuditEntry};
 use super::support::{
     ApiError, api_error, db_error, parse_if_match_generation, parse_json_body, read_db_error,
     require_managing_org_admin,
@@ -176,6 +177,78 @@ pub(super) async fn start_rollout(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollbackRequest {
+    /// Required though nullable, as a push's.
+    #[serde(deserialize_with = "Option::deserialize")]
+    expected_adopted_revision_id: Option<uuid::Uuid>,
+    reason: String,
+    /// The former default to roll back to; absent or `null` derives it.
+    revision_id: Option<uuid::Uuid>,
+}
+
+/// `POST /firewall-rollouts:rollback`: start rolling a former default out as
+/// a push rolls out its candidate, if the adopted revision is still the one
+/// it was reviewed against.
+pub(super) async fn start_rollback(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+        return err.into_response();
+    }
+    let request: RollbackRequest = match parse_json_body(&body, "firewall rollback") {
+        Ok(request) => request,
+        Err(err) => return err.into_response(),
+    };
+    let rollback = StartRollback {
+        actor: actor.id,
+        reason: request.reason,
+        target: request.revision_id.map(RevisionId),
+        expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
+    };
+    let started = store::start_rollback(&state.pool, &rollback).await;
+    let audit = |rollout_id: &str,
+                 revision_id: Option<RevisionId>,
+                 generation: Option<u64>,
+                 error: Option<&str>| {
+        audit::record_firewall_rollback(AdminFirewallRollbackAuditEntry {
+            actor: &actor,
+            rollout_id,
+            revision_id: &revision_id.map(|id| id.to_string()).unwrap_or_default(),
+            named: rollback.target.is_some(),
+            reason: &rollback.reason,
+            generation,
+            success: error.is_none(),
+            error,
+        });
+    };
+    match started {
+        Ok(started) => {
+            audit(
+                &started.rollout_id.to_string(),
+                Some(started.revision_id),
+                Some(started.generation),
+                None,
+            );
+            (StatusCode::CREATED, Json(started_response(started))).into_response()
+        }
+        // Not audited, as a phase change's bad reason isn't.
+        Err(error @ StartError::InvalidReason) => start_error(error),
+        Err(error) => {
+            // Not "the write failed", as a phase change says: the target is read too.
+            let message = match &error {
+                StartError::Stored(_) => "the store failed".to_owned(),
+                error => error.to_string(),
+            };
+            audit("", rollback.target, None, Some(&message));
+            start_error(error)
+        }
+    }
+}
+
 fn start_error(error: StartError) -> Response {
     match error {
         error @ (StartError::Invalid(_) | StartError::InvalidReason) => {
@@ -196,7 +269,14 @@ fn start_error(error: StartError) -> Response {
             let body = json!({ "error": error.to_string(), "rollout_id": id.0 });
             (StatusCode::CONFLICT, Json(body)).into_response()
         }
-        error @ (StartError::SlotTaken | StartError::Unqualified(_) | StartError::NotEnabled) => {
+        error @ StartError::UnknownRevision(_) => {
+            api_error(StatusCode::NOT_FOUND, error.to_string()).into_response()
+        }
+        error @ (StartError::SlotTaken
+        | StartError::Unqualified(_)
+        | StartError::NotEnabled
+        | StartError::NeverAdopted(_)
+        | StartError::NoFormerDefault) => {
             api_error(StatusCode::CONFLICT, error.to_string()).into_response()
         }
         StartError::Stored(error) => stored_state_error(error, |err| db_error(err).into_response()),

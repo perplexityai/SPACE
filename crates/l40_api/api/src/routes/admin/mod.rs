@@ -185,6 +185,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(firewall_rules::list_rollouts).post(firewall_rules::start_rollout),
         )
         .route(
+            "/firewall-rollouts:rollback",
+            axum::routing::post(firewall_rules::start_rollback),
+        )
+        .route(
             "/runtime-environments",
             get(runtime_environments::get_runtime_environments),
         )
