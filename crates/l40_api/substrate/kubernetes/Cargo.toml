@@ -1,0 +1,146 @@
+[package]
+name = "pplx-space-substrate-kubernetes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Test-only constructors for other crates' tests, through a dev-dependency:
+# `KubernetesSubstrate::with_seeded_caches` and `test_fixtures`. Not
+# `test-hooks`, which the test images turn on; enabled from a normal
+# dependency, a workspace-wide release build would ship them.
+test-support = [
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:percent-encoding",
+    "dep:prost",
+    "dep:tower",
+    "pplx-space-postgres-pool/test-support",
+]
+
+[dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client", "http1"], optional = true }
+jiff = { workspace = true }
+k8s-openapi = { workspace = true, features = ["v1_32"] }
+kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls", "runtime"] }
+percent-encoding = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+prost-types = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io", "io-util"] }
+tonic = { workspace = true }
+tonic-health = { workspace = true }
+tower = { workspace = true, features = ["util"], optional = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v5", "v7"] }
+
+# internal
+pplx-space-accounts = { workspace = true }
+pplx-space-api-route = { workspace = true }
+pplx-space-artifact-model = { workspace = true }
+pplx-space-auto-lifecycle = { workspace = true }
+pplx-space-bearer-token = { workspace = true }
+pplx-space-byte-size = { workspace = true }
+pplx-space-cluster-pool = { workspace = true }
+pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-env-vars = { workspace = true }
+pplx-space-events = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
+pplx-space-execution-spec = { workspace = true }
+pplx-space-grpc-metrics = { workspace = true }
+pplx-space-grpc-server = { workspace = true }
+pplx-space-guest-process = { workspace = true }
+pplx-space-k8s-ids = { workspace = true }
+pplx-space-k8s-node-id = { workspace = true }
+pplx-space-kube-client = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-net-common = { workspace = true }
+pplx-space-node-api-client = { workspace = true }
+pplx-space-node-drain = { workspace = true }
+pplx-space-node-mgr-client = { workspace = true }
+pplx-space-node-model = { workspace = true }
+pplx-space-node-registration-store = { workspace = true }
+pplx-space-observability = { workspace = true, default-features = false }
+pplx-space-policy-authority = { workspace = true }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
+pplx-space-runtime-environment-catalog-store = { workspace = true }
+pplx-space-runtime-environment-policy-store = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-sandbox-pod = { workspace = true }
+pplx-space-sandbox-portability = { workspace = true }
+pplx-space-sandbox-store = { workspace = true }
+pplx-space-sandbox-teardown = { workspace = true }
+pplx-space-sbx-mgr-client = { workspace = true }
+pplx-space-snapshot-model = { workspace = true }
+pplx-space-snapshot-store = { workspace = true }
+pplx-space-substrate = { workspace = true, features = ["kubernetes"] }
+pplx-space-substrate-placement = { workspace = true, features = ["kubernetes"] }
+pplx-space-template-model = { workspace = true }
+pplx-space-template-release-store = { workspace = true }
+pplx-space-template-store = { workspace = true }
+pplx-space-work-coalescer = { workspace = true }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+insta = { workspace = true, features = ["json", "yaml", "redactions"] }
+percent-encoding = { workspace = true }
+prost = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+rstest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "time", "uuid"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true, features = ["net", "time"] }
+tower = { workspace = true, features = ["util"] }
+tracing-subscriber = { workspace = true }
+pplx-space-accounts-store = { workspace = true }
+pplx-space-api-route = { workspace = true, features = ["test-support"] }
+pplx-space-cluster-trigger-queue = { workspace = true, features = ["test-support"] }
+pplx-space-common-grpc = { workspace = true, features = ["internal-tls", "test-support"] }
+pplx-space-content-digest = { workspace = true }
+pplx-space-cpu-arch = { workspace = true }
+pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-direct-coordinator = { workspace = true }
+pplx-space-durations = { workspace = true }
+pplx-space-internal-api-server = { workspace = true }
+pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
+pplx-space-node-api-sim = { workspace = true }
+pplx-space-node-group-store = { workspace = true }
+pplx-space-node-status-store = { workspace = true, features = ["test-support"] }
+pplx-space-node-template-inventory-store = { workspace = true }
+pplx-space-node-test-fixtures = { workspace = true }
+pplx-space-observability = { workspace = true, features = ["test-capture"] }
+pplx-space-postgres-pool = { workspace = true, features = ["test-support"] }
+pplx-space-public-api = { workspace = true }
+pplx-space-public-operation-store = { workspace = true, features = ["test-support"] }
+pplx-space-runtime-environment-policy-store = { workspace = true, features = ["test-support"] }
+pplx-space-rustls-provider = { workspace = true }
+pplx-space-sandbox-metrics = { workspace = true }
+pplx-space-sandbox-portability = { workspace = true, features = ["test-support"] }
+pplx-space-sandbox-store = { workspace = true, features = ["test-support"] }
+pplx-space-sandbox-teardown = { workspace = true, features = ["test-support"] }
+pplx-space-sandbox-test-fixtures = { workspace = true }
+pplx-space-snapshot-test-fixtures = { workspace = true }
+pplx-space-sql-locator = { workspace = true }
+pplx-space-state-reconciliation = { workspace = true }
+pplx-space-substrate = { workspace = true, features = ["test-support"] }
+pplx-space-template-release-store = { workspace = true, features = ["test-support"] }
+pplx-space-template-store = { workspace = true, features = ["test-support"] }
+pplx-space-test-env = { workspace = true }

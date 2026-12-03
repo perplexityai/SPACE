@@ -829,7 +829,8 @@ fn mk_ng_placement(grp: &str, name: TemplateName) -> NodeGroupPlacement {
 
 #[test]
 fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
-    // Full Kubernetes Quantity syntax coverage lives in `pplx-space-api` (`sandbox_pod_view::tests`).
+    // Full Kubernetes Quantity syntax coverage lives in `pplx-space-substrate-kubernetes`
+    // (`sandbox_pod_view::tests`).
     let mut cfg = pool_pod_config();
     cfg.node_services_ready_affinity = true;
     let cfg_id = Uuid::now_v7();

@@ -103,7 +103,8 @@ impl EnvironmentPlacementGate {
     }
 
     /// Whether the Kubernetes substrate supports this mode alongside
-    /// `runtime_upgrade` (the gap table in `kubernetes/mod.rs`). `off` and
+    /// `runtime_upgrade` (the gap table in `pplx-space-substrate-kubernetes`'s
+    /// `lib.rs`). `off` and
     /// `shadow` always are, since shadow places as off. `on` is, unless
     /// resume-time runtime upgrades are on too: a runtime-upgrade
     /// activation's pod requires the recorded environment rather than the

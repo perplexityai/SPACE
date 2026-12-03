@@ -21,19 +21,17 @@ test-hooks = [
     "pplx-space-test-hooks/test-hooks",
 ]
 # Test-only constructors for other crates' tests, through a dev-dependency:
-# with `kubernetes`, `KubernetesSubstrate::with_seeded_caches` and the
-# adapter's `test_fixtures`.
-test-support = ["pplx-space-postgres-pool/test-support"]
+# with `kubernetes`, the Kubernetes adapter's
+# (`KubernetesSubstrate::with_seeded_caches` and its `test_fixtures`).
+test-support = ["pplx-space-substrate-kubernetes?/test-support"]
 kubernetes = [
     "dep:kube",
     "dep:k8s-openapi",
-    "dep:pplx-space-work-coalescer",
     "dep:pplx-space-sandbox-pod",
-    "dep:pplx-space-kube-client",
-    "dep:pplx-space-k8s-node-id",
     "pplx-space-rpc-auth/k8s",
     "pplx-space-substrate/kubernetes",
     "pplx-space-substrate-placement/kubernetes",
+    "dep:pplx-space-substrate-kubernetes",
 ]
 otel = ["pplx-space-observability/otel"]
 datadog = ["otel", "pplx-space-observability/datadog"]
@@ -80,7 +78,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 tokio-stream = { workspace = true, features = ["net", "time"] }
 tokio-util = { workspace = true, features = ["io", "io-util"] }
 tonic = { workspace = true }
-tonic-health = { workspace = true }
 toml = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["cors", "trace"] }
@@ -119,8 +116,6 @@ pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-http-server = { workspace = true }
 pplx-space-ingress-admission = { workspace = true }
 pplx-space-k8s-ids = { workspace = true, features = ["serde"] }
-pplx-space-k8s-node-id = { workspace = true, optional = true }
-pplx-space-kube-client = { workspace = true, optional = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sandbox-pod = { workspace = true, optional = true }
 pplx-space-node-api-client = { workspace = true }
@@ -130,7 +125,6 @@ pplx-space-cluster-trigger-queue = { workspace = true }
 pplx-space-data-plane-session-store = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
 pplx-space-events = { workspace = true }
-pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-sandbox-lifecycle = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
@@ -145,7 +139,6 @@ pplx-space-sql-locator = { workspace = true }
 pplx-space-template-runtime = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
 pplx-space-sandbox-grpc = { workspace = true }
-pplx-space-work-coalescer = { workspace = true, optional = true }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-net-egress-profiles = { workspace = true }
@@ -155,7 +148,6 @@ pplx-space-node-execution-inventory-store = { workspace = true }
 pplx-space-node-status-store = { workspace = true }
 pplx-space-node-group-store = { workspace = true }
 pplx-space-node-template-inventory-store = { workspace = true }
-pplx-space-sandbox-portability = { workspace = true }
 pplx-space-runtime-environment-catalog-store = { workspace = true }
 pplx-space-runtime-environment-policy-store = { workspace = true }
 pplx-space-runtime-upgrade-campaign-store = { workspace = true }
@@ -172,6 +164,7 @@ pplx-space-snapshot-store = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
 pplx-space-substrate = { workspace = true }
 pplx-space-substrate-direct = { workspace = true }
+pplx-space-substrate-kubernetes = { workspace = true, optional = true }
 pplx-space-substrate-placement = { workspace = true }
 pplx-space-template-builds = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
@@ -184,6 +177,7 @@ pplx-space-credential-injection-store = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true, features = ["test-support"] }
 pplx-space-substrate = { workspace = true, features = ["test-support"] }
 pplx-space-substrate-direct = { workspace = true, features = ["test-support"] }
+pplx-space-substrate-kubernetes = { workspace = true, features = ["test-support"] }
 pplx-space-template-release-store = { workspace = true, features = ["test-support"] }
 pplx-space-template-store = { workspace = true, features = ["test-support"] }
 pplx-space-template-test-fixtures = { workspace = true }
@@ -213,6 +207,7 @@ pplx-space-observability = { workspace = true, features = ["test-capture"] }
 pplx-space-node-api-sim = { workspace = true }
 pplx-space-postgres-pool = { workspace = true, features = ["test-support"] }
 pplx-space-k8s-node-id = { workspace = true }
+tonic-health = { workspace = true }
 pplx-space-rustls-provider = { workspace = true }
 pplx-space-node-status-store = { workspace = true, features = ["test-support"] }
 pplx-space-runtime-upgrade-campaign-store = { workspace = true, features = ["test-support"] }

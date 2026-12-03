@@ -64,11 +64,12 @@ preStopSleepSeconds: 5
 terminationGracePeriodSeconds: 180
 
 # The boot budget the Pod reflector leaves to Kubernetes (`start`,
-# crates/l40_api/api/src/controllers/substrate/kubernetes/pod_reflector.rs): a
+# crates/l40_api/substrate/kubernetes/src/pod_reflector.rs): a
 # replica whose reflector never completes its initial LIST stays NotReady
 # until restarted. Startup blocks up to 30 s on the node caches before serving
-# (STORE_READY_TIMEOUT, kubernetes/caches.rs), then the LIST runs; 18 x 5 s
-# gives that three times over before the kubelet restarts the container.
+# (STORE_READY_TIMEOUT, crates/l40_api/substrate/kubernetes/src/caches.rs),
+# then the LIST runs; 18 x 5 s gives that three times over before the kubelet
+# restarts the container.
 startupProbe:
   periodSeconds: 5
   failureThreshold: 18
@@ -188,7 +189,7 @@ k8s:
   # SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS: how long a create, join or
   # wake waits for the sandbox pod's IP and proxy. Empty renders nothing, so
   # the binary's 120 s default applies
-  # (crates/l40_api/api/src/controllers/substrate/kubernetes/mod.rs). The Kind
+  # (crates/l40_api/substrate/kubernetes/src/lib.rs). The Kind
   # bring-up sets it in values-kind.yaml.
   createDataPlaneReadyTimeoutSecs: ""
 

@@ -144,7 +144,7 @@ assert_needed true crates/l30_storage/sandbox/store/src/test_support.rs
 # behind a test-support feature.
 assert_needed true crates/l30_storage/sbx/mgr/store/src/db/test_fixtures.rs
 SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
-    assert_needed true crates/l40_api/api/src/controllers/substrate/kubernetes/test_fixtures.rs
+    assert_needed true crates/l40_api/substrate/kubernetes/src/test_fixtures.rs
 # Only Rust files under tests/ and benches/ are excluded: a build script or an
 # image can read a fixture there, and dep-info would not show it.
 assert_needed true crates/l30_storage/x/tests/fixtures/x.json

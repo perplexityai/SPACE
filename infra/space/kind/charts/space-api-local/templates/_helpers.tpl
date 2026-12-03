@@ -26,7 +26,7 @@ consumed by a service.
 SPACE_K8S_CONTROL_PLANE for `substrate`: "true" runs the KubernetesSubstrate,
 "false" the DirectSubstrate (Substrate::from_env_with_lifecycle in
 crates/l40_api/api/src/controllers/substrate.rs; the flag is read by
-KubernetesState::try_from_env in substrate/kubernetes/mod.rs). Any other
+KubernetesState::try_from_env in crates/l40_api/substrate/kubernetes/src/lib.rs). Any other
 substrate fails the render.
 */}}
 {{- define "space-api-local.k8sControlPlane" -}}

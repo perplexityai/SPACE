@@ -3,8 +3,8 @@
 The substrate contract, the rules every change to substrate code follows, is
 in `crates/l40_api/api/src/controllers/substrate/AGENTS.md`. Read it first.
 This reference adds what one task needs; each heading says when to read it.
-Paths are relative to that directory (`kubernetes/`) or to the
-crate's `src/` (`routes/`, `controllers/`).
+Paths are relative to that crate's `src/` (`routes/`, `controllers/`) unless
+they name a crate.
 
 ## Writing or running a substrate test
 
@@ -12,21 +12,29 @@ crate's `src/` (`routes/`, `controllers/`).
 The helpers:
 
 Kubernetes runs through a `Substrate::from_kubernetes` built with the
-`kubernetes::test_fixtures` helpers (`substrate_with_store` and its
-variants), as
-`routes/public/sandboxes/admission_test_fixture.rs` does. Direct runs
-through `crate::test_support::direct_substrate` with a `SimWorkerHarness`
-worker, as `controllers/sandbox/lifecycle/characterization_tests.rs` does.
-Tests of Direct itself, under `crates/l40_api/substrate/direct/src/`, use the
-fixtures in `crates/l40_api/substrate/direct/src/tests.rs`. Adapter tests
-inside `kubernetes/` use the apiserver double in `kubernetes/test_fixtures.rs`
-and the node-api double in `pplx_space_node_api_sim::scripted_worker`, as
-`adapter_characterization_tests/` does. Kubernetes tests that reach code
-only this crate has (cluster admission, `SandboxController`, Direct, the
-`Substrate` wrapper) sit in `kubernetes_tests/` beside the wrapper. The
-Kubernetes helpers compile only with `--features kubernetes`: CI's
-`--workspace --all-features` run includes them, but
-`cargo test -p pplx-space-api` silently skips them.
+`kubernetes::test_fixtures` helpers (`substrate_with_store` and its variants,
+behind the adapter's `test-support`), as
+`routes/public/sandboxes/admission_test_fixture.rs` does. Direct runs through
+`crate::test_support::direct_substrate` with a `SimWorkerHarness` worker, as
+`controllers/sandbox/lifecycle/characterization_tests.rs` does. Tests of Direct
+itself, under `crates/l40_api/substrate/direct/src/`, use the fixtures in
+`crates/l40_api/substrate/direct/src/tests.rs`. Adapter tests in
+`crates/l40_api/substrate/kubernetes/src/` use the apiserver double in its
+`test_fixtures.rs` and the node-api double in
+`pplx_space_node_api_sim::scripted_worker`, as
+`adapter_characterization_tests/` does; they run with
+`cargo test -p pplx-space-substrate-kubernetes`. Kubernetes tests that reach
+code only `pplx-space-api` has (cluster admission, `SandboxController`,
+Direct, the `Substrate` wrapper) sit in api's
+`controllers/substrate/kubernetes_tests/` beside the wrapper, and compile only
+with api's `kubernetes` feature: CI's `--workspace --all-features` run
+includes them, but `cargo test -p pplx-space-api` silently skips them.
+
+api's dev-dependency on the adapter means every api test build compiles the
+adapter and turns on the substrate core's and placement's `kubernetes`
+features, even without api's own. Only a lib build without `kubernetes`, such
+as `cargo check -p pplx-space-api --lib --no-default-features`, shows api's
+Direct-only build.
 
 ## Testing Kubernetes pod rendering
 
@@ -67,7 +75,7 @@ The contract names these `pattern_ratchet` rules (`ARCHITECTURE.toml`) and
 says what `kubernetes_access` and `capability_identity` count.
 `capability_identity` skips the two files that hold the `capabilities()`
 implementations whole: `crates/l40_api/substrate/direct/src/lib.rs` and
-`kubernetes/adapter/substrate_adapter.rs`.
+`crates/l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs`.
 
 For the Direct tables, their store (`pplx-space-direct-store`) and
 `pplx-space-direct-coordinator`: archcheck's `pattern_ratchet.direct_tables`

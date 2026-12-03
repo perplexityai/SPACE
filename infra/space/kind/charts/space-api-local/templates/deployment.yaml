@@ -273,7 +273,7 @@ spec:
             # The node-api DaemonSets run in the release namespace. Unset, the
             # substrate looks for them in the sandbox namespace
             # (KubernetesState::try_from_env,
-            # crates/l40_api/api/src/controllers/substrate/kubernetes/mod.rs).
+            # crates/l40_api/substrate/kubernetes/src/lib.rs).
             - name: SPACE_NODE_API_NAMESPACE
               value: {{ .Release.Namespace | quote }}
             - name: SPACE_SANDBOX_POD_IMAGE

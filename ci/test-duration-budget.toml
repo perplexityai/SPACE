@@ -24,8 +24,8 @@ fail_seconds = 4.0
 # fixed wait in the test could take a passing run near `fail_seconds`.
 [exceptions]
 "pplx-space-api controllers::sandbox::lifecycle::characterization_tests::kubernetes::activations_and_suspend_wait_for_a_key_share_lock" = 7
-"pplx-space-api controllers::substrate::kubernetes::tests::kubernetes_tests::concurrent_started_wake_returns_when_owner_publishes_running" = 6
-"pplx-space-api controllers::substrate::kubernetes::tests::kubernetes_tests::split_operation_capability_deadline_is_a_clean_no_send_failure" = 5
+"pplx-space-substrate-kubernetes tests::kubernetes_tests::concurrent_started_wake_returns_when_owner_publishes_running" = 6
+"pplx-space-substrate-kubernetes tests::kubernetes_tests::split_operation_capability_deadline_is_a_clean_no_send_failure" = 5
 "pplx-space-api public_operations::sandbox_quota::plan_tests::the_count_reads_only_the_orgs_rows_and_in_flight_operations" = 29
 "pplx-space-api routes::admin::node_store::single_node_occupancy::tests::fleet_matches_legacy_occupancy_and_blockers" = 5
 "pplx-space-api routes::admin::node_store::single_node_occupancy::tests::postgres_fleet_occupancy_bounds_history_across_cached_plans" = 18

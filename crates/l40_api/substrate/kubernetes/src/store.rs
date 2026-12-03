@@ -1,0 +1,931 @@
+//! Postgres access for the Kubernetes substrate.
+//!
+//! Every database error here is classified through `DbContext::db_context`
+//! (`pplx_space_substrate::substrate_db_error`): a contention SQLSTATE becomes a
+//! `SubstrateError::LockContention` — a 503 the public and ECW translators
+//! keep attributed to this database — and everything else stays a
+//! `SubstrateError::Failed` 500. `db_context` is the only mapper any
+//! statement here should need; a bare `SubstrateError::Failed` on a database
+//! result is a call site that will report a lost lock race as permanent.
+
+use std::{collections::HashMap, time::Duration};
+
+use super::PodIp;
+use crate::metrics::sandbox::api::RouteIdentityDecisionReason;
+use pplx_space_accounts::{NodeId, SandboxOwner, UserId};
+use pplx_space_artifact_model::{ExactStorageUri, StorageUri};
+use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_events::{
+    SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
+};
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_node_model::NodeRole;
+use pplx_space_postgres_pool::{Db, Executor, Tx};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SandboxLifecycle,
+    SandboxTransitionTargetState,
+};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
+#[cfg(test)]
+use pplx_space_sql_locator::sql;
+use pplx_space_substrate::ExecutionIdentity;
+use uuid::Uuid;
+
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::fetch_sandbox as fetch_api_sandbox;
+
+use pplx_space_substrate::{
+    DbContext, PublishedLocalArtifact, SubstrateError, reject_deleting_current_local_artifact,
+};
+
+mod activation_fence;
+mod environment_placement;
+mod execution_rows;
+mod node_inventory;
+mod pod_placement;
+mod pod_tracking;
+mod pool_template_lock;
+mod restore_lease;
+mod restore_source;
+mod runtime_attribution;
+pub(super) use runtime_attribution::attribution_update;
+mod restore_dispatch_fence;
+mod runtime_upgrade;
+mod started_recovery;
+mod suspend;
+
+pub(super) use restore_source::RestoreSnapshotChoice;
+
+#[derive(Clone)]
+pub(super) struct K8sStore {
+    pool: Db,
+    namespace: String,
+    /// Off, pod tracking never writes the sandbox's record.
+    attribution: pplx_space_substrate::ActivationClientAttribution,
+    /// Off, user restores write no dispatch fence and claims take none over.
+    restore_dispatch_fence: super::RestoreDispatchFence,
+}
+
+/// Where a sandbox's pod landed. Groups the identity columns
+/// [`K8sStore::persist_pod_node_placement_after_pod_exists`] writes so adding
+/// the retry disposition keeps its signature under clippy's
+/// `too_many_arguments` ceiling, as `PodProxyWaitTarget` does for the
+/// proxy-reachability wait.
+pub(super) struct PodNodePlacement<'a> {
+    pub sandbox_id: SandboxId,
+    pub node_name: &'a str,
+    pub node_uid: &'a str,
+    pub node_id: NodeId,
+    pub role: NodeRole,
+    pub address: Option<&'a str>,
+    /// The EC2 instance the Node's `providerID` names. `None` keeps the
+    /// recorded instance while the Node's UID is unchanged; on a UID change
+    /// it clears it, since a new Node may be another machine.
+    pub instance_id: Option<&'a Ec2InstanceId>,
+}
+
+/// What a caller's retry of the *whole operation* would do, for statements that
+/// run after its pod already exists.
+///
+/// Only the calling operation knows this, which is why it is a parameter rather
+/// than a property of the statement: the same `UPDATE` is safe to report
+/// retryable on a wake and unsafe on a create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlacementRetryDisposition {
+    /// The operation mints a fresh `SandboxId` on retry and carries no
+    /// idempotency key (`create`), so a retryable answer once the pod is live
+    /// buys a second sandbox under an id the caller never learns.
+    RetryDuplicatesExecution,
+    /// The operation names an existing sandbox (`start`, `wake`, `access`), so
+    /// a retry re-drives that same row and converges. Contention here stays a
+    /// retryable 503.
+    RetryConverges,
+}
+
+/// The retryable 503 a user `start` or wake gets while a stopped evacuation
+/// owns the sandbox, before or during its re-placement. Unphased: no
+/// readiness wait ran.
+pub(super) fn stopped_evacuation_pending() -> SubstrateError {
+    SubstrateError::Timeout {
+        message: "cannot restart stopped sandbox while it is being migrated off a draining \
+                  node; its disk is durable and re-placement is pending"
+            .to_string(),
+        phase: None,
+    }
+}
+
+/// The restore source for a stopped sandbox: the node name a pod would be
+/// pinned to, and whether a stopped evacuation is why the row has no placement.
+///
+/// Defaults to "no node, not evacuating" so a vanished row gives the safe answer
+/// on both counts: nothing to bind a pod to, and no refusal for a sandbox that
+/// no longer exists.
+#[derive(Debug, Clone, Default)]
+pub(super) struct UnplacedRestoreSource {
+    pub(super) node_name: Option<String>,
+    pub(super) stopped_evacuation_unplaced: bool,
+}
+
+/// Where an evacuated `stopped` sandbox is re-placed from: the exact storage
+/// URI of its durable disk artifact and the artifact id that URI holds.
+///
+/// sandbox-manager needs both for a `WAKE_TARGET_STATE_STOPPED` wake. The URI
+/// says what to stage; the id is what the node compares its local row against,
+/// so a `stopped` row left over from an earlier life on that node is refused
+/// instead of being reported as this placement. They come from one row of one
+/// statement so they can't describe different artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoppedEvacuationRestoreSource {
+    pub(super) storage_uri: String,
+    pub(super) local_artifact_id: LocalArtifactId,
+}
+
+struct CommittedSuspendArtifactRow {
+    execution_state: ActiveExecutionState,
+    artifact_id: Option<LocalArtifactId>,
+    artifact_kind: Option<ArtifactKind>,
+    artifact_origin: Option<ArtifactOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SuspendExecutionClaim {
+    Claimed,
+    Existing,
+    Completed(PublishedLocalArtifact),
+}
+
+impl SuspendExecutionClaim {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Existing => "existing",
+            Self::Completed(_) => "completed",
+        }
+    }
+}
+
+impl std::fmt::Display for SuspendExecutionClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Why generation-scoped pod-tracking cleanup is running. Only a
+/// missing/terminal-pod *observation* defers to a suspend, the sandbox's own
+/// or its node's v2 drain's (`K8sStore::suspend_or_v2_drain_owns_pod_teardown`):
+/// explicit teardown and activation-attempt cleanup delete the pod
+/// themselves and have no suspend finalizer behind them, so they must
+/// always retire tracking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PodTrackingCleanupCause {
+    ExplicitTeardown,
+    MissingPodObservation,
+}
+
+/// Who owns the teardown of a missing or terminal pod, so that its tracking
+/// cleanup leaves the execution active and the row placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PodTeardownOwner {
+    /// The sandbox's own suspend: the row reads `suspending`.
+    Suspend,
+    /// The drain of the node a `started` or `paused` row is active on, which
+    /// may be suspending the sandbox there.
+    NodeDrain(NodeId),
+}
+
+/// What a generation-scoped pod-tracking cleanup did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PodTrackingCleanup {
+    /// It retired the execution and cleared the row's pod tracking.
+    Retired,
+    /// The row is absent, or no active execution at the generation was left
+    /// to retire.
+    Unmatched,
+    /// The active execution changed after the caller's missing-pod observation,
+    /// so retirement was refused.
+    ExecutionChanged,
+    /// It left the execution active and the row placed for the pod's
+    /// teardown owner.
+    Deferred(PodTeardownOwner),
+}
+
+impl PodTrackingCleanup {
+    /// Whether it retired the execution.
+    pub(super) fn retired(self) -> bool {
+        self == Self::Retired
+    }
+}
+
+/// Whether a pod-tracking teardown bumps `sandboxes.placement_changed_at`.
+///
+/// Delete-shaped teardowns (`delete_execution`, failed/cancelled create
+/// cleanup) [`Bump`](Self::Bump) it — placement genuinely ended and there is
+/// nothing to keep recoverable. The recoverability-preserving retire path
+/// (`retire_execution`, used by the failure reconcilers) [`Preserve`](Self::Preserve)s
+/// it: a row with no `current_local_artifact_id` falls into the legacy branch
+/// of `fresh_ready_snapshot_exists`, which gates a `state='ready'` snapshot on
+/// `sn.timestamp >= placement_changed_at`. Bumping the column to `NOW()` while
+/// retiring would push it past the snapshot's (older) creation timestamp and
+/// flip an already-selectable ready snapshot to "stale" — making a recoverable
+/// sandbox unrecoverable even though the snapshot rows are untouched. Mirrors
+/// the same preservation in `suspended_execution_reaper::retire_stale_execution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlacementClock {
+    Bump,
+    Preserve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartedSuspendRecoveryOperation {
+    PodTrackingCleanup,
+    TerminalPodCleanup,
+    StalePodReplacementCleanup,
+    StartedRecoveryFailure,
+}
+
+impl StartedSuspendRecoveryOperation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PodTrackingCleanup => "pod_tracking_cleanup",
+            Self::TerminalPodCleanup => "terminal_pod_cleanup",
+            Self::StalePodReplacementCleanup => "stale_pod_replacement_cleanup",
+            Self::StartedRecoveryFailure => "started_recovery_failure",
+        }
+    }
+}
+
+impl std::fmt::Display for StartedSuspendRecoveryOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state a readiness observer asserts for a Kubernetes node.
+///
+/// The readiness-derived writers only ever assert these two states:
+/// `kube_node_sync` from Kubernetes Node readiness and the admin inventory
+/// listing from node-api pod readiness. The other `nodes.state` values
+/// (`draining`, `terminating`, …) are owned by the drain reconciler and
+/// demotion through their own writes, never through the role upsert — so this
+/// closed set keeps the upsert path from re-encoding the string vocabulary at
+/// every call site and makes invalid states unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeLifecycleState {
+    Ready,
+    Registered,
+}
+
+impl NodeLifecycleState {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            NodeLifecycleState::Ready => "ready",
+            NodeLifecycleState::Registered => "registered",
+        }
+    }
+
+    /// Map a readiness signal to the lifecycle state it asserts.
+    pub(super) fn from_ready(ready: bool) -> Self {
+        if ready {
+            NodeLifecycleState::Ready
+        } else {
+            NodeLifecycleState::Registered
+        }
+    }
+}
+
+impl std::fmt::Display for NodeLifecycleState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("unknown node lifecycle state: {0:?}")]
+pub(super) struct ParseNodeLifecycleStateError(String);
+
+impl std::str::FromStr for NodeLifecycleState {
+    type Err = ParseNodeLifecycleStateError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ready" => Ok(NodeLifecycleState::Ready),
+            "registered" => Ok(NodeLifecycleState::Registered),
+            other => Err(ParseNodeLifecycleStateError(other.to_string())),
+        }
+    }
+}
+
+/// Which caller owns the node lifecycle `state` column on a role upsert.
+///
+/// The lifecycle owner (`kube_node_sync`, which derives state from Kubernetes
+/// Node readiness) uses `Manage`: it writes `state` on both insert and
+/// conflict-update. Every other writer — pod placement, and the admin
+/// inventory listing (which derives state from node-api *pod* readiness) —
+/// uses `InsertOnly`: it supplies the initial state only when inserting a
+/// brand-new row and must never overwrite an existing node's state, or it
+/// races the sync loop and oscillates live `ready` nodes back to `registered`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NodeStateWrite {
+    /// Write `state` on both insert and conflict-update (lifecycle owner).
+    Manage(NodeLifecycleState),
+    /// Write `state` only when inserting a new row; preserve it on conflict.
+    InsertOnly(NodeLifecycleState),
+}
+
+pub(super) struct K8sNodeRoleUpsert<'a> {
+    pub node_name: &'a str,
+    pub node_uid: &'a str,
+    pub node_id: NodeId,
+    pub role: NodeRole,
+    pub address: Option<&'a str>,
+    pub state: NodeStateWrite,
+    pub instance_id: Option<&'a Ec2InstanceId>,
+}
+
+pub(super) struct ActiveExecutionStatusRow {
+    pub(super) generation: i64,
+    pub(super) pod_name: String,
+    pub(super) pod_uid: Option<PodUid>,
+    pub(super) pod_ip: Option<String>,
+    pub(super) k8s_node_name: Option<String>,
+    pub(super) current_node_id: Option<NodeId>,
+    pub(super) state: ActiveExecutionState,
+    pub(super) lifecycle: String,
+    pub(super) create_age_expired: bool,
+    pub(super) activation_attempt_id: Option<SandboxActivationAttemptId>,
+    pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
+    /// The sandbox's record of whose activation created its runtime.
+    pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
+}
+
+impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
+    for ActiveExecutionStatusRow
+{
+    type Error = RowDecodeError;
+
+    /// Parses `state`, failing with [`RowDecodeError::Column`] for the
+    /// `state` column.
+    fn try_from(
+        status: pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus,
+    ) -> Result<Self, Self::Error> {
+        let state = ActiveExecutionState::try_from(status.state).map_err(|error| {
+            RowDecodeError::Column {
+                column: "state",
+                source: Box::new(error),
+            }
+        })?;
+        Ok(Self {
+            generation: status.generation,
+            pod_name: status.pod_name,
+            pod_uid: status.pod_uid,
+            pod_ip: status.pod_ip,
+            k8s_node_name: status.k8s_node_name,
+            current_node_id: status.current_node_id,
+            state,
+            lifecycle: status.lifecycle,
+            create_age_expired: status.create_age_expired,
+            activation_attempt_id: status.activation_attempt_id,
+            route_activation_id: status.route_activation_id,
+            activating_client_id: status.activating_client_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivationFenceOwnership {
+    Owned(SandboxActivationAttemptId),
+    Joined(SandboxActivationAttemptId),
+    Completed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivationRoutePublication {
+    PreserveExisting,
+    InitializeFirst,
+    AdoptLegacyResident,
+}
+
+pub(super) struct ReconciledActivationFence {
+    pub(super) execution: ActiveExecutionStatusRow,
+    ownership: ActivationFenceOwnership,
+}
+
+impl ReconciledActivationFence {
+    pub(super) const fn ownership(&self) -> ActivationFenceOwnership {
+        self.ownership
+    }
+
+    pub(super) const fn owned_attempt_id(&self) -> Option<SandboxActivationAttemptId> {
+        match self.ownership {
+            ActivationFenceOwnership::Owned(id) => Some(id),
+            ActivationFenceOwnership::Joined(_) | ActivationFenceOwnership::Completed => None,
+        }
+    }
+
+    /// The attempt this wake ran under, whether it took it or joined one still
+    /// inside its lease; `None` when the execution had already completed.
+    pub(super) const fn driving_attempt_id(&self) -> Option<SandboxActivationAttemptId> {
+        match self.ownership {
+            ActivationFenceOwnership::Owned(id) | ActivationFenceOwnership::Joined(id) => Some(id),
+            ActivationFenceOwnership::Completed => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SandboxExecutionRow {
+    pub(super) generation: i64,
+    pub(super) pod_name: String,
+    pub(super) pod_materialized: bool,
+    pub(super) state: ActiveExecutionState,
+    pub(super) create_age_expired: bool,
+    pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
+}
+
+/// Parses `state`, failing with a `state` column-decode error, so a stored
+/// state this crate does not know fails the store read as an undecodable
+/// column does.
+impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
+    for SandboxExecutionRow
+{
+    type Error = RowDecodeError;
+
+    fn try_from(
+        record: pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord,
+    ) -> Result<Self, Self::Error> {
+        let pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord {
+            generation,
+            pod_name,
+            pod_materialized,
+            state,
+            create_age_expired,
+            activation_attempt_id,
+            route_activation_id,
+        } = record;
+        let state =
+            ActiveExecutionState::try_from(state).map_err(|error| RowDecodeError::Column {
+                column: "state",
+                source: Box::new(error),
+            })?;
+        Ok(Self {
+            generation,
+            pod_name,
+            pod_materialized,
+            state,
+            create_age_expired,
+            activation_attempt_id,
+            route_activation_id,
+        })
+    }
+}
+
+impl SandboxExecutionRow {
+    pub(super) fn bootstrap_route_activation_id(&self) -> Option<SandboxActivationAttemptId> {
+        // Published route wins; the operation is a fallback only for legacy rows.
+        self.route_activation_id.or(self.activation_attempt_id)
+    }
+}
+
+pub(super) fn classify_activation_route_publication(
+    row: &SandboxExecutionRow,
+    created: bool,
+) -> Result<ActivationRoutePublication, SubstrateError> {
+    if row.route_activation_id.is_some() {
+        return Ok(ActivationRoutePublication::PreserveExisting);
+    }
+    if !row.pod_materialized
+        && (created
+            || matches!(
+                row.state,
+                ActiveExecutionState::Creating | ActiveExecutionState::Recovering
+            ))
+    {
+        return Ok(ActivationRoutePublication::InitializeFirst);
+    }
+    if row.pod_materialized {
+        return Ok(ActivationRoutePublication::AdoptLegacyResident);
+    }
+    // Neither proof of a resident nor authority to materialize a new route.
+    // The Started access-recovery owner must first claim Recovering; do not
+    // send a pod-less row to the resident adoption UPDATE's pod-UID guard.
+    // Centralize this counter here so both allocation entry points emit once.
+    crate::metrics::sandbox::api::route_identity_decision(
+        RouteIdentityDecisionReason::RotationRequiredUnclassified,
+    );
+    Err(SubstrateError::Unavailable {
+        message: format!(
+            "route-less unmaterialized execution in {} requires a lifecycle recovery claim before route initialization",
+            row.state,
+        ),
+    })
+}
+
+fn normalize_pod_uid(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+#[derive(Debug)]
+pub(super) struct SandboxExecutionClaim {
+    pub(super) row: SandboxExecutionRow,
+    pub(super) created: bool,
+    route_publication: Option<ActivationRoutePublication>,
+}
+
+fn record_route_identity_decision(claim: &SandboxExecutionClaim, replaced: bool) {
+    let reason = if replaced && claim.route_publication.is_some() {
+        Some(RouteIdentityDecisionReason::ExecutionReplaced)
+    } else {
+        match claim.route_publication {
+            Some(ActivationRoutePublication::InitializeFirst) => {
+                Some(RouteIdentityDecisionReason::FirstIdentityInitialized)
+            }
+            Some(ActivationRoutePublication::AdoptLegacyResident) => {
+                Some(RouteIdentityDecisionReason::ExistingExecutionTransition)
+            }
+            Some(ActivationRoutePublication::PreserveExisting) | None => None,
+        }
+    };
+    if let Some(reason) = reason {
+        crate::metrics::sandbox::api::route_identity_decision(reason);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StartedRecoveryRestoreSource {
+    Local { source_node_name: String },
+    Remote { storage_uri: ExactStorageUri },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StartedRecoveryRestoreContext {
+    Ready(StartedRecoveryRestoreSource),
+    Pending,
+    Unavailable,
+}
+
+#[derive(Debug)]
+pub(super) enum StartedRecoveryReplacement {
+    Replaced {
+        claim: Box<SandboxExecutionClaim>,
+        source: StartedRecoveryRestoreSource,
+    },
+    Pending,
+    Unavailable,
+    OwnershipLost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartedRecoveryClaim {
+    CreatedExecution {
+        generation: i64,
+    },
+    ExistingExecution {
+        generation: i64,
+    },
+    InFlight {
+        generation: i64,
+        lease_remaining: Duration,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartedRecoveryCompletion {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActiveExecutionState {
+    Creating,
+    Created,
+    Recovering,
+    RecoveryFailed,
+    Running,
+    Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailedRecoveryPodAbsenceOutcome {
+    NotMatched,
+    ClaimPreserved,
+    ConvergedSuspended,
+}
+
+impl ActiveExecutionState {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Created => "created",
+            Self::Recovering => "recovering",
+            Self::RecoveryFailed => "recovery_failed",
+            Self::Running => "running",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+impl std::fmt::Display for ActiveExecutionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A store record's value this crate could not parse. Its text follows the
+/// driver's decode errors, `error occurred while decoding column {column}: …`
+/// and `error occurred while decoding: …`, so a malformed stored value is
+/// reported in the same form whether this crate or the driver rejects it.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum RowDecodeError {
+    /// The value of the named column.
+    #[error("error occurred while decoding column {column}: {source}")]
+    Column {
+        column: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// A value whose column the error does not name.
+    #[error("error occurred while decoding: {0}")]
+    Value(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl RowDecodeError {
+    /// The [`SubstrateError::Failed`] a read reports, its message prefixed
+    /// with `what` as [`DbContext::db_context`] prefixes a database error's.
+    /// A value that does not parse is not a lost race, so this is never
+    /// [`SubstrateError::LockContention`].
+    pub(super) fn failed(self, what: &str) -> SubstrateError {
+        SubstrateError::Failed {
+            message: format!("{what}: {self}"),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("unknown active execution state: {0}")]
+pub(super) struct ParseActiveExecutionStateError(String);
+
+impl std::str::FromStr for ActiveExecutionState {
+    type Err = ParseActiveExecutionStateError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "creating" => Ok(Self::Creating),
+            "created" => Ok(Self::Created),
+            "recovering" => Ok(Self::Recovering),
+            "recovery_failed" => Ok(Self::RecoveryFailed),
+            "running" => Ok(Self::Running),
+            "suspended" => Ok(Self::Suspended),
+            other => Err(ParseActiveExecutionStateError(other.to_string())),
+        }
+    }
+}
+
+impl TryFrom<pplx_space_sandbox_store::suspend_reads::CommittedSuspendMarker>
+    for CommittedSuspendArtifactRow
+{
+    type Error = RowDecodeError;
+
+    fn try_from(
+        marker: pplx_space_sandbox_store::suspend_reads::CommittedSuspendMarker,
+    ) -> Result<Self, Self::Error> {
+        let execution_state = marker
+            .execution_state
+            .try_into()
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
+        let artifact_id = marker.artifact_id.map(LocalArtifactId::from_uuid);
+        let artifact_kind = marker
+            .artifact_kind
+            .map(ArtifactKind::try_from)
+            .transpose()
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
+        let artifact_origin = marker
+            .artifact_origin
+            .map(ArtifactOrigin::try_from)
+            .transpose()
+            .map_err(|error| RowDecodeError::Value(Box::new(error)))?;
+        Ok(Self {
+            execution_state,
+            artifact_id,
+            artifact_kind,
+            artifact_origin,
+        })
+    }
+}
+
+impl TryFrom<String> for ActiveExecutionState {
+    type Error = ParseActiveExecutionStateError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl StartedRecoveryCompletion {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "running",
+            Self::Failed => "recovery_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for StartedRecoveryCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StartedRecoveryObservation {
+    Pending,
+    Succeeded {
+        generation: i64,
+        pod_name: String,
+        pod_ip: String,
+    },
+    Failed,
+}
+
+/// What a caller that lost the user restore-lease CAS observes while it
+/// waits for the lease owner's outcome, instead of surfacing every collision
+/// to clients as an immediate error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UserRestoreObservation {
+    /// The owner finished: the row is `started` and the active execution is
+    /// routable. Followers can bind to it directly.
+    Routable {
+        generation: i64,
+        pod_name: String,
+        pod_ip: String,
+    },
+    /// A restore owner still holds the lease (or is mid-completion); keep
+    /// polling.
+    InFlight { lease_remaining: Duration },
+    /// No live lease guards the row; the caller may retry its own claim and
+    /// let the claim CAS adjudicate the current lifecycle.
+    Claimable,
+    /// The row reached `started` without a routable execution and no lease
+    /// is live — the started-without-restore-context shape. Neither joining
+    /// nor claiming can converge it; callers must not drive a fresh pod.
+    StartedUnroutable,
+}
+
+pub(super) struct PreparedWakeSandbox {
+    pub(super) sandbox: Sandbox,
+    pub(super) restore_started: bool,
+    pub(super) restore_claim: Option<RestoreClaim>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RestoreClaim {
+    FreshFromSuspended {
+        restore_lease_token: Option<Uuid>,
+    },
+    /// An evacuation claim that took a released `stopped` row (marker
+    /// `'stopped'`, no `active_node_id`) to `restoring`. Evacuation-only, so
+    /// it never carries a lease token.
+    ///
+    /// Its own variant because a clean failure must not roll it back:
+    /// `restore_failure_should_revert_to_suspended` matches only
+    /// `FreshFromSuspended`, so this one stays `restoring`. Reverting to
+    /// `'suspended'` would invent a snapshot the sandbox never had, and
+    /// reverting to `'stopped'` would leave the lifecycle set that
+    /// `sandboxes_clear_evacuation_restore_target` exempts, clearing the
+    /// marker and the restore backoff with it, and the sandbox would sit on no
+    /// node outside the evacuation claim's window. Left `restoring` with the
+    /// marker, it stays inside that window, and the claim's next call takes it
+    /// as `RedroveRestoring`; the drain's restore sweep lists such a row
+    /// (the stopped arm of `pplx_space_sandbox_store::evacuation_restores::pending` admits
+    /// `restoring`). Its restore plan resolves the disk artifact for that
+    /// `restoring` row through `selected_stopped_evacuation_restore_source`,
+    /// since `selected_stopped_restore_storage_uri` serves only `lifecycle =
+    /// 'stopped'`.
+    FreshFromStopped,
+    RedroveRestoring {
+        restore_lease_token: Option<Uuid>,
+    },
+}
+
+impl RestoreClaim {
+    pub(super) fn restore_lease_token(self) -> Option<Uuid> {
+        match self {
+            Self::FreshFromSuspended {
+                restore_lease_token,
+            }
+            | Self::RedroveRestoring {
+                restore_lease_token,
+            } => restore_lease_token,
+            Self::FreshFromStopped => None,
+        }
+    }
+}
+
+/// What [`K8sStore::revert_restore_claim_to_suspended`] did with a failed
+/// fresh restore claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RestoreClaimRevert {
+    /// The row reverted to `suspended` and the execution the claim created
+    /// was retired as `replaced`, so its pod, `pod_name`, is unadoptable.
+    ExecutionRetired { pod_name: String },
+    /// The row reverted to `suspended` with no active execution left.
+    LifecycleOnly,
+    /// The row reverted to `suspended` with an execution still active,
+    /// leaving a same-generation pod on a `suspended` row: either the claim's
+    /// own execution, because restore selection isn't proven to choose a
+    /// durable pre-restore source, or one the claim reused rather than
+    /// created, whose pod may hold state of its own.
+    ExecutionLeftActive,
+    /// The row is no longer this claim's `restoring` row; nothing changed.
+    NotReverted,
+}
+
+impl RestoreClaimRevert {
+    pub(super) const fn metric_outcome(&self) -> crate::metrics::sandbox::restore::RevertOutcome {
+        use crate::metrics::sandbox::restore::RevertOutcome;
+        match self {
+            Self::ExecutionRetired { .. } => RevertOutcome::ExecutionRetired,
+            Self::LifecycleOnly => RevertOutcome::LifecycleOnly,
+            Self::ExecutionLeftActive => RevertOutcome::ExecutionLeftActive,
+            Self::NotReverted => RevertOutcome::NotReverted,
+        }
+    }
+}
+
+fn recovery_lease_ttl_secs() -> i64 {
+    i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
+        .expect("node RPC timeout seconds fit i64")
+}
+
+fn emit_started_suspend_recovery_event(
+    sandbox_id: SandboxId,
+    operation: StartedSuspendRecoveryOperation,
+) {
+    SandboxEvent::new(
+        sandbox_id,
+        SandboxEventType::LifecycleRevertedToSuspended,
+        SandboxEventSource::Substrate,
+    )
+    .emit_with(
+        SandboxEventDetails::default()
+            .operation(operation.as_str())
+            .reason("recoverable_suspend_snapshot")
+            .trigger(SandboxEventTrigger::System)
+            .with_from_state("started")
+            .with_to_state("suspended")
+            .target_state("suspended"),
+    );
+}
+
+impl K8sStore {
+    pub(super) fn new(
+        pool: impl Into<Db>,
+        namespace: String,
+        attribution: pplx_space_substrate::ActivationClientAttribution,
+    ) -> Self {
+        Self {
+            pool: pool.into(),
+            namespace,
+            attribution,
+            restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
+        }
+    }
+
+    pub(super) fn with_restore_dispatch_fence(
+        mut self,
+        restore_dispatch_fence: super::RestoreDispatchFence,
+    ) -> Self {
+        self.restore_dispatch_fence = restore_dispatch_fence;
+        self
+    }
+
+    pub(super) fn restore_dispatch_fence(&self) -> super::RestoreDispatchFence {
+        self.restore_dispatch_fence
+    }
+
+    pub(super) fn pool(&self) -> &Db {
+        &self.pool
+    }
+
+    pub(super) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(super) async fn template_network_policy(
+        &self,
+        template: &str,
+    ) -> Result<Option<NetworkPolicyV1>, SubstrateError> {
+        pplx_space_template_store::templates::network_policy(&self.pool, template)
+            .await
+            .db_context("failed to load template network policy")
+    }
+
+    pub(super) fn sandbox_owner_for_user(&self, user_id: UserId) -> SandboxOwner {
+        SandboxOwner::platform_user(user_id)
+    }
+}
+
+#[cfg(test)]
+mod k8s_store_postgres_tests;
