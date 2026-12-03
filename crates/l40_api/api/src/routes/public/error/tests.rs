@@ -20,8 +20,10 @@ async fn renders_retryable(error: PublicApiError) -> bool {
 /// Under a role-level `lock_timeout` that wait aborts with `55P03`, and every
 /// database error on this surface used to become a 500 — telling an ECW client
 /// the request is broken when in fact the identical retry succeeds and lands on
-/// the committed idempotency record. Covers all three conversions, because each
-/// is reachable from a different handler.
+/// the committed idempotency record. Covers all four conversions, because each
+/// is reachable from a different handler. The admission error goes through the
+/// operation engine's private copy of [`database_error`], so it must map
+/// exactly as api's own does.
 #[tokio::test(flavor = "current_thread")]
 async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
 -> pplx_space_test_env::TestResult {
@@ -41,11 +43,15 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
         let via_session = PublicApiError::from(
             crate::public_sessions::PublicSessionStoreError::Sql(raised().await.into()),
         );
+        let via_admission = PublicApiError::from(
+            crate::public_operations::ResponseAdmissionError::Sql(raised().await.into()),
+        );
 
         for (label, error) in [
             ("DbError", direct),
             ("PublicOperationStoreError", via_operation),
             ("PublicSessionStoreError", via_session),
+            ("ResponseAdmissionError", via_admission),
         ] {
             let (status, origin, kind) = error.classification();
             assert_eq!(
@@ -64,7 +70,7 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
         }
     }
 
-    // A real conflict still reads as a real failure on all three paths.
+    // A real conflict still reads as a real failure on all four paths.
     for error in [
         database_error(pplx_space_postgres_pool::DbError::from(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
@@ -75,6 +81,11 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
                 .into(),
         )),
         PublicApiError::from(crate::public_sessions::PublicSessionStoreError::Sql(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
+        )),
+        PublicApiError::from(crate::public_operations::ResponseAdmissionError::Sql(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
                 .await
                 .into(),

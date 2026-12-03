@@ -147,7 +147,10 @@ impl PublicOperationExecutor for HeldWork {
 async fn claim_with(
     store: &PublicOperationStore,
     limits: ClaimLimits,
-) -> Result<Vec<OperationId>, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    Vec<OperationId>,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     let claim = store
         .claim_operations(ClaimPublicOperations {
             limits,
@@ -168,7 +171,10 @@ async fn queue_all(
     store: &PublicOperationStore,
     org_id: OrgId,
     operations: &[(OperationKind, &str)],
-) -> Result<Vec<OperationId>, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    Vec<OperationId>,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     let mut queued = Vec::new();
     for (kind, target_id) in operations {
         queued.push(
@@ -942,21 +948,23 @@ async fn work_run_as_it_was_created_holds_no_slot_under_the_limit() -> TestResul
     // Two creates the API claimed as it created them and runs itself.
     for target_id in ["sbx_inline_create_0", "sbx_inline_create_1"] {
         let created = store
-            .create_claimed_operation(pplx_space_api::public_operations::CreatePublicOperation {
-                org_id: busy_org,
-                actor_user_id: None,
-                api_product: ApiProduct::Native,
-                kind: OperationKind::CreateSandbox,
-                target_type: Some(OperationTargetType::Sandbox),
-                target_id: Some(target_id),
-                payload_json: serde_json::json!({}),
-                idempotency: None,
-                traceparent: None,
-            })
+            .create_claimed_operation(
+                pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
+                    org_id: busy_org,
+                    actor_user_id: None,
+                    api_product: ApiProduct::Native,
+                    kind: OperationKind::CreateSandbox,
+                    target_type: Some(OperationTargetType::Sandbox),
+                    target_id: Some(target_id),
+                    payload_json: serde_json::json!({}),
+                    idempotency: None,
+                    traceparent: None,
+                },
+            )
             .await?;
         assert!(matches!(
             created,
-            pplx_space_api::public_operations::CreateClaimedPublicOperationResult::Claimed { .. }
+            pplx_space_public_operation_engine::public_operations::CreateClaimedPublicOperationResult::Claimed { .. }
         ));
     }
     let pause = queue_all(
@@ -1120,8 +1128,10 @@ async fn an_organization_alone_leaves_its_headroom_of_the_free_slots() -> TestRe
 async fn claim_reporting(
     store: &PublicOperationStore,
     limits: ClaimLimits,
-) -> Result<(Vec<OperationId>, bool), pplx_space_api::public_operations::PublicOperationStoreError>
-{
+) -> Result<
+    (Vec<OperationId>, bool),
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     let claim = store
         .claim_operations(ClaimPublicOperations {
             limits,

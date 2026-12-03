@@ -1,7 +1,9 @@
 use std::time::Duration;
 
-use pplx_space_api::public_operations::{ApiProduct, BacklogState, PublicOperationBacklogGroup};
 use pplx_space_public_api::OperationKind;
+use pplx_space_public_operation_engine::public_operations::{
+    ApiProduct, BacklogState, PublicOperationBacklogGroup,
+};
 
 use super::census;
 use crate::metrics::operations::Backlog;

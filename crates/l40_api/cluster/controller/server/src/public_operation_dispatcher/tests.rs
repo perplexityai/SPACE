@@ -2,7 +2,6 @@ use pplx_space_accounts::OrgId;
 use pplx_space_accounts::UserId;
 
 use super::*;
-use pplx_space_api::public_operations::{ApiProduct, CompleteClaimedPublicOperation};
 use pplx_space_api::public_sandbox_operations::CreateSandboxOperationPayload;
 use pplx_space_api_route::{
     ed25519::SPACE_API_ROUTE_ED25519_ISSUER_ENV,
@@ -12,6 +11,9 @@ use pplx_space_api_route::{
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
     OperationId, OperationTargetType, PublicOperationEventType, PublicSandboxId, SandboxResources,
+};
+use pplx_space_public_operation_engine::public_operations::{
+    ApiProduct, CompleteClaimedPublicOperation,
 };
 use pplx_space_public_operation_store::operations::PublicOperationRow;
 use pplx_space_public_operation_test_fixtures::{DbTime, aged};
@@ -207,10 +209,10 @@ async fn tick_fails_operation_after_retry_budget() -> TestResult {
     let org_id = seed_org(&db.pool).await?;
     let store = PublicOperationStore::new(db.pool.clone());
     let operation_id = match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: None,
-            api_product: pplx_space_api::public_operations::ApiProduct::Native,
+            api_product: pplx_space_public_operation_engine::public_operations::ApiProduct::Native,
             kind: OperationKind::WakeSandbox,
             target_type: Some(pplx_space_public_api::OperationTargetType::Sandbox),
             target_id: Some("sbx_retry_budget"),
@@ -220,7 +222,7 @@ async fn tick_fails_operation_after_retry_budget() -> TestResult {
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => id,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => id,
         other => panic!("expected created operation, got {other:?}"),
     };
     let config = single_claim_config();
@@ -255,10 +257,10 @@ async fn tick_does_not_exhaust_backpressure_retries() -> TestResult {
     let org_id = seed_org(&db.pool).await?;
     let store = PublicOperationStore::new(db.pool.clone());
     let operation_id = match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: None,
-            api_product: pplx_space_api::public_operations::ApiProduct::Native,
+            api_product: pplx_space_public_operation_engine::public_operations::ApiProduct::Native,
             kind: OperationKind::WakeSandbox,
             target_type: Some(pplx_space_public_api::OperationTargetType::Sandbox),
             target_id: Some("sbx_backpressure"),
@@ -268,7 +270,7 @@ async fn tick_does_not_exhaust_backpressure_retries() -> TestResult {
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => id,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => id,
         other => panic!("expected created operation, got {other:?}"),
     };
     // Retry budget of 1 would fail a normal retry, but a backpressure
@@ -422,7 +424,7 @@ async fn requeued_operation_waits_behind_work_queued_before_its_retry() -> TestR
             carried_error: None,
         })
         .await?
-        != pplx_space_api::public_operations::ReleasedClaim::Requeued
+        != pplx_space_public_operation_engine::public_operations::ReleasedClaim::Requeued
     {
         return Err("the claim was not requeued".into());
     }
@@ -699,10 +701,10 @@ async fn tick_does_not_exhaust_workflow_progress_requeues() -> TestResult {
     let org_id = seed_org(&db.pool).await?;
     let store = PublicOperationStore::new(db.pool.clone());
     let operation_id = match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: None,
-            api_product: pplx_space_api::public_operations::ApiProduct::Native,
+            api_product: pplx_space_public_operation_engine::public_operations::ApiProduct::Native,
             kind: OperationKind::ForkSandbox,
             target_type: Some(pplx_space_public_api::OperationTargetType::Sandbox),
             target_id: Some("sbx_fork_progress"),
@@ -712,7 +714,7 @@ async fn tick_does_not_exhaust_workflow_progress_requeues() -> TestResult {
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => id,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => id,
         other => panic!("expected created operation, got {other:?}"),
     };
     let config = single_claim_config();
@@ -870,7 +872,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
         id: OperationId::new(),
         org_id: OrgId::from_uuid(org_id),
         actor_user_id: Some(UserId::from_uuid(user_id)),
-        api_product: pplx_space_api::public_operations::ApiProduct::Native,
+        api_product: pplx_space_public_operation_engine::public_operations::ApiProduct::Native,
         kind: OperationKind::CreateSandbox,
         target_type: Some(OperationTargetType::Sandbox),
         target_id: Some(sandbox_id.to_string()),
@@ -1190,9 +1192,12 @@ async fn create_queued_operation(
     api_product: ApiProduct,
     kind: OperationKind,
     target_id: &str,
-) -> Result<OperationId, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    OperationId,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id,
             actor_user_id: None,
             api_product,
@@ -1205,7 +1210,7 @@ async fn create_queued_operation(
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => Ok(id),
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => Ok(id),
         other => panic!("expected created operation, got {other:?}"),
     }
 }
@@ -1225,19 +1230,21 @@ async fn create_backed_off_operation(
     started: bool,
 ) -> Result<OperationId, Box<dyn std::error::Error + Send + Sync>> {
     let created = store
-        .create_claimed_operation(pplx_space_api::public_operations::CreatePublicOperation {
-            org_id,
-            actor_user_id: None,
-            api_product,
-            kind,
-            target_type: Some(OperationTargetType::Sandbox),
-            target_id: Some(target_id),
-            payload_json: serde_json::json!({}),
-            idempotency: None,
-            traceparent: None,
-        })
+        .create_claimed_operation(
+            pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product,
+                kind,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(target_id),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            },
+        )
         .await?;
-    let pplx_space_api::public_operations::CreateClaimedPublicOperationResult::Claimed {
+    let pplx_space_public_operation_engine::public_operations::CreateClaimedPublicOperationResult::Claimed {
         claim_token,
         operation,
     } = created
@@ -1256,7 +1263,7 @@ async fn create_backed_off_operation(
             carried_error: None,
         })
         .await?
-        != pplx_space_api::public_operations::ReleasedClaim::Requeued
+        != pplx_space_public_operation_engine::public_operations::ReleasedClaim::Requeued
     {
         return Err("the claim was not requeued".into());
     }

@@ -7,7 +7,8 @@
 //! rows during a deploy or rollback.
 //! V2 is the envelope this release decodes for a fork with an explicit
 //! storage class. No release writes it yet: only tests set a class
-//! (`ForkRequest::with_disk_storage_class` is `#[cfg(test)]`), so
+//! (`ForkRequest::with_disk_storage_class` is compiled only for tests and for
+//! the `test-support` feature, which only `[dev-dependencies]` enable), so
 //! `fork-v2-phases.json` pins what a later writer must produce, in each
 //! phase a classed fork can reach. The expected values are built field by
 //! field here, not through the payload's own transitions.

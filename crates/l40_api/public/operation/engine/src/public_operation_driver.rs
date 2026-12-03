@@ -220,10 +220,7 @@ pub struct PublicOperationExecutionResult {
 }
 
 impl PublicOperationExecutionResult {
-    pub(crate) fn succeeded(
-        progress_message: impl Into<String>,
-        result: PublicOperationResult,
-    ) -> Self {
+    pub fn succeeded(progress_message: impl Into<String>, result: PublicOperationResult) -> Self {
         Self {
             state: OperationState::Succeeded,
             progress_message: progress_message.into(),
@@ -237,7 +234,7 @@ impl PublicOperationExecutionResult {
         }
     }
 
-    pub(crate) fn failed(
+    pub fn failed(
         progress_message: impl Into<String>,
         code: PublicErrorCode,
         error_json: serde_json::Value,
@@ -253,7 +250,7 @@ impl PublicOperationExecutionResult {
         }
     }
 
-    pub(crate) fn retry(progress_message: impl Into<String>, retry_after: Duration) -> Self {
+    pub fn retry(progress_message: impl Into<String>, retry_after: Duration) -> Self {
         Self {
             state: OperationState::Queued,
             progress_message: progress_message.into(),
@@ -265,10 +262,7 @@ impl PublicOperationExecutionResult {
         }
     }
 
-    pub(crate) fn workflow_progress(
-        progress_message: impl Into<String>,
-        retry_after: Duration,
-    ) -> Self {
+    pub fn workflow_progress(progress_message: impl Into<String>, retry_after: Duration) -> Self {
         Self {
             requeue_reason: PublicOperationRequeueReason::WorkflowProgress,
             ..Self::retry(progress_message, retry_after)
@@ -277,7 +271,7 @@ impl PublicOperationExecutionResult {
 
     /// Mark a `retry` as backpressure so the dispatcher re-queues it without
     /// consuming the transient-error retry budget.
-    pub(crate) fn with_backpressure(mut self) -> Self {
+    pub fn with_backpressure(mut self) -> Self {
         self.requeue_reason = PublicOperationRequeueReason::ActivationBackpressure;
         self
     }

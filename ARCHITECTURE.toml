@@ -452,6 +452,7 @@ pplx-space-accounts-store = [
   "pplx-space-db-migrate",
   "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
 ]
 pplx-space-admin-audit-store = [
   "pplx-space-api",
@@ -541,6 +542,7 @@ pplx-space-postgres-pool = [
   "pplx-space-credmgr",
   "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
   "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
@@ -549,7 +551,11 @@ pplx-space-postgres-pool = [
   "pplx-space-substrate-placement",
   "pplx-space-template-builds",
 ]
-pplx-space-public-operation-store = ["pplx-space-api", "pplx-space-credential-references"]
+pplx-space-public-operation-store = [
+  "pplx-space-api",
+  "pplx-space-credential-references",
+  "pplx-space-public-operation-engine",
+]
 pplx-space-runtime-environment-catalog-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
@@ -599,6 +605,7 @@ pplx-space-sandbox-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
   "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
@@ -624,6 +631,7 @@ pplx-space-snapshot-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
   "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",

@@ -21,23 +21,24 @@ pub mod egress_profiles;
 pub mod external_console;
 pub use pplx_space_federated_identity_resolver as federated_identity;
 pub mod fork_operation_executor;
-mod fork_operation_store;
-pub mod fork_operations;
+use pplx_space_public_operation_engine::fork_operation_store;
+pub use pplx_space_public_operation_engine::fork_operations;
 mod ingress_activation;
-pub mod inline_operations;
+pub use pplx_space_public_operation_engine::inline_operations;
 pub(crate) use pplx_space_sandbox_admission::limiter_liveness;
 pub mod metrics;
 pub mod middleware;
 pub mod models;
 mod native_file_access;
 pub mod native_sandbox_limits;
+pub use pplx_space_public_operation_engine::public_operation_driver;
+pub use pplx_space_public_operation_engine::public_operations;
+
 // Resolving a node-group candidate set produces a `NodeGroupPlacement`, which
 // lives in `pplx-space-sandbox-pod`, an optional dependency that this crate's
 // `kubernetes` feature enables.
 #[cfg(feature = "kubernetes")]
 pub use pplx_space_substrate_placement::node_group_placement;
-pub mod public_operation_driver;
-pub mod public_operations;
 pub mod public_sandbox_memory_operations;
 pub mod public_sandbox_operations;
 mod public_sandbox_projection;

@@ -37,7 +37,7 @@ pub const DEFAULT_FORK_TIMEOUT_SECONDS: u32 = 300;
 pub const DEFAULT_FORK_HARD_DEADLINE_SECONDS: u64 = 240;
 const FORK_RESTORE_ACTIVATION_LEASE_MIN_SECONDS: u64 = 600;
 
-pub(crate) fn fork_restore_activation_lease_seconds(hard_deadline: Duration) -> u32 {
+pub fn fork_restore_activation_lease_seconds(hard_deadline: Duration) -> u32 {
     let lease = Duration::from_secs(FORK_RESTORE_ACTIVATION_LEASE_MIN_SECONDS).max(hard_deadline);
     u32::try_from(lease.as_secs()).unwrap_or(u32::MAX)
 }
@@ -231,7 +231,7 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
 /// cheaper to store and costlier to read. The persisted names are part of
 /// the stored payload and request fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ForkDiskStorageClass {
+pub enum ForkDiskStorageClass {
     #[serde(rename = "HOT")]
     Hot,
     #[serde(rename = "COLD")]
@@ -263,8 +263,8 @@ impl ForkRequest {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_disk_storage_class(mut self, class: ForkDiskStorageClass) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_disk_storage_class(mut self, class: ForkDiskStorageClass) -> Self {
         self.disk_storage_class = Some(class);
         self
     }
@@ -375,7 +375,7 @@ struct ForkCompletedTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ForkWorkflowPhase {
+pub enum ForkWorkflowPhase {
     SourceFreeze,
     ArtifactMaterialization,
     TargetRestore,
@@ -384,7 +384,7 @@ pub(crate) enum ForkWorkflowPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum ForkTargetOutcome {
+pub enum ForkTargetOutcome {
     Succeeded {
         sandbox_id: SandboxId,
         template_id: String,
@@ -414,7 +414,7 @@ pub struct ForkFederatedCreateContext {
     /// native create, the full selection. For a fork, only the names the request
     /// added to the source's selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) egress_profiles: Option<crate::egress_profiles::EgressProfileSelection>,
+    pub egress_profiles: Option<crate::egress_profiles::EgressProfileSelection>,
     issuer: UpstreamIssuer,
     org_id: UpstreamOrgId,
     subject_id: UpstreamSubjectId,
@@ -435,7 +435,7 @@ pub struct ForkFederatedCreateContext {
 }
 
 impl ForkFederatedCreateContext {
-    pub(crate) fn owner(&self) -> pplx_space_federated_identity_resolver::FederatedOwner {
+    pub fn owner(&self) -> pplx_space_federated_identity_resolver::FederatedOwner {
         pplx_space_federated_identity_resolver::FederatedOwner {
             issuer: self.issuer.clone(),
             org_id: self.org_id.clone(),
@@ -443,7 +443,7 @@ impl ForkFederatedCreateContext {
         }
     }
 
-    pub(crate) fn from_request(
+    pub fn from_request(
         owner: &pplx_space_federated_identity_resolver::FederatedOwner,
         service_grant: &pplx_space_federated_identity_resolver::FederatedServiceGrant,
     ) -> Self {
@@ -570,14 +570,14 @@ pub struct ForkTargetConfig {
         default,
         skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty"
     )]
-    pub(crate) egress_profiles: crate::egress_profiles::EgressProfileSelection,
+    pub egress_profiles: crate::egress_profiles::EgressProfileSelection,
     /// Profiles the fork request added beyond the source's selection. Restore
     /// composes only these onto the source's saved effective policy.
     #[serde(
         default,
         skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty"
     )]
-    pub(crate) added_egress_profiles: crate::egress_profiles::EgressProfileSelection,
+    pub added_egress_profiles: crate::egress_profiles::EgressProfileSelection,
     pub template: TemplateReference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_template_id: Option<String>,
@@ -593,7 +593,7 @@ pub struct ForkTargetConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "version", content = "payload")]
-pub(crate) enum ForkSandboxPayload {
+pub enum ForkSandboxPayload {
     #[serde(rename = "1")]
     V1(ForkSandboxPayloadV1),
     #[serde(rename = "2")]
@@ -628,7 +628,7 @@ impl ForkSandboxPayload {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn v1(payload: ForkSandboxPayloadV1) -> Self {
         Self::V1(payload)
     }
@@ -679,7 +679,7 @@ impl ForkSandboxPayloadV1 {
         }
     }
 
-    pub(crate) const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
+    pub const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
         self.disk_storage_class
     }
 
@@ -730,7 +730,7 @@ impl ForkSandboxPayloadV1 {
     }
 
     /// Profiles the fork request asked to add to the source's selection.
-    pub(crate) fn egress_profile_additions(
+    pub fn egress_profile_additions(
         &self,
     ) -> Option<&crate::egress_profiles::EgressProfileSelection> {
         self.federated_create
@@ -762,7 +762,7 @@ impl ForkSandboxPayloadV1 {
         }
     }
 
-    pub(crate) fn workflow_phase(&self) -> ForkWorkflowPhase {
+    pub fn workflow_phase(&self) -> ForkWorkflowPhase {
         match self.workflow {
             ForkWorkflowState::AwaitingSource => ForkWorkflowPhase::SourceFreeze,
             ForkWorkflowState::MaterializingArtifact(_) => {
@@ -960,11 +960,7 @@ impl ForkSandboxPayloadV1 {
         self.workflow = ForkWorkflowState::AwaitingSource;
     }
 
-    pub(crate) fn record_target_result(
-        &mut self,
-        sandbox_id: SandboxId,
-        result: ForkTargetOutcome,
-    ) {
+    pub fn record_target_result(&mut self, sandbox_id: SandboxId, result: ForkTargetOutcome) {
         assert_eq!(sandbox_id, self.target_sandbox_id);
         self.workflow = match self.workflow.clone() {
             ForkWorkflowState::RestoringTarget(restore) => {
@@ -978,7 +974,7 @@ impl ForkSandboxPayloadV1 {
         };
     }
 
-    pub(crate) fn target_result(&self, sandbox_id: SandboxId) -> Option<&ForkTargetOutcome> {
+    pub fn target_result(&self, sandbox_id: SandboxId) -> Option<&ForkTargetOutcome> {
         if sandbox_id != self.target_sandbox_id {
             return None;
         }
@@ -988,7 +984,7 @@ impl ForkSandboxPayloadV1 {
         }
     }
 
-    pub(crate) fn completed_target_results(&self) -> Option<Vec<ForkTargetOutcome>> {
+    pub fn completed_target_results(&self) -> Option<Vec<ForkTargetOutcome>> {
         match &self.workflow {
             ForkWorkflowState::TargetCompleted(completed) => Some(vec![completed.result.clone()]),
             _ => None,
@@ -1026,7 +1022,7 @@ pub struct AdmitForkOperation<'a> {
     /// The forking ECW client's id.
     pub client_id: &'a ClientId,
     /// Federated forks only: profiles added to the source's selection.
-    pub(crate) egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
+    pub egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1147,7 +1143,7 @@ fn fork_operation_input<'a>(
     }
 }
 
-pub(crate) async fn begin_fork_operation_admission(
+pub async fn begin_fork_operation_admission(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
@@ -1177,7 +1173,7 @@ pub(crate) async fn begin_fork_operation_admission(
         .map_err(Into::into)
 }
 
-pub(crate) async fn observe_fork_operation_idempotency(
+pub async fn observe_fork_operation_idempotency(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,

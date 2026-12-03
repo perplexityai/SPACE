@@ -24,6 +24,10 @@ pub(crate) fn direct_substrate(pool: &PgPool) -> Substrate {
 }
 
 /// Create organization `id`, with no parent, theme or logo.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn create_organization(
     pool: &PgPool,
     id: pplx_space_accounts::OrgId,
@@ -47,6 +51,10 @@ pub(crate) async fn create_organization(
 }
 
 /// Create user `id`, a `member` of `org_id`.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn create_member(
     pool: &PgPool,
     id: pplx_space_accounts::UserId,
@@ -109,6 +117,10 @@ pub(crate) async fn create_creatorless_api_key(
 
 /// Insert `snapshot` and its storage location in one transaction, and return
 /// the location's id.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn insert_snapshot(
     pool: &PgPool,
     snapshot: &pplx_space_snapshot_store::NewSnapshot,
@@ -272,46 +284,6 @@ pub(crate) async fn record_the_row_and_succeed(
     Ok(())
 }
 
-/// How [`claim_and_finish`] ends an operation.
-pub(crate) enum Finish<'a> {
-    /// `succeeded`, with this result.
-    Succeeded(serde_json::Value),
-    /// `failed`, with this terminal error.
-    Failed(pplx_space_public_operation_store::operations::TerminalError<'a>),
-}
-
-/// Claim `operation_id`, a queued operation, as an execution does, and finish
-/// it as `finish` says, failing when the claim was lost.
-pub(crate) async fn claim_and_finish(
-    pool: &PgPool,
-    operation_id: pplx_space_public_api::OperationId,
-    finish: Finish<'_>,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    use pplx_space_public_operation_store::operations;
-
-    let claim_token = format!("test-execution-{operation_id}");
-    operations::claim_created(&mut *pool.acquire().await?, operation_id, &claim_token).await?;
-    let finished = match finish {
-        Finish::Succeeded(result) => {
-            operations::complete_claimed(
-                pool,
-                operation_id,
-                &claim_token,
-                "operation completed",
-                result,
-            )
-            .await?
-        }
-        Finish::Failed(terminal) => {
-            operations::fail_claimed(pool, operation_id, &claim_token, terminal).await?
-        }
-    };
-    if !finished {
-        return Err(format!("operation {operation_id} lost its claim").into());
-    }
-    Ok(())
-}
-
 /// Run `request` until its first read of `public_operations` waits, then
 /// insert `sandbox_id`'s row and mark `create` `succeeded` in one
 /// transaction, standing for an execution whose row commit and completion
@@ -429,6 +401,10 @@ pub(crate) async fn seed_sandbox(
 /// leave the row unplaced. A row the create finishes on a node has no
 /// `target_node_id`, and a `created` row keeps the node it rolled back from as
 /// its `target_node_id`.
+///
+/// A copy of this lives in
+/// `crates/l40_api/public/operation/engine/src/test_support.rs`; change both
+/// until they move into the area test-fixture crates.
 pub(crate) async fn seed_sandbox_in<C>(
     connection: &mut C,
     seed: SandboxSeed<'_>,

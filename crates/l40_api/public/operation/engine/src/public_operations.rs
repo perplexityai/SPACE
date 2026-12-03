@@ -31,11 +31,11 @@ const DEFAULT_IDEMPOTENCY_TTL_HOURS: i64 = 24;
 pub const PUBLIC_OPERATION_CLAIM_LOCK_KEY: i64 = 0x7370_6163_655f_6f70;
 
 mod key_bindings;
-pub(crate) use key_bindings::{KEY_BINDING_TTL_MINUTES, bind_idempotency_key};
+pub use key_bindings::{KEY_BINDING_TTL_MINUTES, bind_idempotency_key};
 mod responses;
-pub(crate) use responses::ResponseAdmissionError;
+pub use responses::ResponseAdmissionError;
 mod response_reservations;
-pub(crate) use response_reservations::ResponseReservation;
+pub use response_reservations::ResponseReservation;
 mod sandbox_quota;
 pub use sandbox_quota::{
     SandboxQuota, SandboxQuotaOutcome, SandboxQuotaRefusal, SubjectSandboxQuota,
@@ -146,12 +146,12 @@ impl From<InvalidStoredEnum> for PublicOperationStoreError {
 }
 
 #[derive(Debug)]
-pub(crate) struct InvalidStoredEnum {
-    pub(crate) field: &'static str,
-    pub(crate) value: String,
+pub struct InvalidStoredEnum {
+    pub field: &'static str,
+    pub value: String,
 }
 
-pub(crate) fn parse_stored_enum<T>(field: &'static str, value: &str) -> Result<T, InvalidStoredEnum>
+pub fn parse_stored_enum<T>(field: &'static str, value: &str) -> Result<T, InvalidStoredEnum>
 where
     T: FromStr,
 {
@@ -217,7 +217,7 @@ impl PublicOperationStore {
 
     /// Queued creates have no sandbox row yet. Their durable actor is the
     /// authorization boundary, including after the target has been deleted.
-    pub(crate) async fn operation_in_owner_scope(
+    pub async fn operation_in_owner_scope(
         &self,
         org_id: OrgId,
         subject_id: Option<UserId>,
@@ -232,7 +232,7 @@ impl PublicOperationStore {
     /// Whether a create of `target` still queued or running is one the
     /// caller's owner scope can see, as [`Self::operation_in_owner_scope`]
     /// scopes it. Such a create may not have recorded its sandbox row yet.
-    pub(crate) async fn sandbox_create_in_flight_in_owner_scope(
+    pub async fn sandbox_create_in_flight_in_owner_scope(
         &self,
         org_id: OrgId,
         subject_id: Option<UserId>,
@@ -250,7 +250,7 @@ impl PublicOperationStore {
     }
 
     /// [`sandbox_creates_in_flight`], outside any transaction.
-    pub(crate) async fn sandbox_creates_in_flight(
+    pub async fn sandbox_creates_in_flight(
         &self,
         org_id: OrgId,
         target: pplx_space_public_api::PublicSandboxId,
@@ -261,7 +261,7 @@ impl PublicOperationStore {
     /// A create retried while waiting for capacity can carry a newer grant.
     /// Do not change an executing claim or resurrect a terminal payload. The
     /// producer ordering is the same as sandbox_federated_service_grants.
-    pub(crate) async fn renew_queued_native_create_grant(
+    pub async fn renew_queued_native_create_grant(
         &self,
         org_id: OrgId,
         actor_user_id: UserId,
@@ -1349,7 +1349,7 @@ impl PublicOperationAdmission {
         &self.observation
     }
 
-    pub(crate) async fn sandbox_belongs_to_org(
+    pub async fn sandbox_belongs_to_org(
         &mut self,
         sandbox_id: SandboxId,
         org_id: OrgId,
@@ -1367,7 +1367,7 @@ impl PublicOperationAdmission {
     /// Each statement reads its own snapshot. A create that succeeds commits
     /// its row before it leaves queued or running, so one that finishes
     /// between the first two reads leaves a row the last one sees.
-    pub(crate) async fn delete_target_belongs_to_org(
+    pub async fn delete_target_belongs_to_org(
         &mut self,
         sandbox_id: pplx_space_public_api::PublicSandboxId,
         org_id: OrgId,
@@ -1506,7 +1506,7 @@ impl PublicOperationAdmission {
     /// The caller's key records the joined wake, so a replay answers with it.
     /// A key this admission did not observe missing goes through
     /// [`Self::create`], which answers the replay or the conflict.
-    pub(crate) async fn create_or_join_active_wake(
+    pub async fn create_or_join_active_wake(
         mut self,
         input: CreatePublicOperation<'_>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
@@ -1524,7 +1524,7 @@ impl PublicOperationAdmission {
     /// runs: it is not queued any more, so the caller's wake is created
     /// behind it, left queued since the sandbox is busy, and completes as
     /// already done once that wake has placed the sandbox.
-    pub(crate) async fn create_or_join_active_wake_claimed_if_sole_active<P>(
+    pub async fn create_or_join_active_wake_claimed_if_sole_active<P>(
         mut self,
         input: CreatePublicOperation<'_>,
         offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
@@ -1619,14 +1619,14 @@ impl PublicOperationAdmission {
     /// The admission's transaction, for work that must commit only with a
     /// newly created operation (an admission-time warm-pool claim). Use with
     /// [`Self::create_or_roll_back`].
-    pub(crate) fn transaction(&mut self) -> &mut Tx<'static> {
+    pub fn transaction(&mut self) -> &mut Tx<'static> {
         &mut self.tx
     }
 
     /// [`Self::create`], except that only a `Created` result commits. Any
     /// other result rolls the transaction back, taking with it whatever the
     /// caller did through [`Self::transaction`].
-    pub(crate) async fn create_or_roll_back(
+    pub async fn create_or_roll_back(
         mut self,
         input: CreatePublicOperation<'_>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
@@ -1657,7 +1657,7 @@ impl PublicOperationAdmission {
     /// the offer's limit; otherwise it commits queued for the dispatcher.
     /// Nothing is created for a replay or a conflict, and both roll back, as
     /// there.
-    pub(crate) async fn create_claimed_or_roll_back<P>(
+    pub async fn create_claimed_or_roll_back<P>(
         mut self,
         input: CreatePublicOperation<'_>,
         offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
@@ -2276,7 +2276,7 @@ where
 /// Deletes keep the lock key they always had. The caller must pass its open
 /// transaction: a `Tx`, or a driver transaction's connection as `&mut *tx`. The
 /// lock lasts until the caller's transaction ends.
-pub(crate) async fn lock_active_sandbox_operation<C>(
+pub async fn lock_active_sandbox_operation<C>(
     tx: &mut C,
     org_id: OrgId,
     kind: OperationKind,
@@ -2819,7 +2819,7 @@ where
 
 /// The caller must pass its open transaction: a `Tx`, or a driver transaction's
 /// connection as `&mut *tx`.
-pub(crate) async fn delete_expired_idempotency_record_tx<C>(
+pub async fn delete_expired_idempotency_record_tx<C>(
     tx: &mut C,
     org_id: OrgId,
     api_product: ApiProduct,

@@ -454,7 +454,9 @@ pub async fn run_reconcilers(
         // Gauges of the public operations queued and running. Read-only and
         // always on, so the backlog stays visible with the dispatcher off.
         tokio::spawn(public_operation_backlog::run(
-            pplx_space_api::public_operations::PublicOperationStore::new(pool.clone()),
+            pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+                pool.clone(),
+            ),
             shutdown_token.child_token(),
         )),
         tokio::spawn(data_plane_session_retention::run_with_pool(
@@ -545,7 +547,9 @@ pub async fn run_reconcilers(
         ));
         handles.push(tokio::spawn(public_operation_dispatcher::run(
             public_operation_dispatcher_config,
-            pplx_space_api::public_operations::PublicOperationStore::new(pool.clone()),
+            pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+                pool.clone(),
+            ),
             native_public_operation_executor,
             shutdown_token.child_token(),
         )));

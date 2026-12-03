@@ -188,7 +188,7 @@ impl PublicOperationAdmission {
     /// or one waiting for its lock, holds no slot. On `Admit` the transaction
     /// holds the quota locks until it ends; record the create in it next.
     /// Otherwise drop it.
-    pub(crate) async fn admit_new_create(
+    pub async fn admit_new_create(
         &mut self,
         quota: SandboxQuota,
     ) -> Result<SandboxQuotaOutcome, PublicOperationStoreError> {

@@ -2,7 +2,7 @@
 //! sandbox, and deferred retries that hand their slot back.
 
 use super::*;
-use pplx_space_api::public_operations::PUBLIC_OPERATION_CLAIM_LOCK_KEY;
+use pplx_space_public_operation_engine::public_operations::PUBLIC_OPERATION_CLAIM_LOCK_KEY;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -98,7 +98,10 @@ async fn create_op(
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
-) -> Result<OperationId, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    OperationId,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     create_queued_operation(store, org_id, ApiProduct::Native, kind, target_id).await
 }
 
@@ -146,7 +149,10 @@ async fn make_due(pool: &PgPool, operation_id: OperationId) -> TestResult {
 
 async fn claim_all(
     store: &PublicOperationStore,
-) -> Result<PublicOperationClaim, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    PublicOperationClaim,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     store
         .claim_operations(ClaimPublicOperations {
             limits: ClaimLimits::any(64),
@@ -291,7 +297,7 @@ async fn admit_inline_round(
     round: usize,
     inline_runs: &mut JoinSet<ExecutionOutcome>,
 ) -> Result<(Vec<OperationId>, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use pplx_space_api::public_operations::{
+    use pplx_space_public_operation_engine::public_operations::{
         CreateInlinePublicOperationResult, CreatePublicOperation, CreatePublicOperationIdempotency,
         HttpOperationMethod, OperationPathTemplate,
     };
@@ -328,7 +334,7 @@ async fn admit_inline_round(
                     idempotency: Some(idempotency.clone()),
                     traceparent: None,
                 },
-                pplx_space_api::public_operations::InlineClaimOffer {
+                pplx_space_public_operation_engine::public_operations::InlineClaimOffer {
                     org_limit: None,
                     acquire: || Some(()),
                 },
@@ -336,7 +342,7 @@ async fn admit_inline_round(
             .await?;
         match result {
             CreateInlinePublicOperationResult::Claimed(claim) => {
-                let pplx_space_api::public_operations::InlineClaimed {
+                let pplx_space_public_operation_engine::public_operations::InlineClaimed {
                     claim_token,
                     operation,
                     ..
@@ -1350,22 +1356,25 @@ async fn a_create_released_while_its_delete_commits_ends_canceled() -> TestResul
     let claim = claim_all(&store).await?;
     // The delete is requested, but not yet committed, when the attempt ends.
     let mut requesting = db.pool.begin().await?;
-    let (requested, _superseded) = pplx_space_api::public_operations::create_operation_tx(
-        &mut *requesting,
-        pplx_space_api::public_operations::CreatePublicOperation {
-            org_id,
-            actor_user_id: None,
-            api_product: ApiProduct::Native,
-            kind: OperationKind::DeleteSandbox,
-            target_type: Some(OperationTargetType::Sandbox),
-            target_id: Some("sbx_released_meanwhile"),
-            payload_json: serde_json::json!({}),
-            idempotency: None,
-            traceparent: None,
-        },
-    )
-    .await?;
-    let pplx_space_api::public_operations::CreatePublicOperationResult::Created(delete) = requested
+    let (requested, _superseded) =
+        pplx_space_public_operation_engine::public_operations::create_operation_tx(
+            &mut *requesting,
+            pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::DeleteSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some("sbx_released_meanwhile"),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            },
+        )
+        .await?;
+    let pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(
+        delete,
+    ) = requested
     else {
         panic!("expected a created delete, got {requested:?}");
     };
