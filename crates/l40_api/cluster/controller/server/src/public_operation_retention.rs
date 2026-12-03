@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use pplx_space_api::public_operations::{
+use pplx_space_public_operation_engine::public_operations::{
     FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcReport, PublicOperationGcRequest,
     PublicOperationStore, PublicOperationStoreError,
 };

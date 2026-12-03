@@ -119,6 +119,7 @@ pplx-space-template-release-store = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-public-api = { workspace = true }
+pplx-space-public-operation-engine = { workspace = true }
 pplx-space-sandbox-portability = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-sql-locator = { workspace = true }

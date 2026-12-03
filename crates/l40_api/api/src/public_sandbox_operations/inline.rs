@@ -98,18 +98,16 @@ impl InlineExecutor for NativeInlineExecutor {
     }
 }
 
-impl InlineLifecycle {
-    /// The dispatcher's create and lifecycle executors, run by `runner`.
-    pub(crate) fn with_native_executors(
-        runner: InlineOperations,
-        create: CreateSandboxOperationExecutor,
-        lifecycle: SandboxLifecycleOperationExecutor,
-        feature_flags: FeatureFlagClient,
-    ) -> Self {
-        Self::new(
-            runner,
-            Arc::new(NativeInlineExecutor { create, lifecycle }),
-            feature_flags,
-        )
-    }
+/// The dispatcher's create and lifecycle executors, run by `runner`.
+pub(crate) fn with_native_executors(
+    runner: InlineOperations,
+    create: CreateSandboxOperationExecutor,
+    lifecycle: SandboxLifecycleOperationExecutor,
+    feature_flags: FeatureFlagClient,
+) -> InlineLifecycle {
+    InlineLifecycle::new(
+        runner,
+        Arc::new(NativeInlineExecutor { create, lifecycle }),
+        feature_flags,
+    )
 }

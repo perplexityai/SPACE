@@ -1575,7 +1575,7 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
     })
 }
 
-mod inline;
+pub(crate) mod inline;
 
 #[cfg(test)]
 mod golden_tests;

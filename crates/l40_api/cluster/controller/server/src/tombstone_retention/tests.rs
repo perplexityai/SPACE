@@ -1,13 +1,13 @@
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_api::public_operations::{
-    ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
-};
 use pplx_space_api::public_template_operations::DeleteTemplateOperationPayload;
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_public_api::{OperationKind, OperationTargetType};
+use pplx_space_public_operation_engine::public_operations::{
+    ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
+};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::debug_reads::record;

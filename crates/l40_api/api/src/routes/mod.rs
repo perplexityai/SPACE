@@ -276,7 +276,7 @@ impl AppState {
         );
         crate::routes::public::sandboxes::log_inline_configuration(&inline_operations);
         task_tracker.spawn(inline_operations.report_slots(shutdown_token.child_token()));
-        let inline_lifecycle = crate::inline_operations::InlineLifecycle::with_native_executors(
+        let inline_lifecycle = crate::public_sandbox_operations::inline::with_native_executors(
             inline_operations.clone(),
             crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
                 pool.clone(),

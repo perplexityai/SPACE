@@ -2,7 +2,7 @@ use super::*;
 
 /// How long a file route's key binding lasts after its last use. It outlasts
 /// the sandbox's own replay of a completed operation.
-pub(crate) const KEY_BINDING_TTL_MINUTES: i32 = 10;
+pub const KEY_BINDING_TTL_MINUTES: i32 = 10;
 
 /// Bind an `Idempotency-Key` to one request on a route whose result the
 /// sandbox, not this store, replays, and report whether the key belongs to
@@ -19,7 +19,7 @@ pub(crate) const KEY_BINDING_TTL_MINUTES: i32 = 10;
 /// `id` and, if a bind holds the row, waits for it; when it resumes it finds
 /// no row with the `id` it selected, so it cannot delete a binding renewed
 /// under it, whatever version of the sweep is running.
-pub(crate) async fn bind_idempotency_key(
+pub async fn bind_idempotency_key(
     executor: impl pplx_space_postgres_pool::Executor<'_>,
     org_id: OrgId,
     idempotency: &CreatePublicOperationIdempotency<'_>,

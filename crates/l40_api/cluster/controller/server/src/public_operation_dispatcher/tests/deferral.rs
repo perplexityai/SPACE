@@ -162,7 +162,7 @@ async fn a_deferred_operation_past_its_window_fails_with_its_existing_error() ->
         .execution
         .m1_max_age
         .expect("default config has an age deadline");
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
     // A start has no age deadline: past the deferral window it fails as an
     // exhausted retry budget, the error it would have reached before.
@@ -235,7 +235,7 @@ async fn a_carried_error_joins_the_evidence_of_either_failure() -> TestResult {
         .execution
         .m1_max_age
         .expect("default config has an age deadline");
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
     // A start has no age deadline, so the deferral window ends it; a wake
     // keeps its deadline.
@@ -283,7 +283,7 @@ async fn an_executor_supplied_error_also_names_the_exhausted_window() -> TestRes
     let store = PublicOperationStore::new(db.pool.clone());
     let executor = FencedRestoreExecutor::default();
     executor.carry_error.store(true, Ordering::SeqCst);
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
     let operation_id = create_queued_operation(
         &store,
         org_id,
@@ -484,7 +484,7 @@ async fn native_delete_behind_an_upload(
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
     let operation_id = match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id,
             actor_user_id: Some(user_id),
             api_product: ApiProduct::Native,
@@ -504,7 +504,7 @@ async fn native_delete_behind_an_upload(
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => id,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => id,
         other => return Err(format!("expected a created delete, got {other:?}").into()),
     };
     Ok((operation_id, sandbox_id, snapshot_id))

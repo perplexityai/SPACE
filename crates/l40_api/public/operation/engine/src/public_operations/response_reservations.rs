@@ -27,7 +27,7 @@ use super::*;
 /// The record's `response_json` holds a [`StoredReservation`], so this API
 /// owns every record under the path templates it is used for; those paths
 /// must never meet [`PublicResponseAdmission`] or `create_operation`.
-pub(crate) enum ResponseReservation {
+pub enum ResponseReservation {
     /// This request holds the key. Complete or release the reservation.
     Reserved(ReservationId),
     /// An earlier request recorded this response.
@@ -46,7 +46,7 @@ pub(crate) enum ResponseReservation {
 
 /// The pending record a [`ResponseReservation::Reserved`] request owns.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReservationId(Uuid);
+pub struct ReservationId(Uuid);
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "reservation", rename_all = "snake_case", deny_unknown_fields)]
@@ -72,7 +72,7 @@ impl PublicOperationStore {
     /// request with the key recorded. A pending reservation older than
     /// `lifetime` is reported as of unknown outcome; pick one that outlasts
     /// the work as far as it can be bounded.
-    pub(crate) async fn reserve_response(
+    pub async fn reserve_response(
         &self,
         org_id: OrgId,
         api_product: ApiProduct,
@@ -142,7 +142,7 @@ impl PublicOperationStore {
 
     /// Record `response` for a reservation this request holds. `false` means
     /// the reservation was no longer as reserved, so nothing was recorded.
-    pub(crate) async fn complete_response_reservation(
+    pub async fn complete_response_reservation(
         &self,
         reservation: ReservationId,
         response: serde_json::Value,
@@ -161,7 +161,7 @@ impl PublicOperationStore {
     /// then on. It can no longer be completed or released, so no replay
     /// repeats the work while the record lives.
     /// `false` means it was no longer as reserved.
-    pub(crate) async fn note_unresolved_response(
+    pub async fn note_unresolved_response(
         &self,
         reservation: ReservationId,
         known: serde_json::Value,
@@ -177,7 +177,7 @@ impl PublicOperationStore {
 
     /// Withdraw a reservation whose work did not start, so the key can be
     /// retried. `false` means it was no longer as reserved.
-    pub(crate) async fn release_response_reservation(
+    pub async fn release_response_reservation(
         &self,
         reservation: ReservationId,
     ) -> Result<bool, DbError> {

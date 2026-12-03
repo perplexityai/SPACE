@@ -7,10 +7,10 @@ pub mod environment_placement;
 pub mod internal_api;
 pub mod node_drain;
 pub mod node_group_placement;
-pub mod operations;
+pub use pplx_space_public_operation_engine::metrics::operations;
 pub use pplx_space_sandbox_lifecycle::metrics::reconcile;
 pub mod sandbox;
-pub mod sandbox_fork;
+pub use pplx_space_public_operation_engine::metrics::sandbox_fork;
 /// Re-exported from `pplx-space-template-builds` so this public path keeps
 /// resolving for mains that link this crate.
 pub mod template {

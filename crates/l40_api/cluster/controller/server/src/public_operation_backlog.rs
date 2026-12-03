@@ -12,10 +12,10 @@
 use std::time::Duration;
 
 use crate::metrics::operations::{self as metrics, Backlog};
-use pplx_space_api::public_operations::{
+use pplx_space_public_api::OperationKind;
+use pplx_space_public_operation_engine::public_operations::{
     ApiProduct, BacklogState, PublicOperationBacklogGroup, PublicOperationStore,
 };
-use pplx_space_public_api::OperationKind;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 

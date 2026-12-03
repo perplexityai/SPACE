@@ -272,46 +272,6 @@ pub(crate) async fn record_the_row_and_succeed(
     Ok(())
 }
 
-/// How [`claim_and_finish`] ends an operation.
-pub(crate) enum Finish<'a> {
-    /// `succeeded`, with this result.
-    Succeeded(serde_json::Value),
-    /// `failed`, with this terminal error.
-    Failed(pplx_space_public_operation_store::operations::TerminalError<'a>),
-}
-
-/// Claim `operation_id`, a queued operation, as an execution does, and finish
-/// it as `finish` says, failing when the claim was lost.
-pub(crate) async fn claim_and_finish(
-    pool: &PgPool,
-    operation_id: pplx_space_public_api::OperationId,
-    finish: Finish<'_>,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    use pplx_space_public_operation_store::operations;
-
-    let claim_token = format!("test-execution-{operation_id}");
-    operations::claim_created(&mut *pool.acquire().await?, operation_id, &claim_token).await?;
-    let finished = match finish {
-        Finish::Succeeded(result) => {
-            operations::complete_claimed(
-                pool,
-                operation_id,
-                &claim_token,
-                "operation completed",
-                result,
-            )
-            .await?
-        }
-        Finish::Failed(terminal) => {
-            operations::fail_claimed(pool, operation_id, &claim_token, terminal).await?
-        }
-    };
-    if !finished {
-        return Err(format!("operation {operation_id} lost its claim").into());
-    }
-    Ok(())
-}
-
 /// Run `request` until its first read of `public_operations` waits, then
 /// insert `sandbox_id`'s row and mark `create` `succeeded` in one
 /// transaction, standing for an execution whose row commit and completion

@@ -100,9 +100,9 @@ ci/mirrored-images.txt
 scripts/check-m1-sdk-generation.sh
 # The public-operation claim, driver and dispatcher decide the order and
 # concurrency of every lifecycle operation the Kind scenarios drive.
-crates/l40_api/api/src/public_operations.rs
-crates/l40_api/api/src/public_operations/**
-crates/l40_api/api/src/public_operation_driver.rs
+crates/l40_api/public/operation/engine/src/public_operations.rs
+crates/l40_api/public/operation/engine/src/public_operations/**
+crates/l40_api/public/operation/engine/src/public_operation_driver.rs
 crates/l40_api/substrate/core/src/retry_deferral.rs
 crates/l40_api/substrate/core/src/retry_deferral/**
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs

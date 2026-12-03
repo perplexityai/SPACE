@@ -8,21 +8,6 @@ use pplx_space_api::controllers::sandbox::SandboxController;
 use pplx_space_api::controllers::substrate::Substrate;
 use pplx_space_api::egress_profiles::EgressProfiles;
 use pplx_space_api::fork_operation_executor::ForkSandboxOperationExecutor;
-#[cfg(test)]
-use pplx_space_api::public_operation_driver::{
-    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
-    M1_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
-};
-use pplx_space_api::public_operation_driver::{
-    OperationExecutionConfig, OperationExecutor, claim_renewal_interval,
-    drive_deferrable_operation, execution_span, expire_overdue_queued_operations,
-};
-pub use pplx_space_api::public_operation_driver::{OperationExecutionResult, TickReport};
-use pplx_space_api::public_operations::{
-    ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, OrgSlotLimit, PublicOperationClaim,
-    PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
-    ReleasedClaim, TEARDOWN_KINDS,
-};
 use pplx_space_api::public_sandbox_memory_operations::SandboxMemoryDropOperationExecutor;
 use pplx_space_api::public_sandbox_operations::{
     CreateSandboxOperationExecutor, SandboxLifecycleOperationExecutor,
@@ -32,6 +17,23 @@ use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
+#[cfg(test)]
+use pplx_space_public_operation_engine::public_operation_driver::{
+    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
+    M1_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
+};
+use pplx_space_public_operation_engine::public_operation_driver::{
+    OperationExecutionConfig, OperationExecutor, claim_renewal_interval,
+    drive_deferrable_operation, execution_span, expire_overdue_queued_operations,
+};
+pub use pplx_space_public_operation_engine::public_operation_driver::{
+    OperationExecutionResult, TickReport,
+};
+use pplx_space_public_operation_engine::public_operations::{
+    ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, OrgSlotLimit, PublicOperationClaim,
+    PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
+    ReleasedClaim, TEARDOWN_KINDS,
+};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -636,8 +638,10 @@ pub async fn run<E>(
     }
 }
 
-type ExecutionOutcome =
-    Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>;
+type ExecutionOutcome = Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>;
 
 /// Frees the finished execution's slot and key, whether it returned, panicked
 /// or was stopped: a panicked execution is gone, and the claim it stopped
@@ -691,7 +695,7 @@ async fn hand_back_stopped(
         .await
     {
         Ok(ReleasedClaim::Superseded { delete_id }) => {
-            pplx_space_api::metrics::operations::completed(
+            pplx_space_public_operation_engine::metrics::operations::completed(
                 operation.api_product.as_str(),
                 operation.kind.as_str(),
                 OperationState::Canceled.as_str(),
@@ -751,7 +755,7 @@ async fn hand_back_busy_key(
     {
         Ok(ReleasedClaim::Superseded { delete_id }) => {
             // Not an execution, so counted as a cancel at enqueue is.
-            pplx_space_api::metrics::operations::completed(
+            pplx_space_public_operation_engine::metrics::operations::completed(
                 operation.api_product.as_str(),
                 operation.kind.as_str(),
                 OperationState::Canceled.as_str(),
@@ -774,7 +778,10 @@ async fn hand_back_busy_key(
 
 fn log_execution_outcome(
     joined: Result<
-        Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>,
+        Result<
+            TickReport,
+            pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+        >,
         tokio::task::JoinError,
     >,
 ) {
@@ -891,7 +898,10 @@ async fn claim_up_to<E>(
     store: &PublicOperationStore,
     executor: &E,
     slots: ClaimSlots,
-) -> Result<PublicOperationClaim, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    PublicOperationClaim,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor,
 {
@@ -922,7 +932,10 @@ pub async fn tick<E>(
     config: &ReconcilerConfig,
     store: &PublicOperationStore,
     executor: &E,
-) -> Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor + Clone,
 {
@@ -962,7 +975,10 @@ async fn execute_claimed_operation<E>(
     claim_token: String,
     config: OperationExecutionConfig,
     operation: ClaimedPublicOperation,
-) -> Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor,
 {

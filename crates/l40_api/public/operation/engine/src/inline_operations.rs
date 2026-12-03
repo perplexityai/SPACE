@@ -369,7 +369,7 @@ impl InlineOperations {
     /// The offer admission claims an operation offered on `path` under: this
     /// process's organization limit, and a permit taken only once nothing
     /// else holds the operation back.
-    pub(crate) fn claim_offer(
+    pub fn claim_offer(
         &self,
         path: InlineAdmissionPath,
     ) -> InlineClaimOffer<impl FnOnce() -> Option<InlinePermit> + Send + 'static> {
@@ -382,7 +382,7 @@ impl InlineOperations {
 
     /// Count why admission left an operation offered on `path` queued. A
     /// permit refused was counted when it was refused.
-    pub(crate) fn refuse_queued(&self, path: InlineAdmissionPath, reason: InlineQueueReason) {
+    pub fn refuse_queued(&self, path: InlineAdmissionPath, reason: InlineQueueReason) {
         let refusal = match reason {
             InlineQueueReason::Busy => InlineRefusal::Busy,
             InlineQueueReason::OrgLimit => InlineRefusal::OrgLimit,
@@ -530,11 +530,11 @@ impl InlineStart {
 }
 
 /// One claimed operation's execution, as the runner drives it.
-pub(crate) type InlineExecution = Pin<Box<dyn Future<Output = OperationExecutionResult> + Send>>;
+pub type InlineExecution = Pin<Box<dyn Future<Output = OperationExecutionResult> + Send>>;
 
 /// Runs one claimed operation. Production runs the dispatcher's executor for
 /// its kind; tests substitute the execution.
-pub(crate) trait InlineExecutor: Send + Sync + 'static {
+pub trait InlineExecutor: Send + Sync + 'static {
     fn execute(&self, operation: ClaimedPublicOperation) -> InlineExecution;
 }
 
@@ -555,7 +555,7 @@ pub struct InlineLifecycle {
 }
 
 impl InlineLifecycle {
-    pub(crate) fn new(
+    pub fn new(
         runner: InlineOperations,
         executor: Arc<dyn InlineExecutor>,
         feature_flags: FeatureFlagClient,
@@ -571,11 +571,7 @@ impl InlineLifecycle {
     /// execution, or `None` when they are: the env switches allow the kind,
     /// and the flag, evaluated on the organization under the env master,
     /// allows the organization.
-    pub(crate) fn offer_refusal(
-        &self,
-        org_id: OrgId,
-        kind: OperationKind,
-    ) -> Option<InlineRefusal> {
+    pub fn offer_refusal(&self, org_id: OrgId, kind: OperationKind) -> Option<InlineRefusal> {
         if !self.runner.kind_enabled(kind) {
             return Some(InlineRefusal::EnvOff);
         }
@@ -598,7 +594,7 @@ impl InlineLifecycle {
     /// recorded as without it; pass that to [`count_not_offered`] once it is
     /// recorded. The offer's permit is taken only once the operation is
     /// otherwise claimable, and a refusal is counted then.
-    pub(crate) fn offer(
+    pub fn offer(
         &self,
         org_id: OrgId,
         kind: OperationKind,
@@ -614,12 +610,7 @@ impl InlineLifecycle {
     }
 
     /// Count a replay of an operation of `kind` that would have been offered.
-    pub(crate) fn refuse_replay(
-        &self,
-        org_id: OrgId,
-        kind: OperationKind,
-        path: InlineAdmissionPath,
-    ) {
+    pub fn refuse_replay(&self, org_id: OrgId, kind: OperationKind, path: InlineAdmissionPath) {
         if self.enabled_for(org_id, kind) {
             self.runner.refuse(path, InlineRefusal::Replay);
         }
@@ -631,7 +622,7 @@ impl InlineLifecycle {
     /// a plain create answers it, so the route responds exactly as without
     /// inline execution. It waits for the commit, not the execution; neither
     /// stops if this future is dropped.
-    pub(crate) async fn settle(
+    pub async fn settle(
         &self,
         path: InlineAdmissionPath,
         store: &PublicOperationStore,
@@ -673,7 +664,7 @@ impl InlineLifecycle {
 /// offered for inline execution, once admission recorded `result`. Only a
 /// new operation of a kind that can run inline counts: a replay or a join
 /// records nothing new, and the other kinds never run inline.
-pub(crate) fn count_not_offered(
+pub fn count_not_offered(
     path: InlineAdmissionPath,
     kind: OperationKind,
     refusal: InlineRefusal,

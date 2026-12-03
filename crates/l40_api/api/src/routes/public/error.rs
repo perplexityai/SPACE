@@ -1,35 +1,11 @@
 //! The Native error contract lives in `pplx-space-public-api-http`; this
 //! module adds the conversions from this crate's own store and database
-//! errors.
+//! errors. `pplx-space-public-operation-engine` converts its own.
 
 pub use pplx_space_public_api_http::{
     PublicApiError, error_contract, normalize_public_error_response, public_route_not_found,
     with_retry_after_hint,
 };
-
-impl From<crate::public_operations::PublicOperationStoreError> for PublicApiError {
-    fn from(error: crate::public_operations::PublicOperationStoreError) -> Self {
-        if let crate::public_operations::PublicOperationStoreError::Sql(error) = &error
-            && let Some(contended) = lock_contention_error(error)
-        {
-            return contended;
-        }
-        tracing::error!(error = %error, "public operation store error");
-        Self::internal()
-    }
-}
-
-impl From<crate::public_operations::ResponseAdmissionError> for PublicApiError {
-    fn from(error: crate::public_operations::ResponseAdmissionError) -> Self {
-        match error {
-            crate::public_operations::ResponseAdmissionError::Store(error) => Self::from(error),
-            crate::public_operations::ResponseAdmissionError::Sql(error) => database_error(error),
-            crate::public_operations::ResponseAdmissionError::Conflict => {
-                Self::idempotency_conflict(error.to_string())
-            }
-        }
-    }
-}
 
 impl From<crate::public_sessions::PublicSessionStoreError> for PublicApiError {
     fn from(error: crate::public_sessions::PublicSessionStoreError) -> Self {

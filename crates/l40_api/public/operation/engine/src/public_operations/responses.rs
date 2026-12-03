@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ResponseAdmissionError {
+pub enum ResponseAdmissionError {
     #[error(transparent)]
     Store(#[from] PublicOperationStoreError),
     #[error(transparent)]
@@ -10,14 +10,14 @@ pub(crate) enum ResponseAdmissionError {
     Conflict,
 }
 
-pub(crate) struct PublicResponseAdmission {
+pub struct PublicResponseAdmission {
     tx: Tx<'static>,
     org_id: OrgId,
     response: Option<serde_json::Value>,
 }
 
 impl PublicOperationStore {
-    pub(crate) async fn begin_response_admission(
+    pub async fn begin_response_admission(
         &self,
         org_id: OrgId,
         idempotency: &CreatePublicOperationIdempotency<'_>,
@@ -48,11 +48,11 @@ impl PublicOperationStore {
 }
 
 impl PublicResponseAdmission {
-    pub(crate) fn response(&self) -> Option<&serde_json::Value> {
+    pub fn response(&self) -> Option<&serde_json::Value> {
         self.response.as_ref()
     }
 
-    pub(crate) async fn complete(
+    pub async fn complete(
         mut self,
         idempotency: &CreatePublicOperationIdempotency<'_>,
         response: serde_json::Value,
