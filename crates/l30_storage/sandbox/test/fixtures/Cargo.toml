@@ -11,7 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "uuid"] }
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "time", "uuid"] }
+time = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 # internal
@@ -24,6 +25,7 @@ pplx-space-sandbox-store = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
 
 [dev-dependencies]
+# `test_support`'s stored-lifecycle vocabulary, for the matrix pins.
+pplx-space-sandbox-store = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
-time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

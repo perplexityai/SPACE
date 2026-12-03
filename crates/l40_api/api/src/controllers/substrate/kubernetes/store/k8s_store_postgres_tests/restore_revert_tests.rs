@@ -35,8 +35,14 @@ enum ClaimAttempt {
     Unassigned,
     /// The attempt the execution carries.
     Assigned,
-    /// Another attempt: a redrive took the execution over since.
+    /// The claim's own attempt, after a redrive took the execution's fence
+    /// over (`claim_attempt_with_published_route`): the execution carries
+    /// the redrive's attempt and still names this claim's as its route.
     Superseded,
+    /// The redrive's attempt, after it took the execution's fence over
+    /// (`claim_attempt_with_published_route`): the execution carries it and
+    /// still names the first claim's attempt as its route.
+    Redrive,
 }
 
 struct Case {
@@ -131,30 +137,67 @@ async fn keep_wake_source(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId)
     Ok(())
 }
 
-/// `created` offsets the row's `created_at` and `updated_at` from now. An
-/// older row needs both: a recently updated active execution would block the
-/// restore claim itself.
+/// When the generation-1 execution was last written, relative to the
+/// restore claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutionAge {
+    /// Created after the claim and written just now: the claim's own.
+    Fresh,
+    /// Created just before the claim, then backdated so it was last written
+    /// an hour ago and doesn't block the claim itself, as a recently updated
+    /// active execution would. Its `created_at` stays at when this ran, still
+    /// before the claim's lifecycle change: a shape no writer leaves, since
+    /// each stamps `updated_at` at or after `created_at`.
+    IdleForAnHour,
+}
+
+/// Create the generation-1 execution the way a restore claim's activation
+/// does: the `creating` claim, its activation attempt's fence toward
+/// `started`, then the pod UID, which moves it to `created`. Its
+/// `created_at` is when this runs, so an execution created before the claim
+/// predates the claim's lifecycle change.
 async fn insert_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    created: &str,
+    age: ExecutionAge,
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-              created_at, updated_at, activation_attempt_id, activation_attempt_expires_at,
-              activation_attempt_target_state)
-         VALUES ($1, 1, $3, 'space', 'uid-revert-g1', 'created', TRUE,
-                 NOW() + $2::interval, NOW() + $2::interval, $4,
-                 NOW() + INTERVAL '5 minutes', 'started')"
-    ))
-    .bind(sandbox_id)
-    .bind(created)
-    .bind(execution_pod_name(sandbox_id))
-    .bind(activation_attempt_id)
-    .execute(pool)
-    .await?;
+    let pod_name = execution_pod_name(sandbox_id);
+    pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+        pool, sandbox_id, 1, &pod_name, "space",
+    )
+    .await?
+    .ok_or("the generation-1 claim inserts")?;
+    let mut fence = pool.begin().await?;
+    let claimed =
+        pplx_space_sandbox_store::k8s_executions::activation_fence::claim_attempt_initializing_route(
+            &mut *fence,
+            sandbox_id,
+            1,
+            activation_attempt_id,
+            SandboxTransitionTargetState::Started.as_str(),
+            crate::controllers::substrate::kubernetes::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+        )
+        .await?;
+    fence.commit().await?;
+    if claimed != Some(activation_attempt_id.as_uuid()) {
+        return Err("the activation attempt did not claim the execution's fence".into());
+    }
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        1,
+        Some("uid-revert-g1"),
+        None,
+    )
+    .await?
+    {
+        return Err("the pod UID wrote no execution".into());
+    }
+    if age == ExecutionAge::IdleForAnHour {
+        pplx_space_sandbox_test_fixtures::aged::executions_idle_for_an_hour(pool, sandbox_id)
+            .await?;
+    }
     Ok(())
 }
 
@@ -219,6 +262,16 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
             expected: Expected::ExecutionLeftActive,
         },
         Case {
+            name: "tokenless redrive reverting with its own attempt",
+            marker: false,
+            durable_source: true,
+            execution: Execution::CreatedByClaim,
+            converged_to_started: false,
+            with_token: false,
+            attempt: ClaimAttempt::Redrive,
+            expected: Expected::ExecutionRetired,
+        },
+        Case {
             name: "claimed execution, no durable source",
             marker: false,
             durable_source: false,
@@ -274,10 +327,11 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         )
         .await?;
         let execution_attempt = SandboxActivationAttemptId::new();
+        let redrive_attempt = SandboxActivationAttemptId::new();
         let claim_attempt = match case.attempt {
             ClaimAttempt::Unassigned => None,
-            ClaimAttempt::Assigned => Some((execution_attempt, 1)),
-            ClaimAttempt::Superseded => Some((SandboxActivationAttemptId::new(), 1)),
+            ClaimAttempt::Assigned | ClaimAttempt::Superseded => Some((execution_attempt, 1)),
+            ClaimAttempt::Redrive => Some((redrive_attempt, 1)),
         };
         let marker = case.marker.then(LocalArtifactId::new);
         keep_wake_source(&fixture.pool, sandbox_id, node_id).await?;
@@ -300,7 +354,13 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
             .await?;
         }
         if case.execution == Execution::PredatesClaim {
-            insert_execution(&fixture.pool, sandbox_id, "-1 hour", execution_attempt).await?;
+            insert_execution(
+                &fixture.pool,
+                sandbox_id,
+                ExecutionAge::IdleForAnHour,
+                execution_attempt,
+            )
+            .await?;
         }
 
         let token = user_fresh_restore_token(
@@ -311,7 +371,34 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         );
 
         if case.execution == Execution::CreatedByClaim {
-            insert_execution(&fixture.pool, sandbox_id, "0 seconds", execution_attempt).await?;
+            insert_execution(
+                &fixture.pool,
+                sandbox_id,
+                ExecutionAge::Fresh,
+                execution_attempt,
+            )
+            .await?;
+            if matches!(
+                case.attempt,
+                ClaimAttempt::Superseded | ClaimAttempt::Redrive
+            ) {
+                // A redrive took the execution's fence over: it keeps the first
+                // claim's route and carries the redrive's attempt.
+                let mut takeover = fixture.pool.begin().await?;
+                let taken = pplx_space_sandbox_store::k8s_executions::activation_fence::claim_attempt_with_published_route(
+                    &mut *takeover,
+                    sandbox_id,
+                    1,
+                    redrive_attempt,
+                    SandboxTransitionTargetState::Started.as_str(),
+                    crate::controllers::substrate::kubernetes::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+                )
+                .await?;
+                takeover.commit().await?;
+                if taken != Some(redrive_attempt.as_uuid()) {
+                    return Err(format!("{}: the redrive took no execution over", case.name).into());
+                }
+            }
         }
         // The pod bound, so the row reads as placed on that node, as of now:
         // after the pre-restore snapshot was taken.
@@ -453,7 +540,7 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
     insert_execution(
         &fixture.pool,
         sandbox_id,
-        "0 seconds",
+        ExecutionAge::Fresh,
         SandboxActivationAttemptId::new(),
     )
     .await?;

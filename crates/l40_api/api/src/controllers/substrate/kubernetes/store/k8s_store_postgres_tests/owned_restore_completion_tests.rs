@@ -99,12 +99,11 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 // Stands for a takeover once the owner's lease and execution
                 // ownership window have expired, which a claim can't do
                 // sooner.
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(Uuid::now_v7())
-                .execute(&fixture.pool)
+                pplx_space_sandbox_test_fixtures::aged::restore_lease_taken_over(
+                    &fixture.pool,
+                    sandbox_id,
+                    Uuid::now_v7(),
+                )
                 .await?;
             }
             Shape::RolledBack => {

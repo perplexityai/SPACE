@@ -111,7 +111,6 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
     use std::sync::atomic::AtomicUsize;
 
     use axum::http::{Method, StatusCode};
-    use pplx_space_sql_locator::sql;
 
     use crate::controllers::substrate::RecoveryCharge;
     use crate::controllers::substrate::kubernetes::sandbox_pod_view::SandboxPodKey;
@@ -194,14 +193,11 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '301 seconds'
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(exec.generation)
-    .execute(&db.pool)
+    pplx_space_sandbox_test_fixtures::aged::execution_idle_past_ownership_ttl(
+        &db.pool,
+        sandbox_id,
+        exec.generation,
+    )
     .await?;
     let sandbox = substrate.store.require_sandbox(sandbox_id).await?;
 
