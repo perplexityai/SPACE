@@ -375,3 +375,36 @@ async fn an_uncertain_start_refuses_only_itself() {
     let seen = (Some(13), Some(installed(13)), true);
     assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }
+
+// Catches a start's refused install left unremembered, so a census reads its
+// slot as a mismatch.
+#[tokio::test]
+async fn a_start_remembers_a_refused_install() {
+    use crate::slot_pool::SlotOutcome;
+    use crate::slot_pool::firewall_rules::observe::Failure;
+    use crate::slot_pool::firewall_rules::tests::REFUSAL;
+    let bound = bind_all(None, Some(12)).await;
+    let lease = pooled(&bound.service).await;
+    // A reset left the leased slot blank, and nft now refuses.
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .remove(&bound.namespaces[0]);
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap_err();
+    let (sync, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        &bound.service.pool,
+    );
+    let round = bounded(sync.observe(pool, 12, 1).unwrap()).await;
+    let slots = &round.answer.as_ref().unwrap().slots;
+    let outcomes: Vec<_> = slots.iter().map(|slot| slot.outcome.clone()).collect();
+    let refused = SlotOutcome::Failed(Failure::InstallRefused {
+        error: REFUSAL.into(),
+    });
+    assert_eq!(outcomes, [refused, SlotOutcome::Verified]);
+}

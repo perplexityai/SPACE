@@ -116,14 +116,14 @@ pub(crate) struct Config {
 }
 
 /// One leased target, as a tick handled it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Handled {
     pub(crate) node: NodeId,
     pub(crate) step: Step,
 }
 
 /// What a tick did with a leased target.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
     Check(Check),
     Issue(Issuance),
@@ -152,7 +152,7 @@ enum Ending {
 }
 
 /// Every step's ending.
-const fn ending(step: Step) -> Ending {
+const fn ending(step: &Step) -> Ending {
     match step {
         Step::Check(
             Check::Asked(_)
@@ -175,7 +175,7 @@ const fn ending(step: Step) -> Ending {
             | OpenRefusal::LaterGeneration
             | OpenRefusal::NotIssued
             | OpenRefusal::NotATarget),
-        )) => Ending::Charge(refusal),
+        )) => Ending::Charge(*refusal),
         // Lapsed includes a node gone offline while issuance waited, which
         // mustn't be charged. A lease no longer ours isn't touched.
         Step::Issue(Issuance::AlreadyIssued(_) | Issuance::Refused(_))
@@ -214,8 +214,8 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
                 Step::IssueError
             }
         };
-        end(&mut conn, &target, step, config).await?;
-        log(target.rollout_id, target.node_id, step);
+        end(&mut conn, &target, &step, config).await?;
+        log(target.rollout_id, target.node_id, &step);
         return Ok(vec![Handled {
             node: target.node_id,
             step,
@@ -274,8 +274,8 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
                 }
             }
         };
-        held |= end(&mut conn, &target, step, config).await?;
-        log(rollout, target.node_id, step);
+        held |= end(&mut conn, &target, &step, config).await?;
+        log(rollout, target.node_id, &step);
         handled.push(Handled {
             node: target.node_id,
             step,
@@ -313,7 +313,7 @@ async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
 async fn end(
     conn: &mut PoolConnection<sqlx::Postgres>,
     target: &LeasedTarget,
-    step: Step,
+    step: &Step,
     config: &Config,
 ) -> Result<bool, DbError> {
     let revisit_in = config.policy.revisit_in;
@@ -342,7 +342,7 @@ async fn end(
 }
 
 /// One line per handled target; refusals an operator must clear are errors.
-fn log(rollout: RolloutId, node: NodeId, step: Step) {
+fn log(rollout: RolloutId, node: NodeId, step: &Step) {
     let round = round(step);
     match step {
         Step::Check(Check::Refused(
@@ -366,7 +366,7 @@ fn log(rollout: RolloutId, node: NodeId, step: Step) {
 }
 
 /// The round a step asked or judged, if any.
-const fn round(step: Step) -> Option<u64> {
+const fn round(step: &Step) -> Option<u64> {
     let Step::Check(check) = step else {
         return None;
     };
@@ -374,10 +374,11 @@ const fn round(step: Step) -> Option<u64> {
         Check::Asked(asked)
         | Check::Waiting(Wait::Answer(asked))
         | Check::Retried { asked, .. } => Some(asked.round),
-        Check::Waiting(Wait::Settling { round }) | Check::Done { round, .. } => Some(round),
+        Check::Waiting(Wait::Settling { round }) | Check::Done { round, .. } => Some(*round),
         Check::Charged {
             unproven:
                 Unproven::RulesMismatch { round }
+                | Unproven::InstallRefused { round, .. }
                 | Unproven::NoProof { round }
                 | Unproven::CensusUnowned { round },
             ..
@@ -385,10 +386,11 @@ const fn round(step: Step) -> Option<u64> {
         | Check::Failed {
             unproven:
                 Unproven::RulesMismatch { round }
+                | Unproven::InstallRefused { round, .. }
                 | Unproven::NoProof { round }
                 | Unproven::CensusUnowned { round },
             ..
-        } => Some(round),
+        } => Some(*round),
         Check::Charged {
             unproven: Unproven::WakeHeld,
             ..

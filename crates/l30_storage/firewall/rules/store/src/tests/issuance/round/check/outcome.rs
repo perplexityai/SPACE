@@ -210,8 +210,10 @@ struct Settled {
 }
 
 /// Catches an unowned census retried rather than failed, a last lease not
-/// failed or failed with a round or wakeup, and a failure miscounted. Also a
-/// failed item that a repeated call or a redrive touches.
+/// failed or failed with a round or wakeup, and a failure miscounted; an
+/// install refusal judged as a mismatch, without its slot and error, or more
+/// harshly than one. Also a failed item that a repeated call or a redrive
+/// touches.
 #[tokio::test(flavor = "current_thread")]
 async fn settled_answers_take_their_outcome() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -222,6 +224,24 @@ async fn settled_answers_take_their_outcome() -> TestResult {
         extra_namespaces: 2,
     };
     let last = MAX_ATTEMPTS.cast_signed() - 1;
+    // Named over the mismatch beside it.
+    let refused = || {
+        let error = "nft said no".to_owned();
+        [
+            MISMATCH[0].clone(),
+            SlotOutcome::Failed(Failure::InstallRefused { error }),
+        ]
+        .to_vec()
+    };
+    let install_refused = |round| Unproven::InstallRefused {
+        round,
+        slot_id: 1,
+        error: "nft said no".into(),
+    };
+    assert_eq!(
+        install_refused(3).to_string(),
+        "round 3: slot 1 refused the install: nft said no"
+    );
     let cases = [
         Settled {
             answer: Some((
@@ -245,6 +265,18 @@ async fn settled_answers_take_their_outcome() -> TestResult {
             answer: Some((Census::Complete, MISMATCH.to_vec())),
             charged: last,
             unproven: |round| Unproven::RulesMismatch { round },
+            fails: true,
+        },
+        Settled {
+            answer: Some((Census::Complete, refused())),
+            charged: 0,
+            unproven: install_refused,
+            fails: false,
+        },
+        Settled {
+            answer: Some((Census::Complete, refused())),
+            charged: last,
+            unproven: install_refused,
             fails: true,
         },
         Settled {
@@ -281,7 +313,7 @@ async fn settled_answers_take_their_outcome() -> TestResult {
         let outcome = checked(&db.pool, &target).await?;
         if !case.fails {
             assert!(
-                matches!(outcome, Check::Retried { unproven: u, .. } if u == unproven),
+                matches!(&outcome, Check::Retried { unproven: u, .. } if *u == unproven),
                 "{outcome:?}"
             );
             set_phase(&db.pool, rollout, "aborted").await?;
@@ -290,7 +322,7 @@ async fn settled_answers_take_their_outcome() -> TestResult {
         assert_eq!(
             outcome,
             Check::Failed {
-                unproven,
+                unproven: unproven.clone(),
                 attempts: target.attempts
             }
         );
@@ -393,7 +425,10 @@ async fn a_held_wakeup_charges_only_past_the_deadline() -> TestResult {
         let target = due(&db.pool, rollout).await?;
         assert_eq!(
             checked(&db.pool, &target).await?,
-            Check::Charged { unproven, attempts }
+            Check::Charged {
+                unproven: unproven.clone(),
+                attempts
+            }
         );
         let after = effects(&db.pool, rollout, node).await?;
         assert_eq!((after.trigger, after.observation), left);
