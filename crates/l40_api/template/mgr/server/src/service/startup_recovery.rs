@@ -548,7 +548,7 @@ impl DependentSandboxCheck {
 
     /// Why an invalid build of `(name, content_hash)` must stay, or `None`
     /// when nothing depends on it.
-    async fn keeps(&self, name: &str, content_hash: &str) -> Option<String> {
+    pub(super) async fn keeps(&self, name: &str, content_hash: &str) -> Option<String> {
         let answer = self
             .answer
             .get_or_init(|| async {

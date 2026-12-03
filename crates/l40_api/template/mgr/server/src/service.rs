@@ -448,6 +448,13 @@ pub struct TemplateManagerService {
     /// depends on, in any partition of the digest, since the set doesn't
     /// name one. A field so a test can answer without sandbox-manager.
     dependent_sandboxes: crate::eviction::FetchActiveFn,
+    /// The filesystem of a template cache dir. A field so a test can stand a
+    /// temporary directory in for a btrfs cache.
+    cache_filesystem: fn(&Path) -> crate::volume::CacheFilesystem,
+    /// When a lookup last tried to replace each plain build dir it found on
+    /// a btrfs cache, by `(template, build dir)`, so a build that can't be
+    /// replaced yet costs a release lookup at most once per interval.
+    plain_build_repairs: Arc<Mutex<HashMap<(String, String), std::time::Instant>>>,
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -1802,6 +1809,8 @@ impl TemplateManagerService {
             snapshot_repairs: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             snapshot_repair_cursor: Arc::new(Mutex::new(None)),
             dependent_sandboxes: Arc::new(|| Box::pin(fetch_build_referencing_sandbox_keys())),
+            cache_filesystem: crate::volume::CacheFilesystem::of,
+            plain_build_repairs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1877,6 +1886,9 @@ impl TemplateManagerService {
         service.artifact_store = TemplateArtifactStore::new(root);
         // No sandbox-manager here: no sandboxes depend on these builds.
         service.dependent_sandboxes = Arc::new(|| Box::pin(async { Ok(HashSet::new()) }));
+        // Whatever filesystem the host's temporary directory is on, these
+        // fixtures' plain build dirs are the expected shape.
+        service.cache_filesystem = |_| crate::volume::CacheFilesystem::NotBtrfs;
         Ok(service)
     }
 
@@ -1886,6 +1898,15 @@ impl TemplateManagerService {
         dependent_sandboxes: crate::eviction::FetchActiveFn,
     ) -> Self {
         self.dependent_sandboxes = dependent_sandboxes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cache_filesystem(
+        mut self,
+        cache_filesystem: fn(&Path) -> crate::volume::CacheFilesystem,
+    ) -> Self {
+        self.cache_filesystem = cache_filesystem;
         self
     }
 
@@ -2770,6 +2791,7 @@ mod adapter;
 mod import_helpers;
 mod lookup;
 mod memory_policy_cache;
+mod plain_build_repair;
 mod pools;
 mod snapshots;
 mod startup_recovery;
