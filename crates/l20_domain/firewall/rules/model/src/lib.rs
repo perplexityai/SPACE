@@ -21,8 +21,12 @@ pub use diff::{RuleChange, RuleRevisionDiff, diff};
 pub use enrollment::Enrollment;
 
 /// The manager epoch every node-manager reports, and the controller checks
-/// with, until the epoch is made durable. A node-manager restart keeps it, so
-/// a proof from before a restart still counts.
+/// with: fixed at 1 for milestone one, with no durable epoch planned. A
+/// node-manager restart keeps it, so a proof from before a restart still
+/// counts; the saved assignment, the restart pass and the launch gate cover
+/// restarts, so the epoch need not change on one. The epoch field stays in the
+/// protos, the store and the database, so a real counter, if ever needed,
+/// needs no protocol or schema change.
 pub const MILESTONE_ONE_MANAGER_EPOCH: u64 = 1;
 pub use model::{
     EmptyAllOfError, FirewallRuleRevision, IntegerRange, Ipv4Prefix, Match, Name, NameError,

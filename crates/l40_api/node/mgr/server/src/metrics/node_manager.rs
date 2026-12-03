@@ -74,6 +74,40 @@ pub fn lifecycle_rejected(method: &'static str, reason: &'static str) {
     );
 }
 
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// Why the firewall launch gate refused a sandbox launch.
+    LaunchRefusal {
+        /// An acceptance held or waited for the order past the launch's wait.
+        AcceptanceRunning => "acceptance_running",
+        /// The binding's worker ended.
+        BindingEnded => "binding_ended",
+        /// The node-wide pass was still running at the end of the wait.
+        PassRunning => "pass_running",
+        /// The node has accepted no assignment yet.
+        NoAssignment => "no_assignment",
+        /// The assignment record could not be read or confirmed.
+        StoreUnavailable => "store_unavailable",
+        /// The launch's own slot did not read back as a conclusive match.
+        Unverified => "unverified",
+        /// The launcher would open a namespace other than the one verified.
+        OtherNamespace => "other_namespace",
+    }
+);
+
+/// Each launch the firewall launch gate refused, only while the binding is on,
+/// even after its request timed out. Against the count of
+/// `node_mgr.lifecycle.handler_ms{method:LaunchSandbox}` it shows a worker
+/// that refuses every launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_launch_refused(reason: LaunchRefusal) {
+    counter(
+        "node_mgr.firewall_rules.launch_refused",
+        1,
+        &[tag("reason", reason)],
+    );
+}
+
 pub fn lifecycle_depth(method: &'static str, in_flight: usize, enqueued: usize) {
     let tags = [tag("method", method)];
     gauge("node_mgr.lifecycle.in_flight", in_flight as f64, &tags);

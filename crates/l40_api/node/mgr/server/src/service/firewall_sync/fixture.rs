@@ -25,8 +25,36 @@
 //! A node-wide binding also gates each runtime launch (`start`). A start waits
 //! for the pass to settle, then applies the accepted assignment to its own slot
 //! and launches only on a conclusive match there. A refused, dropped or failed
-//! start affects nothing else. Nothing signals a slot created after its pass
-//! listed.
+//! start changes no other start's result, and each refusal is logged and
+//! counted by its reason. Nothing signals a slot created after its pass listed.
+//!
+//! A start waits at most `wait` (30 s in production) in all for an acceptance
+//! and the pass. Its own apply has no deadline: the install runs under nft's
+//! 120 s budget and the readback under up to two 5 s ones, so a start can take
+//! about 160 s before its launch, plus untimed slot-store and scheduling waits.
+//! That is longer than node-manager's 120 s request limit, which the launch's
+//! earlier preparation also spends, and a caller's shorter deadline wins. A
+//! request that hits its limit first fails with `DEADLINE_EXCEEDED`, but the
+//! launch runs on as owned work: it still launches only on a conclusive match,
+//! after its caller has given up, and its refusal is still counted.
+//!
+//! Not covered:
+//! - An acceptance queued behind a slow start holds back every later start
+//!   until its delivery's deadline (node-ctl's 10 s, or up to 100 s with a
+//!   question), since the order queues readers behind a waiting writer. A
+//!   start still behind it after its wait is refused with "an acceptance is
+//!   still running". Held-back launches keep their lifecycle permits, so
+//!   launches beyond the lifecycle queue are rejected by lifecycle admission,
+//!   and a timed-out launch keeps its permit until it ends.
+//! - The gate proves the slot as the VM process starts. A restore then loads
+//!   its snapshot and resumes, and a standalone boot boots, after the order is
+//!   released, so an assignment accepted in between reaches that guest only
+//!   through the pass, as for any running guest. The slot counts as proved for
+//!   it only once a check reads it there.
+//! - Only that launch is gated. A resume un-pauses a guest that passed the
+//!   gate on a slot that stays leased, so every pass still reaches it and no
+//!   reset clears it. Sidecars aren't guest traffic: the rules match only
+//!   packets from the guest's tap.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -46,6 +74,7 @@ use crate::firewall::assignment::{
 };
 use crate::firewall::rules::Nft;
 use crate::firewall::rules::verify::Verification;
+use crate::metrics::node_manager::{self, LaunchRefusal};
 use crate::net::SlotInfo;
 use crate::proto::{
     FirewallAssignmentAcceptance, FirewallRulesAssignment, FirewallRulesQuestion,
@@ -296,13 +325,31 @@ impl FirewallSync {
         if !matches!(self.fixture.slots, BoundSlots::All) {
             return launch.await;
         }
-        let refused = |why: String| Status::failed_precondition(format!("firewall check: {why}"));
+        use LaunchRefusal::*;
+        // Every refusal, logged and counted once. Called while `_order` is
+        // held, so the generation is the one checked, except for an acceptance
+        // refusal, which logs whatever is accepted then.
+        let refuse = |reason: LaunchRefusal, why: &str, detail: Option<String>| {
+            let accepted = self.assignments.current().ok().flatten();
+            tracing::warn!(
+                generation = accepted.map(|accepted| accepted.generation),
+                slot_id = lease.slot,
+                sandbox_id = %lease.sandbox_id,
+                %reason,
+                why,
+                detail,
+                "launch refused by the firewall check"
+            );
+            node_manager::firewall_launch_refused(reason);
+            Status::failed_precondition(format!("firewall check: {why}"))
+        };
+        let refused = |reason, why| refuse(reason, why, None);
         let deadline = tokio::time::Instant::now() + self.fixture.wait;
         let Ok(_order) = tokio::time::timeout_at(deadline, self.order.read()).await else {
-            return Err(refused("an acceptance is still running".into()));
+            return Err(refused(AcceptanceRunning, "an acceptance is still running"));
         };
         if self.ended.is_cancelled() {
-            return Err(refused("the binding ended".into()));
+            return Err(refused(BindingEnded, "the binding ended"));
         }
         // After startup only a delivery arms a pass, so once this one settles
         // the worker stays off the slot until `_order` drops.
@@ -315,15 +362,17 @@ impl FirewallSync {
         tokio::select! {
             idle = tokio::time::timeout_at(deadline, idle) => {
                 if idle.is_err() {
-                    return Err(refused("the node-wide pass is still running".into()));
+                    return Err(refused(PassRunning, "the node-wide pass is still running"));
                 }
             }
-            () = self.ended.cancelled() => return Err(refused("the binding ended".into())),
+            () = self.ended.cancelled() => {
+                return Err(refused(BindingEnded, "the binding ended"));
+            }
         }
         let accepted = match self.assignments.current() {
             Ok(Some(accepted)) => accepted,
-            Ok(None) => return Err(refused("no accepted assignment".into())),
-            Err(error) => return Err(refused(error.to_string())),
+            Ok(None) => return Err(refused(NoAssignment, "no accepted assignment")),
+            Err(error) => return Err(refused(StoreUnavailable, &error.to_string())),
         };
         let request = SlotFirewallRequest {
             node_id: accepted.node_id,
@@ -345,14 +394,8 @@ impl FirewallSync {
         let attempt = match report {
             Ok(SlotFirewallReport::Attempted(attempt)) if attempt.verified() => attempt,
             report => {
-                tracing::warn!(
-                    generation = accepted.generation,
-                    slot_id = lease.slot,
-                    sandbox_id = %lease.sandbox_id,
-                    ?report,
-                    "launch refused: no conclusive firewall match on its slot"
-                );
-                return Err(refused("no conclusive match on the launch's slot".into()));
+                let why = "no conclusive match on the launch's slot";
+                return Err(refuse(Unverified, why, Some(format!("{report:?}"))));
             }
         };
         // The launcher opens the namespace by this path.
@@ -363,7 +406,10 @@ impl FirewallSync {
                 inode: entry.ino(),
             });
         if entry.ok() != Some(attempt.namespace) {
-            return Err(refused("the launch names another namespace".into()));
+            return Err(refused(
+                OtherNamespace,
+                "the launch names another namespace",
+            ));
         }
         // Under `_order`, so the match is still the accepted assignment's. A
         // guest whose launch fails or is dropped keeps its lease, so the next

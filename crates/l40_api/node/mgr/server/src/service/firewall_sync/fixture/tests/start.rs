@@ -2,7 +2,9 @@
 //! against the fake nft and a scripted launcher that records what it ran under.
 
 use std::sync::Mutex;
+use std::task::Poll;
 
+use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use pplx_space_node_runtime_core::proto::{
     ArtifactIntegrityRequirement, LaunchRuntimeRequest, LaunchRuntimeResponse,
     VerifiedRuntimeLaunch,
@@ -123,19 +125,15 @@ enum Refusal {
     LeasedAgain,
     /// The launch names slot 1's namespace entry.
     OtherNamespace,
-    /// The node-wide pass is held past the start's wait.
-    PassRunning,
-    /// An acceptance holds the order past the start's wait.
-    AcceptanceRunning,
+    BindingEnded,
 }
 
 // Catches a start launched without a usable assignment, on an idle slot's
 // earlier result, on a readback that mismatched, was inconclusive or never
-// ran, for an occupant or namespace other than the launch's own, or while the
-// pass still runs; a start that waits past its bound for an acceptance, a
-// refusal that ends the binding, or an unavailable store a later delivery
-// doesn't reopen, or whose newer record no pass reaches when that delivery is
-// refused.
+// ran, or for an occupant or namespace other than the launch's own; a refusal
+// not counted once by its reason, such as an ended binding's, a refusal that
+// ends the binding, or an unavailable store a later delivery doesn't reopen,
+// or whose newer record no pass reaches when that delivery is refused.
 #[tokio::test]
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
@@ -147,20 +145,13 @@ async fn a_start_that_does_not_verify_never_launches() {
         UnreadableNamespace,
         LeasedAgain,
         OtherNamespace,
-        PassRunning,
-        AcceptanceRunning,
+        BindingEnded,
     ] {
         let fault = matches!(case, Inconclusive).then_some(Fault::Unlistable);
         // Unaccepted where a delivery must commit and run a pass.
-        let unaccepted = matches!(case, NoAssignment | MatchedIdleThenMismatched | PassRunning);
+        let unaccepted = matches!(case, NoAssignment | MatchedIdleThenMismatched);
         let accepted = (!unaccepted).then_some(12);
-        // No wait: what the start waits for is held throughout.
-        let wait = match case {
-            PassRunning | AcceptanceRunning => Duration::ZERO,
-            _ => WAIT,
-        };
-        let ready = [SlotState::Ready; 2];
-        let mut bound = bind_slots(BoundSlots::All, fault, accepted, wait, &ready).await;
+        let mut bound = bind_all(fault, accepted).await;
         if let MatchedIdleThenMismatched = case {
             sync_all(&bound.service, 12).await;
             let matched = Some(Outcome::Matched);
@@ -170,7 +161,7 @@ async fn a_start_that_does_not_verify_never_launches() {
         let lease = pooled(&bound.service).await;
         let launched = launcher(&mut bound, &lease, acknowledged);
         let mut link = bound.host.link(0);
-        let (mut pass, mut accepting) = (None, None);
+        let binding = bound.service.firewall_sync.clone().unwrap();
         match case {
             NoAssignment | Inconclusive => {}
             Unavailable => {
@@ -188,28 +179,36 @@ async fn a_start_that_does_not_verify_never_launches() {
                 set_slot(&bound.service.pool, 0, SlotState::Leased, again);
             }
             OtherNamespace => link = bound.host.link(1),
-            PassRunning => {
-                let (entered, release) = gate(&bound.host.installed);
-                sync_all(&bound.service, 12).await;
-                bounded(entered).await.unwrap();
-                pass = Some(release);
-            }
-            AcceptanceRunning => {
-                let order = bound.service.firewall_sync.clone().unwrap().order.clone();
-                accepting = Some(order.try_write_owned().unwrap());
+            BindingEnded => {
+                bound.service.pool.shutdown_token.cancel();
+                bounded(binding.ended.cancelled()).await;
             }
         }
         let installs = bound.host.installs().len();
+        let capture = capture_counters_guard();
         let refused = start(&bound.service, &lease, &link).await.unwrap_err();
-        drop((pass, accepting));
+        let reason = match case {
+            NoAssignment => "no_assignment",
+            Unavailable => "store_unavailable",
+            OtherNamespace => "other_namespace",
+            BindingEnded => "binding_ended",
+            MatchedIdleThenMismatched | Inconclusive | UnreadableNamespace | LeasedAgain => {
+                "unverified"
+            }
+        };
+        assert_eq!(
+            counted(capture),
+            [(1, vec![format!("reason:{reason}")])],
+            "{case:?}"
+        );
         assert_eq!(
             refused.code(),
             Code::FailedPrecondition,
             "{case:?}: {refused}"
         );
         assert_eq!(*launched.lock().unwrap(), [], "{case:?}");
-        let binding = bound.service.firewall_sync.clone().unwrap();
-        assert!(!binding.ended.is_cancelled(), "{case:?}");
+        let ended = matches!(case, BindingEnded);
+        assert_eq!(binding.ended.is_cancelled(), ended, "{case:?}");
         if let Unavailable = case {
             // 13 reached the record unconfirmed, and the delivery that
             // reopens it is refused.
@@ -224,15 +223,6 @@ async fn a_start_that_does_not_verify_never_launches() {
             let swept = passed(&bound.service, 13).await.unwrap();
             assert_eq!(swept, [(0, matched), (1, matched)]);
         }
-        // Either refusal, not the apply's: a held pass owns the slot too.
-        let waited = match case {
-            PassRunning => Some("pass is still running"),
-            AcceptanceRunning => Some("acceptance is still running"),
-            _ => None,
-        };
-        if let Some(waited) = waited {
-            assert!(refused.message().contains(waited), "{refused}");
-        }
         if let MatchedIdleThenMismatched = case {
             assert_eq!(
                 bound.host.installs().len(),
@@ -240,6 +230,69 @@ async fn a_start_that_does_not_verify_never_launches() {
                 "no fresh install"
             );
         }
+    }
+}
+
+/// The count and tags of each launch refusal `capture` counted.
+fn counted(capture: CounterCaptureGuard) -> Vec<(u64, Vec<String>)> {
+    let counted = capture.finish().into_iter();
+    let refused =
+        counted.filter(|counter| counter.name == "node_mgr.firewall_rules.launch_refused");
+    refused
+        .map(|counter| (counter.value, counter.tags))
+        .collect()
+}
+
+// Catches a start refused later than its one deadline, as a doubled wait or a
+// fresh wait for the pass once the order frees would be, or earlier, or a
+// refusal there not counted once by its reason.
+#[tokio::test]
+async fn a_start_is_refused_at_its_one_deadline() {
+    let tick = Duration::from_millis(1);
+    // The order is freed after `held`, if at all, while the pass stays held.
+    for (held, waited, reason) in [
+        (None, "acceptance is still running", "acceptance_running"),
+        (Some(WAIT * 3 / 5), "pass is still running", "pass_running"),
+    ] {
+        let mut bound = bind_all(None, held.is_none().then_some(12)).await;
+        let mut pass = None;
+        if held.is_some() {
+            let (entered, release) = gate(&bound.host.installed);
+            sync_all(&bound.service, 12).await;
+            bounded(entered).await.unwrap();
+            pass = Some(release);
+        }
+        let lease = pooled(&bound.service).await;
+        let launched = launcher(&mut bound, &lease, acknowledged);
+        let binding = bound.service.firewall_sync.clone().unwrap();
+        let mut accepting = Some(binding.order.clone().try_write_owned().unwrap());
+        let link = bound.host.link(lease.slot);
+        // From here only `advance` moves time.
+        tokio::time::pause();
+        let capture = capture_counters_guard();
+        let mut starting = std::pin::pin!(start(&bound.service, &lease, &link));
+        assert!(futures_util::poll!(&mut starting).is_pending());
+        let mut left = WAIT;
+        if let Some(held) = held {
+            tokio::time::advance(held).await;
+            accepting = None;
+            assert!(futures_util::poll!(&mut starting).is_pending());
+            left -= held;
+        }
+        tokio::time::advance(left - tick).await;
+        assert!(futures_util::poll!(&mut starting).is_pending(), "{waited}");
+        // Timers round their deadline up to the next millisecond.
+        tokio::time::advance(2 * tick).await;
+        let Poll::Ready(Err(refused)) = futures_util::poll!(&mut starting) else {
+            panic!("not refused at the deadline: {waited}");
+        };
+        tokio::time::resume();
+        drop((accepting, pass));
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+        assert!(refused.message().contains(waited), "{refused}");
+        assert_eq!(counted(capture), [(1, vec![format!("reason:{reason}")])]);
+        assert_eq!(*launched.lock().unwrap(), []);
+        assert!(!binding.ended.is_cancelled());
     }
 }
 
