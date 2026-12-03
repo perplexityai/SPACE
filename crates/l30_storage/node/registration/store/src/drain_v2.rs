@@ -571,6 +571,12 @@ pub struct LockedV2Node {
     pub k8s_node_name: Option<String>,
     pub k8s_node_uid: Option<String>,
     pub instance_id: Option<String>,
+    /// The stored report lists nothing pending, blocked or unrecorded
+    /// ([`StoredV2Report::finished`]).
+    pub report_finished: bool,
+    /// When the loop stored that report (`report.reported_at`), in Unix
+    /// seconds by the database clock: which report the row holds.
+    pub report_reported_at: Option<i64>,
 }
 
 /// The locked node's v2 state, by its id `$1`.
@@ -588,7 +594,9 @@ static LOCKED_V2_NODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
                             ) IS NOT DISTINCT FROM COALESCE({FENCE}, k.instance_id),
                     FALSE
                 ) AS terminated_observed,
-                k.k8s_node_name, k.k8s_node_uid, k.instance_id
+                k.k8s_node_name, k.k8s_node_uid, k.instance_id,
+                COALESCE({REPORT_FINISHED}, FALSE) AS report_finished,
+                (n.drain_status->'report'->>'reported_at')::BIGINT AS report_reported_at
            FROM nodes n
            LEFT JOIN node_k8s k ON k.node_id = n.id
           WHERE n.id = $1"
@@ -887,53 +895,6 @@ pub async fn record_v2_report(
             .bind(report)
             .bind(running)
             .bind(evacuated)
-            .execute(executor.into_sqlx())
-            .await?
-            .rows_affected()
-            == 1,
-    )
-}
-
-/// `$1` = node id, `$2` = generation, `$3` = the sandboxes evacuated,
-/// `$4` = the drain phase.
-static ADD_V2_EVACUATED_STATEMENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let evacuated_total = id_set_union("evacuated_total", "$3");
-    sql!(format!(
-        "UPDATE nodes
-            SET drain_status = drain_status
-                    || jsonb_build_object('evacuated_total', {evacuated_total})
-          WHERE id = $1
-            AND drain_engine = 'v2'
-            AND drain_phase = $4
-            AND {GENERATION} = $2
-            AND EXISTS (
-                SELECT 1 FROM UNNEST($3::TEXT[]) AS added(id)
-                 WHERE NOT COALESCE(drain_status->'evacuated_total', '[]'::JSONB) ? added.id
-            )"
-    ))
-});
-
-/// Add `evacuated`, sandboxes the drain under `generation` no longer needs
-/// its node for, to `drain_status.evacuated_total`, which only grows, while
-/// the row is still that generation's v2 drain in `phase`: the terminate's
-/// released rows. A sandbox the node evicted before a report named it
-/// evacuated is counted this way. The row is written only when one of them
-/// isn't in the set yet. Returns whether it wrote: false when every one was
-/// counted already, or the row is no longer that generation's v2 drain in
-/// `phase`.
-pub async fn add_v2_evacuated(
-    executor: impl Executor<'_>,
-    node_id: NodeId,
-    generation: i64,
-    phase: &str,
-    evacuated: &[String],
-) -> Result<bool, DbError> {
-    Ok(
-        sqlx::query(sqlx::AssertSqlSafe(ADD_V2_EVACUATED_STATEMENT.as_str()))
-            .bind(node_id)
-            .bind(generation)
-            .bind(evacuated)
-            .bind(phase)
             .execute(executor.into_sqlx())
             .await?
             .rows_affected()
