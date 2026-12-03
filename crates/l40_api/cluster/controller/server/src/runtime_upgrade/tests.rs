@@ -730,9 +730,18 @@ fn the_trusted_template_buckets_are_the_internal_apis() {
             trusted: TrustedStorageBuckets::from_buckets(["trusted-templates", "mirror"]),
             allow_endpoint_overrides: false,
             allow_plaintext_endpoints: false,
+            custom_kernel_twins_enabled: false,
         }
     );
     assert!(on.enabled);
+
+    env.set(CUSTOM_KERNEL_TWINS_ENABLED_ENV, "true");
+    assert!(
+        template_storage_origins(&mut loop_on(), &env).custom_kernel_twins_enabled,
+        "custom-kernel twinning opts in via {CUSTOM_KERNEL_TWINS_ENABLED_ENV}"
+    );
+    let mut off = ReconcilerConfig::default();
+    assert!(!template_storage_origins(&mut off, &env).custom_kernel_twins_enabled);
 }
 
 /// With the loop on and no trusted buckets, the driver's client refuses a

@@ -357,4 +357,154 @@ fn standalone_seed_records_its_kernel_without_inventing_snapshot_support() {
     assert_eq!(vars["SPACE_SEED_KERNEL_FORMAT"], "linux-image");
     assert_eq!(vars["SPACE_SEED_STATE_FORMAT"], "");
     assert_eq!(vars["SPACE_SEED_STATE_FORMAT_VERSION"], "");
+
+    let arm_pin = crate::GuestKernelPin {
+        version: "7.2.8+".parse().unwrap(),
+        digest: Digest::sha256([3; 32]),
+    };
+    let arm_boot = super::pin_boot_component(&arm_pin).unwrap();
+    assert_eq!(arm_boot.format, None);
+    let pinned_arm = definition
+        .execution_requirements_with_boot_component(&arm_boot)
+        .unwrap();
+    let arm_binding = BuildExecutionBinding::from_response_with_boot(
+        Some(definition.reference()),
+        Some(&arm_boot),
+        ResolveExecutionEnvironmentResponse {
+            definition: Some((&definition).into()),
+            execution: Some((&pinned_arm).into()),
+            accepted_selection: 0,
+        },
+    )
+    .unwrap();
+    arm_binding.check_scratch_pin(Some(&arm_pin)).unwrap();
+    let mut pinned_cmd = tokio::process::Command::new("true");
+    arm_binding
+        .configure_scratch(&mut pinned_cmd, Some(&arm_pin))
+        .unwrap();
+}
+
+#[test]
+fn custom_guest_kernel_binds_on_e1_and_fails_closed_on_swap_or_foreign_catalog_kernel() {
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    let e0_binding = BuildExecutionBinding::from_response(None, fixture()).unwrap();
+    let catalog = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
+    let find = |name| catalog.iter().find(|entry| entry.name() == name).unwrap();
+    let (e1_def, foreign_def) = (
+        find("fc-1.17.0-linux-6.1.155").definition(),
+        find("fc-1.17.0-linux-6.18.44").definition(),
+    );
+    let e1_ref = e1_def.reference();
+    let resp = |exec: &ExecutionMetadata| ResolveExecutionEnvironmentResponse {
+        accepted_selection: 0,
+        definition: Some(e1_def.into()),
+        execution: Some(exec.into()),
+    };
+
+    let custom_digest = Digest::sha256([0x5a; 32]);
+    let pin = crate::GuestKernelPin {
+        version: "6.1.155-custom".parse().unwrap(),
+        digest: custom_digest,
+    };
+    let custom_boot = super::pin_boot_component(&pin).unwrap();
+    let custom_e1 = e1_def
+        .execution_requirements_with_boot_component(&custom_boot)
+        .unwrap();
+    let binding = BuildExecutionBinding::from_response_with_boot(
+        Some(e1_ref),
+        Some(&custom_boot),
+        resp(&custom_e1),
+    )
+    .unwrap();
+    binding.check_scratch_requirements(Arch::X86_64).unwrap();
+    binding.check_base_source(&custom_e1).unwrap();
+    let mut cmd = tokio::process::Command::new("true");
+    binding.configure_scratch(&mut cmd, Some(&pin)).unwrap();
+    let vars: std::collections::BTreeMap<_, _> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+        .collect();
+    assert_eq!(vars["SPACE_SEED_RUNTIME_VERSION"], "1.17.0");
+    assert_eq!(vars["SPACE_SEED_KERNEL_VERSION"], "6.1.155-custom");
+    assert_eq!(vars["SPACE_SEED_KERNEL_DIGEST"], custom_digest.to_string());
+
+    let unbound_custom = ExecutionMetadata::new(
+        custom_e1.runtime().clone(),
+        custom_e1.guest(),
+        custom_e1.state_format().cloned(),
+        custom_e1.components().to_vec(),
+    )
+    .unwrap();
+    binding.check_base_source(&unbound_custom).unwrap();
+    let mut metadata = TemplateMetadata::default();
+    metadata.set_execution_metadata(unbound_custom);
+    binding.bind_template(&mut metadata).unwrap();
+    assert_eq!(
+        metadata.execution_metadata().unwrap().unwrap().components()[0].digest,
+        Some(custom_digest)
+    );
+
+    let stock_e1 = e1_def.execution_requirements().unwrap();
+    assert!(super::source_boot_component(e1_ref, &stock_e1).is_none());
+    let bound_stock_e1 = e1_def.bind_execution(stock_e1.clone()).unwrap();
+    assert!(super::source_boot_component(e1_ref, &bound_stock_e1).is_none());
+    assert_eq!(
+        super::source_boot_component(e1_ref, &custom_e1),
+        Some(custom_e1.components().first().unwrap())
+    );
+    let stock_binding =
+        BuildExecutionBinding::from_response(Some(e1_ref), resp(&stock_e1)).unwrap();
+    let mut legacy_boot = custom_boot.clone();
+    legacy_boot.version = Some("legacy-5a5a5a5a5a5a".parse().unwrap());
+    let inherited = BuildExecutionBinding::from_response_with_boot(
+        Some(e1_ref),
+        Some(&legacy_boot),
+        resp(&custom_e1),
+    )
+    .unwrap();
+    let other_pin = crate::GuestKernelPin {
+        version: "6.1.155-other".parse().unwrap(),
+        digest: custom_digest,
+    };
+    for err in [
+        binding.bind(stock_e1.clone()).unwrap_err(),
+        stock_binding.bind(custom_e1.clone()).unwrap_err(),
+        stock_binding.check_base_source(&custom_e1).unwrap_err(),
+        BuildExecutionBinding::from_response_with_boot(
+            Some(e1_ref),
+            Some(&custom_boot),
+            resp(&stock_e1),
+        )
+        .unwrap_err(),
+        BuildExecutionBinding::from_response_with_boot(Some(e1_ref), None, resp(&custom_e1))
+            .unwrap_err(),
+        inherited.check_scratch_pin(Some(&other_pin)).unwrap_err(),
+    ] {
+        assert!(matches!(err, BuildExecutionBindingError::KernelPin));
+    }
+
+    let foreign_stock = foreign_def.execution_requirements().unwrap();
+    let foreign_boot = foreign_stock.components().first().unwrap();
+    let foreign_on_e1 = e1_def
+        .execution_requirements_with_boot_component(foreign_boot)
+        .unwrap();
+    assert_eq!(
+        super::source_boot_component(e1_ref, &foreign_on_e1),
+        Some(foreign_boot)
+    );
+    assert!(matches!(
+        BuildExecutionBinding::from_response_with_boot(
+            Some(e1_ref),
+            Some(foreign_boot),
+            resp(&foreign_on_e1)
+        ),
+        Err(BuildExecutionBindingError::Binding(
+            EnvironmentBindingError::BootComponents
+        ))
+    ));
+    e0_binding
+        .definition
+        .execution_requirements_with_boot_component(&custom_boot)
+        .unwrap_err();
 }

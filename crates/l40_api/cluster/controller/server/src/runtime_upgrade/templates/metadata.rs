@@ -78,14 +78,16 @@ impl TemplateDocument {
 
     /// The twin's document: this one, with `target`'s execution metadata,
     /// after checking that a build made under `source` cold boots under
-    /// `target` and that `target` runs the build's guest image.
+    /// `target` and that `target` runs the build's guest image. Non-stock
+    /// guest kernels require `custom_kernel_twins_enabled`.
     pub(super) fn twin(
         &self,
         target: &CompiledEnvironment,
         source: &ExecutionMetadata,
+        custom_kernel_twins_enabled: bool,
     ) -> Result<TwinDocument, MoveError> {
         let definition = target.definition();
-        definition.check_cold_boot_source(source).map_err(|error| {
+        let execution = target.cold_boot_execution(source).map_err(|error| {
             MoveError::Failed(format!(
                 "the build doesn't cold boot under {}: {error}",
                 definition.reference()
@@ -99,12 +101,19 @@ impl TemplateDocument {
                 definition.reference()
             )));
         }
-        let execution = definition.execution_requirements().map_err(|error| {
+        let stock = definition.execution_requirements().map_err(|error| {
             MoveError::Failed(format!(
                 "{}'s execution requirements: {error}",
                 definition.reference()
             ))
         })?;
+        if execution.components() != stock.components() && !custom_kernel_twins_enabled {
+            return Err(MoveError::Failed(format!(
+                "the build pins a non-stock guest kernel and {}=true is required to twin it under {}",
+                super::super::CUSTOM_KERNEL_TWINS_ENABLED_ENV,
+                definition.reference()
+            )));
+        }
         // The schema version the binding calls for, as the typed view
         // computes it.
         let mut typed = self.0.clone();

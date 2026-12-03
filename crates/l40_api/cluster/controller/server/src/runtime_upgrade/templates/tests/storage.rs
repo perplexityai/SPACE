@@ -669,3 +669,55 @@ async fn a_release_recorded_before_boot_components_is_twinned() -> TestResult {
     assert!(fixture.twin("seed", &hash).await?.is_some());
     Ok(())
 }
+
+#[test]
+fn a_custom_guest_kernel_release_requires_the_flag_and_preserves_its_kernel_on_e1() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::{ArtifactComponentKind, ArtifactComponentMetadata};
+
+    let (catalog, _, e1_ref) = environments();
+    let e0 = catalog.iter().find(|entry| entry.is_initial()).unwrap();
+    let e1 = catalog
+        .iter()
+        .find(|entry| entry.definition().reference() == e1_ref)
+        .unwrap();
+    let stock_e0 = e0.definition().execution_requirements().unwrap();
+    let custom_kernel = ArtifactComponentMetadata {
+        kind: ArtifactComponentKind::Kernel,
+        role: Some("boot".parse().unwrap()),
+        version: Some("6.1.155-custom".parse().unwrap()),
+        digest: Some(Digest::sha256([0x5a; 32])),
+        format: Some("vmlinux".parse().unwrap()),
+    };
+    let custom_source = pplx_space_execution_spec::ExecutionMetadata::new(
+        stock_e0.runtime().clone(),
+        stock_e0.guest(),
+        stock_e0.state_format().cloned(),
+        vec![custom_kernel.clone()],
+    )
+    .unwrap();
+    let mut source_meta = TemplateMetadata::default();
+    source_meta.set_execution_metadata(custom_source.clone());
+    let doc = metadata::TemplateDocument::parse(&serde_json::to_vec(&source_meta).unwrap())
+        .ok()
+        .unwrap();
+    let Err(MoveError::Failed(disabled_err)) = doc.twin(e1, &custom_source, false) else {
+        panic!("custom-kernel twinning must fail closed when disabled");
+    };
+    assert!(
+        disabled_err.contains(crate::runtime_upgrade::CUSTOM_KERNEL_TWINS_ENABLED_ENV),
+        "{disabled_err}"
+    );
+    assert!(matches!(
+        doc.twin(e0, &custom_source, true),
+        Err(MoveError::Failed(_))
+    ));
+    let twin = doc.twin(e1, &custom_source, true).ok().unwrap();
+    let parsed = metadata::TemplateDocument::parse(&twin.document)
+        .ok()
+        .unwrap();
+    let reread = parsed.execution().ok().flatten().unwrap();
+    assert_eq!(reread.environment(), Some(e1_ref));
+    assert_eq!(reread.runtime().version.as_str(), "1.17.0");
+    assert_eq!(reread.components(), std::slice::from_ref(&custom_kernel));
+}

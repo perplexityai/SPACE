@@ -16,6 +16,17 @@ impl RuntimeInventory {
         assets: &Path,
         kernels: &Path,
     ) -> Result<Self, RuntimeInventoryError> {
+        Self::discover_with_store_hook(store, initial, vendor, assets, kernels, || {})
+    }
+
+    fn discover_with_store_hook(
+        store: &ArtifactStore,
+        initial: &InitialEnvironment,
+        vendor: &Path,
+        assets: &Path,
+        kernels: &Path,
+        before_custom_kernels: impl FnOnce(),
+    ) -> Result<Self, RuntimeInventoryError> {
         let pre_kernels = super::PathFingerprint::directory(kernels)?;
         let k_imgs: Vec<_> = match &pre_kernels {
             super::PathFingerprint::DirectoryEntries(Some(es)) => es
@@ -30,7 +41,7 @@ impl RuntimeInventory {
             .into_iter()
             .chain([assets.join("default/kernel/vmlinux.bin")]);
         let m_fp = super::PathFingerprint::metadata;
-        let mut pre_files: Vec<_> = fixed.chain(k_imgs).map(|p| (p.clone(), m_fp(&p))).collect();
+        let pre_files: Vec<_> = fixed.chain(k_imgs).map(|p| (p.clone(), m_fp(&p))).collect();
         let mut inventory = Self::discover(
             [RuntimeInstallationRoot::new(
                 RuntimeKind::Firecracker,
@@ -240,13 +251,16 @@ impl RuntimeInventory {
             component.default_for_new = is_initial;
             component.legacy_default = is_initial && stock_legacy;
         }
+        before_custom_kernels();
+        let mut stage_files = Vec::new();
         let dirs = (assets, kernels, cache_parent);
-        inventory.stage_custom_kernels(store, initial, dirs, (&mut watched, &mut pre_files));
+        inventory.stage_custom_kernels(store, initial, dirs, (&mut watched, &mut stage_files));
         inventory.remember_paths(watched);
         inventory
             .fingerprints
             .push((kernels.to_path_buf(), pre_kernels));
         inventory.fingerprints.extend(pre_files);
+        inventory.fingerprints.extend(stage_files);
         Ok(inventory)
     }
 
@@ -734,9 +748,11 @@ impl RuntimeInventory {
                 }
                 let digest = computed.content_digest;
                 if !dir.matches_digest(digest) {
-                    let msg = "custom kernel digest does not match its directory";
-                    let s = std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
-                    self.record_custom_kernel_cache_error(&c_img, Some(dir), probe_err(&c_img, s));
+                    let err = crate::artifact_store::VerifyError::InvalidFile {
+                        path: c_img.clone(),
+                        problem: "custom kernel digest does not match its directory",
+                    };
+                    self.record_custom_kernel_cache_error(&c_img, Some(dir), err.into());
                     continue;
                 }
                 let origin = if is_cache {

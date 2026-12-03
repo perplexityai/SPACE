@@ -21,10 +21,16 @@
 //!   refuse is counted (`environment_placement.would_refuse`, by path and
 //!   reason) and logged.
 //! * on: bound work goes only to a node with evidence listing its
-//!   environment, E0 included. For bound work that match replaces the
-//!   state-format major-version comparison, the legacy runtime and guest
-//!   projections and, for a create or a pool adoption, the legacy kernel
-//!   check; every other recorded component is still checked.
+//!   environment, E0 included (or, on Direct create and warm-pool placement for
+//!   a pinned custom guest kernel in an environment that allows one, listing
+//!   the environment as known and policy-allowed while another usable
+//!   environment certifies the same managed runtime release digest and
+//!   `node_artifact_components` records the custom kernel; Direct restore still
+//!   requires `usable_environment_refs`). For bound work that match replaces
+//!   the state-format major-version comparison, the legacy runtime and guest
+//!   projections and, for a create or a pool adoption, the bound environment's
+//!   stock kernel check; pinned custom guest kernels and every other recorded
+//!   component are still checked.
 //!
 //! On Kubernetes, kube-scheduler picks the node, so the gate reaches placement
 //! through the pod instead: `pod_environment` records the work's environment
@@ -46,7 +52,7 @@ use pplx_space_env_vars::Environment;
 #[cfg(feature = "kubernetes")]
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_status_store::EnvironmentRefusal;
-use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 #[cfg(feature = "kubernetes")]
 use pplx_space_sandbox_pod::PodEnvironment;
 
@@ -298,6 +304,94 @@ pub async fn work_environment(
     .await
 }
 
+trait StoreHandle {
+    fn reborrow(&mut self) -> impl Executor<'_>;
+}
+
+impl StoreHandle for &Db {
+    fn reborrow(&mut self) -> impl Executor<'_> {
+        *self
+    }
+}
+
+impl StoreHandle for Tx<'_> {
+    fn reborrow(&mut self) -> impl Executor<'_> {
+        self
+    }
+}
+
+/// The kernel component digest the original release of `template` at
+/// `content_hash` records in `execution_metadata`, read under `gate`.
+pub async fn work_kernel_digest(
+    gate: EnvironmentPlacementGate,
+    db: &Db,
+    template: &str,
+    content_hash: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    let Some(content_hash) = content_hash.filter(|_| gate.evaluates()) else {
+        return Ok(None);
+    };
+    let mut handle = db;
+    match original_release_kernel_digest(&mut handle, template, content_hash).await {
+        Err(error) if !gate.refuses() => {
+            tracing::warn!(template, content_hash, %error, "shadow couldn't read kernel digest");
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+/// [`work_environment`] inside an open `REPEATABLE READ` snapshot `tx`.
+pub async fn snapshot_original_work_environment(
+    tx: &mut Tx<'_>,
+    template: &str,
+    content_hash: &str,
+    scope: BindingScope,
+) -> Result<Option<String>, DbError> {
+    build_binding(tx, BuildRelease::Original, template, content_hash, scope).await
+}
+
+/// [`work_kernel_digest`] inside an open `REPEATABLE READ` snapshot `tx`.
+pub async fn snapshot_original_work_kernel_digest(
+    tx: &mut Tx<'_>,
+    template: &str,
+    content_hash: &str,
+) -> Result<Option<String>, DbError> {
+    original_release_kernel_digest(tx, template, content_hash).await
+}
+
+async fn original_release_kernel_digest(
+    db: &mut impl StoreHandle,
+    template: &str,
+    content_hash: &str,
+) -> Result<Option<String>, DbError> {
+    let Some(id) = pplx_space_template_release_store::lookup::original_release_id(
+        db.reborrow(),
+        template,
+        content_hash,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(subject) =
+        pplx_space_template_release_store::release_subject(db.reborrow(), id).await?
+    else {
+        return Ok(None);
+    };
+    Ok(subject.execution_metadata.and_then(|meta| {
+        meta.get("components")?
+            .as_array()?
+            .iter()
+            .find(|c| c.get("kind").and_then(|k| k.as_str()) == Some("kernel"))?
+            .get("digest")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    }))
+}
+
 /// [`work_environment`] for the release a create of `template` at
 /// `content_hash` resolves (`pplx_space_template_release_store::resolved_release_sql`),
 /// else the original. A Kubernetes pod boots the environment its pod
@@ -347,7 +441,8 @@ async fn gated_work_environment(
     let Some(content_hash) = content_hash.filter(|_| gate.evaluates()) else {
         return Ok(None);
     };
-    match build_binding(db, release, template, content_hash, scope).await {
+    let mut handle = db;
+    match build_binding(&mut handle, release, template, content_hash, scope).await {
         Err(error) if !gate.refuses() => {
             tracing::warn!(
                 template,
@@ -363,7 +458,7 @@ async fn gated_work_environment(
 }
 
 async fn build_binding(
-    db: &Db,
+    db: &mut impl StoreHandle,
     release: BuildRelease,
     template: &str,
     content_hash: &str,
@@ -372,7 +467,7 @@ async fn build_binding(
     let release = match release {
         BuildRelease::Original => {
             pplx_space_template_release_store::lookup::original_release_environment(
-                db,
+                db.reborrow(),
                 template,
                 content_hash,
             )
@@ -381,7 +476,7 @@ async fn build_binding(
         #[cfg(feature = "kubernetes")]
         BuildRelease::Resolved => {
             match pplx_space_template_release_store::resolved_release(
-                db,
+                db.reborrow(),
                 template,
                 content_hash,
                 pplx_space_execution_catalog::catalog::initial_environment_reference(),
@@ -391,7 +486,7 @@ async fn build_binding(
                 Some((_, environment)) => environment,
                 None => {
                     pplx_space_template_release_store::lookup::original_release_environment(
-                        db,
+                        db.reborrow(),
                         template,
                         content_hash,
                     )
@@ -401,8 +496,11 @@ async fn build_binding(
         }
         #[cfg(feature = "kubernetes")]
         BuildRelease::Id(release_id) => {
-            pplx_space_template_release_store::lookup::release_environment_by_id(db, release_id)
-                .await?
+            pplx_space_template_release_store::lookup::release_environment_by_id(
+                db.reborrow(),
+                release_id,
+            )
+            .await?
         }
     };
     match (release, scope) {
@@ -412,7 +510,7 @@ async fn build_binding(
             // A twin's build shares the template and hash, so its holders'
             // binding is the twin's, not this release's.
             let twins = pplx_space_template_release_store::lookup::bound_release_environments(
-                db,
+                db.reborrow(),
                 template,
                 content_hash,
                 pplx_space_execution_catalog::catalog::initial_environment_reference(),
@@ -423,7 +521,7 @@ async fn build_binding(
             // because a tag on a legacy unprefixed release reports that
             // spelling while the digest's holders record the `sha256:` one.
             pplx_space_node_template_inventory_store::agreed_build_environment(
-                db,
+                db.reborrow(),
                 template,
                 content_hash,
                 &twins,

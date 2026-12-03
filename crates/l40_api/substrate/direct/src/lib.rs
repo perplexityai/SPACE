@@ -47,16 +47,22 @@
 //!   work, by mode: off ignores it, shadow counts and logs the candidates it
 //!   would refuse, and on leaves them out and lets the environment match
 //!   stand in for the state-format major-version check, the legacy runtime
-//!   and guest projections, and for creates and pool adoption the legacy
-//!   kernel check. Those checks survive, for unbound work and while the gate
-//!   isn't on: the format check in the cached-ready and last-known create
-//!   candidates and the source and remote restore candidates, the projections
-//!   in every candidate statement, the kernel check in the two create
-//!   statements and the pool statement. Other recorded components are checked
-//!   in every mode. The two create statements are filtered in Rust, so when
-//!   on refuses every holder a create that may pull (it names a build and
-//!   needs neither a base snapshot nor a pool) goes on to pull-on-create; one
-//!   no holder was refused for fails as off.
+//!   and guest projections, and for creates and pool adoption the bound
+//!   environment's stock kernel check. Pinned custom guest kernels remain
+//!   checked against `node_artifact_components` across cached, last-known,
+//!   pooled and pull-on-create candidates, and in an environment that allows
+//!   them a worker whose policy allows the environment, whose usable
+//!   environments certify the same managed runtime release digest, and that
+//!   stages the custom kernel SHA-256 is admitted without the stock kernel.
+//!   Those checks survive, for unbound work and while the gate isn't on: the
+//!   format check in the cached-ready and last-known create candidates and the
+//!   source and remote restore candidates, the projections in every candidate
+//!   statement, the kernel check in the two create statements and the pool
+//!   statement. Other recorded components are checked in every mode. The two
+//!   create statements are filtered in Rust, so when on refuses every holder a
+//!   create that may pull (it names a build and needs neither a base snapshot
+//!   nor a pool) goes on to pull-on-create; one no holder was refused for fails
+//!   as off.
 //! - With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on
 //!   ([`pplx_space_substrate::ActivationClientAttribution`], read in
 //!   `Substrate::from_env_with_lifecycle`), a create records its activating
@@ -178,6 +184,8 @@ fn network_policy_to_proto(policy: &NetworkPolicyV1) -> NetworkPolicyProto {
 }
 
 use pplx_space_substrate::override_request_policy;
+
+mod environment_kernels;
 
 #[derive(Debug, Clone)]
 struct DirectNode {
@@ -1935,6 +1943,7 @@ impl DirectSubstrate {
         let environment = self
             .work_environment(template, content_hash, BindingScope::Release)
             .await?;
+        let release_kernel_digest = self.work_kernel_digest(template, content_hash).await?;
         // A candidate is gated by its own inventory row's binding, the build a
         // create with no environment preference runs when the node has a
         // legacy-partition one, and by the release's environment
@@ -1947,6 +1956,8 @@ impl DirectSubstrate {
             managed_by: SubstrateKind::Space,
             refuse,
             release_environment: environment.as_deref(),
+            release_kernel_digest: release_kernel_digest.as_deref(),
+            catalog: environment_kernels::catalog_binds(),
         };
         let cached_ready =
             placement_candidates::cached_ready_worker_create_candidates(&self.pool, binds)
@@ -2030,6 +2041,23 @@ impl DirectSubstrate {
         .db_context("failed to read the template build's environment")
     }
 
+    /// [`work_kernel_digest`](pplx_space_substrate_placement::environment_placement::work_kernel_digest)
+    /// under this substrate's gate.
+    async fn work_kernel_digest(
+        &self,
+        template: &str,
+        content_hash: Option<&str>,
+    ) -> Result<Option<String>, SubstrateError> {
+        pplx_space_substrate_placement::environment_placement::work_kernel_digest(
+            self.environment_placement,
+            &self.pool,
+            template,
+            content_hash,
+        )
+        .await
+        .db_context("failed to read the template build's kernel digest")
+    }
+
     /// Workers that can pull `template` at `content_hash` and create from it,
     /// holders of the build included. A holder is gated as a cached candidate
     /// is: by its own row's binding, else the release's. Any other candidate
@@ -2042,23 +2070,12 @@ impl DirectSubstrate {
         content_hash: Option<&str>,
         runtime: &str,
     ) -> Result<Vec<DirectNode>, SubstrateError> {
-        let environment = self
-            .work_environment(template, content_hash, BindingScope::ReleaseOrHolders)
-            .await?;
-        let release_environment = self
-            .work_environment(template, content_hash, BindingScope::Release)
-            .await?;
-        let candidates = placement_candidates::pull_on_create_worker_candidates(
+        let candidates = environment_kernels::pull_on_create_candidates(
             &self.pool,
-            placement_candidates::PullOnCreateBinds {
-                runtime,
-                managed_by: SubstrateKind::Space,
-                build_environment: environment.as_deref(),
-                refuse: self.environment_placement.refuses(),
-                template,
-                content_hash,
-                release_environment: release_environment.as_deref(),
-            },
+            self.environment_placement,
+            template,
+            content_hash,
+            runtime,
         )
         .await
         .db_context("failed to select pull-on-create worker node")?
@@ -2080,6 +2097,10 @@ impl DirectSubstrate {
             .work_environment(template, content_hash, BindingScope::Release)
             .await
             .map_err(ControllerError::from)?;
+        let release_kernel_digest = self
+            .work_kernel_digest(template, content_hash)
+            .await
+            .map_err(ControllerError::from)?;
         let candidates: Vec<DirectPoolCandidate> = placement_candidates::pooled_worker_candidates(
             &self.pool,
             placement_candidates::PooledCandidateBinds {
@@ -2089,6 +2110,8 @@ impl DirectSubstrate {
                 managed_by: SubstrateKind::Space,
                 refuse: self.environment_placement.refuses(),
                 release_environment: environment.as_deref(),
+                release_kernel_digest: release_kernel_digest.as_deref(),
+                catalog: environment_kernels::catalog_binds(),
             },
         )
         .await

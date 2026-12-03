@@ -16,7 +16,8 @@ use super::direct_seed::{
     direct_node, endpoint, inventory, node, snapshot, snapshot_reachable, worker,
 };
 use crate::direct::placement_candidates::{
-    self, CreateCandidateBinds, GatedCandidateRow, PooledCandidateBinds, PullOnCreateBinds,
+    self, CreateCandidateBinds, EnvironmentCatalogBinds, GatedCandidateRow, PooledCandidateBinds,
+    PullOnCreateBinds,
 };
 
 const TEMPLATE: &str = "placement-template";
@@ -33,6 +34,8 @@ fn create_binds(require_base_snapshot: bool) -> CreateCandidateBinds<'static> {
         managed_by: SubstrateKind::Space,
         refuse: false,
         release_environment: None,
+        release_kernel_digest: None,
+        catalog: EnvironmentCatalogBinds::default(),
     }
 }
 
@@ -233,6 +236,8 @@ fn pull_binds(environment: Option<&str>, refuse: bool) -> PullOnCreateBinds<'_> 
         content_hash: Some(HASH),
         // A holder's row names no binding, so the release's gates it.
         release_environment: environment,
+        release_kernel_digest: None,
+        catalog: EnvironmentCatalogBinds::default(),
     }
 }
 
@@ -287,10 +292,11 @@ async fn pull_on_create_candidates_need_no_build_but_a_fresh_ready_snapshot() ->
             .all(|row| row.environment_refusal.as_deref() == Some(NO_EVIDENCE))
     );
     // A holder is gated by its own row's binding, else the release's; any
-    // other candidate by the build's.
+    // other candidate by the build's, even when `content_hash` is bare hex.
     let split = placement_candidates::pull_on_create_worker_candidates(
         pool,
         PullOnCreateBinds {
+            content_hash: Some("aaaa"),
             release_environment: None,
             ..pull_binds(Some("managed-env"), false)
         },
@@ -327,6 +333,8 @@ fn pooled_binds(environment: Option<&str>, refuse: bool) -> PooledCandidateBinds
         managed_by: SubstrateKind::Space,
         refuse,
         release_environment: environment,
+        release_kernel_digest: None,
+        catalog: EnvironmentCatalogBinds::default(),
     }
 }
 
@@ -437,6 +445,166 @@ async fn start_eligible_count_tolerates_missing_and_stale_snapshots() -> TestDbR
     assert_eq!(
         placement_candidates::count_start_eligible_workers(pool, SubstrateKind::Kubernetes).await?,
         0
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bound_unmatched_kernel_digest_still_requires_artifact_match_when_pin_is_null()
+-> TestDbResult<()> {
+    const ENV_REF: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let holder = worker(pool, "unmatched-kernel").await?;
+    snapshot(pool, holder, "ready", false).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE node_status_snapshots
+         SET execution_inventory_status = 'complete',
+             execution_inventory_received_at = NOW(),
+             environment_refs_received_at = NOW(),
+             known_environment_refs = ARRAY[$2],
+             usable_environment_refs = ARRAY[$2]
+         WHERE node_id = $1"
+    ))
+    .bind(holder)
+    .bind(ENV_REF)
+    .execute(pool)
+    .await?;
+    inventory(pool, holder, TEMPLATE, HASH, true, 1).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO node_template_components (
+             node_id, template_name, content_hash, kind, role_key, version, digest, format
+         )
+         VALUES ($1, $2, $3, 'kernel', 'boot', '6.1.155', 'sha256:cccc', 'vmlinux')"
+    ))
+    .bind(holder)
+    .bind(TEMPLATE)
+    .bind(HASH)
+    .execute(pool)
+    .await?;
+
+    let (env_refs, rt_digests) = ([ENV_REF.into()], ["sha256:bbbb".into()]);
+    let (stock_kernels, allows_pinned) = ([Some("sha256:dddd".into())], [false]);
+    let catalog = EnvironmentCatalogBinds {
+        environment_refs: &env_refs,
+        runtime_digests: &rt_digests,
+        stock_kernel_digests: &stock_kernels,
+        allows_pinned_kernels: &allows_pinned,
+    };
+    let binds = CreateCandidateBinds {
+        content_hash: Some(HASH),
+        refuse: true,
+        release_environment: Some(ENV_REF),
+        catalog,
+        ..create_binds(true)
+    };
+    assert!(
+        placement_candidates::cached_ready_worker_create_candidates(pool, binds)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        placement_candidates::last_known_worker_create_candidates(pool, binds)
+            .await?
+            .is_empty()
+    );
+    let pooled = PooledCandidateBinds {
+        content_hash: Some(HASH),
+        catalog,
+        ..pooled_binds(Some(ENV_REF), true)
+    };
+    assert!(
+        placement_candidates::pooled_worker_candidates(pool, pooled)
+            .await?
+            .is_empty()
+    );
+
+    // Digest-less `boot` kernel with mismatched version isn't exempted when `pinned_kernel.digest` is null.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO runtime_environments (environment_ref, runtime, runtime_version, kernel_version, state_format_name, state_format_version) VALUES ($1, 'fc', '1.17.0', '6.1.155', 'firecracker-snapshot', '12.0.0') ON CONFLICT (environment_ref) DO NOTHING"
+    ))
+    .bind(ENV_REF)
+    .execute(pool)
+    .await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE node_template_components SET digest = NULL, version = '6.1.999-custom', role_key = 'boot' WHERE node_id = $1 AND template_name = $2"
+    ))
+    .bind(holder)
+    .bind(TEMPLATE)
+    .execute(pool)
+    .await?;
+    assert!(
+        placement_candidates::cached_ready_worker_create_candidates(pool, binds)
+            .await?
+            .is_empty()
+    );
+
+    // Without the component row, stock evidence admits `holder`, so a malformed
+    // `release_kernel_digest` is what refuses it (`environment_not_usable`).
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM node_template_components WHERE node_id = $1 AND template_name = $2"
+    ))
+    .bind(holder)
+    .bind(TEMPLATE)
+    .execute(pool)
+    .await?;
+    let pinnable = [true];
+    let pinnable_catalog = EnvironmentCatalogBinds {
+        allows_pinned_kernels: &pinnable,
+        ..catalog
+    };
+    let pinnable_binds = CreateCandidateBinds {
+        catalog: pinnable_catalog,
+        ..binds
+    };
+    let stock_ok =
+        placement_candidates::cached_ready_worker_create_candidates(pool, pinnable_binds).await?;
+    assert_eq!(ids(&stock_ok), HashSet::from([holder]));
+
+    let malformed = placement_candidates::cached_ready_worker_create_candidates(
+        pool,
+        CreateCandidateBinds {
+            refuse: false,
+            release_kernel_digest: Some("malformed-digest"),
+            ..pinnable_binds
+        },
+    )
+    .await?;
+    assert_eq!(
+        (
+            malformed.len(),
+            malformed[0].id,
+            malformed[0].environment_refusal.as_deref()
+        ),
+        (1, holder, Some("environment_not_usable"))
+    );
+
+    // If a holder-derived `build_environment` outlives its holder row, pull
+    // refuses rather than admitting without verifying the vanished holder's kernel.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM node_template_inventory WHERE node_id = $1 AND template_name = $2"
+    ))
+    .bind(holder)
+    .bind(TEMPLATE)
+    .execute(pool)
+    .await?;
+    let stale_pull = placement_candidates::pull_on_create_worker_candidates(
+        pool,
+        PullOnCreateBinds {
+            content_hash: Some(HASH),
+            release_environment: None,
+            catalog: pinnable_catalog,
+            ..pull_binds(Some(ENV_REF), false)
+        },
+    )
+    .await?;
+    assert_eq!(
+        (
+            stale_pull.len(),
+            stale_pull[0].id,
+            stale_pull[0].environment_refusal.as_deref()
+        ),
+        (1, holder, Some("environment_not_usable"))
     );
     Ok(())
 }

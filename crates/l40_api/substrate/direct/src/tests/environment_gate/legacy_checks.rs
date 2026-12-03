@@ -160,6 +160,44 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
         cached_create(&gated(&fixture, Off), BOUND_E1, CreateBootMode::Cold).await?,
         BTreeSet::new()
     );
+
+    // Mixed-version safety: when a newer worker certifies an environment (`E1`
+    // here isn't in the compiled catalog) and publishes its managed stock
+    // kernel with a SHA-256 digest in `node_template_components` only, cached,
+    // pooled, and last-known placement still rely on `usable_environment_refs`.
+    publish_template_builds(
+        &fixture.pool,
+        node,
+        HASH,
+        "fc",
+        "9.0.0",
+        1,
+        &[(BOUND_E1, Some(E1))],
+    )
+    .await?;
+    let newer_stock = format!("sha256:{}", "e1".repeat(32));
+    for holder in [node, degraded] {
+        pplx_space_node_template_inventory_store::upsert_published_template_components(
+            &fixture.pool,
+            holder,
+            &serde_json::json!([{
+                "template_name": BOUND_E1,
+                "content_hash": HASH,
+                "execution_components": [{"kind": "kernel", "role_key": "boot", "version": "6.18.44", "digest": newer_stock, "format": "vmlinux"}],
+            }]),
+        )
+        .await?;
+    }
+    assert_eq!(
+        cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
+        BTreeSet::from([node]),
+    );
+    assert_eq!(pooled(&on, BOUND_E1).await?, BTreeSet::from([node]));
+    forget_templates(&fixture.pool, node).await?;
+    assert_eq!(
+        cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
+        BTreeSet::from([degraded]),
+    );
     Ok(())
 }
 
@@ -489,5 +527,302 @@ async fn a_pull_keeps_the_projection_check_for_a_holder_of_the_unbound_build() -
              the other holders agree on"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestResult {
+    use pplx_space_cpu_arch::Arch::X86_64;
+    use pplx_space_execution_catalog::catalog::{CompiledEnvironment, InitialEnvironment};
+    use pplx_space_execution_spec::{
+        EXECUTION_POLICY_SCHEMA_VERSION, EnvironmentReference, ExecutionPolicyObservation,
+    };
+    use pplx_space_node_template_inventory_store::{
+        delete_node_templates, upsert_published_template_components,
+    };
+
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let e0 = InitialEnvironment::for_architecture(X86_64)?.definition()?;
+    let catalog = CompiledEnvironment::cached_for_architecture(X86_64)?;
+    let find = |name| catalog.iter().find(|env| env.name() == name).unwrap();
+    let (e1, e2) = (
+        find("fc-1.17.0-linux-6.1.155"),
+        find("fc-1.17.0-linux-6.18.44"),
+    );
+    let (e0_ref, e1_ref, e2_ref) = (
+        e0.reference().to_string(),
+        e1.definition().reference().to_string(),
+        e2.definition().reference().to_string(),
+    );
+    let stock_digest = e1.kernel().unwrap().sha256.to_string();
+    let custom_digest = "sha256:9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f";
+
+    let mut stock_nodes = Vec::new();
+    for ep in ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"] {
+        let seed = SnapshotSeed::default();
+        stock_nodes.push(seed_node(&fixture.pool, ep, seed, &[&e1_ref], "12.0.0").await?);
+    }
+    let [stock_only, with_custom, degraded_stock] = stock_nodes.try_into().unwrap();
+    degrade(&fixture.pool, degraded_stock).await?;
+
+    // Workers without E1's stock kernel: admitted only when policy allows E1,
+    // sibling `e2_ref` certifies E1's 1.17.0 release digest, and custom kernel is staged.
+    let known = vec![e0_ref.clone(), e1_ref.clone(), e2_ref.clone()];
+    let policy = |allowed: &[EnvironmentReference]| {
+        ExecutionPolicyObservation::new(
+            EXECUTION_POLICY_SCHEMA_VERSION,
+            allowed.to_vec(),
+            Some(e0.reference()),
+            true,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let allow_e1 = policy(&[
+        e0.reference(),
+        e1.definition().reference(),
+        e2.definition().reference(),
+    ]);
+    let disallow_e1 = policy(&[e0.reference(), e2.definition().reference()]);
+    let seed_without_stock = async |ep: &str,
+                                    usable: &[String],
+                                    pol: &ExecutionPolicyObservation|
+           -> TestResult<NodeId> {
+        let node = NodeId::new();
+        let snap = "firecracker-snapshot";
+        insert_ready_worker_for_runtime(&fixture.pool, node, ep, "fc", "1.17.0", snap, "12.0.0")
+            .await?;
+        let seed = SnapshotSeed {
+            environment_refs_secs_ago: None,
+            ..Default::default()
+        };
+        upsert_snapshot(&fixture.pool, node, seed).await?;
+        sqlx::query(sql!(
+            "UPDATE node_status_snapshots
+             SET usable_environment_refs = $2,
+                 known_environment_refs = $3,
+                 environment_refs_received_at = NOW(),
+                 execution_policy = $4,
+                 execution_policy_received_at = NOW()
+             WHERE node_id = $1"
+        ))
+        .bind(node)
+        .bind(usable)
+        .bind(&known)
+        .bind(sqlx::types::Json(pol))
+        .execute(&fixture.pool)
+        .await?;
+        Ok(node)
+    };
+    let (usable_e2, usable_e0) = (vec![e2_ref.clone()], vec![e0_ref.clone()]);
+    let custom_without_stock_e1 = seed_without_stock("127.0.0.1:4", &usable_e2, &allow_e1).await?;
+    let disallowed_policy_custom =
+        seed_without_stock("127.0.0.1:5", &usable_e2, &disallow_e1).await?;
+    let unverified_runtime_custom =
+        seed_without_stock("127.0.0.1:6", &usable_e0, &allow_e1).await?;
+    let degraded_custom_without_stock =
+        seed_without_stock("127.0.0.1:7", &usable_e2, &allow_e1).await?;
+    degrade(&fixture.pool, degraded_custom_without_stock).await?;
+
+    let installed_custom = [execution_inventory::ArtifactComponent {
+        kind: "kernel".into(),
+        role_key: "boot".into(),
+        version_key: "6.1.155".into(),
+        digest_key: custom_digest.into(),
+        format_key: "vmlinux".into(),
+        version: Some("6.1.155".into()),
+        digest: Some(custom_digest.into()),
+        format: Some("vmlinux".into()),
+        default_for_new: false,
+        legacy_default: false,
+    }];
+    let custom_holders = [
+        with_custom,
+        custom_without_stock_e1,
+        disallowed_policy_custom,
+        unverified_runtime_custom,
+    ];
+    let mut tx = fixture.pool.begin().await?;
+    for node in custom_holders
+        .into_iter()
+        .chain([degraded_custom_without_stock])
+    {
+        execution_inventory::upsert_artifact_components(&mut *tx, node, &installed_custom).await?;
+    }
+    tx.commit().await?;
+
+    let release_custom_digest = format!("sha256:{}", "9F".repeat(32));
+    for (template, digest) in [
+        ("stock-e1", stock_digest.as_str()),
+        ("custom-e1", release_custom_digest.as_str()),
+    ] {
+        insert_template_if_absent(&fixture.pool, template).await?;
+        let meta = serde_json::json!({
+            "environment": e1_ref,
+            "components": [{"kind": "kernel", "role": "boot", "version": "6.1.155", "digest": digest, "format": "vmlinux"}]
+        });
+        let mut tx = fixture.pool.begin().await?;
+        pplx_space_template_release_store::registration::insert_release(
+            &mut *tx,
+            template,
+            "fc",
+            HASH,
+            None,
+            Some(&meta),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    let templates = [
+        ("stock-e1", Some(e1_ref.as_str())),
+        ("custom-e1", Some(e1_ref.as_str())),
+    ];
+    let payload = serde_json::json!([
+        { "template_name": "stock-e1", "content_hash": HASH, "execution_components": [{"kind": "kernel", "role_key": "boot", "version": "6.1.155", "digest": stock_digest, "format": "vmlinux"}] },
+        { "template_name": "custom-e1", "content_hash": HASH, "execution_components": [{"kind": "kernel", "role_key": "boot", "version": "6.1.155", "digest": custom_digest, "format": "vmlinux"}] },
+    ]);
+    for node in [stock_only, degraded_stock, degraded_custom_without_stock]
+        .into_iter()
+        .chain(custom_holders)
+    {
+        publish_template_builds(&fixture.pool, node, HASH, "fc", "12.0.0", 1, &templates).await?;
+        upsert_published_template_components(&fixture.pool, node, &payload).await?;
+    }
+    let on = gated(&fixture, On);
+    for (template, expected) in [
+        ("stock-e1", BTreeSet::from([stock_only, with_custom])),
+        (
+            "custom-e1",
+            BTreeSet::from([with_custom, custom_without_stock_e1]),
+        ),
+    ] {
+        assert_eq!(
+            cached_create(&on, template, CreateBootMode::Cold).await?,
+            expected
+        );
+        assert_eq!(pooled(&on, template).await?, expected);
+        assert_eq!(pull_create(&on, template).await?, expected);
+    }
+
+    let legacy_holders = BTreeSet::from(custom_holders);
+    for gate in [Off, Shadow] {
+        let substrate = gated(&fixture, gate);
+        assert_eq!(
+            cached_create(&substrate, "custom-e1", CreateBootMode::Cold).await?,
+            legacy_holders
+        );
+        assert_eq!(pooled(&substrate, "custom-e1").await?, legacy_holders);
+    }
+
+    // Dropping ready custom-capable holders falls back to last-known degraded,
+    // and dropping degraded too yields a cache miss (not Unavailable) so pull runs.
+    for node in &legacy_holders {
+        delete_node_templates(&fixture.pool, *node, &["custom-e1".into()]).await?;
+    }
+    assert_eq!(
+        cached_create(&on, "custom-e1", CreateBootMode::Cold).await?,
+        BTreeSet::from([degraded_custom_without_stock]),
+    );
+    delete_node_templates(
+        &fixture.pool,
+        degraded_custom_without_stock,
+        &["custom-e1".into()],
+    )
+    .await?;
+    // A holder whose published kernel row omits `digest` cannot suppress the
+    // release pin: `stock_only` is refused across cached, pooled, and pull.
+    publish_template_builds(
+        &fixture.pool,
+        stock_only,
+        HASH,
+        "fc",
+        "12.0.0",
+        1,
+        &[("custom-e1", Some(e1_ref.as_str()))],
+    )
+    .await?;
+    upsert_published_template_components(
+        &fixture.pool,
+        stock_only,
+        &serde_json::json!([{
+            "template_name": "custom-e1",
+            "content_hash": HASH,
+            "execution_components": [{"kind": "kernel", "role_key": "boot", "version": "6.1.155", "digest": null, "format": "vmlinux"}]
+        }]),
+    )
+    .await?;
+    assert!(
+        on.create_candidates_from_cache("custom-e1", Some(HASH), "fc", CreateBootMode::Cold)
+            .await?
+            .is_empty(),
+    );
+    assert!(pooled(&on, "custom-e1").await?.is_empty());
+    assert_eq!(
+        pull_create(&on, "custom-e1").await?,
+        BTreeSet::from([with_custom, custom_without_stock_e1]),
+    );
+
+    // Unpinned (`content_hash: None`) calls with no release row or
+    // `node_template_components` still enforce the custom kernel recorded in
+    // `nti.execution_metadata`, and match `installed.role_key = ''` against `boot`
+    // once the earlier `role_key = 'boot'` row is pruned.
+    let roleless_custom = [execution_inventory::ArtifactComponent {
+        role_key: String::new(),
+        ..installed_custom[0].clone()
+    }];
+    let mut tx = fixture.pool.begin().await?;
+    execution_inventory::upsert_artifact_components(&mut *tx, with_custom, &roleless_custom)
+        .await?;
+    execution_inventory::prune_artifact_components(&mut *tx, with_custom, &roleless_custom).await?;
+    tx.commit().await?;
+    insert_template_if_absent(&fixture.pool, "meta-only-custom").await?;
+    let meta_only_row = serde_json::json!([{
+        "template_name": "meta-only-custom",
+        "content_hash": HASH,
+        "runtime": "fc",
+        "arch": "x86_64",
+        "has_base_snapshot": true,
+        "vcpu": 1,
+        "memory_mib": 512,
+        "guest_os": "linux",
+        "state_format_name": "firecracker-snapshot",
+        "state_format_version": "12.0.0",
+        "pool_current": 1,
+        "execution_metadata": {
+            "environment": e1_ref,
+            "components": [{"kind": "kernel", "role": "boot", "version": "6.1.155", "digest": custom_digest}],
+        },
+    }]);
+    for node in [stock_only, with_custom] {
+        pplx_space_node_template_inventory_store::upsert_published_templates(
+            &fixture.pool,
+            node,
+            &meta_only_row,
+        )
+        .await?;
+    }
+    assert_eq!(
+        on.create_candidates_from_cache("meta-only-custom", None, "fc", CreateBootMode::Cold)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([with_custom]),
+    );
+    assert_eq!(
+        on.pooled_worker_candidates("meta-only-custom", None, "fc")
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([with_custom]),
+    );
+    assert_eq!(
+        pull_create(&on, "meta-only-custom").await?,
+        BTreeSet::from([with_custom, custom_without_stock_e1]),
+    );
     Ok(())
 }

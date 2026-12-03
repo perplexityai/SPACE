@@ -25,8 +25,10 @@ uuid = { workspace = true, features = ["v7"] }
 pplx-space-accounts = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-cpu-arch = { workspace = true }
 pplx-space-credmgr-client = { workspace = true }
 pplx-space-direct-store = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-k8s-ids = { workspace = true }
 pplx-space-net-common = { workspace = true }

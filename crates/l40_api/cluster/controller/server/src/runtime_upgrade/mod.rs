@@ -113,6 +113,12 @@ pub const ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV: &str =
 /// override.
 pub const ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV: &str =
     "SPACE_TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS";
+/// Lets the template driver twin releases that pin a non-stock SHA-256 guest
+/// kernel onto target environments that allow pinned guest kernels (`E1`+).
+/// Off by default until workers stage the custom guest kernel alongside the
+/// target runtime.
+pub const CUSTOM_KERNEL_TWINS_ENABLED_ENV: &str =
+    "SPACE_RUNTIME_UPGRADE_CUSTOM_KERNEL_TWINS_ENABLED";
 /// Test-hook override of the tick, in seconds.
 const TICK_TEST_ENV: &str = "SPACE_RUNTIME_UPGRADE_RECONCILER_TICK_SECS";
 
@@ -423,6 +429,9 @@ pub struct TemplateStorageOrigins {
     /// Whether a location's plain `http://` endpoint is used rather than
     /// refused. Implies `allow_endpoint_overrides`.
     pub allow_plaintext_endpoints: bool,
+    /// Whether template campaigns may twin releases that pin a non-stock guest
+    /// kernel onto `E1`+ targets.
+    pub custom_kernel_twins_enabled: bool,
 }
 
 impl TemplateStorageOrigins {
@@ -476,6 +485,7 @@ pub fn template_storage_origins(
         EnvConfig(env).flag(ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV, false);
     let allow_endpoint_overrides = allow_plaintext_endpoints
         || EnvConfig(env).flag(ALLOW_TEMPLATE_STORAGE_ENDPOINT_OVERRIDES_ENV, false);
+    let custom_kernel_twins_enabled = EnvConfig(env).flag(CUSTOM_KERNEL_TWINS_ENABLED_ENV, false);
     if allow_plaintext_endpoints {
         tracing::warn!(
             "runtime_upgrade: {ALLOW_TEMPLATE_STORAGE_PLAINTEXT_ENDPOINTS_ENV} is set, so the \
@@ -505,6 +515,7 @@ pub fn template_storage_origins(
         trusted,
         allow_endpoint_overrides,
         allow_plaintext_endpoints,
+        custom_kernel_twins_enabled,
     }
 }
 

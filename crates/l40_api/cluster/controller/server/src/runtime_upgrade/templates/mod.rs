@@ -73,6 +73,9 @@ pub struct TemplateDriver {
     /// Reads the substrate's workers whose template-manager must read a twin's
     /// metadata before a campaign makes twins.
     workers: TwinWorkerReader,
+    /// Whether releases pinning a non-stock guest kernel may be twinned onto
+    /// target environments that allow pinned guest kernels.
+    custom_kernel_twins_enabled: bool,
 }
 
 /// The compiled environments a twin can be bound to.
@@ -128,6 +131,7 @@ impl TemplateDriver {
             catalog: Catalog::Compiled,
             boots_twins,
             workers,
+            custom_kernel_twins_enabled: origins.custom_kernel_twins_enabled,
         }
     }
 
@@ -145,12 +149,19 @@ impl TemplateDriver {
             catalog: Catalog::Fixed(catalog),
             boots_twins: true,
             workers: TwinWorkerReader::unfiltered("k8s"),
+            custom_kernel_twins_enabled: false,
         }
     }
 
     #[cfg(test)]
     fn with_workers(mut self, workers: TwinWorkerReader) -> Self {
         self.workers = workers;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_custom_kernel_twins(mut self, enabled: bool) -> Self {
+        self.custom_kernel_twins_enabled = enabled;
         self
     }
 }
@@ -292,7 +303,7 @@ impl CampaignDriver for TemplateDriver {
         }
         Ok(Plan::Scan(ScanPlan {
             moves: true,
-            inputs: fingerprint(campaign.to),
+            inputs: fingerprint(campaign.to, self.custom_kernel_twins_enabled),
         }))
     }
 
@@ -348,7 +359,7 @@ impl CampaignDriver for TemplateDriver {
         Ok((
             Plan::Scan(ScanPlan {
                 moves: true,
-                inputs: fingerprint(campaign.to),
+                inputs: fingerprint(campaign.to, self.custom_kernel_twins_enabled),
             }),
             None,
         ))
@@ -385,11 +396,13 @@ impl CampaignDriver for TemplateDriver {
 }
 
 /// A fingerprint of what the plan judged subjects by: the target, the
-/// compiled definition of which is fixed for the process.
-fn fingerprint(to: EnvironmentReference) -> u64 {
+/// compiled definition of which is fixed for the process, and whether
+/// custom-kernel twinning is enabled.
+fn fingerprint(to: EnvironmentReference, custom_kernel_twins_enabled: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     to.to_string().hash(&mut hasher);
+    custom_kernel_twins_enabled.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -577,7 +590,11 @@ impl TemplateDriver {
             .ok_or_else(|| {
                 MoveError::Retry(format!("{} is not a compiled environment", campaign.to))
             })?;
-        let twin = document.twin(target_environment, &source)?;
+        let twin = document.twin(
+            target_environment,
+            &source,
+            self.custom_kernel_twins_enabled,
+        )?;
         let base = document.base()?;
         Ok(Prepared::Ready(
             Box::new(PreparedTwin {

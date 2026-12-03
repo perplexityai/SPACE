@@ -699,3 +699,101 @@ async fn confirmed_gone_kubernetes_workers_dont_hold_plan_or_commit_while_unveri
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn custom_kernel_twins_stay_off_by_default_and_unblock_derived_releases_when_enabled()
+-> TestResult {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::{ArtifactComponentKind, ArtifactComponentMetadata};
+
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    fixture.set_default(fixture.e1).await?;
+    fixture.template("base").await?;
+    fixture.template("child").await?;
+    let (base_release, base_hash) = fixture.release("base", 1, None).await?;
+    let (child_release, child_hash) = fixture
+        .release("child", 2, Some(("base", &base_hash)))
+        .await?;
+    let stock_e0 = requirements(&fixture.catalog, fixture.e0);
+    let custom_kernel = ArtifactComponentMetadata {
+        kind: ArtifactComponentKind::Kernel,
+        role: Some("boot".parse()?),
+        version: Some("6.1.155-custom".parse()?),
+        digest: Some(Digest::sha256([0x5a; 32])),
+        format: Some("vmlinux".parse()?),
+    };
+    let custom_source = ExecutionMetadata::new(
+        stock_e0.runtime().clone(),
+        stock_e0.guest(),
+        stock_e0.state_format().cloned(),
+        vec![custom_kernel.clone()],
+    )?;
+    let mut base_meta = TemplateMetadata::default();
+    base_meta.set_execution_metadata(custom_source.clone());
+    sqlx::query("UPDATE template_releases SET execution_metadata = $2 WHERE id = $1")
+        .bind(base_release)
+        .bind(serde_json::to_value(&custom_source)?)
+        .execute(fixture.pool())
+        .await?;
+    fixture.objects.put(
+        BUCKET,
+        &format!("space/templates/base/{base_hash}/metadata.json"),
+        serde_json::to_vec(&base_meta)?,
+    );
+
+    fixture.set_default(fixture.e1).await?;
+    let campaign = store::Campaign {
+        id: CampaignId(Uuid::now_v7()),
+        from: fixture.e0,
+        to: fixture.e1,
+        kind: store::CampaignKind::Templates,
+        phase: CampaignPhase::Rolling,
+        max_in_flight_per_node: 1,
+        max_in_flight_per_cluster: 1,
+        failure_budget: 1,
+        include_running: false,
+        generation: 0,
+    };
+    let (disabled, enabled) = (
+        fixture.driver(),
+        fixture.driver().with_custom_kernel_twins(true),
+    );
+    let (Plan::Scan(off_plan), Plan::Scan(on_plan)) = (
+        disabled.plan(&campaign).await?,
+        enabled.plan(&campaign).await?,
+    ) else {
+        return Err("expected scan plans".into());
+    };
+    assert_ne!(off_plan.inputs, on_plan.inputs);
+
+    let Err(MoveError::Failed(err)) = disabled.move_release(&campaign, child_release).await else {
+        return Err("disabled driver must fail closed on a custom-kernel base".into());
+    };
+    assert!(
+        err.contains(crate::runtime_upgrade::CUSTOM_KERNEL_TWINS_ENABLED_ENV),
+        "{err}"
+    );
+    assert_eq!(fixture.twin("base", &base_hash).await?, None);
+    assert_eq!(fixture.twin("child", &child_hash).await?, None);
+
+    assert!(matches!(
+        enabled.move_release(&campaign, child_release).await,
+        Ok(Moved::Done)
+    ));
+    let (base_twin, _) = fixture.twin("base", &base_hash).await?.ok_or("base twin")?;
+    let base_twin_exec: ExecutionMetadata = serde_json::from_value(
+        sqlx::query_scalar("SELECT execution_metadata FROM template_releases WHERE id = $1")
+            .bind(base_twin)
+            .fetch_one(fixture.pool())
+            .await?,
+    )?;
+    assert_eq!(base_twin_exec.environment(), Some(fixture.e1));
+    assert_eq!(
+        base_twin_exec.components(),
+        std::slice::from_ref(&custom_kernel)
+    );
+    assert!(fixture.twin("child", &child_hash).await?.is_some());
+    Ok(())
+}
