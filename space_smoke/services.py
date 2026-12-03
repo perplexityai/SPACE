@@ -491,6 +491,7 @@ class SmokeServices:
             fixture._teardown_restart_control = cast(Any, kind)
             fixture._retained_only_copy_control = cast(Any, kind)
             fixture._orphaned_restore_pod_gc_control = cast(Any, kind)
+            fixture._warm_pool_worker_readiness_control = cast(Any, kind)
             fixture._reconcile_queue_gc_control = cast(Any, kind)
             fixture._unanswered_template_control = cast(Any, kind)
             fixture._template_build_control = cast(Any, kind)
@@ -976,11 +977,12 @@ def _require_exit_retention(values: Mapping[str, str], backend: str) -> bool:
 
 
 def repair_orphaned_kind_faults(environment: Mapping[str, str]) -> bool:
-    """On the kind backend, undo a limiter fault or a fast rollout pace an earlier run left, or refuse.
+    """On the kind backend, undo an orphaned limiter, warm-pool readiness, or rollout-pace fault, or refuse.
 
     Runs before every scenario, whatever its fixture: a scenario that takes no
-    Lease would otherwise run against shrunk caps, a store scaled to zero, or
-    a control-plane Deployment that rolls without the charts' pace.
+    Lease would otherwise run against shrunk caps, a store scaled to zero,
+    held worker template-managers / readiness env, or a control-plane
+    Deployment that rolls without the charts' pace.
     """
 
     values = dict(environment)
@@ -995,7 +997,9 @@ def repair_orphaned_kind_faults(environment: Mapping[str, str]) -> bool:
         environment=values,
     )
     limiter = harness.repair_orphaned_limiter_faults()
-    return harness.repair_orphaned_rollout_pace() or limiter
+    pace = harness.repair_orphaned_rollout_pace()
+    readiness = harness.repair_orphaned_warm_pool_readiness_faults()
+    return pace or limiter or readiness
 
 
 @dataclass(frozen=True)

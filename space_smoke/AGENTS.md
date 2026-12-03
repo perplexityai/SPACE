@@ -101,6 +101,10 @@ Kubernetes objects:
   pool's provisioning do.
 - The `space.pplx.net/drain-keep` Node annotation (`set_drain_keep`): the
   annotation is the operator override.
+- The `space.pplx.net/node-services-ready` Node label cleared when a scenario
+  restores `SPACE_NODE_SERVICE_READINESS_ENABLED` to disabled
+  (`restore_warm_pool_worker_readiness_env`): the disabled reconciler stops
+  updating `Nodes`, and no API removes the label.
 - A worker cordoned and uncordoned with `kubectl` (`cordon_kube_node`): steers
   placement onto the other worker. The admin `:uncordon` refuses a node that
   has a drain phase, and cleanup must not be refused.

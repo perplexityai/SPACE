@@ -110,6 +110,7 @@ _DURATION_SECONDS = {
         "local.unanswered_template_deleted_after_wait": 104,
         "local.unscheduled_pod_backlog_sheds_cold_creates": 45,
         "local.warm_pool_policy_follows_new_release": 56,
+        "local.warm_pool_worker_readiness_and_sigterm_handover": 145,
         "network_policy.v1_cidr_allow": 6,
         "network_policy.v1_cidr_deny": 6,
         "network_policy.v1_deny_precedes_allow": 7,

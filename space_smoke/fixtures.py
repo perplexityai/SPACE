@@ -97,6 +97,7 @@ from space_smoke.capabilities import (
     TemplateCacheGcConfig,
     WarmPoolCandidate,
     WarmPoolObserver,
+    WarmPoolWorkerReadinessControl,
 )
 from space_smoke.adapters import (
     BTRFS_SEND_V1,
@@ -115,6 +116,7 @@ from space_smoke.node_groups import NodeGroupAssertions
 from space_smoke.node_fence import NodeFenceAssertions
 from space_smoke.node_selector_extras import NodeSelectorExtrasAssertions
 from space_smoke.orphaned_restore_pod_gc import OrphanedRestorePodGcAssertions
+from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
@@ -3381,6 +3383,27 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._retained_only_copy_control, self._context.scope
             )
         return self._retained_only_copy_assertions
+
+    _warm_pool_worker_readiness_control: WarmPoolWorkerReadinessControl | None = None
+    _warm_pool_worker_readiness_assertions: WarmPoolWorkerReadinessAssertions | None = (
+        None
+    )
+
+    @property
+    def warm_pool_worker_readiness(self) -> WarmPoolWorkerReadinessAssertions:
+        """Privileged assertions for warm-pool worker readiness gating and SIGTERM handover."""
+
+        if self._warm_pool_worker_readiness_control is None:
+            raise SmokeConfigurationError(
+                "warm-pool worker readiness control is only available on the kind backend"
+            )
+        if self._warm_pool_worker_readiness_assertions is None:
+            self._warm_pool_worker_readiness_assertions = (
+                WarmPoolWorkerReadinessAssertions(
+                    self, self._warm_pool_worker_readiness_control, self._context.scope
+                )
+            )
+        return self._warm_pool_worker_readiness_assertions
 
     _teardown_restart_control: TeardownRestartControl | None = None
     _teardown_restart_assertions: TeardownRestartAssertions | None = None
