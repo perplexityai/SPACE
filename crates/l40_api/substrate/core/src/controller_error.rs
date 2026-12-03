@@ -476,15 +476,17 @@ impl ControllerError {
 /// and `database_error`, and `routes::admin::support`'s
 /// `contention_disposition`.
 ///
-/// It is implemented for postgres-pool's [`DbError`] and for
-/// `pplx_space_api::auth::AuthLookupError`. A caller still holding the driver's
-/// `sqlx::Error` converts it with `DbError::from` at the call, which changes
-/// no status, message or log line: `DbError` displays as the driver's error
-/// does and classifies the same failure the same way. A substrate result that
-/// carries one converts it the same way before classifying it.
+/// It is implemented for postgres-pool's [`DbError`] and for pplx-space-api's
+/// crate-private `routes::AuthLookupFailure`. A caller still holding the
+/// driver's `sqlx::Error` converts it with `DbError::from` at the call, which
+/// changes no status, message or log line: `DbError` displays as the driver's
+/// error does and classifies the same failure the same way. A substrate result
+/// that carries one converts it the same way before classifying it.
 ///
-/// The `pplx_space_api::auth::AuthLookupError` impl delegates to the
-/// [`DbError`] it wraps and answers `false` for its `MissingOrganization`
+/// pplx-space-api's crate-private `routes::AuthLookupFailure` impl delegates
+/// to `pplx_space_accounts_auth::auth::AuthLookupError`'s own
+/// `is_lock_contention` / `is_lock_not_available`, which classify the
+/// [`DbError`] it wraps and answer `false` for its `MissingOrganization`
 /// variant, which has no [`DbError`] beneath it. Callers holding one must
 /// handle its missing-organization case themselves, passing on only the
 /// wrapped [`DbError`], before the helper signatures can narrow to take

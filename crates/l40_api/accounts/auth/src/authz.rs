@@ -2,13 +2,11 @@ use pplx_space_accounts::OrgId;
 
 use pplx_space_postgres_pool::{Db, DbError};
 
-use crate::{
-    models::User,
-    user_role::{UserRole, UserRolePolicy},
-};
+use crate::user_role::{UserRole, UserRolePolicy};
+use pplx_space_accounts_store::User;
 use pplx_space_accounts_store::{clusters, organizations};
 
-pub(crate) async fn is_managing_org_admin(db: &Db, user: &User) -> Result<bool, DbError> {
+pub async fn is_managing_org_admin(db: &Db, user: &User) -> Result<bool, DbError> {
     if user.role != UserRole::OrganizationAdmin {
         return Ok(false);
     }
@@ -16,7 +14,7 @@ pub(crate) async fn is_managing_org_admin(db: &Db, user: &User) -> Result<bool, 
     Ok(user.org_id == clusters::cluster_managing_org_id(db).await?)
 }
 
-pub(crate) async fn visible_org_ids(db: &Db, user: &User) -> Result<Vec<OrgId>, DbError> {
+pub async fn visible_org_ids(db: &Db, user: &User) -> Result<Vec<OrgId>, DbError> {
     match user.role {
         UserRole::OrganizationAdmin => {
             if is_managing_org_admin(db, user).await? {
@@ -63,7 +61,7 @@ pub(crate) async fn can_manage_users_in_org(
     }
 }
 
-pub(crate) async fn can_create_user_with_role(
+pub async fn can_create_user_with_role(
     db: &Db,
     actor: &User,
     target_org_id: OrgId,
@@ -76,7 +74,7 @@ pub(crate) async fn can_create_user_with_role(
     Ok(actor.role.can_assign_role(role))
 }
 
-pub(crate) async fn can_update_user_profile(
+pub async fn can_update_user_profile(
     db: &Db,
     actor: &User,
     target: &User,
@@ -96,7 +94,7 @@ pub(crate) async fn can_update_user_profile(
     can_manage_users_in_org(db, actor, target.org_id).await
 }
 
-pub(crate) async fn can_update_user_role(
+pub async fn can_update_user_role(
     db: &Db,
     actor: &User,
     target: &User,

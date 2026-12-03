@@ -53,8 +53,8 @@ use axum::http::{HeaderMap, Method};
 use pplx_space_postgres_pool::Db;
 use serde::Serialize;
 
-use crate::models::{Organization, User};
-use crate::routes::public::error::PublicApiError;
+use pplx_space_accounts_store::{Organization, User};
+use pplx_space_public_api_http::PublicApiError;
 
 /// Comma-separated exact origins (`scheme://host[:port]`) the console is
 /// served from. Required when an authenticator is installed.
@@ -290,7 +290,7 @@ impl ExternalConsoleSettings {
     }
 
     pub fn from_env() -> Result<Self, ExternalConsoleConfigError> {
-        Self::from_vars(
+        Self::from_vars_impl(
             std::env::var(TRUSTED_ORIGINS_ENV),
             std::env::var(PROVIDER_NAME_ENV),
             std::env::var(LOGOUT_URL_ENV),
@@ -298,7 +298,23 @@ impl ExternalConsoleSettings {
         )
     }
 
-    fn from_vars(
+    /// [`Self::from_env`] over the given variable values, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_vars(
+        trusted_origins: Result<String, std::env::VarError>,
+        provider_name: Result<String, std::env::VarError>,
+        logout_url: Result<String, std::env::VarError>,
+        password_session_emails: Result<String, std::env::VarError>,
+    ) -> Result<Self, ExternalConsoleConfigError> {
+        Self::from_vars_impl(
+            trusted_origins,
+            provider_name,
+            logout_url,
+            password_session_emails,
+        )
+    }
+
+    fn from_vars_impl(
         trusted_origins: Result<String, std::env::VarError>,
         provider_name: Result<String, std::env::VarError>,
         logout_url: Result<String, std::env::VarError>,
@@ -434,7 +450,7 @@ impl fmt::Debug for ExternalConsole {
 }
 
 /// How a console gate resolved a request in external mode.
-pub(crate) enum ExternalConsoleAuth {
+pub enum ExternalConsoleAuth {
     /// Not a console request: the console gates refuse unless some account
     /// is listed for password sessions, and then accept only a listed
     /// account's session; the native gate may still accept a service
@@ -473,7 +489,7 @@ impl ExternalConsole {
         &self.settings
     }
 
-    pub(crate) fn auth_config(&self) -> ConsoleAuthConfig {
+    pub fn auth_config(&self) -> ConsoleAuthConfig {
         ConsoleAuthConfig::External {
             provider_name: self.settings.provider_name.clone(),
             logout_url: self.settings.logout_url.clone(),
@@ -483,7 +499,7 @@ impl ExternalConsole {
     /// Resolve a console browser request: verify the assertion, enforce the
     /// CSRF rule for state-changing methods, and map the identity to an
     /// existing local SPACE user.
-    pub(crate) async fn resolve(
+    pub async fn resolve(
         &self,
         db: &Db,
         method: &Method,
@@ -532,7 +548,7 @@ impl ExternalConsole {
             }
             Err(error) => {
                 ConsoleDecision::LookupFailed.record();
-                if crate::controllers::DbErrorLike::is_lock_contention(&error) {
+                if error.is_lock_contention() {
                     tracing::warn!(%error, "external console user lookup lost a lock race; retryable");
                     return ExternalConsoleAuth::Denied(PublicApiError::lock_contention());
                 }
@@ -617,12 +633,12 @@ impl ConsoleDecision {
     }
 
     fn record(self) {
-        crate::metrics::auth::external_console_decision(self.as_str());
+        crate::metrics::external_console_decision(self.as_str());
     }
 }
 
 /// Whether the request carries `CONSOLE_REQUEST_HEADER: 1`, exactly once.
-pub(crate) fn is_console_request(headers: &HeaderMap) -> bool {
+pub fn is_console_request(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(CONSOLE_REQUEST_HEADER).iter();
     matches!((values.next(), values.next()), (Some(value), None) if value.as_bytes() == b"1")
 }

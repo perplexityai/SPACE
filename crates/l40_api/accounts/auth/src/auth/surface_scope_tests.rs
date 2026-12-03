@@ -6,8 +6,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api_surface::ApiSurface;
 use crate::auth::{get_api_key_org, hash_token};
+use pplx_space_accounts_store::ApiSurface;
 
 const SEED_ORG_ID: &str = "00000000-0000-0000-0000-000000000002";
 

@@ -17,7 +17,7 @@ async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
-    let initial_password_hash = hash_password("initial-password")?;
+    let initial_password_hash = crate::auth::hash_password_for_tests("initial-password");
     users::set_user_password_hash(&db.pool, actor.id, &initial_password_hash).await?;
     let mut raw_tokens = Vec::new();
     for _ in 0..2 {

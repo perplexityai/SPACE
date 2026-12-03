@@ -40,7 +40,7 @@ async fn registration_keeps_idempotency_org_scope_and_retirement() -> TestDbResu
     users::set_user_password_hash(
         &db.pool,
         UserId::from_uuid(SEED_USER_ID),
-        &crate::auth::hash_password(&Uuid::now_v7().to_string())?,
+        &crate::auth::hash_password_for_tests(&Uuid::now_v7().to_string()),
     )
     .await?;
     sessions::create_session(

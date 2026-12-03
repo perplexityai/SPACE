@@ -19,8 +19,8 @@ pub use pplx_space_public_api_http::{
 /// [`database_error`].
 ///
 /// This and [`database_error`] take any [`crate::controllers::DbErrorLike`]:
-/// a store's `DbError`, or a [`crate::auth::AuthLookupError`] from a session
-/// user lookup.
+/// a store's `DbError`, or a [`crate::routes::AuthLookupFailure`] from a
+/// session user lookup.
 pub(crate) fn lock_contention_error(
     error: &impl crate::controllers::DbErrorLike,
 ) -> Option<PublicApiError> {

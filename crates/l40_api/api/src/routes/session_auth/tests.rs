@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{ConsoleSubstrate, SESSION_TTL_SECONDS, create_session_for_password, delete_session};
 use crate::{
-    auth::{hash_password, hash_token},
+    auth::{hash_password_for_tests, hash_token},
     models::LoginRequest,
 };
 
@@ -173,7 +173,7 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     ))
     .bind(user_id)
     .bind(email)
-    .bind(hash_password(&password)?)
+    .bind(hash_password_for_tests(&password))
     .bind(org_id)
     .bind("https://identity.example.invalid")
     .bind(format!("subject-{user_id}"))
@@ -241,7 +241,7 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
     let old_password = Uuid::now_v7().to_string();
     let new_password = Uuid::now_v7().to_string();
     let (_, user_id) = seed_user(&db.pool, email, &old_password).await?;
-    let new_hash = hash_password(&new_password)?;
+    let new_hash = hash_password_for_tests(&new_password);
     let mut reset = db.pool.begin().await?;
     sqlx::query(sql!("SELECT id FROM users WHERE id = $1 FOR UPDATE"))
         .bind(user_id)
@@ -327,7 +327,7 @@ async fn seed_user(pool: &PgPool, email: &str, password: &str) -> TestResult<(Or
         NewUser {
             id: UserId::new(),
             email: email.to_owned(),
-            password_hash: hash_password(password)?,
+            password_hash: hash_password_for_tests(password),
             display_name: "Auth User".to_owned(),
             org_id: org.id,
             role: UserRole::Member,

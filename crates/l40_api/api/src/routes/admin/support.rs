@@ -167,7 +167,7 @@ impl ContentionScope {
 /// meaning.
 ///
 /// `err` is any [`crate::controllers::DbErrorLike`]: a store's `DbError`, or
-/// a [`crate::auth::AuthLookupError`] from a session user lookup.
+/// a [`crate::routes::AuthLookupFailure`] from a session user lookup.
 pub(in crate::routes) fn contention_disposition(
     scope: ContentionScope,
     err: &impl crate::controllers::DbErrorLike,

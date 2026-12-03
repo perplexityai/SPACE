@@ -8,7 +8,9 @@
 //! this library without copying any of the service.
 
 pub(crate) mod api_surface;
-pub mod auth;
+/// Re-exported from `pplx-space-accounts-auth` so these paths keep resolving
+/// for this crate's modules and for mains that link it.
+pub use pplx_space_accounts_auth::{auth, external_console, user_role};
 pub mod client_classification;
 pub use pplx_space_sandbox_admission::client_concurrency;
 pub mod client_live_cap;
@@ -18,7 +20,8 @@ pub mod controllers;
 use pplx_space_credential_references as credential_injection;
 pub mod e2b;
 pub mod egress_profiles;
-pub mod external_console;
+#[cfg(test)]
+mod external_console_tests;
 pub use pplx_space_federated_identity_resolver as federated_identity;
 pub mod fork_operation_executor;
 use pplx_space_public_operation_engine::fork_operation_store;
@@ -69,7 +72,6 @@ mod template_inventory_store;
 mod template_releases_store;
 // api's own callers still use this path; it goes once they import from net-common.
 pub use pplx_space_net_common::tls_interception_exemptions;
-pub mod user_role;
 use pplx_space_substrate::wake_trace;
 
 pub use run::{

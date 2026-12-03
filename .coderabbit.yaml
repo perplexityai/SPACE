@@ -168,11 +168,9 @@ reviews:
           - "docs/versioning.md"
           - "ci/guest-update-required-since"
           # Authentication, authorization, and the guest boundary.
-          - "crates/l40_api/api/src/auth.rs"
-          - "crates/l40_api/api/src/auth/**"
           - "crates/l40_api/api/src/middleware/auth*"
           - "crates/l40_api/api/src/middleware/auth/**"
-          - "crates/l40_api/api/src/routes/authz.rs"
+          - "crates/l40_api/accounts/auth/**"
           - "crates/l10_foundation/bearer/**"
           - "crates/l10_foundation/rustls/**"
           - "crates/l10_foundation/guest/**"
