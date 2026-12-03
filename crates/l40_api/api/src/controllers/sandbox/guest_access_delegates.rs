@@ -1,6 +1,7 @@
 //! [`SandboxController`]'s one-line delegates to [`GuestAccess`], so its
 //! callers keep calling the controller: one for every `pub` method, and for
-//! every other method that something outside guest access calls.
+//! every other method that code outside guest access calls through the
+//! controller.
 
 use super::SandboxController;
 use super::guest_access::GuestAccess;
@@ -37,7 +38,7 @@ impl SandboxController {
         GuestAccess::new(&self.lifecycle, &self.route_ed25519_authority)
     }
 
-    /// Forwards to [`GuestAccess::spaced_wait_ready`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_wait_ready`.
     pub async fn spaced_wait_ready(
         &self,
         db: &Db,
@@ -51,7 +52,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_stat`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_stat`.
     pub async fn spaced_stat(
         &self,
         db: &Db,
@@ -66,7 +67,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_list`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_list`.
     pub async fn spaced_list(
         &self,
         db: &Db,
@@ -80,7 +81,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_read`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_read`.
     pub async fn spaced_read(
         &self,
         db: &Db,
@@ -93,7 +94,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_write`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_write`.
     pub async fn spaced_write(
         &self,
         db: &Db,
@@ -106,7 +107,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_write_batch`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_write_batch`.
     pub async fn spaced_write_batch(
         &self,
         db: &Db,
@@ -119,7 +120,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_mkdir`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_mkdir`.
     pub async fn spaced_mkdir(
         &self,
         db: &Db,
@@ -132,7 +133,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_remove`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_remove`.
     pub async fn spaced_remove(
         &self,
         db: &Db,
@@ -145,7 +146,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_rename`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_rename`.
     pub async fn spaced_rename(
         &self,
         db: &Db,
@@ -158,7 +159,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_watch`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_watch`.
     pub async fn spaced_watch(
         &self,
         db: &Db,
@@ -171,7 +172,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_create_watcher`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_create_watcher`.
     pub async fn spaced_create_watcher(
         &self,
         db: &Db,
@@ -184,7 +185,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_normalize_watch_root`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_normalize_watch_root`.
     pub async fn spaced_normalize_watch_root(
         &self,
         db: &Db,
@@ -197,7 +198,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_get_watcher_events`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_get_watcher_events`.
     pub async fn spaced_get_watcher_events(
         &self,
         db: &Db,
@@ -210,7 +211,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_remove_watcher`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_remove_watcher`.
     pub async fn spaced_remove_watcher(
         &self,
         db: &Db,
@@ -223,7 +224,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_enable_file_changes`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_enable_file_changes`.
     pub async fn spaced_enable_file_changes(
         &self,
         db: &Db,
@@ -236,7 +237,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_disable_file_changes`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_disable_file_changes`.
     pub async fn spaced_disable_file_changes(
         &self,
         db: &Db,
@@ -249,7 +250,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_get_modified_files`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_get_modified_files`.
     pub async fn spaced_get_modified_files(
         &self,
         db: &Db,
@@ -262,7 +263,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_start_process`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_start_process`.
     pub async fn spaced_start_process(
         &self,
         db: &Db,
@@ -276,7 +277,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_connect_process`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_connect_process`.
     pub async fn spaced_connect_process(
         &self,
         db: &Db,
@@ -290,7 +291,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_list_processes`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_list_processes`.
     ///
     /// Running processes, and with `include_exited` also the exited ones the
     /// sandbox still retains. With `process_id`, only that one, from a
@@ -309,7 +310,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_send_signal`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_send_signal`.
     pub async fn spaced_send_signal(
         &self,
         db: &Db,
@@ -322,7 +323,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_kill_process`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_kill_process`.
     pub async fn spaced_kill_process(
         &self,
         db: &Db,
@@ -335,7 +336,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::spaced_runtime_grant`]; see its contract.
+    /// Forwards to `GuestAccess::spaced_runtime_grant`.
     ///
     /// Connect to `sandbox`'s runtime for one request, waking it as the
     /// request's `activity` allows: the drain gate, the activation charge and
@@ -353,7 +354,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::list_sandbox_port_exposures`]; see its contract.
+    /// Forwards to `GuestAccess::list_sandbox_port_exposures`.
     pub async fn list_sandbox_port_exposures(
         &self,
         db: &Db,
@@ -364,7 +365,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::open_sandbox_port`]; see its contract.
+    /// Forwards to `GuestAccess::open_sandbox_port`.
     pub async fn open_sandbox_port(
         &self,
         db: &Db,
@@ -379,7 +380,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::ensure_sandbox_port_exposure`]; see its contract.
+    /// Forwards to `GuestAccess::ensure_sandbox_port_exposure`.
     pub async fn ensure_sandbox_port_exposure(
         &self,
         db: &Db,
@@ -392,7 +393,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::ensure_sandbox_port_exposure_applied`]; see its contract.
+    /// Forwards to `GuestAccess::ensure_sandbox_port_exposure_applied`.
     pub async fn ensure_sandbox_port_exposure_applied(
         &self,
         db: &Db,
@@ -405,7 +406,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::invalidate_sandbox_port_exposure_after_proxy_failure`]; see its contract.
+    /// Forwards to `GuestAccess::invalidate_sandbox_port_exposure_after_proxy_failure`.
     pub async fn invalidate_sandbox_port_exposure_after_proxy_failure(
         &self,
         db: &Db,
@@ -418,7 +419,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`GuestAccess::close_sandbox_port`]; see its contract.
+    /// Forwards to `GuestAccess::close_sandbox_port`.
     pub async fn close_sandbox_port(
         &self,
         db: &Db,

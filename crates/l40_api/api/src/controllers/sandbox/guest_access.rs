@@ -6,11 +6,13 @@
 //! connects with `spaced::connect_spaced_runtime_client`, and wakes a paused
 //! sandbox through the controller's `action`.
 //!
-//! It is a view over the lifecycle ([`LifecycleController`]) and the route
-//! signing authority, borrowed from the controller, so it may call the
-//! lifecycle but not the controller; the lifecycle never calls it. The
-//! controller keeps a one-line delegate for each of its methods that is `pub`
-//! or that something outside guest access calls (`guest_access_delegates`).
+//! It is a view over a lifecycle ([`LifecycleController`]) and a route
+//! signing authority. `SandboxController::guest_access` borrows the
+//! controller's; the proxy-failure recovery task borrows its own clones. It may
+//! call the lifecycle but not the controller, and the lifecycle never calls it.
+//! The controller keeps a one-line delegate for each of its methods that is
+//! `pub` or that code outside guest access calls through the controller
+//! (`guest_access_delegates`).
 
 use std::sync::Arc;
 

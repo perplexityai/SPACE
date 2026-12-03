@@ -24,9 +24,10 @@
 //!   `rollback_created_sandbox`, the rollback of a failed create.
 //!
 //! It holds only what those need, so it never reaches back into the
-//! controller. The controller keeps a one-line delegate for each of these
-//! that is `pub` or that something outside the lifecycle calls
-//! (`lifecycle_delegates`).
+//! controller. The controller keeps a one-line delegate (`lifecycle_delegates`)
+//! for each of these that is `pub` or that code outside the lifecycle calls
+//! through the controller. Guest access calls `reconcile_sandbox_port_exposure`
+//! on the lifecycle directly.
 
 use crate::cluster_admission::ClusterSandboxAdmission;
 use crate::controllers::substrate::Substrate;

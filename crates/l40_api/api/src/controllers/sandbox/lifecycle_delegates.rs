@@ -1,6 +1,7 @@
 //! [`SandboxController`]'s one-line delegates to [`LifecycleController`], so
 //! its callers keep calling the controller: one for every `pub` method, and
-//! for every other method that something outside the lifecycle calls.
+//! for every other method that code outside the lifecycle calls through the
+//! controller.
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;
@@ -17,7 +18,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
 
 impl SandboxController {
-    /// Forwards to [`LifecycleController::admit_cluster_cold_create`]; see its contract.
+    /// Forwards to `LifecycleController::admit_cluster_cold_create`.
     ///
     /// [`LifecycleController::admit_cluster_activation`] for a cold create,
     /// the one activation that always builds a new pod kube-scheduler places,
@@ -26,7 +27,7 @@ impl SandboxController {
         self.lifecycle.admit_cluster_cold_create().await
     }
 
-    /// Forwards to [`LifecycleController::delete`]; see its contract.
+    /// Forwards to `LifecycleController::delete`.
     pub async fn delete(
         &self,
         db: &Db,
@@ -36,7 +37,7 @@ impl SandboxController {
         self.lifecycle.delete(db, id, sandbox).await
     }
 
-    /// Forwards to [`LifecycleController::delete_control_plane`]; see its contract.
+    /// Forwards to `LifecycleController::delete_control_plane`.
     pub async fn delete_control_plane(
         &self,
         db: &Db,
@@ -46,7 +47,7 @@ impl SandboxController {
         self.lifecycle.delete_control_plane(db, id, sandbox).await
     }
 
-    /// Forwards to [`LifecycleController::action`]; see its contract.
+    /// Forwards to `LifecycleController::action`.
     #[allow(clippy::too_many_arguments)]
     pub async fn action(
         &self,
@@ -71,7 +72,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::stats`]; see its contract.
+    /// Forwards to `LifecycleController::stats`.
     pub async fn stats(
         &self,
         db: &Db,
@@ -81,7 +82,7 @@ impl SandboxController {
         self.lifecycle.stats(db, sandbox, id).await
     }
 
-    /// Forwards to [`LifecycleController::control_runtime_client`]; see its contract.
+    /// Forwards to `LifecycleController::control_runtime_client`.
     pub(crate) async fn control_runtime_client(
         &self,
         db: &Db,
@@ -93,7 +94,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::set_snapshots_enabled_desired`]; see its contract.
+    /// Forwards to `LifecycleController::set_snapshots_enabled_desired`.
     pub async fn set_snapshots_enabled_desired(
         &self,
         db: &Db,
@@ -105,7 +106,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::set_auto_lifecycle_policy`]; see its contract.
+    /// Forwards to `LifecycleController::set_auto_lifecycle_policy`.
     pub async fn set_auto_lifecycle_policy(
         &self,
         db: &Db,
@@ -117,7 +118,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::set_access_idle_timeout`]; see its contract.
+    /// Forwards to `LifecycleController::set_access_idle_timeout`.
     ///
     /// Persist timeout intent. With `space-api-timeout-lock-bypass` on, a call
     /// that leaves the normalized policy unchanged and matches any
@@ -150,7 +151,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::update_access_idle_deadline`]; see its contract.
+    /// Forwards to `LifecycleController::update_access_idle_deadline`.
     pub(crate) async fn update_access_idle_deadline(
         &self,
         sandbox: &Sandbox,
@@ -163,7 +164,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::touch_auto_lifecycle_access_if_started`]; see its contract.
+    /// Forwards to `LifecycleController::touch_auto_lifecycle_access_if_started`.
     pub(crate) async fn touch_auto_lifecycle_access_if_started(
         &self,
         sandbox: &Sandbox,
@@ -174,7 +175,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::rollback`]; see its contract.
+    /// Forwards to `LifecycleController::rollback`.
     pub async fn rollback(
         &self,
         db: &Db,
@@ -188,7 +189,7 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to [`LifecycleController::rollback_created_sandbox`]; see its contract.
+    /// Forwards to `LifecycleController::rollback_created_sandbox`.
     pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
         self.lifecycle
             .rollback_created_sandbox(db, sandbox_id)
