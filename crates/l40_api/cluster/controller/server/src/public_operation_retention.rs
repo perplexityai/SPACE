@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use pplx_space_api::public_operations::{
-    FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcReport, PublicOperationGcRequest,
-    PublicOperationStore, PublicOperationStoreError,
+    FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcCursor, PublicOperationGcReport,
+    PublicOperationGcRequest, PublicOperationStore, PublicOperationStoreError,
 };
 use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
@@ -91,6 +91,7 @@ impl TickReport {
 pub struct Reconciler<S> {
     config: ReconcilerConfig,
     sink: S,
+    operation_cursor: Option<PublicOperationGcCursor>,
 }
 
 impl<S> Reconciler<S>
@@ -98,28 +99,41 @@ where
     S: RetentionSink,
 {
     pub fn new(config: ReconcilerConfig, sink: S) -> Self {
-        Self { config, sink }
+        Self {
+            config,
+            sink,
+            operation_cursor: None,
+        }
     }
 
     /// Delete expired records one batch at a time, each in its own
-    /// transaction, until a batch comes back short of
-    /// `max_records_per_batch` or the tick has run `max_batches_per_tick`.
+    /// transaction, advancing an operation keyset cursor past retained rows
+    /// until the sweep reaches the end of due rows and comes back short of
+    /// `max_records_per_batch` (or the tick has run `max_batches_per_tick`).
     /// Whatever is left waits for the next tick.
-    pub async fn tick(&self) -> Result<TickReport, PublicOperationStoreError> {
+    pub async fn tick(&mut self) -> Result<TickReport, PublicOperationStoreError> {
         let batch_size = u64::from(self.config.max_records_per_batch);
         let mut report = TickReport::default();
+        let mut can_wrap_to_head = self.operation_cursor.is_some();
         for _ in 0..self.config.max_batches_per_tick {
-            let batch = TickReport::from(
-                self.sink
-                    .gc_expired(PublicOperationGcRequest {
-                        max_records: self.config.max_records_per_batch,
-                        payload_scrub_rules: FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES,
-                    })
-                    .await?,
-            );
-            report.add(batch);
-            if batch.operations_deleted < batch_size
-                && batch.idempotency_records_deleted < batch_size
+            let batch = self
+                .sink
+                .gc_expired(PublicOperationGcRequest {
+                    max_records: self.config.max_records_per_batch,
+                    payload_scrub_rules: FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES,
+                    after_operation: self.operation_cursor,
+                })
+                .await?;
+            let wrapped_to_head =
+                self.operation_cursor.is_some() && batch.next_operation_cursor.is_none();
+            self.operation_cursor = batch.next_operation_cursor;
+            let counts = TickReport::from(batch);
+            report.add(counts);
+            let more_operations = self.operation_cursor.is_some()
+                || (wrapped_to_head && std::mem::replace(&mut can_wrap_to_head, false));
+            if !more_operations
+                && counts.operations_deleted < batch_size
+                && counts.idempotency_records_deleted < batch_size
             {
                 break;
             }
@@ -146,7 +160,7 @@ where
         "starting public-operation-retention reconciler"
     );
 
-    let reconciler = Reconciler::new(config.clone(), sink);
+    let mut reconciler = Reconciler::new(config.clone(), sink);
     let mut interval = tokio::time::interval(config.tick);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval.tick().await;

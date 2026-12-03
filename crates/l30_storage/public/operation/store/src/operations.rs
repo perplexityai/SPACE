@@ -7,7 +7,8 @@
 //! winning is a normal outcome; the caller decides what follows. The reads
 //! that lock rows until the caller's transaction ends, and the advisory
 //! locks on a sandbox's queue, on one kind's active operation on a sandbox,
-//! and on a fork source's capture leader, take its connection.
+//! on a fork source's capture leader, and on `sandbox_force_restarts`
+//! campaign retention, take its connection.
 //! The dispatcher's claim of due operations is [`crate::claim_queue`]'s.
 
 use std::sync::LazyLock;
@@ -23,6 +24,15 @@ use pplx_space_sql_locator::sql;
 use sqlx::{FromRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+mod gc;
+
+#[cfg(test)]
+pub(crate) use gc::DELETE_DUE_FOR_GC;
+pub use gc::{
+    DeletedOperations, GcCursor, delete_due_for_gc, delete_due_for_gc_after,
+    share_lock_campaign_retention,
+};
 
 /// The columns every whole-operation read selects, in [`PublicOperationRow`]'s
 /// shape. Named rather than `*`: adding or dropping a `public_operations`
@@ -796,7 +806,7 @@ pub async fn insert(
          )
          VALUES (
              $1, $2, $3, $4, $5, $6, $7, $8,
-             NOW() + ($9::TEXT || ' days')::INTERVAL,
+             clock_timestamp() + ($9::TEXT || ' days')::INTERVAL,
              $10,
              clock_timestamp()
          )"
@@ -857,7 +867,7 @@ pub async fn insert_completed_session_create(
          VALUES (
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, NOW(), NOW(),
-             NOW() + ('7 days')::INTERVAL
+             clock_timestamp() + ('7 days')::INTERVAL
          )
          RETURNING operation_id
          )
@@ -1595,26 +1605,6 @@ pub async fn scrub_finished_payload_path(
     .await?
     .rows_affected();
     Ok(scrubbed)
-}
-
-/// Up to `limit` finished operations past their `gc_after` by the database
-/// clock, earliest first.
-pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<Uuid>, DbError> {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT operation_id
-         FROM public_operations
-         WHERE state IN ($2, $3, $4, $5)
-           AND gc_after <= NOW()
-         ORDER BY gc_after ASC, operation_id ASC
-         LIMIT $1"
-    ))
-    .bind(limit)
-    .bind(OperationState::Succeeded.as_str())
-    .bind(OperationState::Failed.as_str())
-    .bind(OperationState::Canceled.as_str())
-    .bind(OperationState::Expired.as_str())
-    .fetch_all(executor.into_sqlx())
-    .await?)
 }
 
 /// One `(api_product, kind, state)` group of the operations [`backlog`]
