@@ -499,36 +499,39 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
 ///   `templates` do — so a client that stamps it on everything was told a
 ///   committed org create was safe to replay.
 ///
-/// What survives: any 4xx or a 503 keeps the retry; a 2xx or a 500/502/504
-/// withholds it. See `audit_failure_response` for the cost that leaves on the
-/// idempotency-keyed surfaces.
+/// What survives: without `HandlerCommitted`, any 4xx or a 503 keeps the
+/// retry; a 2xx or a 500/502/504 withholds it. See `audit_failure_response`
+/// for the cost that leaves on the idempotency-keyed surfaces.
 ///
-/// A 503 can also follow a commit: a node action whose substrate cordon or
-/// uncordon failed after its database transition (`nodes.rs`
-/// `apply_drain_action`). Repeating it is safe: `:drain` re-asserts the drain
-/// in flight (a 409 instead if it set `require_undrained` or the node has
-/// drained since), `:undrain` is refused with a 409, and `:cordon` and
-/// `:uncordon` write nothing. The same handler's re-read after the commit goes
-/// through `db_error`, so a lock timeout there (`55P03`) is also a 503 after
-/// the commit, for those four actions and for `:terminate`. Repeating those
-/// four is safe as above. Repeating `:terminate` is safe too: while the node is
-/// `terminating` the transition check refuses it with a 409 before it writes
-/// or checks occupancy; once the node-drain reconciler has terminated the
-/// instance and deleted the row it is a 404; and if the cluster controller has
-/// returned a v2 node to `drained`, it is a fresh `drained → terminating`, the
-/// retry the operator would make.
+/// Unless the handler committed: a response carrying `HandlerCommitted`
+/// withholds the retry whatever its status. `nodes.rs` `apply_drain_action`
+/// returns it on every answer after its transaction commits, among them the
+/// 503 for a substrate cordon or uncordon that failed after the database
+/// transition and the 503 for a lock timeout (`55P03`) on the re-read after
+/// the commit, which `:terminate` reaches too. Without the marker both kept
+/// the retry as any 503 does, and a repeat isn't always safe: it acts on the
+/// node as it is then, which another operator may have changed since. A v1
+/// `:undrain` whose uncordon failed, repeated after a new `:drain` started,
+/// accepts the draining node, clears its phase and cancels that drain.
 ///
 /// Asserts `audit_failure_response` itself, not the middleware arm that calls
 /// it — reverting that one line to `PublicApiError::internal()` leaves this
 /// green, as it does for the other wrapper-level tests in this change.
 #[tokio::test(flavor = "current_thread")]
-async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so()
+async fn the_audit_persist_failure_keeps_the_retry_only_when_the_handler_says_so()
 -> pplx_space_test_env::TestResult {
     use axum::body::to_bytes;
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
 
-    async fn retryable(handler_status: StatusCode) -> bool {
-        let response = super::audit_failure_response(handler_status);
+    async fn retryable(handler_status: StatusCode, committed: bool) -> bool {
+        let mut handler = handler_status.into_response();
+        if committed {
+            handler
+                .extensions_mut()
+                .insert(super::audit::HandlerCommitted);
+        }
+        let response = super::audit_failure_response(&handler);
         assert_eq!(
             response.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -551,7 +554,7 @@ async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so(
         StatusCode::SERVICE_UNAVAILABLE,
     ] {
         assert!(
-            retryable(handler_status).await,
+            retryable(handler_status, false).await,
             "{handler_status}: the handler already told the caller to come back"
         );
     }
@@ -565,8 +568,21 @@ async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so(
         StatusCode::GATEWAY_TIMEOUT,
     ] {
         assert!(
-            !retryable(handler_status).await,
+            !retryable(handler_status, false).await,
             "{handler_status}: it committed, or whether it committed is not knowable"
+        );
+    }
+
+    for handler_status in [
+        StatusCode::OK,
+        StatusCode::NOT_FOUND,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(
+            !retryable(handler_status, true).await,
+            "{handler_status}: the handler said its write committed, so a repeat \
+             can act on state another operator has changed since"
         );
     }
 

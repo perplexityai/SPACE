@@ -815,6 +815,114 @@ async fn a_cordon_on_a_draining_node_promises_the_retry_the_reconciler_performs(
     Ok(())
 }
 
+/// Every answer after the transition commits says so with `HandlerCommitted`,
+/// and a lock timeout before it doesn't, so a failed audit write advertises a
+/// retry only for a request that wrote nothing.
+///
+/// The `:undrain` is the case that needs it: its phase write committed and its
+/// uncordon failed, and repeated after another operator's new `:drain` it would
+/// accept the draining node and cancel that drain. The `:drain` fails its
+/// cordon after the commit the same way, and the `:terminate`, which patches
+/// nothing, answers its 200 after the commit. The contended `:undrain` waits
+/// on the row lock another transaction holds and answers its 503 before it
+/// writes.
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_answers_after_the_commit_say_the_action_committed() -> TestResult {
+    if !enter_direct_test_process() {
+        return Ok(());
+    }
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = kubernetes_state(&db.pool).await?;
+    let actor = managing_org_admin(&db.pool).await?;
+    let respond = |state: AppState, node_id, action| {
+        let actor = actor.clone();
+        async move {
+            apply_drain_action(
+                State(state),
+                Extension(AuthUser(actor)),
+                node_id,
+                action,
+                DrainRequest::default(),
+            )
+            .await
+            .into_response()
+        }
+    };
+    let committed = |response: &axum::response::Response| {
+        response
+            .extensions()
+            .get::<super::audit::HandlerCommitted>()
+            .is_some()
+    };
+    let draining = Drain::V1 {
+        phase: "draining",
+        mode: NodeDrainMode::Gentle,
+    };
+
+    for (drain, action, expected) in [
+        (
+            draining,
+            DrainAction::Undrain,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            Drain::None,
+            DrainAction::Drain,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            Drain::V1 {
+                phase: "drained",
+                mode: NodeDrainMode::Gentle,
+            },
+            DrainAction::Terminate,
+            StatusCode::OK,
+        ),
+    ] {
+        let node_id = insert_k8s_node(&db.pool, drain).await?;
+        let response = respond(state.clone(), node_id, action).await;
+        assert_eq!(response.status(), expected, "{action:?}");
+        assert!(
+            committed(&response),
+            "{action:?}: answered after its commit, so a repeat can act on state \
+             another operator has changed since"
+        );
+    }
+
+    let node_id = insert_k8s_node(&db.pool, draining).await?;
+    let contended_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("lock_timeout", "20ms")]),
+        )
+        .await?;
+    let contended_state = kubernetes_state(&contended_pool).await?;
+    let mut lock = db.pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM nodes WHERE id = $1 FOR UPDATE"))
+        .bind(node_id)
+        .execute(&mut *lock)
+        .await?;
+    let response = respond(contended_state, node_id, DrainAction::Undrain).await;
+    lock.rollback().await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !committed(&response),
+        "a lock timeout before the commit wrote nothing, and keeps its retry"
+    );
+    assert_eq!(
+        drain_columns(&db.pool, node_id).await?.phase.as_deref(),
+        Some("draining"),
+        "and the contended :undrain must indeed have written nothing"
+    );
+    Ok(())
+}
+
 /// A drain a Kubernetes node is seeded in.
 #[derive(Clone, Copy, Debug)]
 enum Drain<'a> {

@@ -495,7 +495,7 @@ async fn require_admin_auth(
         let mode = "fail_closed";
         crate::metrics::admin::audit_persist_failed(method.as_str(), mode);
         tracing::warn!(%error, method = method.as_str(), path, status_code, mode, "failed to persist admin audit event");
-        return audit_failure_response(response.status());
+        return audit_failure_response(&response);
     }
 
     response
@@ -507,35 +507,34 @@ async fn require_admin_auth(
 /// `next.run`, and the audit guarantee is what keeps it fail-closed at a 500
 /// whichever SQLSTATE the insert died on.
 ///
-/// The *retry advice* comes from the handler's status alone, because that is
-/// the only sound evidence this layer has:
+/// The *retry advice* comes from the handler's response: its status, unless
+/// the handler said its write committed. That is the only sound evidence this
+/// layer has:
 ///
-/// - **Any 4xx, or a 503 — keep the retry.** A 503 from this surface is itself
-///   the retryable answer this disposition produces, so withholding it there
-///   would take a contended request that wrote nothing and report a permanent
-///   internal failure — the exact defect this change removes, reintroduced one
-///   layer up. The 4xx band is the coarser half of the same rule: it covers a
-///   refusal that wrote nothing, but it also covers *permanent* refusals — a
-///   400 for a malformed `Idempotency-Key`, a 409 for a reused one — where
-///   what is actually retryable is the audit write, not the operation, and the
-///   caller cannot tell the difference. Both directions cost something here
-///   and the status cannot separate them; this is the side that does not turn
-///   a transient refusal into a permanent-looking failure.
-///
-///   A 503 can also follow a commit: a node action whose substrate cordon or
-///   uncordon failed after its database transition (`nodes.rs`
-///   `apply_drain_action`). Repeating it is safe: `:drain` re-asserts the
-///   drain in flight (a 409 instead if it set `require_undrained` or the node
-///   has drained since), `:undrain` is refused with a 409, and `:cordon` and
-///   `:uncordon` write nothing. The same handler's re-read after the commit
-///   goes through `db_error`, so a lock timeout there (`55P03`) is also a 503
-///   after the commit, for those four actions and for `:terminate`. Repeating
-///   those four is safe as above. Repeating `:terminate` is safe too: while the
-///   node is `terminating` the transition check refuses it with a 409 before
-///   it writes or checks occupancy; once the node-drain reconciler has
-///   terminated the instance and deleted the row it is a 404; and if the
-///   cluster controller has returned a v2 node to `drained`, it is a fresh
-///   `drained → terminating`, the retry the operator would make.
+/// - **The handler committed — withhold it, whatever the status.** A handler
+///   that answers after its write committed says so with
+///   [`audit::HandlerCommitted`]. `nodes.rs` `apply_drain_action` does, on
+///   every answer after its transaction commits: among them the 503 for a
+///   substrate cordon or uncordon that failed after the database transition,
+///   and the 503 for a lock timeout (`55P03`) on the re-read after the commit,
+///   which `:terminate` reaches too. A repeat of a committed node action isn't
+///   always safe, because it acts on the node as it is then, which another
+///   operator may have changed since: a v1 `:undrain` whose uncordon failed,
+///   repeated after a new `:drain` started, accepts the draining node, clears
+///   its phase and cancels that drain. So these withhold the retry, as the
+///   cordon failure's 502 did before it became a 503.
+/// - **Otherwise, any 4xx or a 503 — keep the retry.** A 503 from this
+///   surface is itself the retryable answer this disposition produces, so
+///   withholding it there would take a contended request that wrote nothing
+///   and report a permanent internal failure — the exact defect this change
+///   removes, reintroduced one layer up. The 4xx band is the coarser half of
+///   the same rule: it covers a refusal that wrote nothing, but it also covers
+///   *permanent* refusals — a 400 for a malformed `Idempotency-Key`, a 409 for
+///   a reused one — where what is actually retryable is the audit write, not
+///   the operation, and the caller cannot tell the difference. Both directions
+///   cost something here and the status cannot separate them; this is the
+///   side that does not turn a transient refusal into a permanent-looking
+///   failure.
 /// - **Anything else — withhold it.** In practice a 2xx or a 500/502/504; the
 ///   rule is "not a 4xx and not a 503", so a 3xx or an unusual 5xx lands here
 ///   too, which is the conservative side. A 2xx committed, and a replay
@@ -564,10 +563,16 @@ async fn require_admin_auth(
 /// Narrowing it correctly needs the *handler* to say its write was keyed — a
 /// response extension it inserts and this layer reads. A header on the request
 /// is not that signal, and nothing here guesses at one.
-fn audit_failure_response(handler_status: StatusCode) -> Response {
+/// [`audit::HandlerCommitted`] is that kind of signal, pointing the other way.
+fn audit_failure_response(handler: &Response) -> Response {
+    let handler_status = handler.status();
+    let handler_committed = handler
+        .extensions()
+        .get::<audit::HandlerCommitted>()
+        .is_some();
     // 429 is not listed: it is a 4xx, so `is_client_error` already covers it.
-    let handler_already_said_come_back =
-        handler_status.is_client_error() || handler_status == StatusCode::SERVICE_UNAVAILABLE;
+    let handler_already_said_come_back = !handler_committed
+        && (handler_status.is_client_error() || handler_status == StatusCode::SERVICE_UNAVAILABLE);
     let error = PublicApiError::internal();
     if handler_already_said_come_back {
         return error.into_response();

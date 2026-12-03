@@ -31,7 +31,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-use super::audit::{self, AdminAuditEntry};
+use super::audit::{self, AdminAuditEntry, HandlerCommitted};
 use super::node_store::{self, AdminNodeRow, AdminNodeStore, NodeOccupancy, SandboxOccupancy};
 use super::support::{
     api_error, db_error, format_optional_time, format_time, read_db_error,
@@ -2293,9 +2293,17 @@ async fn apply_drain_action(
     }
     let new_phase = phase_after(&transition, current.drain_phase.as_deref());
 
+    // A failed commit carries no `HandlerCommitted`: `db_error` answers a lost
+    // lock race only for a transaction Postgres rolled back, and anything else
+    // is a 500, which already advertises no retry.
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
+    // Every answer from here on carries `HandlerCommitted`, so a failed audit
+    // write advertises no retry (`require_admin_auth`): a repeat acts on the
+    // node as it is then, which another operator may have changed since. A
+    // v1 `:undrain` whose uncordon failed, repeated after a new `:drain`
+    // started, would accept the draining node and cancel that drain.
     let RecoveryHints {
         drain_columns_written,
         reconciler_will_reassert,
@@ -2347,9 +2355,13 @@ async fn apply_drain_action(
     let refreshed = match store.fetch(node_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "Node not found").into_response();
+            return (
+                Extension(HandlerCommitted),
+                api_error(StatusCode::NOT_FOUND, "Node not found"),
+            )
+                .into_response();
         }
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
     // No drainability on the action responses: this is a post-transition echo,
     // not a ranking, and the census probes would be work nobody reads.
@@ -2362,7 +2374,7 @@ async fn apply_drain_action(
         .await
     {
         Ok(map) => map.get(&node_id).copied().unwrap_or_default().occupancy,
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
 
     let success = substrate_outcome.is_ok();
@@ -2384,12 +2396,13 @@ async fn apply_drain_action(
     if let Err(substrate_err) = substrate_outcome {
         // DB transition succeeded; the substrate diverged. Surface a 503
         // with the committed DB state in the body so operators can see the
-        // partial progress and either retry or wait for the drain
+        // partial progress and decide from it, or wait for the drain
         // reconciler to re-assert cordon. Not a 502: an edge proxy in front
         // of the console may replace a 502 or 504 with its own page, and
         // this body is what the operator needs.
         return (
             StatusCode::SERVICE_UNAVAILABLE,
+            Extension(HandlerCommitted),
             Json(serde_json::json!({
                 "error": substrate_err.message,
                 "db_state": admin_node_response(refreshed, Some(occupancy), None),
@@ -2399,7 +2412,11 @@ async fn apply_drain_action(
             .into_response();
     }
 
-    Json(admin_node_response(refreshed, Some(occupancy), None)).into_response()
+    (
+        Extension(HandlerCommitted),
+        Json(admin_node_response(refreshed, Some(occupancy), None)),
+    )
+        .into_response()
 }
 
 struct SubstrateConvergeError {
