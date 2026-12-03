@@ -18,18 +18,18 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 use uuid::Uuid;
 
 use super::{SweepCandidate, SweeperSink};
 
 pub struct SnapshotStorageDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl SnapshotStorageDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -39,7 +39,7 @@ impl SweeperSink for SnapshotStorageDbStore {
         limit: i64,
         after: Option<Uuid>,
         min_age: Option<Duration>,
-    ) -> Result<Vec<SweepCandidate>, sqlx::Error> {
+    ) -> Result<Vec<SweepCandidate>, DbError> {
         // The page's `EXISTS` subquery against the sidecar is what powers the
         // sweeper's encrypted-row short-circuit. Joining would also
         // work, but `EXISTS` keeps the result shape one row per
@@ -72,7 +72,7 @@ impl SweeperSink for SnapshotStorageDbStore {
         // collapses to the inner `is_some` filter, not to "no
         // grace".
         let rows =
-            pplx_space_snapshot_store::orphan_locations::page(&self.pool, after, limit, min_age)
+            pplx_space_snapshot_store::orphan_locations::page(&self.db, after, limit, min_age)
                 .await?;
         Ok(rows
             .into_iter()
@@ -84,15 +84,13 @@ impl SweeperSink for SnapshotStorageDbStore {
             .collect())
     }
 
-    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, DbError> {
         // Re-assert both halves of the orphan contract
         // (`orphaned_at IS NOT NULL AND snapshot_id IS NULL`). See
         // the candidate-scan above for the rationale; the symmetric
         // filter here means a row that drifted out of the orphan
         // state between scan and DELETE (any future admin tooling
         // that resets either column) is left alone.
-        pplx_space_snapshot_store::orphan_locations::delete_if_orphan(&self.pool, id)
-            .await
-            .map_err(sqlx::Error::from)
+        pplx_space_snapshot_store::orphan_locations::delete_if_orphan(&self.db, id).await
     }
 }

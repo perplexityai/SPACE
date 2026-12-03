@@ -91,7 +91,7 @@ impl SweeperSink for Arc<FakeSink> {
         limit: i64,
         after: Option<Uuid>,
         _min_age: Option<Duration>,
-    ) -> Result<Vec<SweepCandidate>, sqlx::Error> {
+    ) -> Result<Vec<SweepCandidate>, DbError> {
         // The fake doesn't model `min_age` —
         // `pplx-space-snapshot-store`'s `orphan_locations` tests cover the
         // SQL-level grace filter. Unit tests here assert that the
@@ -107,10 +107,10 @@ impl SweeperSink for Arc<FakeSink> {
             .collect())
     }
 
-    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, DbError> {
         self.delete_calls.lock().unwrap().push(id);
         if self.fail_delete.lock().unwrap().contains(&id) {
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         if self.refuse_delete.lock().unwrap().contains(&id) {
             return Ok(false);

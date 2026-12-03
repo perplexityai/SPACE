@@ -147,7 +147,9 @@ impl FakeSink {
     /// shape.
     fn failing(_message: &str) -> Self {
         Self {
-            group: Mutex::new(Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed))),
+            group: Mutex::new(Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            )))),
             ..Self::blank()
         }
     }
@@ -197,7 +199,9 @@ impl FakeSink {
 
     fn blank() -> Self {
         Self {
-            group: Mutex::new(Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed))),
+            group: Mutex::new(Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            )))),
             census: Mutex::new(vec![Some(0)]),
             census_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -256,11 +260,13 @@ impl NodeGroupSink for std::sync::Arc<FakeSink> {
                     other_groups: *other_groups,
                 })
             }
-            Err(_) => Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed)),
+            Err(_) => Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            ))),
         }
     }
 
-    async fn non_default_group_count(&self) -> Result<i64, sqlx::Error> {
+    async fn non_default_group_count(&self) -> Result<i64, DbError> {
         self.census_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut census = self.census.lock().unwrap();
@@ -270,7 +276,7 @@ impl NodeGroupSink for std::sync::Arc<FakeSink> {
         } else {
             census.first().copied().unwrap_or(Some(0))
         };
-        outcome.ok_or(sqlx::Error::PoolClosed)
+        outcome.ok_or_else(|| DbError::from(sqlx::Error::PoolClosed))
     }
 }
 

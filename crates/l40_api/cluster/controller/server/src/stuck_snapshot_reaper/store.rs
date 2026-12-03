@@ -1,17 +1,17 @@
 //! Production [`ReaperSink`] backed by Postgres.
 
 use pplx_space_durations::PositiveDuration;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 
 use super::{REAP_FAILURE_REASON, ReapedSnapshot, ReaperSink};
 
 pub struct SnapshotDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl SnapshotDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -53,7 +53,7 @@ impl ReaperSink for SnapshotDbStore {
     async fn reap_stuck_creating(
         &self,
         min_age: PositiveDuration,
-    ) -> Result<Vec<ReapedSnapshot>, sqlx::Error> {
+    ) -> Result<Vec<ReapedSnapshot>, DbError> {
         // The verb saturates rather than wraps a value above i64::MAX
         // seconds (~2.9e11 years): "never reap" in human terms, which matches
         // what an operator typing a huge minimum age was expressing.
@@ -63,7 +63,7 @@ impl ReaperSink for SnapshotDbStore {
             "min_age {secs}s exceeds i64::MAX; will saturate to i64::MAX (effectively disabling the reaper)"
         );
         let rows = pplx_space_snapshot_store::upload::fail_stuck_full_uploads(
-            &self.pool,
+            &self.db,
             min_age.get(),
             REAP_FAILURE_REASON,
         )

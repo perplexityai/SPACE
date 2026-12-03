@@ -61,12 +61,12 @@ impl ReaperSink for FakeSink {
     async fn reap_stuck_creating(
         &self,
         min_age: PositiveDuration,
-    ) -> Result<Vec<ReapedSnapshot>, sqlx::Error> {
+    ) -> Result<Vec<ReapedSnapshot>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.min_age_calls.push(min_age);
         if state.db_error {
             state.db_error = false;
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         Ok(std::mem::take(&mut state.claim))
     }

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -41,17 +41,17 @@ pub trait RetentionSink: Send + Sync + 'static {
         &self,
         grace: Duration,
         max_records: u32,
-    ) -> impl std::future::Future<Output = Result<TickReport, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
 }
 
 #[derive(Clone)]
 pub struct DataPlaneSessionRetentionStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl DataPlaneSessionRetentionStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -60,11 +60,11 @@ impl RetentionSink for DataPlaneSessionRetentionStore {
         &self,
         grace: Duration,
         max_records: u32,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         let grace_secs = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
         let max_records = i64::from(max_records);
         let deleted = pplx_space_data_plane_session_store::delete_ended_sessions(
-            &self.pool,
+            &self.db,
             grace_secs,
             max_records,
         )
@@ -89,7 +89,7 @@ where
         Self { config, sink }
     }
 
-    pub async fn tick(&self) -> Result<TickReport, sqlx::Error> {
+    pub async fn tick(&self) -> Result<TickReport, DbError> {
         let report = self
             .sink
             .gc_expired_sessions(self.config.grace, self.config.max_records_per_tick)
@@ -145,7 +145,7 @@ where
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
     run(

@@ -13,17 +13,18 @@
 use std::time::{Duration, Instant};
 
 use crate::metrics::sandbox::transient_lifecycle::{self as metrics, LifecycleAge};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::stuck::{
     StuckSandboxesError, TransientLifecycleAges, transient_lifecycle_ages,
 };
-use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 /// One census a minute: the youngest age bucket is a minute wide.
 const TICK: Duration = Duration::from_secs(60);
 
-pub(crate) async fn run(pool: PgPool, shutdown_token: CancellationToken) {
+pub(crate) async fn run(pool: impl Into<Db>, shutdown_token: CancellationToken) {
+    let db: Db = pool.into();
     tracing::info!(
         tick_secs = TICK.as_secs(),
         "starting transient-lifecycle census"
@@ -36,7 +37,7 @@ pub(crate) async fn run(pool: PgPool, shutdown_token: CancellationToken) {
                 let started = Instant::now();
                 // The error is logged inside; a failed tick emits no gauge
                 // rather than zeros it did not read, and is still timed.
-                let _ = tick(&pool).await;
+                let _ = tick(&db).await;
                 metrics::loop_latency(started);
             }
             _ = shutdown_token.cancelled() => {
@@ -49,8 +50,8 @@ pub(crate) async fn run(pool: PgPool, shutdown_token: CancellationToken) {
 
 /// Read the census and emit it. A failed read is logged and emits nothing,
 /// so the gauges are not zeroed by a database error.
-async fn tick(pool: &PgPool) -> Result<(), StuckSandboxesError> {
-    match transient_lifecycle_ages(pool, &LifecycleAge::LOWER_BOUNDS).await {
+async fn tick(db: &Db) -> Result<(), StuckSandboxesError> {
+    match transient_lifecycle_ages(db, &LifecycleAge::LOWER_BOUNDS).await {
         Ok(census) => {
             emit(&census);
             Ok(())

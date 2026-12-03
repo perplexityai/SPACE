@@ -42,7 +42,7 @@ impl ProjectionGcSink for FakeSink {
     async fn prune_observed_projections(
         &self,
         request: PruneRequest,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         *self.seen.lock().unwrap() = Some(request);
         Ok(self.report)
     }

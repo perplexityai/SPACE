@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::reconcile::{QueueGcClass, QueueGcDetector, QueueGcMode, QueueGcResult};
+use pplx_space_postgres_pool::DbError;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;
@@ -158,14 +159,14 @@ pub trait QueueGcSink: Send + Sync + 'static {
         &self,
         retention: Duration,
         limit: u32,
-    ) -> impl std::future::Future<Output = Result<PruneCounts, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<PruneCounts, DbError>> + Send;
 
     fn list_gone_candidates(
         &self,
         retention: Duration,
         limit: u32,
         after: Option<NodeId>,
-    ) -> impl std::future::Future<Output = Result<Vec<GoneCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<GoneCandidate>, DbError>> + Send;
 
     fn evaluate_gone_node(
         &self,
@@ -175,7 +176,7 @@ pub trait QueueGcSink: Send + Sync + 'static {
         claim_active_grace: Duration,
         limit: u32,
         mode: QueueGcMode,
-    ) -> impl std::future::Future<Output = Result<GoneNodeEvaluation, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<GoneNodeEvaluation, DbError>> + Send;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

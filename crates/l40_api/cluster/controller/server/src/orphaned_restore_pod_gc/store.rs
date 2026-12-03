@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::execution_supersession::ExecutionSupersessionRow;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::backend::SandboxStore;
@@ -29,12 +29,12 @@ fn row_lifecycle(managed_by: &str, lifecycle: &str) -> RowLifecycle {
 }
 
 pub struct SandboxDbStore {
-    pool: PgPool,
+    db: Db,
 }
 
 impl SandboxDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -51,7 +51,7 @@ impl SandboxStore for SandboxDbStore {
     async fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error> {
+    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         if floors.is_empty() {
             return Ok(HashMap::new());
         }
@@ -63,8 +63,9 @@ impl SandboxStore for SandboxDbStore {
         // floor come from one snapshot; tombstone rows read as missing, so a
         // deleted sandbox's restore pod falls to the `SandboxMissing` path.
         let rows =
-            pplx_space_sandbox_store::restore_pod_owners::list(&self.pool, &raw_ids, &raw_floors)
-                .await?;
+            pplx_space_sandbox_store::restore_pod_owners::list(&self.db, &raw_ids, &raw_floors)
+                .await
+                .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)?;
         let mut states: HashMap<SandboxId, SandboxRestoreState> = HashMap::new();
         for row in rows {
             let state = states

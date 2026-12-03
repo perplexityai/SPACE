@@ -15,6 +15,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Preconditions};
 use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 
 use super::classify::{RestorePodSnapshot, SandboxRestoreState};
@@ -91,9 +92,7 @@ pub trait SandboxStore: Send + Sync {
     fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> impl std::future::Future<
-        Output = Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error>,
-    > + Send;
+    ) -> impl std::future::Future<Output = Result<HashMap<SandboxId, SandboxRestoreState>, DbError>> + Send;
 }
 
 pub struct KubernetesPodBackend {

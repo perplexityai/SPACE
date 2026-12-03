@@ -30,11 +30,7 @@ impl FakeSink {
 }
 
 impl QueueGcSink for Arc<FakeSink> {
-    async fn prune_dead(
-        &self,
-        retention: Duration,
-        limit: u32,
-    ) -> Result<PruneCounts, sqlx::Error> {
+    async fn prune_dead(&self, retention: Duration, limit: u32) -> Result<PruneCounts, DbError> {
         self.dead_calls.lock().unwrap().push((retention, limit));
         let configured = *self.dead.lock().unwrap();
         let queue = configured.queue.min(u64::from(limit));
@@ -49,7 +45,7 @@ impl QueueGcSink for Arc<FakeSink> {
         retention: Duration,
         limit: u32,
         after: Option<NodeId>,
-    ) -> Result<Vec<GoneCandidate>, sqlx::Error> {
+    ) -> Result<Vec<GoneCandidate>, DbError> {
         self.candidate_calls
             .lock()
             .unwrap()
@@ -73,7 +69,7 @@ impl QueueGcSink for Arc<FakeSink> {
         _claim_active_grace: Duration,
         limit: u32,
         mode: QueueGcMode,
-    ) -> Result<GoneNodeEvaluation, sqlx::Error> {
+    ) -> Result<GoneNodeEvaluation, DbError> {
         self.gone_calls
             .lock()
             .unwrap()
