@@ -120,13 +120,11 @@ async fn work_first_claimed_past_its_deadline_expires_unrun_but_started_work_and
     )
     .await?;
     claim_everything(&store).await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '2 minutes'
-         WHERE operation_id = $1"
-    ))
-    .bind(stale_create.as_uuid())
-    .execute(&db.pool)
+    aged::operation_claimed(
+        &db.pool,
+        stale_create,
+        DbTime::Ago(Duration::from_secs(2 * 60)),
+    )
     .await?;
     let mut overdue = Vec::new();
     for (kind, target_id) in [

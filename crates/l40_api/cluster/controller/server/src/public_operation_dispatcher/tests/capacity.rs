@@ -558,19 +558,7 @@ async fn other_work_starts_while_teardowns_hold_every_other_slot() -> TestResult
 /// Make `operations` due now, all at once, as if their backoffs had run out
 /// together: only time passing does that.
 async fn make_due(pool: &PgPool, operations: &[OperationId]) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET next_attempt_at = NOW()
-         WHERE operation_id = ANY($1)"
-    ))
-    .bind(
-        operations
-            .iter()
-            .map(|operation_id| operation_id.as_uuid())
-            .collect::<Vec<_>>(),
-    )
-    .execute(pool)
-    .await?;
+    aged::operations_due_together(pool, operations).await?;
     Ok(())
 }
 

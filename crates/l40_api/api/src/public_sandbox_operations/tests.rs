@@ -2134,14 +2134,11 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
             .await?;
             // ... first `waited_secs` ago: backdated, since only time passing
             // ages a claim.
-            sqlx::query(sql!(
-                "UPDATE public_operations
-                 SET started_at = NOW() - make_interval(secs => $2::BIGINT)
-                 WHERE operation_id = $1"
-            ))
-            .bind(operation.id.as_uuid())
-            .bind(i64::try_from(waited_secs)?)
-            .execute(&db.pool)
+            pplx_space_public_operation_test_fixtures::aged::operation_first_claimed_secs_ago(
+                &db.pool,
+                operation.id,
+                i64::try_from(waited_secs)?,
+            )
             .await?;
         }
 

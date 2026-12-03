@@ -725,11 +725,10 @@ async fn a_system_build_replay_with_its_idempotency_key_starts_one_job(
     ))
     .execute(&fixture.db.pool)
     .await?;
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records SET created_at = created_at - INTERVAL '1 hour'
-         WHERE idempotency_key = 'synthetic-build-key-2'"
-    ))
-    .execute(&fixture.db.pool)
+    pplx_space_public_operation_test_fixtures::aged::idempotency_records_created_an_hour_earlier(
+        &fixture.db.pool,
+        "synthetic-build-key-2",
+    )
     .await?;
     let (status, unknown) = build(UNRECORDED, serde_json::json!({})).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{unknown}");

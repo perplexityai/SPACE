@@ -82,18 +82,7 @@ fn deferral_config() -> ReconcilerConfig {
 /// Moves the operation's clock: it was requested and first claimed
 /// `age_secs` ago and is due now.
 async fn age_and_make_due(pool: &PgPool, operation_id: OperationId, age_secs: i64) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET created_at = NOW() - make_interval(secs => $2::BIGINT),
-             requested_at = NOW() - make_interval(secs => $2::BIGINT),
-             started_at = NOW() - make_interval(secs => $2::BIGINT),
-             next_attempt_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(age_secs)
-    .execute(pool)
-    .await?;
+    aged::operation_aged_and_due(pool, operation_id, age_secs).await?;
     Ok(())
 }
 
@@ -189,12 +178,7 @@ async fn a_deferred_operation_past_its_window_fails_with_its_existing_error() ->
     assert_eq!(tick(&config, &store, &executor).await?.retried, 1);
     // The window runs from the first claim, not from creation.
     age_and_make_due(&db.pool, start, window.as_secs() as i64 + 1).await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations SET started_at = NOW() WHERE operation_id = $1"
-    ))
-    .bind(start.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_first_claimed_now(&db.pool, start).await?;
     assert_eq!(tick(&config, &store, &executor).await?.retried, 1);
     age_and_make_due(&db.pool, start, window.as_secs() as i64 + 1).await?;
     assert_eq!(tick(&config, &store, &executor).await?.failed, 1);
@@ -607,15 +591,11 @@ async fn a_native_delete_at_its_deadline_names_the_upload() -> TestResult {
         .m1_max_age
         .expect("default config has an age deadline");
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET created_at = NOW() - make_interval(secs => $2::BIGINT),
-             requested_at = NOW() - make_interval(secs => $2::BIGINT)
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(max_age.as_secs() as i64 + 1)
-    .execute(&db.pool)
+    aged::operation_created_and_requested_secs_ago(
+        &db.pool,
+        operation_id,
+        max_age.as_secs() as i64 + 1,
+    )
     .await?;
     assert_eq!(tick(&config, &store, &executor).await?.failed, 1);
     let (state, _, _, error) = operation_row(&db.pool, operation_id).await?;

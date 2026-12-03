@@ -5007,6 +5007,7 @@ dependencies = [
  "pplx-space-public-api",
  "pplx-space-public-api-http",
  "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
@@ -5545,6 +5546,7 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
  "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
  "pplx-space-rpc-contracts",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
@@ -8309,6 +8311,24 @@ dependencies = [
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-public-operation-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
  "serde_json",
  "sqlx",
  "time",
