@@ -248,10 +248,24 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
     let child_u = parse_uri(format!(
         "s3://org-custom-bucket/{sbx}/copies/{nested}/retry/{nested}?region=us-east-1"
     ))?;
-    let tok_parent = stage(p, nested, &parent_u).await?.unwrap();
+    let anc_u = parse_uri(format!(
+        "s3://org-custom-bucket/{sbx}/copies?region=us-east-1"
+    ))?;
+    let alt_u = parse_uri(format!(
+        "s3://org-custom-bucket/{sbx}/other/{nested}?region=us-east-1"
+    ))?;
+    assert!(stage(p, nested, &parent_u).await?.is_some());
     assert!(stage(p, nested, &child_u).await?.is_none());
     assert_eq!(orphaned_uris(p).await?, vec![uri_a.as_wire()]);
-    assert!(orphan_staged_unowned_location(p, nested, tok_parent).await?);
+    let tok_alt = stage(p, nested, &alt_u).await?.unwrap();
+    assert!(stage(p, nested, &child_u).await?.is_none());
+    assert!(stage(p, nested, &anc_u).await?.is_none());
+    for r in page(p, None, 100, None).await? {
+        if r.storage_connection_string == parent_u.as_wire() {
+            assert!(delete_if_orphan(p, r.id).await?);
+        }
+    }
+    assert!(orphan_staged_unowned_location(p, nested, tok_alt).await?);
     assert!(delete_if_orphan(p, nested.as_uuid()).await?);
     let tok_child = stage(p, nested, &child_u).await?.unwrap();
     assert!(stage(p, nested, &parent_u).await?.is_none());

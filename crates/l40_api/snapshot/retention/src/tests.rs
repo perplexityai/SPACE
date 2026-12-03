@@ -2092,9 +2092,30 @@ mod postgres {
         Ok(location)
     }
 
-    /// Finish the storage sweeper's reap of a detached orphan location so its
-    /// route isn't still queued for deletion when registration replays.
-    async fn reap_orphan_location(pool: &PgPool, location_id: Uuid) -> TestResult {
+    /// Verify that replaying registration for an existing detached snapshot
+    /// while its orphan row is still queued fails with `LocationOrphaned` and
+    /// leaves the snapshot detached, then reap the orphan row.
+    async fn reap_orphan_after_blocked_replay(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        snapshot_id: SnapshotId,
+        location_id: Uuid,
+    ) -> TestResult {
+        let replay = new_snapshot(
+            sandbox_id,
+            snapshot_id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+        )?;
+        let mut tx = pool.begin().await?;
+        let res = pplx_space_snapshot_store::insert(&mut *tx, &replay).await;
+        assert!(matches!(
+            res,
+            Err(pplx_space_snapshot_store::InsertSnapshotError::LocationOrphaned { snapshot_id: id })
+                if id == snapshot_id
+        ));
+        tx.commit().await?;
+        assert!(!location_exists(pool, snapshot_id).await?);
         if !pplx_space_snapshot_store::orphan_locations::delete_if_orphan(pool, location_id).await?
         {
             return Err(format!("location {location_id} was not an orphan").into());
@@ -2281,7 +2302,7 @@ mod postgres {
         assert!(location_exists(pool, durable).await?);
         // Once the storage sweeper reaps the detached orphan, a replayed
         // registration of the same snapshot attaches a location again.
-        reap_orphan_location(pool, detached).await?;
+        reap_orphan_after_blocked_replay(pool, sandbox, unusable, detached).await?;
         record_snapshot(
             pool,
             sandbox,
@@ -2876,7 +2897,7 @@ mod postgres {
         );
         // Once the storage sweeper reaps the detached orphan, a replayed
         // registration of the same snapshot attaches a location again.
-        reap_orphan_location(pool, detached).await?;
+        reap_orphan_after_blocked_replay(pool, sandbox, unusable, detached).await?;
         record_snapshot(
             pool,
             sandbox,

@@ -192,7 +192,7 @@ fn overlapping_storage_route(existing_wire: &str, target: &ExactStorageUri) -> b
         && prefixes_overlap(&old.key_prefix, &new.key_prefix)
 }
 
-pub(crate) fn same_route_sql(column: &str, wire_param: &str, p0: u8) -> String {
+fn route_sql(column: &str, wire_param: &str, p0: u8, overlap: bool) -> String {
     let (p_pfx, p_reg, p_ep, p_ps) = (p0, p0 + 1, p0 + 2, p0 + 3);
     let q = format!(
         "CASE WHEN strpos({column}, '?') > 0 THEN substr({column}, strpos({column}, '?') + 1) ELSE '' END"
@@ -203,18 +203,34 @@ pub(crate) fn same_route_sql(column: &str, wire_param: &str, p0: u8) -> String {
         )
     };
     let (reg, ep, ps) = (lp("region=", 8), lp("endpoint=", 10), lp("path_style=", 12));
-    format!(
-        "({column} = {wire_param} OR (regexp_replace(split_part({column}, '?', 1), '/+$', '') = ${p_pfx} AND COALESCE({reg}, '') = ${p_reg} AND {ep} IS NOT DISTINCT FROM ${p_ep} AND CASE WHEN {ep} IS NULL THEN 'false' ELSE COALESCE({ps}, 'true') END = ${p_ps}))"
-    )
+    let row_pfx = format!("regexp_replace(split_part({column}, '?', 1), '/+$', '')");
+    if overlap {
+        format!(
+            "({column} = {wire_param} OR (starts_with({row_pfx}, 's3://') AND ({row_pfx} = ${p_pfx} OR starts_with({row_pfx}, ${p_pfx} || '/') OR starts_with(${p_pfx}, {row_pfx} || '/')) AND COALESCE({reg}, '') = ${p_reg} AND {ep} IS NOT DISTINCT FROM ${p_ep}))"
+        )
+    } else {
+        format!(
+            "({column} = {wire_param} OR ({row_pfx} = ${p_pfx} AND COALESCE({reg}, '') = ${p_reg} AND {ep} IS NOT DISTINCT FROM ${p_ep} AND CASE WHEN {ep} IS NULL THEN 'false' ELSE COALESCE({ps}, 'true') END = ${p_ps}))"
+        )
+    }
+}
+
+pub(crate) fn same_route_sql(column: &str, wire_param: &str, p0: u8) -> String {
+    route_sql(column, wire_param, p0, false)
+}
+
+fn overlapping_route_sql(column: &str, wire_param: &str, p0: u8) -> String {
+    route_sql(column, wire_param, p0, true)
 }
 
 static STAGE_BLOCKED_SQL: LazyLock<String> = LazyLock::new(|| {
     let same = same_route_sql("ssl.storage_connection_string", "$2", 3);
+    let overlap = overlapping_route_sql("ssl.storage_connection_string", "$2", 3);
     sql!(format!(
         "SELECT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)
              OR EXISTS (SELECT 1 FROM snapshot_storage_locations ssl
-                         WHERE (ssl.orphaned_at IS NOT NULL OR ssl.snapshot_id IS NOT NULL OR ssl.id <> $1)
-                           AND {same})"
+                         WHERE (ssl.orphaned_at IS NOT NULL AND {overlap})
+                            OR ((ssl.snapshot_id IS NOT NULL OR ssl.id <> $1) AND ({same} OR {overlap})))"
     ))
 });
 
