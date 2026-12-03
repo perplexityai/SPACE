@@ -19,9 +19,11 @@ workspace = true
 
 [features]
 default = []
-# Exposes `test_support`, the statement texts of `operations::inline_org_at_limit`
-# and `quota::sandboxes_held`, to the api's plan-cost tests as a
-# dev-dependency feature. This crate's unit tests get it under `cfg(test)`.
+# Exposes `test_support` to other crates' tests as a dev-dependency feature:
+# the statement texts of `operations::inline_org_at_limit` and
+# `quota::sandboxes_held`, for the api's plan-cost tests, and test-only reads
+# of an operation's payload and claim generation and of the recorded
+# idempotency keys. This crate's unit tests get it under `cfg(test)`.
 test-support = []
 
 [dependencies]

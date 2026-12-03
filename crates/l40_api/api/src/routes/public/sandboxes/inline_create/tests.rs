@@ -197,16 +197,26 @@ mod postgres {
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<OperationRow> {
-        let (state, attempts, claim_generation): (String, i32, i64) = sqlx::query_as(sql!(
-            "SELECT state, attempts, claim_generation
-                 FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        // One snapshot, so the three fields are of one moment of the row
+        // while an execution may still be writing it.
+        let mut snapshot = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone())
+            .begin_snapshot()
+            .await?;
+        let operation =
+            pplx_space_public_operation_store::operations::fetch_admin(&mut snapshot, operation_id)
+                .await?
+                .ok_or("the operation exists")?
+                .operation;
+        let claim_generation = pplx_space_public_operation_store::test_support::claim_generation(
+            &mut snapshot,
+            operation_id,
+        )
+        .await?
+        .ok_or("the operation exists")?;
+        snapshot.rollback().await?;
         Ok(OperationRow {
-            state,
-            attempts,
+            state: operation.state,
+            attempts: operation.attempts,
             claim_generation,
         })
     }

@@ -39,14 +39,11 @@ async fn create_payload(
     pool: &PgPool,
     operation_id: OperationId,
 ) -> TestDbResult<serde_json::Value> {
-    let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> =
-        sqlx::query_scalar(pplx_space_sql_locator::sql!(
-            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(pool)
-        .await?;
-    Ok(payload)
+    Ok(
+        pplx_space_public_operation_store::test_support::stored_payload(pool, operation_id)
+            .await?
+            .ok_or("the operation is recorded")?,
+    )
 }
 
 /// A native API key for `key` in the seed org with no creator, as a key

@@ -16,7 +16,6 @@ use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_public_api::{CreateSandboxRequest, OperationId, SandboxOperationResponse};
 use pplx_space_public_operation_store::operations;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateId, TemplateName, TemplateTag, TemplateVisibility,
 };
@@ -313,12 +312,12 @@ impl AdmissionPoolFixture {
         &self,
         operation_id: OperationId,
     ) -> TestDbResult<CreateSandboxOperationPayload> {
-        let sqlx::types::Json(payload): sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
-            sql!("SELECT payload_json FROM public_operations WHERE operation_id = $1"),
+        let payload = pplx_space_public_operation_store::test_support::stored_payload(
+            &self.db.pool,
+            operation_id,
         )
-        .bind(operation_id.as_uuid())
-        .fetch_one(&self.db.pool)
-        .await?;
+        .await?
+        .ok_or("the operation is recorded")?;
         Ok(serde_json::from_value(payload)?)
     }
 

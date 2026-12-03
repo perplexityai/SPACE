@@ -2093,11 +2093,9 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
     .len();
     assert_eq!(event_count, 0);
 
-    let idempotency_count =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM public_idempotency_records"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(idempotency_count, 0);
+    let idempotency_records =
+        pplx_space_public_operation_store::test_support::idempotency_keys(&db.pool).await?;
+    assert_eq!(idempotency_records, []);
     Ok(())
 }
 
@@ -2166,11 +2164,9 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
             .await?
             .is_none()
     );
-    let idempotency_count =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM public_idempotency_records"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(idempotency_count, 0);
+    let idempotency_records =
+        pplx_space_public_operation_store::test_support::idempotency_keys(&db.pool).await?;
+    assert_eq!(idempotency_records, []);
     Ok(())
 }
 
@@ -2452,15 +2448,13 @@ async fn idempotency_observation_is_read_only_when_the_key_is_missing() -> TestR
             .await?,
         ObservePublicOperationIdempotency::Missing
     );
-    let records = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COUNT(*)
-         FROM public_idempotency_records
-         WHERE org_id = $1 AND idempotency_key = $2"
-    ))
-    .bind(org_id)
-    .bind(key.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let records = pplx_space_public_operation_store::test_support::idempotency_keys(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|record| {
+            record.org_id == OrgId::from_uuid(org_id) && record.idempotency_key == key.as_str()
+        })
+        .count();
     assert_eq!(records, 0, "observation must not reserve a missing key");
     Ok(())
 }

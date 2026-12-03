@@ -1451,24 +1451,44 @@ mod not_running {
     }
 
     /// The payload of each wake operation for `sandbox_id`, in request
-    /// order, read without claiming it: no read verb returns an operation's
-    /// payload.
+    /// order, read without claiming it in one snapshot: no read verb
+    /// returns a wake's payload.
     async fn wake_payloads(
         fixture: &Fixture,
         sandbox_id: PublicSandboxId,
     ) -> TestDbResult<Vec<Value>> {
-        Ok(sqlx::query_scalar::<_, sqlx::types::Json<Value>>(sql!(
-            "SELECT payload_json
-               FROM public_operations
-              WHERE kind = 'wake_sandbox' AND target_id = $1
-              ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox_id.to_string())
-        .fetch_all(&fixture.db.pool)
+        let mut snapshot = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone())
+            .begin_snapshot()
+            .await?;
+        let mut wakes: Vec<_> = operations::list_admin(
+            &mut snapshot,
+            operations::AdminOperationFilter {
+                org_id: None,
+                state: None,
+                kind: Some(OperationKind::WakeSandbox),
+                target_type: None,
+                target_ids: Some(vec![sandbox_id.to_string()]),
+                limit: i64::MAX,
+            },
+        )
         .await?
         .into_iter()
-        .map(|payload| payload.0)
-        .collect())
+        .map(|row| row.operation)
+        .collect();
+        wakes.sort_by_key(|row| (row.requested_at, row.operation_id));
+        let mut payloads = Vec::with_capacity(wakes.len());
+        for wake in wakes {
+            payloads.push(
+                pplx_space_public_operation_store::test_support::stored_payload(
+                    &mut snapshot,
+                    OperationId::from_uuid(wake.operation_id),
+                )
+                .await?
+                .ok_or("the listed wake is gone")?,
+            );
+        }
+        snapshot.rollback().await?;
+        Ok(payloads)
     }
 
     /// A policy updated to allow the attach's activity after the resolver's
