@@ -375,14 +375,17 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
         restoring_with_live_pod(&db.pool, sandbox_id, RestoreOwner::LapsedLease).await?;
     // Time passing: the restore's execution last did work an hour ago, past
     // the execution-ownership TTL, so nothing but the run owns the restore.
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::aged::executions_idle_for_an_hour(&db.pool, sandbox_id)
+        .await?;
+    let (_, _, owned_for) = restoring
+        .substrate
+        .store
+        .fetch_restore_ownership_snapshot(sandbox_id)
+        .await?;
+    assert!(
+        owned_for <= 0.0,
+        "nothing but the run owns the restore: {owned_for} s left"
+    );
     let binding = ExecutionBinding {
         execution_object_id: restoring.pod_name.clone(),
         runtime_endpoint: KubernetesSubstrate::endpoint_for_pod_ip(

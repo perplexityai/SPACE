@@ -13,7 +13,6 @@ use crate::controllers::substrate::kubernetes::test_fixtures::{
 };
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-use pplx_space_sql_locator::sql;
 
 use super::*;
 use crate::controllers::substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
@@ -170,14 +169,8 @@ async fn suspended_subject(
     if suspended == Suspended::ByUser {
         // A user restore claims only once the old execution has gone quiet:
         // an hour passing, which no verb can stand in for.
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - INTERVAL '1 hour'
-              WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        pplx_space_sandbox_test_fixtures::aged::executions_idle_for_an_hour(pool, sandbox_id)
+            .await?;
     }
     // The suspend registers its checkpoint after the row entered `suspended`,
     // and pins it as the sandbox's current local artifact, which a restore

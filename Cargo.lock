@@ -5025,6 +5025,7 @@ dependencies = [
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
  "pplx-space-semver",
  "pplx-space-service-lifecycle",

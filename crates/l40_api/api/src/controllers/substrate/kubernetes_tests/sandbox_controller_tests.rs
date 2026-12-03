@@ -408,13 +408,9 @@ async fn process_start_does_not_replace_stale_k8s_execution() -> Result<(), BoxE
     insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
     insert_creating_execution(&pool, sandbox_id, 1, "space-sbx-old-g1").await?;
     // The claim was made ten minutes ago.
-    sqlx::query(
-        "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1 AND active",
+    pplx_space_sandbox_test_fixtures::aged::active_execution_claimed_ten_minutes_ago(
+        &pool, sandbox_id,
     )
-    .bind(sandbox_id)
-    .execute(&pool)
     .await?;
 
     let sim_worker = start_sim_worker().await?;

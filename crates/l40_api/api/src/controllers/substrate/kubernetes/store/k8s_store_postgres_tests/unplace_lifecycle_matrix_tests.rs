@@ -13,6 +13,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::publish_ready_disk_artifact;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_test_fixtures::matrix;
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::*;
@@ -130,21 +131,8 @@ async fn seed(
     insert_sandbox(pool, sandbox_id, stored).await?;
     // Leaves the lifecycle alone, so the marker-clearing trigger keeps the
     // marker on every stored value.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                active_node_id = $2,
-                target_node_id = $3,
-                placement_changed_at = NOW() - INTERVAL '1 hour',
-                evacuation_restore_target = CASE WHEN $4 THEN 'stopped' END
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(NodeId::new())
-    .bind(NodeId::new())
-    .bind(shape.marked)
-    .execute(pool)
-    .await?;
+    matrix::placed_an_hour_ago(pool, sandbox_id, NodeId::new(), NodeId::new(), shape.marked)
+        .await?;
     if shape.durable {
         publish_ready_disk_artifact(
             pool,

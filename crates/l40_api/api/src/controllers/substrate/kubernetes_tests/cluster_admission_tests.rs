@@ -216,14 +216,7 @@ async fn lease_takeover_charges_admission_and_releases_claim_on_rejection() -> R
     insert_test_sandbox_row(&pool, sandbox_id, "suspended").await?;
     claim_test_user_restore(&pool, sandbox_id, 1).await?;
     // Time only: the owner's lease runs out 300 ms from now.
-    sqlx::query(
-        "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() + INTERVAL '300 milliseconds'
-              WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .execute(&pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::aged::restore_lease_nearly_lapsed(&pool, sandbox_id).await?;
     let sandbox = fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");

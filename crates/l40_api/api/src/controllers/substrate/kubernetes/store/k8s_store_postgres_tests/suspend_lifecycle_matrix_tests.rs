@@ -9,6 +9,7 @@
 
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_test_fixtures::matrix;
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
 use super::*;
@@ -63,11 +64,7 @@ async fn seed(
         )
         .await?
         .ok_or("the pod metadata wrote the active execution")?;
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(&fixture.pool)
-        .await?;
+    matrix::stored_lifecycle(&fixture.pool, sandbox_id, lifecycle).await?;
     let execution = fixture
         .store
         .active_execution_status(sandbox_id)

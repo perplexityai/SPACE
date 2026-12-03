@@ -2,7 +2,7 @@
 //! for the states that are real but that no store verb can put a row into
 //! from a test.
 //!
-//! Three kinds of state need one:
+//! Four kinds of state need one:
 //!
 //! - **Time passed.** A tombstone eight days old, a transition stuck for two
 //!   hours, an execution created an hour ago. Production code reaches these
@@ -12,13 +12,29 @@
 //! - **A row an older release wrote.** A value or column combination the
 //!   current code no longer writes but still reads, such as a lifecycle
 //!   outside the stored vocabulary.
+//! - **A stored-lifecycle matrix.** Every value of the stored vocabulary on
+//!   an otherwise fixed row, which verbs reach only on rows shaped
+//!   differently.
 //!
 //! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
-//! and [`force_execution`] patch one with no guard. A test should reach a
-//! state through `pplx-space-sandbox-store`'s verbs whenever one can produce
-//! it, and use these only for what none can: a fixture write proves nothing
-//! about the path that would have written the row, and a guard the verbs
-//! keep is a guard a fixture skips.
+//! and [`force_execution`] patch one with no guard.
+//!
+//! # Scenarios
+//!
+//! The scenario modules name the reason a seed is raw, so a call site says
+//! it through the function it calls. Each function is one state, its
+//! statements whole, and its doc names the production writes it stands in
+//! for and why no verb reaches the state:
+//!
+//! - [`aged`]: time passed, the first kind above;
+//! - [`other_release`]: an older release wrote the row, the third kind;
+//! - [`matrix`]: a stored-lifecycle matrix stores each value of the
+//!   vocabulary on an otherwise fixed row.
+//!
+//! A test should reach a state through `pplx-space-sandbox-store`'s verbs
+//! whenever one can produce it, and use these only for what none can: a
+//! fixture write proves nothing about the path that would have written the
+//! row, and a guard the verbs keep is a guard a fixture skips.
 //!
 //! Any other kind of crate in the stack reaches this crate only through
 //! `[dev-dependencies]`: it is a test-fixtures crate beside the store whose
@@ -39,6 +55,12 @@
 //! All offsets in one statement share its `NOW()`, so two ages of one row
 //! differ by exactly the difference of their offsets.
 //!
+//! A scenario that stands for one fixed age writes it in its statement, as
+//! `NOW() - INTERVAL '1 hour'`, and names it: the same database clock, with
+//! nothing to bind. A matrix that holds a stamp fixed puts back the stamp
+//! its caller read from the row, the one absolute instant here, which came
+//! from the database clock.
+//!
 //! # Triggers
 //!
 //! The fixtures write through the tables' triggers: a force is a real
@@ -57,7 +79,10 @@ use std::time::Duration;
 
 pub use pplx_space_postgres_pool::{DbError, Executor};
 
+pub mod aged;
 mod executions;
+pub mod matrix;
+pub mod other_release;
 mod sandboxes;
 
 pub use executions::{ExecutionForce, ExecutionSeed, force_execution, seed_execution};
@@ -90,6 +115,15 @@ impl DbTime {
             Self::FromNow(ahead) => micros(ahead),
         }
     }
+}
+
+/// `Ok` when the statement wrote a row; otherwise the `DbErrorKind::NotFound`
+/// a `force_*` fails with, so a scenario on a missing row fails its caller.
+fn wrote_a_row(result: sqlx::postgres::PgQueryResult) -> Result<(), DbError> {
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

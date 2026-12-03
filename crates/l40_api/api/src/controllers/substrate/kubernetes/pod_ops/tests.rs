@@ -1271,23 +1271,22 @@ mod stopped_restore_plan_tests {
             .await?;
         // An older release's pod teardown, before stopped rows were kept on
         // their node until the drain releases them: it unplaced a `stopped`
-        // row as it did any other. No current writer clears a stopped row's
-        // placement without the evacuation's marker.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement = 'unplaced',
-                    active_node_id = NULL,
-                    target_node_id = NULL,
-                    placement_changed_at = NOW()
-              WHERE id = $1",
+        // row as it did any other. No current writer clears both node columns
+        // of a `stopped` row without the evacuation's marker: the activation
+        // rollback leaves `target_node_id` set.
+        pplx_space_sandbox_test_fixtures::other_release::stopped_row_unplaced_by_pod_teardown(
+            &pool, torn_down,
         )
-        .bind(torn_down)
-        .execute(&pool)
         .await?;
         publish_ready_disk_artifact(&pool, torn_down, LocalArtifactId::new(), uri).await?;
         let sandbox = fetch_sandbox(&pool, torn_down)
             .await?
             .expect("torn-down sandbox should exist");
+        assert_eq!(
+            (sandbox.active_node_id, sandbox.target_node_id),
+            (None, None),
+            "the older release's teardown cleared both node columns"
+        );
         let plan = substrate.stopped_restore_plan(&sandbox).await?;
         assert_eq!(
             plan.source_node_name.as_deref(),
@@ -1447,16 +1446,9 @@ mod stopped_restore_plan_tests {
         // drain's own release, which waits for a durable disk artifact, an
         // older release's pod teardown unplaced a claimed `stopped` row as it
         // did any other, durable artifact or not; no current writer does.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement = 'unplaced',
-                    active_node_id = NULL,
-                    target_node_id = NULL,
-                    placement_changed_at = NOW()
-              WHERE id = $1",
+        pplx_space_sandbox_test_fixtures::other_release::stopped_row_unplaced_by_pod_teardown(
+            &pool, sandbox_id,
         )
-        .bind(sandbox_id)
-        .execute(&pool)
         .await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?

@@ -16,6 +16,10 @@ use sqlx::PgPool;
 
 use super::*;
 
+mod aged;
+mod matrix;
+mod other_release;
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 

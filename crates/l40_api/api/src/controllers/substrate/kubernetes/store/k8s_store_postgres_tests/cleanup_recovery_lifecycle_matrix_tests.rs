@@ -20,6 +20,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_test_fixtures::matrix;
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::stopped_restore_selector_tests::set_artifact_pin;
@@ -198,17 +199,12 @@ async fn cleanup_recoveries_revert_only_their_stored_lifecycles() -> TestResult 
                 .await?
                 .ok_or("the cleaned-up sandbox row exists")?
                 .lifecycle_changed_at;
-            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                .bind(sandbox_id)
-                .bind(stored)
-                .execute((&mut cleanup).into_sqlx())
-                .await?;
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(changed_at)
-            .execute((&mut cleanup).into_sqlx())
+            matrix::stored_lifecycle_keeping_its_stamp(
+                &mut cleanup,
+                sandbox_id,
+                stored,
+                changed_at,
+            )
             .await?;
             let before = recovered_columns(&mut cleanup, sandbox_id).await?;
             // Both recoveries clear the clock the cleanup just bumped, so a

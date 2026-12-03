@@ -7,6 +7,7 @@
 use pplx_space_accounts::ClientId;
 use pplx_space_k8s_ids::PodName;
 use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_test_fixtures::other_release::LegacyLifecycle;
 
 use super::*;
 use crate::controllers::substrate::{ObservedPod, RecordedExecution};
@@ -236,15 +237,16 @@ async fn tear_down(
                 .any(|(failed, _)| *failed == sandbox_id)
             }
         }
-        _ => {
-            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                .bind(sandbox_id)
-                .bind(lifecycle)
-                .execute(pool)
-                .await?
-                .rows_affected()
-                == 1
+        "stopping" => {
+            pplx_space_sandbox_test_fixtures::other_release::legacy_lifecycle(
+                pool,
+                sandbox_id,
+                LegacyLifecycle::Stopping,
+            )
+            .await?;
+            true
         }
+        other => return Err(format!("no writer seeds {other}").into()),
     };
     if !moved {
         return Err(format!("the {lifecycle} writer left the row as it was").into());
