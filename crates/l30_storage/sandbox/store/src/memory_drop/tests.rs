@@ -760,10 +760,40 @@ async fn commit_repins_the_row_lifts_the_seal_and_keeps_the_clock() -> TestResul
     assert_eq!((lease, expires), (None, None), "the seal is lifted");
     assert!(!pin_held(&db.pool, fixture.sandbox_id, &read).await?);
     assert!(dropped(&db.pool, fixture.sandbox_id).await?);
+    assert!(super::pinned_to_disk(&db.pool, fixture.sandbox_id).await?);
     assert_eq!(
         fixture.refusal(&db.pool).await?,
         Some(MemoryDropRefusal::AlreadyDropped)
     );
+
+    // `pinned_to_disk` stays true on a VM `restoring` row (`NULL` / `'started'`),
+    // and excludes a `stopped` evacuation re-placement (`'stopped'`).
+    let stopped_evac_id = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes
+            (id, user_id, org_id, lifecycle, placement, managed_by,
+             evacuation_restore_target, current_local_artifact_id,
+             current_local_artifact_kind, current_local_artifact_origin,
+             network_policy_generation)
+         VALUES
+            ($1, $2::UUID, $3::UUID, 'restoring',
+             'unplaced', $4, 'stopped', $5, 'disk', 'stop', 1)"
+    ))
+    .bind(stopped_evac_id)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(disk)
+    .execute(&db.pool)
+    .await?;
+    assert!(!super::pinned_to_disk(&db.pool, stopped_evac_id).await?);
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET evacuation_restore_target = NULL WHERE id = $1"
+    ))
+    .bind(stopped_evac_id)
+    .execute(&db.pool)
+    .await?;
+    assert!(super::pinned_to_disk(&db.pool, stopped_evac_id).await?);
 
     // The full artifact is retained: still ready, its prefix still attached
     // and not handed to the sweeper.
@@ -973,6 +1003,139 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
     assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn seal_requires_read_committed_and_observes_active_claim_after_row_lock_wait() -> TestResult
+{
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    else {
+        return Ok(());
+    };
+    let fixture = Fixture::insert(&db.pool).await?;
+
+    // A non-READ-COMMITTED transaction would retain its pre-lock snapshot after
+    // waiting on `FOR UPDATE`, so `seal` rejects it up front.
+    let mut rr_tx = db.pool.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        .execute(&mut *rr_tx)
+        .await?;
+    seal(&mut *rr_tx, fixture.sandbox_id, Uuid::now_v7(), TTL)
+        .await
+        .expect_err("REPEATABLE READ must be rejected");
+    rr_tx.rollback().await?;
+
+    // Open claim -> seal: a concurrent execution claim locks `sandboxes`
+    // `FOR UPDATE` and inserts an active `sandbox_k8s_executions` row without
+    // modifying `sandboxes`. `seal` blocks on the row lock and must re-evaluate
+    // `{UNPLACED}` on a fresh post-lock `READ COMMITTED` command snapshot.
+    let mut claim_tx = db.pool.begin().await?;
+    let claim_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *claim_tx)
+        .await?;
+    assert!(crate::row_locks::lock_exists(&mut *claim_tx, fixture.sandbox_id).await?);
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, state, active)
+         VALUES ($1, 2, $2, 'space-sandboxes', 'creating', TRUE)"
+    ))
+    .bind(fixture.sandbox_id)
+    .bind(format!("sbx-{}-g2", fixture.sandbox_id))
+    .execute(&mut *claim_tx)
+    .await?;
+
+    let mut seal_tx = db.pool.begin().await?;
+    let seal_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *seal_tx)
+        .await?;
+    let sandbox_id = fixture.sandbox_id;
+    let token = Uuid::now_v7();
+    let seal_task = tokio::spawn(async move {
+        let out = seal(&mut *seal_tx, sandbox_id, token, TTL).await?;
+        seal_tx.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(out)
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM pg_locks
+                  WHERE pid = $1
+                    AND NOT granted
+                    AND $2 = ANY(pg_blocking_pids(pid))
+             )"
+        ))
+        .bind(seal_pid)
+        .bind(claim_pid)
+        .fetch_one(&db.pool)
+        .await?;
+        if blocked {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for seal transaction to block on open execution claim"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    claim_tx.commit().await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), seal_task).await???;
+    assert_eq!(
+        outcome, None,
+        "seal must refuse once an active execution row committed under the row lock"
+    );
+    assert!(!super::sealed(&db.pool, fixture.sandbox_id).await?);
+    assert_eq!(
+        lease_row(&db.pool, fixture.sandbox_id).await?.2,
+        None,
+        "restore_lease_token must remain unset"
+    );
+    assert_eq!(
+        fixture.refusal(&db.pool).await?,
+        Some(MemoryDropRefusal::Placed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_refuses_when_an_active_execution_exists() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let fixture = Fixture::insert(&db.pool).await?;
+    let token = Uuid::now_v7();
+    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+        .await?
+        .expect("eligible");
+
+    // Defense in depth across mixed-version rolling deploys: if an older API
+    // replica without the execution-claim seal check inserted an active
+    // execution while the copy ran, `commit` must refuse rather than re-pinning
+    // an executing sandbox to a disk-only artifact.
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, state, active)
+         VALUES ($1, 2, $2, 'space-sandboxes', 'creating', TRUE)"
+    ))
+    .bind(fixture.sandbox_id)
+    .bind(format!("sbx-{}-g2", fixture.sandbox_id))
+    .execute(&db.pool)
+    .await?;
+
+    let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
+    assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
+    let kind: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT current_local_artifact_kind FROM sandboxes WHERE id = $1"
+    ))
+    .bind(fixture.sandbox_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(kind.as_deref(), Some("full"));
     Ok(())
 }
 
