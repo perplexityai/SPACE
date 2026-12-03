@@ -252,6 +252,7 @@ members = [
     "crates/l10_foundation/netns",
     "crates/l20_domain/host/layout",
     "crates/l40_api/node/disk/admission",
+    "crates/l40_api/template/builds",
     "crates/l40_api/template/cache/permissions",
     "crates/l20_domain/network/roles",
     "crates/l20_domain/auto/lifecycle/policy",
@@ -637,6 +638,7 @@ pplx-space-host-linux = { path = "crates/l10_foundation/host/linux" }
 pplx-space-netns = { path = "crates/l10_foundation/netns" }
 pplx-space-host-layout = { path = "crates/l20_domain/host/layout" }
 pplx-space-node-disk-admission = { path = "crates/l40_api/node/disk/admission" }
+pplx-space-template-builds = { path = "crates/l40_api/template/builds" }
 pplx-space-template-cache-permissions = { path = "crates/l40_api/template/cache/permissions" }
 pplx-space-network-roles = { path = "crates/l20_domain/network/roles" }
 pplx-space-auto-lifecycle = { path = "crates/l20_domain/auto/lifecycle/policy" }

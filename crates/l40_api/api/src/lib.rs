@@ -51,7 +51,7 @@ mod run;
 /// path keeps its old callers unchanged.
 pub mod template_build_jobs_store {
     pub(crate) use pplx_space_template_store::build_jobs_store::{
-        BuildBaseGrantId, BuildJob, BuildSpec, BuilderPinnedGrants, RecordedBuild,
+        BuildJob, BuildSpec, RecordedBuild,
     };
     pub use pplx_space_template_store::build_jobs_store::{
         TemplateBuildJobsStore, TemplateBuildJobsStoreError,

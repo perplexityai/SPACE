@@ -172,6 +172,7 @@ pplx-space-state-reconciliation = { workspace = true }
 pplx-space-substrate = { workspace = true }
 pplx-space-substrate-direct = { workspace = true }
 pplx-space-substrate-placement = { workspace = true }
+pplx-space-template-builds = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }

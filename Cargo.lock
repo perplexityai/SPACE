@@ -5040,6 +5040,7 @@ dependencies = [
  "pplx-space-substrate",
  "pplx-space-substrate-direct",
  "pplx-space-substrate-placement",
+ "pplx-space-template-builds",
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
  "pplx-space-template-release-store",
@@ -9969,6 +9970,40 @@ version = "0.8.2"
 dependencies = [
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "pplx-space-template-builds"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-accounts",
+ "pplx-space-bearer-token",
+ "pplx-space-build-mgr-client",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-node-api-client",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-substrate",
+ "pplx-space-substrate-direct",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "rstest",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

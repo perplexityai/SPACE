@@ -1,3 +1,9 @@
+//! Submitting and tracking template builds from the API: base authorization,
+//! publication grants, builder dispatch and status routing.
+
+pub mod base;
+pub mod metrics;
+
 use std::{future::Future, time::Duration};
 
 use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
@@ -10,18 +16,22 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_api_client::proto::BuildTemplateResponse;
 use pplx_space_template_model::{BuildRunId, SystemTemplate, TemplateName, TemplateReference};
 
-use super::{
-    ControllerError, db_contention_error,
-    substrate::{BuilderClient, Substrate, SubstrateAdapter},
+use pplx_space_substrate::{
+    BuilderClient, SubstrateAdapter,
+    controller_error::{ControllerError, db_contention_error},
+    models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse},
 };
-use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
-use crate::template_build_jobs_store::{
+use pplx_space_template_store::build_jobs_store::{
     BuildBaseGrantId, BuilderPinnedGrants, RecordedBuild, TemplateBuildJobsStore,
     TemplateBuildJobsStoreError,
 };
 
+fn internal_error(message: &'static str, error: impl std::fmt::Display) -> ControllerError {
+    ControllerError::internal(format!("{message}: {error}"))
+}
+
 /// One job's status from a builder client the caller already resolved.
-pub(crate) async fn template_build_status_with(
+pub async fn template_build_status_with(
     client: &mut BuilderClient,
     job_id: String,
 ) -> Result<GetBuildStatusResponse, ControllerError> {
@@ -43,7 +53,7 @@ fn build_jobs_store_error(
 ) -> ControllerError {
     match error.as_db_error() {
         Some(sql) => db_contention_error(message, sql),
-        None => crate::controllers::internal_error(message, error),
+        None => internal_error(message, error),
     }
 }
 
@@ -53,9 +63,8 @@ const TEMPLATE_BUILD_SUBMIT_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The longest the builder dispatch in [`TemplateController::submit_template_build`]
 /// can take: every attempt running to the node-RPC timeout, plus the delays
 /// between them. A caller that must outlast the dispatch sizes against it.
-pub(crate) const TEMPLATE_BUILD_SUBMIT_BUDGET: Duration = Duration::from_secs(
-    TEMPLATE_BUILD_SUBMIT_ATTEMPTS as u64
-        * crate::controllers::substrate::NODE_RPC_TIMEOUT.as_secs()
+pub const TEMPLATE_BUILD_SUBMIT_BUDGET: Duration = Duration::from_secs(
+    TEMPLATE_BUILD_SUBMIT_ATTEMPTS as u64 * pplx_space_substrate::NODE_RPC_TIMEOUT.as_secs()
         + (TEMPLATE_BUILD_SUBMIT_ATTEMPTS as u64 - 1) * TEMPLATE_BUILD_SUBMIT_RETRY_DELAY.as_secs(),
 );
 
@@ -99,7 +108,7 @@ pub enum TemplateBuildTarget {
 }
 
 impl TemplateBuildTarget {
-    pub(crate) fn template_name(&self) -> TemplateName {
+    pub fn template_name(&self) -> TemplateName {
         match self {
             Self::Organization(name) => name.clone(),
             Self::System(template) => (*template).into(),
@@ -142,10 +151,10 @@ impl TemplateBuildSubmission {
             let reference = base
                 .parse::<TemplateReference>()
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?;
-            let hash = crate::template_releases_store::resolve_base(pool, &reference, self.org_id)
+            let hash = crate::base::resolve_base(pool, &reference, self.org_id)
                 .await
                 .map_err(|error| match error {
-                    crate::template_releases_store::ResolveBaseError::NotFound => {
+                    crate::base::ResolveBaseError::NotFound => {
                         tracing::warn!(
                             template = %reference,
                             caller_org = %self.org_id,
@@ -153,14 +162,14 @@ impl TemplateBuildSubmission {
                         );
                         ControllerError::not_found("base template not found")
                     }
-                    crate::template_releases_store::ResolveBaseError::DigestPrefix => {
+                    crate::base::ResolveBaseError::DigestPrefix => {
                         ControllerError::bad_request(error.to_string())
                     }
-                    crate::template_releases_store::ResolveBaseError::Database(error) => {
+                    crate::base::ResolveBaseError::Database(error) => {
                         db_contention_error("failed to authorize base template", &error)
                     }
-                    crate::template_releases_store::ResolveBaseError::Digest(error) => {
-                        super::internal_error("invalid stored base digest", error)
+                    crate::base::ResolveBaseError::Digest(error) => {
+                        internal_error("invalid stored base digest", error)
                     }
                 })?;
             *base = TemplateReference::with_artifact_digest(reference.name().clone(), hash.into())
@@ -229,8 +238,8 @@ impl PublicationGrant {
 }
 
 #[derive(Clone)]
-pub struct TemplateController {
-    substrate: Substrate,
+pub struct TemplateController<A> {
+    substrate: A,
     build_jobs: TemplateBuildJobsStore,
     pool: pplx_space_postgres_pool::Db,
 }
@@ -343,8 +352,8 @@ where
     }
 }
 
-impl TemplateController {
-    pub fn new(substrate: Substrate, pool: impl Into<pplx_space_postgres_pool::Db>) -> Self {
+impl<A: SubstrateAdapter> TemplateController<A> {
+    pub fn new(substrate: A, pool: impl Into<pplx_space_postgres_pool::Db>) -> Self {
         let pool = pool.into();
         Self {
             substrate,
@@ -546,7 +555,7 @@ impl TemplateController {
         })?;
         let builder_node_id = if response.builder_node_id.is_empty() {
             if grants.tenant_publication.is_none() {
-                crate::metrics::template::build_routing_fallback_missing_identity();
+                crate::metrics::build_routing_fallback_missing_identity();
                 tracing::warn!(
                     %job_id,
                     %template_name,
@@ -607,10 +616,8 @@ impl TemplateController {
             // like the wire's. Reading it here first makes that failure one
             // that provably sent nothing. A token that goes missing between
             // the two reads still fails as UNAVAILABLE, possibly accepted.
-            pplx_space_bearer_token::space_bearer_token(
-                crate::controllers::substrate::BUILDER_BEARER_TOKEN,
-            )
-            .map_err(TemplateBuildAttemptError::Credential)?;
+            pplx_space_bearer_token::space_bearer_token(pplx_space_substrate::BUILDER_BEARER_TOKEN)
+                .map_err(TemplateBuildAttemptError::Credential)?;
             client
                 .build_template(request)
                 .await
@@ -637,7 +644,7 @@ impl TemplateController {
         template_build_status_with(&mut client, job_id).await
     }
 
-    pub(crate) async fn recent_template_builds(
+    pub async fn recent_template_builds(
         &self,
         template_name: &TemplateName,
         limit: u32,
@@ -652,7 +659,7 @@ impl TemplateController {
     /// routing: the pinned builder when `builder_node_id` is set, unpinned
     /// discovery otherwise. The client can be cloned for several jobs on the
     /// same builder.
-    pub(crate) async fn builder_client_for_job(
+    pub async fn builder_client_for_job(
         &self,
         builder_node_id: Option<NodeId>,
     ) -> Result<BuilderClient, ControllerError> {
