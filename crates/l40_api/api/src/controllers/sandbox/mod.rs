@@ -1,71 +1,32 @@
-use crate::metrics::sandbox::api::{
-    ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase, SandboxApiMetricIdentity,
-};
-use futures_core::Stream;
-use pplx_space_accounts::{Email, NodeId, OrgId};
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 #[cfg(test)]
 use pplx_space_auto_lifecycle::AutoLifecycleRuntimeState;
-use pplx_space_auto_lifecycle::{AutoLifecyclePolicy, SandboxAutoLifecyclePatch};
 use pplx_space_content_digest::DigestPrefixResolveError;
 use pplx_space_execution_spec::RuntimeKind;
-use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
-use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1, proto::NetworkPolicySource};
-use pplx_space_node_mgr_client::proto::{AllowPortRequest, ExposePortRequest, NetworkProtocol};
+use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1};
 use pplx_space_node_model::NodePoolName;
-use pplx_space_policy_authority::PolicyAuthority;
-use pplx_space_postgres_pool::{Db, DbError, Tx};
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_teardown::observed_states::ObservedSpacedVersion;
-use pplx_space_sandbox_teardown::{
-    delete_reconcile_state_for_elements, sandbox_reconcile_cleanup_refs,
-};
-use pplx_space_sbx_mgr_client::operations as spaced_ops;
-use pplx_space_sbx_mgr_client::proto::{
-    AutoLifecycleTouchResult, CreateSnapshotRequest, KillRequest, PauseRequest, ResumeRequest,
-    RollbackRequest as SbxRollbackRequest, SandboxInfo, SnapshotType, SpacedConnectProcessRequest,
-    SpacedCreateWatcherRequest, SpacedCreateWatcherResponse, SpacedDisableFileChangesRequest,
-    SpacedDisableFileChangesResponse, SpacedEnableFileChangesRequest,
-    SpacedEnableFileChangesResponse, SpacedFileChunk, SpacedFileEvent, SpacedFileInfo,
-    SpacedGetModifiedFilesRequest, SpacedGetModifiedFilesResponse, SpacedGetWatcherEventsRequest,
-    SpacedGetWatcherEventsResponse, SpacedKillProcessRequest, SpacedKillProcessResponse,
-    SpacedListProcessesRequest, SpacedListProcessesResponse, SpacedListRequest, SpacedMkdirRequest,
-    SpacedMkdirResponse, SpacedNormalizeWatchRootRequest, SpacedNormalizeWatchRootResponse,
-    SpacedProcessEvent, SpacedReadRequest, SpacedRemoveRequest, SpacedRemoveResponse,
-    SpacedRemoveWatcherRequest, SpacedRemoveWatcherResponse, SpacedRenameRequest,
-    SpacedRenameResponse, SpacedSendSignalRequest, SpacedSendSignalResponse,
-    SpacedStartProcessRequest, SpacedStatRequest, SpacedStatResponse, SpacedWaitReadyRequest,
-    SpacedWaitReadyResponse, SpacedWatchRequest, SpacedWriteBatchRequest, SpacedWriteBatchResponse,
-    SpacedWriteRequest, SpacedWriteResponse, StatsRequest, StopRequest, TouchAutoLifecycleRequest,
-    TouchAutoLifecycleResponse, UpdateRequest, WakeRequest,
-};
-use pplx_space_semver::SemVer;
-use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileFacet};
+#[cfg(test)]
+use pplx_space_sbx_mgr_client::proto::{AutoLifecycleTouchResult, TouchAutoLifecycleResponse};
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateName, TemplateReference, TemplateTag, TemplateVisibility,
 };
 use std::time::Duration;
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::substrate::ExecutionActivityKind;
 use super::substrate::{
-    ActivationOptions, ActorRef, CreateExecutionRequest, ExecutionActivityKind, NodeApiTarget,
-    NodeInventoryEntry, RuntimeClient, SandboxResources, Substrate, SubstrateAdapter,
-    SubstrateError, TemplateRef,
+    NodeApiTarget, NodeInventoryEntry, Substrate, SubstrateAdapter, SubstrateError,
 };
-use super::{ControllerError, ControllerRetryAfterCause, TemplateReleaseMiss, db_contention_error};
-use crate::controllers::auto_lifecycle::{
-    policy_from_proto, status_from_proto, validate_v1_policy,
-};
-use crate::models::{
-    CreateSandboxRequest, NetworkPolicyCondition, NetworkPolicyStatus, Sandbox,
-    SandboxActivationRequest, SandboxNetworkPolicyPatch, SandboxNodeSummary, SandboxPortExposure,
-    SandboxPortProtocol, SandboxPortVisibility, SandboxResourceType, SandboxResponse,
-    SandboxStateInput, UpdateSandboxRequest, User,
-};
-use crate::reconcile_queue::{
-    FinalizeSandboxDbDeleteError, ReconcileRef, enqueue_node_reconcile_refs_and_trigger_tx,
-    enqueue_sandbox_reconcile_and_trigger, enqueue_sandbox_reconcile_and_trigger_tx,
-    finalize_sandbox_db_delete_user_initiated,
-};
+use super::{ControllerError, TemplateReleaseMiss, db_contention_error};
+use crate::controllers::auto_lifecycle::validate_v1_policy;
+use crate::models::NetworkPolicyCondition;
+#[cfg(test)]
+use crate::models::{Sandbox, SandboxPortExposure, SandboxResourceType};
 #[derive(Debug, Clone)]
 struct SandboxObservedState {
     sandbox_id: SandboxId,
@@ -874,6 +835,7 @@ mod tests;
 mod update_request;
 mod updates;
 
+#[cfg(test)]
 use responses::*;
 
 pub(crate) use org::sandbox_matches_federated_owner;
