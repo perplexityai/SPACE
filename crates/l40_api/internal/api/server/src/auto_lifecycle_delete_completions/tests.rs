@@ -34,7 +34,7 @@ use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generatio
 use pplx_space_sandbox_store::k8s_executions::quarantine_recovery::lock_executions;
 use pplx_space_sandbox_store::k8s_executions::quarantine_rollback::retire_rolled_back_execution;
 use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
-use pplx_space_sandbox_store::orphan::{OrphanGuard, quarantine_orphan};
+use pplx_space_sandbox_store::orphan::{OrphanGuard, mark_orphan_lost, quarantine_orphan};
 use pplx_space_sandbox_store::pod_tracking::{
     unplace_after_pod_teardown, unplace_after_pod_teardown_preserving_placement_clock,
 };
@@ -266,6 +266,41 @@ async fn seed_orphan_quarantine(
         last_observed_node_id,
     )
     .await?;
+    Ok(())
+}
+
+/// Give up the started sandbox `seed_active_sandbox` seeded at `generation`
+/// as lost the way the cluster controller's orphan sweep does, once the row
+/// and its execution have been still for longer than the idle period: the
+/// row goes to `failed` with no active node, and its active execution
+/// retires `forgotten`.
+async fn seed_orphan_lost(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> TestResult {
+    const LOST_IDLE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    const STILL_FOR: std::time::Duration = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    aged::lifecycle_changed_ago(pool, sandbox_id, STILL_FOR).await?;
+    aged::active_execution_idle_for(pool, sandbox_id, STILL_FOR).await?;
+    let pod_name = execution_pod_name(sandbox_id, generation);
+    let mut tx = pool.begin().await?;
+    mark_orphan_lost(
+        &mut *tx,
+        sandbox_id,
+        &[],
+        &OrphanGuard::PodName {
+            name: &pod_name,
+            uid: None,
+            live_pod_required_lifecycles: &["started"],
+            pending_pod_lifecycles: &[],
+            create_age_threshold_secs: 0,
+            lost_idle_secs: i64::try_from(LOST_IDLE.as_secs())?,
+        },
+    )
+    .await?
+    .ok_or("the idle started orphan is given up as lost")?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -596,6 +631,48 @@ async fn quarantined_matching_generation_and_source_node_is_deleted() -> TestRes
 
     assert_eq!(consumption.acknowledged_receipt_ids, vec![receipt_id]);
     assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn orphan_given_up_as_lost_is_still_deleted_by_its_node_receipt() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let receipt_id = AutoLifecycleDeleteReceiptId::generate();
+    let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
+    seed_orphan_lost(&db.pool, sandbox_id, FIRST_GENERATION).await?;
+
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let consumption = consume_auto_lifecycle_delete_completions(
+        &mut tx,
+        node_id,
+        &[completion(
+            receipt_id,
+            sandbox_id,
+            FIRST_GENERATION,
+            route_activation_id,
+            matching_policy_fingerprint(),
+        )],
+    )
+    .await?;
+    tx.commit().await?;
+
+    assert_eq!(consumption.acknowledged_receipt_ids, vec![receipt_id]);
+    assert!(
+        !sandbox_exists(&db.pool, sandbox_id).await?,
+        "{consumption:?}"
+    );
+    assert_eq!(
+        consumption
+            .deleted_sandboxes
+            .iter()
+            .map(|deleted| deleted.sandbox_id)
+            .collect::<Vec<_>>(),
+        vec![sandbox_id]
+    );
     Ok(())
 }
 
@@ -1238,7 +1315,11 @@ async fn quarantine_from_other_source_is_acknowledged_without_deleting() -> Test
 /// A matching delete completion deletes the row only out of a settled
 /// lifecycle its publisher owns: with the row active on the publishing node,
 /// out of `created`, `started`, `paused`, `suspended`, `stopped` and `failed`;
-/// with no active node, only out of the dormant `stopped` and `suspended`.
+/// with no active node, out of the dormant `stopped` and `suspended`, and out
+/// of `failed` only when its latest execution was retired `forgotten`. The
+/// unplaced rows here keep the execution they were seeded with, so that last
+/// case is not in this table: it is
+/// `orphan_given_up_as_lost_is_still_deleted_by_its_node_receipt`.
 /// Every other stored lifecycle keeps the row and its lifecycle. The read
 /// parses the column through `StoredSandboxLifecycle`, which normalizes case
 /// and padding, so a padded `suspended` is deleted like a canonical one and an

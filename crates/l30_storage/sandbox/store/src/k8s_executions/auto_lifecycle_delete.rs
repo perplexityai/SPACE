@@ -22,6 +22,9 @@ pub struct CompletionEvidenceRow {
     /// Whether the execution's Kubernetes node is registered as the
     /// publishing node.
     pub publisher_owns_execution: bool,
+    /// Whether the execution is `forgotten`, the write-off state the orphan
+    /// reconciler's lost outcome, among others, retires it in.
+    pub latest_execution_forgotten: bool,
     /// Whether any of the sandbox's snapshots is still `creating`.
     pub creating_snapshot_exists: bool,
 }
@@ -54,6 +57,7 @@ where
                      WHERE node_k8s.node_id = $2
                        AND node_k8s.k8s_node_name = execution.k8s_node_name
                 ) AS publisher_owns_execution,
+                execution.state = 'forgotten' AS latest_execution_forgotten,
                 EXISTS (
                     SELECT 1
                       FROM snapshots snapshot

@@ -628,8 +628,14 @@ async fn apply_receipt(
                         AutoLifecycleDeleteCompletionReason::AwaitingOwnershipEvidence,
                     ));
                 }
-                // Never placed or already failed out of placement: there is no
-                // ownership left to prove, and no retry would produce one.
+                // Written off with its execution retired `forgotten`, as the
+                // orphan reconciler gives a row up as lost, possibly while this
+                // node's receipt was still on its way. The lineage checks above
+                // already tie that execution to this node, as for a dormant row.
+                SandboxLifecycle::Failed if evidence.latest_execution_forgotten => {}
+                // Never placed or failed out of placement any other way: there
+                // is no ownership left to prove, and no retry would produce
+                // one.
                 SandboxLifecycle::Created | SandboxLifecycle::Failed => {
                     return Ok(ReceiptOutcome::AcknowledgedNoop(
                         AutoLifecycleDeleteCompletionReason::OwnershipAbsent,
