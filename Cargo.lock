@@ -9178,6 +9178,8 @@ dependencies = [
 name = "pplx-space-snapshot-store"
 version = "0.8.2"
 dependencies = [
+ "async-trait",
+ "bytes",
  "jiff",
  "pplx-space-accounts",
  "pplx-space-artifact-model",

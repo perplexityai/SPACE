@@ -38,6 +38,8 @@ mod content_md5;
 mod copy;
 pub use copy::CopyStorageClass;
 mod download;
+#[cfg(test)]
+mod get_bytes_bounded_tests;
 pub mod metrics;
 #[cfg(test)]
 mod put_if_absent_tests;
@@ -159,13 +161,16 @@ pub enum ObjectStoreError {
     },
     #[error("S3 get_object failed: {0}")]
     Get(String),
-    /// Object does not exist at `key`. Surfaces from `get_bytes` and
-    /// `get_file` when S3 returns `NoSuchKey`. `head` already returns
-    /// `Ok(None)` for the same condition (Option-shaped existence
-    /// check), so this variant only appears on read paths that assume
+    /// Object does not exist at `key`. Surfaces from `get_bytes`,
+    /// `get_bytes_bounded`, and `get_file` when S3 returns `NoSuchKey`. `head`
+    /// already returns `Ok(None)` for the same condition (Option-shaped
+    /// existence check), so this variant only appears on read paths that assume
     /// the object exists.
     #[error("object not found at key: {key}")]
     NotFound { key: String },
+    /// Object at `key` exceeds `max_bytes` for a bounded in-memory read.
+    #[error("object at key {key} exceeds {max_bytes}-byte limit")]
+    ObjectTooLarge { key: String, max_bytes: u64 },
     /// Credentials are invalid or are not authorized for the requested object.
     #[error("object-store access denied: {message}")]
     PermissionDenied { message: String },
@@ -366,14 +371,38 @@ pub trait ObjectStore: Send + Sync {
         Err(ObjectStoreError::CopyStorageClassUnsupported)
     }
 
-    /// Reads the entire object body into memory. Use only for small
-    /// JSON-shaped artifacts (metadata, manifest); large blobs should go
-    /// through [`Self::get_file`].
+    /// Reads the entire object body into memory. Prefer
+    /// [`Self::get_bytes_bounded`] so an unexpectedly large object cannot grow
+    /// the buffer without bound; large blobs belong on [`Self::get_file`].
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
     ) -> Result<Vec<u8>, ObjectStoreError>;
+
+    /// Reads an object body of at most `max_bytes` into memory, returning
+    /// [`ObjectStoreError::ObjectTooLarge`] if the stored object exceeds
+    /// `max_bytes`.
+    ///
+    /// The default implementation delegates to [`Self::get_bytes`] and checks
+    /// the returned length so in-memory test fakes need not override it;
+    /// [`S3ObjectStore`] enforces the cap while streaming the response body.
+    async fn get_bytes_bounded(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        let key = target.key;
+        let body = self.get_bytes(creds, target).await?;
+        if body.len() as u64 > max_bytes {
+            return Err(ObjectStoreError::ObjectTooLarge {
+                key: key.to_string(),
+                max_bytes,
+            });
+        }
+        Ok(body)
+    }
 
     /// Uploads the file at `src`. The implementation chooses single-shot or
     /// multipart based on size. Returns the number of bytes uploaded.
@@ -1152,6 +1181,80 @@ impl ObjectStore for S3ObjectStore {
                 ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
             })
             .map(|aggregated| aggregated.to_vec())
+    }
+
+    async fn get_bytes_bounded(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        let resp = self
+            .base
+            .get_object()
+            .bucket(target.bucket)
+            .key(target.key)
+            .customize()
+            .config_override(self.op_config(creds, &target, S3Operation::GetObject))
+            .send()
+            .await
+            .map_err(|err| classify_get_error(err, target.bucket, target.key))?;
+        let advertised = match resp.content_length() {
+            Some(length) => {
+                let size = u64::try_from(length).map_err(|_| {
+                    ObjectStoreError::Get(format!(
+                        "object {} returned negative content-length {length}",
+                        target.key
+                    ))
+                })?;
+                if size > max_bytes {
+                    return Err(ObjectStoreError::ObjectTooLarge {
+                        key: target.key.to_string(),
+                        max_bytes,
+                    });
+                }
+                Some(size)
+            }
+            None => None,
+        };
+        let initial_capacity = advertised.unwrap_or(0).min(64 * 1024).min(max_bytes);
+        let mut buf = Vec::with_capacity(usize::try_from(initial_capacity).unwrap_or(0));
+        let mut body = resp.body;
+        let read_started_at = Instant::now();
+        while let Some(part) = body.try_next().await.map_err(|err| {
+            self.single_get_body_failed(&target, read_started_at, &err);
+            ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+        })? {
+            let next_len = buf
+                .len()
+                .checked_add(part.len())
+                .and_then(|next| u64::try_from(next).ok());
+            if next_len.is_none_or(|next| next > max_bytes) {
+                return Err(ObjectStoreError::ObjectTooLarge {
+                    key: target.key.to_string(),
+                    max_bytes,
+                });
+            }
+            if let (Some(expected), Some(next)) = (advertised, next_len)
+                && next > expected
+            {
+                return Err(ObjectStoreError::Get(format!(
+                    "object {} returned more bytes than expected: at least {next}, expected {expected}",
+                    target.key
+                )));
+            }
+            buf.extend_from_slice(&part);
+        }
+        if let Some(expected) = advertised
+            && buf.len() as u64 != expected
+        {
+            return Err(ObjectStoreError::Get(format!(
+                "object {} returned {} bytes, expected {expected}",
+                target.key,
+                buf.len()
+            )));
+        }
+        Ok(buf)
     }
 
     async fn put_file(

@@ -10,16 +10,18 @@
 use std::io::Read;
 
 use pplx_space_artifact_model::StorageUri;
-use pplx_space_object_store::{ObjectCredentials, ObjectStore, ObjectTarget, S3ObjectStore};
+use pplx_space_object_store::{
+    ObjectCredentials, ObjectStore, ObjectStoreError, ObjectTarget, S3ObjectStore,
+};
 
 /// What a HEAD reports about an object: its size and, when the store gives
 /// one, its ETag. [`SnapshotObjects::copy`] takes it back so a copy reads the
 /// revision that was probed.
 pub use pplx_space_object_store::ObjectMeta;
 
-/// The largest decoded object [`SnapshotObjects::read_small`] accepts. A
-/// real `metadata.json` is a few KiB; the cap keeps a corrupt or hostile
-/// compressed object from expanding without bound in this process.
+/// The largest stored or decoded object [`SnapshotObjects::read_small`]
+/// accepts. A real `metadata.json` is a few KiB; the cap keeps an oversized
+/// object or a corrupt compressed frame from growing in memory without bound.
 pub const MAX_SMALL_OBJECT_BYTES: u64 = 1024 * 1024;
 
 /// The zstd frame magic. A node's volume manager may zstd-compress every
@@ -122,25 +124,7 @@ impl SnapshotObjects {
         key: &str,
     ) -> Result<Vec<u8>, SnapshotObjectsError> {
         let creds = credentials().await?;
-        // `get_bytes` buffers the whole body, so the stored size is checked
-        // first. That bounds the read unless the object is replaced between
-        // the HEAD and the GET.
-        let stored = self
-            .store
-            .head(&creds, target(prefix, key))
-            .await
-            .map_err(SnapshotObjectsError::from_display)?
-            .ok_or_else(|| SnapshotObjectsError(format!("no {key} object")))?
-            .size;
-        if stored > MAX_SMALL_OBJECT_BYTES {
-            return Err(over_the_cap());
-        }
-        let body = self
-            .store
-            .get_bytes(&creds, target(prefix, key))
-            .await
-            .map_err(SnapshotObjectsError::from_display)?;
-        decode(body)
+        read_small_from(&self.store, &creds, prefix, key).await
     }
 
     /// A server-side copy from `source_key` under `source` to `dest_key`
@@ -180,6 +164,34 @@ impl SnapshotObjects {
             .await
             .map_err(SnapshotObjectsError::from_display)
     }
+}
+
+pub(crate) async fn read_small_from(
+    store: &dyn ObjectStore,
+    creds: &ObjectCredentials,
+    prefix: &StorageUri,
+    key: &str,
+) -> Result<Vec<u8>, SnapshotObjectsError> {
+    // Keep HEAD as a cheap refusal before opening the object stream; the
+    // bounded GET below enforces the same stored-size cap if the object is
+    // replaced between the HEAD and the GET.
+    let stored = store
+        .head(creds, target(prefix, key))
+        .await
+        .map_err(SnapshotObjectsError::from_display)?
+        .ok_or_else(|| SnapshotObjectsError(format!("no {key} object")))?
+        .size;
+    if stored > MAX_SMALL_OBJECT_BYTES {
+        return Err(over_the_cap());
+    }
+    let body = store
+        .get_bytes_bounded(creds, target(prefix, key), MAX_SMALL_OBJECT_BYTES)
+        .await
+        .map_err(|error| match error {
+            ObjectStoreError::ObjectTooLarge { .. } => over_the_cap(),
+            other => SnapshotObjectsError::from_display(other),
+        })?;
+    decode(body)
 }
 
 #[cfg(test)]

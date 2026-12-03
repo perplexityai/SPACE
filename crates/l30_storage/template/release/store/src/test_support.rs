@@ -56,6 +56,21 @@ impl MemoryReleaseObjects {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+
+    fn read_bounded(&self, bucket: &str, key: String) -> Result<Vec<u8>, ObjectAccessError> {
+        let body = self.get(bucket, &key).ok_or(ObjectAccessError::Store(
+            pplx_space_object_store::ObjectStoreError::NotFound { key: key.clone() },
+        ))?;
+        if body.len() as u64 > crate::MAX_RELEASE_OBJECT_BYTES {
+            return Err(ObjectAccessError::Store(
+                pplx_space_object_store::ObjectStoreError::ObjectTooLarge {
+                    key,
+                    max_bytes: crate::MAX_RELEASE_OBJECT_BYTES,
+                },
+            ));
+        }
+        Ok(body.to_vec())
+    }
 }
 
 #[async_trait]
@@ -65,11 +80,7 @@ impl ReleaseObjects for MemoryReleaseObjects {
         target: &TwinMetadataTarget,
     ) -> Result<Vec<u8>, ObjectAccessError> {
         let key = target.shared_metadata_key();
-        self.get(target.bucket(), &key)
-            .map(|body| body.to_vec())
-            .ok_or(ObjectAccessError::Store(
-                pplx_space_object_store::ObjectStoreError::NotFound { key },
-            ))
+        self.read_bounded(target.bucket(), key)
     }
 
     async fn read_manifest(
@@ -77,11 +88,7 @@ impl ReleaseObjects for MemoryReleaseObjects {
         target: &TwinMetadataTarget,
     ) -> Result<Vec<u8>, ObjectAccessError> {
         let key = target.manifest_key();
-        self.get(target.bucket(), &key)
-            .map(|body| body.to_vec())
-            .ok_or(ObjectAccessError::Store(
-                pplx_space_object_store::ObjectStoreError::NotFound { key },
-            ))
+        self.read_bounded(target.bucket(), key)
     }
 
     async fn write_twin_metadata(

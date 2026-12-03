@@ -16,6 +16,11 @@ use pplx_space_object_store::{
     ObjectStoreError, ObjectTarget, S3ObjectStore,
 };
 
+/// Largest `metadata.json` or `manifest.json` [`ReleaseObjects`] reads into
+/// memory. Real release documents are a few KiB; the bound stops an oversized
+/// or corrupt object at the key from growing the buffer without limit.
+pub const MAX_RELEASE_OBJECT_BYTES: u64 = 1024 * 1024;
+
 /// Reading or writing a release's metadata failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectAccessError {
@@ -301,13 +306,17 @@ fn parse_failure_reason(error: &StorageUriParseError) -> &'static str {
 /// `metadata.json`, write a twin's own. Never writes the shared one.
 #[async_trait]
 pub trait ReleaseObjects: Send + Sync + 'static {
-    /// The bytes of the build's shared `metadata.json`.
+    /// The bytes of the build's shared `metadata.json`, up to
+    /// [`MAX_RELEASE_OBJECT_BYTES`] (larger objects fail with
+    /// [`ObjectStoreError::ObjectTooLarge`]).
     async fn read_metadata(
         &self,
         target: &TwinMetadataTarget,
     ) -> Result<Vec<u8>, ObjectAccessError>;
 
-    /// The bytes of the build's `manifest.json`.
+    /// The bytes of the build's `manifest.json`, up to
+    /// [`MAX_RELEASE_OBJECT_BYTES`] (larger objects fail with
+    /// [`ObjectStoreError::ObjectTooLarge`]).
     async fn read_manifest(
         &self,
         target: &TwinMetadataTarget,
@@ -456,8 +465,7 @@ impl ReleaseObjects for S3ReleaseObjects {
     ) -> Result<Vec<u8>, ObjectAccessError> {
         self.admit(target)?;
         let (store, credentials) = self.parts().await?;
-        let key = target.manifest_key();
-        Ok(store.get_bytes(&credentials, target.object(&key)).await?)
+        read_release_manifest(store, &credentials, target).await
     }
 
     async fn write_twin_metadata(
@@ -479,7 +487,20 @@ pub(crate) async fn read_release_metadata(
     target: &TwinMetadataTarget,
 ) -> Result<Vec<u8>, ObjectAccessError> {
     let key = target.shared_metadata_key();
-    Ok(store.get_bytes(credentials, target.object(&key)).await?)
+    Ok(store
+        .get_bytes_bounded(credentials, target.object(&key), MAX_RELEASE_OBJECT_BYTES)
+        .await?)
+}
+
+pub(crate) async fn read_release_manifest(
+    store: &dyn ObjectStore,
+    credentials: &ObjectCredentials,
+    target: &TwinMetadataTarget,
+) -> Result<Vec<u8>, ObjectAccessError> {
+    let key = target.manifest_key();
+    Ok(store
+        .get_bytes_bounded(credentials, target.object(&key), MAX_RELEASE_OBJECT_BYTES)
+        .await?)
 }
 
 pub(crate) async fn write_twin_metadata(
@@ -494,3 +515,6 @@ pub(crate) async fn write_twin_metadata(
         .put_bytes(credentials, target.object(&key), document)
         .await?)
 }
+
+#[cfg(test)]
+mod tests;
