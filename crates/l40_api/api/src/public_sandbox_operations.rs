@@ -975,6 +975,8 @@ async fn fetch_actor(
     actor.ok_or(CreateSandboxExecutionError::ActorNotFound)
 }
 
+/// A private copy of `crate::controllers::materialize_owner_error`, so this
+/// module can leave the crate; change both together until one is deleted.
 fn materialize_owner_error(error: MaterializeOwnerError) -> ControllerError {
     db_contention_error(error.context(), error.database_error())
 }
