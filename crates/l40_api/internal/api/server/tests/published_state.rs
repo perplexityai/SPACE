@@ -1240,16 +1240,17 @@ async fn quarantine_recovery_observation_is_validated_stored_and_cleared() -> Te
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
-    let preserved_after_degraded_worker_pass = desired_state_payload(&db.pool, node_id, sandbox_id)
-        .await?
-        .get("quarantine_recovery")
-        .is_some();
+    let preserved_after_degraded_worker_pass =
+        desired_state_payload(&db.pool, node_id, sandbox_id).await?;
     let observed = observed_state(&db.pool, sandbox_id).await?;
     if observed.node_id != Some(node_id) {
         return Err(format!("sandbox {sandbox_id} is observed on {:?}", observed.node_id).into());
     }
     let updated_network_tx_bytes = observed.network_tx_bytes;
-    assert!(preserved_after_degraded_worker_pass);
+    assert_eq!(
+        preserved_after_degraded_worker_pass["quarantine_recovery"],
+        payload["quarantine_recovery"]
+    );
     assert_eq!(updated_network_tx_bytes, Some(8_675_309));
 
     state.quarantine_recovery = None;
@@ -1300,11 +1301,17 @@ async fn quarantine_recovery_observation_is_node_scoped_not_canonical_state() ->
     publish_sandbox_states(&mut tx, publishing_node_id, &[state]).await?;
     tx.commit().await?;
 
-    let observed_recovery = desired_state_payload(&db.pool, publishing_node_id, sandbox_id)
-        .await?
-        .get("quarantine_recovery")
-        .is_some();
-    assert!(observed_recovery);
+    let observed = desired_state_payload(&db.pool, publishing_node_id, sandbox_id).await?;
+    assert_eq!(
+        observed["quarantine_recovery"],
+        serde_json::json!({
+            "schema_version": 1,
+            "local_quarantine_id": local_quarantine_id,
+            "observed_owner": "legacy_recovery",
+            "attempt_count": 0,
+            "next_attempt_at": null,
+        })
+    );
 
     let canonical_node_id = observed_states::get_with_node(&db.pool, sandbox_id)
         .await?
@@ -1357,9 +1364,17 @@ async fn quarantine_recovery_observation_persists_and_clears_without_central_san
     publish_sandbox_states(&mut tx, node_id, &[state.clone()]).await?;
     tx.commit().await?;
 
-    let observed_recovery =
-        desired_state_has(&db.pool, node_id, sandbox_id, "quarantine_recovery").await?;
-    assert!(observed_recovery);
+    let observed = desired_state_payload(&db.pool, node_id, sandbox_id).await?;
+    assert_eq!(
+        observed["quarantine_recovery"],
+        serde_json::json!({
+            "schema_version": 1,
+            "local_quarantine_id": local_quarantine_id,
+            "observed_owner": "legacy_recovery",
+            "attempt_count": 0,
+            "next_attempt_at": null,
+        })
+    );
 
     state.quarantine_recovery = None;
     let mut tx = Db::from(db.pool.clone()).begin().await?;
