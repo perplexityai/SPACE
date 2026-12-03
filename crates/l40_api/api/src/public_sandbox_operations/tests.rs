@@ -100,8 +100,8 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
     use crate::controllers::substrate::kubernetes::test_fixtures::{
         running_pod_kubernetes_client, substrate_with_store_client_proxy_port_and_pod,
     };
-    use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
     use pplx_space_net_common::NetworkPolicyV1;
+    use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 
     // The fully instrumented native create path needs more than libtest's
     // default stack, and its readiness wait calls the sim worker.
