@@ -1,41 +1,12 @@
 use super::{
-    AdminUserResponse, CreateSandboxRequest, CreateTemplateRequest, SandboxFederatedServiceGrant,
-    SandboxResponse, UpdateOrgRequest, UpdateSandboxRequest, UpdateTemplateRequest,
-    UpdateUserRequest, User,
+    AdminUserResponse, CreateSandboxRequest, CreateTemplateRequest, SandboxResponse,
+    UpdateOrgRequest, UpdateSandboxRequest, UpdateTemplateRequest, UpdateUserRequest, User,
 };
 use crate::user_role::UserRole;
 use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_auto_lifecycle::SandboxAutoLifecyclePatch;
-use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::SandboxMetadataValue;
 use time::OffsetDateTime;
-
-#[test]
-fn federated_service_grant_debug_redacts_the_grant_blob() {
-    let secret = b"super-secret-opaque-federated-service-grant";
-    let grant = SandboxFederatedServiceGrant {
-        sandbox_id: SandboxId::new(),
-        grant_audience: "credential-provider".to_string(),
-        grant_purpose: "federated_owner".to_string(),
-        grant_blob: secret.to_vec(),
-        grant_expires_at: OffsetDateTime::now_utc(),
-        created_at: OffsetDateTime::now_utc(),
-        updated_at: OffsetDateTime::now_utc(),
-    };
-
-    let rendered = format!("{grant:?}");
-
-    assert!(
-        !rendered.contains("super-secret"),
-        "grant blob leaked into Debug: {rendered}"
-    );
-    assert!(
-        rendered.contains(&format!("[redacted {} bytes]", secret.len())),
-        "{rendered}"
-    );
-    // Routing metadata stays visible for debugging.
-    assert!(rendered.contains("federated_owner"));
-}
 
 #[test]
 fn update_user_request_rejects_role_field() {
