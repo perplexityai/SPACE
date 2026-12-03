@@ -9,6 +9,7 @@
 //! mint no second container.
 
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_test_fixtures::matrix;
 use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotState};
 
 use super::*;
@@ -130,11 +131,7 @@ pub(super) async fn set_artifact_pin(
 }
 
 async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+    matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     Ok(())
 }
 

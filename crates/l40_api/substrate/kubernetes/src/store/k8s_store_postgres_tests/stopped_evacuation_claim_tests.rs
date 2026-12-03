@@ -10,6 +10,7 @@ use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::{NodeDrainMode, SubstrateKind};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::node_registration_tests::insert_node_row;
@@ -278,12 +279,7 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
             .await?
             .ok_or("the retry backoff wrote the marked row")?;
     }
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET next_restore_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::restore_retry_backoff_lapsed(pool, sandbox_id).await?;
 
     let claim = fixture
         .store

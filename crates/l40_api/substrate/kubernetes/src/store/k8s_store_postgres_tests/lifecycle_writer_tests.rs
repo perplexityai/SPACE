@@ -14,6 +14,7 @@ use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 use pplx_space_sandbox_store::k8s_executions::retire::finish_generation;
 use pplx_space_sandbox_store::k8s_executions::started_recovery;
 use pplx_space_sandbox_store::k8s_executions::suspend::mark_committed;
+use pplx_space_sandbox_test_fixtures::matrix;
 
 use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
@@ -60,11 +61,7 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResul
 }
 
 async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+    matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     Ok(())
 }
 
@@ -358,29 +355,22 @@ async fn insert_missing_suspend_pod(
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let artifact = LocalArtifactId::new();
-    insert_sandbox(pool, sandbox_id, lifecycle).await?;
+    insert_sandbox(pool, sandbox_id, "creating").await?;
+    matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     let active_node_id = (variation != Variation::NoActiveNode).then_some(node_id);
     let marker =
         matches!(variation, Variation::StaleMarker | Variation::CurrentMarker).then_some(artifact);
     // Two minutes after the last lifecycle change: after the snapshot.
     let command_late = variation == Variation::CommandAfterSnapshot;
     let access_late = variation == Variation::AccessAfterSnapshot;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                active_node_id = $2,
-                target_node_id = $3,
-                placement_changed_at = NOW() - INTERVAL '1 hour',
-                last_command_at = CASE WHEN $4 THEN lifecycle_changed_at + INTERVAL '2 minutes' END,
-                last_access_at = CASE WHEN $5 THEN lifecycle_changed_at + INTERVAL '2 minutes' END
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(active_node_id)
-    .bind(node_id)
-    .bind(command_late)
-    .bind(access_late)
-    .execute(pool)
+    matrix::placed_an_hour_ago_with_activity_after_lifecycle_change(
+        pool,
+        sandbox_id,
+        active_node_id,
+        node_id,
+        command_late,
+        access_late,
+    )
     .await?;
     if let Some(marker) = marker {
         set_artifact_pin(pool, sandbox_id, Some((marker, ArtifactKind::Full))).await?;

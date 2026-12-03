@@ -376,3 +376,169 @@ async fn auto_lifecycle_action_from_a_newer_release_rewrites_the_first_stage() -
     assert!(read.as_ref().err().is_some(), "{read:?}");
     Ok(())
 }
+
+/// A Kubernetes `started` sandbox whose active execution at generation 1
+/// recorded pod `recorded-pod` at `10.90.0.5`, stamping
+/// `pod_materialized_at`.
+async fn recorded_pod(pool: &sqlx::PgPool) -> TestResult<SandboxId> {
+    let sandbox_id = seed_sandbox(
+        pool,
+        SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            lifecycle: SandboxLifecycle::Started.into(),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?;
+    seed_execution(pool, sandbox_id, ExecutionSeed::default()).await?;
+    if !materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        1,
+        Some("recorded-pod"),
+        Some("10.90.0.5"),
+    )
+    .await?
+    {
+        return Err("the pod record wrote no execution".into());
+    }
+    Ok(sandbox_id)
+}
+
+async fn only_execution(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<debug_reads::ExecutionRow> {
+    let mut rows = debug_reads::executions(pool, sandbox_id).await?;
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    Ok(rows.pop().ok_or("no execution")?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_record_writers_leave_a_pod_without_its_stamp() -> TestResult {
+    let db = pg_test_db().await?;
+    let unstamped = recorded_pod(&db.pool).await?;
+    let cleared = recorded_pod(&db.pool).await?;
+    let rematerialized = recorded_pod(&db.pool).await?;
+    let stamped = only_execution(&db.pool, rematerialized).await?;
+    assert!(stamped.pod_materialized_at.is_some());
+
+    other_release::pod_uid_recorded_unstamped(&db.pool, unstamped, 1, "legacy-pod", "created")
+        .await?;
+    other_release::pod_materialized_at_cleared(&db.pool, cleared, 1).await?;
+    other_release::rematerialization_clear_before_the_record(&db.pool, rematerialized, 1).await?;
+    assert_not_found(
+        other_release::pod_uid_recorded_unstamped(&db.pool, unstamped, 2, "legacy-pod", "created")
+            .await,
+    );
+    assert_not_found(other_release::pod_materialized_at_cleared(&db.pool, cleared, 2).await);
+    assert_not_found(
+        other_release::rematerialization_clear_before_the_record(&db.pool, rematerialized, 2).await,
+    );
+
+    let row = only_execution(&db.pool, unstamped).await?;
+    assert_eq!(
+        (
+            row.pod_uid.as_ref().map(|uid| uid.as_str()),
+            row.state.as_str(),
+            row.pod_materialized_at
+        ),
+        (Some("legacy-pod"), "created", None)
+    );
+    let row = only_execution(&db.pool, cleared).await?;
+    assert_eq!(
+        (
+            row.pod_uid.as_ref().map(|uid| uid.as_str()),
+            row.pod_ip.as_deref(),
+            row.pod_materialized_at
+        ),
+        (Some("recorded-pod"), Some("10.90.0.5"), None)
+    );
+    let row = only_execution(&db.pool, rematerialized).await?;
+    assert_eq!(
+        (row.pod_uid, row.pod_ip, row.state.as_str()),
+        (None, None, "creating")
+    );
+    assert_eq!(row.pod_materialized_at, stamped.pod_materialized_at);
+    assert!(row.updated_at >= stamped.updated_at);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rematerialization_clear_before_the_record_takes_only_an_active_execution() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = recorded_pod(&db.pool).await?;
+    pplx_space_sandbox_store::k8s_executions::retire::finish_generation(
+        &db.pool, sandbox_id, 1, "running",
+    )
+    .await?;
+
+    assert_not_found(
+        other_release::rematerialization_clear_before_the_record(&db.pool, sandbox_id, 1).await,
+    );
+    let row = only_execution(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        (row.active, row.state.as_str(), row.pod_uid.is_some()),
+        (false, "running", true)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn created_execution_with_pod_ip_inserts_the_older_start() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            lifecycle: SandboxLifecycle::Started.into(),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?;
+    let route = Uuid::now_v7();
+
+    other_release::created_execution_with_pod_ip(&db.pool, sandbox_id, "older-start-g7", route)
+        .await?;
+
+    let row = only_execution(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        (
+            row.generation,
+            row.pod_name.as_str(),
+            row.pod_namespace.as_str(),
+            row.pod_uid.as_ref().map(|uid| uid.as_str()),
+            row.pod_ip.as_deref(),
+            row.state.as_str(),
+            row.active,
+        ),
+        (
+            7,
+            "older-start-g7",
+            "space",
+            Some("started-pod-uid"),
+            Some("10.90.0.7"),
+            "created",
+            true
+        )
+    );
+    assert_eq!(
+        (
+            row.activation_attempt_id.map(|id| id.as_uuid()),
+            row.route_activation_id.map(|id| id.as_uuid())
+        ),
+        (Some(route), Some(route))
+    );
+    // Generation 7 is taken, so a second insert fails.
+    assert!(
+        other_release::created_execution_with_pod_ip(
+            &db.pool,
+            sandbox_id,
+            "older-start-g7b",
+            route
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}

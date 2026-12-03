@@ -8,7 +8,9 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::DbErrorKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::k8s_executions::{self, activation_fence};
-use pplx_space_sandbox_store::{SandboxRecord, debug_reads, get, restore_lease};
+use pplx_space_sandbox_store::{
+    SandboxRecord, debug_reads, get, restore_dispatch_fence, restore_lease,
+};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1049,5 +1051,370 @@ async fn activation_attempt_ages_run_out_the_active_lease() -> TestResult {
         after[0].updated_at,
         before[0].updated_at - time::Duration::hours(1),
     );
+    Ok(())
+}
+
+/// A user restore of a Kubernetes `restoring` row whose active execution at
+/// generation 1 carries its owner's dispatch fence for a minute.
+async fn fenced_restore(pool: &PgPool) -> TestResult<SandboxId> {
+    let (sandbox_id, token) = claimed_restore(pool).await?;
+    let pod_name = format!("fenced-{sandbox_id}-g1");
+    k8s_executions::claim::insert_creating_claim(pool, sandbox_id, 1, &pod_name, "space")
+        .await?
+        .ok_or("the claim lost")?;
+    let mut tx = pool.begin().await?;
+    if !restore_dispatch_fence::fence_unsent_user_restore(&mut *tx, sandbox_id, token, 60).await? {
+        return Err("the fence found no active execution".into());
+    }
+    tx.commit().await?;
+    Ok(sandbox_id)
+}
+
+/// Whether a re-drive may take the owner's restore over, which it may only
+/// once the fence has run out; the takeover is rolled back.
+async fn fence_taken_over(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
+    let mut tx = pool.begin().await?;
+    let taken = restore_dispatch_fence::take_over_unsent_user_restore(
+        &mut *tx,
+        sandbox_id,
+        60,
+        Uuid::now_v7(),
+    )
+    .await?
+    .is_some();
+    tx.rollback().await?;
+    Ok(taken)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_dispatch_fence_lapses_run_out_a_live_fence() -> TestResult {
+    let db = pg_test_db().await?;
+    let fenced = fenced_restore(&db.pool).await?;
+    let any = fenced_restore(&db.pool).await?;
+    assert!(
+        !fence_taken_over(&db.pool, fenced).await?,
+        "the fence is live"
+    );
+    let unfenced = with_two_executions(&db.pool).await?;
+
+    aged::restore_dispatch_fence_lapsed(&db.pool, fenced).await?;
+    aged::active_execution_fence_expiry_lapsed(&db.pool, any).await?;
+    // Only a fenced active execution counts.
+    assert_not_found(aged::restore_dispatch_fence_lapsed(&db.pool, unfenced).await);
+    assert_not_found(aged::active_execution_fence_expiry_lapsed(&db.pool, SandboxId::new()).await);
+
+    for id in [fenced, any] {
+        assert!(fence_taken_over(&db.pool, id).await?, "{id}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_execution_ages_move_only_the_active_execution() -> TestResult {
+    let db = pg_test_db().await?;
+    let past_ttl = with_two_executions(&db.pool).await?;
+    let inside_ttl = with_two_executions(&db.pool).await?;
+    let written = with_two_executions(&db.pool).await?;
+    let generation = with_two_executions(&db.pool).await?;
+    let before = executions(&db.pool, past_ttl).await?;
+
+    aged::active_execution_idle_past_ownership_ttl(&db.pool, past_ttl).await?;
+    aged::active_execution_idle_290_seconds(&db.pool, inside_ttl).await?;
+    aged::active_execution_last_written_ago(&db.pool, written, Duration::from_secs(1200)).await?;
+    aged::execution_last_written_ago(&db.pool, generation, 2, Duration::from_secs(1800)).await?;
+    let missing = SandboxId::new();
+    assert_not_found(aged::active_execution_idle_past_ownership_ttl(&db.pool, missing).await);
+    assert_not_found(aged::active_execution_idle_290_seconds(&db.pool, missing).await);
+    assert_not_found(
+        aged::active_execution_last_written_ago(&db.pool, missing, Duration::from_secs(1)).await,
+    );
+    // Generation 1 is retired, so it is not the active execution.
+    assert_not_found(
+        aged::execution_last_written_ago(&db.pool, generation, 1, Duration::from_secs(1)).await,
+    );
+
+    for (id, age) in [
+        (past_ttl, time::Duration::seconds(301)),
+        (inside_ttl, time::Duration::seconds(290)),
+        (written, time::Duration::minutes(20)),
+        (generation, time::Duration::minutes(30)),
+    ] {
+        let rows = executions(&db.pool, id).await?;
+        assert_about(rows[0].updated_at, before[0].updated_at);
+        assert_about(rows[1].updated_at, before[1].updated_at - age);
+        assert_about(rows[1].created_at, before[1].created_at);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_execution_last_updated_at_sets_the_instant() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = with_two_executions(&db.pool).await?;
+    let before = executions(&db.pool, sandbox_id).await?;
+    let at = time::OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
+
+    aged::active_execution_last_updated_at(&db.pool, sandbox_id, at).await?;
+    assert_not_found(aged::active_execution_last_updated_at(&db.pool, SandboxId::new(), at).await);
+
+    let after = executions(&db.pool, sandbox_id).await?;
+    assert_eq!(after[1].updated_at, at);
+    assert_eq!(after[0].updated_at, before[0].updated_at);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn execution_idle_six_minutes_with_activation_lapsed_moves_both_stamps() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = failed_mid_activation(&db.pool).await?;
+    let before = executions(&db.pool, sandbox_id).await?;
+    assert!(!abandoned(&db.pool, sandbox_id).await?, "the lease is live");
+
+    aged::active_execution_idle_six_minutes_with_activation_lapsed(&db.pool, sandbox_id).await?;
+    assert_not_found(
+        aged::active_execution_idle_six_minutes_with_activation_lapsed(&db.pool, SandboxId::new())
+            .await,
+    );
+
+    assert!(abandoned(&db.pool, sandbox_id).await?);
+    let after = executions(&db.pool, sandbox_id).await?;
+    assert_about(
+        after[0].updated_at,
+        before[0].updated_at - time::Duration::minutes(6),
+    );
+    assert_about(
+        after[0]
+            .activation_attempt_expires_at
+            .ok_or("no activation lease")?,
+        before[0].updated_at - time::Duration::seconds(1),
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn activation_lapses_a_second_ago_run_out_the_leases_they_name() -> TestResult {
+    let db = pg_test_db().await?;
+    let active = failed_mid_activation(&db.pool).await?;
+    let generation = failed_mid_activation(&db.pool).await?;
+    let every = failed_mid_activation(&db.pool).await?;
+    let retired = seed_execution(
+        &db.pool,
+        every,
+        ExecutionSeed {
+            generation: 0,
+            active: false,
+            state: "replaced".to_owned(),
+            ..ExecutionSeed::default()
+        },
+    )
+    .await?;
+    let before = executions(&db.pool, every).await?;
+
+    aged::activation_attempt_lapsed_a_second_ago(&db.pool, active).await?;
+    aged::execution_activation_lapsed_a_second_ago(&db.pool, generation, 1).await?;
+    aged::activation_attempts_lapsed_a_second_ago(&db.pool, every).await?;
+    let missing = SandboxId::new();
+    assert_not_found(aged::activation_attempt_lapsed_a_second_ago(&db.pool, missing).await);
+    assert_not_found(aged::execution_activation_lapsed_a_second_ago(&db.pool, generation, 2).await);
+    assert_not_found(aged::activation_attempts_lapsed_a_second_ago(&db.pool, missing).await);
+
+    for id in [active, generation, every] {
+        assert!(abandoned(&db.pool, id).await?, "{id}");
+    }
+    // Every execution, the retired one too.
+    let after = executions(&db.pool, every).await?;
+    assert_eq!(after[0].id, retired);
+    for row in &after {
+        assert_about(
+            row.activation_attempt_expires_at
+                .ok_or("no activation lease")?,
+            before[1].updated_at - time::Duration::seconds(1),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn executions_claimed_and_idle_ten_minutes_backdates_every_execution() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = with_two_executions(&db.pool).await?;
+    let before = executions(&db.pool, sandbox_id).await?;
+
+    aged::executions_claimed_and_idle_ten_minutes(&db.pool, sandbox_id).await?;
+    assert_not_found(
+        aged::executions_claimed_and_idle_ten_minutes(&db.pool, SandboxId::new()).await,
+    );
+
+    let ten_minutes = time::Duration::minutes(10);
+    for (after, before) in executions(&db.pool, sandbox_id).await?.iter().zip(&before) {
+        assert_about(after.created_at, before.created_at - ten_minutes);
+        assert_about(after.updated_at, before.updated_at - ten_minutes);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn executions_created_around_lifecycle_change_offsets_from_the_lifecycle_clock() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let before_change = with_two_executions(&db.pool).await?;
+    let after_change = with_two_executions(&db.pool).await?;
+
+    aged::executions_created_around_lifecycle_change(&db.pool, before_change, -1.0).await?;
+    aged::executions_created_around_lifecycle_change(&db.pool, after_change, 1.5).await?;
+    assert_not_found(
+        aged::executions_created_around_lifecycle_change(&db.pool, SandboxId::new(), 1.0).await,
+    );
+
+    for (id, offset) in [
+        (before_change, time::Duration::seconds(-1)),
+        (after_change, time::Duration::milliseconds(1500)),
+    ] {
+        let changed_at = record(&db.pool, id).await?.lifecycle_changed_at;
+        for row in executions(&db.pool, id).await? {
+            assert_eq!(row.created_at, changed_at + offset);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sandbox_clock_scenarios_move_only_their_columns() -> TestResult {
+    let db = pg_test_db().await?;
+    let (stopped, _) = fresh_row(&db.pool).await?;
+    let (woke, _) = fresh_row(&db.pool).await?;
+    let (half_hour, _) = fresh_row(&db.pool).await?;
+    let (placed_at, before) = fresh_row(&db.pool).await?;
+    let (backoff, _) = fresh_row(&db.pool).await?;
+    // The drain's stopped evacuation marker, which keeps a backoff.
+    crate::matrix::placed_an_hour_ago(
+        &db.pool,
+        backoff,
+        pplx_space_accounts::NodeId::new(),
+        pplx_space_accounts::NodeId::new(),
+        true,
+    )
+    .await?;
+    let at = time::OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
+
+    aged::stopped_a_minute_ago(&db.pool, stopped).await?;
+    aged::wake_completed_ago(&db.pool, woke, Duration::from_millis(151_500)).await?;
+    aged::placed_half_an_hour_before_lifecycle_change(&db.pool, half_hour).await?;
+    aged::placement_changed_at(&db.pool, placed_at, at).await?;
+    aged::restore_retry_backoff_lapsed(&db.pool, backoff).await?;
+    let missing = SandboxId::new();
+    assert_not_found(aged::stopped_a_minute_ago(&db.pool, missing).await);
+    assert_not_found(aged::wake_completed_ago(&db.pool, missing, Duration::from_secs(1)).await);
+    assert_not_found(aged::placed_half_an_hour_before_lifecycle_change(&db.pool, missing).await);
+    assert_not_found(aged::placement_changed_at(&db.pool, missing, at).await);
+    assert_not_found(aged::restore_retry_backoff_lapsed(&db.pool, missing).await);
+
+    // Each statement's `NOW()` is the `updated_at` its trigger stamps.
+    let row = record(&db.pool, stopped).await?;
+    assert_eq!(
+        row.lifecycle_changed_at,
+        row.updated_at - time::Duration::minutes(1)
+    );
+    let row = record(&db.pool, woke).await?;
+    assert_eq!(
+        row.lifecycle_changed_at,
+        row.updated_at - time::Duration::milliseconds(151_500)
+    );
+    let row = record(&db.pool, half_hour).await?;
+    assert_eq!(
+        placement_changed_at(&row)?,
+        row.lifecycle_changed_at - time::Duration::minutes(30)
+    );
+    let row = record(&db.pool, placed_at).await?;
+    assert_eq!(row.placement_changed_at, Some(at));
+    assert_eq!(row.lifecycle_changed_at, before.lifecycle_changed_at);
+    let row = record(&db.pool, backoff).await?;
+    assert_eq!(
+        row.next_restore_attempt_at,
+        Some(row.updated_at - time::Duration::seconds(1))
+    );
+    assert_eq!(row.restore_attempt_count, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn last_command_scenarios_move_only_the_command_clock() -> TestResult {
+    let db = pg_test_db().await?;
+    let an_hour_ago = started_row(&db.pool).await?;
+    let ahead = started_row(&db.pool).await?;
+    let now = record(&db.pool, ahead).await?.updated_at;
+
+    aged::last_command_an_hour_ago(&db.pool, an_hour_ago).await?;
+    aged::last_command_a_second_ahead(&db.pool, ahead).await?;
+    assert_not_found(aged::last_command_an_hour_ago(&db.pool, SandboxId::new()).await);
+    assert_not_found(aged::last_command_a_second_ahead(&db.pool, SandboxId::new()).await);
+
+    for (id, offset) in [
+        (an_hour_ago, -time::Duration::hours(1)),
+        (ahead, time::Duration::seconds(1)),
+    ] {
+        let listed = pplx_space_sandbox_store::direct::sandbox_listing::by_id(&db.pool, id)
+            .await?
+            .ok_or("missing")?;
+        assert_about(
+            listed.last_command_at.ok_or("no last command")?,
+            now + offset,
+        );
+        assert_eq!(listed.last_access_at, None);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_lease_takeovers_write_the_new_token_and_expiry() -> TestResult {
+    let db = pg_test_db().await?;
+    let (two_minutes, first) = claimed_restore(&db.pool).await?;
+    let (running_out, _) = claimed_restore(&db.pool).await?;
+    let (lapsed, _) = claimed_restore(&db.pool).await?;
+    let before = record(&db.pool, running_out).await?;
+    let (token, node) = (Uuid::now_v7(), pplx_space_accounts::NodeId::new());
+
+    aged::restore_lease_taken_over_for_two_minutes(&db.pool, two_minutes, token).await?;
+    aged::restore_lease_running_out_on_node(
+        &db.pool,
+        running_out,
+        Duration::from_millis(250),
+        token,
+        node,
+    )
+    .await?;
+    aged::restore_lease_lapsed_on_node(&db.pool, lapsed, node, token).await?;
+    let missing = SandboxId::new();
+    assert_not_found(
+        aged::restore_lease_taken_over_for_two_minutes(&db.pool, missing, token).await,
+    );
+    assert_not_found(
+        aged::restore_lease_running_out_on_node(&db.pool, missing, Duration::ZERO, token, node)
+            .await,
+    );
+    assert_not_found(aged::restore_lease_lapsed_on_node(&db.pool, missing, node, token).await);
+
+    let row = record(&db.pool, two_minutes).await?;
+    assert_ne!(first, token);
+    assert_eq!(row.restore_lease_token, Some(token));
+    assert_eq!(
+        row.restore_lease_expires_at,
+        Some(row.updated_at + time::Duration::seconds(120))
+    );
+    assert_eq!(row.active_node_id, None);
+    for (id, expiry) in [
+        (running_out, time::Duration::milliseconds(250)),
+        (lapsed, time::Duration::seconds(-1)),
+    ] {
+        let row = record(&db.pool, id).await?;
+        assert_eq!(row.lifecycle, "restoring");
+        assert_eq!(row.restore_lease_token, Some(token));
+        assert_eq!(row.restore_lease_expires_at, Some(row.updated_at + expiry));
+        assert_eq!(row.active_node_id, Some(node));
+        assert_eq!(
+            (row.placement.as_str(), row.placement_changed_at),
+            (before.placement.as_str(), before.placement_changed_at)
+        );
+    }
     Ok(())
 }

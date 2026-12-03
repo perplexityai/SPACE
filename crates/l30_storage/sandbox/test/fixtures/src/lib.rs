@@ -17,8 +17,9 @@
 //! - **A stored-lifecycle matrix.** Every value of the stored vocabulary on
 //!   an otherwise fixed row, which verbs reach only on rows shaped
 //!   differently.
-//! - **A value no release writes.** One a reader still has a refusal or
-//!   decode-failure arm for, which a test covers by writing the value.
+//! - **A value or row no release writes.** One a reader still has a
+//!   refusal, acceptance or decode-failure arm for, which a test covers by
+//!   writing it.
 //!
 //! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
 //! and [`force_execution`] patch one with no guard.
@@ -44,7 +45,8 @@
 //! - [`other_release`]: another release wrote the row, the third kind;
 //! - [`matrix`]: a stored-lifecycle matrix stores each value of the
 //!   vocabulary on an otherwise fixed row;
-//! - [`corrupt`]: a value no release writes, the fifth kind.
+//! - [`corrupt`]: a value no release writes, or a row no verb chain builds,
+//!   the fifth kind.
 //!
 //! A test should reach a state through `pplx-space-sandbox-store`'s verbs
 //! whenever one can produce it, and use these only for what none can: a
@@ -74,11 +76,15 @@
 //! `NOW() - INTERVAL '1 hour'`, and names it: the same database clock, with
 //! nothing to bind. A matrix that holds a stamp fixed puts back the stamp
 //! its caller read from the row, which came from the database clock. The
-//! only other absolute instant is `aged::created_at`'s, for rows a reader
-//! only orders by creation and compares with no `NOW()`.
+//! only other absolute instants are those of `aged::created_at`,
+//! `aged::placement_changed_at` and `aged::active_execution_last_updated_at`,
+//! for clocks a reader only orders or compares with each other, with no
+//! `NOW()`.
 //! The `aged` and `matrix` scenarios that keep the statement they replaced
-//! take their age as a `Duration` and bind it as that statement did, in
-//! whole or fractional seconds, against the same `NOW()`.
+//! take their age as a `Duration`, or as a signed `f64` offset in seconds
+//! from the row's last lifecycle change, and bind it as that statement
+//! did: in whole minutes, whole or fractional seconds, or whole
+//! milliseconds, against the same `NOW()` or that change.
 //!
 //! # Triggers
 //!
