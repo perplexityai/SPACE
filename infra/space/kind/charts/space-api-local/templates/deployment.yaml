@@ -174,6 +174,12 @@ spec:
             # with this on; see `drainV2` in values.yaml.
             - name: SPACE_DRAIN_V2_ENABLED
               value: {{ .Values.drainV2.enabled | quote }}
+            {{- with .Values.firewallRules }}
+            {{- if and (not (kindIs "invalid" .enrollmentEnabled)) (not (empty (toString .enrollmentEnabled))) }}
+            - name: SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED
+              value: {{ .enrollmentEnabled | quote }}
+            {{- end }}
+            {{- end }}
             - name: POSTGRES_CONNECTION_STRING
               valueFrom:
                 secretKeyRef:
