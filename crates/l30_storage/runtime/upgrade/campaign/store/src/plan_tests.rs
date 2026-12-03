@@ -211,14 +211,13 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
          '{TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX}', ARRAY['failed','quarantined']"
     );
     let c_max = (2 * pend_n + 160) as f64;
-    let (nbr_t, nbc_t) = (format!("boolean, {bt}"), format!("text, {bt}"));
-    let (nbr_tl, nbc_tl) = (format!("true, {bv}"), format!("'{h_p}', {bv}"));
+    let nbr_t = format!("boolean, {bt}");
+    let nbr_tl = format!("true, {bv}");
     let nc_tl = format!("'{h_p}'");
     let (st_tl, sp_tl) = (format!("true, {r_tail}"), format!("false, {r_tail}"));
     let r5 = "uuid, text, bigint, text, bigint";
     let c6 = "uuid, text, bigint, text, bigint, text";
-    let c7 = "uuid, text, bigint, text, bigint, boolean, text";
-    let tg_tl = "boolean, text[], text, text, text[], uuid, boolean";
+    let tg_tl = "boolean, text[], text, text, text[], uuid, boolean, text";
     let (nbr_f, nbr_a) = (&*NODE_BOUND_ROLLING_FIRST, &*NODE_BOUND_ROLLING_AFTER);
     let (nbc_f, nbc_a) = (&*NODE_BOUND_CANARY_FIRST, &*NODE_BOUND_CANARY_AFTER);
     let spt = &*STARTED_PENDING_TARGET;
@@ -226,21 +225,21 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
         (r5, "", NODELESS_ROLLING_FIRST, NODELESS_ROLLING_AFTER),
         (r5, &*nbr_t, nbr_f, nbr_a),
         (c6, "text", NODELESS_CANARY_FIRST, NODELESS_CANARY_AFTER),
-        (c7, &*nbc_t, nbc_f, nbc_a),
+        (r5, &*nbr_t, nbc_f, nbc_a),
         (tt, tg_tl, spt, spt),
         (tt, tg_tl, spt, spt),
     ];
     let a0 = format!("'{}', '{p}', {lim}, '{inf}', 32", rt_id.0);
     let a1 = format!("'{}', '{p}', {lim}, '{inf}', 32", rs.0.0);
     let a2 = format!("'{}', '{p}', {lim}, '{inf}', 1, '{u_p}'", ct_id.0);
-    let a3 = format!("'{}', '{p}', {lim}, '{inf}', 1, true, '{u_p}'", cs.0.0);
+    let a3 = format!("'{}', '{p}', {lim}, '{inf}', 1", cs.0.0);
     let a4 = t_pfx("ARRAY['stopped','started','paused']");
     let a5 = t_pfx("ARRAY['stopped']");
     let arg_f = [
         (&a0, "", false, MAX_BOUNDED_ROWS),
         (&a1, &*nbr_tl, false, MAX_BOUNDED_ROWS),
         (&a2, &*nc_tl, true, c_max),
-        (&a3, &*nbc_tl, true, c_max),
+        (&a3, &*nbr_tl, true, c_max),
         (&a4, &*st_tl, false, MAX_TARGET_ROWS),
         (&a5, &*sp_tl, false, MAX_TARGET_ROWS),
     ];
@@ -276,7 +275,7 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
                 let min_id = min_uuid_after(cur).unwrap();
                 (
                     join_csv(&[ht, tt_s]),
-                    format!("{ha}, {ta}, '{min_id}', true"),
+                    format!("{ha}, {ta}, '{min_id}', true, '{h_p}'"),
                     f_sql,
                 )
             } else {
