@@ -1,4 +1,5 @@
-use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, SandboxController};
+use super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use super::guest_access::GuestAccess;
 use crate::controllers::substrate::{
     ExecutionActivityKind, RuntimeClient, Substrate, SubstrateAdapter,
 };
@@ -56,7 +57,7 @@ pub struct SpacedListOptions {
     pub user: Option<GuestUserName>,
 }
 
-impl SandboxController {
+impl GuestAccess<'_> {
     pub(super) async fn spaced_client(
         &self,
         db: &Db,
@@ -74,14 +75,14 @@ impl SandboxController {
         } = Box::pin(self.spaced_runtime_grant(db, sandbox, metric_identity, activity)).await?;
         Ok(SpacedSandboxClient {
             client,
-            substrate: self.substrate.clone(),
+            substrate: self.lifecycle.substrate.clone(),
             db: db.clone(),
             sandbox,
             space_api_route_token,
-            route_ed25519_authority: self.route_ed25519_authority.clone(),
+            route_ed25519_authority: self.controller.route_ed25519_authority.clone(),
             metric_identity,
             activity,
-            cluster_admission: self.cluster_admission.clone(),
+            cluster_admission: self.lifecycle.cluster_admission.clone(),
         })
     }
 
@@ -110,6 +111,7 @@ impl SandboxController {
         )
         .await?;
         let client = self
+            .lifecycle
             .substrate
             .reachable_runtime_client(sandbox.id)
             .await?
@@ -119,17 +121,17 @@ impl SandboxController {
         let authoritative_sandbox = fetch_authoritative_route_sandbox(db, sandbox).await?;
         Ok(SpacedSandboxClient {
             client,
-            substrate: self.substrate.clone(),
+            substrate: self.lifecycle.substrate.clone(),
             db: db.clone(),
             sandbox: authoritative_sandbox.clone(),
             space_api_route_token: space_api_bridge_route_token(
-                self.route_ed25519_authority.as_deref(),
+                self.controller.route_ed25519_authority.as_deref(),
                 &authoritative_sandbox,
             )?,
-            route_ed25519_authority: self.route_ed25519_authority.clone(),
+            route_ed25519_authority: self.controller.route_ed25519_authority.clone(),
             metric_identity,
             activity,
-            cluster_admission: self.cluster_admission.clone(),
+            cluster_admission: self.lifecycle.cluster_admission.clone(),
         })
     }
 
@@ -580,7 +582,7 @@ impl SandboxController {
     }
 }
 
-mod runtime_grant;
+pub(super) mod runtime_grant;
 use runtime_grant::{SpacedRuntimeGrant, spaced_runtime_grant};
 
 pub(crate) async fn connect_spaced_runtime_client(

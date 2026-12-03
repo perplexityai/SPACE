@@ -349,7 +349,7 @@ where
     }
 }
 
-impl SandboxController {
+impl super::sandbox_lifecycle::SandboxLifecycle {
     pub async fn set_snapshots_enabled_desired(
         &self,
         db: &Db,
@@ -387,7 +387,9 @@ impl SandboxController {
             "reconcile_error": null,
         }))
     }
+}
 
+impl SandboxController {
     pub async fn set_auto_lifecycle_policy(
         &self,
         db: &Db,
@@ -407,8 +409,10 @@ impl SandboxController {
 
         Ok(())
     }
+}
 
-    async fn persist_auto_lifecycle_policy(
+impl super::sandbox_lifecycle::SandboxLifecycle {
+    pub(super) async fn persist_auto_lifecycle_policy(
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         policy: &AutoLifecyclePolicy,
@@ -633,7 +637,7 @@ impl SandboxController {
         Ok((client, generation))
     }
 
-    async fn send_access_idle_deadline(
+    pub(super) async fn send_access_idle_deadline(
         &self,
         mut client: RuntimeClient,
         sandbox_id: SandboxId,

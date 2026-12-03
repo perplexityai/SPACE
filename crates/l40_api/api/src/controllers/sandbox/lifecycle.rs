@@ -630,8 +630,8 @@ pub(super) async fn charge_control_wake_activation(
     charge_implicit_activation(admission, sandbox).await
 }
 
-impl SandboxController {
-    async fn resume_request_with_current_policy(
+impl super::sandbox_lifecycle::SandboxLifecycle {
+    pub(super) async fn resume_request_with_current_policy(
         &self,
         db: &Db,
         id: SandboxId,
@@ -717,7 +717,7 @@ impl SandboxController {
     /// token, then charge the cluster bucket. The reservation is `None` when
     /// the action isn't charged here or no cap applies; hold it until the
     /// action ends, and keep it if the action succeeds.
-    async fn admit_action_cluster_activation(
+    pub(super) async fn admit_action_cluster_activation(
         &self,
         action: SandboxAction,
         lifecycle: Option<SandboxLifecycle>,
@@ -842,7 +842,7 @@ async fn run_stop_or_kill(
     }
 }
 
-impl SandboxController {
+impl super::sandbox_lifecycle::SandboxLifecycle {
     async fn delete_observed_sandbox(&self, db: &Db, id: SandboxId) -> Result<(), ControllerError> {
         let observed = pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
             db,
@@ -2148,7 +2148,9 @@ impl SandboxController {
             "status": status.as_str(),
         }))
     }
+}
 
+impl SandboxController {
     pub async fn stats(
         &self,
         db: &Db,

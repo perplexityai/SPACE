@@ -1134,6 +1134,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
                 crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
             ));
         let mut client = controller
+            .lifecycle
             .substrate
             .runtime_client(
                 id,

@@ -495,10 +495,10 @@ pub struct SandboxController {
     tls_interception_exemptions:
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
-    substrate: Substrate,
+    /// The substrate, cluster admission and feature flags, which the
+    /// lifecycle methods own ([`sandbox_lifecycle::SandboxLifecycle`]).
+    lifecycle: sandbox_lifecycle::SandboxLifecycle,
     twin_worker_reader: super::substrate::TwinWorkerReader,
-    feature_flags: pplx_space_feature_flags::FeatureFlagClient,
-    cluster_admission: Option<std::sync::Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
     route_ed25519_authority:
         Option<std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>>,
     /// Estimated bytes after which a sandbox list page stops:
@@ -542,10 +542,12 @@ impl SandboxController {
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,
-            substrate,
+            lifecycle: sandbox_lifecycle::SandboxLifecycle {
+                substrate,
+                cluster_admission: None,
+                feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
+            },
             twin_worker_reader,
-            feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
-            cluster_admission: None,
             route_ed25519_authority: None,
             list_page_max_bytes: list_page::MAX_SANDBOX_LIST_PAGE_BYTES,
         }
@@ -556,7 +558,7 @@ impl SandboxController {
         cluster_admission: crate::cluster_admission::ClusterSandboxAdmission,
     ) -> Self {
         let mut controller = Self::new(substrate);
-        controller.cluster_admission = Some(std::sync::Arc::new(cluster_admission));
+        controller.lifecycle.cluster_admission = Some(std::sync::Arc::new(cluster_admission));
         controller
     }
 
@@ -564,7 +566,7 @@ impl SandboxController {
         mut self,
         flags: pplx_space_feature_flags::FeatureFlagClient,
     ) -> Self {
-        self.feature_flags = flags;
+        self.lifecycle.feature_flags = flags;
         self
     }
 
@@ -579,21 +581,21 @@ impl SandboxController {
     }
 
     pub fn managed_by(&self) -> &'static str {
-        self.substrate.managed_by()
+        self.lifecycle.substrate.managed_by()
     }
 
     /// The substrate this controller drives.
     pub fn substrate(&self) -> &Substrate {
-        &self.substrate
+        &self.lifecycle.substrate
     }
 
     pub fn substrate_capabilities(&self) -> super::substrate::SubstrateCapabilities {
-        self.substrate.capabilities()
+        self.lifecycle.substrate.capabilities()
     }
 
     /// [`super::substrate::Substrate::boots_template_twins`].
     pub fn boots_template_twins(&self) -> bool {
-        self.substrate.boots_template_twins()
+        self.lifecycle.substrate.boots_template_twins()
     }
 
     /// Which of this substrate's workers hold template campaigns from creating
@@ -614,13 +616,15 @@ impl SandboxController {
         &self,
         node_pool: &NodePoolName,
     ) -> Result<(), SubstrateError> {
-        self.substrate.check_node_pool_placement(node_pool)
+        self.lifecycle
+            .substrate
+            .check_node_pool_placement(node_pool)
     }
 
     /// Whether this deployment records activating clients (see
     /// [`super::substrate::ActivationClientAttribution`]).
     pub fn activation_client_attribution(&self) -> super::substrate::ActivationClientAttribution {
-        self.substrate.activation_client_attribution()
+        self.lifecycle.substrate.activation_client_attribution()
     }
 
     pub async fn set_node_schedulability(
@@ -628,20 +632,24 @@ impl SandboxController {
         request: super::substrate::NodeSchedulabilityRequest<'_>,
         desired: super::substrate::NodeSchedulability,
     ) -> Result<(), SubstrateError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .set_node_schedulability(request, desired)
             .await
     }
 
     pub fn node_cordon_states(&self) -> Option<std::collections::HashMap<String, bool>> {
-        self.substrate.node_cordon_states()
+        self.lifecycle.substrate.node_cordon_states()
     }
 
     pub async fn resolve_node_api_endpoint(
         &self,
         target: &NodeApiTarget<'_>,
     ) -> Result<String, SubstrateError> {
-        self.substrate.resolve_node_api_endpoint(target).await
+        self.lifecycle
+            .substrate
+            .resolve_node_api_endpoint(target)
+            .await
     }
 
     /// Used by the admin `:force-upload-local-snapshots` endpoint to
@@ -653,7 +661,8 @@ impl SandboxController {
         sandbox_id: SandboxId,
         target: &NodeApiTarget<'_>,
     ) -> Result<(), SubstrateError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .enqueue_artifact_backup(
                 sandbox_id,
                 pplx_space_snapshot_model::ArtifactKind::Full,
@@ -668,7 +677,10 @@ impl SandboxController {
         &self,
         role_filter: Option<&str>,
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError> {
-        self.substrate.list_inventory_nodes(role_filter).await
+        self.lifecycle
+            .substrate
+            .list_inventory_nodes(role_filter)
+            .await
     }
 
     /// Read the sandbox's wake-convergence signal fresh from Postgres.
@@ -808,14 +820,18 @@ impl SandboxWakeSignal {
     }
 }
 
+mod guest_access;
+mod guest_access_delegates;
 mod ingress;
 pub(crate) mod lifecycle;
+mod lifecycle_delegates;
 pub(crate) mod list_page;
 pub mod memory_drop;
 mod org;
 mod ports;
 mod queries;
 mod responses;
+mod sandbox_lifecycle;
 pub(crate) mod spaced;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;

@@ -187,6 +187,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;
         let controller = SandboxController::new(kubernetes(substrate));
         let mut client = controller
+            .lifecycle
             .substrate
             .runtime_client(
                 id,

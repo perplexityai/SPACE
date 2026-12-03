@@ -1,4 +1,5 @@
-use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, SandboxController};
+use super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use super::guest_access::GuestAccess;
 use crate::controllers::substrate::{ExecutionActivityKind, SubstrateAdapter};
 use crate::controllers::{ControllerError, db_contention_error};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
@@ -25,7 +26,7 @@ const SANDBOX_PORT_BRIDGE_LOOPBACK_FORWARDED: &str = "loopback_forwarded";
 const SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS: i64 = 60;
 const SANDBOX_PORT_PROXY_FAILURE_BRIDGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl SandboxController {
+impl GuestAccess<'_> {
     pub async fn list_sandbox_port_exposures(
         &self,
         db: &Db,
@@ -226,6 +227,7 @@ impl SandboxController {
                 return Ok(exposure);
             }
             return self
+                .lifecycle
                 .reconcile_sandbox_port_exposure(db, sandbox, exposure)
                 .await;
         }
@@ -285,7 +287,7 @@ impl SandboxController {
         // which returns early above).
         let live = crate::client_live_cap::LiveHandoff::new(
             super::lifecycle::charge_implicit_access_activation(
-                self.cluster_admission.as_ref(),
+                self.lifecycle.cluster_admission.as_ref(),
                 &sandbox,
                 ExecutionActivityKind::Access,
             )
@@ -389,7 +391,7 @@ impl SandboxController {
         })?;
 
         if invalidated {
-            let controller = self.clone();
+            let controller = self.controller.clone();
             let db = db.clone();
             tokio::spawn(async move {
                 controller
@@ -401,7 +403,7 @@ impl SandboxController {
         Ok(())
     }
 
-    async fn recover_loopback_bridge_after_proxy_failure(
+    pub(super) async fn recover_loopback_bridge_after_proxy_failure(
         &self,
         db: Db,
         sandbox_id: SandboxId,
@@ -478,7 +480,12 @@ impl SandboxController {
             return;
         }
 
-        let mut client = match self.substrate.reachable_runtime_client(sandbox_id).await {
+        let mut client = match self
+            .lifecycle
+            .substrate
+            .reachable_runtime_client(sandbox_id)
+            .await
+        {
             Ok(Some(client)) => client,
             Ok(None) => {
                 tracing::debug!(
@@ -500,7 +507,7 @@ impl SandboxController {
         };
 
         let request = match loopback_bridge_request(
-            self.route_ed25519_authority.as_deref(),
+            self.controller.route_ed25519_authority.as_deref(),
             &sandbox,
             pplx_space_sbx_mgr_client::proto::SpacedCloseLoopbackBridgeRequest {
                 sandbox_id: sandbox_id.to_string(),
@@ -552,6 +559,7 @@ impl SandboxController {
         live: &crate::client_live_cap::LiveHandoff,
     ) -> Result<SandboxPortExposureApplyObservation, SandboxPortExposureApplyError> {
         let mut client = self
+            .lifecycle
             .substrate
             .access_runtime_client(
                 SandboxApiMetricIdentity::native("ports"),
@@ -559,7 +567,7 @@ impl SandboxController {
                 ExecutionActivityKind::Access,
                 DEFAULT_BLOCKING_WAIT_TIMEOUT,
                 super::lifecycle::implicit_activation_charge(
-                    self.cluster_admission.as_ref(),
+                    self.lifecycle.cluster_admission.as_ref(),
                     sandbox,
                     live,
                 ),
@@ -596,7 +604,7 @@ impl SandboxController {
         // and marking `applied` while clients hit 502 is the failure mode this
         // path is meant to prevent.
         let request = loopback_bridge_request(
-            self.route_ed25519_authority.as_deref(),
+            self.controller.route_ed25519_authority.as_deref(),
             sandbox,
             pplx_space_sbx_mgr_client::proto::SpacedOpenLoopbackBridgeRequest {
                 sandbox_id,
