@@ -12,7 +12,7 @@ The scenario verifies three cross-service contracts:
    submit, the file upload); status polls are routed to the builder that
    accepted the job — `find_builder_node(job_id)` then
    `builder_client_for_node`, which resolves the accepting builder's own
-   node-api directly (`controllers/template.rs`,
+   node-api directly (`template/builds/src/lib.rs`,
    `substrate/kubernetes/adapter/substrate_adapter.rs`). The scenario submits
    with the Service pinned to one builder, then, once the API has recorded
    the accepting builder on the build's `template_build_jobs` row and that

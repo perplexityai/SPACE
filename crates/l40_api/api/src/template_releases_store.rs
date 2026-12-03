@@ -1,11 +1,15 @@
 use pplx_space_accounts::OrgId;
-use pplx_space_content_digest::{ContentHash, HashAlg};
+use pplx_space_content_digest::HashAlg;
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_template_model::{
-    TemplateArtifactDigest, TemplateArtifactDigestPrefix, TemplateName, TemplateReference,
-    TemplateSelector,
+    TemplateArtifactDigest, TemplateArtifactDigestPrefix, TemplateName,
 };
+
+// Build-base resolution moved to `pplx-space-template-builds`; api's tests
+// still reach it here.
+#[cfg(test)]
+pub(crate) use pplx_space_template_builds::base::{ResolveBaseError, resolve_base};
 
 /// The digests of the template's `runtime` releases the caller may resolve
 /// that start with `prefix`, each once in canonical `<algorithm>:<hex>` form. Same
@@ -41,48 +45,4 @@ pub(crate) async fn template_release_digests_with_prefix(
         })
         .collect();
     Ok(digests.into_iter().collect())
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ResolveBaseError {
-    #[error("base template not found")]
-    NotFound,
-    #[error("base template requires a tag or full digest")]
-    DigestPrefix,
-    #[error("resolve base template: {0}")]
-    Database(#[from] DbError),
-    #[error("invalid stored base digest: {0}")]
-    Digest(#[from] pplx_space_content_digest::DigestParseError),
-}
-
-pub(crate) async fn resolve_base(
-    executor: impl Executor<'_>,
-    reference: &TemplateReference,
-    caller_org: OrgId,
-) -> Result<ContentHash, ResolveBaseError> {
-    let hash = match reference.selector() {
-        TemplateSelector::Tag(tag) => pplx_space_template_release_store::lookup::resolve_by_tag(
-            executor,
-            reference.name(),
-            tag,
-            RuntimeKind::Firecracker,
-            caller_org,
-        )
-        .await?
-        .map(|(_, hash)| hash),
-        TemplateSelector::ArtifactDigest(digest) => {
-            pplx_space_template_release_store::lookup::resolve_by_digest(
-                executor,
-                reference.name(),
-                *digest,
-                RuntimeKind::Firecracker,
-                caller_org,
-            )
-            .await?
-            .map(|(_, hash)| hash)
-        }
-        TemplateSelector::ArtifactDigestPrefix(_) => return Err(ResolveBaseError::DigestPrefix),
-    };
-    let hash = hash.ok_or(ResolveBaseError::NotFound)?;
-    Ok(hash.parse()?)
 }

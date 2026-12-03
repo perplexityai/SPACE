@@ -4,14 +4,89 @@ use uuid::Uuid;
 use std::collections::VecDeque;
 
 use super::*;
-use crate::controllers::test_fixtures::insert_org_specific_template;
 use build_proto::recipe::{
     Origin,
     origin::{FromTemplate, Kind},
 };
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db};
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_sql_locator::sql;
+use pplx_space_substrate_direct::DirectSubstrate;
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_release_store::test_support::insert_release;
+use pplx_space_template_store::templates::NewTemplate;
 use rstest::{fixture, rstest};
+use sqlx::PgPool;
+
+/// Register `name` through the template store's insert as an org-specific
+/// template of `owner_org`, with no description and the default (deny-all)
+/// network policy. A template of that name already registered fails the call.
+async fn insert_org_specific_template(
+    pool: &PgPool,
+    name: &str,
+    owner_org: Uuid,
+) -> TestDbResult<()> {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name,
+            description: None,
+            org_id: Some(OrgId::from_uuid(owner_org)),
+            visibility: TemplateVisibility::OrgSpecific,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {name} is already registered"))?;
+    Ok(())
+}
+
+/// Create `tag` of `template`, pointing at `release_id`.
+async fn insert_tag(
+    pool: &PgPool,
+    template: &str,
+    release_id: Uuid,
+    tag: &str,
+) -> TestDbResult<()> {
+    let tag = pplx_space_template_model::TemplateTag::parse(tag)?;
+    if !pplx_space_template_store::release_tags::insert_if_absent(pool, release_id, template, &tag)
+        .await?
+    {
+        return Err(format!("{template} already has tag {tag}").into());
+    }
+    Ok(())
+}
+
+/// The Kubernetes Node UID [`register_k8s_builder`] registers `node_id` under.
+fn k8s_builder_uid(node_id: NodeId) -> String {
+    format!("{node_id}-uid")
+}
+
+/// Register `node_id` as a ready Kubernetes builder at `address`, as the
+/// node sync does: Node `builder-{node_id}`, UID [`k8s_builder_uid`].
+async fn register_k8s_builder(pool: &PgPool, node_id: NodeId, address: &str) -> TestDbResult<()> {
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &format!("builder-{node_id}"),
+            uid: &k8s_builder_uid(node_id),
+            role: pplx_space_node_model::NodeRole::Builder,
+            address: Some(address),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 const TEST_ORG: OrgId = OrgId::from_uuid(uuid::Uuid::from_u128(1));
 
 struct BaseReleaseFixture {
@@ -29,9 +104,9 @@ async fn base_release_fixture() -> TestDbResult<BaseReleaseFixture> {
     let hash_a = format!("sha256:{}", "a".repeat(64));
     let hash_b = format!("sha256:{}", "b".repeat(64));
     insert_org_specific_template(&db.pool, "private-base", owner).await?;
-    let release_a = crate::test_support::insert_release(&db.pool, "private-base", &hash_a).await?;
-    let release_b = crate::test_support::insert_release(&db.pool, "private-base", &hash_b).await?;
-    crate::test_support::insert_tag(&db.pool, "private-base", release_a, "stable").await?;
+    let release_a = insert_release(&db.pool, "private-base", &hash_a).await?;
+    let release_b = insert_release(&db.pool, "private-base", &hash_b).await?;
+    insert_tag(&db.pool, "private-base", release_a, "stable").await?;
     Ok(BaseReleaseFixture {
         db,
         owner,
@@ -242,9 +317,7 @@ async fn build_submission_grants_the_base_before_dispatch(
     #[future] base_release_fixture: TestDbResult<BaseReleaseFixture>,
 ) -> TestDbResult<()> {
     let BaseReleaseFixture { db, owner, .. } = base_release_fixture.await?;
-    let substrate = Substrate::from_direct(
-        crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
-    );
+    let substrate = DirectSubstrate::new(db.pool.clone());
     let controller = TemplateController::new(substrate, db.pool.clone());
     let submission = base_submission("private-base:stable".into(), OrgId::from_uuid(owner));
 
@@ -326,13 +399,13 @@ async fn build_submission_grants_the_base_before_dispatch(
 async fn accepted_build_pins_only_its_own_base_grant(
     #[future] template_controller_fixture: TestDbResult<TemplateControllerFixture>,
 ) -> TestDbResult<()> {
-    use crate::template_build_jobs_store::BuildBaseGrantId;
+    use pplx_space_template_store::build_jobs_store::BuildBaseGrantId;
 
     let fixture = template_controller_fixture.await?;
     let pool = &fixture._db.pool;
     insert_org_specific_template(pool, "private-base", TEST_ORG.as_uuid()).await?;
     let other_builder = NodeId::new();
-    crate::test_support::register_k8s_builder(pool, other_builder, "10.0.0.2").await?;
+    register_k8s_builder(pool, other_builder, "10.0.0.2").await?;
     let child = TemplateName::parse("code-runtime").unwrap();
     let base = TemplateName::parse("private-base").unwrap();
     async fn pinned_builder(
@@ -432,7 +505,7 @@ async fn accepted_build_pins_only_its_own_base_grant(
 }
 
 struct TemplateControllerFixture {
-    controller: TemplateController,
+    controller: TemplateController<DirectSubstrate>,
     store: TemplateBuildJobsStore,
     builder_node_id: NodeId,
     _db: TestDb,
@@ -442,12 +515,10 @@ struct TemplateControllerFixture {
 async fn template_controller_fixture() -> TestDbResult<TemplateControllerFixture> {
     let db = pg_test_db().await?;
     let builder_node_id = NodeId::new();
-    crate::test_support::register_k8s_builder(&db.pool, builder_node_id, "10.0.0.1").await?;
+    register_k8s_builder(&db.pool, builder_node_id, "10.0.0.1").await?;
     let store = TemplateBuildJobsStore::new(db.pool.clone());
     // Direct is only a placeholder: the tests using this fixture never reach the substrate.
-    let substrate = Substrate::from_direct(
-        crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
-    );
+    let substrate = DirectSubstrate::new(db.pool.clone());
     let controller = TemplateController::new(substrate, db.pool.clone());
     Ok(TemplateControllerFixture {
         controller,
@@ -803,9 +874,7 @@ fn template_build_status_not_found_is_not_transient() {
 #[tokio::test]
 async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> TestDbResult<()> {
     let db = pg_test_db().await?;
-    let substrate = Substrate::from_direct(
-        crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
-    );
+    let substrate = DirectSubstrate::new(db.pool.clone());
     let controller = TemplateController::new(substrate, db.pool.clone());
     let insert_stale_grant = || async {
         let grant = SystemPublicationGrantId::new();
@@ -978,9 +1047,7 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
             if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
                 pool,
                 fixture.builder_node_id,
-                Some(&crate::test_support::k8s_builder_uid(
-                    fixture.builder_node_id,
-                )),
+                Some(&k8s_builder_uid(fixture.builder_node_id)),
             )
             .await?
             {

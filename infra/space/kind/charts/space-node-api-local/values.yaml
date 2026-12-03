@@ -128,7 +128,7 @@ openStreamDrainGraceSeconds: null
 # from the space-builder-node-api Service's endpoints concurrently. The API
 # reaches builders through that Service and does not retry a draining
 # StartBuild (start_template_build_with_retry,
-# crates/l40_api/api/src/controllers/template.rs), so without the delay a build
+# crates/l40_api/template/builds/src/lib.rs), so without the delay a build
 # submitted in that window fails. Workers are dialled by node IP, where a delay
 # changes nothing. A Kind value long enough for endpoint removal to propagate.
 builderPreStopSleepSeconds: 5

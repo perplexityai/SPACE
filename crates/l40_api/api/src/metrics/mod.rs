@@ -13,5 +13,9 @@ pub mod reconcile;
 pub mod runtime_upgrade;
 pub mod sandbox;
 pub mod sandbox_fork;
-pub mod template;
+/// The template build metrics moved to `pplx-space-template-builds`; this path
+/// keeps its old callers unchanged.
+pub mod template {
+    pub use pplx_space_template_builds::metrics::*;
+}
 pub mod warm_pool;

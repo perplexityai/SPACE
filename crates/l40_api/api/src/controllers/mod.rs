@@ -1,7 +1,15 @@
 pub use pplx_space_sbx_mgr_client::auto_lifecycle::policy as auto_lifecycle;
 pub mod sandbox;
 pub mod substrate;
-pub mod template;
+/// Template builds moved to `pplx-space-template-builds`; this path keeps its
+/// old callers unchanged.
+pub mod template {
+    pub use pplx_space_template_builds::*;
+
+    /// The controller over the substrate this process runs.
+    pub type TemplateController =
+        pplx_space_template_builds::TemplateController<super::substrate::Substrate>;
+}
 
 #[cfg(test)]
 mod test_fixtures;

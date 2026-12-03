@@ -540,6 +540,7 @@ pplx-space-postgres-pool = [
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
   "pplx-space-substrate-placement",
+  "pplx-space-template-builds",
 ]
 pplx-space-public-operation-store = ["pplx-space-api"]
 pplx-space-runtime-environment-catalog-store = [
@@ -641,12 +642,14 @@ pplx-space-template-release-store = [
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
   "pplx-space-substrate-placement",
+  "pplx-space-template-builds",
 ]
 pplx-space-template-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-template-builds",
 ]
 pplx-space-volmgr-store = ["pplx-space-volmgr"]
 

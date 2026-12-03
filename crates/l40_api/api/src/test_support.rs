@@ -86,38 +86,6 @@ pub(crate) async fn create_member(
     Ok(())
 }
 
-/// The Kubernetes Node UID [`register_k8s_builder`] registers `node_id` under.
-pub(crate) fn k8s_builder_uid(node_id: pplx_space_accounts::NodeId) -> String {
-    format!("{node_id}-uid")
-}
-
-/// Register `node_id` as a ready Kubernetes builder at `address`, as the
-/// node sync does: Node `builder-{node_id}`, UID [`k8s_builder_uid`].
-pub(crate) async fn register_k8s_builder(
-    pool: &PgPool,
-    node_id: pplx_space_accounts::NodeId,
-    address: &str,
-) -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    let mut tx = pool.begin().await?;
-    pplx_space_node_registration_store::register_k8s_node(
-        &mut *tx,
-        pplx_space_node_registration_store::K8sNodeRegistration {
-            node_id,
-            name: &format!("builder-{node_id}"),
-            uid: &k8s_builder_uid(node_id),
-            role: pplx_space_node_model::NodeRole::Builder,
-            address: Some(address),
-            state: "ready",
-            manage_state: true,
-            instance_id: None,
-        },
-        |_| {},
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Create a `native` API key `name` of `org_id` with no creator, as a key
 /// reads once the user who created it is deleted (`api_keys.created_by` is
 /// `ON DELETE SET NULL`).
