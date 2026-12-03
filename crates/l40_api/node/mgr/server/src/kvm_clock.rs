@@ -19,15 +19,22 @@ mod imp {
     /// guest wall clock lags by the suspension time; the monotonic clock is
     /// unaffected either way.
     pub fn host_supports_clock_realtime() -> bool {
-        if let Some(supported) = HOST_SUPPORT.get() {
+        probe_or_fallback(&HOST_SUPPORT, probe_host)
+    }
+
+    pub(super) fn probe_or_fallback(
+        cache: &OnceLock<bool>,
+        probe: impl FnOnce() -> Result<bool, kvm_ioctls::Error>,
+    ) -> bool {
+        if let Some(supported) = cache.get() {
             return *supported;
         }
-        match probe_host() {
+        match probe() {
             // Only a successful probe is cached: a transient error (for
             // example `/dev/kvm` momentarily unavailable) must not disable
             // `clock_realtime` for the node's whole lifetime.
             Ok(supported) => {
-                let _ = HOST_SUPPORT.set(supported);
+                let _ = cache.set(supported);
                 supported
             }
             Err(error) => {

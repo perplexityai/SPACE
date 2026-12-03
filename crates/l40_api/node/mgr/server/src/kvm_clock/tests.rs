@@ -1,9 +1,25 @@
-use super::host_supports_clock_realtime;
-
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn probe_is_cached_and_deterministic() {
-    let first = host_supports_clock_realtime();
-    assert_eq!(host_supports_clock_realtime(), first);
+fn failed_probe_is_retried_and_success_is_cached() {
+    use super::imp::probe_or_fallback;
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    let cache = OnceLock::new();
+    assert!(!probe_or_fallback(&cache, || {
+        Err(kvm_ioctls::Error::new(libc::EIO))
+    }));
+    assert!(cache.get().is_none());
+
+    assert!(probe_or_fallback(&cache, || Ok(true)));
+    assert_eq!(cache.get(), Some(&true));
+
+    let probes = Cell::new(0);
+    assert!(probe_or_fallback(&cache, || {
+        probes.set(probes.get() + 1);
+        Ok(false)
+    }));
+    assert_eq!(probes.get(), 0);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
