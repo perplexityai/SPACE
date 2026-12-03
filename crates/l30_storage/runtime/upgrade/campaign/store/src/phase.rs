@@ -9,11 +9,30 @@
 //! [`pplx_space_rollout_queue::pause_if_over_budget`] and
 //! [`pplx_space_rollout_queue::complete_if_drained`] on these tables.
 
+use std::future::Future;
+
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::{Drain, FailedItems, Leasing, PhaseStore};
 use pplx_space_sql_locator::sql;
 
 use crate::{CampaignId, CampaignPhase, ItemPhase, end_transaction};
+
+/// Evidence checked under the campaign row lock before writing `phase = 'completed'`.
+pub trait CompletionGate: Send {
+    type Error: From<DbError>;
+    fn allow_completion<'a, 'tx>(
+        &'a mut self,
+        tx: &'a mut Tx<'tx>,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+struct NoGate;
+impl CompletionGate for NoGate {
+    type Error = DbError;
+    async fn allow_completion(&mut self, _: &mut Tx<'_>) -> Result<bool, DbError> {
+        Ok(true)
+    }
+}
 
 /// Pause `campaign_id` if it's leasing (canary or rolling) and its failed
 /// items have reached its failure budget. `true` when this call paused it.
@@ -26,9 +45,12 @@ use crate::{CampaignId, CampaignPhase, ItemPhase, end_transaction};
 /// transaction on `db`.
 pub async fn pause_if_over_budget(db: &Db, campaign_id: CampaignId) -> Result<bool, DbError> {
     let mut tx = db.begin().await?;
+    let mut gate = NoGate;
     let mut reconciling = Reconciling {
         tx: &mut tx,
         campaign_id,
+        expected_generation: None,
+        gate: &mut gate,
     };
     let paused = pplx_space_rollout_queue::pause_if_over_budget(&mut reconciling).await;
     end_transaction(tx, paused).await
@@ -62,10 +84,31 @@ pub async fn pause_if_over_budget(db: &Db, campaign_id: CampaignId) -> Result<bo
 /// snapshot; `db.begin()` sets no isolation level of its own. Opens a
 /// transaction on `db`.
 pub async fn complete_if_drained(db: &Db, campaign_id: CampaignId) -> Result<bool, DbError> {
+    complete_if_drained_in(db, campaign_id, None, &mut NoGate).await
+}
+
+/// [`complete_if_drained`] gated by `expected_generation` and `gate` under the campaign row lock.
+pub async fn complete_if_drained_when<G: CompletionGate>(
+    db: &Db,
+    campaign_id: CampaignId,
+    expected_generation: u64,
+    gate: &mut G,
+) -> Result<bool, G::Error> {
+    complete_if_drained_in(db, campaign_id, Some(expected_generation), gate).await
+}
+
+async fn complete_if_drained_in<G: CompletionGate>(
+    db: &Db,
+    campaign_id: CampaignId,
+    expected_generation: Option<u64>,
+    gate: &mut G,
+) -> Result<bool, G::Error> {
     let mut tx = db.begin().await?;
     let mut reconciling = Reconciling {
         tx: &mut tx,
         campaign_id,
+        expected_generation,
+        gate,
     };
     let completed = pplx_space_rollout_queue::complete_if_drained(&mut reconciling).await;
     end_transaction(tx, completed).await
@@ -88,28 +131,30 @@ pub(crate) async fn count_failed(tx: &mut Tx<'_>, campaign_id: CampaignId) -> Re
 }
 
 /// [`pause_if_over_budget`]'s and [`complete_if_drained`]'s steps.
-struct Reconciling<'c, 't> {
+struct Reconciling<'c, 't, G = NoGate> {
     tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
+    expected_generation: Option<u64>,
+    gate: &'c mut G,
 }
 
-impl FailedItems for Reconciling<'_, '_> {
-    type Error = DbError;
+impl<G: CompletionGate + Send> FailedItems for Reconciling<'_, '_, G> {
+    type Error = G::Error;
 
-    async fn failed(&mut self) -> Result<u64, DbError> {
-        count_failed(&mut *self.tx, self.campaign_id).await
+    async fn failed(&mut self) -> Result<u64, G::Error> {
+        Ok(count_failed(&mut *self.tx, self.campaign_id).await?)
     }
 }
 
-impl PhaseStore for Reconciling<'_, '_> {
-    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, DbError> {
+impl<G: CompletionGate + Send> PhaseStore for Reconciling<'_, '_, G> {
+    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, G::Error> {
         let leasing: Vec<&str> = CampaignPhase::ALL
             .iter()
             .filter(|phase| phase.leases())
             .map(|phase| phase.as_str())
             .collect();
-        let locked = sqlx::query_as::<_, (i64, bool)>(sql!(
-            "SELECT failure_budget, phase = $3
+        let locked = sqlx::query_as::<_, (i64, bool, i64)>(sql!(
+            "SELECT failure_budget, phase = $3, generation
              FROM runtime_upgrade_campaigns
              WHERE id = $1
                AND phase = ANY($2)
@@ -119,15 +164,24 @@ impl PhaseStore for Reconciling<'_, '_> {
         .bind(&leasing)
         .bind(CampaignPhase::Canary.as_str())
         .fetch_optional((&mut *self.tx).into_sqlx())
-        .await?;
-        Ok(locked.map(|(failure_budget, canary)| Leasing {
+        .await
+        .map_err(DbError::from)?;
+        let Some((failure_budget, canary, generation)) = locked else {
+            return Ok(None);
+        };
+        if let Some(expected) = self.expected_generation
+            && u64::try_from(generation).ok() != Some(expected)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Leasing {
             canary,
             // The schema keeps it at least 1.
             failure_budget: u64::try_from(failure_budget).unwrap_or(0),
         }))
     }
 
-    async fn drain(&mut self) -> Result<Drain, DbError> {
+    async fn drain(&mut self) -> Result<Drain, G::Error> {
         let open: Vec<&str> = [ItemPhase::Pending, ItemPhase::InFlight]
             .iter()
             .map(|phase| phase.as_str())
@@ -155,7 +209,8 @@ impl PhaseStore for Reconciling<'_, '_> {
         .bind(ItemPhase::Failed.as_str())
         .bind(ItemPhase::Done.as_str())
         .fetch_one((&mut *self.tx).into_sqlx())
-        .await?;
+        .await
+        .map_err(DbError::from)?;
         Ok(Drain {
             open,
             // count(*) is never negative.
@@ -164,7 +219,7 @@ impl PhaseStore for Reconciling<'_, '_> {
         })
     }
 
-    async fn write_paused(&mut self) -> Result<(), DbError> {
+    async fn write_paused(&mut self) -> Result<(), G::Error> {
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_campaigns
              SET phase = $2,
@@ -174,12 +229,15 @@ impl PhaseStore for Reconciling<'_, '_> {
         .bind(self.campaign_id)
         .bind(CampaignPhase::Paused.as_str())
         .execute((&mut *self.tx).into_sqlx())
-        .await?;
+        .await
+        .map_err(DbError::from)?;
         Ok(())
     }
 
-    /// A drained campaign needs no further evidence to complete.
-    async fn write_completed(&mut self) -> Result<bool, DbError> {
+    async fn write_completed(&mut self) -> Result<bool, G::Error> {
+        if !self.gate.allow_completion(&mut *self.tx).await? {
+            return Ok(false);
+        }
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_campaigns
              SET phase = $2,
@@ -190,7 +248,8 @@ impl PhaseStore for Reconciling<'_, '_> {
         .bind(self.campaign_id)
         .bind(CampaignPhase::Completed.as_str())
         .execute((&mut *self.tx).into_sqlx())
-        .await?;
+        .await
+        .map_err(DbError::from)?;
         Ok(true)
     }
 }

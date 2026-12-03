@@ -35,19 +35,31 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
         return Ok(());
     };
     let sandboxes = insert_campaign(&db.pool, CampaignSeed::default()).await?;
+    let drop_seed = CampaignSeed {
+        kind: CampaignKind::SandboxMemoryDrops,
+        ..CampaignSeed::default()
+    };
+    let drops = insert_campaign(&db.pool, drop_seed).await?;
     let releases = insert_campaign(&db.pool, templates(CampaignSeed::default())).await?;
     let subjects = [Uuid::now_v7()];
+    let sdb = Db::from(db.pool.clone());
 
+    for c in [sandboxes, drops] {
+        assert_eq!(
+            insert_pending(
+                &sdb,
+                c,
+                SubjectKind::TemplateRelease,
+                &subjects,
+                MAX_ATTEMPTS
+            )
+            .await?,
+            0
+        );
+    }
     assert_eq!(
-        insert_pending(
-            &Db::from(db.pool.clone()),
-            sandboxes,
-            SubjectKind::TemplateRelease,
-            &subjects,
-            MAX_ATTEMPTS
-        )
-        .await?,
-        0
+        insert_pending(&sdb, drops, SubjectKind::Sandbox, &subjects, MAX_ATTEMPTS).await?,
+        1
     );
     assert_eq!(
         insert_pending(
@@ -142,6 +154,7 @@ async fn a_template_item_renews_finishes_and_redrives_under_its_own_kind() -> Te
         RedriveReport {
             requeued: 1,
             failed: 0,
+            done: 0,
         }
     );
     assert!(!finish_item(&db.pool, &leased[1], &ItemOutcome::Done).await?);

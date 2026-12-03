@@ -209,8 +209,12 @@ fn edge_to_check(
     counts: &ItemCounts,
 ) -> Option<(EnvironmentReference, EnvironmentReference)> {
     let campaign = &record.campaign;
-    (campaign.kind == CampaignKind::Sandboxes && counts.pending > 0 && !campaign.phase.finished())
-        .then_some((campaign.from, campaign.to))
+    (matches!(
+        campaign.kind,
+        CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops
+    ) && counts.pending > 0
+        && !campaign.phase.finished())
+    .then_some((campaign.from, campaign.to))
 }
 
 /// Read whether the catalog certifies each campaign's edge, in one query:
@@ -260,9 +264,11 @@ fn campaign_response(
     };
     let stranded = match (campaign.kind, edge_certified) {
         (CampaignKind::Templates, _) => None,
-        (CampaignKind::Sandboxes, Some(false)) => Some(counts.pending),
+        (CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops, Some(false)) => {
+            Some(counts.pending)
+        }
         // Certified, or nothing pending, or finished: nothing stranded.
-        (CampaignKind::Sandboxes, _) => Some(0),
+        (CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops, _) => Some(0),
     };
     CampaignResponse {
         id: campaign.id.0,
@@ -452,8 +458,8 @@ struct StartRequest {
     canary_size: u64,
     /// Items in flight at once across the cluster: the wave size.
     max_in_flight_per_cluster: u64,
-    /// Items in flight at once on any one node, for kinds whose subjects
-    /// have a node. Defaults to 1.
+    /// Items in flight at once on any one node, for kinds that pace per node
+    /// (`CampaignKind::paces_per_node`). Defaults to 1.
     #[serde(default = "one")]
     max_in_flight_per_node: u64,
     failure_budget: u64,

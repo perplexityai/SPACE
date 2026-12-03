@@ -2,9 +2,12 @@
 //! campaign's pacing, and recording outcomes under the lease. Every verb
 //! takes or reads the subject kind, so one set of verbs serves every
 //! campaign kind; only the lease's node pacing differs by kind
-//! ([`SubjectKind::has_node`]). Leasing and renewal run the steps of
+//! ([`CampaignKind::paces_per_node`]). Leasing and renewal run the steps of
 //! [`pplx_space_rollout_queue::claim`] and [`pplx_space_rollout_queue::renew`]
 //! on these tables.
+
+pub(crate) mod nodeless;
+pub(crate) mod receipts;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -13,9 +16,25 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
-pub use pplx_space_rollout_queue::RedriveReport;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
 use pplx_space_sql_locator::sql;
+
+use receipts::{
+    RUN_STARTED, STARTED_HOLD_PREFIX, UNSTARTED_PREFIX, partial_move_error, sanitized_outcome_str,
+    unstarted_release_error,
+};
+pub use receipts::{leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move};
+
+/// What re-driving lapsed leases did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RedriveReport {
+    /// Items returned to `pending` for another lease.
+    pub requeued: u64,
+    /// Items that had used up their attempts, now `failed`.
+    pub failed: u64,
+    /// Final-attempt `sandbox_memory_drops` items settled to `done` from a drop receipt.
+    pub done: u64,
+}
 
 use crate::{
     CampaignId, CampaignKind, CampaignPhase, ItemError, ItemPhase, SubjectKind, end_transaction,
@@ -151,9 +170,9 @@ pub struct LeasedItem {
     pub lease_token: uuid::Uuid,
     /// Leases taken on this item so far, this one included.
     pub attempts: u64,
-    /// For a kind whose subjects have a node, the node that last published
-    /// the subject, if it still has a published state. Always `None` for
-    /// other kinds.
+    /// For a kind where [`CampaignKind::paces_per_node`] holds, the node that
+    /// last published the subject, if it still has a published state. Always
+    /// `None` for other kinds.
     pub node_id: Option<NodeId>,
 }
 
@@ -166,25 +185,25 @@ pub struct LeasedItem {
 ///   canary then waits for an operator to resume the campaign;
 /// * at most `max_in_flight_per_cluster` items in flight in all, counting
 ///   those already leased;
-/// * for a kind whose subjects have a node ([`SubjectKind::has_node`]), at
-///   most `max_in_flight_per_node` in flight on any node, by the node that
-///   last published each sandbox, and only on a node that's reachable and
-///   whose status is evidence of its environments
+/// * for a kind where [`CampaignKind::paces_per_node`] holds, at most
+///   `max_in_flight_per_node` in flight on any node, by the node that last
+///   published each sandbox, and only on a node that's reachable and whose
+///   status is evidence of its environments
 ///   ([`pplx_space_node_status_store::environment_evidence`]). An item on
 ///   any other node stays pending, holding the campaign open, until its node
 ///   qualifies again. An item with no published node counts toward the
 ///   cluster cap only and is leased: the driver finds it on neither end of
 ///   the campaign and skips it, where pending it would hold the campaign open
-///   for good. Items of other kinds have no node and are paced by the cluster
-///   cap only.
+///   for good. Items of other kinds are paced by the cluster cap only.
 ///
 /// * never a subject another campaign holds in flight under a live lease
 ///   (an aborted campaign's, while its worker may still be on it); the item
 ///   stays pending until that lease lapses.
 ///
 /// Only the first `scan_limit` pending items in subject order are
-/// considered, so items on a saturated node can hold back items behind them
-/// until the node drains.
+/// considered (nodeless `canary` campaigns prioritize a started pending item
+/// first), so items on a saturated node can hold back items behind them until
+/// the node drains.
 ///
 /// Each lease runs from the moment it's written (`clock_timestamp()`), not
 /// from the transaction's start, so time spent waiting for the locks below
@@ -203,14 +222,72 @@ pub async fn lease_items(
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
+    let (leased, _) = lease_in(db, campaign_id, None, None, lease, scan_limit).await?;
+    Ok(leased)
+}
+
+/// [`lease_items`] rotating through `campaign_id`'s pending `subject_id` ring after `*after`.
+pub async fn lease_items_after(
+    db: &Db,
+    id: CampaignId,
+    after: &mut Option<uuid::Uuid>,
+    lease: Duration,
+    lim: u32,
+) -> Result<Vec<LeasedItem>, LeaseError> {
+    let cur = (*after).unwrap_or_else(uuid::Uuid::nil);
+    let (leased, next) = lease_in(db, id, None, Some(cur), lease, lim).await?;
+    if let Some(next) = next {
+        *after = Some(next);
+    }
+    Ok(leased)
+}
+
+/// Lease only `subject_ids` (in slice order) from `campaign_id`'s `pending` items.
+pub async fn lease_selected_items(
+    db: &Db,
+    id: CampaignId,
+    subject_ids: &[uuid::Uuid],
+    lease: Duration,
+    lim: u32,
+) -> Result<Vec<LeasedItem>, LeaseError> {
+    if subject_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(lease_in(db, id, Some(subject_ids), None, lease, lim)
+        .await?
+        .0)
+}
+
+async fn lease_in(
+    db: &Db,
+    campaign_id: CampaignId,
+    only_subjects: Option<&[uuid::Uuid]>,
+    after: Option<uuid::Uuid>,
+    lease: Duration,
+    scan_limit: u32,
+) -> Result<(Vec<LeasedItem>, Option<uuid::Uuid>), LeaseError> {
     let mut tx = db.begin().await?;
-    let mut claiming = Claiming {
+    let mut c = Claiming {
         tx: &mut tx,
         campaign_id,
+        only_subjects,
+        after,
         on_node: HashMap::new(),
+        failure_budget: 0,
+        last_scanned: None,
+        skipped_on_saturated_node: false,
+        cursor_before_saturated_skip: None,
     };
-    let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
-    end_transaction(tx, leased).await
+    let res = pplx_space_rollout_queue::claim(&mut c, lease, scan_limit).await;
+    let next = if c.skipped_on_saturated_node {
+        c.cursor_before_saturated_skip
+    } else {
+        res.as_ref()
+            .ok()
+            .and_then(|l| l.last().map(|i| i.subject_id))
+            .or(c.last_scanned)
+    };
+    Ok((end_transaction(tx, res).await?, next))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,30 +300,43 @@ pub enum LeaseError {
 
 /// [`lease_items`]'s steps. The shared claim paces by the cluster cap; the
 /// per-node cap is this store's, applied in [`ClaimStore::claim`].
-struct Claiming<'c, 't> {
+struct Claiming<'c, 't, 's> {
     tx: &'c mut Tx<'t>,
     campaign_id: CampaignId,
+    only_subjects: Option<&'s [uuid::Uuid]>,
+    after: Option<uuid::Uuid>,
     /// Items in flight by the node that last published each sandbox,
     /// counting those this lease takes.
     on_node: HashMap<NodeId, u64>,
+    failure_budget: u64,
+    last_scanned: Option<uuid::Uuid>,
+    skipped_on_saturated_node: bool,
+    cursor_before_saturated_skip: Option<uuid::Uuid>,
 }
 
 /// What [`lease_items`] read of the campaign under its lock that it needs
 /// after.
-struct LeaseHeader {
-    subject_kind: SubjectKind,
-    per_node: u64,
+pub(super) struct LeaseHeader {
+    pub(super) kind: CampaignKind,
+    pub(super) subject_kind: SubjectKind,
+    pub(super) canary: bool,
+    pub(super) per_node: u64,
+    pub(super) effective_per_cluster: i64,
 }
 
-impl FailedItems for Claiming<'_, '_> {
+impl FailedItems for Claiming<'_, '_, '_> {
     type Error = LeaseError;
 
     async fn failed(&mut self) -> Result<u64, LeaseError> {
-        Ok(crate::phase::count_failed(self.tx, self.campaign_id).await?)
+        let failed = crate::phase::count_failed(self.tx, self.campaign_id).await?;
+        if failed >= self.failure_budget {
+            self.last_scanned = None;
+        }
+        Ok(failed)
     }
 }
 
-impl ClaimStore for Claiming<'_, '_> {
+impl ClaimStore for Claiming<'_, '_, '_> {
     type Header = LeaseHeader;
     type Subject = uuid::Uuid;
     /// The node that last published the subject, if it has one.
@@ -277,16 +367,23 @@ impl ClaimStore for Claiming<'_, '_> {
         else {
             return Ok(None);
         };
-        let subject_kind = kind.parse::<CampaignKind>()?.subject_kind();
+        let parsed_kind = kind.parse::<CampaignKind>()?;
+        let subject_kind = parsed_kind.subject_kind();
+        let effective_per_cluster = if canary { 1 } else { per_cluster.max(0) };
+        let failure_budget = u64::try_from(failure_budget).unwrap_or(0);
+        self.failure_budget = failure_budget;
         Ok(Some((
             LeaseHeader {
+                kind: parsed_kind,
                 subject_kind,
+                canary,
                 per_node: u64::try_from(per_node).unwrap_or(0),
+                effective_per_cluster,
             },
             Pacing {
                 canary,
                 per_header: u64::try_from(per_cluster).unwrap_or(0),
-                failure_budget: u64::try_from(failure_budget).unwrap_or(0),
+                failure_budget,
             },
         )))
     }
@@ -323,11 +420,11 @@ impl ClaimStore for Claiming<'_, '_> {
         header: &LeaseHeader,
         scan_limit: u32,
     ) -> Result<Candidates<uuid::Uuid, Option<NodeId>>, LeaseError> {
-        let subject_kind = header.subject_kind;
-        let (in_flight, pending) = if subject_kind.has_node() {
-            node_bound_candidates(self.tx, self.campaign_id, subject_kind, scan_limit).await?
+        let (id, sel, cur) = (self.campaign_id, self.only_subjects, self.after);
+        let ((in_flight, pending), last_scanned) = if header.kind.paces_per_node() {
+            node_bound_candidates(self.tx, id, header.subject_kind, sel, cur, scan_limit).await?
         } else {
-            nodeless_candidates(self.tx, self.campaign_id, subject_kind, scan_limit).await?
+            nodeless::nodeless_candidates(self.tx, id, header, sel, cur, scan_limit).await?
         };
         let mut in_cluster = 0_u64;
         for (node_id, count) in in_flight {
@@ -337,6 +434,9 @@ impl ClaimStore for Claiming<'_, '_> {
             if let Some(node_id) = node_id {
                 *self.on_node.entry(node_id).or_default() += count;
             }
+        }
+        if in_cluster < u64::try_from(header.effective_per_cluster).unwrap_or(0) {
+            self.last_scanned = last_scanned;
         }
         Ok(Candidates {
             in_flight: in_cluster,
@@ -353,11 +453,12 @@ impl ClaimStore for Claiming<'_, '_> {
         lease: Duration,
     ) -> Result<Option<LeasedItem>, LeaseError> {
         let node_id = *node_id;
-        // Only a sandbox published on a node has one; it counts against
-        // the cluster cap alone otherwise.
+        // Only a sandbox published on a node in a node-paced campaign has one;
+        // it counts against the cluster cap alone otherwise.
         if let Some(node_id) = node_id
             && self.on_node.get(&node_id).copied().unwrap_or(0) >= header.per_node
         {
+            self.skipped_on_saturated_node = true;
             return Ok(None);
         }
         let attempts = sqlx::query_scalar::<_, i64>(sql!(
@@ -385,6 +486,9 @@ impl ClaimStore for Claiming<'_, '_> {
         let Some(attempts) = attempts else {
             return Ok(None);
         };
+        if !self.skipped_on_saturated_node {
+            self.cursor_before_saturated_skip = Some(subject_id);
+        }
         if let Some(node_id) = node_id {
             *self.on_node.entry(node_id).or_default() += 1;
         }
@@ -437,7 +541,7 @@ async fn held_by_other_campaigns(
 
 /// Who takes the lease handoff lock, which decides its mode.
 #[derive(Clone, Copy)]
-enum Handoff {
+pub(super) enum Handoff {
     /// A lease: exclusive, so leases of one kind serialize with each other
     /// and with renewals.
     Lease,
@@ -453,11 +557,14 @@ enum Handoff {
 /// shared, so a lease reads another campaign's lease either before a
 /// renewal or after the renewal commits, never a renewal that's written but
 /// not yet committed.
-async fn lock_lease_handoff(
-    tx: &mut Tx<'_>,
+pub(super) async fn lock_lease_handoff<C>(
+    tx: &mut C,
     subject_kind: SubjectKind,
     handoff: Handoff,
-) -> Result<(), DbError> {
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let statement = match handoff {
         Handoff::Lease => sql!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"),
         Handoff::Renewal => {
@@ -473,19 +580,21 @@ async fn lock_lease_handoff(
 
 /// In-flight counts by node, and the pending items to consider with their
 /// nodes.
-type NodeCandidates = (
+pub(super) type NodeCandidates = (
     Vec<(Option<NodeId>, i64)>,
     Vec<(uuid::Uuid, Option<NodeId>)>,
 );
 
-/// For sandbox items: in flight by the node that last published each
-/// sandbox, and pending items whose node qualifies or that have none.
+/// For node-paced sandbox items: in flight by the node that last published
+/// each sandbox, and pending items whose node qualifies or that have none.
 async fn node_bound_candidates(
     tx: &mut Tx<'_>,
     campaign_id: CampaignId,
     subject_kind: SubjectKind,
+    only_subjects: Option<&[uuid::Uuid]>,
+    after: Option<uuid::Uuid>,
     scan_limit: u32,
-) -> Result<NodeCandidates, DbError> {
+) -> Result<(NodeCandidates, Option<uuid::Uuid>), DbError> {
     debug_assert_eq!(subject_kind, SubjectKind::Sandbox);
     // One statement, so one snapshot: the in-flight counts and the pending
     // items see each sandbox on the same node. Read in two, a sandbox
@@ -526,16 +635,48 @@ async fn node_bound_candidates(
             pplx_space_node_status_store::environment_evidence("nss")
         ))
     });
-    let rows = sqlx::query_as::<_, (Option<NodeId>, Option<i64>, Option<uuid::Uuid>)>(
-        sqlx::AssertSqlSafe(CANDIDATES.as_str()),
-    )
-    .bind(campaign_id)
-    .bind(subject_kind.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .bind(i64::from(scan_limit))
-    .bind(ItemPhase::InFlight.as_str())
-    .fetch_all(tx.into_sqlx())
-    .await?;
+    static CANDIDATES_AFTER: LazyLock<String> = LazyLock::new(|| {
+        let ev = pplx_space_node_status_store::environment_evidence("nss");
+        sql!(format!(
+            "WITH in_flight AS (SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
+                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
+             pending AS (SELECT w.subject_id, w.node_id FROM (
+                 (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id > $6 AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
+                 UNION ALL
+                 (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id <= $6 AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
+             ) w LIMIT $4)
+             SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending"
+        ))
+    });
+    static CANDIDATES_SELECTED: LazyLock<String> = LazyLock::new(|| {
+        let ev = pplx_space_node_status_store::environment_evidence("nss");
+        sql!(format!(
+            "WITH in_flight AS (SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
+                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
+             pending AS (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id = ANY($6) AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY array_position($6, i.subject_id), i.subject_id LIMIT $4)
+             SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending"
+        ))
+    });
+
+    type Row = (Option<NodeId>, Option<i64>, Option<uuid::Uuid>);
+    let base = |q: &'static str| {
+        sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(q))
+            .bind(campaign_id)
+            .bind(subject_kind.as_str())
+            .bind(ItemPhase::Pending.as_str())
+            .bind(i64::from(scan_limit))
+            .bind(ItemPhase::InFlight.as_str())
+    };
+    let q = match (only_subjects, after) {
+        (Some(sel), _) => base(&CANDIDATES_SELECTED).bind(sel),
+        (None, Some(cur)) => base(&CANDIDATES_AFTER).bind(cur),
+        (None, None) => base(&CANDIDATES),
+    };
+    let rows = q.fetch_all(tx.into_sqlx()).await?;
+
     let mut in_flight = Vec::new();
     let mut pending = Vec::new();
     for (node_id, items, subject_id) in rows {
@@ -546,45 +687,20 @@ async fn node_bound_candidates(
         }
     }
     // UNION ALL doesn't promise the branch's order.
-    pending.sort_unstable_by_key(|(subject_id, _)| *subject_id);
-    Ok((in_flight, pending))
-}
-
-/// For items with no node: the in-flight count and the first pending items.
-async fn nodeless_candidates(
-    tx: &mut Tx<'_>,
-    campaign_id: CampaignId,
-    subject_kind: SubjectKind,
-    scan_limit: u32,
-) -> Result<NodeCandidates, DbError> {
-    // One statement, so one snapshot: an item that leaves flight in between
-    // would otherwise count both in flight and pending.
-    let (in_flight, pending) = sqlx::query_as::<_, (i64, Vec<uuid::Uuid>)>(sql!(
-        "SELECT
-             (SELECT count(*)
-              FROM runtime_upgrade_items
-              WHERE campaign_id = $1
-                AND subject_kind = $2
-                AND phase = $5),
-             ARRAY(SELECT subject_id
-                   FROM runtime_upgrade_items
-                   WHERE campaign_id = $1
-                     AND subject_kind = $2
-                     AND phase = $3
-                   ORDER BY subject_id
-                   LIMIT $4)"
-    ))
-    .bind(campaign_id)
-    .bind(subject_kind.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .bind(i64::from(scan_limit))
-    .bind(ItemPhase::InFlight.as_str())
-    .fetch_one(tx.into_sqlx())
-    .await?;
-    Ok((
-        vec![(None, in_flight)],
-        pending.into_iter().map(|id| (id, None)).collect(),
-    ))
+    if let Some(sel) = only_subjects {
+        let mut pos = HashMap::with_capacity(sel.len());
+        for (i, &id) in sel.iter().enumerate().rev() {
+            pos.insert(id, i);
+        }
+        pending.sort_unstable_by_key(|(id, _)| (pos.get(id).copied().unwrap_or(usize::MAX), *id));
+    } else if let Some(cur) = after {
+        pending.sort_unstable_by_key(|(id, _)| (*id <= cur, *id));
+        pending.truncate(scan_limit as usize);
+    } else {
+        pending.sort_unstable_by_key(|(id, _)| *id);
+    }
+    let last_scanned = pending.last().map(|(subject_id, _)| *subject_id);
+    Ok(((in_flight, pending), last_scanned))
 }
 
 /// Extend `item`'s lease to `lease` from now (clamped as for
@@ -724,39 +840,60 @@ impl ItemOutcome {
         }
     }
 
-    fn error(&self) -> Option<&str> {
+    const fn fallback_error(&self) -> Option<&'static str> {
         match self {
             Self::Done => None,
-            Self::Skipped(error)
-            | Self::Failed(error)
-            | Self::Retry(error)
-            | Self::Release(error) => error.as_deref(),
+            Self::Skipped(_) => Some("skipped"),
+            Self::Failed(_) => Some("failed"),
+            Self::Retry(_) => Some("retry"),
+            Self::Release(_) => Some("released"),
+        }
+    }
+
+    /// The error text to store, if any, stripped of internal receipt markers.
+    fn error(&self) -> Option<&str> {
+        let fb = self.fallback_error()?;
+        match self {
+            Self::Done => None,
+            Self::Skipped(e) | Self::Failed(e) | Self::Retry(e) | Self::Release(e) => {
+                e.as_deref().map(|raw| sanitized_outcome_str(raw, fb))
+            }
         }
     }
 }
 
-/// Record `outcome` for `item` and release its lease. `false` when the lease
-/// is no longer the caller's, in which case nothing is recorded. An expired
-/// lease that hasn't been re-driven still records: nobody else holds the
-/// item, and refusing the outcome of finished work would only make a later
-/// lease redo it.
-pub async fn finish_item(
+/// Record `outcome` for `item` and release its lease, returning the stored
+/// [`ItemPhase`] (`Some(ItemPhase::Done)` when a committed
+/// `sandbox_memory_drops` receipt promotes `Skipped`/`Failed`), or `None` when
+/// the lease is no longer the caller's.
+pub async fn finish_item_phase(
     executor: impl Executor<'_>,
     item: &LeasedItem,
     outcome: &ItemOutcome,
-) -> Result<bool, DbError> {
-    let finished = sqlx::query(sql!(
+) -> Result<Option<ItemPhase>, DbError> {
+    let pm = partial_move_error(outcome);
+    let ur = unstarted_release_error(outcome);
+    let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
+    let stored = sqlx::query_scalar::<_, String>(sql!(
         "UPDATE runtime_upgrade_items
-         SET phase = $5,
-             last_error = $6,
-             attempts = GREATEST(attempts - $8, 0),
-             lease_token = NULL,
-             lease_expires_at = NULL
-         WHERE campaign_id = $1
-           AND subject_kind = $2
-           AND subject_id = $3
-           AND phase = $7
-           AND lease_token = $4"
+         SET phase = CASE WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
+                           AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
+                          THEN $15 ELSE $5 END,
+             last_error = CASE
+                 WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
+                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
+                 WHEN $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
+                 WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN $13
+                 WHEN $8 > 0 AND $6 IS NULL AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12) THEN last_error
+                 WHEN last_error IS NOT NULL AND starts_with(last_error, $12) THEN COALESCE($6, $17)
+                 WHEN $18 AND $6 IS NULL AND EXISTS (
+                     SELECT 1 FROM runtime_upgrade_campaigns c
+                     WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
+                         SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))) THEN $17
+                 ELSE $6 END,
+             attempts = GREATEST(attempts - $8, 0), lease_token = NULL, lease_expires_at = NULL
+         WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 AND phase = $7 AND lease_token = $4
+         RETURNING phase"
     ))
     .bind(item.campaign_id)
     .bind(item.subject_kind.as_str())
@@ -766,30 +903,53 @@ pub async fn finish_item(
     .bind(outcome.error())
     .bind(ItemPhase::InFlight.as_str())
     .bind(outcome.refunded_attempts())
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected();
-    Ok(finished == 1)
+    .bind(RUN_STARTED)
+    .bind(STARTED_HOLD_PREFIX)
+    .bind(pm.as_ref().and_then(ItemError::as_deref))
+    .bind(UNSTARTED_PREFIX)
+    .bind(ur.as_ref().and_then(ItemError::as_deref))
+    .bind(CampaignKind::SandboxMemoryDrops.as_str())
+    .bind(ItemPhase::Done.as_str())
+    .bind(sf)
+    .bind(outcome.fallback_error())
+    .bind(matches!(outcome, ItemOutcome::Retry(_)))
+    .bind(CampaignPhase::Canary.as_str())
+    .bind(CampaignPhase::Paused.as_str())
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))
+}
+
+/// Record `outcome` for `item` and release its lease (`false` if lost); see [`finish_item_phase`].
+pub async fn finish_item(
+    executor: impl Executor<'_>,
+    item: &LeasedItem,
+    outcome: &ItemOutcome,
+) -> Result<bool, DbError> {
+    Ok(finish_item_phase(executor, item, outcome).await?.is_some())
 }
 
 /// Re-drive `campaign_id`'s items stuck `in_flight` past their lease: back to
-/// pending, or to failed once they've been leased `max_attempts` times. The
-/// upgrade is idempotent, so a later lease redoes it safely, and the lapsed
-/// worker can no longer record an outcome.
+/// pending, to `done` when a final-attempt `sandbox_memory_drops` item already
+/// committed its drop receipt, or to failed after `max_attempts` leases.
 pub async fn redrive_expired(
     executor: impl Executor<'_>,
     campaign_id: CampaignId,
     max_attempts: u64,
 ) -> Result<RedriveReport, DbError> {
+    let pme = ItemError::new(format!("{STARTED_HOLD_PREFIX}{LEASE_EXPIRED}"));
     let phases = sqlx::query_scalar::<_, String>(sql!(
         "UPDATE runtime_upgrade_items
-         SET phase = CASE WHEN attempts >= $2 THEN $3 ELSE $4 END,
-             last_error = $5,
-             lease_token = NULL,
-             lease_expires_at = NULL
-         WHERE campaign_id = $1
-           AND phase = $6
-           AND lease_expires_at <= clock_timestamp()
+         SET phase = CASE
+                 WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
+                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN $11
+                 WHEN attempts >= $2 THEN $3 ELSE $4 END,
+             last_error = CASE
+                 WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
+                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN NULL
+                 WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
+             lease_token = NULL, lease_expires_at = NULL
+         WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
          RETURNING phase"
     ))
     .bind(campaign_id)
@@ -798,15 +958,18 @@ pub async fn redrive_expired(
     .bind(ItemPhase::Pending.as_str())
     .bind(LEASE_EXPIRED)
     .bind(ItemPhase::InFlight.as_str())
+    .bind(RUN_STARTED)
+    .bind(STARTED_HOLD_PREFIX)
+    .bind(pme.as_deref())
+    .bind(CampaignKind::SandboxMemoryDrops.as_str())
+    .bind(ItemPhase::Done.as_str())
     .fetch_all(executor.into_sqlx())
     .await?;
-    let failed = phases
-        .iter()
-        .filter(|phase| phase.as_str() == ItemPhase::Failed.as_str())
-        .count() as u64;
+    let count = |p: ItemPhase| phases.iter().filter(|s| s.as_str() == p.as_str()).count() as u64;
     Ok(RedriveReport {
-        requeued: phases.len() as u64 - failed,
-        failed,
+        requeued: count(ItemPhase::Pending),
+        failed: count(ItemPhase::Failed),
+        done: count(ItemPhase::Done),
     })
 }
 
@@ -817,10 +980,11 @@ pub async fn redrive_expired(
 /// other campaign leases the subject while that worker may still be on it
 /// ([`lease_items`]); this tidies up after. Returns how many it released.
 pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u64, DbError> {
+    let partial_move_expired = ItemError::new(format!("{STARTED_HOLD_PREFIX}{LEASE_EXPIRED}"));
     Ok(sqlx::query(sql!(
         "UPDATE runtime_upgrade_items
          SET phase = $2,
-             last_error = $3,
+             last_error = CASE WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
              lease_token = NULL,
              lease_expires_at = NULL
          WHERE phase = $1
@@ -834,6 +998,9 @@ pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u
     .bind(ItemPhase::Pending.as_str())
     .bind(LEASE_EXPIRED)
     .bind(CampaignPhase::Aborted.as_str())
+    .bind(RUN_STARTED)
+    .bind(STARTED_HOLD_PREFIX)
+    .bind(partial_move_expired.as_deref())
     .execute(executor.into_sqlx())
     .await?
     .rows_affected())

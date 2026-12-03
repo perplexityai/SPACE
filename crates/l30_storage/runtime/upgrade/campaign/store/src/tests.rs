@@ -19,6 +19,7 @@ use super::test_support::{CampaignSeed, insert_campaign, insert_campaign_with_ki
 use super::*;
 
 mod kinds;
+mod memory_drops;
 mod operator;
 mod sandboxes;
 mod stored_items;
@@ -1283,7 +1284,8 @@ async fn a_lease_that_lapses_inside_a_callers_transaction_counts_as_lapsed() -> 
         redrive_expired(&mut *caller, stuck, MAX_ATTEMPTS).await?,
         RedriveReport {
             requeued: 1,
-            failed: 0
+            failed: 0,
+            done: 0,
         },
         "the lapsed lease wasn't redriven"
     );
@@ -1589,7 +1591,8 @@ async fn lapsed_leases_are_redriven_until_their_attempts_run_out() -> TestResult
         redrive_expired(&db.pool, campaign, 2).await?,
         RedriveReport {
             requeued: 2,
-            failed: 0
+            failed: 0,
+            done: 0,
         }
     );
     // The lapsed worker can't record an outcome over the re-drive.
@@ -1604,7 +1607,8 @@ async fn lapsed_leases_are_redriven_until_their_attempts_run_out() -> TestResult
         redrive_expired(&db.pool, campaign, 2).await?,
         RedriveReport {
             requeued: 0,
-            failed: 1
+            failed: 1,
+            done: 0,
         }
     );
     let last_error = sqlx::query_scalar::<_, Option<String>>(sql!(
@@ -2150,7 +2154,15 @@ fn a_campaign_with_impossible_pacing_or_reason_is_refused_before_the_database() 
                 ..new_campaign(10, CampaignKind::Templates)
             },
             "include_running on a template campaign",
-            "include_running applies only to sandbox campaigns",
+            "include_running applies only to sandboxes campaigns",
+        ),
+        (
+            NewCampaign {
+                include_running: true,
+                ..new_campaign(10, CampaignKind::SandboxMemoryDrops)
+            },
+            "include_running on a sandbox_memory_drops campaign",
+            "include_running applies only to sandboxes campaigns",
         ),
         (
             NewCampaign {
