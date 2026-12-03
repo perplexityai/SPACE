@@ -55,6 +55,7 @@ from space_smoke.capabilities import (
     NodeSnapshot,
     NodeCtlFacetRun,
     NodeCtlIdentity,
+    NodeHolds,
     NodeTemplatePresence,
     OccupiedNetworkSlot,
     PendingBackupRow,
@@ -156,6 +157,11 @@ from space_smoke.reconcile_queue_gc import (
     GC_ENV_KEYS as RECONCILE_QUEUE_GC_ENV_KEYS,
     validate_marker,
     validate_node_name,
+)
+from space_smoke.orphaned_sandbox_lost import (
+    RECONCILER_ENV_KEYS,
+    validate_reconciler_keys,
+    validate_reconciler_overrides,
 )
 from space_smoke.orphaned_restore_pod_gc import (
     GC_ENV_KEYS,
@@ -1263,6 +1269,37 @@ SELECT count(*)
  WHERE table_schema = current_schema()
    AND table_name = 'sandboxes'
    AND column_name = 'activating_client_id';
+"""
+# The three references the node terminate check reads, as
+# `node_unreferenced` (crates/l30_storage/sandbox/residency) spells them,
+# for one sandbox and one node.
+SANDBOX_NODE_HOLDS_SQL = """
+SELECT EXISTS (SELECT 1 FROM sandboxes s
+                WHERE s.id = '{sandbox_id}'::uuid AND s.active_node_id = '{node_id}'::uuid
+                  AND s.lifecycle NOT IN ('failed', 'deleted'))
+    || '|' || EXISTS (SELECT 1 FROM sandboxes s
+                WHERE s.id = '{sandbox_id}'::uuid AND s.target_node_id = '{node_id}'::uuid
+                  AND s.lifecycle NOT IN ('failed', 'deleted'))
+    || '|' || EXISTS (SELECT 1 FROM sandbox_k8s_executions e
+                WHERE e.sandbox_id = '{sandbox_id}'::uuid AND e.active
+                  AND e.k8s_node_name = '{node_name}');
+"""
+SANDBOX_OBSERVED_BY_SQL = """
+SELECT 'row:' || node_id FROM sandbox_observed_states WHERE sandbox_id = '{sandbox_id}'::uuid;
+"""
+# The clocks the lost outcome's idle test reads (`lost_idle_sql` in
+# crates/l30_storage/sandbox/store/src/orphan.rs); an unset one counts as
+# idle.
+SANDBOX_IDLE_AGE_SQL = """
+SELECT 'age:' || EXTRACT(EPOCH FROM NOW() - GREATEST(
+           s.lifecycle_changed_at,
+           COALESCE(s.last_command_at, '-infinity'),
+           COALESCE(s.last_access_at, '-infinity'),
+           COALESCE(s.last_used_at, '-infinity'),
+           COALESCE(e.updated_at, '-infinity')))::text
+  FROM sandboxes s
+  LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+ WHERE s.id = '{sandbox_id}'::uuid;
 """
 SANDBOX_LIFECYCLE_SQL = """
 SELECT 'row:' || lifecycle
@@ -8421,6 +8458,87 @@ class KindHarness:
         started_at = time.monotonic()
         _require_ok(self.kubectl("delete", "pod", pod_name, "--wait=false", timeout=15), f"send SIGTERM to cluster-controller pod {pod_name}")
         return started_at
+
+    # --- orphaned-sandbox reconciler -----------------------------------------
+    #
+    # The key/value lists live in `space_smoke.orphaned_sandbox_lost`; the
+    # reads are named, read-only queries.
+
+    def orphaned_sandbox_reconciler_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), RECONCILER_ENV_KEYS)
+
+    def set_orphaned_sandbox_reconciler_env(self, overrides: Mapping[str, str]) -> None:
+        validate_reconciler_overrides(overrides)
+        self._set_controller_env(overrides, "an orphaned-sandbox reconciler controller deployment write")
+
+    def restore_orphaned_sandbox_reconciler_env(self, standing: Mapping[str, str | None]) -> None:
+        # The captured literals go back verbatim, as for the GC's.
+        validate_reconciler_keys(standing)
+        self._set_controller_env(standing, "an orphaned-sandbox reconciler controller deployment write")
+
+    def sandbox_observed_by(self, sandbox_id: str) -> str | None:
+        value = self._psql(
+            SANDBOX_OBSERVED_BY_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read which node reports the sandbox",
+        ).strip()
+        return value.removeprefix("row:") if value.startswith("row:") else None
+
+    def sandbox_idle_age_seconds(self, sandbox_id: str) -> float:
+        value = self._psql(
+            SANDBOX_IDLE_AGE_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's idle age",
+        ).strip()
+        if not value.startswith("age:"):
+            raise RuntimeError(f"sandbox {sandbox_id} has no sandboxes row")
+        return float(value.removeprefix("age:"))
+
+    def sandbox_node_holds(self, sandbox_id: str, node_id: str, k8s_node_name: str) -> NodeHolds:
+        out = self._psql(
+            SANDBOX_NODE_HOLDS_SQL.format(
+                sandbox_id=_sql_uuid(sandbox_id),
+                node_id=_sql_uuid(node_id),
+                node_name=validate_node_name(k8s_node_name),
+            ),
+            action="read the node's terminate-check references to the sandbox",
+        ).strip()
+        fields = out.split("|")
+        if len(fields) != 3 or any(field not in ("true", "false") for field in fields):
+            raise RuntimeError(f"unexpected node-holds read: {out!r}")
+        active, target, execution = (field == "true" for field in fields)
+        return NodeHolds(active=active, target=target, execution=execution)
+
+    def controller_sandbox_events(
+        self, sandbox_id: str, event_type: str, *, since_time: str
+    ) -> list[dict[str, Any]]:
+        canonical = _sql_uuid(sandbox_id)
+        listing = self.kubectl(
+            "get", "pods", "-l", KIND_CONTROLLER_SELECTOR, "-o", "json", timeout=15
+        )
+        _require_ok(listing, "list cluster-controller pods")
+        events: list[dict[str, Any]] = []
+        for pod in json.loads(listing.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            if (pod.get("status") or {}).get("phase") != "Running":
+                continue
+            name = _kube_pod_name(str(metadata.get("name", "")))
+            logs = self.kubectl(
+                "logs", name, "-c", CONTROLLER_CONTAINER, "--since-time", since_time, timeout=60
+            )
+            _require_ok(logs, f"read cluster-controller logs on {name}")
+            for line in logs.stdout.splitlines():
+                if canonical not in line or f'"{event_type}"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(event, dict)
+                    and event.get("event_type") == event_type
+                    and event.get("sandbox_id") == canonical
+                ):
+                    events.append(event)
+        return events
 
     # --- controller env for the drain ---------------------------------------
     #

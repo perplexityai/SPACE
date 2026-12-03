@@ -1213,6 +1213,96 @@ class OrphanedRestorePodGcControl(Protocol):
 
 
 @dataclass(frozen=True)
+class NodeHolds:
+    """Which of the three references the node terminate check reads
+    (`node_unreferenced` in crates/l30_storage/sandbox/residency) name a node
+    for one sandbox: its `active_node_id` or `target_node_id` outside `failed`
+    and `deleted`, and an active execution on the node's Kubernetes name."""
+
+    active: bool
+    target: bool
+    execution: bool
+
+
+class OrphanedSandboxLostControl(Protocol):
+    """Kind-only operations for the orphaned-sandbox reconciler's lost outcome.
+
+    The reconciler runs dry-run on kind and reads its config once at startup,
+    so the scenario overrides the cluster-controller Deployment's reconciler
+    env (closed key list, closed value vocabulary) under the
+    controller-mutation Lease the retention scenarios share, and puts the
+    captured standing values back. The orphan comes from replacing the
+    sandbox's worker under the same name by a machine with an empty disk.
+    The observables are the sandbox row, its executions and pods, the node's
+    observed-state row and its terminate-check references, the native `/v1`
+    read and the controller's structured sandbox events.
+    """
+
+    def acquire_controller_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible controller-deployment Lease; returns its release."""
+        ...
+
+    def orphaned_sandbox_reconciler_env(self) -> dict[str, str | None]:
+        """The literal value of every reconciler env key on the controller Deployment, None if unset."""
+        ...
+
+    def set_orphaned_sandbox_reconciler_env(self, overrides: Mapping[str, str]) -> None:
+        """Apply smoke overrides and await the controller rollout; refuses keys or values off the lists."""
+        ...
+
+    def restore_orphaned_sandbox_reconciler_env(self, standing: Mapping[str, str | None]) -> None:
+        """Put the captured literals back (None unsets) and await the controller rollout."""
+        ...
+
+    def sandbox_residency(self, sandbox_id: str) -> SandboxResidency: ...
+
+    def sandbox_lifecycle(self, sandbox_id: str) -> str | None: ...
+
+    def native_sandbox_state(self, sandbox_id: str) -> str: ...
+
+    def sandbox_node_name(self, sandbox_id: str) -> str | None: ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]: ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+
+    def sandbox_observed_by(self, sandbox_id: str) -> str | None:
+        """The node whose observed-state row reports the sandbox, None when no node does."""
+        ...
+
+    def sandbox_idle_age_seconds(self, sandbox_id: str) -> float:
+        """Seconds since the newest of the clocks the lost outcome's idle test reads.
+
+        The sandbox's last command, access and use, its last lifecycle change
+        and its active execution's last update, on the database clock.
+        """
+        ...
+
+    def sandbox_node_holds(self, sandbox_id: str, node_id: str, k8s_node_name: str) -> NodeHolds:
+        """Which terminate-check references name the node for the sandbox."""
+        ...
+
+    def controller_sandbox_events(
+        self, sandbox_id: str, event_type: str, *, since_time: str
+    ) -> list[dict[str, Any]]:
+        """The cluster-controller pods' structured sandbox events of one type for the sandbox."""
+        ...
+
+    def kind_node_labels(self, node_name: str) -> dict[str, str]: ...
+
+    def stop_kind_worker(self, node_name: str, *, keep_node: bool = False) -> None: ...
+
+    def start_kind_worker(
+        self,
+        node_name: str,
+        labels: Mapping[str, str],
+        *,
+        timeout: float,
+        provider_id: str | None = None,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
 class NodeTemplatePresence:
     """The `space.pplx.net/template-build-*` metadata on one Node.
 
