@@ -6,7 +6,9 @@
 //! lock shape, and reads the same as the classification guard fragments the
 //! resolution writes are built from, which its tests compare them with. The
 //! restart eligibility comes whole from `pplx_space_sandbox_portability` and
-//! the node-report check from `pplx_space_sandbox_residency`.
+//! the node-report check from `pplx_space_sandbox_residency`. The
+//! [`OrphanGuard::PodName`] statements also read the lost outcome's two
+//! columns from the fragments [`super::mark_orphan_lost`] is built from.
 //!
 //! The reconciler keeps its transaction, the per-sandbox observation lock it
 //! takes first in its own statement ([`super::lock_orphan_observation`]), and
@@ -20,7 +22,7 @@ use pplx_space_sandbox_portability::orphan_recovery_revert_eligibility;
 use pplx_space_sandbox_residency::node_observes_sandbox;
 use pplx_space_sql_locator::sql;
 
-use super::OrphanGuard;
+use super::{OrphanGuard, lost_idle_sql, lost_shape_sql};
 
 /// What the plan read found for a row that still matches its guard.
 #[derive(Debug, sqlx::FromRow)]
@@ -35,6 +37,27 @@ pub struct OrphanPlanRow {
     /// internal API writes a node's observed state only for the rows it is
     /// the active node of, so that is the node whose report counts.
     pub node_reports_copy: bool,
+    /// The row has the lost outcome's shape (`lost_shape_sql`): a live-pod
+    /// lifecycle, no local-artifact marker, no backup pending for it on its
+    /// active node (the only node whose `node_local_backup_pending` row it
+    /// reads) and no snapshot it could restart from. Read only for
+    /// [`OrphanGuard::PodName`]; `false` for the other guards.
+    #[sqlx(default)]
+    pub lost_shape: bool,
+    /// Every activity clock is older than the guard's idle period
+    /// (`lost_idle_sql`). Read only for [`OrphanGuard::PodName`].
+    #[sqlx(default)]
+    pub lost_idle: bool,
+}
+
+/// The lost outcome's columns, which only the [`OrphanGuard::PodName`]
+/// statements read, after `node_reports_copy`.
+fn lost_columns() -> String {
+    format!(
+        ",\n{} AS lost_shape,\n{} AS lost_idle",
+        lost_shape_sql(),
+        lost_idle_sql()
+    )
 }
 
 /// [`OrphanGuard::PodName`]'s plan, locking the row and its matched
@@ -42,6 +65,7 @@ pub struct OrphanPlanRow {
 static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
+    let lost_columns = lost_columns();
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
@@ -62,7 +86,7 @@ static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- counts, unlike the drain's `vm_observed`: a node that
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
-                    {node_observes} AS node_reports_copy
+                    {node_observes} AS node_reports_copy{lost_columns}
                FROM sandboxes s
                JOIN sandbox_k8s_executions e
                  ON e.sandbox_id = s.id
@@ -175,6 +199,7 @@ static LOCK_LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
 static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
+    let lost_columns = lost_columns();
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
@@ -195,7 +220,7 @@ static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- counts, unlike the drain's `vm_observed`: a node that
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
-                    {node_observes} AS node_reports_copy
+                    {node_observes} AS node_reports_copy{lost_columns}
                FROM sandboxes s
                JOIN sandbox_k8s_executions e
                  ON e.sandbox_id = s.id
@@ -361,6 +386,7 @@ async fn fetch_plan(
             live_pod_required_lifecycles,
             pending_pod_lifecycles,
             create_age_threshold_secs,
+            lost_idle_secs,
         } => {
             query
                 .bind(name)
@@ -368,6 +394,7 @@ async fn fetch_plan(
                 .bind(live_pod_required_lifecycles)
                 .bind(pending_pod_lifecycles)
                 .bind(create_age_threshold_secs)
+                .bind(lost_idle_secs)
                 .fetch_optional(executor.into_sqlx())
                 .await?
         }
