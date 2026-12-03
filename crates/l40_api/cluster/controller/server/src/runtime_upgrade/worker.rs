@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_upgrade_campaign_store::{
-    self as store, Campaign, ItemError, ItemOutcome, LeasedItem,
+    self as store, Campaign, ItemError, ItemOutcome, ItemPhase, LeasedItem,
 };
 use tokio::time::Instant;
 
@@ -34,6 +34,26 @@ const fn outcome_metric(outcome: &ItemOutcome) -> CampaignItemOutcome {
         ItemOutcome::Failed(_) => CampaignItemOutcome::Failed,
         ItemOutcome::Retry(_) => CampaignItemOutcome::Retry,
         ItemOutcome::Release(_) => CampaignItemOutcome::Released,
+    }
+}
+
+/// The metric to emit for an item that [`store::finish_item_phase`] stored in
+/// `stored_phase` when the worker submitted `submitted` (accounting for
+/// receipt-driven overrides such as settling `Done` on a committed partial
+/// move).
+const fn effective_outcome_metric(
+    submitted: &ItemOutcome,
+    stored_phase: ItemPhase,
+) -> CampaignItemOutcome {
+    match stored_phase {
+        ItemPhase::Done => CampaignItemOutcome::Done,
+        ItemPhase::Skipped => CampaignItemOutcome::Skipped,
+        ItemPhase::Failed => CampaignItemOutcome::Failed,
+        ItemPhase::Pending => match submitted {
+            ItemOutcome::Release(_) => CampaignItemOutcome::Released,
+            _ => CampaignItemOutcome::Retry,
+        },
+        ItemPhase::InFlight => outcome_metric(submitted),
     }
 }
 
@@ -126,30 +146,49 @@ impl Worker {
             }
         };
         let outcome = tokio::select! {
-            // Lease loss first, then the deadline, then the upgrade: when more
-            // than one is ready, a lost lease wins, and a deadline that has
-            // fired wins over the upgrade, so it doesn't start or finish late.
+            // Lease loss first, then the deadline-bounded upgrade: when both
+            // are ready, a lost lease wins, and within the upgrade arm a
+            // deadline that has fired wins over starting or finishing late.
+            // Keeping `hold_lease` in the outer select bounds post-deadline
+            // salvage by `held_until` and `:abort` too.
             biased;
             () = self.hold_lease(&item, held_from) => {
                 return lease_lost("lost the item's lease mid-upgrade");
             }
-            // Measured from the lease's request, so the whole dispatch,
-            // however it's spread across renewals, fits in it.
-            () = tokio::time::sleep_until(leased_at + self.deadline) => ItemOutcome::Failed(
-                ItemError::new(format!(
-                    "the upgrade didn't finish within {}s",
-                    self.deadline.as_secs()
-                )),
-            ),
-            outcome = driver.upgrade(&campaign, &item) => recorded_outcome(outcome, item.attempts),
+            outcome = async {
+                tokio::select! {
+                    biased;
+                    // Measured from the lease's request, so the whole dispatch,
+                    // however it's spread across renewals, fits in it.
+                    () = tokio::time::sleep_until(leased_at + self.deadline) => {
+                        let message = format!(
+                            "the upgrade didn't finish within {}s",
+                            self.deadline.as_secs()
+                        );
+                        match tokio::time::timeout(
+                            renewal_interval(self.lease),
+                            driver.salvage_after_deadline(&campaign, &item),
+                        )
+                        .await
+                        {
+                            Ok(Some(salvaged)) => recorded_outcome(salvaged, item.attempts),
+                            Ok(None) | Err(_) => ItemOutcome::Failed(ItemError::new(message)),
+                        }
+                    }
+                    outcome = driver.upgrade(&campaign, &item) => recorded_outcome(outcome, item.attempts),
+                }
+            } => outcome,
         };
         // Bounded by a lease, so a database that stops answering doesn't hold
         // this task forever. Giving up doesn't cancel a write the server
         // already has: it may still land, and its pooled connection stays out
         // of the pool until the server answers. If it doesn't land, the lease
         // lapses and the item is re-driven; the upgrade is idempotent.
-        match tokio::time::timeout(self.lease, store::finish_item(&self.pool, &item, &outcome))
-            .await
+        match tokio::time::timeout(
+            self.lease,
+            store::finish_item_phase(&self.pool, &item, &outcome),
+        )
+        .await
         {
             Err(_) => tracing::warn!(
                 campaign_id = %campaign_id,
@@ -157,18 +196,20 @@ impl Worker {
                 "runtime_upgrade: recording the outcome timed out; it may still land, and if \
                  it doesn't, the lease will lapse and a later tick will re-drive the item"
             ),
-            Ok(Ok(true)) => {
-                metrics::campaign_item_outcome(kind.as_str(), outcome_metric(&outcome));
+            Ok(Ok(Some(stored_phase))) => {
+                let reported = effective_outcome_metric(&outcome, stored_phase);
+                metrics::campaign_item_outcome(kind.as_str(), reported);
                 tracing::info!(
                     campaign_id = %campaign_id,
                     subject_id = %item.subject_id,
                     attempts = item.attempts,
-                    outcome = outcome_metric(&outcome).as_str(),
-                    error = ?outcome,
+                    phase = stored_phase.as_str(),
+                    outcome = reported.as_str(),
+                    submitted = ?outcome,
                     "runtime_upgrade: item finished"
                 );
             }
-            Ok(Ok(false)) => lease_lost(
+            Ok(Ok(None)) => lease_lost(
                 "the item was re-driven or taken by another holder before the outcome was recorded",
             ),
             Ok(Err(error)) => tracing::warn!(

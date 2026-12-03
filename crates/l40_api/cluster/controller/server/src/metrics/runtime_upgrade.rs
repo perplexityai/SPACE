@@ -1,10 +1,10 @@
 //! Runtime upgrade campaigns, driven by the `runtime_upgrade` reconciler.
 //!
 //! * `runtime_upgrade.campaigns` (gauge): unfinished campaigns, every tick of
-//!   the `runtime_upgrade` reconciler. Tags: `kind` (`templates` or
-//!   `sandboxes`) and `phase` (`canary`, `rolling` or `paused`); every
-//!   combination is emitted, zero included, so a campaign that changes phase
-//!   leaves no stale series.
+//!   the `runtime_upgrade` reconciler. Tags: `kind` (`templates`, `sandboxes`,
+//!   or `sandbox_memory_drops`) and `phase` (`canary`, `rolling` or `paused`);
+//!   every combination is emitted, zero included, so a campaign that changes
+//!   phase leaves no stale series.
 //! * `runtime_upgrade.campaign.items` (gauge): one campaign's items by phase,
 //!   every tick. Tags: `campaign_id`, `kind`, and `phase` (`pending`,
 //!   `in_flight`, `done`, `failed` or `skipped`), zero included.
@@ -17,14 +17,17 @@
 //!   finishes.
 //! * `runtime_upgrade.campaign.item_outcome` (counter): one per leased item
 //!   the reconciler finished. Tags: `kind` and `outcome` (`done`, `skipped`,
-//!   `failed`, `retry`, `released` when the subject was mid-transition and
-//!   the lease didn't count as an attempt, or `lease_lost` when the worker
-//!   no longer held the lease, before the upgrade started or before its
+//!   `failed`, `retry`, `released` when the item returned to pending without
+//!   spending an attempt — a mid-transition subject, a `suspended` sandbox
+//!   waiting out a temporary policy hold, or a `suspended` sandbox sealed or
+//!   re-pinned on the source during a memory drop — or `lease_lost` when the
+//!   worker no longer held the lease, before the upgrade started or before its
 //!   outcome was recorded: it lapsed, another holder took it, or its campaign
 //!   was aborted). An item whose outcome write failed isn't counted.
 //! * `runtime_upgrade.campaign.redriven` (counter): items found in flight past
-//!   their lease. Tags: `kind` and `result` (`requeued`, or `failed` when the
-//!   item had used up its attempts).
+//!   their lease. Tags: `kind` and `result` (`requeued`, `failed` when the
+//!   item had used up its attempts, or `done` when a final-attempt
+//!   `sandbox_memory_drops` item settled from its committed drop receipt).
 //! * `runtime_upgrade.campaign.held` (counter): one per tick a leasing
 //!   campaign leased nothing because its driver held it. Tags: `kind` and
 //!   `reason`, the driver's hold reason, a short `snake_case` label.
@@ -41,7 +44,9 @@ metric_vocabulary!(
         Failed => "failed",
         Retry => "retry",
         /// Returned to pending without spending an attempt: the subject was
-        /// mid-transition.
+        /// mid-transition, a `suspended` sandbox waited out a temporary policy
+        /// hold, or a `suspended` sandbox was sealed or re-pinned on the
+        /// source during a memory drop.
         Released => "released",
         /// The worker no longer held the lease, before the upgrade started or
         /// before its outcome was recorded: it lapsed, another holder took
@@ -55,6 +60,9 @@ metric_vocabulary!(
     RedriveResult {
         Requeued => "requeued",
         Failed => "failed",
+        /// Settled directly to `done` on its final attempt from a committed
+        /// partial-move receipt (`sandbox_memory_drops`).
+        Done => "done",
     }
 );
 

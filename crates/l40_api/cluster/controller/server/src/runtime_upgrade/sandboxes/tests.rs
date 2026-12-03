@@ -26,6 +26,7 @@ use sqlx::PgPool;
 use super::super::{Drivers, Reconciler, ReconcilerConfig, TickReport};
 use super::*;
 
+mod memory_drops;
 mod moves;
 mod passes;
 

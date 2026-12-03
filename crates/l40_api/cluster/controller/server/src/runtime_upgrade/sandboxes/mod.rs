@@ -48,9 +48,13 @@
 //!   sandbox stuck mid-transition take its lease slot on every tick, and in
 //!   `canary` hold the campaign on it.
 //!
-//! Nothing registers this driver in [`super::cluster_drivers`] yet: it runs
-//! once a production dispatcher exists.
+//! Nothing registers these sandbox drivers in [`super::cluster_drivers`] yet:
+//! they run once production dispatchers exist.
+//!
+//! [`memory_drops::SandboxMemoryDropDriver`] drives the retired-memory
+//! `sandbox_memory_drops` campaign kind.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -59,7 +63,7 @@ use pplx_space_api::controllers::substrate::runtime_upgrade::{
     attribute, decide,
 };
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, Executor as PoolExecutor, Tx};
 use pplx_space_runtime_environment_policy_store::{
     RuntimeEnvironmentPolicy, RuntimeEnvironmentState,
 };
@@ -69,23 +73,64 @@ use pplx_space_runtime_upgrade_campaign_store::{
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use uuid::Uuid;
 
-use super::{CampaignDriver, MAX_ATTEMPTS, Plan, ScanPlan, SubjectPage};
+use super::{
+    CampaignDriver, CompletionFence, MAX_ATTEMPTS, Plan, ScanPlan, SubjectPage, SubjectScan,
+};
 
 mod dispatcher;
+mod memory_drops;
 
 #[cfg(test)]
 mod tests;
 
-pub use dispatcher::{DispatchError, GuardedStop, SandboxUpgradeDispatcher, StoppedUpgrade};
+pub use dispatcher::{
+    DispatchError, GuardedStop, SandboxMemoryDrop, SandboxMemoryDropDispatcher,
+    SandboxUpgradeDispatcher, StoppedUpgrade,
+};
 use dispatcher::{Step, step};
+pub use memory_drops::SandboxMemoryDropDriver;
+
+/// Snapshot of whether an environment's memory is retired and the monotonic
+/// generation that stamped it, so a sub-tick unretire/re-retire cycle changes
+/// [`ScanPlan`] and restarts any open subject-scan pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryRetirement {
+    pub retired: bool,
+    pub generation: u64,
+}
+
+/// Reads whether a runtime environment's memory is retired in the cluster
+/// policy, authorizing memory-discarding restores and offline memory drops off
+/// a deprecated environment before it's blocked.
+pub trait MemoryRetirementSource: Send + Sync + 'static {
+    /// `environment`'s current memory-retirement state and monotonic
+    /// generation. Every retirement change must advance `generation`.
+    fn memory_retirement(
+        &self,
+        environment: EnvironmentReference,
+    ) -> impl Future<Output = Result<MemoryRetirement, String>> + Send;
+
+    /// Validate and fence `environment`'s memory-retirement state through the
+    /// campaign completion transaction `tx` after policy `FOR SHARE` and
+    /// catalog reads are held.
+    ///
+    /// Database-backed implementations must read and share-lock their backing
+    /// row on `tx` (returning `None`, since `tx` holds the row lock until
+    /// commit) so retirement revocation serializes with campaign completion.
+    /// Non-transactional implementations return a shared [`CompletionFence`]
+    /// held until `tx` commits.
+    fn memory_retirement_for_completion<'a>(
+        &'a self,
+        tx: &'a mut Tx<'_>,
+        environment: EnvironmentReference,
+    ) -> impl Future<Output = Result<(MemoryRetirement, Option<CompletionFence>), String>> + Send + 'a;
+}
 
 pub(super) const NO_LONGER_ON_SOURCE: &str = "the sandbox is no longer on the campaign's source";
 pub(super) const ON_NEITHER_END: &str =
     "the sandbox is on neither the campaign's source nor its target";
 pub(super) const POLICY_STOPPED_MOVING_RUNNING: &str =
     "the policy no longer moves this campaign's running sandboxes";
-pub(super) const PLAN_CHANGED: &str =
-    "the policy or catalog changed since the campaign was planned; retrying next tick";
 
 /// Drives `sandboxes` campaigns of one substrate's sandboxes.
 pub struct SandboxDriver<D> {
@@ -166,6 +211,61 @@ fn sandbox_plan(
     }
 }
 
+/// Why reading a retired-memory campaign's scan plan didn't produce a scan.
+pub(super) enum PlanChange {
+    Hold(&'static str),
+    ReadError(String),
+}
+
+/// What a leasing retired-memory sandbox campaign (`sandbox_memory_drops`) does
+/// under the current policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RetiredMemoryPlan {
+    /// Nothing calls for the move; the reason is the hold metric's tag.
+    Hold(&'static str),
+    /// Find the source's subjects. `moves` says whether a cold-boot start edge
+    /// to the target is certified or leaves them stranded.
+    Scan { moves: bool },
+}
+
+pub(super) fn retired_memory_edge_plan(
+    policy: &RuntimeEnvironmentPolicy,
+    from_catalog: Option<&CatalogEnvironment>,
+    memory_retired: bool,
+    from: EnvironmentReference,
+    to: EnvironmentReference,
+) -> RetiredMemoryPlan {
+    if policy.default_environment != Some(to) {
+        return RetiredMemoryPlan::Hold("target_not_default");
+    }
+    if policy.environments.get(&from) == Some(&RuntimeEnvironmentState::Allowed) {
+        return RetiredMemoryPlan::Hold("source_allowed");
+    }
+    if !memory_retired {
+        return RetiredMemoryPlan::Hold("memory_not_retired");
+    }
+    let moves = matches!(
+        decide(policy, UpgradeActivation::Start, from, from_catalog),
+        RuntimePlan::ColdBootUpgrade(EnvironmentMove { to: target, .. }) if target == to
+    );
+    RetiredMemoryPlan::Scan { moves }
+}
+
+pub(super) fn retired_memory_plan(
+    policy: &RuntimeEnvironmentPolicy,
+    from_catalog: Option<&CatalogEnvironment>,
+    memory_retired: bool,
+    campaign: &Campaign,
+) -> RetiredMemoryPlan {
+    retired_memory_edge_plan(
+        policy,
+        from_catalog,
+        memory_retired,
+        campaign.from,
+        campaign.to,
+    )
+}
+
 /// The lifecycles a pass scans: stopped, and running and paused too when the
 /// campaign takes them.
 const fn scanned_lifecycles(takes_running: bool) -> &'static [SandboxLifecycle] {
@@ -181,32 +281,92 @@ const fn scanned_lifecycles(takes_running: bool) -> &'static [SandboxLifecycle] 
 }
 
 /// The policy and the unretired catalog, as every decision reads them.
-struct Inputs {
-    policy: RuntimeEnvironmentPolicy,
-    catalog: Vec<CatalogEnvironment>,
+pub(super) struct Inputs {
+    pub(super) policy: RuntimeEnvironmentPolicy,
+    pub(super) catalog: Vec<CatalogEnvironment>,
 }
 
 impl Inputs {
-    async fn read(pool: &Db) -> Result<Self, String> {
-        let policy = pplx_space_runtime_environment_policy_store::get(pool)
+    pub(super) async fn read(pool: &Db) -> Result<Self, String> {
+        let mut tx = pool
+            .begin_snapshot()
+            .await
+            .map_err(|error| format!("beginning snapshot read failed: {error}"))?;
+        let inputs = Self::read_conn(&mut tx).await?;
+        tx.commit()
+            .await
+            .map_err(|error| format!("finishing snapshot read failed: {error}"))?;
+        Ok(inputs)
+    }
+
+    pub(super) async fn read_locked_for_completion<C>(tx: &mut C) -> Result<Self, String>
+    where
+        for<'a> &'a mut C: PoolExecutor<'a>,
+    {
+        pplx_space_runtime_environment_policy_store::share_lock_default(&mut *tx)
+            .await
+            .map_err(|error| format!("share-locking the policy failed: {error}"))?;
+        Self::read_conn(tx).await
+    }
+
+    pub(super) async fn read_conn<C>(conn: &mut C) -> Result<Self, String>
+    where
+        for<'a> &'a mut C: PoolExecutor<'a>,
+    {
+        let policy = pplx_space_runtime_environment_policy_store::get(&mut *conn)
             .await
             .map_err(|error| format!("reading the policy failed: {error}"))?;
-        let catalog = pplx_space_runtime_environment_catalog_store::unretired_environments(pool)
-            .await
-            .map_err(|error| format!("reading the catalog failed: {error}"))?
-            .into_iter()
-            .map(CatalogEnvironment::from_row)
-            .collect::<Result<_, _>>()
-            .map_err(|error| format!("reading the catalog failed: {error}"))?;
+        let catalog =
+            pplx_space_runtime_environment_catalog_store::unretired_environments(&mut *conn)
+                .await
+                .map_err(|error| format!("reading the catalog failed: {error}"))?
+                .into_iter()
+                .map(CatalogEnvironment::from_row)
+                .collect::<Result<_, _>>()
+                .map_err(|error| format!("reading the catalog failed: {error}"))?;
         Ok(Self { policy, catalog })
     }
 
-    fn plan(&self, campaign: &Campaign) -> SandboxPlan {
-        let from_catalog = self
-            .catalog
+    pub(super) async fn read_retired_memory_plan<M: MemoryRetirementSource>(
+        pool: &Db,
+        memory_retirement: &M,
+        campaign: &Campaign,
+    ) -> Result<(Self, ScanPlan), PlanChange> {
+        let retirement = memory_retirement
+            .memory_retirement(campaign.from)
+            .await
+            .map_err(|error| {
+                PlanChange::ReadError(format!("reading memory retirement failed: {error}"))
+            })?;
+        let inputs = Self::read(pool).await.map_err(PlanChange::ReadError)?;
+        match retired_memory_plan(
+            &inputs.policy,
+            inputs.catalog_entry(campaign.from),
+            retirement.retired,
+            campaign,
+        ) {
+            RetiredMemoryPlan::Hold(reason) => Err(PlanChange::Hold(reason)),
+            RetiredMemoryPlan::Scan { moves } => {
+                let plan = ScanPlan {
+                    moves,
+                    inputs: inputs.fingerprint(campaign, retirement.generation),
+                };
+                Ok((inputs, plan))
+            }
+        }
+    }
+
+    pub(super) fn catalog_entry(
+        &self,
+        reference: EnvironmentReference,
+    ) -> Option<&CatalogEnvironment> {
+        self.catalog
             .iter()
-            .find(|environment| environment.reference == campaign.from);
-        sandbox_plan(&self.policy, from_catalog, campaign)
+            .find(|environment| environment.reference == reference)
+    }
+
+    fn plan(&self, campaign: &Campaign) -> SandboxPlan {
+        sandbox_plan(&self.policy, self.catalog_entry(campaign.from), campaign)
     }
 
     /// The loop's plan for `campaign`, and which lifecycles it scans.
@@ -227,15 +387,17 @@ impl Inputs {
     }
 
     /// A fingerprint of what judges `campaign`'s sandboxes besides `moves`:
-    /// every catalog row's identity, which an unbound record is matched
-    /// against ([`attribute`]); the source row's edges, which the plan reads;
-    /// the legacy unbound setting; and which lifecycles count. Other rows'
-    /// edges judge nothing here, so an edge recompute elsewhere doesn't
-    /// restart the pass. Within one process, equal inputs give equal
-    /// fingerprints.
-    fn fingerprint(&self, campaign: &Campaign, takes_running: bool) -> u64 {
+    /// the policy generation (so a policy hold-and-unhold between ticks
+    /// restarts an open pass); every catalog row's identity, which an unbound
+    /// record is matched against ([`attribute`]); the source row's edges,
+    /// which the plan reads; the legacy unbound setting; and any mode-specific
+    /// selector (`extra`). Other catalog rows' edges judge nothing here, so an
+    /// edge recompute elsewhere doesn't restart the pass. Within one process,
+    /// equal inputs give equal fingerprints.
+    pub(super) fn fingerprint(&self, campaign: &Campaign, extra: impl std::hash::Hash) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.policy.generation.hash(&mut hasher);
         for environment in &self.catalog {
             (
                 environment.reference.to_string(),
@@ -255,7 +417,7 @@ impl Inputs {
             }
         }
         self.policy.legacy_unbound_allowed.hash(&mut hasher);
-        takes_running.hash(&mut hasher);
+        extra.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -281,6 +443,26 @@ impl Inputs {
     fn on_source(&self, execution: &SandboxCandidate, campaign: &Campaign) -> bool {
         self.attributed(execution) == Some(campaign.from)
     }
+
+    /// The environment `checkpoint` was captured under, as a restore attributes
+    /// it. Unlike [`Self::attributed`] on `sandbox_observed_states` (where an
+    /// all-`None` row is an empty heartbeat publish), a `ready` row in
+    /// `snapshots` with `execution_metadata = None` and no recorded runtime or
+    /// format version is a pre-metadata checkpoint that `attribute` attributes
+    /// to stock `E0` when `legacy_unbound_allowed == Some(false)`.
+    pub(super) fn attributed_checkpoint(
+        &self,
+        checkpoint: &pplx_space_sandbox_store::suspended_environment_pins::PinnedCheckpointExecution,
+    ) -> Option<EnvironmentReference> {
+        let recorded = RecordedExecution::from_record(
+            checkpoint.execution_metadata.as_ref(),
+            checkpoint.runtime.clone(),
+            checkpoint.runtime_version.clone(),
+            checkpoint.state_format_name.clone(),
+            checkpoint.state_format_version.clone(),
+        );
+        attribute(&recorded, &self.catalog, self.policy.legacy_unbound_allowed)
+    }
 }
 
 #[async_trait]
@@ -297,20 +479,32 @@ impl<D: SandboxUpgradeDispatcher> CampaignDriver for SandboxDriver<D> {
         })
     }
 
+    async fn plan_for_completion(
+        &self,
+        tx: &mut Tx<'_>,
+        campaign: &Campaign,
+    ) -> Result<Plan, String> {
+        let inputs = Inputs::read_locked_for_completion(tx).await?;
+        Ok(match inputs.scan_plan(campaign) {
+            Ok((plan, _)) => Plan::Scan(plan),
+            Err(reason) => Plan::Hold(reason),
+        })
+    }
+
     async fn find_subjects(
         &self,
         campaign: &Campaign,
         plan: ScanPlan,
         after: Option<Uuid>,
         limit: u32,
-    ) -> Result<SubjectPage, String> {
+    ) -> Result<SubjectScan, String> {
         // Read again rather than trusting `plan`'s inputs: the page is
         // judged under what's read here, so it must be what `plan` was made
         // from. A change since restarts the pass next tick.
         let inputs = Inputs::read(&self.pool).await?;
         let takes_running = match inputs.scan_plan(campaign) {
             Ok((now, takes_running)) if now == plan => takes_running,
-            _ => return Err(PLAN_CHANGED.to_owned()),
+            _ => return Ok(SubjectScan::PlanChanged),
         };
         let page = store::sandbox_candidates(
             &self.pool,
@@ -328,7 +522,7 @@ impl<D: SandboxUpgradeDispatcher> CampaignDriver for SandboxDriver<D> {
             .filter(|candidate| inputs.on_source(candidate, campaign))
             .map(|candidate| candidate.sandbox_id)
             .collect();
-        Ok(SubjectPage {
+        Ok(SubjectScan::Page(SubjectPage {
             on_source,
             // Nothing is retired: a catalog that attributes a sandbox
             // elsewhere now may attribute it to the source again, and a
@@ -336,7 +530,7 @@ impl<D: SandboxUpgradeDispatcher> CampaignDriver for SandboxDriver<D> {
             elsewhere: Vec::new(),
             last: page.last().map(|candidate| candidate.sandbox_id),
             examined: page.len(),
-        })
+        }))
     }
 
     async fn upgrade(&self, campaign: &Campaign, item: &LeasedItem) -> ItemOutcome {
