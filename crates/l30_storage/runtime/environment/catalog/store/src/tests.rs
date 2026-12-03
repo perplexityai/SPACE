@@ -699,3 +699,23 @@ async fn an_upgrade_edge_is_certified_only_from_an_unretired_source_that_lists_i
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn hold_certified_edges_shared_defers_concurrent_edge_recomputation() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let mut reader = db.pool.begin().await?;
+    hold_certified_edges_shared(&mut *reader).await?;
+    let pool_db = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    assert_eq!(
+        recompute_all_edges(&pool_db).await?,
+        RecomputeOutcome::Deferred
+    );
+    reader.commit().await?;
+    assert!(matches!(
+        recompute_all_edges(&pool_db).await?,
+        RecomputeOutcome::Recomputed { .. }
+    ));
+    Ok(())
+}

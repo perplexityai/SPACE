@@ -130,6 +130,39 @@ pub async fn insert(
     Ok(())
 }
 
+/// Insert `event` when no row with `event.id` exists yet (`ON CONFLICT (id) DO
+/// NOTHING`), so a middleware fallback after an ambiguous handler `tx.commit()`
+/// neither duplicates nor drops the audit row.
+pub async fn insert_idempotent(
+    executor: impl Executor<'_>,
+    event: NewAdminAuditEvent<'_>,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "INSERT INTO admin_audit_events (
+             id, actor_user_id, actor_org_id, actor_email, method, path, status_code,
+             success, duration_ms, target_org_id, target_type, target_id, target_user_id
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (id) DO NOTHING"
+    ))
+    .bind(event.id)
+    .bind(event.actor_user_id)
+    .bind(event.actor_org_id)
+    .bind(event.actor_email)
+    .bind(event.method)
+    .bind(event.path)
+    .bind(event.status_code)
+    .bind(event.success)
+    .bind(event.duration_ms)
+    .bind(event.target_org_id)
+    .bind(event.target_type)
+    .bind(event.target_id)
+    .bind(event.target_user_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Delete up to `limit` of the events ranked after the newest `keep`, oldest
 /// first, and return how many it deleted.
 pub async fn delete_beyond_newest(

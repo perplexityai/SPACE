@@ -203,6 +203,57 @@ async fn default_and_state_send_the_reason_and_report_the_generation() {
 }
 
 #[tokio::test]
+async fn memory_retire_and_unretire_send_action_and_list_renders_retired_memory() {
+    let (sender, mut reqs) = mpsc::channel(4);
+    let ch = json!({"updated_at": "2026-10-27T00:00:00Z", "updated_by_user_id": null, "reason": "retire e0"});
+    let list_j = json!({
+        "generation": 6, "default_environment_ref": E1, "legacy_unbound_allowed": false, "last_change": ch,
+        "environments": [{"environment_ref": E0, "state": "deprecated", "executes": true, "is_default": false, "memory_retired": true, "memory_last_change": ch, "last_change": ch}],
+    });
+    let app = Router::new()
+        .route("/admin/api/v1/runtime-environments", get(move || async move { Json(list_j) }))
+        .route(
+            "/admin/api/v1/runtime-environments/{environment}/memory",
+            put(|State(tx): State<mpsc::Sender<(String, Value, Option<String>)>>,
+                 axum::extract::Path(e): axum::extract::Path<String>,
+                 h: HeaderMap,
+                 Json(b): Json<Value>| async move {
+                let r = b["action"] == "retire";
+                tx.send((e.clone(), b, if_match(&h))).await.unwrap();
+                Json(json!({"generation": if r { 6 } else { 7 }, "environment_ref": e, "memory_retired": r}))
+            }),
+        )
+        .with_state(sender);
+    with_server(app, |c| async move {
+        let a = [
+            "memory",
+            E0,
+            "retire",
+            "--reason",
+            "r",
+            "--if-generation",
+            "5",
+        ];
+        let out = c.runtime_command(env(&a)).await.unwrap();
+        let exp6 = format!("{E0} checkpoint memory is now retired (policy generation 6).");
+        assert_eq!(out, exp6);
+        let j1 = json!({"action": "retire", "reason": "r", "strand": false});
+        assert_eq!(reqs.try_recv().unwrap(), (E0.into(), j1, Some("5".into())));
+        let list = c.runtime_command(env(&["list"])).await.unwrap();
+        assert!(list.contains("MEMORY") && list.contains("retired (retire e0)"));
+        let out = c
+            .runtime_command(env(&["memory", E0, "unretire", "--reason", "u"]))
+            .await
+            .unwrap();
+        let exp7 = format!("{E0} checkpoint memory is now active (policy generation 7).");
+        assert_eq!(out, exp7);
+        let j2 = json!({"action": "unretire", "reason": "u", "strand": false});
+        assert_eq!(reqs.try_recv().unwrap(), (E0.into(), j2, None));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_refusal_comes_back_with_the_servers_status_and_body() {
     let app = Router::new().route(
         "/admin/api/v1/runtime-environments/{environment}/state",
@@ -419,6 +470,13 @@ async fn strand_without_a_block_is_refused_before_sending() {
     let client = AdminClient::new("http://127.0.0.1:1", "synthetic-token").unwrap();
     let error = client
         .runtime_command(env(&["state", E1, "allowed", "--reason", "r", "--strand"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CliError::Argument(_)), "{error:?}");
+    let error = client
+        .runtime_command(env(&[
+            "memory", E1, "unretire", "--reason", "r", "--strand",
+        ]))
         .await
         .unwrap_err();
     assert!(matches!(error, CliError::Argument(_)), "{error:?}");

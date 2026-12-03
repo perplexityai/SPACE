@@ -25,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
+use tracing::Instrument as _;
 
 use super::{AppState, authz, debug};
 use crate::{
@@ -32,6 +33,7 @@ use crate::{
     middleware::auth::{AuthOrg, AuthUser, bearer_token},
     routes::public::error::PublicApiError,
 };
+pub use runtime_environments::DISK_PINNED_RESTORE_SUPPORTED;
 pub use runtime_upgrade_campaigns::RUNTIME_UPGRADE_DRIVEN_KINDS;
 
 mod api_keys;
@@ -207,6 +209,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
         .route(
             "/runtime-environments/{environment_ref}/state",
             put(runtime_environments::set_runtime_environment_state),
+        )
+        .route(
+            "/runtime-environments/{environment_ref}/memory",
+            put(runtime_environments::set_runtime_environment_memory),
         )
         .route(
             "/runtime-upgrade-campaigns",
@@ -398,7 +404,7 @@ fn read_contention_response(error: &impl crate::controllers::DbErrorLike) -> Opt
         .map(|_| PublicApiError::lock_contention().into_response())
 }
 
-async fn require_admin_auth(
+pub(super) async fn require_admin_auth(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
@@ -464,40 +470,107 @@ async fn require_admin_auth(
     }
 
     let method = request.method().clone();
-    let method_label = method.as_str().to_owned();
-    let path = request.uri().path().to_owned();
-    let started_at = Instant::now();
-    let audit_actor = user.clone();
-
-    request.extensions_mut().insert(AuthUser(user));
+    let ctx = AdminRequestAuditContext {
+        event_id: uuid::Uuid::now_v7(),
+        method: method.as_str().to_owned(),
+        path: request.uri().path().to_owned(),
+        started_at: Instant::now(),
+    };
+    request.extensions_mut().insert(AuthUser(user.clone()));
     request.extensions_mut().insert(AuthOrg(org));
-
-    let response = next.run(request).await;
-    let status_code = response.status().as_u16();
-    let duration_ms = i64::try_from(started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
-    let audit_target = response.extensions().get::<audit::AdminAuditTarget>();
-
-    if (admin_request_should_persist_audit_event(&method) || audit_target.is_some())
-        && let Err(error) = audit::record_request(
-            &state.pool,
-            audit::AdminAuditRequestEntry {
-                actor: &audit_actor,
-                method: &method_label,
-                path: &path,
-                status_code,
-                duration_ms,
-                target: audit_target,
-            },
-        )
-        .await
-    {
-        let mode = "fail_closed";
-        crate::metrics::admin::audit_persist_failed(method.as_str(), mode);
-        tracing::warn!(%error, method = method.as_str(), path, status_code, mode, "failed to persist admin audit event");
-        return audit_failure_response(&response);
+    if !admin_request_should_persist_audit_event(&method) {
+        let resp = next.run(request).await;
+        return finalize_audit(&state.pool, &ctx, &user, resp, false).await;
     }
+    // Run mutating handlers and their fallback audit write inside a tracked task
+    // so a client disconnect can't cancel a committed mutation before its audit write.
+    let (tracker, pool) = (state.task_tracker.clone(), state.pool.clone());
+    request.extensions_mut().insert(ctx.clone());
 
-    response
+    let supervised = state.task_tracker.spawn(
+        async move {
+            match tracker.spawn(next.run(request).in_current_span()).await {
+                Ok(resp) => finalize_audit(&pool, &ctx, &user, resp, true).await,
+                Err(join_error) => {
+                    tracing::error!(%join_error, method = ctx.method, path = ctx.path, "admin request task aborted");
+                    let code = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
+                    persist_audit(&pool, &ctx, &user, code, None, "handler_panic").await;
+                    PublicApiError::internal().not_retryable().into_response()
+                }
+            }
+        }
+        .in_current_span(),
+    );
+
+    supervised
+        .await
+        .unwrap_or_else(|_| PublicApiError::internal().not_retryable().into_response())
+}
+
+async fn finalize_audit(
+    pool: &pplx_space_postgres_pool::Db,
+    ctx: &AdminRequestAuditContext,
+    actor: &crate::models::User,
+    resp: Response,
+    by_method: bool,
+) -> Response {
+    let tgt = resp.extensions().get::<audit::AdminAuditTarget>();
+    if resp.extensions().get::<AdminAuditPersisted>().is_none()
+        && (by_method || tgt.is_some())
+        && !persist_audit(pool, ctx, actor, resp.status().as_u16(), tgt, "fail_closed").await
+    {
+        return audit_failure_response(&resp);
+    }
+    resp
+}
+
+/// Request metadata injected by [`require_admin_auth`] for atomic in-transaction audit writes.
+#[derive(Clone, Debug)]
+pub(super) struct AdminRequestAuditContext {
+    pub event_id: uuid::Uuid,
+    pub method: String,
+    pub path: String,
+    pub started_at: Instant,
+}
+
+/// Response extension attached once a handler has persisted `admin_audit_events`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdminAuditPersisted;
+
+async fn persist_audit(
+    pool: &pplx_space_postgres_pool::Db,
+    ctx: &AdminRequestAuditContext,
+    actor: &crate::models::User,
+    status_code: u16,
+    target: Option<&audit::AdminAuditTarget>,
+    mode: &'static str,
+) -> bool {
+    let duration_ms = i64::try_from(ctx.started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let entry = audit::AdminAuditRequestEntry {
+        id: Some(ctx.event_id),
+        actor,
+        method: &ctx.method,
+        path: &ctx.path,
+        status_code,
+        duration_ms,
+        target,
+    };
+    let Err(err) = audit::record_request(pool, entry).await else {
+        return true;
+    };
+    log_audit_persist_failure(&err, &ctx.method, &ctx.path, status_code, mode);
+    false
+}
+
+pub(super) fn log_audit_persist_failure(
+    err: &impl std::fmt::Display,
+    method: &str,
+    path: &str,
+    code: u16,
+    mode: &'static str,
+) {
+    crate::metrics::admin::audit_persist_failed(method, mode);
+    tracing::warn!(error = %err, method, path, status_code = code, mode, "failed to persist admin audit event");
 }
 
 /// The response for a failed admin audit-event write.

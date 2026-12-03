@@ -313,7 +313,7 @@ pub(crate) enum RuntimeEnvCommands {
         /// doesn't execute), or on a sandbox or in-use template release
         /// whose environment can't be told.
         /// Without it, such a write is refused and the counts are shown.
-        /// Later defaults stop nothing.
+        /// Later defaults also refuse memory-retired environments lacking a certified upgrade edge unless `--strand` is set.
         #[arg(long)]
         strand: bool,
         /// Apply only if the policy is still at this generation (the one
@@ -343,6 +343,24 @@ pub(crate) enum RuntimeEnvCommands {
         /// Apply only if the policy is still at this generation (the one
         /// `runtime env list` showed), so a write from a stale read is
         /// refused instead of undoing someone else's change.
+        #[arg(long, value_name = "GENERATION")]
+        if_generation: Option<u64>,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retire or unretire a deprecated environment's checkpoint memory.
+    Memory {
+        environment: EnvironmentReference,
+        action: RuntimeEnvironmentMemoryActionArg,
+        /// Why, recorded with you on the policy.
+        #[arg(long)]
+        reason: String,
+        /// Retire (`retire` only) despite unattributed runnable sandboxes or
+        /// unattributed in-use template releases; never waives attributed ones.
+        #[arg(long)]
+        strand: bool,
+        /// Apply only if the policy is still at this generation.
         #[arg(long, value_name = "GENERATION")]
         if_generation: Option<u64>,
         /// Emit the raw JSON response.
@@ -385,6 +403,23 @@ impl RuntimeEnvironmentStateArg {
             Self::Allowed => "allowed",
             Self::Deprecated => "deprecated",
             Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// The actions `PUT .../{environment}/memory` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RuntimeEnvironmentMemoryActionArg {
+    Retire,
+    Unretire,
+}
+
+impl RuntimeEnvironmentMemoryActionArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        if matches!(self, Self::Retire) {
+            "retire"
+        } else {
+            "unretire"
         }
     }
 }

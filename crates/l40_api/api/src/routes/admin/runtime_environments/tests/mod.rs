@@ -8,6 +8,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -613,6 +614,14 @@ impl Harness {
         self.put(&state_path(environment), body).await
     }
 
+    async fn set_memory(
+        &self,
+        environment: EnvironmentReference,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.put(&memory_path(environment), body).await
+    }
+
     async fn put_if_match(&self, path: &str, body: Value, if_match: &str) -> (StatusCode, Value) {
         call_with_if_match(
             &self.app,
@@ -632,6 +641,10 @@ impl Harness {
 
 fn state_path(environment: EnvironmentReference) -> String {
     format!("/admin/api/v1{}", state_path_suffix(environment))
+}
+
+fn memory_path(environment: EnvironmentReference) -> String {
+    format!("/admin/api/v1/runtime-environments/{environment}/memory")
 }
 
 async fn call(
@@ -1073,6 +1086,7 @@ async fn publish_policy(
     Ok(())
 }
 
+mod memory;
 mod nodes;
 mod population;
 mod reconcile;
