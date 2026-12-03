@@ -107,10 +107,10 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
     );
 }
 
-/// `selection::tests::composition_preserves_policy_and_deny_precedence` composes
-/// with a stand-in resolver step. This repeats its resolver and idempotence
-/// checks with the step api passes, which skips a resolver an allowed
-/// destination already covers.
+/// `pplx-space-net-egress-profiles`'s `tests::composition_preserves_policy_and_deny_precedence`
+/// composes with a stand-in resolver step. This repeats its resolver and
+/// idempotence checks with the step api passes, which skips a resolver an
+/// allowed destination already covers.
 #[rstest::rstest]
 #[case(false)]
 #[case(true)]

@@ -141,6 +141,7 @@ pplx-space-sandbox-grpc = { workspace = true }
 pplx-space-work-coalescer = { workspace = true, optional = true }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
+pplx-space-net-egress-profiles = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
 pplx-space-node-execution-inventory-store = { workspace = true }

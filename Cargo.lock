@@ -4991,6 +4991,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
  "pplx-space-node-api-client",
  "pplx-space-node-api-sim",
  "pplx-space-node-drain",
@@ -7005,6 +7006,17 @@ dependencies = [
  "thiserror 2.0.20",
  "tonic-prost-build",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-net-egress-profiles"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-net-common",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
