@@ -44,6 +44,10 @@ pub use environment_labels::{
     node_publishes_any_environment, node_publishes_environment,
 };
 
+/// The name of a sandbox pod's own container, the one whose create the shim
+/// serves.
+pub const SANDBOX_CONTAINER_NAME: &str = "sandbox";
+
 pub const TEMPLATE_LABEL_DOMAIN: &str = "space.pplx.net";
 pub const TEMPLATE_PRESENT_LABEL_VALUE: &str = "true";
 pub const SANDBOX_MANAGED_BY_LABEL: &str = "space.pplx.net/managed-by";
@@ -1543,7 +1547,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             }),
             tolerations,
             containers: vec![Container {
-                name: "sandbox".to_string(),
+                name: SANDBOX_CONTAINER_NAME.to_string(),
                 image: Some(config.sandbox_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
                 env: (!env_vars.is_empty()).then_some(env_vars),

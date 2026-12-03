@@ -246,7 +246,8 @@ async fn a_node_only_restore_is_not_pinned_to_a_v2_draining_node() -> TestResult
                     remote_uri,
                     Default::default(),
                 )
-                .await;
+                .await
+                .map_err(|error| error.into_error());
 
             let creates = creates.lock().unwrap().clone();
             if refused && remote_uri.is_none() {
@@ -329,6 +330,7 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
             let error = substrate
                 .ensure_pod_exists(&sandbox, None, None, None, Default::default())
                 .await
+                .map_err(|error| error.into_error())
                 .expect_err(case);
 
             if retryable {

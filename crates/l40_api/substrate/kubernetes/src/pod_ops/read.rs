@@ -214,6 +214,34 @@ impl KubernetesSubstrate {
         self.pod_store.get(&key)
     }
 
+    /// The cached view of `pod_name`, or, when the reflector has none, an
+    /// uncached read: a pod created moments ago may not have reached the
+    /// cache yet. A cached entry is taken as it is, settled or not; see
+    /// [`Self::read_sandbox_pod`] for a read that waits for a settled one.
+    /// The uncached read is bounded by `readiness_pod_get`, as
+    /// [`Self::read_sandbox_pod`]'s is, so an API server that doesn't answer
+    /// fails the caller retryably instead of holding it.
+    pub(crate) async fn lookup_or_fetch_sandbox_pod(
+        &self,
+        pod_name: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
+        if let Some(pod) = self.lookup_sandbox_pod(pod_name) {
+            return Ok(Some(pod));
+        }
+        let budget = self.budgets.readiness_pod_get;
+        match timeout(budget, fetch_sandbox_pod_uncached(&self.k8s, pod_name)).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    pod_name,
+                    timeout_ms = budget.as_millis(),
+                    "bounded Kubernetes pod GET timed out; failing fast"
+                );
+                Err(pod_get_timeout_kube_error(budget))
+            }
+        }
+    }
+
     /// Read a sandbox pod directly from the apiserver, bypassing the
     /// reflector cache. Use on paths that must verify cached terminal state
     /// before deleting a carrier pod.

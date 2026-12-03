@@ -25,7 +25,7 @@ pub use node_info::SimNodeInfoService;
 pub use processes::{SimProcessError, SimProcessSpec, SimProcessTable};
 pub use scripted_worker::{
     CallObserver, ScriptedReply, ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE,
-    start_scripted_worker,
+    start_scripted_worker, start_scripted_worker_serving,
 };
 pub use sequenced_wake::{
     SequencedWakeWorker, SequencedWakeWorkerHandle, start_sequenced_wake_worker,

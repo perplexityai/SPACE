@@ -32,9 +32,15 @@ use pplx_space_sandbox_pod::{
     SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
     SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL,
     SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
-    SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION,
-    SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION, SANDBOX_TRACEPARENT_ANNOTATION,
-    is_environment_label_key,
+    SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_MEMORY_LOSS_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_OPERATION_ID_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_TARGET_ENVIRONMENT_ANNOTATION,
+    SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION,
+    SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION, SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
+    SANDBOX_TRACEPARENT_ANNOTATION, is_environment_label_key,
 };
 
 /// Declares [`SandboxPodKey`] from one list, so a variant can't exist without
@@ -71,6 +77,14 @@ sandbox_pod_keys! {
     SuspendRestoreStorageUri => SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
     SuspendRestoreSourceNode => SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION,
     Checkpoint => SANDBOX_CHECKPOINT_ANNOTATION,
+    RuntimeUpgradeOperationId => SANDBOX_RUNTIME_UPGRADE_OPERATION_ID_ANNOTATION,
+    RuntimeUpgradeTargetState => SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION,
+    RuntimeUpgradeTargetEnvironment => SANDBOX_RUNTIME_UPGRADE_TARGET_ENVIRONMENT_ANNOTATION,
+    RuntimeUpgradeAuthorizationId => SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
+    RuntimeUpgradeAuthorizationReason => SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
+    RuntimeUpgradeMemoryLoss => SANDBOX_RUNTIME_UPGRADE_MEMORY_LOSS_ANNOTATION,
+    RuntimeUpgradeCheckpointLocalArtifactId =>
+        SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
     Traceparent => SANDBOX_TRACEPARENT_ANNOTATION,
     ManagedBy => SANDBOX_MANAGED_BY_LABEL,
     PoolRole => SANDBOX_POOL_ROLE_KEY,
@@ -106,6 +120,8 @@ impl SandboxPodKey {
 /// the view never invents a precedence the source object didn't have.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SandboxContainerState {
+    /// The container's `name`.
+    pub name: Box<str>,
     /// `state.waiting` is set; carries `state.waiting.reason`.
     pub waiting: Option<SandboxContainerWaiting>,
     /// `state.running` is set.
@@ -186,6 +202,20 @@ impl SandboxPodView {
 
     pub fn uid(&self) -> Option<&str> {
         self.uid.as_deref()
+    }
+
+    /// [`Self::uid`] as a [`PodUid`]; `None` without one, or with one that
+    /// isn't a valid UID.
+    pub fn pod_uid(&self) -> Option<pplx_space_k8s_ids::PodUid> {
+        self.uid()
+            .and_then(|uid| pplx_space_k8s_ids::PodUid::parse(uid).ok())
+    }
+
+    /// Whether the pod renders the runtime upgrade `operation_id`: its
+    /// operation annotation names it.
+    pub fn carries_runtime_upgrade(&self, operation_id: uuid::Uuid) -> bool {
+        self.annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+            == Some(operation_id.to_string().as_str())
     }
 
     pub fn resource_version(&self) -> Option<&str> {
@@ -493,10 +523,15 @@ fn slim_container_states(statuses: Option<Vec<ContainerStatus>>) -> Box<[Sandbox
         .into_iter()
         .flatten()
         .map(|status| {
+            let name: Box<str> = status.name.into();
             let Some(state) = status.state else {
-                return SandboxContainerState::default();
+                return SandboxContainerState {
+                    name,
+                    ..SandboxContainerState::default()
+                };
             };
             SandboxContainerState {
+                name,
                 waiting: state.waiting.map(|waiting| SandboxContainerWaiting {
                     reason: waiting.reason.map(Into::into),
                 }),
