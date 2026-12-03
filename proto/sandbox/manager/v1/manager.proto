@@ -9,6 +9,12 @@ import "net/policy/v1/policy.proto";
 import "spaced/operations/v1/operations.proto";
 import "spaced/update/v1/update.proto";
 
+// SandboxManager is a node's sandbox service: sandbox lifecycle, guest
+// operations through spaced, snapshots, network policy and runtime upgrades.
+//
+// Retired; services cannot reserve names, so do not reuse these:
+// ReleaseExecution, Wait, ExportSandbox, ImportSandbox, ExportSnapshot,
+// ImportSnapshot, ListTemplates, Cleanup.
 service SandboxManager {
   // Node-local operator maintenance. Never wakes a dormant sandbox.
   rpc GuestUpdateStatus(GuestUpdateStatusRequest) returns (GuestUpdateOperation);
@@ -66,12 +72,6 @@ service SandboxManager {
 
   // Return btrfs disk usage for explicitly requested sandboxes.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
-
-  // Clean up dead sandboxes and orphaned network allocations.
-  rpc Cleanup(CleanupRequest) returns (CleanupResponse);
-
-  // List available templates.
-  rpc ListTemplates(ListTemplatesRequest) returns (ListTemplatesResponse);
 
   // Pause a running sandbox (freeze vCPUs, process stays alive).
   rpc Pause(PauseRequest) returns (PauseResponse);
@@ -1023,29 +1023,6 @@ message MissingDiskUsageId {
 message GetDiskUsageResponse {
   map<string, uint64> usage_bytes = 1; // sandbox_id -> instance referenced bytes
   repeated MissingDiskUsageId missing_ids = 2;
-}
-
-message CleanupRequest {}
-
-message CleanupResponse {
-  repeated string cleaned_ids = 1;
-}
-
-message ListTemplatesRequest {}
-
-message TemplateInfo {
-  string id = 1;
-  string description = 2;
-  string base = 3;
-  string built_at = 4;
-  uint64 size_bytes = 5;
-  string sha256 = 6;
-  string spaced_version = 7;
-  string spaced_compatibility_family = 8;
-}
-
-message ListTemplatesResponse {
-  repeated TemplateInfo templates = 1;
 }
 
 message PauseRequest {

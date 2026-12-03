@@ -3204,11 +3204,8 @@ twin's. A required pull
 that joins a flight whose owner found the digest cached in another partition
 goes round again, and pulls as the owner when nobody else has started one.
 `ListTemplates` reports each build's partition key in
-`TemplateFullInfo.cache_partition`, and sandbox-manager's template catalog
-reads a build's supplemental `metadata.json` from the directory that key names,
-not its binding's, so an adopted build's metadata comes from its legacy
-directory. A template-manager without partitions leaves it unset, and the
-catalog reads the legacy directory.
+`TemplateFullInfo.cache_partition`; a template-manager without partitions
+leaves it unset.
 Every partition of one digest holds the same rootfs bytes, but only a row says
 a build directory holds them in full.
 Node-manager's template subvolume RPCs carry a partitioned build in

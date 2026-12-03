@@ -1,29 +1,13 @@
 use super::*;
 
 #[test]
-fn template_hash_display_marks_stale_template_hashes() {
+fn template_hash_display_shortens_the_image_hash_after_its_algorithm_prefix() {
     for algorithm in ["sha256", "blake3"] {
-        let mut template_hashes = HashMap::new();
-        template_hashes.insert("seed".to_string(), format!("{algorithm}:abcdef0123459999"));
         let sandbox = SandboxInfo {
-            template: Some("seed".to_string()),
             image_hash: Some(format!("{algorithm}:abcdef0123459999")),
             ..Default::default()
         };
-        assert_eq!(
-            template_hash_display(&sandbox, &template_hashes),
-            "abcdef012345"
-        );
-
-        let sandbox = SandboxInfo {
-            template: Some("seed".to_string()),
-            image_hash: Some(format!("{algorithm}:abcdef0123450000")),
-            ..Default::default()
-        };
-        assert_eq!(
-            template_hash_display(&sandbox, &template_hashes),
-            "abcdef012345*"
-        );
+        assert_eq!(template_hash_display(&sandbox), "abcdef012345");
     }
 }
 

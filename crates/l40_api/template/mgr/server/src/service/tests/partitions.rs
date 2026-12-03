@@ -673,8 +673,8 @@ async fn base_snapshot_reconcile_resolves_an_adopted_legacy_build() {
     assert!(error.contains(&*root.path().to_string_lossy()), "{error}");
 }
 
-/// Each listed build names its row's partition, which names its directory:
-/// sandbox-manager's catalog can't derive it from the binding, since an adopted
+/// Each listed build names its row's partition, which names its directory: a
+/// reader such as node-ctl can't derive it from the binding, since an adopted
 /// legacy build is bound to another environment.
 #[tokio::test]
 async fn list_templates_reports_each_build_s_cache_partition() {

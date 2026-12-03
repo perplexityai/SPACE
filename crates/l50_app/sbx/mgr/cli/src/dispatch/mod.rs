@@ -24,13 +24,11 @@ pub(super) async fn dispatch(
         | Commands::DiskUsage { .. }
         | Commands::Exec { .. }
         | Commands::Update { .. } => core::handle(command, client).await,
-        Commands::Templates
-        | Commands::TemplateSetAutoLifecycle { .. }
+        Commands::TemplateSetAutoLifecycle { .. }
         | Commands::NetworkPolicy { .. }
         | Commands::NetworkState { .. }
         | Commands::NetworkDebug { .. }
-        | Commands::CycleNetGateway { .. }
-        | Commands::Cleanup => admin::handle(command, client).await,
+        | Commands::CycleNetGateway { .. } => admin::handle(command, client).await,
         Commands::Pause { .. }
         | Commands::Resume { .. }
         | Commands::Suspend { .. }

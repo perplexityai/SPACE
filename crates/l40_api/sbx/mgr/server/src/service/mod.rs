@@ -110,19 +110,17 @@ use crate::proto::sandbox_manager_server::SandboxManager;
 use crate::proto::{
     AcknowledgeAutoLifecycleDeleteReceiptsRequest, AcknowledgeAutoLifecycleDeleteReceiptsResponse,
     AdoptPoolSandboxRequest, AdoptPoolSandboxResponse, AutoLifecycleDeleteReceipt, BootMode,
-    CleanupRequest, CleanupResponse, CloneFromDonorRequest, CloneFromDonorResponse, CreateRequest,
-    CreateResponse, CreateTemplateBaseSnapshotRequest, CreateTemplateBaseSnapshotResponse,
-    DeleteRequest, DeleteResponse, DeleteSnapshotsRequest, DeleteSnapshotsResponse,
-    DisableSnapshotsRequest, DisableSnapshotsResponse, EnableSnapshotsRequest,
-    EnableSnapshotsResponse, EnqueueArtifactBackupRequest, EnqueueArtifactBackupResponse,
-    GetDiskUsageRequest, GetDiskUsageResponse, GetEnvRequest, GetEnvResponse,
-    GetNetworkPolicyRequest, GetNetworkPolicyResponse, GetSandboxHealthRequest,
-    GetSandboxHealthResponse, KillRequest, KillResponse, ListAutoLifecycleDeleteReceiptsRequest,
-    ListAutoLifecycleDeleteReceiptsResponse, ListBuildReferencingSandboxesRequest,
-    ListBuildReferencingSandboxesResponse, ListPendingLocalBackupsRequest,
-    ListPendingLocalBackupsResponse, ListRequest, ListResponse, ListSnapshotsRequest,
-    ListSnapshotsResponse, ListTemplatesRequest, ListTemplatesResponse,
-    MissingDiskUsageId as SbxMissingDiskUsageId,
+    CloneFromDonorRequest, CloneFromDonorResponse, CreateRequest, CreateResponse,
+    CreateTemplateBaseSnapshotRequest, CreateTemplateBaseSnapshotResponse, DeleteRequest,
+    DeleteResponse, DeleteSnapshotsRequest, DeleteSnapshotsResponse, DisableSnapshotsRequest,
+    DisableSnapshotsResponse, EnableSnapshotsRequest, EnableSnapshotsResponse,
+    EnqueueArtifactBackupRequest, EnqueueArtifactBackupResponse, GetDiskUsageRequest,
+    GetDiskUsageResponse, GetEnvRequest, GetEnvResponse, GetNetworkPolicyRequest,
+    GetNetworkPolicyResponse, GetSandboxHealthRequest, GetSandboxHealthResponse, KillRequest,
+    KillResponse, ListAutoLifecycleDeleteReceiptsRequest, ListAutoLifecycleDeleteReceiptsResponse,
+    ListBuildReferencingSandboxesRequest, ListBuildReferencingSandboxesResponse,
+    ListPendingLocalBackupsRequest, ListPendingLocalBackupsResponse, ListRequest, ListResponse,
+    ListSnapshotsRequest, ListSnapshotsResponse, MissingDiskUsageId as SbxMissingDiskUsageId,
     MissingDiskUsageReason as SbxMissingDiskUsageReason, NetworkPolicyDetail, PauseRequest,
     PauseResponse, PendingLocalBackup as ProtoPendingLocalBackup, PrepareTeardownSuspendRequest,
     PrepareTeardownSuspendResponse, ResolveSandboxMemoryRequest, ResolveSandboxMemoryResponse,
@@ -149,7 +147,7 @@ use crate::proto::{
     SpacedWaitReadyResponse, SpacedWatchRequest, SpacedWriteBatchRequest, SpacedWriteBatchResponse,
     SpacedWriteRequest, SpacedWriteResponse, StartRequest, StartResponse, StateRequest,
     StateResponse, StatsRequest, StatsResponse, StopRequest, StopResponse, SuspendRequest,
-    SuspendResponse, TeardownSuspendAction, TeardownSuspendOutcome, TemplateInfo,
+    SuspendResponse, TeardownSuspendAction, TeardownSuspendOutcome,
     TemplateNetworkPolicyUpdatedRequest, TemplateNetworkPolicyUpdatedResponse,
     TouchAutoLifecycleRequest, TouchAutoLifecycleResponse, UpdateRequest, UpdateResponse,
     WakeRequest, WakeResponse, WakeTransition, spaced_write_request,
@@ -219,7 +217,6 @@ const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
 /// Answers whether a sandbox's rootfs is on this node's disk; an error means
 /// presence couldn't be verified.
 pub type RootfsPresenceProbe = Arc<dyn Fn(&str) -> std::io::Result<bool> + Send + Sync>;
-const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
 const NET_GATEWAY_SIDECAR_PID_NAME: &str = "space-netgtw-svc";
 
 const MAX_WRITE_BATCH_ENTRIES: usize = pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES;

@@ -21,7 +21,6 @@ pub(super) use periodic::PeriodicInventoryScan;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReconcileSource {
     Startup,
-    Cleanup,
     Periodic,
     #[cfg(test)]
     Test,
@@ -31,7 +30,6 @@ impl ReconcileSource {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Startup => "startup",
-            Self::Cleanup => "cleanup",
             Self::Periodic => "periodic",
             #[cfg(test)]
             Self::Test => "reconcile-test",
@@ -1704,7 +1702,7 @@ pub(super) fn cleanup_orphaned_dirs_in(
 
     // Jail dirs are owned by sandbox UID — sbx-manager can't remove them directly.
     // Orphaned jails are cleaned up by node-manager's cleanup_sandbox RPC during
-    // normal stop/delete flows, and by the Cleanup RPC for startup recovery.
+    // normal stop/delete flows.
 
     cleaned
 }

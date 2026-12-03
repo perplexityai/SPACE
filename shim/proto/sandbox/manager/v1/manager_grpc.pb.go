@@ -37,8 +37,6 @@ const (
 	SandboxManager_ScanCleanupTargets_FullMethodName                     = "/space.sandbox.manager.v1.SandboxManager/ScanCleanupTargets"
 	SandboxManager_ListBuildReferencingSandboxes_FullMethodName          = "/space.sandbox.manager.v1.SandboxManager/ListBuildReferencingSandboxes"
 	SandboxManager_GetDiskUsage_FullMethodName                           = "/space.sandbox.manager.v1.SandboxManager/GetDiskUsage"
-	SandboxManager_Cleanup_FullMethodName                                = "/space.sandbox.manager.v1.SandboxManager/Cleanup"
-	SandboxManager_ListTemplates_FullMethodName                          = "/space.sandbox.manager.v1.SandboxManager/ListTemplates"
 	SandboxManager_Pause_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Pause"
 	SandboxManager_Resume_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Resume"
 	SandboxManager_Wake_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Wake"
@@ -108,6 +106,13 @@ const (
 // SandboxManagerClient is the client API for SandboxManager service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// SandboxManager is a node's sandbox service: sandbox lifecycle, guest
+// operations through spaced, snapshots, network policy and runtime upgrades.
+//
+// Retired; services cannot reserve names, so do not reuse these:
+// ReleaseExecution, Wait, ExportSandbox, ImportSandbox, ExportSnapshot,
+// ImportSnapshot, ListTemplates, Cleanup.
 type SandboxManagerClient interface {
 	// Node-local operator maintenance. Never wakes a dormant sandbox.
 	GuestUpdateStatus(ctx context.Context, in *GuestUpdateStatusRequest, opts ...grpc.CallOption) (*GuestUpdateOperation, error)
@@ -153,10 +158,6 @@ type SandboxManagerClient interface {
 	ListBuildReferencingSandboxes(ctx context.Context, in *ListBuildReferencingSandboxesRequest, opts ...grpc.CallOption) (*ListBuildReferencingSandboxesResponse, error)
 	// Return btrfs disk usage for explicitly requested sandboxes.
 	GetDiskUsage(ctx context.Context, in *GetDiskUsageRequest, opts ...grpc.CallOption) (*GetDiskUsageResponse, error)
-	// Clean up dead sandboxes and orphaned network allocations.
-	Cleanup(ctx context.Context, in *CleanupRequest, opts ...grpc.CallOption) (*CleanupResponse, error)
-	// List available templates.
-	ListTemplates(ctx context.Context, in *ListTemplatesRequest, opts ...grpc.CallOption) (*ListTemplatesResponse, error)
 	// Pause a running sandbox (freeze vCPUs, process stays alive).
 	Pause(ctx context.Context, in *PauseRequest, opts ...grpc.CallOption) (*PauseResponse, error)
 	// Resume a paused sandbox (thaw vCPUs).
@@ -552,26 +553,6 @@ func (c *sandboxManagerClient) GetDiskUsage(ctx context.Context, in *GetDiskUsag
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetDiskUsageResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_GetDiskUsage_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *sandboxManagerClient) Cleanup(ctx context.Context, in *CleanupRequest, opts ...grpc.CallOption) (*CleanupResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(CleanupResponse)
-	err := c.cc.Invoke(ctx, SandboxManager_Cleanup_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *sandboxManagerClient) ListTemplates(ctx context.Context, in *ListTemplatesRequest, opts ...grpc.CallOption) (*ListTemplatesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ListTemplatesResponse)
-	err := c.cc.Invoke(ctx, SandboxManager_ListTemplates_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1272,6 +1253,13 @@ func (c *sandboxManagerClient) ResolveSandboxMemory(ctx context.Context, in *Res
 // SandboxManagerServer is the server API for SandboxManager service.
 // All implementations must embed UnimplementedSandboxManagerServer
 // for forward compatibility.
+//
+// SandboxManager is a node's sandbox service: sandbox lifecycle, guest
+// operations through spaced, snapshots, network policy and runtime upgrades.
+//
+// Retired; services cannot reserve names, so do not reuse these:
+// ReleaseExecution, Wait, ExportSandbox, ImportSandbox, ExportSnapshot,
+// ImportSnapshot, ListTemplates, Cleanup.
 type SandboxManagerServer interface {
 	// Node-local operator maintenance. Never wakes a dormant sandbox.
 	GuestUpdateStatus(context.Context, *GuestUpdateStatusRequest) (*GuestUpdateOperation, error)
@@ -1317,10 +1305,6 @@ type SandboxManagerServer interface {
 	ListBuildReferencingSandboxes(context.Context, *ListBuildReferencingSandboxesRequest) (*ListBuildReferencingSandboxesResponse, error)
 	// Return btrfs disk usage for explicitly requested sandboxes.
 	GetDiskUsage(context.Context, *GetDiskUsageRequest) (*GetDiskUsageResponse, error)
-	// Clean up dead sandboxes and orphaned network allocations.
-	Cleanup(context.Context, *CleanupRequest) (*CleanupResponse, error)
-	// List available templates.
-	ListTemplates(context.Context, *ListTemplatesRequest) (*ListTemplatesResponse, error)
 	// Pause a running sandbox (freeze vCPUs, process stays alive).
 	Pause(context.Context, *PauseRequest) (*PauseResponse, error)
 	// Resume a paused sandbox (thaw vCPUs).
@@ -1600,12 +1584,6 @@ func (UnimplementedSandboxManagerServer) ListBuildReferencingSandboxes(context.C
 }
 func (UnimplementedSandboxManagerServer) GetDiskUsage(context.Context, *GetDiskUsageRequest) (*GetDiskUsageResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDiskUsage not implemented")
-}
-func (UnimplementedSandboxManagerServer) Cleanup(context.Context, *CleanupRequest) (*CleanupResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method Cleanup not implemented")
-}
-func (UnimplementedSandboxManagerServer) ListTemplates(context.Context, *ListTemplatesRequest) (*ListTemplatesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListTemplates not implemented")
 }
 func (UnimplementedSandboxManagerServer) Pause(context.Context, *PauseRequest) (*PauseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Pause not implemented")
@@ -2097,42 +2075,6 @@ func _SandboxManager_GetDiskUsage_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).GetDiskUsage(ctx, req.(*GetDiskUsageRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _SandboxManager_Cleanup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CleanupRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(SandboxManagerServer).Cleanup(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: SandboxManager_Cleanup_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(SandboxManagerServer).Cleanup(ctx, req.(*CleanupRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _SandboxManager_ListTemplates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListTemplatesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(SandboxManagerServer).ListTemplates(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: SandboxManager_ListTemplates_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(SandboxManagerServer).ListTemplates(ctx, req.(*ListTemplatesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3298,14 +3240,6 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDiskUsage",
 			Handler:    _SandboxManager_GetDiskUsage_Handler,
-		},
-		{
-			MethodName: "Cleanup",
-			Handler:    _SandboxManager_Cleanup_Handler,
-		},
-		{
-			MethodName: "ListTemplates",
-			Handler:    _SandboxManager_ListTemplates_Handler,
 		},
 		{
 			MethodName: "Pause",

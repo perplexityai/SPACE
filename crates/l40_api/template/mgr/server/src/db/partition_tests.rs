@@ -140,7 +140,7 @@ fn twins_of_one_rootfs_resolve_their_own_builds() {
 }
 
 /// Same-date builds of different rootfs go to the larger content hash, the
-/// order sandbox-manager's catalog and node-ctl use.
+/// order node-ctl uses.
 #[test]
 fn same_date_builds_resolve_to_the_larger_content_hash() {
     let conn = test_conn();

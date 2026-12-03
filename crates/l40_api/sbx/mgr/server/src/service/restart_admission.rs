@@ -218,8 +218,6 @@ restart_rpcs! {
     SandboxScanCleanupTargets => ("/space.sandbox.manager.v1.SandboxManager/ScanCleanupTargets", ReadOnly),
     SandboxListBuildReferencingSandboxes => ("/space.sandbox.manager.v1.SandboxManager/ListBuildReferencingSandboxes", ReadOnly),
     SandboxGetDiskUsage => ("/space.sandbox.manager.v1.SandboxManager/GetDiskUsage", ReadOnly),
-    SandboxCleanup => ("/space.sandbox.manager.v1.SandboxManager/Cleanup", StateWriter),
-    SandboxListTemplates => ("/space.sandbox.manager.v1.SandboxManager/ListTemplates", ReadOnly),
     SandboxPause => ("/space.sandbox.manager.v1.SandboxManager/Pause", StateWriter),
     SandboxResume => ("/space.sandbox.manager.v1.SandboxManager/Resume", StateWriter),
     SandboxWake => ("/space.sandbox.manager.v1.SandboxManager/Wake", StateWriter),

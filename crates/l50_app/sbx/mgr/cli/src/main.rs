@@ -11,7 +11,7 @@ use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_sandbox_model::ids::sandbox_label_or_id as sandbox_label;
 use pplx_space_sandbox_model::{SandboxId, SandboxSelector};
 use prost_types::Timestamp;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use pplx_space_net_common::proto::{
     EgressDefaultAction as NetworkPolicyAction, NetworkPolicyV1 as NetworkPolicyProto,
@@ -19,12 +19,12 @@ use pplx_space_net_common::proto::{
 };
 use pplx_space_node_api_client::proto::GetControllerStateRequest;
 use pplx_space_sbx_mgr_client::proto::{
-    BootMode, CleanupRequest, CreateRequest, CreateSnapshotRequest, CycleNetGatewayRequest,
-    DeleteRequest, DeleteSnapshotsRequest, DisableSnapshotsRequest, EnableSnapshotsRequest,
-    GetDiskUsageRequest, GetNetworkPolicyRequest, GetSandboxHealthRequest, KillRequest,
-    ListSnapshotsRequest, ListTemplatesRequest, PauseRequest, ResumeRequest, RollbackRequest,
-    SandboxInfo, SandboxListElement, SetAutoLifecyclePolicyRequest, SetNetworkPolicyRequest,
-    SnapshotType, SpacedStartProcessRequest, StartRequest, StateRequest, StatsRequest, StopRequest,
+    BootMode, CreateRequest, CreateSnapshotRequest, CycleNetGatewayRequest, DeleteRequest,
+    DeleteSnapshotsRequest, DisableSnapshotsRequest, EnableSnapshotsRequest, GetDiskUsageRequest,
+    GetNetworkPolicyRequest, GetSandboxHealthRequest, KillRequest, ListSnapshotsRequest,
+    PauseRequest, ResumeRequest, RollbackRequest, SandboxInfo, SandboxListElement,
+    SetAutoLifecyclePolicyRequest, SetNetworkPolicyRequest, SnapshotType,
+    SpacedStartProcessRequest, StartRequest, StateRequest, StatsRequest, StopRequest,
     SuspendRequest, SuspendSnapshotFormat, UpdateRequest, WakeRequest,
 };
 

@@ -386,8 +386,6 @@ pub(super) enum Commands {
     },
     /// List all sandboxes
     List,
-    /// Clean up dead sandboxes (mark as failed)
-    Cleanup,
     /// Show per-sandbox resource stats (network, cgroup CPU/memory/PIDs)
     Stats {
         /// Sandbox ID, long UUID prefix, or short label
@@ -433,8 +431,6 @@ pub(super) enum Commands {
         #[command(flatten)]
         auto_lifecycle: AutoLifecycleArgs,
     },
-    /// List available templates
-    Templates,
     /// Update a template's default auto lifecycle policy
     TemplateSetAutoLifecycle {
         /// Template name
