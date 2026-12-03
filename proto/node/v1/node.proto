@@ -516,10 +516,12 @@ message SyncFirewallRulesResponse {
 }
 
 // What every slot enforced when node-manager observed a round, in the fields
-// of ReportFirewallRulesRequest. Every scalar is set. node-ctl copies it into
-// that request field by field, so add a field to both and have
-// ReportFirewallRules require it: an older node-ctl that drops it then fails
-// closed instead of sending a more favorable report.
+// of ReportFirewallRulesRequest. A current node-manager's census covers only
+// the slots it knows, so its `extra_namespaces` is 0 and no gap is UNOWNED or
+// LISTING_FAILED. Every scalar is set. node-ctl copies it into that request
+// field by field, so add a field to both and have ReportFirewallRules require
+// it: an older node-ctl that drops it then fails closed instead of sending a
+// more favorable report.
 message FirewallRulesObservation {
   string node_id = 1;
   // The round the observation answers.
@@ -538,8 +540,8 @@ message FirewallRulesObservation {
 // The firewall evidence vocabulary below is shared by node-manager's
 // observation and ClusterApi's ReportFirewallRules, so neither reinterprets it.
 
-// Whether the worker accounted for every managed namespace. INCOMPLETE with
-// every slot VERIFIED differs from COMPLETE with one slot FAILED.
+// Whether the worker accounted for every eligible slot it knows. INCOMPLETE
+// with every slot VERIFIED differs from COMPLETE with one slot FAILED.
 enum FirewallRulesCensus {
   FIREWALL_RULES_CENSUS_UNSPECIFIED = 0;
   FIREWALL_RULES_CENSUS_COMPLETE = 1;
@@ -556,9 +558,11 @@ enum FirewallRulesCensusGapKind {
   FIREWALL_RULES_CENSUS_GAP_KIND_UNSPECIFIED = 0;
   // The slot inventory couldn't be read.
   FIREWALL_RULES_CENSUS_GAP_KIND_INVENTORY_FAILED = 1;
-  // The host names no directory that only managed namespaces occupy.
+  // The host names no directory that only managed namespaces occupy. Sent
+  // only by an older node-manager.
   FIREWALL_RULES_CENSUS_GAP_KIND_UNOWNED = 2;
-  // The managed-namespace directory couldn't be listed.
+  // The managed-namespace directory couldn't be listed. Sent only by an older
+  // node-manager.
   FIREWALL_RULES_CENSUS_GAP_KIND_LISTING_FAILED = 3;
   // An eligible slot has no namespace.
   FIREWALL_RULES_CENSUS_GAP_KIND_MISSING = 4;

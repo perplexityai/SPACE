@@ -109,9 +109,9 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
     let (_, item) = observation_and_item(pool).await;
 
     // Slot 1 is bound; leased slot 0 and idle slot 2 keep another ruleset, and
-    // one managed namespace is no slot's.
+    // leased slot 3's namespace is gone.
     use SlotState::{Leased, Ready};
-    let states = [Leased, Leased, Ready];
+    let states = [Leased, Leased, Ready, Leased];
     let bound = bind_slots(BoundSlots::One(SLOT), None, None, WAIT, &states).await;
     // Each slot its own lifecycle, so evidence given another slot's shows.
     let lifecycle = |slot: u32| 10 + i64::from(slot);
@@ -122,7 +122,7 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
         let mut tables = bound.host.tables.lock().unwrap();
         tables.insert(bound.namespaces[slot], installed(11));
     }
-    bound.host.name(7, "mnt");
+    std::fs::remove_file(bound.host.link(3)).unwrap();
     let manager_socket = dir.path().join("node-mgr.sock");
     let manager = tokio::net::UnixListener::bind(&manager_socket).unwrap();
     let stamp = |mut request: Request<()>| {
@@ -189,12 +189,13 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
             "revision_id": assignment.revision_id.to_string(),
             "manager_epoch": EPOCH,
             "census": "incomplete",
-            "census_gaps": [],
-            "extra_namespaces": 1,
+            "census_gaps": [{"gap": "missing", "slot_id": 3}],
+            "extra_namespaces": 0,
             "slots": [
                 slot(0, "failed", Some("rules_mismatch")),
                 slot(1, "verified", None),
                 slot(2, "failed", Some("rules_mismatch")),
+                slot(3, "unknown", Some("namespace_missing")),
             ],
         })
     );

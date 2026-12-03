@@ -151,15 +151,10 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf;
     /// Test seam between the lookup and taking ownership.
     fn looked_up(&self) {}
-    /// A directory only managed namespaces occupy, if the host has one.
-    fn namespace_dir(&self) -> Option<&Path> {
-        None
-    }
     /// Test seam between an observation's last read and its final checks.
     fn observed(&self) {}
 }
 
-/// Declares no namespace directory: `/run/netns` also holds CNI-named ones.
 struct Live;
 
 impl SlotHost for Live {
