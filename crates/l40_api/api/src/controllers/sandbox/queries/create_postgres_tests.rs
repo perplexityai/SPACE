@@ -3777,18 +3777,16 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
     tx.commit().await?;
 
     let element = sandbox_network_policy_element(sandbox_id);
-    let (generation,): (i64,) = sqlx::query_as(sql!(
-        "SELECT generation
-         FROM node_reconcile_queue
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(ReconcileFacet::NetworkPolicy.as_str())
-    .bind(&element)
-    .fetch_one(&db.pool)
-    .await?;
+    let queued =
+        pplx_space_cluster_trigger_queue::test_support::node_refs(&db.pool, node_id).await?;
+    let generation = queued
+        .iter()
+        .find(|queued| {
+            queued.facet == ReconcileFacet::NetworkPolicy.as_str()
+                && queued.element.as_deref() == Some(element.as_str())
+        })
+        .ok_or("the network-policy ref is not queued")?
+        .generation;
     assert_eq!(generation, 0);
 
     let triggers = pplx_space_cluster_trigger_queue::queued_triggers(&db.pool, &[node_id]).await?;

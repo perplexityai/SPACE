@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use pplx_space_cluster_trigger_queue::test_support::all_node_triggers;
 use pplx_space_cluster_trigger_queue::{claim_triggers, complete_claim, enqueue_triggers};
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_firewall_rules_store::test_support::{
@@ -82,12 +83,17 @@ async fn snapshot(pool: &PgPool) -> TestResult<Snapshot> {
     Ok(Snapshot {
         assignments: issue.assignments,
         items: issue.items,
-        triggers: sqlx::query_as(sql!(
-            "SELECT node_id, reasons::text[], generation
-             FROM node_reconcile_triggers ORDER BY node_id"
-        ))
-        .fetch_all(pool)
-        .await?,
+        triggers: all_node_triggers(pool)
+            .await?
+            .into_iter()
+            .map(|trigger| {
+                (
+                    trigger.node_id.as_uuid(),
+                    trigger.reasons,
+                    trigger.generation,
+                )
+            })
+            .collect(),
         observations: issue.observations,
         rollouts: list_rollouts(pool, false, None, NonZeroU32::MAX)
             .await?

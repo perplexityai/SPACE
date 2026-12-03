@@ -13,6 +13,15 @@ postgres = ["node_reconcile_queue", "node_reconcile_triggers"]
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes `test_support::node_refs` and `test_support::all_node_triggers`,
+# reads of every column of one node's queued refs and of every node's
+# trigger, including the ones no production read returns, to other crates'
+# test suites as a dev-dependency feature. This crate's unit tests get them
+# under `cfg(test)`.
+test-support = []
+
 [dependencies]
 sqlx = { workspace = true, features = ["derive", "migrate", "postgres", "runtime-tokio", "time", "tls-rustls-aws-lc-rs", "uuid"] }
 time = { workspace = true }

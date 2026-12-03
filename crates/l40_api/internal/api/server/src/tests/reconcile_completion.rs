@@ -1,3 +1,4 @@
+use pplx_space_cluster_trigger_queue::test_support::node_refs;
 use pplx_space_cluster_trigger_queue::{QueuedRefConflict, queue_node_reconcile_refs};
 
 use super::*;
@@ -21,24 +22,16 @@ async fn queued_ref(
     node_id: NodeId,
     element: &str,
 ) -> TestResult<Option<QueuedRef>> {
-    let row: Option<(i32, String, String, bool)> = sqlx::query_as(sql!(
-        "SELECT attempts, last_error, claim_token, next_attempt_at > updated_at
-         FROM node_reconcile_queue
-         WHERE node_id = $1 AND facet = $2 AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(FACET)
-    .bind(element)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(
-        |(attempts, last_error, claim_token, backing_off)| QueuedRef {
-            attempts,
-            last_error,
-            claim_token,
-            backing_off,
-        },
-    ))
+    Ok(node_refs(pool, node_id)
+        .await?
+        .into_iter()
+        .find(|queued| queued.facet == FACET && queued.element.as_deref().unwrap_or("") == element)
+        .map(|queued| QueuedRef {
+            attempts: queued.attempts,
+            last_error: queued.last_error,
+            claim_token: queued.claim_token,
+            backing_off: queued.next_attempt_at > queued.updated_at,
+        }))
 }
 
 /// Whether `node_id` has an `ApplyFailed` condition for `sandbox_id`'s ref,

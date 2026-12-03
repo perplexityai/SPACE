@@ -11,6 +11,7 @@ use pplx_space_auto_lifecycle::{
 };
 use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
 use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_cluster_trigger_queue::test_support::node_refs;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_db_test_fixtures::{
     insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state, publish_ready_disk_artifact,
@@ -1562,14 +1563,7 @@ async fn unknown_sandbox_publish_does_not_enqueue_desired_state() -> TestResult 
     let observed_node_id = observed_state(&db.pool, sandbox_id).await?.node_id;
     assert_eq!(observed_node_id, Some(node_id));
 
-    let queued: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM node_reconcile_queue
-         WHERE node_id = $1",
-    )
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let queued = node_refs(&db.pool, node_id).await?.len();
     assert_eq!(queued, 0);
     Ok(())
 }
@@ -1630,32 +1624,26 @@ async fn assigned_sandbox_publish_enqueues_desired_state_once() -> TestResult {
     tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
 
-    let desired_state_queued: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM node_reconcile_queue
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let element = sandbox_id.to_string();
+    let desired_state_queued = node_refs(&db.pool, node_id)
+        .await?
+        .iter()
+        .filter(|queued| {
+            queued.facet == FACET_SANDBOX_DESIRED_STATE
+                && queued.element.as_deref() == Some(element.as_str())
+        })
+        .count();
     assert_eq!(desired_state_queued, 1);
 
-    let network_policy_queued: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM node_reconcile_queue
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3",
-    )
-    .bind(node_id)
-    .bind(FACET_NETWORK_POLICY)
-    .bind(NetworkPolicyTarget::sandbox(sandbox_id).as_element_string())
-    .fetch_one(&db.pool)
-    .await?;
+    let element = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
+    let network_policy_queued = node_refs(&db.pool, node_id)
+        .await?
+        .iter()
+        .filter(|queued| {
+            queued.facet == FACET_NETWORK_POLICY
+                && queued.element.as_deref() == Some(element.as_str())
+        })
+        .count();
     assert_eq!(network_policy_queued, 1);
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
@@ -1668,14 +1656,7 @@ async fn assigned_sandbox_publish_enqueues_desired_state_once() -> TestResult {
     tx.commit().await?;
     assert_eq!(accepted.accepted, 1);
 
-    let queue_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM node_reconcile_queue
-         WHERE node_id = $1",
-    )
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let queue_rows = node_refs(&db.pool, node_id).await?.len();
     assert_eq!(queue_rows, 2);
     Ok(())
 }
@@ -1979,14 +1960,7 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
     let observed_node_id = observed_state(&db.pool, sandbox_id).await?.node_id;
     assert_eq!(observed_node_id, Some(active_node_id));
 
-    let queued_refs: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM node_reconcile_queue
-         WHERE node_id = $1",
-    )
-    .bind(active_node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let queued_refs = node_refs(&db.pool, active_node_id).await?.len();
     assert_eq!(queued_refs, 2);
     Ok(())
 }

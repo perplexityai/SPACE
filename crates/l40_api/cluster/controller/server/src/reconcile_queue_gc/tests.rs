@@ -776,6 +776,7 @@ mod postgres {
 
     use pplx_space_accounts::NodeId;
     use pplx_space_cluster_trigger_queue::ref_claims::{claim_node_refs, dead_letter_claimed_ref};
+    use pplx_space_cluster_trigger_queue::test_support::node_refs;
     use pplx_space_cluster_trigger_queue::{
         QueuedRefConflict, claim_triggers, dead_letter_claim, enqueue_triggers,
         queue_node_reconcile_refs, queued_triggers,
@@ -1012,13 +1013,13 @@ mod postgres {
     }
 
     async fn live_queue_count(pool: &PgPool, node_id: NodeId) -> TestResult<i64> {
-        Ok(sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_queue
-             WHERE node_id = $1 AND dead_at IS NULL",
-        )
-        .bind(node_id)
-        .fetch_one(pool)
-        .await?)
+        let queued = node_refs(pool, node_id).await?;
+        Ok(i64::try_from(
+            queued
+                .iter()
+                .filter(|queued| queued.dead_at.is_none())
+                .count(),
+        )?)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1105,12 +1106,7 @@ mod postgres {
         insert_trigger(&db.pool, ready, BETWEEN, true).await?;
         assert_eq!(store.prune_dead(RETENTION, 2).await?.total(), 2);
         assert_eq!(store.prune_dead(RETENTION, 10).await?.total(), 1);
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_queue WHERE node_id = $1",
-        )
-        .bind(ready)
-        .fetch_one(&db.pool)
-        .await?;
+        let remaining = node_refs(&db.pool, ready).await?.len();
         assert_eq!(remaining, 1, "the dead ref within retention is kept");
 
         let mut listed = Vec::new();

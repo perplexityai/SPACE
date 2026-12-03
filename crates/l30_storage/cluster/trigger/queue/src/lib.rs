@@ -18,6 +18,8 @@ pub mod queue_gc;
 mod reconcile_refs;
 pub mod ref_claims;
 pub mod signal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub use depth::{
     ReconcileQueueDepth, ReconcileQueueStaleClaims, TriggerQueueDepth, reconcile_queue_depth,
     reconcile_queue_stale_claims, trigger_queue_depth,

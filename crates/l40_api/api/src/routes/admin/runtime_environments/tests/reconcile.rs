@@ -232,15 +232,15 @@ async fn a_write_makes_a_backing_off_ref_due_at_once() -> TestResult {
     let (status, body) = h.set_default(environment(0)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_each_target_queued(&h.db.pool, &targets).await?;
-    let (attempts, last_error, due): (i32, String, bool) = sqlx::query_as(sql!(
-        "SELECT attempts, last_error, next_attempt_at <= NOW()
-         FROM node_reconcile_queue
-         WHERE node_id = $1 AND facet = 'runtime-provisioning' AND element = ''"
-    ))
-    .bind(targets[0])
-    .fetch_one(&h.db.pool)
-    .await?;
-    assert_eq!((attempts, last_error.as_str(), due), (0, "", true));
+    let queued = trigger_queue::test_support::node_refs(&h.db.pool, targets[0]).await?;
+    let queued = queued
+        .iter()
+        .find(|queued| queued.facet == "runtime-provisioning" && queued.element.is_none())
+        .ok_or("the ref is not queued")?;
+    assert_eq!(
+        (queued.attempts, queued.last_error.as_str(), queued.due),
+        (0, "", true)
+    );
     Ok(())
 }
 
