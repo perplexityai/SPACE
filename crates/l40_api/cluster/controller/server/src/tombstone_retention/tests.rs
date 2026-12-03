@@ -240,17 +240,11 @@ async fn store_prunes_expired_deleted_template_without_releases_or_inventory() -
         delete_template(&db.pool, name).await?;
     }
     // Time passing: the old delete was requested past retention.
-    let aged = sqlx::query(sql!(
-        "UPDATE templates
-            SET delete_requested_at = NOW() - INTERVAL '8 days'
-          WHERE name = 'old-deleted-template'"
-    ))
-    .execute(&db.pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the old template is gone".into());
-    }
+    pplx_space_template_test_fixtures::aged::template_delete_requested_eight_days_ago(
+        &db.pool,
+        "old-deleted-template",
+    )
+    .await?;
 
     let report = TombstoneRetentionStore::new(db.pool.clone())
         .prune_tombstones(Duration::from_secs(7 * 24 * 60 * 60), 100)

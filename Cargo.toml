@@ -186,6 +186,7 @@ members = [
     "crates/l30_storage/node/test/fixtures",
     "crates/l30_storage/snapshot/test/fixtures",
     "crates/l30_storage/public/operation/test/fixtures",
+    "crates/l30_storage/template/test/fixtures",
     "crates/l30_storage/db/migrate",
     "crates/l10_foundation/dependency/drain",
     "crates/l20_domain/ecw/credential",
@@ -665,6 +666,7 @@ pplx-space-sandbox-test-fixtures = { path = "crates/l30_storage/sandbox/test/fix
 pplx-space-node-test-fixtures = { path = "crates/l30_storage/node/test/fixtures" }
 pplx-space-snapshot-test-fixtures = { path = "crates/l30_storage/snapshot/test/fixtures" }
 pplx-space-public-operation-test-fixtures = { path = "crates/l30_storage/public/operation/test/fixtures" }
+pplx-space-template-test-fixtures = { path = "crates/l30_storage/template/test/fixtures" }
 pplx-space-sandbox-residency = { path = "crates/l30_storage/sandbox/residency" }
 pplx-space-sandbox-quarantine-store = { path = "crates/l30_storage/sandbox/quarantine/store" }
 pplx-space-sandbox-routability = { path = "crates/l30_storage/sandbox/routability" }

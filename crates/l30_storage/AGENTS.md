@@ -67,7 +67,9 @@ is a store.
   `pplx-space-public-operation-test-fixtures` (path
   `public/operation/test/fixtures`), raw `public_operations` and
   `public_idempotency_records` writes for time passing and another
-  release's statements.
+  release's statements; `pplx-space-template-test-fixtures` (path
+  `template/test/fixtures`), raw writes of the template and template-release
+  stores' tables for time passing and another release's rows.
 - Does not belong: a fixture only the owning crate's tests use (those
   tests); test doubles and fixtures that are not one area's rows or objects
   (`test_support`, as `pplx-space-db-test-fixtures` holds the database setup

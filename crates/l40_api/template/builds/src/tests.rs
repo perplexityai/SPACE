@@ -179,10 +179,12 @@ async fn build_admission_accepts_owner_digest(
     if unprefixed {
         // A release an older registration recorded without the `sha256:`
         // prefix.
-        sqlx::query(sql!("UPDATE template_releases SET hash = $1 WHERE template_name = 'private-base' AND hash = $2"))
-            .bind(hash_a.strip_prefix("sha256:").unwrap())
-            .bind(&hash_a)
-            .execute(&db.pool).await?;
+        pplx_space_template_test_fixtures::other_release::release_hash_spelled_bare(
+            &db.pool,
+            "private-base",
+            &hash_a,
+        )
+        .await?;
     }
     let pinned = format!("private-base@{hash_a}");
     let mut submission = base_submission(pinned.clone(), OrgId::from_uuid(owner));
@@ -356,14 +358,11 @@ async fn build_submission_grants_the_base_before_dispatch(
     )
     .await?;
     // Backdated: only time passing ages a grant.
-    sqlx::query(sql!(
-        "UPDATE template_build_base_grants
-         SET granted_at = NOW() - CASE WHEN id = $1 THEN INTERVAL '8 days'
-                                       ELSE INTERVAL '2 hours' END
-         WHERE template_id = 'child' OR id = $1"
-    ))
-    .bind(stale_grant)
-    .execute(&db.pool)
+    pplx_space_template_test_fixtures::aged::stale_base_grant_and_template_grants_aged(
+        &db.pool,
+        stale_grant,
+        "child",
+    )
     .await?;
     let second = store
         .record_base_grant(OrgId::from_uuid(owner), &child, &base)
@@ -885,13 +884,10 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         )
         .await?;
         // Backdated past the longest validity: only time passing ages a grant.
-        sqlx::query(sql!(
-            "UPDATE template_system_publication_grants
-             SET granted_at = NOW() - INTERVAL '8 days'
-             WHERE id = $1"
-        ))
-        .bind(grant.as_uuid())
-        .execute(&db.pool)
+        pplx_space_template_test_fixtures::aged::system_publication_grant_granted_eight_days_ago(
+            &db.pool,
+            grant.as_uuid(),
+        )
         .await?;
         TestDbResult::Ok(())
     };
@@ -930,13 +926,10 @@ async fn system_build_withdraws_its_publication_grant_when_dispatch_fails() -> T
         TEST_ORG,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE template_tenant_publication_grants
-         SET granted_at = NOW() - INTERVAL '8 days'
-         WHERE id = $1"
-    ))
-    .bind(tenant_grant.as_uuid())
-    .execute(&db.pool)
+    pplx_space_template_test_fixtures::aged::tenant_publication_grant_granted_eight_days_ago(
+        &db.pool,
+        tenant_grant.as_uuid(),
+    )
     .await?;
     controller
         .submit_template_build(submission(TemplateBuildTarget::Organization(

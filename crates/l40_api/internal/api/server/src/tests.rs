@@ -1842,33 +1842,36 @@ async fn template_release_resolution_characterization() -> TestResult {
             seed_template(pool, name, org, visibility, desired_state).await?;
         }
     }
-    let release = |template: &'static str, hash: String, age: &'static str, org: Option<Uuid>| {
-        sqlx::query_scalar::<_, Uuid>(sql!(
-            "INSERT INTO template_releases (template_name, type, hash, org_id, created_at)
-             VALUES ($1, 'fc', $2, $3, NOW() - $4::INTERVAL)
-             RETURNING id"
-        ))
-        .bind(template)
-        .bind(hash)
-        .bind(org)
-        .bind(age)
-        .fetch_one(pool)
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let release = |template: &'static str,
+                   hash: String,
+                   age: std::time::Duration,
+                   org: Option<Uuid>| async move {
+        pplx_space_template_test_fixtures::aged::release_registered(
+            pool,
+            template,
+            &hash,
+            org.map(OrgId::from_uuid),
+            pplx_space_template_test_fixtures::DbTime::Ago(age),
+        )
+        .await
     };
     // `dual_prefixed`: never the answer, since `dual_bare` owns the storage.
-    release(generic, sha('9'), "8 days", None).await?;
-    let older_owner = release(generic, sha('8'), "10 days", None).await?;
-    let bare = release(generic, hex('a'), "5 days", None).await?;
-    let prefixed = release(generic, sha('b'), "4 days", None).await?;
-    let blake3 = release(generic, blake('c'), "3 days", None).await?;
-    let latest_holder = release(generic, sha('d'), "6 days", None).await?;
-    let newest_created = release(generic, sha('e'), "1 hour", None).await?;
-    let dual_bare = release(generic, hex('9'), "7 days", None).await?;
-    let private = release(private_name, sha('f'), "1 day", Some(owner)).await?;
-    let untagged_older = release(untagged, sha('1'), "2 days", None).await?;
-    let untagged_newest = release(untagged, sha('2'), "1 day", None).await?;
-    let untagged_oldest = release(untagged, sha('3'), "3 days", None).await?;
-    let deleting = release(deleting_name, sha('7'), "1 day", None).await?;
-    release(generic, hex('8'), "9 days", None).await?;
+    release(generic, sha('9'), 8 * DAY, None).await?;
+    let older_owner = release(generic, sha('8'), 10 * DAY, None).await?;
+    let bare = release(generic, hex('a'), 5 * DAY, None).await?;
+    let prefixed = release(generic, sha('b'), 4 * DAY, None).await?;
+    let blake3 = release(generic, blake('c'), 3 * DAY, None).await?;
+    let latest_holder = release(generic, sha('d'), 6 * DAY, None).await?;
+    let newest_created = release(generic, sha('e'), HOUR, None).await?;
+    let dual_bare = release(generic, hex('9'), 7 * DAY, None).await?;
+    let private = release(private_name, sha('f'), DAY, Some(owner)).await?;
+    let untagged_older = release(untagged, sha('1'), 2 * DAY, None).await?;
+    let untagged_newest = release(untagged, sha('2'), DAY, None).await?;
+    let untagged_oldest = release(untagged, sha('3'), 3 * DAY, None).await?;
+    let deleting = release(deleting_name, sha('7'), DAY, None).await?;
+    release(generic, hex('8'), 9 * DAY, None).await?;
     for (template, release, tag) in [
         (generic, bare, "legacy"),
         (generic, newest_created, "latest"),
@@ -5060,11 +5063,7 @@ async fn fresh_build_grant_unlocks_private_base_for_builders_only() -> TestResul
     // Build history is not authorization: a recorded job for the owning
     // organization on this builder grants nothing once the grant is gone:
     // aged past every validity, retention removes it.
-    sqlx::query(sql!(
-        "UPDATE template_build_base_grants SET granted_at = NOW() - INTERVAL '8 days'"
-    ))
-    .execute(pool)
-    .await?;
+    pplx_space_template_test_fixtures::aged::every_base_grant_granted_eight_days_ago(pool).await?;
     pplx_space_template_store::build_base_grants::delete_expired(pool).await?;
     if !pplx_space_template_store::build_jobs::record_accepted(
         pool,
@@ -5084,14 +5083,13 @@ async fn fresh_build_grant_unlocks_private_base_for_builders_only() -> TestResul
 
     // An unpinned grant ages out after the window the pin should have closed.
     let aged_grant = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_build_base_grants
-             (id, template_id, base_template_name, org_id, granted_at)
-         VALUES ($1, 'private-child', 'private-base', $2, NOW() - INTERVAL '2 hours')"
-    ))
-    .bind(aged_grant)
-    .bind(owner)
-    .execute(pool)
+    pplx_space_template_test_fixtures::aged::base_grant_issued_two_hours_ago(
+        pool,
+        aged_grant,
+        "private-child",
+        "private-base",
+        OrgId::from_uuid(owner),
+    )
     .await?;
     assert!(!release_visible_from(&fixture, "private-base", &hash, builder_ip, None).await?);
 
@@ -5135,11 +5133,10 @@ async fn fresh_build_grant_unlocks_private_base_for_builders_only() -> TestResul
     assert!(!release_visible_from(&fixture, "private-base", &hash, worker_ip, None).await?);
 
     // A pinned grant does not last forever either.
-    sqlx::query(sql!(
-        "UPDATE template_build_base_grants SET granted_at = NOW() - INTERVAL '8 days'
-         WHERE template_id = 'private-child'"
-    ))
-    .execute(pool)
+    pplx_space_template_test_fixtures::aged::base_grants_of_template_granted_eight_days_ago(
+        pool,
+        "private-child",
+    )
     .await?;
     assert!(!release_visible_from(&fixture, "private-base", &hash, builder_ip, None).await?);
 

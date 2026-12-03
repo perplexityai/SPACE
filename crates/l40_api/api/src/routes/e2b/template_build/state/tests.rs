@@ -1,6 +1,5 @@
 use super::*;
 use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
-use pplx_space_sql_locator::sql;
 use pplx_space_template_store::build_blobs;
 use rstest::rstest;
 use sqlx::PgPool;
@@ -59,14 +58,12 @@ async fn insert_unowned_blob(
     files_hash: &str,
     blob_sha256: &str,
 ) -> TestDbResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO template_build_blobs (template_id, files_hash, blob_sha256, org_id)
-         VALUES ($1, $2, $3, NULL)"
-    ))
-    .bind(name.as_str())
-    .bind(files_hash)
-    .bind(blob_sha256)
-    .execute(pool)
+    pplx_space_template_test_fixtures::other_release::unowned_build_blob(
+        pool,
+        name.as_str(),
+        files_hash,
+        blob_sha256,
+    )
     .await?;
     Ok(())
 }

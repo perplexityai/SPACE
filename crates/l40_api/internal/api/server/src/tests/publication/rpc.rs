@@ -9,9 +9,14 @@ use pplx_space_rpc_auth::{
         projected_token, serve_token_reviews,
     },
 };
+use pplx_space_template_test_fixtures::{DbTime, aged};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn token(account: &str) -> String {
     static TOKENS: std::sync::OnceLock<std::collections::BTreeMap<&'static str, String>> =
@@ -363,13 +368,7 @@ async fn run() -> TestResult {
         0
     );
     let expired = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_system_publication_grants (id, template_name, granted_at)
-         VALUES ($1, 'code-runtime', NOW() - INTERVAL '8 days')"
-    ))
-    .bind(expired)
-    .execute(&db.pool)
-    .await?;
+    aged::system_publication_grant_issued_eight_days_ago(&db.pool, expired, "code-runtime").await?;
     let other_template = grant_system_publication(&db.pool, "seed").await?;
     for (proof, expected) in [
         (None, Code::PermissionDenied),
@@ -676,21 +675,18 @@ async fn grant_tenant_publication(
     template: &str,
     org: Uuid,
     builder: Option<Uuid>,
-    age: Option<&str>,
+    age: Option<Duration>,
 ) -> TestResult<Uuid> {
     let grant = Uuid::now_v7();
     if let Some(age) = age {
-        sqlx::query(sql!(
-            "INSERT INTO template_tenant_publication_grants
-                 (id, template_name, org_id, builder_node_id, granted_at)
-             VALUES ($1, $2, $3, $4, NOW() - $5::INTERVAL)"
-        ))
-        .bind(grant)
-        .bind(template)
-        .bind(org)
-        .bind(builder)
-        .bind(age)
-        .execute(pool)
+        aged::tenant_publication_grant_issued(
+            pool,
+            grant,
+            template,
+            OrgId::from_uuid(org),
+            builder.map(NodeId::from_uuid),
+            DbTime::Ago(age),
+        )
         .await?;
         return Ok(grant);
     }
@@ -912,8 +908,8 @@ fn tenant_publication_rejects_invalid_grants(
         let (name, owner, pinned, age) = match invalid {
             InvalidGrant::WrongOrg => ("tenant-out", Uuid::from_u128(2), None, None),
             InvalidGrant::WrongTarget => ("other-target", tenant, None, None),
-            InvalidGrant::ExpiredUnpinned => ("tenant-out", tenant, None, Some("2 hours")),
-            InvalidGrant::ExpiredPinned => ("tenant-out", tenant, Some(builder), Some("8 days")),
+            InvalidGrant::ExpiredUnpinned => ("tenant-out", tenant, None, Some(2 * HOUR)),
+            InvalidGrant::ExpiredPinned => ("tenant-out", tenant, Some(builder), Some(8 * DAY)),
             InvalidGrant::WrongBuilder | InvalidGrant::DeletedBuilder => {
                 let other =
                     insert_k8s_node(pool, std::net::Ipv4Addr::new(10, 0, 0, 41), "builder").await?;
@@ -1060,10 +1056,10 @@ fn tenant_grant_cannot_authorize_a_system_template() -> TestResult {
 
 #[rstest::rstest]
 #[case::fresh_unpinned(false, None)]
-#[case::queued_pinned(true, Some("2 days"))]
+#[case::queued_pinned(true, Some(2 * DAY))]
 fn tenant_publication_consumes_the_grant_once(
     #[case] pinned: bool,
-    #[case] age: Option<&'static str>,
+    #[case] age: Option<Duration>,
 ) -> TestResult {
     in_publication_process(|| async move {
         let mut fixture = PublicationServer::start().await?;

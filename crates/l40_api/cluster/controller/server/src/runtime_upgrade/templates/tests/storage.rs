@@ -2,6 +2,7 @@
 //! encryption, and the execution metadata a build records.
 
 use super::*;
+use pplx_space_template_test_fixtures::{aged, other_release};
 
 /// A release whose storage locations are encrypted under its owner's key is
 /// still the campaign's to move but can't be yet: its item fails, counting
@@ -13,7 +14,6 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
     let org = pplx_space_accounts_store::organizations::create_organization(
         fixture.pool(),
         pplx_space_accounts_store::NewOrganization {
@@ -45,35 +45,36 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
         Some(pplx_space_accounts::OrgId::from_uuid(org)),
     )
     .await?;
-    sqlx::query("UPDATE template_releases SET org_id = $2 WHERE id = $1")
-        .bind(release)
-        .bind(org)
-        .execute(fixture.pool())
+    // Registered once the template has its owner, so registration gives the
+    // release that owner and its location takes the release's;
+    // `Fixture::release` would leave both unowned.
+    let hash = release_hash(1);
+    let release = fixture
+        .register(
+            "seed",
+            &hash,
+            Some(&serde_json::to_value(requirements(
+                &fixture.catalog,
+                fixture.e0,
+            ))?),
+        )
         .await?;
-    // The fixture's one location, now taking its release's new owner.
-    let [location] = <[String; 1]>::try_from(
-        pplx_space_template_release_store::storage_locations(fixture.pool(), release).await?,
-    )
-    .map_err(|locations| format!("expected one storage location, got {locations:?}"))?;
+    let location = fixture.publish("seed", &hash, None)?;
     let location = pplx_space_template_release_store::registration::insert_storage_location(
         fixture.pool(),
         release,
-        Some(pplx_space_accounts::OrgId::from_uuid(org)),
+        None,
         &location,
     )
     .await?
     .ok_or("the release exists")?
     .id;
-    sqlx::query(
-        "INSERT INTO template_release_storage_location_encrypted_fields (
-             template_release_storage_location_id, org_id, master_key_id, wrapped_dek,
-             storage_connection_string
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00')",
+    other_release::storage_location_encrypted_fields(
+        fixture.pool(),
+        location,
+        pplx_space_accounts::OrgId::from_uuid(org),
+        master_key,
     )
-    .bind(location)
-    .bind(org)
-    .bind(master_key)
-    .execute(fixture.pool())
     .await?;
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
@@ -107,24 +108,18 @@ async fn a_later_location_serves_the_manifest_the_first_lacks() -> TestResult {
         return Ok(());
     };
     fixture.template("legacy").await?;
-    let (release, hash) = fixture.release("legacy", 3, None).await?;
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(release)
-        .execute(fixture.pool())
+    let hash = release_hash(3);
+    let release = fixture.register("legacy", &hash, None).await?;
+    // Older than the fixture's location, recorded before it: it serves
+    // metadata.json, but no manifest.json.
+    fixture
+        .storage_location(
+            release,
+            &format!("s3://partial-bucket/space/templates/legacy/{hash}?region=us-east-1"),
+        )
         .await?;
-    // Older than the fixture's location: it serves metadata.json, but no
-    // manifest.json.
-    sqlx::query(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string, created_at)
-         VALUES ($1, $2, now() - INTERVAL '1 day')",
-    )
-    .bind(release)
-    .bind(format!(
-        "s3://partial-bucket/space/templates/legacy/{hash}?region=us-east-1"
-    ))
-    .execute(fixture.pool())
-    .await?;
+    let location = fixture.publish("legacy", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     let prefix = format!("space/templates/legacy/{hash}");
     let document = serde_json::to_vec(&TemplateMetadata {
         id: "legacy".to_owned(),
@@ -258,11 +253,10 @@ async fn an_unbound_release_is_the_initial_environments() -> TestResult {
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(release)
-        .execute(fixture.pool())
-        .await?;
+    let hash = release_hash(1);
+    let release = fixture.register("seed", &hash, None).await?;
+    let location = fixture.publish("seed", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     let driver = fixture.driver();
     let SubjectScan::Page(page) = driver
         .find_subjects(
@@ -341,31 +335,34 @@ async fn a_later_storage_location_serves_when_the_first_doesnt() -> TestResult {
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
-    // Older than the location that has the build, and empty.
-    sqlx::query(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string, created_at)
-         VALUES ($1, $2, now() - INTERVAL '1 day')",
-    )
-    .bind(release)
-    .bind(format!(
-        "s3://empty-bucket/space/templates/seed/{hash}?region=us-east-1"
-    ))
-    .execute(fixture.pool())
-    .await?;
+    let hash = release_hash(1);
+    let release = fixture
+        .register(
+            "seed",
+            &hash,
+            Some(&serde_json::to_value(requirements(
+                &fixture.catalog,
+                fixture.e0,
+            ))?),
+        )
+        .await?;
+    // Older than the location that has the build, recorded before it, and
+    // empty.
+    fixture
+        .storage_location(
+            release,
+            &format!("s3://empty-bucket/space/templates/seed/{hash}?region=us-east-1"),
+        )
+        .await?;
+    let location = fixture.publish("seed", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     // Newer, serving the build, and refusing the twin's document.
-    sqlx::query(
-        "INSERT INTO template_release_storage_locations
-             (template_release_id, storage_connection_string, created_at)
-         VALUES ($1, $2, now() + INTERVAL '1 day')",
-    )
-    .bind(release)
-    .bind(format!(
-        "s3://read-only-bucket/space/templates/seed/{hash}?region=us-east-1"
-    ))
-    .execute(fixture.pool())
-    .await?;
+    fixture
+        .storage_location(
+            release,
+            &format!("s3://read-only-bucket/space/templates/seed/{hash}?region=us-east-1"),
+        )
+        .await?;
     // It serves both of the build's documents, so only its refused write
     // keeps it from the twin.
     for document in ["metadata.json", "manifest.json"] {
@@ -424,10 +421,7 @@ async fn a_release_recording_no_execution_is_twinned_only_as_x86_64() -> TestRes
     for (name, byte, arch) in [("plain", 1u8, None), ("arm", 2u8, Some("aarch64"))] {
         fixture.template(name).await?;
         let (release, hash) = fixture.release(name, byte, None).await?;
-        sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-            .bind(release)
-            .execute(fixture.pool())
-            .await?;
+        aged::release_without_execution_metadata(fixture.pool(), release).await?;
         let prefix = format!("space/templates/{name}/{hash}");
         let document = TemplateMetadata {
             id: name.to_owned(),
@@ -491,11 +485,10 @@ async fn a_build_recording_execution_only_in_its_manifest_is_checked_against_it(
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(release)
-        .execute(fixture.pool())
-        .await?;
+    let hash = release_hash(1);
+    let release = fixture.register("seed", &hash, None).await?;
+    let location = fixture.publish("seed", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     let prefix = format!("space/templates/seed/{hash}");
     fixture.objects.put(
         BUCKET,
@@ -544,11 +537,10 @@ async fn an_empty_metadata_document_is_read_as_none() -> TestResult {
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(release)
-        .execute(fixture.pool())
-        .await?;
+    let hash = release_hash(1);
+    let release = fixture.register("seed", &hash, None).await?;
+    let location = fixture.publish("seed", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     let prefix = format!("space/templates/seed/{hash}");
     fixture
         .objects
@@ -638,18 +630,18 @@ async fn a_release_recorded_before_boot_components_is_twinned() -> TestResult {
         return Ok(());
     };
     fixture.template("seed").await?;
-    let (release, hash) = fixture.release("seed", 1, None).await?;
     let mut execution = serde_json::to_value(requirements(&fixture.catalog, fixture.e0))?;
     let object = execution
         .as_object_mut()
         .expect("execution metadata is an object");
     object.remove("environment");
     object.insert("components".to_owned(), serde_json::json!([]));
-    sqlx::query("UPDATE template_releases SET execution_metadata = $2 WHERE id = $1")
-        .bind(release)
-        .bind(&execution)
-        .execute(fixture.pool())
-        .await?;
+    // Registered with that metadata, as a build recording no environment or
+    // components registers it today; its documents are the fixture's.
+    let hash = release_hash(1);
+    let release = fixture.register("seed", &hash, Some(&execution)).await?;
+    let location = fixture.publish("seed", &hash, None)?;
+    fixture.storage_location(release, &location).await?;
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     let reconciler = fixture.reconciler();
