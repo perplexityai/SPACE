@@ -387,7 +387,8 @@ pub type SubstrateKind = NodeManagedBy;
 /// const the statement binds (such as the admin node registry's
 /// `REGISTRY_SUBSTRATE`), and code that maps a variant to a value (a wire
 /// label, a route identity, a constructed target) may match it. Facts about
-/// the running substrate are the api crate's `SubstrateCapabilities`. Each
+/// the running substrate are the `SubstrateCapabilities` that the `Substrate`
+/// wrapper's `capabilities()` returns. Each
 /// caller says what its decision does with the answer and with a label that
 /// does not parse.
 impl SubstrateKind {

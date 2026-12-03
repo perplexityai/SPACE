@@ -995,7 +995,7 @@ impl KubernetesSubstrate {
     /// Whether this substrate's creates boot the twin they resolve to: the
     /// Kubernetes worker boots a create's required environment, which a pod
     /// carries only with the environment placement gate `on`
-    /// (`Substrate::boots_template_twins` in `pplx-space-api`).
+    /// (`Substrate::boots_template_twins` in `pplx-space-sandbox-lifecycle`).
     pub(crate) fn boots_template_twins(&self) -> bool {
         self.capabilities().boots_required_environment && self.k8s.environment_placement.refuses()
     }
@@ -1102,7 +1102,7 @@ impl KubernetesSubstrate {
     }
 
     /// Count `ids`'s live sandboxes from the sandbox-pod reflector. See
-    /// `Substrate::live_sandboxes_for_client` in `pplx-space-api`.
+    /// `Substrate::live_sandboxes_for_client` in `pplx-space-sandbox-lifecycle`.
     pub fn live_sandboxes_for_client(
         &self,
         ids: &pplx_space_substrate::CountedIds,
