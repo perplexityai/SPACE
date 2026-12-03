@@ -1,11 +1,14 @@
+use std::num::NonZeroU32;
+
 use pplx_space_cluster_trigger_queue::{claim_triggers, complete_claim, enqueue_triggers};
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_firewall_rules_store::test_support::{
-    lapse, make_checks_due, rollout, save_targets, set_phase, supersede, wait_for_lock_waiters,
+    StoredAssignment, StoredItem, issue_snapshot, lapse, make_checks_due, rollout, save_targets,
+    set_phase, supersede, wait_for_lock_waiters,
 };
 use pplx_space_firewall_rules_store::{
     Acceptance, Census, Failure, PendingRound, RevisionId, SlotEvidence, SlotOutcome, Stamp,
-    accept_report,
+    accept_report, list_rollouts, rollout_phase,
 };
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
@@ -13,7 +16,6 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::*;
@@ -65,59 +67,39 @@ async fn set_reachable(pool: &PgPool, node: NodeId, reachable: bool) -> TestResu
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     /// Node, generation and revision of each assignment.
-    assignments: Vec<(Uuid, i64, Uuid)>,
-    items: Vec<Item>,
+    assignments: Vec<StoredAssignment>,
+    items: Vec<StoredItem>,
     /// Node, reasons and generation of each wakeup.
     triggers: Vec<(Uuid, Vec<String>, i64)>,
-    observations: i64,
+    observations: u64,
     /// Phase and revision of each rollout.
     rollouts: Vec<(String, Uuid)>,
     adopted: Option<Uuid>,
 }
 
-#[derive(Debug, PartialEq, sqlx::FromRow)]
-struct Item {
-    node_id: Uuid,
-    phase: String,
-    attempts: i64,
-    lease_token: Option<Uuid>,
-    lease_expires_at: Option<OffsetDateTime>,
-    issued_assignment_generation: Option<i64>,
-    issued_at: Option<OffsetDateTime>,
-    next_check_at: Option<OffsetDateTime>,
-}
-
 async fn snapshot(pool: &PgPool) -> TestResult<Snapshot> {
+    let issue = issue_snapshot(pool).await?;
     Ok(Snapshot {
-        assignments: sqlx::query_as(sql!(
-            "SELECT node_id, assignment_generation, revision_id
-             FROM firewall_rules_node_assignments ORDER BY node_id"
-        ))
-        .fetch_all(pool)
-        .await?,
-        items: sqlx::query_as(sql!(
-            "SELECT node_id, phase, attempts, lease_token, lease_expires_at,
-                    issued_assignment_generation, issued_at, next_check_at
-             FROM firewall_rules_rollout_items ORDER BY node_id"
-        ))
-        .fetch_all(pool)
-        .await?,
+        assignments: issue.assignments,
+        items: issue.items,
         triggers: sqlx::query_as(sql!(
             "SELECT node_id, reasons::text[], generation
              FROM node_reconcile_triggers ORDER BY node_id"
         ))
         .fetch_all(pool)
         .await?,
-        observations: sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM firewall_rules_node_observations"
-        ))
-        .fetch_one(pool)
-        .await?,
-        rollouts: sqlx::query_as(sql!(
-            "SELECT phase, to_revision_id FROM firewall_rules_rollouts"
-        ))
-        .fetch_all(pool)
-        .await?,
+        observations: issue.observations,
+        rollouts: list_rollouts(pool, false, None, NonZeroU32::MAX)
+            .await?
+            .rollouts
+            .into_iter()
+            .map(|rollout| {
+                (
+                    rollout_phase(rollout.phase).to_owned(),
+                    rollout.to_revision_id.0,
+                )
+            })
+            .collect(),
         adopted: pplx_space_firewall_rules_store::read_adopted(pool)
             .await?
             .map(|(id, _)| id.0),
@@ -749,11 +731,12 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
     }
     assert_eq!(tick_with(&db.pool, &config).await?, []);
     let after = snapshot(&db.pool).await?;
-    let generations: Vec<_> = after.assignments.iter().map(|a| (a.0, a.1)).collect();
-    assert_eq!(
-        generations,
-        [(unissued.as_uuid(), 1), (issued.as_uuid(), 1)]
-    );
+    let generations: Vec<_> = after
+        .assignments
+        .iter()
+        .map(|a| (a.node_id, a.assignment_generation))
+        .collect();
+    assert_eq!(generations, [(unissued, 1), (issued, 1)]);
     assert!(after.items.iter().all(|item| item.lease_token.is_none()));
     assert_eq!(after.items[0].attempts, 0, "{unissued} kept a charge");
 
