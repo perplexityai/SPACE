@@ -120,7 +120,8 @@ pub enum StartError {
     SlotTaken,
     #[error("node {0} can't enforce the candidate firewall revision")]
     Unqualified(NodeId),
-    /// A rollout without targets would hold the only slot for good.
+    /// A rollout without targets would hold the only slot until an operator
+    /// aborts it.
     #[error("there is no live Kubernetes worker to target")]
     NoLiveWorkers,
     #[error(
@@ -179,8 +180,8 @@ impl Targets for Unapproved {
 }
 
 /// Every live Kubernetes worker, offline ones included: an offline target
-/// holds the rollout's slot until it proves, and otherwise only an abort,
-/// which no verb offers yet, frees it.
+/// holds the rollout's slot until it proves or an operator aborts the
+/// rollout (`:abort`).
 struct EveryLiveWorker;
 
 impl Targets for EveryLiveWorker {
