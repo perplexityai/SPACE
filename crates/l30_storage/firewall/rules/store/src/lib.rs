@@ -37,9 +37,10 @@
 //! rolling rollout once every saved target is done, adopting its revision;
 //! [`all_targets_done`] says, unlocked, whether it might.
 //!
-//! [`pause_rollout`], [`resume_rollout`] and [`promote_rollout`] are an
-//! operator's phase changes. Promotion trusts the canary's done item and
-//! confirms only its assignment; resume is never a promotion.
+//! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
+//! [`abort_rollout`] are an operator's phase changes. Promotion trusts the
+//! canary's done item and confirms only its assignment; resume is never a
+//! promotion; abort is final and rolls nothing back.
 
 use std::fmt;
 
@@ -72,8 +73,8 @@ pub use lease::{
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
 pub use operator::{
-    ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, pause_rollout, promote_rollout,
-    resume_rollout,
+    ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout, pause_rollout,
+    promote_rollout, resume_rollout,
 };
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
 pub use read::{StoredStateError, read_adopted, read_revision_by_id};
