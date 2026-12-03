@@ -286,12 +286,12 @@ async fn job_writes_preserve_owner_and_legacy_nulls(
         conflict,
         Err(TemplateBuildJobsStoreError::OwnershipConflict)
     ));
-    let rows: Vec<(String, Option<uuid::Uuid>)> = sqlx::query_as(sql!(
-        "SELECT build_id, org_id FROM template_build_jobs WHERE template_id = $1 ORDER BY build_id"
-    ))
-    .bind(name.as_str())
-    .fetch_all(&fixture.db.pool)
-    .await?;
+    let rows: Vec<(String, Option<uuid::Uuid>)> =
+        crate::test_support::build_jobs(&fixture.db.pool, &name)
+            .await?
+            .into_iter()
+            .map(|row| (row.build_id, row.org_id))
+            .collect();
     assert_eq!(
         rows,
         vec![
@@ -325,12 +325,9 @@ async fn input_writes_reject_a_different_template_owner(
         rejected,
         Err(TemplateBuildJobsStoreError::OwnershipConflict)
     ));
-    let count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM template_build_jobs WHERE template_id = $1"
-    ))
-    .bind(name.as_str())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let count = crate::test_support::build_jobs(&fixture.db.pool, &name)
+        .await?
+        .len();
     assert_eq!(count, 1);
     Ok(())
 }
@@ -500,6 +497,11 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
     let fixture = store_fixture.await?;
     let pool = &fixture.db.pool;
     let seed = TemplateName::parse("seed").unwrap();
+    // The database clock, read before the writes: the grants' ages are
+    // database times.
+    let clock: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT clock_timestamp()"))
+        .fetch_one(pool)
+        .await?;
     let stale = pplx_space_accounts::SystemPublicationGrantId::new();
     crate::publication_grants::insert_system(pool, stale, &seed).await?;
     // Backdated past the longest validity: only time passing ages a grant.
@@ -514,24 +516,24 @@ async fn system_publication_grants_are_per_submission_and_swept_when_stale(
 
     let first = fixture.store.record_system_publication_grant(&seed).await?;
     let second = fixture.store.record_system_publication_grant(&seed).await?;
-    let grants: Vec<(uuid::Uuid, bool)> = sqlx::query_as(sql!(
-        "SELECT id, granted_at > NOW() - INTERVAL '1 minute'
-         FROM template_system_publication_grants
-         WHERE template_name = 'seed'
-         ORDER BY granted_at, id"
-    ))
-    .fetch_all(pool)
-    .await?;
+    let recent = clock - time::Duration::minutes(1);
+    let grants: Vec<(uuid::Uuid, bool)> = crate::test_support::system_publication_grants(pool)
+        .await?
+        .into_iter()
+        .filter(|grant| grant.template_name == "seed")
+        .map(|grant| (grant.id, grant.granted_at > recent))
+        .collect();
     assert_eq!(
         grants,
         vec![(first.as_uuid(), true), (second.as_uuid(), true)]
     );
 
     fixture.store.revoke_system_publication_grant(first).await?;
-    let remaining: Vec<uuid::Uuid> =
-        sqlx::query_scalar(sql!("SELECT id FROM template_system_publication_grants"))
-            .fetch_all(pool)
-            .await?;
+    let remaining: Vec<uuid::Uuid> = crate::test_support::system_publication_grants(pool)
+        .await?
+        .into_iter()
+        .map(|grant| grant.id)
+        .collect();
     assert_eq!(remaining, vec![second.as_uuid()]);
     Ok(())
 }
@@ -591,13 +593,19 @@ async fn tenant_publication_grants_are_per_submission_and_pinned_to_their_builde
             },
         )
         .await?;
-    let grants: Vec<(uuid::Uuid, String, uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(sql!(
-        "SELECT id, template_name, org_id, builder_node_id
-             FROM template_tenant_publication_grants
-             ORDER BY id"
-    ))
-    .fetch_all(pool)
-    .await?;
+    let grants: Vec<(uuid::Uuid, String, uuid::Uuid, Option<uuid::Uuid>)> =
+        crate::test_support::tenant_publication_grants(pool)
+            .await?
+            .into_iter()
+            .map(|grant| {
+                (
+                    grant.id,
+                    grant.template_name,
+                    grant.org_id,
+                    grant.builder_node_id,
+                )
+            })
+            .collect();
     assert_eq!(
         grants,
         vec![

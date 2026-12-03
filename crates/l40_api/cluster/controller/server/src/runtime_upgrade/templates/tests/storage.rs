@@ -316,9 +316,16 @@ async fn an_unbound_release_is_the_initial_environments() -> TestResult {
         driver.move_release(&toward_e0, twin).await,
         Ok(Moved::Done)
     ));
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM template_releases")
-        .fetch_one(fixture.pool())
-        .await?;
+    // Every release, summed over the population's groups.
+    let rows: i64 = pplx_space_template_release_store::lookup::release_population(
+        fixture.pool(),
+        false,
+        fixture.e0,
+    )
+    .await?
+    .iter()
+    .map(|group| group.template_releases)
+    .sum();
     assert_eq!(rows, 2, "no initial-bound row beside the unbound one");
     Ok(())
 }

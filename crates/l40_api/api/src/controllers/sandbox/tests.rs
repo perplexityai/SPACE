@@ -967,15 +967,13 @@ mod template_release_resolution_postgres_tests {
         .await?;
         insert_builder_observed_template(&db.pool, template_name, republished_hash).await?;
 
-        let before_modified_at = sqlx::query_scalar::<_, time::OffsetDateTime>(
-            "SELECT modified_at
-             FROM template_release_tags
-             WHERE template_name = $1
-               AND tag = 'latest'",
+        let before_modified_at = pplx_space_template_store::test_support::tag_modified_at(
+            &db.pool,
+            template_name,
+            "latest",
         )
-        .bind(template_name)
-        .fetch_one(&db.pool)
-        .await?;
+        .await?
+        .ok_or("no latest tag")?;
         let resolved = resolve_template_release(
             &Db::from(db.pool.clone()),
             &format!("{template_name}:latest").parse()?,
@@ -984,15 +982,25 @@ mod template_release_resolution_postgres_tests {
             ReleaseMissReport::Classified,
         )
         .await?;
-        let latest = sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(
-            "SELECT template_release_id, modified_at
-             FROM template_release_tags
-             WHERE template_name = $1
-               AND tag = 'latest'",
+        let mut tx = db.pool.begin().await?;
+        let latest_release = pplx_space_template_store::release_tags::current_release_locked(
+            &mut *tx,
+            template_name,
+            "latest",
         )
-        .bind(template_name)
-        .fetch_one(&db.pool)
-        .await?;
+        .await?
+        .ok_or("no latest tag")?;
+        tx.commit().await?;
+        let latest = (
+            latest_release,
+            pplx_space_template_store::test_support::tag_modified_at(
+                &db.pool,
+                template_name,
+                "latest",
+            )
+            .await?
+            .ok_or("no latest tag")?,
+        );
         let protected = pplx_space_cluster_pool::WarmPoolStore::new(
             pplx_space_postgres_pool::Db::from(db.pool.clone()),
         )

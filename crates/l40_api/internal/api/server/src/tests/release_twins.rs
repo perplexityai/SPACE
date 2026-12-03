@@ -815,15 +815,14 @@ async fn tag_target(pool: &sqlx::PgPool, tag: &str) -> TestResult<Uuid> {
     Ok(stored_tag(pool, tag).await?.ok_or("no such tag")?)
 }
 
-/// When tag `stable` of [`TEMPLATE`] last moved: no verb reads it back, and
-/// warm-pool retention ranks releases by it.
+/// When tag `stable` of [`TEMPLATE`] last moved: no production verb reads it
+/// back, and warm-pool retention ranks releases by it.
 async fn stable_tag_modified_at(pool: &sqlx::PgPool) -> TestResult<time::OffsetDateTime> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT modified_at FROM template_release_tags
-         WHERE template_name = 'code-runtime' AND tag = 'stable'"
-    ))
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_template_store::test_support::tag_modified_at(pool, TEMPLATE, "stable")
+            .await?
+            .ok_or("no stable tag")?,
+    )
 }
 
 /// A twin shares its original's template and hash. The tags a registration

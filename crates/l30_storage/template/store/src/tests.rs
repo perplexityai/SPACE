@@ -1518,3 +1518,276 @@ async fn node_policy_reads_answer_only_templates_the_node_may_see() -> TestResul
     );
     Ok(())
 }
+
+/// Register `node_id` as a ready Kubernetes builder, as the node sync does.
+async fn register_k8s_builder(pool: &PgPool, node_id: NodeId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &format!("builder-{node_id}"),
+            uid: &format!("{node_id}-uid"),
+            role: pplx_space_node_model::NodeRole::Builder,
+            address: Some("10.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The test-only tag read returns when a tag last moved: a new tag's
+/// creation time, a later time once it moves, and no time for a tag the
+/// template doesn't have. Moving one tag leaves another's time alone.
+#[tokio::test(flavor = "current_thread")]
+async fn the_tag_modified_at_read_follows_the_tag_writes() -> TestResult {
+    let db = pg_test_db().await?;
+    register(&db.pool, "tagged", None).await?;
+    let first = insert_release(&db.pool, "tagged").await?;
+    let second = insert_release(&db.pool, "tagged").await?;
+    let modified_at = |tag| crate::test_support::tag_modified_at(&db.pool, "tagged", tag);
+
+    assert_eq!(modified_at("latest").await?, None);
+    let latest = release_tags::upsert(&db.pool, first, "tagged", "latest").await?;
+    let stable = release_tags::upsert(&db.pool, first, "tagged", "stable").await?;
+    assert_eq!(modified_at("latest").await?, Some(latest.created_at));
+    assert_eq!(modified_at("stable").await?, Some(stable.created_at));
+
+    release_tags::upsert(&db.pool, second, "tagged", "latest").await?;
+    let moved = modified_at("latest").await?.expect("the moved tag");
+    assert!(moved > latest.created_at, "a move stamps a later time");
+    assert_eq!(modified_at("stable").await?, Some(stable.created_at));
+    assert_eq!(
+        crate::test_support::tag_modified_at(&db.pool, "other", "latest").await?,
+        None
+    );
+    Ok(())
+}
+
+/// The test-only grant reads return every grant the grant verbs record, of
+/// every template, with what each verb wrote, and lose a grant only when a
+/// verb withdraws it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_grant_reads_return_every_recorded_grant_whole() -> TestResult {
+    let db = pg_test_db().await?;
+    let other = insert_org(&db.pool).await?;
+    register(&db.pool, "base", None).await?;
+    let builder = NodeId::new();
+    register_k8s_builder(&db.pool, builder).await?;
+    // Ids in the opposite order to the inserts, so the grant-time orders
+    // differ from id order.
+    let (lower, higher) = (Uuid::now_v7(), Uuid::now_v7());
+
+    // The database clock, read once before the writes: every grant is
+    // recorded at or after it, and within a minute of it.
+    let before: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db.pool)
+        .await?;
+    let after = before + time::Duration::minutes(1);
+    crate::build_base_grants::insert(&db.pool, higher, &name("child"), &name("base"), seed_org())
+        .await?;
+    crate::build_base_grants::insert(&db.pool, lower, &name("other-child"), &name("base"), other)
+        .await?;
+    crate::build_base_grants::pin_to_builder(&db.pool, higher, builder).await?;
+    let base = crate::test_support::base_grants(&db.pool).await?;
+    assert_eq!(
+        base.iter()
+            .map(|grant| {
+                (
+                    grant.id,
+                    grant.template_id.as_str(),
+                    grant.base_template_name.as_str(),
+                    grant.org_id,
+                    grant.builder_node_id,
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (
+                higher,
+                "child",
+                "base",
+                SEED_ORG_ID,
+                Some(builder.as_uuid())
+            ),
+            (lower, "other-child", "base", other.as_uuid(), None),
+        ]
+    );
+    assert!(
+        base.iter()
+            .all(|grant| (before..=after).contains(&grant.granted_at)),
+        "{base:?} recorded between {before} and {after}"
+    );
+    assert!(base[0].granted_at < base[1].granted_at);
+
+    let (lower, higher) = (
+        SystemPublicationGrantId::new(),
+        SystemPublicationGrantId::new(),
+    );
+    publication_grants::insert_system(&db.pool, higher, &name("seed")).await?;
+    publication_grants::insert_system(&db.pool, lower, &name("code-runtime")).await?;
+    let system = crate::test_support::system_publication_grants(&db.pool).await?;
+    assert_eq!(
+        system
+            .iter()
+            .map(|grant| (grant.id, grant.template_name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (higher.as_uuid(), "seed"),
+            (lower.as_uuid(), "code-runtime")
+        ]
+    );
+    assert!(
+        system
+            .iter()
+            .all(|grant| (before..=after).contains(&grant.granted_at)),
+        "{system:?} recorded between {before} and {after}"
+    );
+    assert!(system[0].granted_at < system[1].granted_at);
+    publication_grants::delete_system(&db.pool, higher).await?;
+    assert_eq!(
+        crate::test_support::system_publication_grants(&db.pool)
+            .await?
+            .iter()
+            .map(|grant| grant.id)
+            .collect::<Vec<_>>(),
+        [lower.as_uuid()]
+    );
+
+    let (lower, higher, withdrawn) = (
+        TenantPublicationGrantId::new(),
+        TenantPublicationGrantId::new(),
+        TenantPublicationGrantId::new(),
+    );
+    publication_grants::insert_tenant(&db.pool, withdrawn, &name("tenant-a"), seed_org()).await?;
+    publication_grants::insert_tenant(&db.pool, higher, &name("tenant-a"), seed_org()).await?;
+    publication_grants::insert_tenant(&db.pool, lower, &name("tenant-b"), other).await?;
+    publication_grants::pin_tenant_to_builder(&db.pool, higher, builder).await?;
+    publication_grants::delete_tenant(&db.pool, withdrawn).await?;
+    assert_eq!(
+        crate::test_support::tenant_publication_grants(&db.pool).await?,
+        [
+            crate::test_support::StoredTenantPublicationGrant {
+                id: lower.as_uuid(),
+                template_name: "tenant-b".into(),
+                org_id: other.as_uuid(),
+                builder_node_id: None,
+            },
+            crate::test_support::StoredTenantPublicationGrant {
+                id: higher.as_uuid(),
+                template_name: "tenant-a".into(),
+                org_id: SEED_ORG_ID,
+                builder_node_id: Some(builder.as_uuid()),
+            },
+        ]
+    );
+    // Backdated past the longest validity: only time passing ages a grant.
+    // The reads still return such grants, so a check that a sweep left none
+    // shows the sweep ran.
+    let aged_base = Uuid::now_v7();
+    crate::build_base_grants::insert(
+        &db.pool,
+        aged_base,
+        &name("aged"),
+        &name("base"),
+        seed_org(),
+    )
+    .await?;
+    let aged_system = SystemPublicationGrantId::new();
+    publication_grants::insert_system(&db.pool, aged_system, &name("aged")).await?;
+    let aged_tenant = TenantPublicationGrantId::new();
+    publication_grants::insert_tenant(&db.pool, aged_tenant, &name("aged"), seed_org()).await?;
+    sqlx::query(
+        "UPDATE template_build_base_grants
+         SET granted_at = NOW() - INTERVAL '8 days' WHERE id = $1",
+    )
+    .bind(aged_base)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE template_system_publication_grants
+         SET granted_at = NOW() - INTERVAL '8 days' WHERE id = $1",
+    )
+    .bind(aged_system.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE template_tenant_publication_grants
+         SET granted_at = NOW() - INTERVAL '8 days' WHERE id = $1",
+    )
+    .bind(aged_tenant.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert!(
+        crate::test_support::base_grants(&db.pool)
+            .await?
+            .iter()
+            .any(|grant| grant.id == aged_base)
+    );
+    assert!(
+        crate::test_support::system_publication_grants(&db.pool)
+            .await?
+            .iter()
+            .any(|grant| grant.id == aged_system.as_uuid())
+    );
+    assert!(
+        crate::test_support::tenant_publication_grants(&db.pool)
+            .await?
+            .iter()
+            .any(|grant| grant.id == aged_tenant.as_uuid())
+    );
+    Ok(())
+}
+
+/// The test-only build-job read returns every row of its template, whichever
+/// verb wrote it and whichever organization recorded it, and no other
+/// template's.
+#[tokio::test(flavor = "current_thread")]
+async fn the_build_job_read_returns_every_row_of_its_template() -> TestResult {
+    let db = pg_test_db().await?;
+    let other = insert_org(&db.pool).await?;
+    let (template, elsewhere) = (name("built"), name("elsewhere"));
+    let spec = build_jobs::BuildSpec {
+        tags: &[],
+        cpu_count: None,
+        memory_mb: None,
+    };
+    assert!(build_jobs::record_spec(&db.pool, &template, "b-spec", seed_org(), spec).await?);
+    assert!(build_jobs::record_spec(&db.pool, &template, "c-foreign", other, spec).await?);
+    assert!(build_jobs::record_spec(&db.pool, &elsewhere, "d-elsewhere", seed_org(), spec).await?);
+    assert!(
+        build_jobs::record_accepted(
+            &db.pool,
+            build_jobs::AcceptedBuild {
+                template: &template,
+                build_id: "a-accepted",
+                daemon_job_id: BuildRunId::new(),
+                builder_node_id: None,
+                org_id: seed_org(),
+            },
+        )
+        .await?
+    );
+    let job = |build_id: &str, org_id: OrgId| crate::test_support::StoredBuildJob {
+        build_id: build_id.into(),
+        org_id: Some(org_id.as_uuid()),
+    };
+    assert_eq!(
+        crate::test_support::build_jobs(&db.pool, &template).await?,
+        [
+            job("a-accepted", seed_org()),
+            job("b-spec", seed_org()),
+            job("c-foreign", other),
+        ]
+    );
+    assert_eq!(
+        crate::test_support::build_jobs(&db.pool, &elsewhere).await?,
+        [job("d-elsewhere", seed_org())]
+    );
+    Ok(())
+}
