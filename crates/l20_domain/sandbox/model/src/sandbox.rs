@@ -101,56 +101,6 @@ impl From<ExecutionGeneration> for i64 {
     }
 }
 
-/// Runtime adapter intent for atomically releasing one sandbox execution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutionReleaseIntent {
-    Stop,
-    Delete,
-}
-
-impl ExecutionReleaseIntent {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stop => "stop",
-            Self::Delete => "delete",
-        }
-    }
-}
-
-impl fmt::Display for ExecutionReleaseIntent {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Why sandbox-manager retained lifecycle ownership during execution release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutionReleaseDetachReason {
-    UnknownLifecycle,
-    LifecycleNotReleasable,
-    ManagerCleanupInProgress,
-    ExecutionGenerationMismatch,
-    SandboxRowMissing,
-}
-
-impl ExecutionReleaseDetachReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnknownLifecycle => "unknown_lifecycle",
-            Self::LifecycleNotReleasable => "lifecycle_not_releasable",
-            Self::ManagerCleanupInProgress => "manager_cleanup_in_progress",
-            Self::ExecutionGenerationMismatch => "execution_generation_mismatch",
-            Self::SandboxRowMissing => "sandbox_row_missing",
-        }
-    }
-}
-
-impl fmt::Display for ExecutionReleaseDetachReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 #[cfg(feature = "sqlx")]
 impl pplx_space_sql_codec::Type<pplx_space_sql_codec::Postgres> for ExecutionGeneration {
     fn type_info() -> pplx_space_sql_codec::postgres::PgTypeInfo {
