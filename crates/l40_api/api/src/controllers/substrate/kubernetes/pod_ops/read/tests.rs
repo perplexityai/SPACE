@@ -584,10 +584,8 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
 async fn unfenced_teardown_settled_resolver_rechecks_lagging_pending_cache() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        &db.pool, sandbox_id, "started",
-    )
-    .await?;
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started")
+        .await?;
 
     let temp_store = K8sStore::new(
         db.pool.clone(),
@@ -647,10 +645,8 @@ async fn missing_pod_cleanup_refusal_surfaces_retryable_contention_instead_of_ab
     const CONCURRENT_UID: &str = "concurrent-uid-b";
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        &db.pool, sandbox_id, "started",
-    )
-    .await?;
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started")
+        .await?;
     let store = K8sStore::new(
         db.pool.clone(),
         TEST_SANDBOX_NAMESPACE.to_string(),

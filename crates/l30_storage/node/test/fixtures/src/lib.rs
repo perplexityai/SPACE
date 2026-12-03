@@ -8,6 +8,9 @@
 //! synced node's is. [`ready_worker_node_uid`] is the Node UID it registers,
 //! for a test whose code under test compares it.
 //!
+//! [`register_k8s_node_fixture`] registers one under a Node name, with the
+//! node id the inventory derives from that name.
+//!
 //! Any other kind of crate in the stack reaches this crate only through
 //! `[dev-dependencies]`: it is a test-fixtures crate beside the store whose
 //! rows it writes (`crates/l30_storage/AGENTS.md`). The store's own tests,
@@ -16,4 +19,4 @@
 
 mod nodes;
 
-pub use nodes::{insert_ready_worker_node, ready_worker_node_uid};
+pub use nodes::{insert_ready_worker_node, ready_worker_node_uid, register_k8s_node_fixture};

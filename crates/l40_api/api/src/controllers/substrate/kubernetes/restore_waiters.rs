@@ -68,7 +68,7 @@ impl RestoreWaiters {
 
     /// [`Self::new`] whose poller re-observes an in-flight restore at least
     /// every `max_poll_interval` instead of every [`RESTORE_POLL_INTERVAL`].
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn with_max_poll_interval(
         store: K8sStore,
         shutdown_token: CancellationToken,

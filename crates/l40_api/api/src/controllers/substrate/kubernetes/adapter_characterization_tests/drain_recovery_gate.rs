@@ -29,8 +29,8 @@ use super::super::test_fixtures::{
     KubeLog, kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
 };
 use super::super::test_fixtures::{substrate_with_store, substrate_with_store_and_client};
-use super::super::tests::insert_test_sandbox_row;
 use super::*;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 /// A Kubernetes worker [`node_in_drain`] registered: its node id and the
 /// name and UID of its Kubernetes Node.
@@ -182,7 +182,7 @@ async fn started_on_a_v2_node(
     phase: Option<&str>,
 ) -> Result<(SandboxId, Sandbox), BoxError> {
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
     let node_id = node_in_drain(pool, Some("v2"), phase).await?.id;
     place_on(pool, sandbox_id, node_id).await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
@@ -307,7 +307,7 @@ async fn resident_with_a_lost_pod(
     BoxError,
 > {
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(pool, sandbox_id, lifecycle.as_str()).await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, lifecycle.as_str()).await?;
     let node = node_in_drain(pool, engine, phase).await?;
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
     insert_execution(

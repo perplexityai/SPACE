@@ -162,10 +162,11 @@ crates/l20_domain/rpc/status/protocol/**
 # ci/scripts/check-kind-exclusions.py, which fails when a non-test target
 # compiles a file one of these matches, with every feature on; a module
 # gated on a feature being off is not covered.
-# Not excluded: `test_support.rs`, `test_support/` and test_fixtures.rs
-# outside crates/l40_api/, since most sit behind a `test-support` feature,
-# which compiles them into non-test targets and can unify into a release
-# build (crates/test_support/** is not listed above, and stays unlisted);
+# Not excluded: `test_support.rs`, `test_support/` and every test_fixtures.rs
+# but the two `#[cfg(test)]` ones in crates/l40_api/api listed below, since
+# most sit behind a `test-support` feature, which compiles them into
+# non-test targets and can unify into a release build
+# (crates/test_support/** is not listed above, and stays unlisted);
 # space_smoke/**, the Kind suite itself; and `#[cfg(test)]` code inline in a
 # listed production file, which a path cannot tell apart, so changing it
 # still runs Kind.
@@ -178,4 +179,5 @@ crates/l20_domain/rpc/status/protocol/**
 !crates/**/*_test_fixture.rs
 !crates/**/*_test_fixtures.rs
 !crates/**/*_test_support.rs
-!crates/l40_api/**/test_fixtures.rs
+!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/api/src/routes/admin/test_fixtures.rs

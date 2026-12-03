@@ -58,7 +58,8 @@ is a store.
 
 - Belongs: `pplx-space-sandbox-test-fixtures` (path `sandbox/test/fixtures`),
   raw `sandboxes` and `sandbox_k8s_executions` writes for states no store
-  verb can produce from a test; `pplx-space-node-test-fixtures` (path
+  verb can produce from a test, and the Kubernetes seeds through those verbs
+  that two crates' tests share; `pplx-space-node-test-fixtures` (path
   `node/test/fixtures`), Kubernetes worker nodes registered through the
   node-registration store's writer; `pplx-space-snapshot-test-fixtures`
   (path `snapshot/test/fixtures`), raw snapshot-catalog writes for states no

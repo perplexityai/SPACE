@@ -24,8 +24,8 @@ use super::super::test_fixtures::{
     KubeReply, KubeRequest, kube_status, pod_path, pod_reply, requests_matching,
     scripted_kube_client, scripted_kube_client_async,
 };
-use super::super::tests::insert_test_sandbox_row;
 use super::*;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 const SPACED_WAIT_READY: &str = "WorkerApi/SpacedWaitReady";
 const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
@@ -151,7 +151,7 @@ async fn create_bounds_stalled_readiness_pod_gets(
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
     let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
     let writer = Arc::new(Mutex::new(writer));
@@ -457,7 +457,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
 
     let state = Arc::new(ApiserverState::default());
     let probe_reply = match failure {
@@ -740,7 +740,7 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "creating").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     let worker = match owner_pod {
         OwnerPod::ReachableGuestSilent => {
             start_scripted_worker(ScriptedWorkerConfig::new([(

@@ -7,6 +7,7 @@
 //! - `sandbox_controller`: `SandboxController` or its helpers.
 //! - `direct_substrate`: `DirectSubstrate`.
 //! - `dispatch`: the `Substrate` wrapper's dispatch to the adapter.
+//! - `controller_fixtures`: the fixtures `controllers::test_fixtures` seeds.
 //!
 //! They build the adapter with `kubernetes::test_fixtures`.
 
@@ -14,6 +15,8 @@
 // read it as test code; `#[path]` keeps the module names.
 #[path = "kubernetes_tests/cluster_admission_tests.rs"]
 mod cluster_admission;
+#[path = "kubernetes_tests/controller_fixtures_tests.rs"]
+mod controller_fixtures;
 #[path = "kubernetes_tests/direct_substrate_tests.rs"]
 mod direct_substrate;
 #[path = "kubernetes_tests/dispatch_tests.rs"]

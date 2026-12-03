@@ -125,7 +125,7 @@ async fn suspended_subject(
         Suspended::ByUser => "suspended",
         Suspended::ByEvacuation => "paused",
     };
-    insert_test_sandbox_row(pool, sandbox_id, initial_lifecycle).await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, initial_lifecycle).await?;
     // The worker the execution names, registered as node sync registers it.
     let mut node_tx = pool.begin().await?;
     let registered = pplx_space_node_registration_store::register_k8s_node(
@@ -533,11 +533,17 @@ async fn a_stopped_start_off_a_blocked_environment_wakes_by_the_upgrade(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&pool, sandbox_id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, lifecycle).await?;
     // `node-a`, registered as node sync registers it: its id is
     // `worker_node_id()`, the id derived from the Node name the retired
     // execution below records.
-    let node_id = crate::test_support::kubernetes::insert_kubernetes_worker_node(&pool).await?;
+    let node_id = pplx_space_node_test_fixtures::register_k8s_node_fixture(
+        &pool,
+        crate::controllers::substrate::kubernetes::test_fixtures::WORKER_NODE,
+        pplx_space_node_model::NodeRole::Worker,
+        crate::controllers::substrate::kubernetes::test_fixtures::POD_IP,
+    )
+    .await?;
     pplx_space_sandbox_store::create::record_created_placement(&pool, sandbox_id, node_id).await?;
     // The stopped disk's node, which its start is placed on: the node the
     // sandbox's retired execution ran on.

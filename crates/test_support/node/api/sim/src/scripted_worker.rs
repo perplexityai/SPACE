@@ -74,6 +74,14 @@ impl ScriptedReply {
     }
 }
 
+/// An encoded message reply, the one [`ScriptedReply::message`] builds, for a
+/// fixture that encodes a reply without naming this crate.
+impl From<Bytes> for ScriptedReply {
+    fn from(message: Bytes) -> Self {
+        Self::Message(message)
+    }
+}
+
 /// Runs when a call to its method arrives, before the call is answered, so a
 /// test can observe other state, such as the database, at that moment.
 pub type CallObserver = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;

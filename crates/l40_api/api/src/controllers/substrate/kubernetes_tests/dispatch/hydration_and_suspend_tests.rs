@@ -41,7 +41,7 @@ async fn routability_check_answers_with_the_hydration_verdict(
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "restoring").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
     insert_execution(
         &db.pool,
         sandbox_id,

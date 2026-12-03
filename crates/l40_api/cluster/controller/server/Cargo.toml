@@ -129,7 +129,7 @@ pplx-space-test-hooks = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true, features = ["test-support"] }
 pplx-space-template-release-store = { workspace = true, features = ["test-support"] }
 pplx-space-accounts-store = { workspace = true }
-pplx-space-api = { workspace = true, features = ["test-hooks"] }
+pplx-space-api = { workspace = true, features = ["test-hooks", "test-support"] }
 pplx-space-api-route = { workspace = true, features = ["test-support"] }
 pplx-space-auto-lifecycle = { workspace = true }
 pplx-space-byok-model = { workspace = true }

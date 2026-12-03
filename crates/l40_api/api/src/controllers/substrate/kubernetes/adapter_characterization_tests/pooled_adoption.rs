@@ -11,14 +11,10 @@ use pplx_space_node_api_sim::{
 use pplx_space_sbx_mgr_client::proto as sbx;
 use prost::Message as _;
 
-use super::super::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
-use super::super::test_fixtures::{kube_status, scripted_kube_client};
-use super::super::tests::insert_test_sandbox_row;
 use super::super::wait_ready::ConnectedCommandReadiness;
 use super::*;
-use crate::controllers::sandbox::pooled_prepare_error_is_reclaimable;
-use crate::controllers::substrate::PooledExecutionClaim;
 use crate::controllers::substrate::kubernetes::test_fixtures::pooled_adoption::*;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 fn assert_setup_precedes_wake(worker: &ScriptedWorker) {
     let wake = worker.first_call(WAKE).expect("the adoption must Wake");
@@ -41,7 +37,7 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
     let inputs = PooledInputs::new();
     let worker = start_scripted_worker(ScriptedWorkerConfig::new(inputs.accepted())).await?;
 
-    prepare(&substrate_without_store(&worker), &inputs, false).await?;
+    prepare(&substrate_without_store(worker.port), &inputs, false).await?;
 
     assert_setup_precedes_wake(&worker);
     let [update] = worker
@@ -93,44 +89,6 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
     Ok(())
 }
 
-/// The claimed warm-pool execution row as the pool claim binds it: generation
-/// 1, `running` on [`WORKER_NODE`], routed by `route_activation_id` (the pool
-/// slot id). `None` seeds the same execution with no route, as a create's
-/// claim records it until an activation initializes one: the legacy route
-/// the adoption adopts.
-async fn insert_claimed_pool_execution(
-    pool: &PgPool,
-    claim: &PooledExecutionClaim,
-    route_activation_id: Option<Uuid>,
-) -> TestResult {
-    insert_test_sandbox_row(pool, claim.sandbox_id, "started").await?;
-    let Some(route_activation_id) = route_activation_id else {
-        return insert_execution(
-            pool,
-            claim.sandbox_id,
-            ExecutionSeed {
-                pod_ip: Some(&claim.pod_ip),
-                ..ExecutionSeed::running(&claim.pod_name, POOLED_POD_UID)
-            },
-        )
-        .await;
-    };
-    pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
-        &mut *pool.acquire().await?,
-        claim.sandbox_id,
-        &pplx_space_cluster_pool::ClaimedSlotBindSource {
-            pod_name: claim.pod_name.clone(),
-            pod_namespace: "space".to_string(),
-            pod_uid: Some(POOLED_POD_UID.to_string()),
-            pod_ip: Some(claim.pod_ip.clone()),
-            k8s_node_name: Some(WORKER_NODE.to_string()),
-        },
-        route_activation_id,
-    )
-    .await?;
-    Ok(())
-}
-
 /// `(activation_attempt_id, route_activation_id)` of an execution.
 type ActivationIds = (Option<Uuid>, Option<Uuid>);
 
@@ -149,20 +107,6 @@ async fn activation_ids(pool: &PgPool, sandbox_id: SandboxId) -> Result<Activati
     ))
 }
 
-/// Started adoption leaves the route-adoption Wake to the worker's own
-/// identity echo, so only the setup steps are scripted.
-fn started_setup(inputs: &PooledInputs) -> Vec<(&'static str, ScriptedReply)> {
-    let mut replies = inputs.accepted();
-    replies.retain(|(method, _)| *method != WAKE);
-    replies
-}
-
-fn substrate_with_claimed_pod_store(pool: &PgPool, worker: &ScriptedWorker) -> KubernetesSubstrate {
-    let (client, _log) =
-        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    substrate_with_store_client_proxy_port_and_pod(pool.clone(), client, worker.port, None)
-}
-
 /// A started adoption (`wait_until_ready = true`) refuses a worker that does
 /// not advertise split operation receipts before applying any setup.
 #[tokio::test(flavor = "current_thread")]
@@ -177,7 +121,7 @@ async fn started_pooled_adoption_refuses_a_worker_without_split_receipts() -> Te
     })
     .await?;
 
-    let mut substrate = substrate_without_store(&worker);
+    let mut substrate = substrate_without_store(worker.port);
     substrate.budgets.pooled_split_receipt_wait = Duration::from_millis(300);
 
     let started = Instant::now();
@@ -237,6 +181,7 @@ async fn started_pooled_adoption_releases_its_attempt_only_when_no_wake_may_be_p
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let inputs = PooledInputs::new();
+    insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
     insert_claimed_pool_execution(&db.pool, &inputs.claim, inputs.claim.pool_slot_id).await?;
     let mut replies = started_setup(&inputs);
     if let Some(status) = wake_failure {
@@ -249,7 +194,7 @@ async fn started_pooled_adoption_releases_its_attempt_only_when_no_wake_may_be_p
     .await?;
 
     let outcome = prepare(
-        &substrate_with_claimed_pod_store(&db.pool, &worker),
+        &substrate_with_claimed_pod_store(&db.pool, worker.port),
         &inputs,
         true,
     )
@@ -284,6 +229,7 @@ async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let inputs = PooledInputs::new();
+    insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
     insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
     // The execution's activation ids as each Wake reaches the node.
     let ids_at_wake: Arc<Mutex<Vec<ActivationIds>>> = Arc::default();
@@ -307,7 +253,7 @@ async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -
     .await?;
 
     prepare(
-        &substrate_with_claimed_pod_store(&db.pool, &worker),
+        &substrate_with_claimed_pod_store(&db.pool, worker.port),
         &inputs,
         true,
     )
@@ -328,49 +274,6 @@ async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -
         "the acknowledged Wake's activation attempt must be published as the route"
     );
     assert_eq!(attempt, None, "the finished attempt must be released");
-    Ok(())
-}
-
-const SPACED_WAIT_READY: &str = "WorkerApi/SpacedWaitReady";
-
-/// A started adoption whose guest never reports command readiness after the
-/// pool's Wake gives up at the adoption's own readiness cap, not at the end of
-/// the create's readiness budget, so a fallthrough create reaches its cold
-/// create without that stall. The timeout stays non-reclaimable.
-#[tokio::test(flavor = "current_thread")]
-async fn started_pooled_adoption_stops_waiting_for_a_never_ready_guest_at_its_cap() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let inputs = PooledInputs::new();
-    insert_claimed_pool_execution(&db.pool, &inputs.claim, inputs.claim.pool_slot_id).await?;
-    // The node holds every probe for a guest that is not ready.
-    let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
-        started_setup(&inputs),
-        SPACED_WAIT_READY,
-        ScriptedReply::Hang,
-    )))
-    .await?;
-    let mut substrate = substrate_with_claimed_pod_store(&db.pool, &worker);
-    substrate.budgets.pooled_command_ready = Duration::from_millis(300);
-
-    let started = Instant::now();
-    let outcome = prepare(&substrate, &inputs, true).await;
-
-    let Err(error) = outcome else {
-        panic!("a guest that never reports ready must fail the adoption");
-    };
-    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
-    assert!(
-        !pooled_prepare_error_is_reclaimable(&error),
-        "the create path must not spend another readiness wait on this pod: {error}"
-    );
-    assert!(
-        started.elapsed() < PREPARE_TIMEOUT,
-        "the adoption's readiness cap, not the create's budget, must end the wait"
-    );
-    assert!(!worker.received(SPACED_WAIT_READY).is_empty());
     Ok(())
 }
 
@@ -429,7 +332,7 @@ async fn pooled_readiness_poll_outlasts_a_slow_first_probe(
         )])
     })
     .await?;
-    let substrate = substrate_without_store(&worker);
+    let substrate = substrate_without_store(worker.port);
     let inputs = PooledInputs::new();
     let endpoint =
         KubernetesSubstrate::endpoint_for_pod_ip(PodIp::parse(&inputs.claim.pod_ip)?, worker.port)?;

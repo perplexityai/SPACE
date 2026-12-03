@@ -16,5 +16,6 @@ sqlx = { workspace = true, features = ["postgres"] }
 # internal
 pplx-space-accounts = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-k8s-node-id = { workspace = true }
 pplx-space-node-model = { workspace = true }
 pplx-space-node-registration-store = { workspace = true }

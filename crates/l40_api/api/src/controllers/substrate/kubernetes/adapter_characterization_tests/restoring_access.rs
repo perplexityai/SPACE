@@ -9,11 +9,10 @@ use pplx_space_node_api_sim::{ScriptedWorker, ScriptedWorkerConfig, start_script
 
 use super::super::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
 use super::super::test_fixtures::{KubeLog, kube_status, scripted_kube_client};
-use super::super::tests::{
-    insert_ready_full_snapshot_relative_to_lifecycle, insert_test_sandbox_row,
-};
+use super::super::tests::insert_ready_full_snapshot_relative_to_lifecycle;
 use super::*;
 use crate::controllers::ControllerRetryAfterCause;
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 const POD_UID: &str = "restoring-pod-uid";
 /// The restore's pod runs here, behind a live worker, so a client that
@@ -142,7 +141,7 @@ async fn user_restoring_row(
 ) -> Result<Uuid, BoxError> {
     use pplx_space_sandbox_store::restore_lease;
 
-    insert_test_sandbox_row(pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspended").await?;
     let lease_token = Uuid::now_v7();
     restore_lease::claim_user_restore(
         pool,
@@ -182,7 +181,7 @@ async fn evacuation_restoring_row(pool: &PgPool, sandbox_id: SandboxId) -> TestR
     if !draining {
         return Err("no node to drain".into());
     }
-    insert_test_sandbox_row(pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
     create::record_created_placement(pool, sandbox_id, node_id).await?;
     if !drain::claim_evacuation_suspend(pool, sandbox_id, node_id, SandboxLifecycle::Started)
         .await?
@@ -261,7 +260,7 @@ fn complete_restore_after(
 /// Register [`WORKER_NODE`] as a ready Kubernetes worker, as node sync does,
 /// under the UID the test apiserver reports for it, and return its id.
 async fn register_worker_node(pool: &PgPool) -> Result<pplx_space_accounts::NodeId, BoxError> {
-    use crate::test_support::kubernetes::{POD_IP, WORKER_NODE};
+    use super::super::test_fixtures::{POD_IP, WORKER_NODE};
 
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
     let uid = format!("{WORKER_NODE}-uid");

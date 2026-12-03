@@ -16,8 +16,8 @@ use crate::controllers::substrate::SubstrateError;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
     kube_status, pod_reply, sandbox_pod, scripted_kube_client, substrate_with_unreachable_store,
 };
-use crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row;
 use crate::controllers::substrate::{NodeApiTarget, Substrate, SubstrateAdapter};
+use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 #[tokio::test(flavor = "current_thread")]
 async fn substrate_enum_forwards_observed_delete_to_kubernetes_override() {

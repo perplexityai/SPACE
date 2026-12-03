@@ -18,8 +18,8 @@ use super::*;
 
 async fn seed_exec(pool: &PgPool, name: &str, uid: &str) -> Result<SandboxId, BoxError> {
     let id = SandboxId::new();
-    insert_test_sandbox_row(pool, id, "creating").await?;
-    insert_k8s_execution(pool, id, 1, name, uid, None, true).await?;
+    insert_unplaced_k8s_sandbox(pool, id, "creating").await?;
+    insert_running_k8s_execution(pool, id, 1, name, uid, None, true).await?;
     Ok(id)
 }
 
@@ -373,8 +373,8 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     let db = pg_test_db().await?;
     let (name, uid) = ("space-sbx-guards-g1", "guards-uid");
     let id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, id, "creating").await?;
-    insert_k8s_execution(&db.pool, id, 1, name, uid, Some("10.0.4.3"), true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, id, 1, name, uid, Some("10.0.4.3"), true).await?;
 
     let pod_with_rv = move |ip: Option<&str>, rv: &str, unsched: bool| {
         let mut p = sandbox_pod(name, uid, id, 1, "Pending", ip);
@@ -730,11 +730,11 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
         SandboxId::new(),
     ];
     for (id, name) in [(id1, n1), (id2, n2), (id3, n3)] {
-        insert_test_sandbox_row(&db.pool, id, "creating").await?;
+        insert_unplaced_k8s_sandbox(&db.pool, id, "creating").await?;
         insert_execution_state(&db.pool, id, name, None, "creating").await?;
     }
-    insert_test_sandbox_row(&db.pool, id4, "creating").await?;
-    insert_k8s_execution(&db.pool, id4, 1, n4, u4, None, true).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, id4, "creating").await?;
+    insert_running_k8s_execution(&db.pool, id4, 1, n4, u4, None, true).await?;
 
     let (client, log) = scripted_kube_client_async(move |req| async move {
         for (name, uid, id) in [(n1, u1, id1), (n2, u2, id2), (n4, u4, id4)] {

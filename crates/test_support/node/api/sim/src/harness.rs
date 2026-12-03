@@ -52,6 +52,17 @@ impl Drop for SimWorkerHarness {
     }
 }
 
+/// A simulator serving as a Kubernetes sandbox pod's node `node-a`, with
+/// `WorkerApiInternal` mounted: the worker a Kubernetes substrate test dials
+/// as its sandbox pod.
+pub async fn start_sim_worker() -> Result<SimWorkerHarness, crate::sequenced_wake::BoxError> {
+    Ok(SimWorkerHarness::builder("node-a")
+        .with_internal_api()
+        .as_sandbox_pod()
+        .start()
+        .await?)
+}
+
 impl SimWorkerHarness {
     /// Start building a harness for a simulated worker node identified as
     /// `node_id`.

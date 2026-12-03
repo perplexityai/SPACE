@@ -149,6 +149,24 @@ impl From<PgPool> for Db {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl Db {
+    /// A pool that never reaches a database, for a test whose code under
+    /// test must not touch one: it opens no connection until a statement
+    /// asks, then dials a closed loopback port, holds at most one
+    /// connection and gives up acquiring after a millisecond, so a stray
+    /// statement fails fast instead of reaching whatever this host serves.
+    #[must_use]
+    pub fn unreachable_for_tests() -> Self {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(1))
+            .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")
+            .expect("a static loopback URL parses");
+        Self { pool }
+    }
+}
+
 impl Db {
     /// Begin a transaction on a connection from the pool.
     pub async fn begin(&self) -> Result<Tx<'static>, DbError> {

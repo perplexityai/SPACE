@@ -258,7 +258,7 @@ impl PodEvents {
         self.tx.upgrade().is_none()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn for_test() -> Self {
         Self::new().0
     }

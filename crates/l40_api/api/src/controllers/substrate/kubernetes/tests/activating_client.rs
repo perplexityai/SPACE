@@ -24,7 +24,7 @@ use crate::controllers::substrate::{KeyResolution, SubstrateError};
 async fn sandbox_with_a_lost_background_execution(pool: &sqlx::PgPool) -> TestResult<SandboxId> {
     let sandbox_id = SandboxId::new();
     let artifact_id = Uuid::now_v7();
-    insert_test_sandbox_row(pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
     let mut tx = pool.begin().await?;
     pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
         &mut *tx,
@@ -373,7 +373,7 @@ async fn a_record_only_repair_leaves_the_execution_state_alone() -> TestResult {
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-failed-recovery-g1";
-    insert_test_sandbox_row(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
     let mut tx = pool.begin().await?;
     record_activating_client(&mut tx, sandbox_id, "stale-client").await?;
     tx.commit().await?;

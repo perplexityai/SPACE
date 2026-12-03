@@ -1,5 +1,5 @@
 //! A [`KubernetesSubstrate`] built in process, for tests. This crate's tests
-//! get it under `cfg(test)`; another crate's tests enable the `test-hooks`
+//! get it under `cfg(test)`; another crate's tests enable the `test-support`
 //! feature through a dev-dependency.
 //!
 //! [`KubernetesSubstrate::try_from_env`] reads the process environment and
@@ -75,7 +75,7 @@ impl KubernetesSubstrate {
 
 /// A substrate over `pool` and `client` whose caches hold every pod in `pods`
 /// and every node in `nodes`, warm, with [`assemble_substrate`]'s budgets.
-pub(crate) fn seeded_substrate(
+pub fn seeded_substrate(
     pool: impl Into<Db>,
     client: Client,
     sandbox_proxy_port: u16,

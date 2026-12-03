@@ -120,12 +120,12 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
     use crate::controllers::substrate::kubernetes::test_substrate::{
         TEST_SANDBOX_NAMESPACE, substrate_with_pod_cache_feed,
     };
-    use crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row;
     use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, "suspended").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
 
     let pod_uid = Uuid::now_v7().to_string();
     let pod_uid_for_api = pod_uid.clone();

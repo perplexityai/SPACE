@@ -4376,7 +4376,7 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
         running_pod_kubernetes_client_with_create_barrier,
         substrate_with_store_client_proxy_port_and_pod,
     };
-    use crate::controllers::substrate::kubernetes::tests::insert_ready_full_snapshot_relative_to_lifecycle;
+    use crate::test_support::kubernetes::insert_ready_full_snapshot_relative_to_lifecycle;
 
     let fixture = build_kubernetes_app_state_fixture(false).await?;
     let sandbox_id = SandboxId::new();

@@ -21,9 +21,7 @@ use crate::cluster_admission::{
 };
 use crate::controllers::ControllerError;
 use crate::controllers::substrate::kubernetes::test_fixtures::seeded_substrate;
-use crate::controllers::substrate::kubernetes::test_fixtures::unscheduled_backlog::{
-    lazy_pool, substrate_with_caches,
-};
+use crate::controllers::substrate::kubernetes::test_fixtures::unscheduled_backlog::substrate_with_caches;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
     KubeReply, query_field_selectors, scripted_kube_client,
 };
@@ -184,7 +182,10 @@ async fn cold_cache_direct_substrate_and_non_cold_activations_admit() {
         .expect("cold pod cache fails open");
 
     // Direct substrate -> `Unsupported` -> fail open.
-    let direct = crate::test_support::direct_substrate(&lazy_pool());
+    let direct =
+        Substrate::from_direct(crate::controllers::substrate::direct::DirectSubstrate::new(
+            pplx_space_postgres_pool::Db::unreachable_for_tests(),
+        ));
     assert_eq!(
         direct.unscheduled_pod_backlog(),
         UnscheduledPodBacklog::Unknown(UnscheduledPodBacklogUnknown::Unsupported),
@@ -353,7 +354,7 @@ async fn silent_watch_reconfirms_drained_scheduler_queue_and_fails_open_if_recon
     };
 
     let substrate = seeded_substrate(
-        lazy_pool(),
+        pplx_space_postgres_pool::Db::unreachable_for_tests(),
         client,
         DEFAULT_SANDBOX_PROXY_PORT,
         Vec::new(),

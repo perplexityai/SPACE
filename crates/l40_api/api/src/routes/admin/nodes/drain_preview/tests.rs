@@ -1889,12 +1889,7 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "evacuation").await?;
     heartbeat(pool, node).await?;
-    crate::controllers::substrate::kubernetes::tests::insert_test_sandbox_row(
-        pool,
-        id,
-        "suspended",
-    )
-    .await?;
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended").await?;
     let (status, body) =
         answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
             .await;

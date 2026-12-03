@@ -34,5 +34,8 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
   timeout, not a default port the host may serve.
 - Another crate's tests build a `KubernetesSubstrate` in process with
   `KubernetesSubstrate::with_seeded_caches`
-  (`src/controllers/substrate/kubernetes/test_substrate.rs`), behind
-  `test-hooks`. Enable that feature only from `[dev-dependencies]`.
+  (`src/controllers/substrate/kubernetes/test_substrate.rs`) or the adapter's
+  `test_fixtures`, behind `test-support`, not `test-hooks`, which the test
+  images turn on. Enable `test-support` only from `[dev-dependencies]`.
+  `test_fixtures` names no `sqlx` and no test-support crate; a row seed that
+  needs one goes in its area's test-fixtures crate.

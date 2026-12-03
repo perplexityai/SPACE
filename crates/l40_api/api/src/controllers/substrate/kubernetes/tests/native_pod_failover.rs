@@ -89,9 +89,9 @@ struct MovedPod {
 async fn moved_pod(lifecycle: &str) -> TestResult<MovedPod> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(&db.pool, sandbox_id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, lifecycle).await?;
     let pod_name = "space-sbx-new";
-    insert_k8s_execution(
+    insert_running_k8s_execution(
         &db.pool,
         sandbox_id,
         2,
@@ -196,7 +196,7 @@ async fn a_native_request_to_a_removed_pod_returns_after_its_first_dial() -> Tes
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     // No active execution: the pod the caller resolved has since gone.
-    insert_test_sandbox_row(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = probe.local_addr()?.port();
     drop(probe);
