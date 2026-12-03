@@ -209,7 +209,9 @@ fn edge_to_check(
     let campaign = &record.campaign;
     (matches!(
         campaign.kind,
-        CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops
+        CampaignKind::Sandboxes
+            | CampaignKind::SandboxMemoryDrops
+            | CampaignKind::SandboxForceRestarts
     ) && counts.pending > 0
         && !campaign.phase.finished())
     .then_some((campaign.from, campaign.to))
@@ -262,11 +264,19 @@ fn campaign_response(
     };
     let stranded = match (campaign.kind, edge_certified) {
         (CampaignKind::Templates, _) => None,
-        (CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops, Some(false)) => {
-            Some(counts.pending)
-        }
+        (
+            CampaignKind::Sandboxes
+            | CampaignKind::SandboxMemoryDrops
+            | CampaignKind::SandboxForceRestarts,
+            Some(false),
+        ) => Some(counts.pending),
         // Certified, or nothing pending, or finished: nothing stranded.
-        (CampaignKind::Sandboxes | CampaignKind::SandboxMemoryDrops, _) => Some(0),
+        (
+            CampaignKind::Sandboxes
+            | CampaignKind::SandboxMemoryDrops
+            | CampaignKind::SandboxForceRestarts,
+            _,
+        ) => Some(0),
     };
     CampaignResponse {
         id: campaign.id.0,

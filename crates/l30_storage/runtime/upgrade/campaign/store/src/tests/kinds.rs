@@ -40,27 +40,24 @@ async fn items_go_only_into_campaigns_of_their_subject_kind() -> TestResult {
         ..CampaignSeed::default()
     };
     let drops = insert_campaign(&db.pool, drop_seed).await?;
+    let force_seed = CampaignSeed {
+        kind: CampaignKind::SandboxForceRestarts,
+        ..CampaignSeed::default()
+    };
+    let force_restarts = insert_campaign(&db.pool, force_seed).await?;
     let releases = insert_campaign(&db.pool, templates(CampaignSeed::default())).await?;
     let subjects = [Uuid::now_v7()];
     let sdb = Db::from(db.pool.clone());
+    let ins = |c, k| insert_pending(&sdb, c, k, &subjects, MAX_ATTEMPTS);
 
-    for c in [sandboxes, drops] {
+    for sandbox_campaign in [sandboxes, drops, force_restarts] {
         assert_eq!(
-            insert_pending(
-                &sdb,
-                c,
-                SubjectKind::TemplateRelease,
-                &subjects,
-                MAX_ATTEMPTS
-            )
-            .await?,
+            ins(sandbox_campaign, SubjectKind::TemplateRelease).await?,
             0
         );
     }
-    assert_eq!(
-        insert_pending(&sdb, drops, SubjectKind::Sandbox, &subjects, MAX_ATTEMPTS).await?,
-        1
-    );
+    assert_eq!(ins(drops, SubjectKind::Sandbox).await?, 1);
+    assert_eq!(ins(force_restarts, SubjectKind::Sandbox).await?, 1);
     assert_eq!(
         insert_pending(
             &Db::from(db.pool.clone()),
@@ -213,5 +210,82 @@ async fn completion_ignores_skipped_items_and_raises_the_generation() -> TestRes
     assert_eq!(record.campaign.phase, CampaignPhase::Completed);
     assert_eq!(record.campaign.generation, 1);
     assert!(record.finished_at.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn force_restarts_creation_locks_gc_and_gated_completion_checks_generation() -> TestResult {
+    #[derive(Debug, PartialEq)]
+    struct GateErr(bool);
+    impl From<DbError> for GateErr {
+        fn from(_: DbError) -> Self {
+            Self(false)
+        }
+    }
+    struct ProbeGate(usize, Result<bool, ()>);
+    impl CompletionGate for ProbeGate {
+        type Error = GateErr;
+        async fn allow_completion<'a, 'tx>(
+            &'a mut self,
+            _tx: &'a mut pplx_space_postgres_pool::Tx<'tx>,
+        ) -> Result<bool, Self::Error> {
+            self.0 += 1;
+            self.1.map_err(|()| GateErr(true))
+        }
+    }
+
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
+    else {
+        return Ok(());
+    };
+    let sdb = Db::from(db.pool.clone());
+    let base = NewCampaign {
+        kind: CampaignKind::SandboxForceRestarts,
+        from: environment(0),
+        to: environment(1),
+        canary: false,
+        max_in_flight_per_node: 1,
+        max_in_flight_per_cluster: 2,
+        failure_budget: 2,
+        include_running: false,
+        reason: "force restart".to_owned(),
+        created_by: None,
+    };
+    let mut gc_tx = db.pool.begin().await?;
+    let lock_sql = sql!(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('runtime_upgrade_campaigns/sandbox_force_restarts', 0))"
+    );
+    sqlx::query(lock_sql).execute(&mut *gc_tx).await?;
+    let (creating_db, spec) = (sdb.clone(), base.clone());
+    let creating = tokio::spawn(async move { create_campaign(&creating_db, &spec).await });
+    assert!(waits_for_a_lock(&db.pool, &creating).await?);
+    gc_tx.commit().await?;
+    let c = creating.await??;
+    assert!(matches!(
+        create_campaign(&sdb, &base).await,
+        Err(CreateCampaignError::AlreadyUnfinished(id)) if id == c
+    ));
+
+    let chg = PhaseChange::default();
+    assert_eq!(pause_campaign(&sdb, c, &chg).await?.generation, 1);
+    assert_eq!(resume_campaign(&sdb, c, &chg, false).await?.generation, 2);
+    let mut g = ProbeGate(0, Ok(true));
+    let done = async |exp, g: &mut ProbeGate| complete_if_drained_when(&sdb, c, exp, g).await;
+    for bad in [0, 1, 3] {
+        assert_eq!((done(bad, &mut g).await, g.0), (Ok(false), 0));
+    }
+    g.1 = Ok(false);
+    assert_eq!((done(2, &mut g).await, g.0), (Ok(false), 1));
+    g.1 = Err(());
+    assert_eq!(done(2, &mut g).await, Err(GateErr(true)));
+    let ph = campaign_phase(&db.pool, c).await?;
+    assert_eq!(ph, ("canary".to_owned(), false));
+    g.1 = Ok(true);
+    assert_eq!(done(2, &mut g).await, Ok(true));
+    let rec = get_record(&db.pool, c).await?.expect("exists");
+    assert_eq!(
+        (rec.campaign.phase, rec.campaign.generation),
+        (CampaignPhase::Completed, 3)
+    );
     Ok(())
 }
