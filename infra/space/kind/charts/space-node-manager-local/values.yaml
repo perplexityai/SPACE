@@ -50,9 +50,10 @@ diskIoMaxOperationsPerSec: ""
 
 # SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED on worker node-managers
 # (docs/configuration.md). Empty renders nothing and null renders it with an
-# empty value; either leaves it off. On, a worker refuses every sandbox launch
-# until it accepts a firewall assignment, so only a scenario that delivers one
-# turns it on, for its own run. The caller-provided-cluster chart
+# empty value; either leaves it off. On, a worker launches sandboxes unchecked
+# until it accepts a firewall assignment, then checks each launch against it; a
+# record it can't read refuses every launch. Only a scenario that delivers an
+# assignment turns it on, for its own run. The caller-provided-cluster chart
 # (infra/space/cluster/chart) keeps this default and refuses any other.
 firewallRulesSyncEnabled: ""
 

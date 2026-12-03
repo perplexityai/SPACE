@@ -24,7 +24,9 @@
 //!
 //! A node-wide binding also gates each runtime launch (`start`). A start waits
 //! for the pass to settle, then applies the accepted assignment to its own slot
-//! and launches only on a conclusive match there. A refused, dropped or failed
+//! and launches only on a conclusive match there. Before the first acceptance
+//! it launches unchecked, still under the order, so that acceptance waits for
+//! the launch and its pass then reaches the slot. A refused, dropped or failed
 //! start changes no other start's result, and each refusal is logged and
 //! counted by its reason. Nothing signals a slot created after its pass listed.
 //!
@@ -313,7 +315,8 @@ impl FirewallSync {
 
     /// Under a node-wide binding, runs `launch` only after the accepted
     /// assignment is applied to the lease's slot and read back in the
-    /// namespace the launcher opens; every refusal comes before dispatch.
+    /// namespace the launcher opens, or unchecked with none accepted; every
+    /// refusal comes before dispatch.
     pub(in crate::service) async fn start<T>(
         &self,
         pool: &Arc<NetworkPool>,
@@ -371,7 +374,8 @@ impl FirewallSync {
         }
         let accepted = match self.assignments.current() {
             Ok(Some(accepted)) => accepted,
-            Ok(None) => return Err(refused(NoAssignment, "no accepted assignment")),
+            // Still under `_order`, so the first acceptance waits for this launch.
+            Ok(None) => return launch.await,
             Err(error) => return Err(refused(StoreUnavailable, &error.to_string())),
         };
         let request = SlotFirewallRequest {

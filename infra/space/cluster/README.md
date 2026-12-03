@@ -216,7 +216,8 @@ interrupt its node-status publishing.
 `space-node-manager-local.firewallRulesSyncEnabled`
 (`SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED`) stays empty, as the subchart
 ships it, so worker node-managers run without firewall rule sync. On, a worker
-refuses every sandbox launch until it accepts a firewall assignment.
+launches sandboxes unchecked until it accepts a firewall assignment, then
+checks every launch against it.
 `templates/validate.yaml` refuses any other value here, `false` and `null`
 included, until firewall rule sync is ready to enable outside Kind.
 
