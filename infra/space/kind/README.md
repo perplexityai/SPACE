@@ -2249,7 +2249,7 @@ Role lists and watches the namespace's pods for this. internal-api never
 registers a node; it resolves a published name only to an existing row. The
 node inventory sync records each node, with its UID, for the sandbox-selector
 nodes and for every node running a node-api pod, builders
-included (`crates/l40_api/api/src/controllers/substrate/kubernetes/node_sync.rs`);
+included (`crates/l40_api/substrate/kubernetes/src/node_sync.rs`);
 a sandbox pod placed on a node records it too, and so does an admin node
 listing (node-status refresh, reconcile or template listing), which upserts
 every node-api pod's node. Until one of these records a new or replaced

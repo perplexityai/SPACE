@@ -340,7 +340,7 @@ def _open_with_deadline(
     return opener.open(request, timeout=remaining)
 
 def _is_unscheduled_backlog_pod(item: Mapping[str, Any]) -> bool:
-    """Mirror `crates/l40_api/api/src/controllers/substrate/kubernetes/unscheduled_pods.rs::is_unscheduled_backlog_pod`."""
+    """Mirror `crates/l40_api/substrate/kubernetes/src/unscheduled_pods.rs::is_unscheduled_backlog_pod`."""
 
     metadata = item.get("metadata")
     if isinstance(metadata, Mapping) and metadata.get("deletionTimestamp"):

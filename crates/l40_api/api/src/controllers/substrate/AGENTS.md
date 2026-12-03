@@ -15,9 +15,11 @@ code comment explaining why a reflector read is not sufficient.
 ## Sandbox Pod Reads
 
 Every substrate replica caches every sandbox pod, so the sandbox-pod reflector
-stores `SandboxPodView` (`kubernetes/sandbox_pod_view.rs`), never a full `Pod`.
-To read a field the view doesn't carry, add it to the view and its conversion;
-don't add a second cache or fall back to a full-object GET to get it.
+stores `SandboxPodView`
+(`crates/l40_api/substrate/kubernetes/src/sandbox_pod_view.rs`), never a full
+`Pod`. To read a field the view doesn't carry, add it to the view and its
+conversion; don't add a second cache or fall back to a full-object GET to get
+it.
 
 ## Substrate contract
 
@@ -27,18 +29,18 @@ VMs, no pod per sandbox) runs single-host and non-Kubernetes deployments and
 is the planned base for pod-less hosting on Kubernetes nodes. Breaking or
 silently degrading either is a regression, whichever one the change was for.
 
-An adapter should answer only two kinds of question. Nodes: which exist, how
-to reach a node's node-api, whether a node may take new work, whether it is
-still there, how to remove it. Executions: launch, start, wake, restore,
-suspend, retire and delete one execution on a chosen node; connect to it;
-what the infrastructure observes about it. Placement, admission, warm-pool
-policy, lifecycle transitions, leases, generation allocation, retries and
-failure exits, repair, drain and evacuation are core logic. It belongs once,
-in shared code outside `crates/l40_api/substrate/direct/src/lib.rs` and
-`kubernetes/` that calls the adapter, such as the sandbox controller
-(`controllers/sandbox/`) and `pplx-space-sandbox-store`. Much of it still
-lives in the adapters. That code is debt: don't extend it, and put new core
-logic in shared code.
+An adapter should answer only two kinds of question. Nodes: which exist, how to
+reach a node's node-api, whether a node may take new work, whether it is still
+there, how to remove it. Executions: launch, start, wake, restore, suspend,
+retire and delete one execution on a chosen node; connect to it; what the
+infrastructure observes about it. Placement, admission, warm-pool policy,
+lifecycle transitions, leases, generation allocation, retries and failure
+exits, repair, drain and evacuation are core logic. It belongs once, in shared
+code outside `crates/l40_api/substrate/direct/src/lib.rs` and
+`crates/l40_api/substrate/kubernetes/src/` that calls the adapter, such as the
+sandbox controller (`controllers/sandbox/`) and `pplx-space-sandbox-store`.
+Much of it still lives in the adapters. That code is debt: don't extend it, and
+put new core logic in shared code.
 
 For new work:
 
@@ -52,11 +54,11 @@ For new work:
 - Record every gap. If one substrate cannot support an operation yet, return
   `SubstrateError::Unsupported` from it and add a row to the gap table in its
   module doc (`crates/l40_api/substrate/direct/src/lib.rs` or
-  `kubernetes/mod.rs`). An `Unsupported` without a row, or a row without an
-  owner and a removal plan, fails review; an existing row is not precedent for
-  a new one. A PR that changes Direct's behavior updates the
-  `crates/l40_api/substrate/direct/src/lib.rs` module doc, and the PR that
-  closes a gap deletes its row.
+  `crates/l40_api/substrate/kubernetes/src/lib.rs`). An `Unsupported` without a
+  row, or a row without an owner and a removal plan, fails review; an existing
+  row is not precedent for a new one. A PR that changes Direct's behavior
+  updates the `crates/l40_api/substrate/direct/src/lib.rs` module doc, and the
+  PR that closes a gap deletes its row.
 - No single-substrate reconcilers for sandbox or node state. A loop that
   repairs, retries, drains, evacuates or collects that state runs for both
   substrates and reaches it through the adapter. A loop that manages

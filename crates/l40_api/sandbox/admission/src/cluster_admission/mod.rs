@@ -642,7 +642,7 @@ async fn limiter_gates(
             // `eligible_start_node_count` filter on different properties, so
             // what has to change for the count to become non-zero — and how
             // long that takes — differs by substrate and is not summarizable
-            // here. Read `direct.rs` and `kubernetes/mod.rs` for the actual
+            // here. Read the Direct and Kubernetes adapters' `lib.rs` for the actual
             // predicates. No hint can size a condition whose duration is that
             // undetermined, so de-synchronizing the callers is the whole of
             // what one can honestly buy, and that argument does not vary

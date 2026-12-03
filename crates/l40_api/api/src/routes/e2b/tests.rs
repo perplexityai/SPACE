@@ -680,7 +680,7 @@ async fn connect_suspend_race_fixture(
         // finalize clears. So the redrive's restore has no source node and
         // goes on with the storage URI alone: the arm of
         // `KubernetesSubstrate::suspend_restore_plan` that refuses only when
-        // both are missing (`controllers/substrate/kubernetes/pod_ops/restore.rs:260`).
+        // both are missing (`crates/l40_api/substrate/kubernetes/src/pod_ops/restore.rs:260`).
         // No release leaves this row: every one records a pod's node on its
         // execution and row in one transaction (`persist_pod_node_placement`)
         // before it records the pod's IP. No other test of this race
