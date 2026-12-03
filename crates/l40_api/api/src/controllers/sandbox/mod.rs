@@ -857,6 +857,7 @@ impl SandboxWakeSignal {
 mod ingress;
 pub(crate) mod lifecycle;
 pub(crate) mod list_page;
+pub mod memory_drop;
 mod org;
 mod ports;
 mod queries;

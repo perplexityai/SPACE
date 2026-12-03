@@ -218,9 +218,8 @@ async fn insert_row_managed_by(
                 ..
             },
         ) => {
-            // A marked `suspended` row sealed with a restore lease, which the
-            // drain's evacuation restore claim then moves to `restoring`
-            // keeping the lease.
+            // A marked row the drain's evacuation restore claim moved to
+            // `restoring` with a restore lease on it.
             let seed = SandboxSeed::new("suspended", managed_by);
             let seed = match marker.as_str() {
                 "started" => seed.marked("started"),
@@ -229,10 +228,10 @@ async fn insert_row_managed_by(
             };
             insert_sandbox(pool, sandbox_id, &seed).await?;
             let token = Uuid::now_v7();
-            seal_suspended(pool, sandbox_id, token).await?;
             claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
                 .await?
                 .ok_or("the evacuation restore claim was refused")?;
+            lease_evacuation_restoring(pool, sandbox_id, token).await?;
             Some(token)
         }
         (
@@ -274,29 +273,31 @@ async fn insert_row_managed_by(
     Ok(token)
 }
 
-/// Seal a `suspended` row with a restore lease under `token`, as a memory
-/// drop does while it copies the row's disk. This build already keeps such a
-/// lease on a `suspended` row (`sandboxes_keep_suspended_restore_lease`) and
-/// reads the memory-drop campaigns' pins; the drop that writes the seal ships
-/// in a later release.
-pub(super) async fn seal_suspended(
+/// Put a restore lease under `token` on a marked `restoring` row, as a
+/// previous release's evacuation restore claim left one: that claim kept the
+/// lease a memory drop's seal held on the `suspended` row. This build's claim
+/// refuses a sealed row, so the fixture claims the unsealed row and then
+/// writes the lease the earlier claim would have kept.
+pub(super) async fn lease_evacuation_restoring(
     pool: &PgPool,
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> TestResult {
-    let sealed = sqlx::query(sql!(
+    let leased = sqlx::query(sql!(
         "UPDATE sandboxes
             SET restore_lease_token = $2,
                 restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE id = $1 AND lifecycle = 'suspended'"
+          WHERE id = $1
+            AND lifecycle = 'restoring'
+            AND evacuation_restore_target IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(token)
     .execute(pool)
     .await?
     .rows_affected();
-    if sealed != 1 {
-        return Err("the seal matched no suspended row".into());
+    if leased != 1 {
+        return Err("the lease matched no marked restoring row".into());
     }
     Ok(())
 }
@@ -765,9 +766,9 @@ async fn revert_cas_moves_only_restoring_rows() -> TestResult {
     for (stored, marker, sealed) in markers.chain(marked) {
         let sandbox_id = SandboxId::new();
         // A drain's marked restore is seeded as the evacuation restore claim
-        // leaves it. The claim writes no restore lease but keeps one the
-        // `suspended` row already held (a memory drop's seal), so the marked
-        // case runs with and without one. Fork preservation comes only from a
+        // leaves it. The claim writes no restore lease, but a previous
+        // release's claim kept one the `suspended` row already held (a memory
+        // drop's seal), so the marked case runs with and without one. Fork preservation comes only from a
         // create from a snapshot, which leaves the row unmarked.
         let before = match marker {
             Some(marker) if sealed => Row::bare(stored).marked(marker).leased(),

@@ -9161,6 +9161,7 @@ dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-execution-spec",
  "pplx-space-node-test-fixtures",
+ "pplx-space-object-store",
  "pplx-space-postgres-pool",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
@@ -9174,6 +9175,7 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
