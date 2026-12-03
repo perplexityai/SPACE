@@ -164,8 +164,8 @@ crates/l20_domain/rpc/status/protocol/**
 # gated on a feature being off is not covered.
 # Not excluded: `test_support.rs`, `test_support/` and every test_fixtures.rs
 # but the two `#[cfg(test)]` ones in crates/l40_api/api listed below, since
-# most sit behind a `test-support` or `test-hooks` feature, which compiles
-# them into non-test targets and can unify into a release build
+# most sit behind a `test-support` feature, which compiles them into
+# non-test targets and can unify into a release build
 # (crates/test_support/** is not listed above, and stays unlisted);
 # space_smoke/**, the Kind suite itself; and `#[cfg(test)]` code inline in a
 # listed production file, which a path cannot tell apart, so changing it

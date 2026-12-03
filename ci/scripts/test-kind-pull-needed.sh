@@ -106,6 +106,8 @@ SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-console-paths.txt" \
     assert_needed false crates/l40_api/api/src/routes/admin/nodes/tests.rs
 SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-console-paths.txt" \
     assert_needed true crates/l40_api/api/src/routes/admin/nodes.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-console-paths.txt" \
+    assert_needed false crates/l40_api/api/src/routes/admin/test_fixtures.rs
 # The placement list follows cluster admission's activation bucket into the
 # Redis limiter helper and the sandbox admission store.
 SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
