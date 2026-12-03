@@ -19,6 +19,8 @@ use uuid::Uuid;
 use super::*;
 use crate::tests::{online_nodes, set_phase, wait_for_lock_waiters};
 
+mod rollback;
+
 const REASON: &str = "test push";
 
 fn id(value: &str) -> RuleId {

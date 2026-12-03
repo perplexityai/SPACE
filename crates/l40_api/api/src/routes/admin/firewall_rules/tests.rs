@@ -75,6 +75,12 @@ async fn only_managing_organization_admins_reach_the_firewall_routes() -> TestRe
         .await;
     h.assert_refused_to_non_operators(
         Method::POST,
+        "/firewall-rollouts:rollback",
+        Some(json!({"expected_adopted_revision_id": null, "reason": "r"})),
+    )
+    .await;
+    h.assert_refused_to_non_operators(
+        Method::POST,
         &format!("/firewall-rollouts/{}:pause", Uuid::now_v7()),
         Some(json!({"reason": "r"})),
     )
@@ -523,4 +529,94 @@ fn each_refusal_keeps_its_status_and_name() {
             (status, name)
         );
     }
+}
+
+/// `POST /firewall-rollouts:rollback` with `body` as written.
+async fn roll_back(h: &AdminRouterHarness, body: String) -> (StatusCode, Value) {
+    h.as_operator_raw(Method::POST, "/firewall-rollouts:rollback", &body)
+        .await
+}
+
+/// Catches a push body read as a rollback, a precondition that may be
+/// omitted, and a bad reason reaching the store's later refusals.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ambiguous_rollback_is_a_bad_request() -> TestResult {
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    for (body, needle) in [
+        (push("null", EMPTY), "unknown field `revision`"),
+        (
+            r#"{"reason":"r"}"#.to_owned(),
+            "missing field `expected_adopted_revision_id`",
+        ),
+        (
+            r#"{"expected_adopted_revision_id":null,"reason":""}"#.to_owned(),
+            "the reason must be 1 to 1024 characters",
+        ),
+    ] {
+        let (status, response) = roll_back(&h, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+        assert_error_contains(&response, needle);
+    }
+    Ok(())
+}
+
+/// Catches a rollback refusal answered with the wrong status or without the
+/// store's message, a precondition not passed to the store, and a valid
+/// rollback that production doesn't refuse as disabled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rollback_answers_as_a_push_does() -> TestResult {
+    use pplx_space_firewall_rules_store::test_support::rollout;
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    let body = |expected: Option<Uuid>, target: Option<Uuid>| {
+        json!({"expected_adopted_revision_id": expected, "reason": "r", "revision_id": target})
+            .to_string()
+    };
+    let error = |error: StartError| json!({"error": error.to_string()});
+    let unknown = Uuid::now_v7();
+    assert_eq!(
+        roll_back(&h, body(None, None)).await,
+        (StatusCode::CONFLICT, error(StartError::NoFormerDefault))
+    );
+    assert_eq!(
+        roll_back(&h, body(None, Some(unknown))).await,
+        (
+            StatusCode::NOT_FOUND,
+            error(StartError::UnknownRevision(RevisionId(unknown)))
+        )
+    );
+
+    // A completed push, then an aborted one.
+    let adopted = rollout(&h.db.pool, "completed").await?;
+    let a: Uuid = sqlx::query_scalar(sql!(
+        "UPDATE firewall_rules_control
+         SET enrollment_default_revision_id =
+             (SELECT to_revision_id FROM firewall_rules_rollouts WHERE id = $1)
+         RETURNING enrollment_default_revision_id"
+    ))
+    .bind(adopted)
+    .fetch_one(&h.db.pool)
+    .await?;
+    let aborted = rollout(&h.db.pool, "aborted").await?;
+    let b: Uuid = sqlx::query_scalar(sql!(
+        "SELECT to_revision_id FROM firewall_rules_rollouts WHERE id = $1"
+    ))
+    .bind(aborted)
+    .fetch_one(&h.db.pool)
+    .await?;
+    assert_eq!(
+        roll_back(&h, body(Some(a), Some(b))).await,
+        (
+            StatusCode::CONFLICT,
+            error(StartError::NeverAdopted(RevisionId(b)))
+        )
+    );
+    assert_eq!(
+        roll_back(&h, body(Some(a), None)).await,
+        (StatusCode::CONFLICT, error(StartError::NotEnabled))
+    );
+    Ok(())
 }

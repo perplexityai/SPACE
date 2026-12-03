@@ -12,7 +12,8 @@
 //!
 //! [`read_adopted`] reads the default a candidate is reviewed against, and
 //! [`start_rollout`] saves a reviewed revision and the nodes it targets
-//! without adopting it.
+//! without adopting it. [`start_rollback`] does the same for a former default,
+//! a revision a completed rollout adopted, without saving it again.
 //!
 //! [`read_rollout`], [`list_rollouts`] and [`list_rollout_items`] show an
 //! operator a rollout's progress out of its frozen targets, and
@@ -40,7 +41,8 @@
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the
 //! canary's done item and confirms only its assignment; resume is never a
-//! promotion; abort is final and rolls nothing back.
+//! promotion; abort is final and rolls nothing back, which
+//! [`start_rollback`] does as a rollout of its own.
 
 use std::fmt;
 
@@ -84,8 +86,8 @@ pub use report::{
 };
 pub use round::{OpenRefusal, Opening, open_round};
 pub use start::{
-    AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollout, StartedRollout,
-    start_rollout, valid_reason,
+    AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollback, StartRollout,
+    StartedRollout, start_rollback, start_rollout, valid_reason,
 };
 pub use status::{
     CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,

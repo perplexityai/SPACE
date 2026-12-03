@@ -624,3 +624,36 @@ pub(super) fn record_firewall_rollout(entry: AdminFirewallRolloutAuditEntry<'_>)
         error = entry.error.unwrap_or(""),
     );
 }
+
+/// Parameters for a firewall rules rollback's audit entry.
+pub(super) struct AdminFirewallRollbackAuditEntry<'a> {
+    pub actor: &'a User,
+    /// Empty when the rollback was refused.
+    pub rollout_id: &'a str,
+    /// The target; empty when a derived one was refused.
+    pub revision_id: &'a str,
+    /// Whether the operator named the target rather than deriving it.
+    pub named: bool,
+    pub reason: &'a str,
+    /// The started rollout's generation; `None` when it was refused.
+    pub generation: Option<u64>,
+    pub success: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn record_firewall_rollback(entry: AdminFirewallRollbackAuditEntry<'_>) {
+    tracing::info!(
+        target: "space.admin.audit",
+        event = "admin_audit",
+        actor_user_id = %entry.actor.id,
+        actor_email = %entry.actor.email,
+        action = "firewall-rollout-rollback",
+        rollout_id = entry.rollout_id,
+        revision_id = entry.revision_id,
+        named = entry.named,
+        reason = entry.reason,
+        generation = entry.generation,
+        success = entry.success,
+        error = entry.error.unwrap_or(""),
+    );
+}

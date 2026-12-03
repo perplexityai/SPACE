@@ -14,7 +14,13 @@
 //!
 //! A lost response is an unknown outcome: there's no receipt or retry, and a
 //! repeated start is refused by the slot while the first is unfinished.
+//!
+//! [`start_rollback`] starts the same rollout of a former default, a revision
+//! a completed rollout adopted, through the same steps. Its rollout references
+//! that revision's row rather than saving a copy, so completing it adopts the
+//! revision's original id again.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use pplx_space_accounts::{NodeId, UserId};
@@ -63,6 +69,21 @@ pub struct StartRollout {
     /// The complete candidate. It must pass the protocol's strict decoder.
     pub revision: FirewallRuleRevision,
     /// The default the operator reviewed the candidate against.
+    pub expected_adopted: AdoptedRevision,
+}
+
+/// An operator's request to roll back to a former default.
+#[derive(Clone, Debug)]
+pub struct StartRollback {
+    /// The trusted operator, recorded as the header's creator and updater.
+    pub actor: UserId,
+    /// Why: 1 to [`REASON_MAX_CHARS`] characters with no NUL.
+    pub reason: String,
+    /// A revision a completed rollout adopted, or `None` for the default from
+    /// before the latest rollout. After a completed rollback, an unnamed one
+    /// so targets the default that rollback replaced.
+    pub target: Option<RevisionId>,
+    /// The default the operator reviewed the rollback against.
     pub expected_adopted: AdoptedRevision,
 }
 
@@ -116,6 +137,18 @@ pub enum StartError {
     SlotTaken,
     #[error("node {0} can't enforce the candidate firewall revision")]
     Unqualified(NodeId),
+    /// A rollback named a revision that isn't stored.
+    #[error("no firewall revision {0}")]
+    UnknownRevision(RevisionId),
+    /// A rollback named a revision no completed rollout adopted.
+    #[error("firewall revision {0} was never adopted, so it isn't a former default")]
+    NeverAdopted(RevisionId),
+    /// An unnamed rollback found nothing adopted before the latest rollout.
+    #[error(
+        "no firewall revision was adopted before the latest rollout, so there's no former \
+         default to roll back to"
+    )]
+    NoFormerDefault,
     #[error(
         "starting a firewall rules rollout is disabled: no enrollment predicate or target \
          qualification is approved"
@@ -199,16 +232,72 @@ async fn start_with(
     // decoder checks.
     let document = encode_revision(&start.revision);
     let candidate = decode_revision(&document).map_err(StartError::Invalid)?;
+    let push = Candidate::Push {
+        revision: &candidate,
+        document: &document,
+    };
     let mut tx = db.begin().await?;
-    let started = start_in(&mut tx, start, &candidate, &document, targets).await;
+    let started = start_in(
+        &mut tx,
+        start.actor,
+        &start.reason,
+        start.expected_adopted,
+        push,
+        targets,
+    )
+    .await;
     end_db_transaction(tx, started).await
+}
+
+/// Start rolling `rollback.target`, or the former default it derives, out as
+/// [`start_rollout`] rolls out a push, under the same precondition, lock,
+/// targets and qualification. Commits before it returns; on any error nothing
+/// is written. The transaction must run at `READ COMMITTED`, as a start's.
+pub async fn start_rollback(
+    db: &Db,
+    rollback: &StartRollback,
+) -> Result<StartedRollout, StartError> {
+    rollback_with(db, rollback, &mut Unapproved).await
+}
+
+async fn rollback_with(
+    db: &Db,
+    rollback: &StartRollback,
+    targets: &mut impl Targets,
+) -> Result<StartedRollout, StartError> {
+    if !valid_reason(&rollback.reason) {
+        return Err(StartError::InvalidReason);
+    }
+    let mut tx = db.begin().await?;
+    let started = start_in(
+        &mut tx,
+        rollback.actor,
+        &rollback.reason,
+        rollback.expected_adopted,
+        Candidate::FormerDefault(rollback.target),
+        targets,
+    )
+    .await;
+    end_db_transaction(tx, started).await
+}
+
+/// What a start rolls out.
+enum Candidate<'a> {
+    /// A push's validated candidate, saved as a new revision.
+    Push {
+        revision: &'a FirewallRuleRevision,
+        document: &'a str,
+    },
+    /// A rollback's named former default, or `None` to derive it.
+    FormerDefault(Option<RevisionId>),
 }
 
 async fn start_in(
     tx: &mut Tx<'_>,
-    start: &StartRollout,
-    candidate: &FirewallRuleRevision,
-    document: &str,
+    actor: UserId,
+    reason: &str,
+    expected_adopted: AdoptedRevision,
+    candidate: Candidate<'_>,
     targets: &mut impl Targets,
 ) -> Result<StartedRollout, StartError> {
     let adopted = lock_control(&mut *tx)
@@ -216,7 +305,7 @@ async fn start_in(
         .map_err(DbError::from)?
         .ok_or(StoredStateError::MissingControlRow)?;
     let adopted = AdoptedRevision::from(adopted);
-    if adopted != start.expected_adopted {
+    if adopted != expected_adopted {
         return Err(StartError::Stale { adopted });
     }
     // The schema keeps the slot exactly while canary, rolling or paused.
@@ -229,30 +318,44 @@ async fn start_in(
     {
         return Err(StartError::RolloutInProgress(in_progress));
     }
+    // A rollback's revision is already saved, so there's no document to save.
+    let (revision_id, document, candidate) = match candidate {
+        Candidate::Push { revision, document } => (
+            RevisionId(uuid::Uuid::now_v7()),
+            Some(document),
+            Cow::Borrowed(revision),
+        ),
+        Candidate::FormerDefault(named) => {
+            let id = former_default(&mut *tx, named).await?;
+            let revision = read_revision((&mut *tx).into_sqlx(), id).await?;
+            (id, None, Cow::Owned(revision))
+        }
+    };
     let review = match adopted {
         AdoptedRevision::NoRevision => Review::FirstPush,
         AdoptedRevision::Revision(base) => Review::Against {
             base,
             diff: diff(
                 &read_revision((&mut *tx).into_sqlx(), base).await?,
-                candidate,
+                &candidate,
             ),
         },
     };
 
     let nodes = targets.enrolled(&mut *tx).await?;
-    targets.qualify(candidate, &nodes)?;
+    targets.qualify(&candidate, &nodes)?;
 
-    let revision_id = RevisionId(uuid::Uuid::now_v7());
-    sqlx::query(sql!(
-        "INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
-         VALUES ($1, ($2::jsonb ->> 'schema_version')::bigint, $2::jsonb -> 'rules')"
-    ))
-    .bind(revision_id)
-    .bind(document)
-    .execute((&mut *tx).into_sqlx())
-    .await
-    .map_err(DbError::from)?;
+    if let Some(document) = document {
+        sqlx::query(sql!(
+            "INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
+             VALUES ($1, ($2::jsonb ->> 'schema_version')::bigint, $2::jsonb -> 'rules')"
+        ))
+        .bind(revision_id)
+        .bind(document)
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    }
     let rollout_id = RolloutId(uuid::Uuid::now_v7());
     let generation = sqlx::query_scalar::<_, i64>(sql!(
         "INSERT INTO firewall_rules_rollouts (
@@ -265,8 +368,8 @@ async fn start_in(
     .bind(rollout_id)
     .bind(revision_id)
     .bind(rollout_phase(HeaderPhase::Canary))
-    .bind(&start.reason)
-    .bind(start.actor)
+    .bind(reason)
+    .bind(actor)
     .fetch_one((&mut *tx).into_sqlx())
     .await
     .map_err(StartError::from_header_insert)?;
@@ -293,6 +396,58 @@ async fn start_in(
         generation,
         review,
     })
+}
+
+/// The former default a rollback targets: `named` if a completed rollout
+/// adopted it, otherwise what the last completion before the latest rollout
+/// adopted, the default from before that rollout. Read under the control
+/// lock with no rollout unfinished, so no writer can change the history.
+async fn former_default(
+    tx: &mut Tx<'_>,
+    named: Option<RevisionId>,
+) -> Result<RevisionId, StartError> {
+    let completed = rollout_phase(HeaderPhase::Completed);
+    let Some(named) = named else {
+        // Finish order on the database clock, not id order: ids come from
+        // each API host's clock, which may lag another's.
+        return sqlx::query_scalar::<_, RevisionId>(sql!(
+            "SELECT c.to_revision_id
+             FROM firewall_rules_rollouts c
+             WHERE c.phase = $1
+               AND (c.finished_at, c.id) < (
+                   SELECT finished_at, id
+                   FROM firewall_rules_rollouts
+                   WHERE finished_at IS NOT NULL
+                   ORDER BY finished_at DESC, id DESC
+                   LIMIT 1)
+             ORDER BY c.finished_at DESC, c.id DESC
+             LIMIT 1"
+        ))
+        .bind(completed)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?
+        .ok_or(StartError::NoFormerDefault);
+    };
+    let adopted = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+                    SELECT 1
+                    FROM firewall_rules_rollouts
+                    WHERE to_revision_id = r.id
+                      AND phase = $2)
+         FROM firewall_rules_revisions r
+         WHERE r.id = $1"
+    ))
+    .bind(named)
+    .bind(completed)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    match adopted {
+        None => Err(StartError::UnknownRevision(named)),
+        Some(false) => Err(StartError::NeverAdopted(named)),
+        Some(true) => Ok(named),
+    }
 }
 
 /// Lock the control row and read the default. `None` when the row is

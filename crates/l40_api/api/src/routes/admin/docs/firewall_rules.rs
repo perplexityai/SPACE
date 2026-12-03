@@ -1,5 +1,5 @@
-//! Admin OpenAPI entries for `/firewall-rules`, `/firewall-rollouts` and its
-//! phase changes.
+//! Admin OpenAPI entries for `/firewall-rules`, `/firewall-rollouts`, its
+//! rollback and its phase changes.
 
 use pplx_space_firewall_rules_store::{REASON_MAX_CHARS, REPORT_MAX_AGE};
 use serde_json::{Map, Value, json};
@@ -21,7 +21,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
         }),
     );
     let rollout_id = json!({ "name": "rollout_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } });
-    let rollout = "Object with id, to_revision_id, phase (canary, rolling, paused, completed or aborted), generation, reason, created_at, created_by_user_id, updated_at, updated_by_user_id, finished_at, targets, items, adopted and awaiting_promotion. targets counts the rollout's items, frozen when it started: a node registered later is never one, and a target whose node is gone still is. items splits them into unissued (pending, not issued yet), awaiting_proof (pending and issued, still owing proof), in_flight, done and failed. adopted says whether to_revision_id is the adopted revision. awaiting_promotion is true for a canary with a done target; promotion may still refuse it if that target's assignment has moved. All read in one snapshot";
+    let rollout = "Object with id, to_revision_id, phase (canary, rolling, paused, completed or aborted), generation, reason, created_at, created_by_user_id, updated_at, updated_by_user_id, finished_at, targets, items, adopted and awaiting_promotion. targets counts the rollout's items, frozen when it started: a node registered later is never one, and a target whose node is gone still is. items splits them into unissued (pending, not issued yet), awaiting_proof (pending and issued, still owing proof), in_flight, done and failed. adopted says whether to_revision_id is the adopted revision; rollbacks reuse revisions, so it isn't completion: read phase. awaiting_promotion is true for a canary with a done target; promotion may still refuse it if that target's assignment has moved. All read in one snapshot";
     paths.insert(
         "/firewall-rollouts/{rollout_id}".to_string(),
         json!({
@@ -119,6 +119,39 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
             }
         }),
     );
+    paths.insert(
+        "/firewall-rollouts:rollback".to_string(),
+        json!({
+            "post": {
+                "summary": "Roll back to a former firewall rules default",
+                "description": "Starts a rollout of a former default, a revision a completed rollout adopted, exactly as a push starts one: the same precondition, unfinished-rollout check, targets and qualification, then canary, promotion, rolling and proof from every target before completion adopts it. The rollout names the existing revision, so completion makes its original revision_id the default again. Without revision_id it targets the default from before the latest rollout: after an aborted push, the current default, which moves the push's nodes back; after a completed push or rollback, the default it replaced, so a second unnamed rollback undoes the first. Name revision_id in anything that may be retried; leave it out only interactively, reviewing the 201's revision_id. It never aborts an unfinished rollout. Production rollbacks are refused until target enrollment and qualification are approved, as pushes are. A lost response is an unknown outcome, and an aborted rollback isn't unfinished: read the newest of GET /firewall-rollouts, finished ones included; if one is yours by its reason, read its to_revision_id and phase. Retry only with revision_id named; an unnamed retry may pick another target.",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["expected_adopted_revision_id", "reason"],
+                                "properties": {
+                                    "expected_adopted_revision_id": { "type": ["string", "null"], "format": "uuid", "description": "Required but nullable: the adopted_revision_id the rollback was reviewed against. Omitting it is a 400." },
+                                    "reason": { "type": "string", "minLength": 1, "maxLength": REASON_MAX_CHARS, "description": "Why, recorded on the rollout. No NUL." },
+                                    "revision_id": { "type": ["string", "null"], "format": "uuid", "description": "The former default to roll back to; absent or null targets the default from before the latest rollout" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": { "description": "As a push's: revision_id is the target's, and review is against the adopted revision (no changes when the target is the adopted revision)" },
+                    "400": { "description": "Invalid body, precondition, reason or revision_id; a push body is refused for its revision field" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "404": { "description": "No such revision" },
+                    "409": { "description": "As a push's, or the named revision was never adopted, or with no revision_id nothing was adopted before the latest rollout" }
+                }
+            }
+        }),
+    );
     let actions = [
         (
             "pause",
@@ -138,7 +171,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
         (
             "abort",
             "Abort a firewall rules rollout",
-            "Ends a canary, rolling or paused rollout for good and frees its slot, so a new push can start. Nothing is rolled back: the adopted revision, every node's assignment, the rollout's items and any pending round stay as they are, and a node already assigned the rollout's revision keeps it until a later push. The controller no longer drives the rollout. A lease still live on it can no longer issue, check or renew, and keeps its node out of the next rollout until it is requeued, failed or lapses.",
+            "Ends a canary, rolling or paused rollout for good and frees its slot, so a new push can start. Nothing is rolled back: the adopted revision, every node's assignment, the rollout's items and any pending round stay as they are, and a node already assigned the rollout's revision keeps it until a later push or rollback. The controller no longer drives the rollout. A lease still live on it can no longer issue, check or renew, and keeps its node out of the next rollout until it is requeued, failed or lapses.",
         ),
     ];
     for (verb, summary, description) in actions {
