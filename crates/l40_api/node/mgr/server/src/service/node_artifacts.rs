@@ -100,7 +100,7 @@ impl NodeManagerService {
             ));
         }
         if let Some(compatible) = request.compatible {
-            if request.reference.is_some() {
+            if request.reference.is_some() || request.boot_component.is_some() {
                 return Err(Status::invalid_argument(
                     "exact and compatible environment selection are mutually exclusive",
                 ));
@@ -117,8 +117,16 @@ impl NodeManagerService {
             .map_err(|error: pplx_space_content_digest::DigestParseError| {
                 Status::invalid_argument(error.to_string())
             })?;
+        use pplx_space_execution_spec::ArtifactComponentMetadata;
+        let bc = request
+            .boot_component
+            .as_ref()
+            .map(ArtifactComponentMetadata::try_from);
+        let boot_component = bc
+            .transpose()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let (definition, execution) = self
-            .resolve_new_cold_boot(&self.execution_policy(), reference)
+            .resolve_new_cold_boot(&self.execution_policy(), reference, boot_component.as_ref())
             .await?;
         // Re-read after discovery, so a policy applied meanwhile still gates
         // the binding callers persist.
@@ -141,6 +149,7 @@ impl NodeManagerService {
         &self,
         policy: &pplx_space_node_runtime_core::selection::ExecutionPolicy,
         reference: Option<pplx_space_execution_spec::EnvironmentReference>,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<
         (
             pplx_space_execution_common::environment::EnvironmentDefinition,
@@ -149,9 +158,16 @@ impl NodeManagerService {
         Status,
     > {
         let definition = select_definition(policy, reference, ExecutionSelectionMode::NewColdBoot)?;
-        let requested = definition
-            .execution_requirements()
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let fp = Status::failed_precondition;
+        let requested = match boot_component {
+            Some(c) => {
+                let r = definition.execution_requirements_with_boot_component(c);
+                r.map_err(|e| fp(describe(&e)))?
+            }
+            None => definition
+                .execution_requirements()
+                .map_err(|e| fp(e.to_string()))?,
+        };
         self.require_verified_environment_layout(requested.runtime().kind)
             .await?;
         let inventory = self.runtime_inventory().await?;
@@ -161,7 +177,16 @@ impl NodeManagerService {
                 requested.runtime().kind,
                 ExecutionSelectionMode::NewColdBoot,
             )
-            .map_err(super::RuntimeInventoryError::into_status)?;
+            .map_err(|error| {
+                use pplx_space_node_mgr_client::environment_selection::CUSTOM_KERNEL_ELIGIBLE_METADATA as ELIG;
+                let elig = boot_component.is_none()
+                    && self.execution_policy().allows(definition.reference())
+                    && inventory.has_pinned_guest_kernel_runtime(&requested);
+                let mut s = super::RuntimeInventoryError::into_status(error);
+                let v = tonic::metadata::MetadataValue::from_static("1");
+                elig.then(|| s.metadata_mut().insert(ELIG, v));
+                s
+            })?;
         let execution = definition
             .bind_execution(resolved.execution)
             .map_err(|error| Status::failed_precondition(describe(&error)))?;

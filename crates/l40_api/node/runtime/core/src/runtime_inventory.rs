@@ -104,6 +104,7 @@ struct ArtifactComponentInstallation {
     default_for_new: bool,
     legacy_default: bool,
     integrity: ExecutionSourceIntegrity,
+    verity: Option<crate::verity::VerityDigest>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,6 +123,7 @@ pub struct ResolvedArtifactComponent {
     pub metadata: ArtifactComponentMetadata,
     pub path: PathBuf,
     pub integrity: ExecutionSourceIntegrity,
+    pub verity: Option<crate::verity::VerityDigest>,
 }
 
 impl ResolvedExecutionEnvironment {
@@ -139,6 +141,7 @@ impl ResolvedExecutionEnvironment {
 /// Artifacts verified for one explicit binding, separate from legacy discovery.
 #[derive(Clone, Debug)]
 struct InstalledEnvironment {
+    pinned_guest_stock_kernel: Option<Option<Digest>>,
     runtime: Result<RuntimeInstallation, std::sync::Arc<RuntimeInventoryError>>,
     components: Result<Vec<ArtifactComponentInstallation>, std::sync::Arc<RuntimeInventoryError>>,
 }
@@ -147,6 +150,7 @@ struct InstalledEnvironment {
 pub struct RuntimeInventory {
     runtimes: Vec<RuntimeInstallation>,
     components: Vec<ArtifactComponentInstallation>,
+    custom_kernels: BTreeMap<Digest, CustomKernelsResult>,
     /// Explicit selection: compiled E0 for managed nodes, or the external
     /// layout's default for the bounded legacy execution path.
     defaults: Vec<RuntimeIdentity>,
@@ -170,15 +174,35 @@ enum UnavailableArtifact {
         legacy: bool,
         error: std::sync::Arc<RuntimeInventoryError>,
     },
+    CustomKernelCache {
+        directory: Option<crate::catalog::ManagedDirectoryName>,
+        error: std::sync::Arc<RuntimeInventoryError>,
+    },
 }
+
+type InventoryErrorArc = std::sync::Arc<RuntimeInventoryError>;
+type CustomKernelsResult = Result<Vec<ArtifactComponentInstallation>, InventoryErrorArc>;
 
 #[derive(Clone, Debug)]
 enum PathFingerprint {
     Metadata(Option<FileFingerprint>),
+    #[cfg(feature = "artifact-store")]
+    SymlinkMetadata(Option<FileFingerprint>),
     DirectoryEntries(Option<BTreeSet<OsString>>),
 }
 
 impl PathFingerprint {
+    fn metadata(path: &Path) -> Self {
+        let m = std::fs::metadata(path).ok();
+        Self::Metadata(m.as_ref().map(FileFingerprint::of))
+    }
+
+    #[cfg(feature = "artifact-store")]
+    fn symlink_metadata(path: &Path) -> Self {
+        let m = std::fs::symlink_metadata(path).ok();
+        Self::SymlinkMetadata(m.as_ref().map(FileFingerprint::of))
+    }
+
     fn directory(path: &Path) -> Result<Self, RuntimeInventoryError> {
         directory_entries(path)
             .map(Self::DirectoryEntries)
@@ -196,6 +220,11 @@ impl PathFingerprint {
                     .as_ref()
                     .map(FileFingerprint::of)
                     == *expected
+            }
+            #[cfg(feature = "artifact-store")]
+            Self::SymlinkMetadata(exp) => {
+                let m = std::fs::symlink_metadata(path).ok();
+                m.as_ref().map(FileFingerprint::of) == *exp
             }
             Self::DirectoryEntries(expected) => {
                 directory_entries(path).is_ok_and(|entries| entries == *expected)
@@ -443,7 +472,7 @@ impl RuntimeInventoryError {
 /// the scan resolves separately, never installations in their own right.
 fn kernel_candidate_version(entry_name: &std::ffi::OsStr) -> Option<ArtifactVersion> {
     let entry_name = entry_name.to_str()?;
-    if matches!(entry_name, "default" | "legacy-default") {
+    if matches!(entry_name, "default" | "legacy-default") || entry_name.starts_with('.') {
         return None;
     }
     ArtifactVersion::parse(entry_name).ok()
@@ -874,6 +903,13 @@ impl RuntimeInventory {
             .iter()
             .flat_map(|entry| entry.files.files.values().map(PathBuf::as_path))
             .chain(self.components.iter().map(|entry| entry.path.as_path()))
+            .chain(
+                self.custom_kernels
+                    .values()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path.as_path()),
+            )
             .chain(self.environments.values().flat_map(|environment| {
                 environment
                     .runtime
@@ -955,13 +991,16 @@ impl RuntimeInventory {
             kernel_root.to_path_buf(),
             PathFingerprint::directory(kernel_root)?,
         )];
+        let leg = asset_root.join("default/kernel/vmlinux.bin");
+        let leg_fp = PathFingerprint::metadata(&leg);
+        roots.push((leg, leg_fp));
         let mut watched = vec![
             kernel_root.join("default/vmlinux.bin"),
             kernel_root.join("legacy-default/vmlinux.bin"),
             asset_root.join("default/kernel/vmlinux.bin"),
         ];
         let kernels = if probe_inventory_path(kernel_root)?.is_some_and(|md| md.is_dir()) {
-            discover_kernels(kernel_root)?
+            discover_kernels(kernel_root, &mut watched, &mut roots)?
         } else {
             discover_legacy_kernels(asset_root)?
         };
@@ -1019,6 +1058,7 @@ impl RuntimeInventory {
         let mut inventory = Self {
             runtimes,
             components: kernels,
+            custom_kernels: BTreeMap::new(),
             defaults,
             fingerprints: Vec::new(),
             environments: BTreeMap::new(),
@@ -1029,8 +1069,9 @@ impl RuntimeInventory {
         };
         inventory.remember_paths(watched);
         // External discovery must notice new installations even when the
-        // previous scan found nothing. Managed discovery replaces these root
-        // watches with exact binding paths so candidates do not trigger hashing.
+        // previous scan found nothing. Managed discovery drops vendor runtime
+        // root watches and keeps pre-scan kernel directory and legacy asset
+        // image fingerprints so hot-dropped custom kernels invalidate cache.
         inventory.fingerprints.extend(roots);
         Ok(inventory)
     }
@@ -1080,6 +1121,7 @@ impl RuntimeInventory {
         let result = result.map_err(|failure| {
             // Preserve retryability and diagnostics for the affected binding,
             // without making a healthy explicit binding depend on E0.
+            let mut matched: Option<&std::sync::Arc<RuntimeInventoryError>> = None;
             for unavailable in &self.unavailable {
                 let source = match unavailable {
                     UnavailableArtifact::Runtime { identity, error }
@@ -1113,15 +1155,81 @@ impl RuntimeInventory {
                         }
                         _ => None,
                     },
+                    UnavailableArtifact::CustomKernelCache { directory, error } => {
+                        self.custom_cache_source(requested, directory.as_ref(), error, &failure)
+                    }
                     _ => None,
                 };
-                if let Some(source) = source {
-                    return RuntimeInventoryError::UnavailableBinding(source.clone());
+                if let Some(source) = source
+                    && matched
+                        .is_none_or(|previous| !previous.is_transient() && source.is_transient())
+                {
+                    matched = Some(source);
                 }
+            }
+            if let Some(source) = matched {
+                return RuntimeInventoryError::UnavailableBinding(source.clone());
             }
             failure
         });
         result
+    }
+
+    pub fn has_pinned_guest_kernel_runtime(&self, req: &ExecutionMetadata) -> bool {
+        let env = req.environment().and_then(|r| self.environments.get(&r));
+        let (Some(env), Ok(drv)) = (env, DRIVERS.get(req.runtime().kind)) else {
+            return false;
+        };
+        let mode = ExecutionSelectionMode::NewColdBoot;
+        let rt_ok = env
+            .runtime
+            .as_ref()
+            .is_ok_and(|i| drv.can_execute(i, req, mode).unwrap_or(false));
+        env.pinned_guest_stock_kernel.is_some() && rt_ok
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_transient_component_error_for_test(&mut self, reference: &EnvironmentReference) {
+        if let Some(environment) = self.environments.get_mut(reference) {
+            environment.components = Err(std::sync::Arc::new(RuntimeInventoryError::ReadDir {
+                path: PathBuf::from("/injected-transient-component-error"),
+                source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+            }));
+        }
+    }
+
+    #[cfg(feature = "artifact-store")]
+    fn custom_cache_source<'a>(
+        &self,
+        requested: Option<&ExecutionMetadata>,
+        dir: Option<&crate::catalog::ManagedDirectoryName>,
+        error: &'a InventoryErrorArc,
+        failure: &RuntimeInventoryError,
+    ) -> Option<&'a InventoryErrorArc> {
+        let req = requested?;
+        let stock = self
+            .environments
+            .get(&req.environment()?)?
+            .pinned_guest_stock_kernel?;
+        let in_dir = |c: &ArtifactComponentMetadata| {
+            let d_ok = c
+                .digest
+                .is_some_and(|dg| dir.is_none_or(|d| d.matches_digest(dg)));
+            c.kind == ArtifactComponentKind::Kernel && stock != c.digest && d_ok
+        };
+        let matched = match failure {
+            RuntimeInventoryError::NoCompatibleComponent(c) => in_dir(c),
+            RuntimeInventoryError::UnavailableBinding(cur)
+                if !cur.is_transient() && error.is_transient() =>
+            {
+                req.components().iter().any(|c| {
+                    let s = c.digest.and_then(|dg| self.custom_kernels.get(&dg));
+                    in_dir(c) && matches!(s, Some(Err(k)) if std::sync::Arc::ptr_eq(k, cur))
+                })
+            }
+            _ => false,
+        };
+        matched.then_some(error)
     }
 
     fn resolve_available(
@@ -1149,17 +1257,16 @@ impl RuntimeInventory {
         let omit_boot_components = mode == ExecutionSelectionMode::PersistedStateRestore
             && !driver.restore_requires_boot_components();
         let components = match binding {
-            Some(environment) if !omit_boot_components => environment
-                .components
-                .as_ref()
-                .map_err(|error| RuntimeInventoryError::UnavailableBinding(error.clone()))?
-                .as_slice(),
-            Some(environment) => environment
+            Some(environment) if !omit_boot_components => match &environment.components {
+                Ok(components) => Ok(components.as_slice()),
+                Err(error) => Err(error),
+            },
+            Some(environment) => Ok(environment
                 .components
                 .as_ref()
                 .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            None => &self.components,
+                .unwrap_or(&[])),
+            None => Ok(self.components.as_slice()),
         };
         let find_runtime = |identity: &RuntimeIdentity| {
             runtimes
@@ -1226,21 +1333,53 @@ impl RuntimeInventory {
                     resolved_components.push(component.clone());
                     continue;
                 }
-                let installed = components
-                    .iter()
-                    .find(|installed| component_matches(&installed.metadata, component))
-                    .ok_or_else(|| {
-                        RuntimeInventoryError::NoCompatibleComponent(component.clone())
-                    })?;
+                use pplx_space_content_digest::HashAlg::Sha256;
+                let stock = binding.and_then(|env| env.pinned_guest_stock_kernel);
+                let is_k = component.kind == ArtifactComponentKind::Kernel;
+                let custom_digest = stock.filter(|_| is_k).and_then(|s| {
+                    component
+                        .digest
+                        .filter(|d| d.algorithm() == Sha256 && Some(*d) != s)
+                });
+                let rt_int = selected_runtime.files.integrity;
+                let (req_fmt, req_ver) = (component.format.as_ref(), component.version.as_ref());
+                let missing = || RuntimeInventoryError::NoCompatibleComponent(component.clone());
+                let unavail =
+                    |e: &InventoryErrorArc| RuntimeInventoryError::UnavailableBinding(e.clone());
+                let installed = match custom_digest {
+                    Some(digest) => match self.custom_kernels.get(&digest) {
+                        Some(Ok(list)) => {
+                            let ok = |c: &&ArtifactComponentInstallation| {
+                                component_matches(&c.metadata, component)
+                                    && req_fmt.is_none_or(|f| c.metadata.format.as_ref() == Some(f))
+                                    && usable_custom_kernel(c, rt_int)
+                            };
+                            let ord = |c: &&ArtifactComponentInstallation| {
+                                req_ver.is_some_and(|v| c.metadata.version.as_ref() != Some(v))
+                            };
+                            list.iter().filter(ok).min_by_key(ord).ok_or_else(missing)?
+                        }
+                        Some(Err(e)) => return Err(unavail(e)),
+                        None => return Err(missing()),
+                    },
+                    None => components
+                        .map_err(unavail)?
+                        .iter()
+                        .find(|installed| component_matches(&installed.metadata, component))
+                        .ok_or_else(missing)?,
+                };
                 resolved_components.push(installed.metadata.clone());
                 selected_components.push(ResolvedArtifactComponent {
                     metadata: installed.metadata.clone(),
                     path: installed.path.clone(),
                     integrity: installed.integrity,
+                    verity: installed.verity,
                 });
             }
         }
         if !omit_boot_components && binding.is_none() {
+            let components = components
+                .map_err(|error| RuntimeInventoryError::UnavailableBinding(error.clone()))?;
             let boot_role = boot_component_role();
             let requested_kernel = requested.and_then(|metadata| {
                 metadata.component(ArtifactComponentKind::Kernel, Some(&boot_role))
@@ -1278,6 +1417,7 @@ impl RuntimeInventory {
                     metadata: kernel.metadata.clone(),
                     path: kernel.path.clone(),
                     integrity: kernel.integrity,
+                    verity: kernel.verity,
                 });
             }
         }
@@ -1412,6 +1552,20 @@ pub fn host_arch() -> Result<Arch, RuntimeInventoryError> {
 
 type KernelInstallation = ArtifactComponentInstallation;
 
+fn usable_custom_kernel(
+    c: &ArtifactComponentInstallation,
+    rt_integrity: ExecutionSourceIntegrity,
+) -> bool {
+    use ExecutionSourceIntegrity::{CatalogSha256, FsVerity, UnverifiedExternal};
+    match rt_integrity {
+        FsVerity => c.integrity == FsVerity && c.verity.is_some(),
+        CatalogSha256 => {
+            matches!(c.integrity, FsVerity | CatalogSha256) && c.metadata.digest.is_some()
+        }
+        UnverifiedExternal => false,
+    }
+}
+
 fn kernel_installation(
     metadata: ArtifactComponentMetadata,
     path: PathBuf,
@@ -1424,6 +1578,7 @@ fn kernel_installation(
         default_for_new,
         legacy_default,
         integrity: ExecutionSourceIntegrity::UnverifiedExternal,
+        verity: None,
     }
 }
 
@@ -1456,7 +1611,11 @@ fn kernel_metadata(
     })
 }
 
-fn discover_kernels(root: &Path) -> Result<Vec<KernelInstallation>, RuntimeInventoryError> {
+fn discover_kernels(
+    root: &Path,
+    watched: &mut Vec<PathBuf>,
+    roots: &mut Vec<(PathBuf, PathFingerprint)>,
+) -> Result<Vec<KernelInstallation>, RuntimeInventoryError> {
     let default = resolve_kernel_marker(root, "default")?;
     let legacy_default = resolve_kernel_marker(root, "legacy-default")?.or_else(|| default.clone());
     let entries = std::fs::read_dir(root).map_err(|source| RuntimeInventoryError::ReadDir {
@@ -1481,7 +1640,11 @@ fn discover_kernels(root: &Path) -> Result<Vec<KernelInstallation>, RuntimeInven
             continue;
         }
         let kernel = path.join("vmlinux.bin");
-        if !probe_inventory_path(&kernel)?.is_some_and(|metadata| metadata.is_file()) {
+        watched.push(kernel.clone());
+        let observed = probe_inventory_path(&kernel)?;
+        let k_fp = PathFingerprint::Metadata(observed.as_ref().map(FileFingerprint::of));
+        roots.push((kernel.clone(), k_fp));
+        if !observed.is_some_and(|metadata| metadata.is_file()) {
             tracing::warn!(
                 path = %path.display(),
                 "skipping incomplete kernel installation"

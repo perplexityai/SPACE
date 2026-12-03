@@ -590,7 +590,7 @@ impl NodeManagerService {
     /// by the resolution a new cold boot runs, under the startup settings.
     async fn verify_environment(&self, reference: EnvironmentReference) -> Verification {
         let resolution = async {
-            self.resolve_new_cold_boot(self.execution_policy.startup(), Some(reference))
+            self.resolve_new_cold_boot(self.execution_policy.startup(), Some(reference), None)
                 .await
         };
         let budget = self.execution_policy.usability_budget;

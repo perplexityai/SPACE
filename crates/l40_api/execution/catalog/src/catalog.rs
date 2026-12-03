@@ -38,6 +38,18 @@ pub use environment::{
 };
 pub use verity::compiled_verity_digest;
 
+pub fn compiled_kernel_pins() -> Result<&'static [PinnedKernel], &'static CatalogError> {
+    static PINS: std::sync::OnceLock<Result<Vec<PinnedKernel>, CatalogError>> =
+        std::sync::OnceLock::new();
+    PINS.get_or_init(|| Ok(RuntimeCatalog::compiled()?.kernels))
+        .as_ref()
+        .map(Vec::as_slice)
+}
+
+pub fn is_compiled_kernel_digest(content: Digest) -> Result<bool, &'static CatalogError> {
+    Ok(compiled_kernel_pins()?.iter().any(|k| k.sha256 == content))
+}
+
 /// The catalog file version this build reads.
 pub const CATALOG_SCHEMA: u32 = 1;
 

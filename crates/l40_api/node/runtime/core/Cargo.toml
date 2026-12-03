@@ -16,6 +16,7 @@ host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "d
 # The node's root-owned store of runtime releases and guest kernels, which
 # node-manager publishes into.
 artifact-store = ["dep:rustix", "rustix/fs"]
+test-support = ["artifact-store", "pplx-space-execution-catalog/test-support"]
 
 [dependencies]
 pplx-space-artifact-model = { workspace = true }

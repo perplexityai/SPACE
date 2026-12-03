@@ -248,6 +248,7 @@ pub(super) trait RuntimeUpgradeEffects: Send + Sync {
     async fn resolve_target(
         &self,
         target: EnvironmentReference,
+        source: &ExecutionMetadata,
     ) -> Result<ExecutionMetadata, Status>;
     /// Run the upgrade's cold start to guest readiness.
     async fn cold_boot(
@@ -456,14 +457,21 @@ fn require_certified_upgrade_edge(
             "the sandbox's execution belongs to no compiled environment, so no upgrade edge leaves it",
         ))
     })?;
-    if from.upgrade_targets().contains(&target) {
-        Ok(())
-    } else {
-        Err(Refusal::Final(Status::failed_precondition(format!(
+    if !from.upgrade_targets().contains(&target) {
+        return Err(Refusal::Final(Status::failed_precondition(format!(
             "{} -> {target} is not a certified upgrade edge",
             from.definition().reference()
-        ))))
+        ))));
     }
+    if source.environment().is_some() || !source.components().is_empty() {
+        let to = catalog
+            .iter()
+            .find(|e| e.definition().reference() == target)
+            .ok_or_else(|| Refusal::Final(Status::failed_precondition("unknown upgrade target")))?;
+        to.cold_boot_execution(source)
+            .map_err(|e| Refusal::Final(Status::failed_precondition(e.to_string())))?;
+    }
+    Ok(())
 }
 
 /// What the execution a verified boot started is doing now.
@@ -1236,7 +1244,7 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
             RuntimeUpgradePhase::Preserved,
         )?;
 
-        let consumer = match self.consumer(record.target_environment, disk).await {
+        let consumer = match self.consumer(record, disk).await {
             Ok(consumer) => consumer,
             Err(error) => {
                 return Err(self
@@ -1291,10 +1299,14 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
     /// and snapshot format may differ, since a cold start loads no memory.
     async fn consumer(
         &self,
-        target: EnvironmentReference,
+        record: &RuntimeUpgradeRecord,
         disk: &LocalDisk,
     ) -> Result<ExecutionMetadata, Status> {
-        let consumer = self.effects.resolve_target(target).await?;
+        let target = record.target_environment;
+        let consumer = self
+            .effects
+            .resolve_target(target, &record.previous_execution)
+            .await?;
         if consumer.environment() != Some(target) {
             return Err(Status::failed_precondition(
                 "node resolved a different environment than the upgrade target",

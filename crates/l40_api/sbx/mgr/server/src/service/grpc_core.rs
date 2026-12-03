@@ -183,16 +183,17 @@ impl SandboxManagerService {
     }
 
     /// Resolve and verify the exact environment within 30 seconds, including connect.
-    async fn resolve_create_environment(
+    pub(super) async fn resolve_create_environment(
         &self,
         reference: pplx_space_execution_spec::EnvironmentReference,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<pplx_space_node_mgr_client::environment_selection::SelectedEnvironment, Status>
     {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut node = connect_node(&self.node_manager)
                 .await
                 .map_err(|error| Status::unavailable(error.to_string()))?;
-            super::environment_selection::resolve_exact(&mut node, reference).await
+            super::environment_selection::resolve_exact(&mut node, reference, boot_component).await
         })
         .await
         .map_err(|_| Status::deadline_exceeded("environment admission timed out"))?
@@ -235,12 +236,10 @@ impl SandboxManagerService {
                         .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 require_local_authority_peer(peer.principal(), authority)?;
             }
-            let verified = if let Some(reference) = environment {
-                let selected = self.resolve_create_environment(reference).await?;
-                let pplx_space_execution_spec::RuntimeBinding::ManagedRelease(release) = &selected.definition.descriptor().spec().runtime;
-                request.get_mut().runtime = release.runtime.kind.alias().to_owned();
-                Some(selected)
-            } else { None };
+            let preflight = match environment {
+                Some(r) => Some(self.preflight_create_env(r, &mut request.get_mut().runtime).await?),
+                None => None,
+            };
             let req = request.get_ref();
             let template = &req.template;
 
@@ -288,14 +287,13 @@ impl SandboxManagerService {
                 require_lifecycle_adapter(runtime)?;
                 request.get_mut().runtime = runtime.alias().to_owned();
             }
+            if let Some(p) = preflight {
+                let rt = &mut request.get_mut().runtime;
+                self.finish_create_env(p, rt, &mut resolved_template.execution).await?;
+            }
             let req = request.get_ref();
             let template = &req.template;
             let runtime = &req.runtime;
-            if let Some(selected) = &verified {
-                selected.definition.check_cold_boot_source(&resolved_template.execution)
-                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
-                resolved_template.execution = selected.execution.clone();
-            }
             super::validation::validate_environment_create(
                 req, environment, &resolved_template.execution,
             )?;

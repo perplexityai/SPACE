@@ -254,11 +254,26 @@ fn a_non_default_base_snapshot_boots_only_under_its_producer_environment() {
             .unwrap()
     };
     // The upgrade changes only the runtime; the 6.18 guest kernel is a separate environment.
+    use pplx_space_content_digest::Digest;
+    let is_e1 = |e: &&CompiledEnvironment| e.name() == "fc-1.17.0-linux-6.1.155";
+    let up_def = catalog.iter().find(is_e1).unwrap().definition();
     let (e0, upgrade, other) = (
         execution("e0"),
-        execution("fc-1.17.0-linux-6.1.155"),
+        up_def.execution_requirements().unwrap(),
         execution("fc-1.17.0-linux-6.18.44"),
     );
+    let cboot = |ver: Option<&str>, byte: u8| {
+        let mut b = upgrade.components()[0].clone();
+        (b.version, b.digest) = (
+            ver.map(|v| v.parse().unwrap()),
+            Some(Digest::sha256([byte; 32])),
+        );
+        let req = up_def.execution_requirements_with_boot_component(&b);
+        req.unwrap()
+    };
+    let ca = cboot(Some("6.1.155-custom"), 0x41);
+    let ca_alias = cboot(Some("6.1.155-alias"), 0x41);
+    let (ca_any, cb) = (cboot(None, 0x41), cboot(Some("6.1.155-custom"), 0x42));
     let legacy = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
     enum Producer<'a> {
         Missing,
@@ -333,6 +348,12 @@ fn a_non_default_base_snapshot_boots_only_under_its_producer_environment() {
             Producer::Corrupt,
             false,
         ),
+        ("stock->custom", &ca, Producer::Captured(&upgrade), false),
+        ("custom->stock", &upgrade, Producer::Captured(&ca), false),
+        ("custom->custom", &ca, Producer::Captured(&ca), true),
+        ("custom->alias", &ca_alias, Producer::Captured(&ca), true),
+        ("custom->digest", &ca_any, Producer::Captured(&ca), true),
+        ("custom B->custom A", &ca, Producer::Captured(&cb), false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         match producer {

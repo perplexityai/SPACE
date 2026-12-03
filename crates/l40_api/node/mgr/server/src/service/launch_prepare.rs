@@ -593,18 +593,7 @@ impl NodeManagerService {
             };
             let authentication = match component.integrity {
                 ExecutionSourceIntegrity::FsVerity => Some(Authentication::FsVerity(
-                    component
-                        .metadata
-                        .digest
-                        .map(pplx_space_node_runtime_core::catalog::compiled_verity_digest)
-                        .transpose()
-                        .map_err(|error| Status::failed_precondition(error.to_string()))?
-                        .flatten()
-                        .ok_or_else(|| {
-                            Status::failed_precondition(
-                                "sealed boot component has no trusted measurement",
-                            )
-                        })?,
+                    sealed_boot_component_verity(component)?,
                 )),
                 ExecutionSourceIntegrity::CatalogSha256 if standalone => Some(
                     Authentication::CatalogSha256(component.metadata.digest.ok_or_else(|| {
@@ -613,6 +602,11 @@ impl NodeManagerService {
                         )
                     })?),
                 ),
+                ExecutionSourceIntegrity::CatalogSha256
+                    if resolved_execution.environment.is_some() =>
+                {
+                    custom_boot_kernel_sha256(component)?.map(Authentication::CatalogSha256)
+                }
                 // Firecracker retains its existing SHA-verified legacy path.
                 ExecutionSourceIntegrity::CatalogSha256
                 | ExecutionSourceIntegrity::UnverifiedExternal => None,
@@ -1245,6 +1239,28 @@ fn run_rootfs_resize_command(
     Err(Status::internal(format!(
         "{operation} failed with status {status}"
     )))
+}
+
+use pplx_space_node_runtime_core::runtime_inventory::ResolvedArtifactComponent as ResolvedBootComp;
+
+pub(super) fn sealed_boot_component_verity(
+    c: &ResolvedBootComp,
+) -> Result<pplx_space_node_runtime_core::verity::VerityDigest, Status> {
+    use pplx_space_node_runtime_core::catalog::compiled_verity_digest;
+    let fp = |s: &str| Status::failed_precondition(s);
+    let cat = c.metadata.digest.map(compiled_verity_digest).transpose();
+    let v = c.verity.or(cat.map_err(|e| fp(&e.to_string()))?.flatten());
+    v.ok_or_else(|| fp("sealed boot component has no trusted measurement"))
+}
+
+pub(super) fn custom_boot_kernel_sha256(
+    c: &ResolvedBootComp,
+) -> Result<Option<pplx_space_content_digest::Digest>, Status> {
+    let fp = |s: &str| Status::failed_precondition(s);
+    let d = c.metadata.digest;
+    let d = d.ok_or_else(|| fp("authenticated boot component has no catalog digest"))?;
+    let stock = pplx_space_node_runtime_core::catalog::is_compiled_kernel_digest(d);
+    Ok((!stock.map_err(|e| fp(&e.to_string()))?).then_some(d))
 }
 
 // Keep a per-process warning sample while counting every legacy launch.

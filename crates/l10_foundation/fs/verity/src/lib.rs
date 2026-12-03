@@ -4,9 +4,17 @@
 //! downloader-supplied metadata.
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use pplx_space_content_digest::{Digest, DigestParseError};
+use sha2::{Digest as _, Sha256};
+
+const VERITY_BLOCK_SIZE: usize = 4096;
+const VERITY_LOG_BLOCK_SIZE: u8 = 12;
+const VERITY_SHA256_HASH_SIZE: usize = 32;
+const VERITY_HASHES_PER_BLOCK: usize = VERITY_BLOCK_SIZE / VERITY_SHA256_HASH_SIZE;
+const VERITY_DESCRIPTOR_SIZE: usize = 256;
 
 /// SHA-256 fs-verity descriptor digest: 4096-byte blocks, no salt, version 1.
 /// This is distinct from SHA-256 over the file's contents.
@@ -22,6 +30,67 @@ impl VerityDigest {
     pub const fn digest(self) -> Digest {
         self.0
     }
+}
+
+/// Content SHA-256, Linux fs-verity v1 SHA-256 measurement, and byte length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComputedVerityDigests {
+    pub content_digest: Digest,
+    pub verity_digest: VerityDigest,
+    pub size: u64,
+}
+
+/// Compute raw content SHA-256 and Linux fs-verity v1 SHA-256 (4096-byte blocks, empty salt).
+pub fn compute_digests(mut reader: impl Read) -> std::io::Result<ComputedVerityDigests> {
+    let mut content_hasher = Sha256::new();
+    let mut level_hashes: Vec<[u8; VERITY_SHA256_HASH_SIZE]> = Vec::new();
+    let mut block = [0_u8; VERITY_BLOCK_SIZE];
+    let mut total_size: u64 = 0;
+    loop {
+        let mut filled = 0;
+        while let Some(tail) = block.get_mut(filled..).filter(|t| !t.is_empty()) {
+            match reader.read(tail) {
+                Ok(0) => break,
+                Ok(read) => filled = filled.saturating_add(read),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if let Some((used, pad)) = block.split_at_mut_checked(filled) {
+            content_hasher.update(used);
+            pad.fill(0);
+        }
+        level_hashes.push(Sha256::digest(block).into());
+        total_size = total_size.checked_add(filled as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file size overflow")
+        })?;
+        if filled < VERITY_BLOCK_SIZE {
+            break;
+        }
+    }
+    while level_hashes.len() > 1 {
+        let mut parents = Vec::with_capacity(level_hashes.len().div_ceil(VERITY_HASHES_PER_BLOCK));
+        for children in level_hashes.chunks(VERITY_HASHES_PER_BLOCK) {
+            block.fill(0);
+            let slots = block.as_chunks_mut::<VERITY_SHA256_HASH_SIZE>().0;
+            slots.iter_mut().zip(children).for_each(|(s, c)| *s = *c);
+            parents.push(Sha256::digest(block).into());
+        }
+        level_hashes = parents;
+    }
+    let root_hash = level_hashes.first().copied().unwrap_or_default();
+    let mut descriptor = [0_u8; VERITY_DESCRIPTOR_SIZE];
+    descriptor[..4].copy_from_slice(&[1, 1, VERITY_LOG_BLOCK_SIZE, 0]);
+    descriptor[8..16].copy_from_slice(&total_size.to_le_bytes());
+    descriptor[16..16 + VERITY_SHA256_HASH_SIZE].copy_from_slice(&root_hash);
+    Ok(ComputedVerityDigests {
+        content_digest: Digest::sha256(content_hasher.finalize().into()),
+        verity_digest: VerityDigest::new(Digest::sha256(Sha256::digest(descriptor).into())),
+        size: total_size,
+    })
 }
 
 impl std::str::FromStr for VerityDigest {

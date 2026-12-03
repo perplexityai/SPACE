@@ -198,6 +198,57 @@ fn find<'a>(environments: &'a [CompiledEnvironment], name: &str) -> &'a Compiled
         .find(|entry| entry.name() == name)
         .unwrap()
 }
+
+#[test]
+fn e1_accepts_pinned_custom_guest_kernels_without_matching_unbound_legacy_work() {
+    use pplx_space_execution_spec::ExecutionMetadata;
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
+    let (e0_e, e1_e, e2_e) = (find(&envs, "e0"), find(&envs, E1), find(&envs, E2));
+    let (e0, e1) = (e0_e.definition(), e1_e.definition());
+    assert!(!e0.allows_pinned_guest_kernel() && e1.allows_pinned_guest_kernel());
+    let c_dig = Digest::sha256([0x42; 32]);
+    let stock_e0 = e0.execution_requirements().unwrap();
+    let stock_e1 = e1.execution_requirements().unwrap();
+    assert_eq!(e1_e.cold_boot_execution(&stock_e0).unwrap(), stock_e1);
+    let init = InitialEnvironment::for_architecture(Arch::X86_64).unwrap();
+    let e0_def = init.definition().unwrap();
+    let e0_req = e0_def.execution_requirements_with_boot_component(&stock_e1.components()[0]);
+    assert_eq!(e0_req.unwrap().environment(), Some(e0_def.reference()));
+    let err_bc = Err(EnvironmentBindingError::BootComponents);
+    assert_eq!(e2_e.cold_boot_execution(&stock_e1), err_bc);
+    let mk_src = |ver: &str, dig: Digest| {
+        let mut b = stock_e0.components()[0].clone();
+        (b.format, b.version, b.digest) = (None, Some(ver.parse().unwrap()), Some(dig));
+        let (rt0, st0) = (stock_e0.runtime().clone(), stock_e0.state_format().cloned());
+        ExecutionMetadata::new(rt0, stock_e0.guest(), st0, vec![b]).unwrap()
+    };
+    let pins = crate::catalog::compiled_kernel_pins().unwrap();
+    let is_186 = |k: &&crate::catalog::PinnedKernel| {
+        k.architecture == Arch::X86_64 && k.version.as_str() == "6.1.186"
+    };
+    let k186 = pins.iter().find(is_186).unwrap();
+    let vd = crate::catalog::compiled_verity_digest(k186.sha256).unwrap();
+    assert!(vd.is_none());
+    let src_186 = mk_src("6.1.186", k186.sha256);
+    assert_eq!(e1_e.cold_boot_execution(&src_186), err_bc);
+    let legacy_src = mk_src("6.1.155-custom", c_dig);
+    assert!(CompiledEnvironment::of_execution(&envs, &legacy_src).is_none());
+    assert!(e0.check_cold_boot_source(&legacy_src).is_err());
+    assert!(e1.check_cold_boot_source(&legacy_src).is_err());
+    let twin = e1_e.cold_boot_execution(&legacy_src).unwrap();
+    assert!(e1.check_cold_boot_source(&twin).is_err());
+    assert_eq!(e1_e.cold_boot_execution(&twin).unwrap(), twin);
+    assert_eq!(twin.environment(), Some(e1.reference()));
+    assert_eq!(twin.runtime().version.as_str(), "1.17.0");
+    assert_eq!(twin.state_format().unwrap().version.as_str(), "12.0.0");
+    let [boot] = twin.components() else { panic!() };
+    let b_ver = boot.version.as_ref().unwrap().as_str();
+    assert_eq!((boot.digest, b_ver), (Some(c_dig), "6.1.155-custom"));
+    assert_eq!(boot.format.as_ref().unwrap().as_str(), "vmlinux");
+    e1.check_execution(&twin).unwrap();
+    let of_twin = CompiledEnvironment::of_execution(&envs, &twin).unwrap();
+    assert_eq!(of_twin.name(), E1);
+}
 #[test]
 fn compiled_upgrade_edges_are_e0_to_e1_and_back() {
     let environments = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();

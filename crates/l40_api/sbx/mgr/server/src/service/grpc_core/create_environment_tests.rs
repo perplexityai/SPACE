@@ -1061,3 +1061,74 @@ async fn pool_adoption_moves_past_a_donor_taken_concurrently() {
         created.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn explicit_e1_selection_admits_custom_kernel_template_without_stock_kernel() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_node_mgr_client::environment_selection::CUSTOM_KERNEL_ELIGIBLE_METADATA as ELIG;
+    use tonic::{
+        Code::FailedPrecondition as FP, Code::Internal as INT, metadata::MetadataValue as MV,
+    };
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let (up, c_dig) = (definition(UPGRADE), Digest::sha256([0x5a; 32]));
+    let mut boot = bound(&up).components()[0].clone();
+    (boot.version, boot.digest) = (Some("6.1.155-custom".parse().unwrap()), Some(c_dig));
+    let custom_e1 = up.execution_requirements_with_boot_component(&boot);
+    let custom_e1 = custom_e1.unwrap();
+    let node = |stock_code: tonic::Code, eligible: bool| {
+        let (def, exec) = (up.clone(), custom_e1.clone());
+        let (r_str, d_str) = (up.reference().to_string(), c_dig.to_string());
+        FakeNodeManager::default()
+            .unary(RESOLVE, move |req: ResolveExecutionEnvironmentRequest| {
+                assert_eq!(req.reference.as_deref(), Some(r_str.as_str()));
+                match req.boot_component {
+                    None => {
+                        let mut s = Status::new(stock_code, "stock E1 kernel failure");
+                        eligible.then(|| s.metadata_mut().insert(ELIG, MV::from_static("1")));
+                        Err(s)
+                    }
+                    Some(c) if c.digest.as_deref() == Some(d_str.as_str()) => {
+                        let mut r = ResolveExecutionEnvironmentResponse::default();
+                        (r.definition, r.execution) = (Some((&def).into()), Some((&exec).into()));
+                        Ok(r)
+                    }
+                    Some(_) => Err(Status::failed_precondition("unexpected custom kernel")),
+                }
+            })
+            .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
+                let mut s = NetworkPoolStatusResponse::default();
+                (s.sandbox_cgroup_memory_mib, s.sandbox_guest_memory_max_mib) = (4096, 3968);
+                s.sandbox_memory_headroom_mib = 128;
+                Ok(s)
+            })
+    };
+    let req = || cold_request(CLUSTER_OWNED.1, Some(&up));
+    let chk_err = |f: &Fixture, res: usize| assert_eq!((resolutions(f), f.row_count()), (res, 0));
+    let panic_res = Arc::new(FakeTemplateResolver::new(|| panic!("disabled policy")));
+    let refused = Fixture::new(crate::db::test_conn(), panic_res, node(FP, false));
+    assert_eq!(refused.create(req()).await.unwrap_err().code(), FP);
+    chk_err(&refused, 1);
+    let b_ff = bound_template(&bound(&definition("fc-1.17.0-linux-6.18.44")));
+    let ff = Fixture::new(crate::db::test_conn(), b_ff.resolver(BUILD), node(FP, true));
+    assert_eq!(ff.create(req()).await.unwrap_err().code(), FP);
+    chk_err(&ff, 1);
+    for sc in [FP, INT] {
+        let b_sf = bound_template(&bound(&up));
+        let sf = Fixture::new(crate::db::test_conn(), b_sf.resolver(BUILD), node(sc, true));
+        let err = sf.create(req()).await.unwrap_err();
+        assert!(err.metadata().get(ELIG).is_none());
+        assert_eq!((err.code(), err.message()), (sc, "stock E1 kernel failure"));
+        chk_err(&sf, 1);
+        let bld = bound_template(&custom_e1);
+        let created = Created::new(crate::db::test_conn(), bld.resolver(BUILD), node(sc, true));
+        let resp = created.fixture.create(req()).await.unwrap();
+        let row = created.fixture.row(&resp.sandbox_id).unwrap();
+        assert_eq!(
+            (created.resolutions(), row.execution_metadata),
+            (2, Some(custom_e1.clone()))
+        );
+        created.shutdown().await;
+    }
+}
