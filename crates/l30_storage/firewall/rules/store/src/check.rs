@@ -141,10 +141,11 @@ pub enum Unproven {
     /// A slot enforced other rules with no apply pending.
     RulesMismatch { round: u64 },
     /// An install of the assignment failed on a slot and none has verified
-    /// there since, with nft's error.
+    /// there since, or, with no slot, the node refused it before accepting
+    /// it, with nft's error.
     InstallRefused {
         round: u64,
-        slot_id: u32,
+        slot_id: Option<u32>,
         error: String,
     },
     /// Past the attempt deadline, nothing in `round` counted.
@@ -168,7 +169,12 @@ impl fmt::Display for Unproven {
                 slot_id,
                 error,
             } => {
-                write!(f, "round {round}: slot {slot_id} refused the install")?;
+                match slot_id {
+                    Some(slot_id) => {
+                        write!(f, "round {round}: slot {slot_id} refused the install")?
+                    }
+                    None => write!(f, "round {round}: the node refused the install")?,
+                }
                 if error.is_empty() {
                     Ok(())
                 } else {
@@ -228,8 +234,8 @@ enum Answer {
     /// A slot enforces other rules with no apply pending.
     Mismatch,
     /// An install of the assignment failed on a slot and none has verified
-    /// there since.
-    Refused { slot_id: u32, error: String },
+    /// there since, or, with no slot, the node refused it before accepting it.
+    Refused { slot_id: Option<u32>, error: String },
     /// The host names no directory only managed namespaces occupy.
     Unowned,
     /// None of these yet.
@@ -386,6 +392,12 @@ fn answer(
     {
         return Ok(None);
     }
+    if let Some(error) = report.install_refused {
+        return Ok(Some(Answer::Refused {
+            slot_id: None,
+            error,
+        }));
+    }
     let failed = |slot: &SlotV1| matches!(slot, SlotV1::Failed { .. });
     // Named over a mismatch: it says why the slot lacks the rules.
     let refused = report.slots.iter().find_map(|slot| match slot {
@@ -394,7 +406,7 @@ fn answer(
             reason: Failure::InstallRefused { error },
             ..
         } => Some(Answer::Refused {
-            slot_id: *slot_id,
+            slot_id: Some(*slot_id),
             error: error.clone(),
         }),
         _ => None,

@@ -16,8 +16,8 @@ use crate::firewall::rules::install::InstallOutcome;
 use crate::proto::{FirewallRulesAssignment, FirewallRulesCensus, FirewallRulesSlotOutcome};
 use crate::service::tests::service_tests::service_for_unit_tests;
 use crate::slot_pool::firewall_rules::tests::{
-    BOUND, FakeHost, Fault, Hook, NODE, bounded, busy, document, fake_nft, heal, hook, installed,
-    poison, set_slot,
+    BOUND, FakeHost, Fault, Hook, NODE, REFUSAL, bounded, busy, document, fake_nft, heal, hook,
+    installed, poison, set_slot,
 };
 use crate::slot_pool::{
     NamespaceIdentity, NetworkPoolConfig, NotRun, SlotFirewallAttempt, SlotState, SlotStoreError,
@@ -461,14 +461,17 @@ async fn deliveries_of_a_generation_share_its_one_attempt() {
     let (entered, release) = gate(&bound.host.installed);
     let mut request = Request::new(delivery(12));
     request.extensions_mut().insert(node_ctl());
-    // Polled once, which starts the acceptance, then dropped.
+    // Polled past its trial until the acceptance is written, then dropped.
     {
         let mut first = std::pin::pin!(bound.service.sync_firewall_rules(request));
-        let waker = std::task::Waker::noop();
-        let polled = first
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(waker));
-        assert!(polled.is_pending());
+        let written = std::future::poll_fn(|cx| {
+            if bound.path.exists() {
+                return std::task::Poll::Ready(());
+            }
+            assert!(first.as_mut().poll(cx).is_pending());
+            std::task::Poll::Pending
+        });
+        bounded(written).await;
     }
     // No caller waits, yet the accepted generation reaches nft.
     bounded(entered).await.unwrap();

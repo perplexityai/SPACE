@@ -503,26 +503,33 @@ message FirewallSlotDispatch {
 
 message SyncFirewallRulesResponse {
   // The request's generation, now durably accepted. Unset, and `acceptance`
-  // UNSPECIFIED, without an assignment. Key on `acceptance`: a manager that
-  // predates `optional` leaves an accepted generation 0 unset.
+  // UNSPECIFIED, without an assignment or with `install_refused`. Key on
+  // `acceptance`: a manager that predates `optional` leaves an accepted
+  // generation 0 unset.
   optional uint64 accepted_generation = 1;
   FirewallAssignmentAcceptance acceptance = 2;
-  // Unset when the work spans slots or the request has no assignment.
+  // Unset when the work spans slots, the request has no assignment, or with
+  // `install_refused`.
   FirewallSlotDispatch dispatch = 3;
   // The manager's answer to the question, unset unless it answered. With an
   // assignment, only a question about its generation is answered.
   FirewallRulesObservation observation = 4;
   // Why a question got no observation; diagnostic only, empty otherwise.
   string unanswered = 5;
+  // Set, with nothing accepted, when this node's nft or kernel refused the
+  // assignment's ruleset in a namespace no sandbox uses: nft's error, cut to
+  // 128 bytes of UTF-8.
+  string install_refused = 6;
 }
 
 // What every slot enforced when node-manager observed a round, in the fields
 // of ReportFirewallRulesRequest. A current node-manager's census covers only
 // the slots it knows, so its `extra_namespaces` is 0 and no gap is UNOWNED or
-// LISTING_FAILED. Every scalar is set. node-ctl copies it into that request
-// field by field, so add a field to both and have ReportFirewallRules require
-// it: an older node-ctl that drops it then fails closed instead of sending a
-// more favorable report.
+// LISTING_FAILED. Every scalar but `install_refused` is set, and `census` is
+// UNSPECIFIED only with it. node-ctl copies it into that request field by
+// field, so add a field to both and have ReportFirewallRules require it, or
+// make dropping it malformed: an older node-ctl that drops it then fails
+// closed instead of sending a more favorable report.
 message FirewallRulesObservation {
   string node_id = 1;
   // The round the observation answers.
@@ -536,6 +543,11 @@ message FirewallRulesObservation {
   repeated FirewallRulesCensusGap census_gaps = 7;
   repeated FirewallRulesSlotEvidence slots = 8;
   optional uint64 extra_namespaces = 9;
+  // Set when the asked generation's ruleset was refused before acceptance:
+  // nft's error, cut as `install_refused` above. `census` is then
+  // UNSPECIFIED, with no gaps or slots and `extra_namespaces` 0, so a reader
+  // that drops this field fails closed.
+  string install_refused = 10;
 }
 
 // The firewall evidence vocabulary below is shared by node-manager's

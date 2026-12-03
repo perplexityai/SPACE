@@ -121,6 +121,64 @@ fn a_delivery_applies_to_every_eligible_namespace() {
     assert_eq!(list(&dirty, &["-j", "list", "ruleset"]), dirty_before);
 }
 
+// Catches a ruleset this node can't hold accepted or reaching a slot: a field
+// nft refuses, and one rule past the kernel's 128 expressions, which nft
+// passes to the kernel.
+#[test]
+fn a_ruleset_nft_or_the_kernel_refuses_never_reaches_a_slot() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let target = TestNamespace::create();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.json");
+    let host = Arc::new(Redirected(vec![target.name().to_string()]));
+    let read = |protocol, field, right: u64| serde_json::json!({"left": {"payload": {"protocol": protocol, "field": field}}, "op": "==", "right": right});
+    let by_nft = vec![read("gretap", "vlan", 1)];
+    let by_kernel = (0..62).map(|port| read("tcp", "dport", port)).collect();
+    // A blocking thread the runtime starts inherits this contained namespace.
+    let refusals = contained(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut service = service_for_unit_tests().await;
+                service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(1));
+                set_slot(&service.pool, 0, SlotState::Leased, 1);
+                let service = service.with_firewall_sync(FirewallSyncFixture {
+                    slots: BoundSlots::All,
+                    assignment_path: path.clone(),
+                    host,
+                    nft: Arc::new(crate::firewall::rules::nft),
+                    wait: WAIT,
+                    manager_epoch: EPOCH,
+                });
+                sync_all(&service, 12).await;
+                passed(&service, 12).await.unwrap();
+                let mut refusals = Vec::new();
+                for (generation, all_of) in [(13, by_nft), (14, by_kernel)] {
+                    let rule = serde_json::json!({"id": "refused", "all_of": all_of});
+                    let mut request = delivery(generation);
+                    request.assignment.as_mut().unwrap().revision =
+                        serde_json::json!({"schema_version": 1, "rules": [rule]}).to_string();
+                    let reply = sync(&service, request).await.unwrap();
+                    assert_eq!(reply.accepted_generation, None, "{reply:?}");
+                    refusals.push(reply.install_refused);
+                }
+                refusals
+            })
+    });
+    assert!(refusals[0].contains("Unknown gretap field"), "{refusals:?}");
+    assert!(
+        refusals[1].contains("Could not process rule"),
+        "{refusals:?}"
+    );
+    let reopened = FirewallAssignments::open(&path).unwrap();
+    assert_eq!(reopened.current().unwrap().unwrap().generation, 12);
+    assert_eq!(owned_table(&target), installed(12));
+}
+
 /// Each counter in the probe table, by comment.
 fn counters(namespace: &TestNamespace) -> std::collections::HashMap<String, u64> {
     let listed = list(namespace, &["-j", "list", "table", "ip", "probe"]);
