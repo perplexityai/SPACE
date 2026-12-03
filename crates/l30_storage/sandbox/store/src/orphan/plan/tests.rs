@@ -3,7 +3,10 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_test_env::TestResult;
 
-use super::super::{classify_guard_from_sql, classify_guard_lock_sql, classify_guard_sql};
+use super::super::{
+    classify_guard_from_sql, classify_guard_lock_sql, classify_guard_sql, lost_idle_sql,
+    lost_shape_sql,
+};
 use super::*;
 use crate::k8s_executions::ownership_test_fixture::{
     execution_key_share_blocked, insert_execution, insert_sandbox, sandbox_key_share_blocked,
@@ -21,6 +24,7 @@ fn pod_name_guard<'a>(name: &'a str, uid: Option<&'a PodUid>) -> OrphanGuard<'a>
         live_pod_required_lifecycles: LIVE,
         pending_pod_lifecycles: PENDING,
         create_age_threshold_secs: 300,
+        lost_idle_secs: 7 * 24 * 60 * 60,
     }
 }
 
@@ -29,7 +33,9 @@ fn normalized(sql: &str) -> String {
 }
 
 /// Each statement reads the guard the resolution writes in `crate::orphan`
-/// re-check: the same `FROM` items, predicate and lock targets.
+/// re-check: the same `FROM` items, predicate and lock targets. The
+/// [`OrphanGuard::PodName`] statements also read the lost outcome's columns
+/// from the fragments `mark_orphan_lost` re-checks.
 #[test]
 fn each_plan_spells_the_classification_guard_the_resolutions_use() {
     let uid = PodUid::parse("uid-1").expect("a pod UID");
@@ -52,16 +58,18 @@ fn each_plan_spells_the_classification_guard_the_resolutions_use() {
             &*LEGACY_DELETING_PLAN,
         ),
     ];
-    // The six statements share one select list, after their `sql!` locators:
-    // they differ from their guard's `FROM` items on.
+    // The six statements share one select list up to the node report, after
+    // their `sql!` locators: past it, only the pod-name statements read the
+    // lost outcome's columns, and they differ from their guard's `FROM` items
+    // on.
     let select_list = |statement: &str| {
         let (_, statement) = statement
             .split_once("*/ ")
             .expect("each statement carries its locator");
         let statement = normalized(statement);
         let (select_list, _) = statement
-            .split_once(" AS node_reports_copy FROM ")
-            .expect("each statement ends its select list with the node report");
+            .split_once(" AS node_reports_copy")
+            .expect("each statement's shared select list ends with the node report");
         select_list.to_string()
     };
     let shared = select_list(&LOCK_POD_NAME_PLAN);
@@ -71,8 +79,16 @@ fn each_plan_spells_the_classification_guard_the_resolutions_use() {
     }
 
     for (guard, locked, unlocked) in guards {
+        let lost_columns = match guard {
+            OrphanGuard::PodName { .. } => format!(
+                ", {} AS lost_shape, {} AS lost_idle",
+                lost_shape_sql(),
+                lost_idle_sql()
+            ),
+            OrphanGuard::Forgotten { .. } | OrphanGuard::LegacyDeleting => String::new(),
+        };
         let tail = format!(
-            "FROM {} WHERE s.id = $1 AND s.lifecycle <> ALL($2) AND {}",
+            "AS node_reports_copy{lost_columns} FROM {} WHERE s.id = $1 AND s.lifecycle <> ALL($2) AND {}",
             classify_guard_from_sql(&guard),
             classify_guard_sql(&guard),
         );

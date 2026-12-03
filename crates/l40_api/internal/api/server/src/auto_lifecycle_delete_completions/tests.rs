@@ -246,6 +246,7 @@ async fn seed_orphan_quarantine(
             live_pod_required_lifecycles: &["started"],
             pending_pod_lifecycles: &[],
             create_age_threshold_secs: 0,
+            lost_idle_secs: 604_800,
         },
     )
     .await?

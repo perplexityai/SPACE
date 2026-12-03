@@ -573,6 +573,7 @@ async fn uncommitted_node_publish_and_orphan_revert_serialize() -> TestResult {
             live_pod_required_lifecycles: LIVE_POD_LIFECYCLES,
             pending_pod_lifecycles: PENDING_POD_LIFECYCLES,
             create_age_threshold_secs: 600,
+            lost_idle_secs: 604_800,
         };
         let recovered =
             recover_orphan_to_suspended(&mut *tx, sandbox_id, STOP_LIFECYCLES, &guard).await?;
@@ -612,6 +613,7 @@ async fn uncommitted_node_publish_and_orphan_revert_serialize() -> TestResult {
                 live_pod_required_lifecycles: LIVE_POD_LIFECYCLES,
                 pending_pod_lifecycles: PENDING_POD_LIFECYCLES,
                 create_age_threshold_secs: 600,
+                lost_idle_secs: 604_800,
             };
             let outcome =
                 recover_orphan_to_suspended(&mut *recover_tx, sandbox_id, STOP_LIFECYCLES, &guard)
@@ -646,6 +648,7 @@ async fn uncommitted_node_publish_and_orphan_revert_serialize() -> TestResult {
             live_pod_required_lifecycles: LIVE_POD_LIFECYCLES,
             pending_pod_lifecycles: PENDING_POD_LIFECYCLES,
             create_age_threshold_secs: 600,
+            lost_idle_secs: 604_800,
         };
         let outcome =
             recover_orphan_to_suspended(&mut *recover_holder, sandbox_id, STOP_LIFECYCLES, &guard)

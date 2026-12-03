@@ -33,6 +33,7 @@ from space_smoke.capabilities import (
     RetainedOnlyCopyControl,
     TeardownRestartControl,
     OrphanedRestorePodGcControl,
+    OrphanedSandboxLostControl,
     ReconcileQueueGcControl,
     UnansweredTemplateEvictionControl,
     TemplateBuildControl,
@@ -117,6 +118,7 @@ from space_smoke.node_fence import NodeFenceAssertions
 from space_smoke.node_selector_extras import NodeSelectorExtrasAssertions
 from space_smoke.orphaned_restore_pod_gc import OrphanedRestorePodGcAssertions
 from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssertions
+from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
@@ -3438,6 +3440,23 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._orphaned_restore_pod_gc_control, self._context.scope
             )
         return self._orphaned_restore_pod_gc_assertions
+
+    _orphaned_sandbox_lost_control: OrphanedSandboxLostControl | None = None
+    _orphaned_sandbox_lost_assertions: OrphanedSandboxLostAssertions | None = None
+
+    @property
+    def orphaned_sandbox_lost(self) -> OrphanedSandboxLostAssertions:
+        """Privileged assertions for the orphaned-sandbox reconciler's lost outcome."""
+
+        if self._orphaned_sandbox_lost_control is None:
+            raise SmokeConfigurationError(
+                "orphaned-sandbox reconciler control is only available on the kind backend"
+            )
+        if self._orphaned_sandbox_lost_assertions is None:
+            self._orphaned_sandbox_lost_assertions = OrphanedSandboxLostAssertions(
+                self, self._orphaned_sandbox_lost_control, self._context.scope
+            )
+        return self._orphaned_sandbox_lost_assertions
 
     _unanswered_template_control: UnansweredTemplateEvictionControl | None = None
     _unanswered_template_assertions: UnansweredTemplateEvictionAssertions | None = None

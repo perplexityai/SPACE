@@ -36,6 +36,8 @@ pub enum ClassificationOutcome {
     Suspended,
     Quarantined,
     QuarantineBlocked,
+    /// Given up as lost: `failed`, with the `sandbox_lost` event.
+    Lost,
     Deferred,
 }
 
@@ -46,6 +48,7 @@ impl ClassificationOutcome {
             Self::Suspended => "suspended",
             Self::Quarantined => "quarantined",
             Self::QuarantineBlocked => "quarantine_blocked",
+            Self::Lost => "lost",
             Self::Deferred => "deferred",
         }
     }
@@ -161,6 +164,8 @@ metric_vocabulary!(
         Plan => "plan",
         /// Committing the disposition, in live mode only.
         Classify => "classify",
+        /// Giving the row up as lost, in live mode only.
+        MarkLost => "mark_lost",
     }
 );
 
@@ -175,7 +180,8 @@ pub fn rows_failed(step: FailedStep, mode: Mode) {
     );
 }
 
-/// `reason` is bounded: `pod_present`, `within_grace`, `rate_limited`,
+/// `reason` is bounded: `pod_present`, `pod_unready`, `within_grace`,
+/// `rate_limited`, `lost_rate_limited`, `circuit_breaker`,
 /// `pod_presence_unknown`.
 pub fn rows_skipped(reason: &str, count: u32) {
     counter(

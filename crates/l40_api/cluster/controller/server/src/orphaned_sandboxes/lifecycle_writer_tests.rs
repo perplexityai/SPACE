@@ -4,7 +4,9 @@
 //! tables), through [`SubstrateActionSink::classify_orphan`] against the real
 //! Postgres fixture, for every stored lifecycle and each classification guard.
 //!
-//! The sink runs without a pod cleaner, which reports every pod already gone.
+//! The sink runs without a pod cleaner, which reports every pod already gone,
+//! and with no idle period, so every seeded row is idle enough to be given up
+//! as lost when its guard admits it.
 //! Deferral on an in-flight upload is pinned in `tests.rs`
 //! (`creating_snapshot_defers_disposition`).
 
@@ -24,8 +26,8 @@ use sqlx::PgPool;
 
 use super::*;
 use crate::lifecycle_writer_test_support::{
-    ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
-    insert_snapshot, pod_name, pod_uid, single_backend_pool, wait_until_blocked,
+    ExecutionSeed, KUBERNETES_NAMESPACE, SandboxSeed, bounded, insert_execution, insert_node,
+    insert_sandbox, insert_snapshot, pod_name, pod_uid, single_backend_pool, wait_until_blocked,
 };
 
 /// The Postgres rows a classification moves for one sandbox. The execution
@@ -77,8 +79,11 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Row>> {
 /// How the reconciler found the orphan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Guard {
-    /// The active execution's pod is missing.
+    /// The active execution's pod is unready: evidence that doesn't admit
+    /// the lost outcome.
     PodName,
+    /// The active execution's pod is confirmed absent, which admits it.
+    LostPodName,
     /// The latest execution was forgotten and there is no active one.
     Forgotten,
     /// A legacy `deleting` row.
@@ -90,6 +95,12 @@ fn classify_guard(guard: Guard, sandbox_id: SandboxId) -> TestResult<ClassifyGua
         Guard::PodName => ClassifyGuard::PodName {
             name: pod_name(sandbox_id, 1),
             uid: Some(PodUid::parse(pod_uid(sandbox_id, 1))?),
+            gone: PodGone::Unconfirmed,
+        },
+        Guard::LostPodName => ClassifyGuard::PodName {
+            name: pod_name(sandbox_id, 1),
+            uid: Some(PodUid::parse(pod_uid(sandbox_id, 1))?),
+            gone: PodGone::Absent,
         },
         Guard::Forgotten => ClassifyGuard::Forgotten,
         Guard::LegacyDeleting => ClassifyGuard::LegacyDeleting { pod_name: None },
@@ -97,7 +108,7 @@ fn classify_guard(guard: Guard, sandbox_id: SandboxId) -> TestResult<ClassifyGua
 }
 
 /// A `k8s` row resident on `node_id` for an hour, with one generation-1
-/// execution an hour old: active and running for [`Guard::PodName`],
+/// execution an hour old: active and running for the pod-name guards,
 /// inactive and forgotten otherwise.
 async fn insert_orphan(
     pool: &PgPool,
@@ -113,7 +124,7 @@ async fn insert_orphan(
     )
     .await?;
     let execution = match guard {
-        Guard::PodName => ExecutionSeed::RUNNING,
+        Guard::PodName | Guard::LostPodName => ExecutionSeed::RUNNING,
         Guard::Forgotten | Guard::LegacyDeleting => ExecutionSeed {
             generation: 1,
             state: "forgotten",
@@ -129,6 +140,7 @@ enum Expected {
     Quarantined,
     Recovered,
     Deleted,
+    Lost,
 }
 
 /// What classification does to an hour-old orphan stored in `lifecycle`.
@@ -140,6 +152,15 @@ fn expected(guard: Guard, lifecycle: &str, recoverable: bool) -> Expected {
     };
     match guard {
         Guard::PodName => match lifecycle {
+            "started" | "paused" | "resuming" | "pausing" | "stopping" | "creating"
+            | "starting" => resolve(lifecycle),
+            _ => Expected::Skipped,
+        },
+        // `starting` isn't a live-pod lifecycle, so it keeps the quarantine.
+        Guard::LostPodName => match lifecycle {
+            "started" | "paused" | "resuming" | "pausing" | "stopping" if !recoverable => {
+                Expected::Lost
+            }
             "started" | "paused" | "resuming" | "pausing" | "stopping" | "creating"
             | "starting" => resolve(lifecycle),
             _ => Expected::Skipped,
@@ -159,19 +180,27 @@ fn expected(guard: Guard, lifecycle: &str, recoverable: bool) -> Expected {
 /// Classification moves an orphan only out of the lifecycles its guard owns:
 /// to `suspended` when a current snapshot exists, otherwise to `quarantined`
 /// with a Postgres quarantine record, except that an abandoned `creating`
-/// row and a legacy `deleting` row are deleted. Both moves unplace the row,
+/// row and a legacy `deleting` row are deleted, and a live-pod row whose pod
+/// is confirmed absent goes to `failed`, its execution retired `forgotten`. Both moves unplace the row,
 /// clear both node columns and retire an active execution into the new
 /// lifecycle. Every other stored lifecycle, including the stored
 /// non-variants, is left as it was.
 #[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
 async fn classification_moves_only_the_lifecycles_its_guard_owns(
-    #[values(Guard::PodName, Guard::Forgotten, Guard::LegacyDeleting)] guard: Guard,
+    #[values(
+        Guard::PodName,
+        Guard::LostPodName,
+        Guard::Forgotten,
+        Guard::LegacyDeleting
+    )]
+    guard: Guard,
     #[values(false, true)] recoverable: bool,
 ) -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
-    let sink = SubstrateActionSink::new_without_substrate(pool.clone());
+    let sink =
+        SubstrateActionSink::new_without_substrate(pool.clone()).with_lost_idle(Duration::ZERO);
     let node_id = insert_node(pool, None, None).await?;
 
     let mut mismatches = Vec::new();
@@ -183,16 +212,33 @@ async fn classification_moves_only_the_lifecycles_its_guard_owns(
         }
         let before = row(pool, sandbox_id).await?;
 
-        let outcome = sink
+        let mut outcome = sink
             .classify_orphan(sandbox_id, classify_guard(guard, sandbox_id)?)
             .await?;
+        // Classification never gives a row up as lost: it defers, and the
+        // reconciler's lost path writes it through `mark_lost`.
+        if matches!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                reason: OrphanDeferReason::LostPlanChanged,
+                ..
+            }
+        ) {
+            outcome = sink
+                .mark_lost(
+                    sandbox_id,
+                    classify_guard(guard, sandbox_id)?,
+                    KUBERNETES_NAMESPACE,
+                )
+                .await?;
+        }
 
         let expectation = expected(guard, stored, recoverable);
         let retired = |lifecycle: &str| {
-            let execution_state = if guard == Guard::PodName {
-                lifecycle.to_owned()
-            } else {
-                "forgotten".to_owned()
+            let execution_state = match guard {
+                Guard::PodName => lifecycle.to_owned(),
+                Guard::LostPodName if lifecycle != "failed" => lifecycle.to_owned(),
+                _ => "forgotten".to_owned(),
             };
             Some(Row {
                 lifecycle: lifecycle.to_owned(),
@@ -221,6 +267,11 @@ async fn classification_moves_only_the_lifecycles_its_guard_owns(
                 matches!(outcome, ClassifyOutcome::Deleted { from_lifecycle, .. }
                     if from_lifecycle.as_str() == stored),
                 None,
+            ),
+            Expected::Lost => (
+                matches!(outcome, ClassifyOutcome::Lost { from_lifecycle }
+                    if from_lifecycle.as_str() == stored),
+                retired("failed"),
             ),
         };
         let actual = row(pool, sandbox_id).await?;
@@ -304,6 +355,7 @@ async fn classification_acts_only_on_the_execution_its_guard_names() -> TestResu
             Shape::OtherPodName => ClassifyGuard::PodName {
                 name: format!("{}-other", pod_name(sandbox_id, 1)),
                 uid: Some(PodUid::parse(pod_uid(sandbox_id, 1))?),
+                gone: PodGone::Unconfirmed,
             },
             _ => classify_guard(guard, sandbox_id)?,
         };

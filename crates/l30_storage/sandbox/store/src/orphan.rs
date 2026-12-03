@@ -1,6 +1,7 @@
 //! Guarded writes the cluster controller's orphaned-sandbox reconciler makes
 //! to `sandboxes` once a row's pod is gone: projecting a recoverable row back
-//! to `suspended`, or holding an ambiguous one in `quarantined`.
+//! to `suspended`, holding an ambiguous one in `quarantined`, or giving up an
+//! idle one that nothing can restart as lost (`failed`).
 //!
 //! Also the reconciler's candidate list ([`list_candidates_after`]), with its
 //! database-clock age comparisons. Its plan read, `SELECT ... FOR UPDATE` on
@@ -13,7 +14,9 @@
 //! The classification guard fragments (`classify_guard_sql`,
 //! `classify_guard_from_sql` and `classify_guard_lock_sql`) build the writes
 //! here. [`plan`] spells the same guard out in each of its statements, and its
-//! tests compare them with these fragments: change them together.
+//! tests compare them with these fragments: change them together. The lost
+//! outcome's own fragments (`lost_shape_sql` and `lost_idle_sql`) build both
+//! [`mark_orphan_lost`] and the plan's columns for it.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
@@ -21,7 +24,9 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_portability::orphan_recovery_revert_eligibility;
+use pplx_space_sandbox_portability::{
+    orphan_recovery_revert_eligibility, started_restore_source_absent,
+};
 use pplx_space_sandbox_residency::node_observes_sandbox;
 use pplx_space_sql_locator::sql;
 
@@ -101,9 +106,10 @@ where
 /// Every statement that takes an `OrphanGuard` binds `$1` = sandbox id and
 /// `$2` = the reconciler's stop lifecycles, then for
 /// [`OrphanGuard::PodName`] `$3` = pod name, `$4` = pod UID, `$5` = the
-/// live-pod lifecycles, `$6` = the pending-pod lifecycles and `$7` = the
-/// create age in seconds, and for [`OrphanGuard::Forgotten`] `$3` = the
-/// active-execution lifecycles.
+/// live-pod lifecycles, `$6` = the pending-pod lifecycles, `$7` = the
+/// create age in seconds and `$8` = the lost outcome's idle period in
+/// seconds, and for [`OrphanGuard::Forgotten`] `$3` = the active-execution
+/// lifecycles. Only the plan and [`mark_orphan_lost`] read `$8`.
 #[derive(Debug, Clone, Copy)]
 pub enum OrphanGuard<'a> {
     /// The active execution's pod was observed missing under this name and
@@ -114,6 +120,9 @@ pub enum OrphanGuard<'a> {
         live_pod_required_lifecycles: &'a [&'a str],
         pending_pod_lifecycles: &'a [&'a str],
         create_age_threshold_secs: i64,
+        /// How long every activity clock must have been still before the
+        /// row may be given up as lost ([`lost_idle_sql`]).
+        lost_idle_secs: i64,
     },
     /// The latest execution was forgotten while the lifecycle still needs an
     /// active one.
@@ -345,6 +354,122 @@ where
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
 
+/// Give up an orphaned row that nothing can restart as lost: `failed`, with
+/// its node assignment, its active execution and its open port exposures
+/// retired in the same statement. Returns what it wrote, or `None` when the
+/// row no longer matches. Only an [`OrphanGuard::PodName`] row can be lost;
+/// any other guard matches nothing.
+///
+/// Writes an **inference**: the reconciler concluding, from a pod the API
+/// server confirmed gone, no node reporting the sandbox, no snapshot or
+/// local artifact it could restart from and no activity for the idle period,
+/// that the sandbox can't come back. As for [`recover_orphan_to_suspended`],
+/// [`lock_orphan_observation`] runs first in its own statement, so a node
+/// publication already holding the shared lock finishes before `WITH pre`
+/// takes its snapshot. The statement then re-checks everything the plan
+/// decided: the guard, that the row isn't recoverable, that no snapshot is
+/// `creating`, that its active node doesn't report it, the lost shape
+/// ([`lost_shape_sql`]) and the idle period ([`lost_idle_sql`]), each
+/// activity clock on the database clock. Its first CTE locks the sandbox row
+/// and the matched execution (`FOR UPDATE OF s, e`); the snapshot,
+/// observation and backup-queue rows it reads aren't locked.
+///
+/// The row leaves the placement columns as the quarantine write does. The
+/// execution is retired `forgotten`, the state the lost write-off
+/// (`crate::lost::write_off_lost_sandboxes`) retires a lost sandbox's active
+/// execution in: a terminal row no longer holds a placement reference to its
+/// node, but an active execution still would. Open port exposures keep their
+/// intent and have their application reset, as the other two writes do.
+///
+/// The caller must pass its open transaction.
+pub async fn mark_orphan_lost<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    stop_lifecycles: &[&str],
+    guard: &OrphanGuard<'_>,
+) -> Result<Option<OrphanResolution>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if !matches!(guard, OrphanGuard::PodName { .. }) {
+        return Ok(None);
+    }
+    lock_orphan_observation(tx, sandbox_id).await?;
+    let eligible = orphan_recovery_revert_eligibility("s").eligible;
+    let node_observes = node_observes_sandbox("s", "s.active_node_id");
+    let lost_shape = lost_shape_sql();
+    let lost_idle = lost_idle_sql();
+    let guard_sql = classify_guard_sql(guard);
+    let guard_from_sql = classify_guard_from_sql(guard);
+    let guard_lock_sql = classify_guard_lock_sql(guard);
+    let query = format!(
+        "WITH pre AS (
+             SELECT s.id,
+                    s.lifecycle AS from_lifecycle,
+                    s.active_node_id
+               FROM {guard_from_sql}
+              WHERE s.id = $1
+                AND s.lifecycle <> ALL($2)
+                AND {guard_sql}
+                AND NOT ({eligible})
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM snapshots creating_snapshot
+                     WHERE creating_snapshot.sandbox_id = s.id
+                       AND creating_snapshot.state = 'creating'
+                )
+                AND NOT {node_observes}
+                AND {lost_shape}
+                AND {lost_idle}
+              FOR UPDATE OF {guard_lock_sql}
+         ),
+         updated_sandbox AS (
+             UPDATE sandboxes s
+                SET lifecycle = 'failed',
+                    placement = 'unplaced',
+                    active_node_id = NULL,
+                    command_ready_pending = FALSE,
+                    target_node_id = NULL,
+                    placement_changed_at = NULL
+               FROM pre
+              WHERE s.id = pre.id
+              RETURNING s.id,
+                        pre.from_lifecycle,
+                        pre.active_node_id,
+                        FALSE AS clear_marker
+         ),
+         retired_execution AS (\n\
+             UPDATE sandbox_k8s_executions e\n\
+                SET active = FALSE,\n\
+                    state = 'forgotten',\n\
+                    pod_ip = NULL,\n\
+                    terminated_at = COALESCE(e.terminated_at, NOW()),\n\
+                    updated_at = NOW()\n\
+               FROM updated_sandbox\n\
+              WHERE e.sandbox_id = updated_sandbox.id\n\
+                AND e.active\n\
+              RETURNING e.sandbox_id\n\
+         ),
+         reset_port_exposures AS (\n\
+             UPDATE sandbox_port_exposures spe\n\
+                SET apply_state = 'pending',\n\
+                    last_applied_node_id = NULL,\n\
+                    last_error = NULL,\n\
+                    last_bridge_status = NULL,\n\
+                    last_applied_bridge_generation = NULL,\n\
+                    last_observed_at = NULL,\n\
+                    updated_at = NOW()\n\
+               FROM updated_sandbox\n\
+              WHERE spe.sandbox_id = updated_sandbox.id\n\
+                AND spe.desired_state = 'open'\n\
+              RETURNING spe.sandbox_id\n\
+         )
+         SELECT from_lifecycle, active_node_id, clear_marker
+           FROM updated_sandbox"
+    );
+    fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
+}
+
 /// The binds of [`list_candidates_after`], in bind order: `$1` =
 /// `stop_lifecycles`, `$2` = `after`, `$3` = `upper_bound`, `$4` = `limit`,
 /// `$5` = `live_pod_required_lifecycles`, `$6` = `pending_pod_lifecycles`,
@@ -364,11 +489,13 @@ pub struct CandidateScan<'a> {
 }
 
 /// One row of [`list_candidates_after`]: the sandbox, its lifecycle, and its
-/// active execution's pod identity when it has one.
+/// active execution's pod identity, with the namespace the execution recorded
+/// for the pod, when it has one.
 #[derive(Debug, sqlx::FromRow)]
 pub struct OrphanCandidateRow {
     pub sandbox_id: SandboxId,
     pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
     pub pod_uid: Option<PodUid>,
     pub lifecycle: SandboxLifecycle,
 }
@@ -412,6 +539,7 @@ pub async fn list_candidates_after(
         r"
             SELECT s.id AS sandbox_id,
                    e.pod_name,
+                   e.pod_namespace,
                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                    s.lifecycle
             FROM sandboxes s
@@ -497,6 +625,64 @@ pub async fn list_candidates_after(
     .await?)
 }
 
+/// What, past the plan's own columns, makes an [`OrphanGuard::PodName`] row
+/// one the reconciler may give up as lost, on the row aliased `s`:
+///
+/// - its lifecycle is one where a live pod is required (`$5`);
+/// - it carries no local-artifact marker. The marker means a node published
+///   local bytes for the sandbox, and a node keeps those whether or not it
+///   reports the sandbox itself;
+/// - its active node has no backup pending for it in
+///   `node_local_backup_pending`, the node's own report of local bytes it
+///   hasn't made durable. Read through the queue's key, so only the active
+///   node's row counts;
+/// - nothing could restart it from a snapshot without rolling it back
+///   (`started_restore_source_absent`): no ready full snapshot covers its
+///   activity clocks, whatever its origin. That also keeps it out of the
+///   failed-restorable repair, which reverts a `failed` row only from such a
+///   snapshot or a marker. The settle window is `0` because the caller
+///   refuses any `creating` snapshot outright;
+/// - with no active node, no node reports it at all. The node-report column
+///   asks only the active node, which such a row doesn't have.
+fn lost_shape_sql() -> String {
+    let no_restore_source = started_restore_source_absent("s", "0");
+    format!(
+        "(
+            s.lifecycle = ANY($5)
+            AND s.current_local_artifact_id IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM node_local_backup_pending pending
+                 WHERE pending.node_id = s.active_node_id
+                   AND pending.sandbox_id = s.id
+            )
+            AND {no_restore_source}
+            AND (
+                s.active_node_id IS NOT NULL
+                OR NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_observed_states unplaced_observation
+                     WHERE unplaced_observation.sandbox_id = s.id
+                )
+            )
+        )"
+    )
+}
+
+/// TRUE when the row aliased `s` and its matched execution `e` have been idle
+/// for `$8` seconds on the database clock: the last command, access and use,
+/// the last lifecycle change and the execution's last update are all at
+/// least that old. A clock that was never set counts as idle.
+fn lost_idle_sql() -> &'static str {
+    "(
+        (s.last_command_at IS NULL OR s.last_command_at <= NOW() - ($8 * INTERVAL '1 second'))
+        AND (s.last_access_at IS NULL OR s.last_access_at <= NOW() - ($8 * INTERVAL '1 second'))
+        AND (s.last_used_at IS NULL OR s.last_used_at <= NOW() - ($8 * INTERVAL '1 second'))
+        AND s.lifecycle_changed_at <= NOW() - ($8 * INTERVAL '1 second')
+        AND e.updated_at <= NOW() - ($8 * INTERVAL '1 second')
+    )"
+}
+
 /// The guard's lifecycle and execution predicate, on the row aliased `s` and,
 /// for [`OrphanGuard::PodName`], the execution aliased `e` (see
 /// [`classify_guard_from_sql`]). Bind order as on [`OrphanGuard`].
@@ -580,6 +766,7 @@ where
             live_pod_required_lifecycles,
             pending_pod_lifecycles,
             create_age_threshold_secs,
+            lost_idle_secs,
         } => {
             query
                 .bind(name)
@@ -587,6 +774,7 @@ where
                 .bind(live_pod_required_lifecycles)
                 .bind(pending_pod_lifecycles)
                 .bind(create_age_threshold_secs)
+                .bind(lost_idle_secs)
                 .fetch_optional(tx.into_sqlx())
                 .await?
         }
@@ -601,3 +789,6 @@ where
         OrphanGuard::LegacyDeleting => query.fetch_optional(tx.into_sqlx()).await?,
     })
 }
+
+#[cfg(test)]
+mod tests;
