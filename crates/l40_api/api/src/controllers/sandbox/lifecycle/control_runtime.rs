@@ -6,12 +6,13 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::Db;
 
 use crate::controllers::ControllerError;
-use crate::controllers::sandbox::{DEFAULT_BLOCKING_WAIT_TIMEOUT, SandboxController};
+use crate::controllers::sandbox::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use crate::controllers::sandbox::lifecycle_controller::LifecycleController;
 use crate::controllers::substrate::{RuntimeClient, SubstrateAdapter};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::Sandbox;
 
-impl SandboxController {
+impl LifecycleController {
     pub(crate) async fn control_runtime_client(
         &self,
         db: &Db,

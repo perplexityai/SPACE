@@ -1072,7 +1072,8 @@ impl SandboxController {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, ControllerError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .admitted_pool_cleanup_pending(sandbox_id)
             .await
     }
@@ -1153,7 +1154,8 @@ impl SandboxController {
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .claim_admission_pool_slot(tx, template_release_id)
             .await
     }
@@ -1225,6 +1227,7 @@ impl SandboxController {
         // Off, the create records no client and its pod is unlabeled, cold or
         // adopted.
         let client_id = self
+            .lifecycle
             .substrate
             .activation_client_attribution()
             .gate(attribution.key().pod_label(None));
@@ -1373,7 +1376,7 @@ impl SandboxController {
         // are capped too and a warm pod isn't claimed only to be refused. A
         // refusal comes before any cluster token is spent.
         let live = super::lifecycle::reserve_live_cap(
-            self.cluster_admission.as_ref(),
+            self.lifecycle.cluster_admission.as_ref(),
             sandbox_uuid,
             &attribution,
         )
@@ -1421,7 +1424,7 @@ impl SandboxController {
                 response,
                 observation,
             } = Self::try_create_from_admitted_pool_claim_with_substrate(
-                &self.substrate,
+                &self.lifecycle.substrate,
                 pooled_input,
                 admitted,
                 adoption_eligible,
@@ -1479,7 +1482,7 @@ impl SandboxController {
         let (resources, disk_io_limits, shape_source) = resolve_cold_create_resources(
             db,
             ColdCreateShapeInput {
-                capabilities: self.substrate.capabilities(),
+                capabilities: self.lifecycle.substrate.capabilities(),
                 runtime,
                 boot_mode,
                 template: &template_name,
@@ -1515,7 +1518,7 @@ impl SandboxController {
             name: req.name.as_deref(),
             user_id: create_owner.user_id,
             org_id: create_owner.org_id,
-            managed_by: self.substrate.managed_by(),
+            managed_by: self.lifecycle.substrate.managed_by(),
             template,
             content_hash: &resolved_content_hash,
             vcpu: stored_resource(resources.vcpu, "vcpu")?,
@@ -1582,6 +1585,7 @@ impl SandboxController {
         };
         if skip_pool_reserved_generation
             && let Err(error) = self
+                .lifecycle
                 .substrate
                 .skip_admitted_pool_generation(sandbox_id)
                 .await
@@ -1639,6 +1643,7 @@ impl SandboxController {
             live.pod_may_exist();
         }
         let outcome = match self
+            .lifecycle
             .substrate
             .create_execution(CreateExecutionRequest {
                 metric_identity,
@@ -1772,6 +1777,7 @@ impl SandboxController {
             // file-change tracking can be wired up.
             if outcome.binding.is_none() {
                 if let Err(err) = self
+                    .lifecycle
                     .substrate
                     .start_execution(
                         metric_identity,
@@ -1782,7 +1788,7 @@ impl SandboxController {
                         },
                         // Charged as this create's cold activation.
                         RecoveryCharge::paid(
-                            self.cluster_admission.as_ref(),
+                            self.lifecycle.cluster_admission.as_ref(),
                             CapPolicy::Skip,
                             attribution.clone(),
                         ),
@@ -1810,11 +1816,12 @@ impl SandboxController {
             }
 
             let mut client = match self
+                .lifecycle
                 .substrate
                 .runtime_client(
                     outcome.sandbox_id,
                     RecoveryCharge::paid(
-                        self.cluster_admission.as_ref(),
+                        self.lifecycle.cluster_admission.as_ref(),
                         CapPolicy::Skip,
                         attribution.clone(),
                     ),
@@ -1926,7 +1933,8 @@ impl SandboxController {
         // The substrate's readiness return precedes lifecycle publication.
         // Release only this request's completed lease now; otherwise an
         // immediate STOP/START can join CREATE's lease and reuse its dead pod.
-        self.substrate
+        self.lifecycle
+            .substrate
             .complete_activation_lease(outcome.sandbox_id, outcome.lease_completion)
             .await;
 
@@ -1964,8 +1972,12 @@ impl SandboxController {
         input: PooledCreateInput<'_>,
         claim_duration_nanos: Arc<AtomicU64>,
     ) -> Result<PoolCreateResult, ControllerError> {
-        Self::try_create_from_pool_with_substrate(&self.substrate, input, claim_duration_nanos)
-            .await
+        Self::try_create_from_pool_with_substrate(
+            &self.lifecycle.substrate,
+            input,
+            claim_duration_nanos,
+        )
+        .await
     }
 
     async fn try_create_from_pool_with_substrate<A: SubstrateAdapter + ?Sized>(
@@ -2573,7 +2585,7 @@ impl SandboxController {
         let implicit_wake_enabled =
             auto_lifecycle.wake_on_access() || auto_lifecycle.wake_on_command();
         crate::controllers::substrate::pool_eligible_with_env(
-            self.substrate.pool_eligible_for_request(
+            self.lifecycle.substrate.pool_eligible_for_request(
                 boot_mode,
                 backend,
                 true,
@@ -2581,7 +2593,7 @@ impl SandboxController {
                 file_changes_enabled,
                 implicit_wake_enabled,
             ),
-            self.substrate.pool_supports_request_env(),
+            self.lifecycle.substrate.pool_supports_request_env(),
             !req.env.is_empty(),
         )
     }

@@ -1,4 +1,6 @@
-use super::{SandboxController, sandbox_store_db_error};
+#[cfg(test)]
+use super::SandboxController;
+use super::sandbox_store_db_error;
 use crate::controllers::auto_lifecycle::validate_v1_policy;
 use crate::controllers::substrate::{
     RuntimeCall, RuntimeClient, RuntimeRpcError, SubstrateAdapter, SubstrateError,
@@ -349,7 +351,7 @@ where
     }
 }
 
-impl SandboxController {
+impl super::lifecycle_controller::LifecycleController {
     pub async fn set_snapshots_enabled_desired(
         &self,
         db: &Db,

@@ -5,14 +5,14 @@ use super::{
     connect_spaced_runtime_client, fetch_authoritative_route_sandbox, space_api_bridge_route_token,
 };
 use crate::controllers::ControllerError;
-use crate::controllers::sandbox::SandboxController;
+use crate::controllers::sandbox::guest_access::GuestAccess;
 use crate::controllers::substrate::{ExecutionActivityKind, RuntimeClient, Substrate};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::Sandbox;
 use pplx_space_api_route::ed25519::{SpaceApiRouteEd25519Authority, SpaceApiRouteEd25519Token};
 use pplx_space_postgres_pool::Db;
 
-impl SandboxController {
+impl GuestAccess<'_> {
     /// Connect to `sandbox`'s runtime for one request, waking it as the
     /// request's `activity` allows: the drain gate, the activation charge and
     /// the wake run here, in that order. The grant names the runtime and
@@ -25,8 +25,8 @@ impl SandboxController {
         activity: Option<ExecutionActivityKind>,
     ) -> Result<SpacedRuntimeGrant, ControllerError> {
         spaced_runtime_grant(
-            &self.substrate,
-            self.cluster_admission.as_ref(),
+            &self.lifecycle.substrate,
+            self.lifecycle.cluster_admission.as_ref(),
             true, // initial connect → charge the dormant entrypoint wake
             self.route_ed25519_authority.as_deref(),
             db,

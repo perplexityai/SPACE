@@ -337,6 +337,7 @@ impl Fixture {
         operation: AccessIdleOperation,
     ) -> Result<(), ControllerError> {
         self.controller
+            .lifecycle
             .send_access_idle_deadline(
                 client,
                 self.sandbox,
@@ -396,7 +397,7 @@ async fn untransmitted_update_is_replayed_once_on_a_fresh_client() -> TestResult
         let mut reader = client.clone();
         let state = reader
             .call(
-                &fixture.controller.substrate,
+                fixture.controller.substrate(),
                 fixture.sandbox,
                 tokio::time::Instant::now() + Duration::from_secs(10),
                 tonic::Request::new(pplx_space_sbx_mgr_client::proto::StateRequest {
@@ -537,7 +538,7 @@ async fn a_blackholed_worker_redial_is_untransmitted_and_replayed_once() -> Test
     let state = client
         .clone()
         .call(
-            &fixture.controller.substrate,
+            fixture.controller.substrate(),
             fixture.sandbox,
             tokio::time::Instant::now() + Duration::from_secs(10),
             state_request(),

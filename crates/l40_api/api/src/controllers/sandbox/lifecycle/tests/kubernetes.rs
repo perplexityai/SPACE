@@ -187,13 +187,14 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;
         let controller = SandboxController::new(kubernetes(substrate));
         let mut client = controller
-            .substrate
+            .substrate()
             .runtime_client(
                 id,
                 crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
         let request = controller
+            .lifecycle
             .resume_request_with_current_policy(
                 &Db::from(db.pool.clone()),
                 id,
@@ -253,6 +254,7 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
             Some(SandboxLifecycle::Suspended),
         ] {
             controller
+                .lifecycle
                 .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
                 .await
                 .unwrap_or_else(|error| panic!("{action:?} from {lifecycle:?}: {error:?}"));
@@ -294,6 +296,7 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
             Some(SandboxLifecycle::Suspended),
         ] {
             backlog_controller
+                .lifecycle
                 .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
                 .await
                 .unwrap_or_else(|error| panic!("backlog {action:?} from {lifecycle:?}: {error:?}"));

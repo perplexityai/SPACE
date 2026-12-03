@@ -97,7 +97,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
         }
         if quota == 2 {
             controller
-                .substrate
+                .substrate()
                 .retire_execution(RetireExecutionRequest {
                     sandbox_id,
                     fence: RetireFence::Unobserved,
@@ -105,7 +105,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
                 })
                 .await?;
             controller
-                .substrate
+                .substrate()
                 .start_execution(
                     crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
                     sandbox_id,

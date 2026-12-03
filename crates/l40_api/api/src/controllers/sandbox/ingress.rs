@@ -184,7 +184,7 @@ impl AccessBackend for StoredAccess {
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
         self.controller
-            .substrate
+            .substrate()
             .probe_runtime_client(id)
             .await
             .map(|client| client.is_some())
@@ -229,8 +229,8 @@ impl AccessBackend for StoredAccess {
             return Ok(AccessOutcome::Ready);
         }
         match spaced::connect_spaced_runtime_client(
-            &self.controller.substrate,
-            self.controller.cluster_admission.as_ref(),
+            self.controller.substrate(),
+            self.controller.lifecycle.cluster_admission.as_ref(),
             true,
             &self.db,
             &sandbox,

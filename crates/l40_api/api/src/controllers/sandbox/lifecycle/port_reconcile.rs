@@ -8,12 +8,12 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_state_reconciliation::ReconcileReason;
 use pplx_space_substrate::fetch_sandbox;
 
-use crate::controllers::sandbox::SandboxController;
+use crate::controllers::sandbox::lifecycle_controller::LifecycleController;
 use crate::controllers::{ControllerError, db_contention_error};
 use crate::models::{Sandbox, SandboxPortExposure};
 use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger};
 
-impl SandboxController {
+impl LifecycleController {
     pub(in crate::controllers::sandbox) async fn reconcile_sandbox_port_exposure(
         &self,
         db: &Db,
