@@ -6,7 +6,9 @@
 //! large. Driven from `k8s_store_postgres_behaviors` against the parent's
 //! fixture.
 
+use pplx_space_postgres_pool::DbErrorKind;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_test_fixtures::{aged, corrupt};
 
 use super::*;
 
@@ -40,27 +42,17 @@ async fn owner_claims_restore_and_execution(
     Ok(token)
 }
 
+/// Run out the fence on the active execution. A fence the dispatch already
+/// cleared is left alone.
 async fn expire_fence(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active AND restore_dispatch_fence_token IS NOT NULL"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+    match aged::restore_dispatch_fence_lapsed(pool, sandbox_id).await {
+        Err(error) if error.kind() != DbErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::restore_lease_lapsed(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -79,14 +71,7 @@ async fn unfenced_redrive_takes_over(
     let pool = &fixture.pool;
     expire_fence(pool, sandbox_id).await?;
     expire_restore_lease(pool, sandbox_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '301 seconds'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::active_execution_idle_past_ownership_ttl(pool, sandbox_id).await?;
     let token = user_redrive_restore_token(
         fixture
             .store
@@ -225,14 +210,7 @@ pub(super) async fn a_dispatched_restore_keeps_its_ownership_window(
     let store = fenced(fixture);
     let sandbox_id = SandboxId::new();
     let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '290 seconds'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::active_execution_idle_290_seconds(&fixture.pool, sandbox_id).await?;
     assert!(
         store
             .confirm_user_restore_dispatch(sandbox_id, owner_token)
@@ -566,25 +544,17 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
             }
             RolledBack::SealedByALiveLease => {
                 owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
-                sqlx::query(sql!(
-                    "UPDATE sandboxes
-                        SET restore_lease_expires_at = NOW() + INTERVAL '60 seconds',
-                            restore_lease_token = $2
-                      WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(Uuid::now_v7())
-                .execute(&fixture.pool)
+                corrupt::suspended_row_sealed_beside_its_active_execution(
+                    &fixture.pool,
+                    sandbox_id,
+                    Uuid::now_v7(),
+                )
                 .await?;
             }
             RolledBack::MarkedForEvacuation => {
                 owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&fixture.pool)
-                .await?;
+                corrupt::evacuation_marker_on_a_rolled_back_user_restore(&fixture.pool, sandbox_id)
+                    .await?;
             }
         }
 

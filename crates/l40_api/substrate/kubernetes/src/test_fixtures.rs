@@ -1241,54 +1241,6 @@ pub fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
     }
 }
 
-/// Insert the sandbox's active `running` execution at `generation`,
-/// tracking `pod_uid` and `pod_ip`. With an IP its recorded pod makes it
-/// `running` ([`insert_materialized_execution`]); without one it is a
-/// started recovery of the claim (after its UID, if any, was recorded)
-/// that completed as `running`.
-pub async fn insert_running_execution(
-    pool: &(impl Clone + Into<Db>),
-    sandbox_id: SandboxId,
-    generation: i64,
-    pod_name: &str,
-    pod_uid: Option<&str>,
-    pod_ip: Option<&str>,
-) -> Result<(), BoxError> {
-    let db: Db = pool.clone().into();
-    if pod_ip.is_some() {
-        return insert_materialized_execution(
-            &db, sandbox_id, generation, pod_name, pod_uid, pod_ip,
-        )
-        .await;
-    }
-    insert_creating_execution(&db, sandbox_id, generation, pod_name).await?;
-    if pod_uid.is_some() {
-        record_test_pod(&db, sandbox_id, generation, pod_uid, None).await?;
-    }
-    pplx_space_sandbox_store::k8s_executions::started_recovery::claim(
-        &db,
-        sandbox_id,
-        generation,
-        pod_uid.is_none(),
-        0,
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id} refused the recovery claim"))?;
-    if pplx_space_sandbox_store::k8s_executions::started_recovery::complete(
-        &db,
-        sandbox_id,
-        generation,
-        "running",
-        "recovering",
-    )
-    .await?
-        != 1
-    {
-        return Err(format!("sandbox {sandbox_id} did not complete its recovery").into());
-    }
-    Ok(())
-}
-
 /// The row's `placement_changed_at`, exactly.
 pub async fn placement_changed_at(
     pool: &(impl Clone + Into<Db>),

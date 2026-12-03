@@ -7,6 +7,7 @@ use pplx_space_k8s_ids::PodName;
 
 use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions};
 use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+use pplx_space_sandbox_test_fixtures::other_release;
 
 use super::*;
 use pplx_space_substrate::{ObservedPod, RecordedExecution};
@@ -30,17 +31,7 @@ async fn record_unstamped_pod_uid(
     pod_uid: &str,
     state: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = $3, state = $4, pod_materialized_at = NULL
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(pod_uid)
-    .bind(state)
-    .execute(pool)
-    .await?;
+    other_release::pod_uid_recorded_unstamped(pool, sandbox_id, generation, pod_uid, state).await?;
     Ok(())
 }
 
@@ -318,14 +309,7 @@ async fn every_clearing_writer_stamps_the_pod_it_clears() -> TestResult {
             StartedRecoveryCompletion::Failed,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_materialized_at = NULL
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(recovered)
-    .bind(generation)
-    .execute(&fixture.pool)
-    .await?;
+    other_release::pod_materialized_at_cleared(&fixture.pool, recovered, generation).await?;
     assert_eq!(
         fixture
             .store
@@ -370,15 +354,8 @@ async fn writers_from_before_the_record_keep_existing_stamps() -> TestResult {
     assert!(stamped.is_some());
 
     // The pre-record shape of the re-materialization clear.
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = NULL, pod_ip = NULL, state = 'creating', updated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(&fixture.pool)
-    .await?;
+    other_release::rematerialization_clear_before_the_record(&fixture.pool, sandbox_id, generation)
+        .await?;
     assert_eq!(
         materialized_at(&fixture.pool, sandbox_id, generation).await?,
         stamped

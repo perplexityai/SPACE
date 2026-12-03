@@ -128,7 +128,8 @@ async fn seed(
 ) -> TestResult<(SandboxId, PlacementColumns)> {
     let pool = &fixture.pool;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, stored).await?;
+    insert_sandbox(pool, sandbox_id, "creating").await?;
+    matrix::stored_lifecycle(pool, sandbox_id, stored).await?;
     // Leaves the lifecycle alone, so the marker-clearing trigger keeps the
     // marker on every stored value.
     matrix::placed_an_hour_ago(pool, sandbox_id, NodeId::new(), NodeId::new(), shape.marked)

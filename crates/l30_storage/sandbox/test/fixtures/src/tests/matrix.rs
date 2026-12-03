@@ -502,3 +502,72 @@ async fn node_hold_cell_settled_inserts_each_cell_on_its_node_columns() -> TestR
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn placed_an_hour_ago_with_activity_after_lifecycle_change_places_and_stamps_each_row()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let target = NodeId::new();
+    for (active, command_late, access_late) in [
+        (Some(NodeId::new()), false, false),
+        (None, true, false),
+        (Some(NodeId::new()), false, true),
+    ] {
+        for stored in matrix_values() {
+            let sandbox_id = seed_sandbox(
+                &db.pool,
+                SandboxSeed {
+                    lifecycle: crate::Lifecycle::Text(stored.to_owned()),
+                    ..SandboxSeed::default()
+                },
+            )
+            .await?;
+
+            matrix::placed_an_hour_ago_with_activity_after_lifecycle_change(
+                &db.pool,
+                sandbox_id,
+                active,
+                target,
+                command_late,
+                access_late,
+            )
+            .await?;
+
+            let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+            assert_eq!(row.lifecycle, stored);
+            assert_eq!(
+                (
+                    row.placement.as_str(),
+                    row.active_node_id,
+                    row.target_node_id
+                ),
+                ("on_node", active, Some(target))
+            );
+            assert_eq!(
+                row.placement_changed_at,
+                Some(row.updated_at - time::Duration::hours(1))
+            );
+            let listed =
+                pplx_space_sandbox_store::direct::sandbox_listing::by_id(&db.pool, sandbox_id)
+                    .await?
+                    .ok_or("missing")?;
+            let late = row.lifecycle_changed_at + time::Duration::minutes(2);
+            assert_eq!(
+                (listed.last_command_at, listed.last_access_at),
+                (command_late.then_some(late), access_late.then_some(late))
+            );
+        }
+    }
+    assert_not_found(
+        matrix::placed_an_hour_ago_with_activity_after_lifecycle_change(
+            &db.pool,
+            SandboxId::new(),
+            None,
+            target,
+            false,
+            false,
+        )
+        .await,
+    );
+    Ok(())
+}

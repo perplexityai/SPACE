@@ -8,6 +8,9 @@
 //! those values only through rows shaped differently from the matrix's
 //! fixed one, and none reaches the non-canonical ones, so the matrix writes
 //! the value itself.
+//!
+//! A test may also store a fixed list of lifecycles on one row in turn,
+//! for the same reason.
 
 use std::time::Duration;
 
@@ -507,6 +510,48 @@ pub async fn node_hold_cell_settled(
         .bind(cell.target)
         .bind(cell.node)
         .bind(settled_for.as_secs_f64())
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Place `sandbox_id`'s row `on_node` with `active` as its active node (none
+/// when `None`) and `target` as its target node, an hour ago, and stamp its
+/// last command and last access two minutes after its last lifecycle change
+/// when `command_late` and `access_late` say so (else clear them). Fails
+/// with `DbErrorKind::NotFound` when the row doesn't exist. Leaves the
+/// lifecycle alone.
+///
+/// Stands in for a pod placement (`wake::record_pod_node_placement`) an hour
+/// old, and a node's published activity since, on a row in any stored
+/// lifecycle that a missing-suspend-pod finalization sweep reads: the
+/// placement verb stamps `NOW()` and sets both node columns to one node, and
+/// the matrix crosses every stored lifecycle with an active node, none, and
+/// activity after the row's snapshot.
+pub async fn placed_an_hour_ago_with_activity_after_lifecycle_change(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    active: Option<NodeId>,
+    target: NodeId,
+    command_late: bool,
+    access_late: bool,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET placement = 'on_node',
+                active_node_id = $2,
+                target_node_id = $3,
+                placement_changed_at = NOW() - INTERVAL '1 hour',
+                last_command_at = CASE WHEN $4 THEN lifecycle_changed_at + INTERVAL '2 minutes' END,
+                last_access_at = CASE WHEN $5 THEN lifecycle_changed_at + INTERVAL '2 minutes' END
+          WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(active)
+        .bind(target)
+        .bind(command_late)
+        .bind(access_late)
         .execute(executor.into_sqlx())
         .await?,
     )

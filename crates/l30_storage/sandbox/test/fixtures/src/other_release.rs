@@ -338,3 +338,119 @@ pub async fn auto_lifecycle_action_from_a_newer_release(
         .await?,
     )
 }
+
+/// Record `pod_uid` on `sandbox_id`'s execution at `generation` in `state`,
+/// with no `pod_materialized_at`. Fails with `DbErrorKind::NotFound` when
+/// that execution doesn't exist.
+///
+/// Stands in for the same older writer as
+/// [`pod_recorded_before_materialization_record`]: the initial public
+/// release's execution store recorded a pod UID, and the `created` or
+/// `running` state it moved to, before the stamp column existed. Today's
+/// writers stamp the column in the statement that records the UID.
+pub async fn pod_uid_recorded_unstamped(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    pod_uid: &str,
+    state: &str,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET pod_uid = $3, state = $4, pod_materialized_at = NULL
+          WHERE sandbox_id = $1 AND generation = $2"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .bind(pod_uid)
+        .bind(state)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Clear `pod_materialized_at` on `sandbox_id`'s execution at `generation`,
+/// whatever its pod UID. Fails with `DbErrorKind::NotFound` when that
+/// execution doesn't exist.
+///
+/// Stands in for the same older writer as
+/// [`pod_recorded_before_materialization_record`], for a caller that has
+/// just recorded the UID through a current writer: no current verb clears
+/// the stamp.
+pub async fn pod_materialized_at_cleared(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_materialized_at = NULL
+          WHERE sandbox_id = $1 AND generation = $2"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Clear the pod UID and IP of `sandbox_id`'s active execution at
+/// `generation` and return it to `creating`, leaving `pod_materialized_at`
+/// as it is. Fails with `DbErrorKind::NotFound` when no such active
+/// execution exists.
+///
+/// Stands in for the re-materialization clear of a release from before the
+/// `pod_materialized_at` record, run by an older replica after a rollback:
+/// it cleared the pod without touching a column it didn't know. Today's
+/// clear (`k8s_executions::claim::reset_to_creating`) stamps the pod it
+/// clears, so no current verb leaves this write.
+pub async fn rematerialization_clear_before_the_record(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET pod_uid = NULL, pod_ip = NULL, state = 'creating', updated_at = NOW()
+          WHERE sandbox_id = $1 AND generation = $2 AND active"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Insert `sandbox_id`'s active execution at generation 7 for `pod_name` in
+/// namespace `space`, state `created` with pod UID `started-pod-uid` and IP
+/// `10.90.0.7`, its activation attempt and route both `route`.
+///
+/// Stands in for a start from a release before the selected-route refresh
+/// promoted such an execution: it stored the pod's IP and left the
+/// execution `created`. Today's pod record
+/// (`materialize::record_pod_metadata`) and placement refresh
+/// (`k8s_executions::pod_placement`) move an execution with an IP to
+/// `running`, so no current verb leaves it `created`.
+pub async fn created_execution_with_pod_ip(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    pod_name: &str,
+    route: Uuid,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
+                  state, active, activation_attempt_id, route_activation_id)
+             VALUES ($1, 7, $2, 'space', 'started-pod-uid', '10.90.0.7',
+                     'created', TRUE, $3, $3)"
+        ))
+        .bind(sandbox_id)
+        .bind(pod_name)
+        .bind(route)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}

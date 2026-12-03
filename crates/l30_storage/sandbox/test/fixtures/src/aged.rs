@@ -3,9 +3,16 @@
 //!
 //! Each function backdates or shortens timestamps against the database
 //! clock, as the code under test measures it, on a row the test built
-//! through the verbs, or, in `restore_lease_taken_over`, swaps in the token
-//! a takeover writes once those timestamps have run out, keeping the expiry.
-//! `created_at` sets the instants a list orders rows by, and
+//! through the verbs, or, in the `restore_lease_taken_over` functions, swaps
+//! in the token a takeover writes once those timestamps have run out.
+//! `restore_lease_running_out_on_node` and `restore_lease_lapsed_on_node`
+//! also put the row on an active node, a write that is not time passing:
+//! the claim they stand in for leaves the active node as it found it, and
+//! the placement verb (`wake::record_pod_node_placement`) would also set the
+//! target node and stamp the placement clock, which their callers' rows
+//! don't have.
+//! `created_at`, `placement_changed_at` and `active_execution_last_updated_at`
+//! set the instants a reader orders or compares rows by, and
 //! `direct_resident_since` and `execution_written_an_hour_ago` insert a row
 //! already that old.
 //! Production reaches each state by waiting: the verbs write these
@@ -182,6 +189,11 @@ pub async fn restore_lease_lapsed(
 /// (`sweeper::fail_aged_candidate`), which compares `lifecycle_changed_at`
 /// with `NOW()`. The lifecycle trigger stamps every change with `NOW()`, so
 /// only an hour without one ages it.
+///
+/// It stands in as well for any other lifecycle change an hour old, such
+/// as a restore claim (`restore_lease::claim_user_restore`) on a restore
+/// still `restoring` an hour later: the trigger stamps that change with
+/// `NOW()` too.
 pub async fn lifecycle_changed_an_hour_ago(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -1161,6 +1173,594 @@ pub async fn activation_attempts_lapsed_and_idle_an_hour(
                 updated_at = NOW() - INTERVAL '1 hour'
           WHERE sandbox_id = $1"
         ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move the restore dispatch fence on `sandbox_id`'s active execution to
+/// have run out a second ago, only while the execution holds one. Fails
+/// with `DbErrorKind::NotFound` when no active execution holds a fence.
+///
+/// Stands in for a user restore owner that fenced its execution
+/// (`restore_dispatch_fence::fence_unsent_user_restore`) and died before it
+/// sent its Wake or renewed the fence
+/// (`restore_dispatch_fence::renew_unsent_user_restore_fence`): each sets the
+/// expiry to `NOW()` plus a TTL, so only waiting puts it in the past.
+pub async fn restore_dispatch_fence_lapsed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND active AND restore_dispatch_fence_token IS NOT NULL"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move the restore dispatch fence expiry of `sandbox_id`'s active execution
+/// to a second ago. Fails with `DbErrorKind::NotFound` when the sandbox has
+/// no active execution. The execution must hold a fence:
+/// `sandbox_k8s_executions_restore_dispatch_fence_check` refuses an expiry
+/// without a token.
+///
+/// Stands in for the same lapsed fence as [`restore_dispatch_fence_lapsed`],
+/// for a caller that fenced the execution itself.
+pub async fn active_execution_fence_expiry_lapsed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
+              WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s active execution to last updated 301 seconds ago,
+/// one second past the 300-second execution-ownership window. Fails with
+/// `DbErrorKind::NotFound` when it has no active execution.
+///
+/// Stands in for the same idle execution as
+/// [`execution_idle_past_ownership_ttl`], found by its `active` flag rather
+/// than its generation.
+pub async fn active_execution_idle_past_ownership_ttl(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET updated_at = NOW() - INTERVAL '301 seconds'
+          WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s active execution to last updated 290 seconds ago, ten
+/// seconds inside the 300-second execution-ownership window. Fails with
+/// `DbErrorKind::NotFound` when it has no active execution.
+///
+/// Stands in for a restore owner whose execution claim
+/// (`k8s_executions::claim::insert_creating_claim`) was its last write 290
+/// seconds before it confirmed its dispatch: the claim stamps `updated_at`
+/// with `NOW()`, so only waiting ages it.
+pub async fn active_execution_idle_290_seconds(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET updated_at = NOW() - INTERVAL '290 seconds'
+          WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s active execution to last updated six minutes ago,
+/// and its activation lease to have run out a second ago. Fails with
+/// `DbErrorKind::NotFound` when it has no active execution.
+///
+/// Stands in for a restore's execution whose activation owner
+/// (`k8s_executions::activation_fence::claim_attempt_initializing_route`)
+/// stopped renewing it and whose last write was six minutes ago: the claim
+/// sets the lease to `NOW()` plus a TTL and every write that moves
+/// `updated_at` sets it to `NOW()`, so only waiting ages both.
+pub async fn active_execution_idle_six_minutes_with_activation_lapsed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET updated_at = NOW() - INTERVAL '6 minutes',
+                    activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+              WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s active execution to last updated `age` ago, in whole
+/// seconds. Fails with `DbErrorKind::NotFound` when it has no active
+/// execution.
+///
+/// Stands in for an active execution whose owner (a claim, a started
+/// recovery's attempt, `k8s_executions::started_recovery::claim`) last wrote
+/// it `age` before a reader compares `updated_at` with a lease or ownership
+/// window: each stamps `updated_at` with `NOW()`, so only waiting ages it.
+pub async fn active_execution_last_written_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    age: Duration,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+         SET updated_at = NOW() - make_interval(secs => $2)
+         WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .bind(whole_secs(age))
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s execution at `generation`, while active, to last
+/// updated `age` ago, in whole seconds. Fails with `DbErrorKind::NotFound`
+/// when no such active execution exists.
+///
+/// Stands in for the same writes as [`active_execution_last_written_ago`],
+/// on the active execution of one generation: its pod-metadata write
+/// (`materialize::record_pod_metadata`) `age` old.
+pub async fn execution_last_written_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    age: Duration,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+         SET updated_at = NOW() - make_interval(secs => $2)
+         WHERE sandbox_id = $1 AND generation = $3 AND active"
+        ))
+        .bind(sandbox_id)
+        .bind(whole_secs(age))
+        .bind(generation)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move the activation lease of every execution of `sandbox_id` to have run
+/// out a second ago. Fails with `DbErrorKind::NotFound` when the sandbox has
+/// no execution.
+///
+/// Stands in for an activation attempt
+/// (`k8s_executions::activation_fence::claim_attempt_initializing_route`)
+/// whose caller abandoned it: the claim sets the lease to `NOW()` plus a
+/// TTL, so only waiting puts it in the past.
+pub async fn activation_attempts_lapsed_a_second_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1"))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move the activation lease of `sandbox_id`'s active execution to have run
+/// out a second ago. Fails with `DbErrorKind::NotFound` when it has no
+/// active execution.
+///
+/// Stands in for an activation attempt (`activation_fence`'s
+/// `claim_attempt_initializing_route`, `claim_attempt_with_published_route`
+/// or `claim_attempt_adopting_legacy_route`) whose owner stopped renewing
+/// it: each claim sets the lease to `NOW()` plus a TTL, so only waiting puts
+/// it in the past.
+pub async fn activation_attempt_lapsed_a_second_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move the activation lease of `sandbox_id`'s execution at `generation`,
+/// while active, to have run out a second ago. Fails with
+/// `DbErrorKind::NotFound` when no such active execution exists.
+///
+/// Stands in for the same lapsed attempt as
+/// [`activation_attempt_lapsed_a_second_ago`], on a started recovery's
+/// successor execution, which carried its owner's attempt over.
+pub async fn execution_activation_lapsed_a_second_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND generation = $2 AND active"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Set `sandbox_id`'s active execution's `updated_at` to `at`. Fails with
+/// `DbErrorKind::NotFound` when it has no active execution.
+///
+/// Stands in for an active execution last written long ago (its claim or
+/// pod-metadata write), before a reader that compares `updated_at` with the
+/// row's placement clock: each write stamps `updated_at` with `NOW()`, so
+/// only waiting puts it behind a placement. The reader compares the two
+/// stamps, so `at` is an instant, not a [`DbTime`](crate::DbTime).
+pub async fn active_execution_last_updated_at(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    at: OffsetDateTime,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET updated_at = $2 WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sandbox_id)
+        .bind(at)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Set `sandbox_id`'s `placement_changed_at` to `at`. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// Stands in for a placement (`wake::record_pod_node_placement`,
+/// `create::record_created_placement`) made long ago, before a reader that
+/// compares the placement clock with an execution's `updated_at`: each
+/// stamps `placement_changed_at` with `NOW()`, so only waiting puts it
+/// behind that write. The reader compares the two stamps, so `at` is an
+/// instant, not a [`DbTime`](crate::DbTime).
+pub async fn placement_changed_at(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    at: OffsetDateTime,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET placement_changed_at = $2 WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(at)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s last placement change to half an hour before its last
+/// lifecycle change. Fails with `DbErrorKind::NotFound` when the row doesn't
+/// exist.
+///
+/// Stands in for the row's last placement change (an unplace such as
+/// `pod_tracking::unplace_after_pod_teardown`) half an hour before a restore
+/// claim (`restore_lease::claim_user_restore`): each stamps its clock with
+/// `NOW()`, so only half an hour between them orders the two this way.
+pub async fn placed_half_an_hour_before_lifecycle_change(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET placement_changed_at = lifecycle_changed_at - INTERVAL '30 minutes'
+          WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s next restore attempt to a second ago, keeping its
+/// attempt count. Fails with `DbErrorKind::NotFound` when the row doesn't
+/// exist. The row must hold an evacuation marker: without one the
+/// `sandboxes_clear_evacuation_restore_target` trigger clears the backoff.
+///
+/// Stands in for a drain's restore retry backoff
+/// (`drain::schedule_restore_retry`) that has run out: the retry sets
+/// `next_restore_attempt_at` to `NOW()` plus a positive backoff, so only
+/// waiting puts it in the past.
+pub async fn restore_retry_backoff_lapsed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET next_restore_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s last command to an hour ago. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// Stands in for a node's published activity
+/// (`ingest::advance_published_activity`) whose last command ran an hour
+/// before a reader compares it with `NOW()` and the row's snapshots. That
+/// verb stores the instant the node reports, so a test reporting one would
+/// compare its own clock with the database's; a command an hour old on the
+/// database clock is reached only by waiting.
+pub async fn last_command_an_hour_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET last_command_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s last command to a second from now. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// Stands in for a node's published activity
+/// (`ingest::advance_published_activity`) reporting a command that ran after
+/// the suspend evidence a reader compares it with. That verb stores the
+/// instant the node reports, which a test would take from its own clock; on
+/// the database clock a command after the evidence is reached only by
+/// waiting, so the fixture puts it a second ahead instead.
+pub async fn last_command_a_second_ahead(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET last_command_at = NOW() + INTERVAL '1 second' WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Replace `sandbox_id`'s restore lease with `token`, expiring 120 seconds
+/// from now. Fails with `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// Stands in for another leader's takeover of a restore
+/// (`restore_lease::claim_markerless_restoring_lease`) once the first
+/// leader's lease and execution-ownership window have run out: the claim
+/// refuses while either is live, so a test would wait out both to reach it.
+/// Run in the caller's transaction, the write holds the row's lock until it
+/// ends.
+pub async fn restore_lease_taken_over_for_two_minutes(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET restore_lease_token = $2,
+                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
+          WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(token)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Put a restore lease under `token` on `sandbox_id`'s row, running out
+/// `ttl` from now, to the millisecond, with the row on `active_node_id`.
+/// Fails with `DbErrorKind::NotFound` when the row doesn't exist, and the
+/// statement fails when `ttl` has more milliseconds than an `i64` holds.
+///
+/// Stands in for a user restore claim (`restore_lease::claim_user_restore`)
+/// whose lease has `ttl` left, under a second for most callers, on a row
+/// still on its node: the claim and its renewals lease whole seconds from
+/// `NOW()`, so only waiting brings the expiry under a second away. The
+/// placement clock is left as it is.
+/// The active node is this function's own write, not the claim's (see the
+/// module doc).
+pub async fn restore_lease_running_out_on_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    ttl: Duration,
+    token: Uuid,
+    active_node_id: NodeId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET restore_lease_expires_at =
+                        NOW() + ($2::bigint * INTERVAL '1 millisecond'),
+                    restore_lease_token = $3,
+                    active_node_id = $4
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
+        .bind(token)
+        .bind(active_node_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Put `sandbox_id`'s row on `active_node_id` under a restore lease `token`
+/// that ran out a second ago. Fails with `DbErrorKind::NotFound` when the
+/// row doesn't exist.
+///
+/// Stands in for a user restore claim (`restore_lease::claim_user_restore`)
+/// on a row still on the node it last ran on, whose owner died before it
+/// wrote an outcome: the claim leases from `NOW()` plus a TTL, so only
+/// waiting puts the expiry in the past. The placement clock is left as it
+/// is.
+/// The active node is this function's own write, not the claim's (see the
+/// module doc).
+pub async fn restore_lease_lapsed_on_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    active_node_id: NodeId,
+    token: Uuid,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET active_node_id = $2,
+                    restore_lease_expires_at = NOW() - INTERVAL '1 second',
+                    restore_lease_token = $3
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(active_node_id)
+        .bind(token)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move every execution of `sandbox_id` to created `offset_secs` seconds
+/// after the row's last lifecycle change, a negative offset before it.
+/// Fails with `DbErrorKind::NotFound` when the sandbox has no execution.
+///
+/// Stands in for a claim (`k8s_executions::claim::insert_creating_claim`)
+/// made a moment before or after the lifecycle's writer, such as a stop
+/// (`action_stamp::stamp_action_lifecycle` with `Stop`): the claim's
+/// `created_at` and the lifecycle trigger's stamp are each `NOW()` when
+/// written, so only time between them orders the two.
+pub async fn executions_created_around_lifecycle_change(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    offset_secs: f64,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET
+                    created_at = (
+                        SELECT lifecycle_changed_at + make_interval(secs => $2)
+                        FROM sandboxes WHERE id = $1
+                    )
+                 WHERE sandbox_id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(offset_secs)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move every execution of `sandbox_id` to created and last updated ten
+/// minutes ago. Fails with `DbErrorKind::NotFound` when the sandbox has no
+/// execution.
+///
+/// Stands in for claims (`k8s_executions::claim::insert_creating_claim`),
+/// and any replacement or node name recorded since, ten minutes old with no
+/// attempt touching them since: a claim's `created_at` is its column default
+/// and every write that moves `updated_at` sets it to `NOW()`.
+pub async fn executions_claimed_and_idle_ten_minutes(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET created_at = NOW() - INTERVAL '10 minutes',
+                    updated_at = NOW() - INTERVAL '10 minutes'
+              WHERE sandbox_id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s last lifecycle change to a minute ago, as an
+/// `INTERVAL` literal. Fails with `DbErrorKind::NotFound` when the row
+/// doesn't exist.
+///
+/// Stands in for a stop (`action_stamp::stamp_action_lifecycle` with `Stop`)
+/// a minute old, before a start's execution claim that a reader orders
+/// against it: the lifecycle trigger stamps the stop with `NOW()`, so only
+/// waiting puts it behind the claim.
+pub async fn stopped_a_minute_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(executor.into_sqlx())
+        .await?,
+    )
+}
+
+/// Move `sandbox_id`'s last lifecycle change to `age` ago, to the
+/// microsecond. Fails with `DbErrorKind::NotFound` when the row doesn't
+/// exist.
+///
+/// Stands in for a wake's completion (`wake::complete_wake`) `age` before a
+/// reader measures how recently the row flipped to `started`, as the
+/// post-wake listener-rebind grace does: the lifecycle trigger stamps the
+/// flip with `NOW()`, so only waiting ages it past the grace.
+pub async fn wake_completed_ago(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    age: Duration,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+            SET lifecycle_changed_at = NOW() - make_interval(secs => $1)
+          WHERE id = $2"
+        ))
+        .bind(age.as_secs_f64())
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
         .await?,

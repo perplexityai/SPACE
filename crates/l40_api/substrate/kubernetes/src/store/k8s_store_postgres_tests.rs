@@ -18,6 +18,7 @@ use pplx_space_sandbox_store::test_support::reads::{
     stored_pod_uid, stored_restore_dispatch_fence_token,
 };
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
@@ -322,27 +323,54 @@ async fn postgres_store_with_max_connections(max_connections: u32) -> TestResult
     })
 }
 
+/// Insert a Kubernetes sandbox in `lifecycle`, unplaced with no node: the
+/// unplaced `creating` row a create inserts (`insert_unplaced`), finished
+/// by a create's finalize (`create::finalize_created`) into `lifecycle`,
+/// still unplaced. A real create finalizes only into a lifecycle its
+/// substrate reports. For any other lifecycle the finalize just stores the
+/// value; the row has none of the lease, marker, placement clock or
+/// execution a production writer of that lifecycle leaves. A
+/// stored-lifecycle sweep doesn't pass its values here: it stores each one
+/// on a row inserted here, through `matrix::stored_lifecycle` or
+/// `matrix::stored_lifecycle_keeping_its_stamp`. The row is the
+/// migrations' seed user and org's, of template `seed` at `sha256:seed`,
+/// with the default network policy, auto lifecycle disabled and volume
+/// encryption off.
 async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(
-        sql!("INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, network_policy_override_json, network_policy_generation)
-         VALUES (
-            $1,
-            '00000000-0000-0000-0000-000000000010',
-            '00000000-0000-0000-0000-000000000001',
-            $2,
-            'unplaced',
-            'k8s',
-            $3,
-            1
-         )"),
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
     )
-    .bind(sandbox_id)
-    .bind(lifecycle)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(pool)
     .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool, sandbox_id, lifecycle, "unplaced", None, true, None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id} refused to finish as {lifecycle}").into());
+    }
     Ok(())
 }
 
@@ -837,16 +865,7 @@ async fn seed_started_on_active_node_idle_an_hour(
     if !action_stamp::stamp_pooled_post_wake(pool, sandbox_id, Some(active_node_id)).await? {
         return Err("the sandbox was not started on its node".into());
     }
-    let aged = sqlx::query(sql!(
-        "UPDATE sandboxes SET last_command_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandboxes row is missing".into());
-    }
+    aged::last_command_an_hour_ago(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -1161,26 +1180,45 @@ async fn insert_ready_full_snapshot(
     Ok(snapshot_id)
 }
 
-/// Write an already-expired restore lease onto the row, as a memory drop's
-/// seal on a `suspended` row looks once it has outlived its TTL. No writer in
-/// this build seals a `suspended` row, but the lease-clearing trigger keeps
-/// such a seal (`20261124184807_sandboxes_keep_suspended_restore_lease`) for
-/// the memory drop that writes it.
-async fn set_expired_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    let written = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second',
-                restore_lease_token = $2
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if written != 1 {
-        return Err("the sandboxes row is missing".into());
+/// Seal the `suspended` row for a memory drop (`memory_drop::seal`), then age
+/// the seal past its TTL (`aged::restore_lease_lapsed`), as a drop that died
+/// mid-copy leaves it. The lease-clearing trigger keeps the seal while the
+/// row stays `suspended`. The seal's candidate needs what a drop copies
+/// from: a pin to a `full` `suspend` artifact whose ready snapshot is the
+/// row's newest full one, with a location, and no active execution, the
+/// last of which named a node that is gone.
+async fn lapsed_memory_drop_seal(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let artifact_id = LocalArtifactId::new();
+    mark_current_local_artifact(pool, sandbox_id, artifact_id, ArtifactKind::Full).await?;
+    insert_ready_full_snapshot_relative_to_lifecycle(
+        pool,
+        sandbox_id,
+        "s3://space-test/memory-drop-seal?region=us-east-1",
+        -1,
+        Some(artifact_id),
+    )
+    .await?;
+    let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);
+    k8s_executions::claim::insert_creating_claim(pool, sandbox_id, 1, &pod_name, "space")
+        .await?
+        .ok_or("the generation-1 claim inserts")?;
+    if !k8s_executions::materialize::record_node_name(pool, sandbox_id, "gone-node").await? {
+        return Err("the claim did not record its node".into());
     }
+    if !k8s_executions::retire::finish_generation(pool, sandbox_id, 1, "replaced").await? {
+        return Err("the claim did not retire".into());
+    }
+    let mut seal = pool.begin().await?;
+    pplx_space_sandbox_store::memory_drop::seal(
+        &mut *seal,
+        sandbox_id,
+        Uuid::now_v7(),
+        Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the memory drop refused to seal the row")?;
+    seal.commit().await?;
+    aged::restore_lease_lapsed(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -1265,7 +1303,7 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     // lease-clearing trigger keeps while the row stays `suspended`, aged out.
     let lapsed = SandboxId::new();
     seed_sandbox(&fixture.pool, lapsed, SandboxLifecycle::Suspended).await?;
-    set_expired_restore_lease(&fixture.pool, lapsed).await?;
+    lapsed_memory_drop_seal(&fixture.pool, lapsed).await?;
     assert_eq!(
         fixture.store.observe_user_restore(lapsed).await?,
         UserRestoreObservation::Claimable
@@ -1789,8 +1827,7 @@ async fn split_operation_stopped_start_retry_preserves_route_proof() -> TestResu
             .complete_activation_attempt(id, claim.row.generation, route_a)
             .await?
     );
-    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1"))
-        .bind(sandbox_id).execute(&fixture.pool).await?;
+    aged::activation_attempts_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
     let requested_b = SandboxActivationAttemptId::new_after(route_a).unwrap();
     let operation_b = fixture
         .store
@@ -2385,16 +2422,7 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
     row_locks::lock_id(&mut *takeover, sandbox_id)
         .await?
         .ok_or("the sandboxes row is missing")?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(token_b)
-    .execute(&mut *takeover)
-    .await?;
+    aged::restore_lease_taken_over_for_two_minutes(&mut *takeover, sandbox_id, token_b).await?;
 
     // A's stale cleanup (its OLD token) runs concurrently; it must block on
     // the sandbox row lock B holds rather than retire on a stale snapshot.
@@ -2760,14 +2788,13 @@ async fn ensure_active_execution_row_is_idempotent(fixture: &PostgresStore) -> T
     assert_eq!(status.state, ActiveExecutionState::Creating);
     assert!(!status.create_age_expired);
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS + 1)
-    .execute(&fixture.pool)
+    aged::active_execution_last_written_ago(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(
+            super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS + 1,
+        )?),
+    )
     .await?;
     let aged = fixture
         .store
@@ -2811,15 +2838,14 @@ async fn pod_materialization_claim_publishes_fresh_lease(fixture: &PostgresStore
             None,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND generation = $3 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS + 1)
-    .bind(claim.row.generation)
-    .execute(&fixture.pool)
+    aged::execution_last_written_ago(
+        &fixture.pool,
+        sandbox_id,
+        claim.row.generation,
+        Duration::from_secs(u64::try_from(
+            super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS + 1,
+        )?),
+    )
     .await?;
 
     assert!(
@@ -2945,14 +2971,11 @@ async fn started_recovery_claim_is_bounded_and_preserves_its_marker(
         } if concurrent_generation == generation && !lease_remaining.is_zero()
     ));
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(recovery_lease_ttl_secs() + 1)
-    .execute(&fixture.pool)
+    aged::active_execution_last_written_ago(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(recovery_lease_ttl_secs() + 1)?),
+    )
     .await?;
     fixture
         .store
@@ -3597,14 +3620,11 @@ async fn failed_started_recovery_follows_owned_successor_generation(
         preserved_owner,
         (Some(activation_attempt_id), Some(activation_attempt_id))
     );
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(replacement.row.generation)
-    .execute(&fixture.pool)
+    aged::execution_activation_lapsed_a_second_ago(
+        &fixture.pool,
+        sandbox_id,
+        replacement.row.generation,
+    )
     .await?;
     let successor_attempt_id = fixture
         .store
@@ -3856,14 +3876,11 @@ async fn stale_creating_started_recovery_claim_is_reclaimed(fixture: &PostgresSt
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
     let created = fixture.store.ensure_active_execution_claim(typed).await?;
     assert!(created.created);
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(recovery_lease_ttl_secs() + 1)
-    .execute(&fixture.pool)
+    aged::active_execution_last_written_ago(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(recovery_lease_ttl_secs() + 1)?),
+    )
     .await?;
 
     let reclaimed = fixture.store.claim_started_recovery(typed).await?;
@@ -4524,14 +4541,7 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
     assert_eq!(persisted_attempt, Some(attempt_a));
     assert_eq!(route_attempt, Some(attempt_a));
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
     let assigned_attempt = fixture
         .store
         .assign_activation_attempt(
@@ -4675,14 +4685,7 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
             SandboxTransitionTargetState::Started,
         )
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
 
     // Attempt B claims the expired fence over A's published route, and its
     // lease expires in turn.
@@ -4703,14 +4706,7 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
     if claimed != Some(attempt_b.as_uuid()) {
         return Err("attempt B did not claim the fence".into());
     }
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
 
     let delayed_proposal = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019f8000-0000-7000-8000-000000000002")?,
@@ -4822,14 +4818,7 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
     if adopted != Some(legacy_owner.as_uuid()) {
         return Err("the legacy owner did not adopt the resident".into());
     }
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
 
     let assigned = fixture
         .store
@@ -6306,17 +6295,7 @@ async fn age_active_execution_updated_at(
     sandbox_id: SandboxId,
     at: OffsetDateTime,
 ) -> TestResult {
-    let aged = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET updated_at = $2 WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(at)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandbox has no active execution".into());
-    }
+    aged::active_execution_last_updated_at(pool, sandbox_id, at).await?;
     Ok(())
 }
 
@@ -6327,33 +6306,14 @@ async fn age_placement_changed_at(
     sandbox_id: SandboxId,
     at: OffsetDateTime,
 ) -> TestResult {
-    let aged = sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(at)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandboxes row is missing".into());
-    }
+    aged::placement_changed_at(pool, sandbox_id, at).await?;
     Ok(())
 }
 
 /// Age the sandbox's `lifecycle_changed_at` an hour on the database clock, as
 /// it reads once a slow restore has been in its lifecycle that long.
 async fn age_lifecycle_changed_at(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    let aged = sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandboxes row is missing".into());
-    }
+    aged::lifecycle_changed_an_hour_ago(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -8059,18 +8019,7 @@ async fn restoring_retry_refuses_prior_placement_snapshot_after_late_branch_arti
     .await?;
     // The placement came half an hour before the restore claim, so the prior
     // snapshot an hour before the claim predates it by half an hour.
-    let aged = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at - INTERVAL '30 minutes'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?
-    .rows_affected();
-    if aged != 1 {
-        return Err("the sandboxes row is missing".into());
-    }
+    aged::placed_half_an_hour_before_lifecycle_change(&fixture.pool, sandbox_id).await?;
     insert_ready_full_snapshot_relative_to_lifecycle(
         &fixture.pool,
         sandbox_id,
@@ -8666,14 +8615,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
 
     let original_source_boundary = stored_sandbox_record(&fixture.pool, sandbox_id)
         .await?
@@ -8826,28 +8768,28 @@ async fn user_restore_redrives_a_markerless_restoring_row_without_a_lease(
     fixture: &PostgresStore,
 ) -> TestResult {
     // Arrange: a markerless `restoring` row with no restore lease at all and
-    // no active execution. No writer is known to leave this row: every claim
-    // to `restoring` either writes a lease (the user and Direct claims) or
-    // keeps the evacuation marker (the evacuation claim), and the release
-    // expires a lease rather than clearing it. The user claim still accepts
-    // it (`restore_lease_expires_at IS NULL` in `claim_user_restore`'s
-    // `restoring` arm, `sandbox/store/src/restore_lease.rs:154`), and this is
-    // the only test that reaches that arm. The lease pair CHECK clears the
-    // token with the expiry.
+    // no active execution, as a failed delete leaves a user restore: the
+    // delete's intent (`delete::mark_deleting`) moves the row to `deleting`,
+    // which clears the lease through the lease-clearing trigger, and its
+    // compensation (`delete::restore_lifecycle_from_deleting`) puts back only
+    // the lifecycle. The user claim accepts the row through the
+    // `restore_lease_expires_at IS NULL` arm of `claim_user_restore`'s
+    // `restoring` case, and this is the only test that reaches that arm.
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
-    let cleared = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NULL,
-                restore_lease_token = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    pplx_space_sandbox_store::delete::mark_deleting(
+        &mut *fixture.pool.acquire().await?,
+        sandbox_id,
+    )
+    .await?;
+    if !pplx_space_sandbox_store::delete::restore_lifecycle_from_deleting(
+        &fixture.pool,
+        sandbox_id,
+        SandboxLifecycle::Restoring,
+    )
     .await?
-    .rows_affected();
-    if cleared != 1 {
-        return Err("the sandboxes row is missing".into());
+    {
+        return Err("the failed delete's compensation did not put the row back".into());
     }
 
     // Act.
@@ -8898,14 +8840,7 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
         }
     );
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(sandbox_id, false)
@@ -8957,14 +8892,7 @@ async fn expired_restore_lease_with_live_execution_stays_in_flight(
         .begin_restore_lifecycle(sandbox_id, false)
         .await?;
     let first_token = user_fresh_restore_token(first_claim);
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
     k8s_executions::claim::insert_creating_claim(
         &fixture.pool,
         sandbox_id,
@@ -9018,14 +8946,7 @@ async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
         .begin_restore_lifecycle(sandbox_id, false)
         .await?;
     user_fresh_restore_token(claim);
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
 
     let claim = fixture
         .store
@@ -9243,14 +9164,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
         .begin_restore_lifecycle(redrove_clean_id, false)
         .await?;
     user_fresh_restore_token(claim);
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(redrove_clean_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, redrove_clean_id).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(redrove_clean_id, false)
@@ -9327,14 +9241,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
         .begin_restore_lifecycle(redrove_timeout_id, false)
         .await?;
     user_fresh_restore_token(claim);
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(redrove_timeout_id)
-    .execute(&fixture.pool)
-    .await?;
+    aged::restore_lease_lapsed(&fixture.pool, redrove_timeout_id).await?;
     let claim = fixture
         .store
         .begin_restore_lifecycle(redrove_timeout_id, false)

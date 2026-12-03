@@ -3,7 +3,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db_with_max_connections;
 use pplx_space_sandbox_store::row_locks;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
 use super::*;
@@ -159,14 +158,11 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease() -> TestRes
 
     // Once the flip ages past the listener-rebind grace, the same
     // `started` row is a genuine fault, not a wake in progress.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle_changed_at = NOW() - make_interval(secs => $1)
-          WHERE id = $2"
-    ))
-    .bind(POST_WAKE_LISTENER_REBIND_GRACE.as_secs_f64() + 1.0)
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    pplx_space_sandbox_test_fixtures::aged::wake_completed_ago(
+        &fixture.pool,
+        sandbox_id,
+        POST_WAKE_LISTENER_REBIND_GRACE + std::time::Duration::from_secs(1),
+    )
     .await?;
     let signal = fetch_sandbox_wake_signal(
         &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),

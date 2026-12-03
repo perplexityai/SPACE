@@ -17,7 +17,9 @@ pub(crate) use kubernetes_tests::{
 };
 pub(crate) use pplx_space_node_api_sim::start_sequenced_wake_worker;
 use pplx_space_node_api_sim::start_sim_worker;
-use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
+use pplx_space_sandbox_test_fixtures::{
+    aged, corrupt, insert_running_k8s_execution, insert_unplaced_k8s_sandbox, other_release,
+};
 
 mod activating_client;
 pub(super) mod environment_placement;
@@ -3238,14 +3240,7 @@ mod kubernetes_tests {
         )
         .await?;
         // The sandbox has been started for two minutes.
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - INTERVAL '2 minutes'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::lifecycle_changed_two_minutes_ago(&pool, sandbox_id).await?;
         insert_materialized_execution(&pool, sandbox_id, 2, pod_name, None, Some("127.0.0.1"))
             .await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
@@ -3408,15 +3403,7 @@ mod kubernetes_tests {
             "registered",
         )
         .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - INTERVAL '6 minutes',
-                    activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::active_execution_idle_six_minutes_with_activation_lapsed(&pool, sandbox_id).await?;
         let pending_local_pod = Pod {
             metadata: kube::api::ObjectMeta {
                 name: Some(successor_pod_name),
@@ -3659,19 +3646,13 @@ mod kubernetes_tests {
         // while the sandbox is still on its node with no placement clock
         // stamped.
         let restore_lease_token = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at =
-                        NOW() + ($2::bigint * INTERVAL '1 millisecond'),
-                    restore_lease_token = $3,
-                    active_node_id = $4
-              WHERE id = $1",
+        aged::restore_lease_running_out_on_node(
+            pool,
+            sandbox_id,
+            lease_duration,
+            restore_lease_token,
+            node_id,
         )
-        .bind(sandbox_id)
-        .bind(i64::try_from(lease_duration.as_millis())?)
-        .bind(restore_lease_token)
-        .bind(node_id)
-        .execute(pool)
         .await?;
         Ok(restore_lease_token)
     }
@@ -4237,14 +4218,7 @@ mod kubernetes_tests {
                 SandboxTransitionTargetState::Started,
             )
             .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
+        aged::activation_attempt_lapsed_an_hour_ago(&db.pool, sandbox_id).await?;
 
         substrate
             .store
@@ -4996,14 +4970,7 @@ mod kubernetes_tests {
                 )),
             )
             .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::active_execution_fence_expiry_lapsed(&pool, sandbox_id).await?;
 
         // Act.
         let binding = substrate
@@ -5256,14 +5223,7 @@ mod kubernetes_tests {
             .store
             .prepare_wake_sandbox(&stale_sandbox, sandbox_id, Some(old_claim))
             .await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::restore_lease_lapsed(&pool, sandbox_id).await?;
         let new_claim = substrate
             .store
             .begin_restore_lifecycle(sandbox_id, false)
@@ -5570,18 +5530,11 @@ mod kubernetes_tests {
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
         insert_recovering_execution(&pool, sandbox_id, 1, "space-sbx-expired-g1").await?;
         // The recovery's owner last touched it longer ago than its lease.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - make_interval(secs => $2)
-              WHERE sandbox_id = $1 AND active",
+        aged::active_execution_last_written_ago(
+            &pool,
+            sandbox_id,
+            Duration::from_secs(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS + 1),
         )
-        .bind(sandbox_id)
-        .bind(
-            i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
-                .expect("node RPC timeout seconds fit i64")
-                + 1,
-        )
-        .execute(&pool)
         .await?;
         let sandbox = Arc::new(
             fetch_sandbox(&pool, sandbox_id)
@@ -5668,18 +5621,11 @@ mod kubernetes_tests {
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
         insert_recovering_execution(&pool, sandbox_id, 1, "space-sbx-expired-g1").await?;
         // The recovery's owner last touched it longer ago than its lease.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - make_interval(secs => $2)
-              WHERE sandbox_id = $1 AND active",
+        aged::active_execution_last_written_ago(
+            &pool,
+            sandbox_id,
+            Duration::from_secs(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS + 1),
         )
-        .bind(sandbox_id)
-        .bind(
-            i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
-                .expect("node RPC timeout seconds fit i64")
-                + 1,
-        )
-        .execute(&pool)
         .await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?
@@ -6390,17 +6336,11 @@ mod kubernetes_tests {
             )
             .await?;
             // The execution was created a second before, or after, the stop.
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET
-                    created_at = (
-                        SELECT lifecycle_changed_at + make_interval(secs => $2)
-                        FROM sandboxes WHERE id = $1
-                    )
-                 WHERE sandbox_id = $1"
-            ))
-            .bind(id)
-            .bind(if predates_stop { -1.0_f64 } else { 1.0_f64 })
-            .execute(&db.pool)
+            aged::executions_created_around_lifecycle_change(
+                &db.pool,
+                id,
+                if predates_stop { -1.0_f64 } else { 1.0_f64 },
+            )
             .await?;
             let pod = Pod {
                 metadata: kube::api::ObjectMeta {
@@ -7171,8 +7111,16 @@ mod kubernetes_tests {
         let pool = db.pool.clone();
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
-        insert_running_execution(&pool, sandbox_id, 2, "space-sbx-recovering-g2", None, None)
-            .await?;
+        insert_running_k8s_execution(
+            &pool,
+            sandbox_id,
+            2,
+            "space-sbx-recovering-g2",
+            "",
+            None,
+            true,
+        )
+        .await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?
             .expect("inserted sandbox must be visible");
@@ -7415,7 +7363,8 @@ mod kubernetes_tests {
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
         set_suspend_artifact_marker(&pool, sandbox_id, Uuid::now_v7()).await?;
-        insert_running_execution(&pool, sandbox_id, 1, "space-sbx-missing-g1", None, None).await?;
+        insert_running_k8s_execution(&pool, sandbox_id, 1, "space-sbx-missing-g1", "", None, true)
+            .await?;
         let substrate = substrate_with_store_and_client(
             pool.clone(),
             mock_kubernetes_client(Arc::new(Mutex::new(Vec::new()))),
@@ -7775,15 +7724,7 @@ mod kubernetes_tests {
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
         insert_replaced_then_creating_executions(&pool, sandbox_id, 1, 2).await?;
         // Both claims were last touched ten minutes ago.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes',
-                    updated_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::executions_claimed_and_idle_ten_minutes(&pool, sandbox_id).await?;
 
         let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
         let substrate = substrate_with_store_and_client(
@@ -9328,7 +9269,16 @@ mod kubernetes_tests {
             current_artifact_id,
         )
         .await?;
-        insert_running_execution(&pool, sandbox_id, 7, "space-sbx-conflict-g7", None, None).await?;
+        insert_running_k8s_execution(
+            &pool,
+            sandbox_id,
+            7,
+            "space-sbx-conflict-g7",
+            "",
+            None,
+            true,
+        )
+        .await?;
 
         let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
         let substrate = substrate_with_store_and_client(
@@ -9408,15 +9358,7 @@ mod kubernetes_tests {
         .await?;
         insert_replaced_then_creating_executions(&pool, sandbox_id, 2, 3).await?;
         // Both claims were last touched ten minutes ago.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes',
-                    updated_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::executions_claimed_and_idle_ten_minutes(&pool, sandbox_id).await?;
 
         let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
         let substrate = substrate_with_store_and_client(
@@ -9497,18 +9439,8 @@ mod kubernetes_tests {
             "ready",
         )
         .await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET active_node_id = $2,
-                    restore_lease_expires_at = NOW() - INTERVAL '1 second',
-                    restore_lease_token = $3
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .bind(vanished_node_id)
-        .bind(Uuid::now_v7())
-        .execute(&pool)
-        .await?;
+        aged::restore_lease_lapsed_on_node(&pool, sandbox_id, vanished_node_id, Uuid::now_v7())
+            .await?;
         insert_ready_full_snapshot_relative_to_lifecycle(
             &pool,
             sandbox_id,
@@ -9520,15 +9452,7 @@ mod kubernetes_tests {
         insert_creating_execution(&pool, sandbox_id, 1, "space-sbx-dead-source-g1").await?;
         record_test_node_name(&pool, sandbox_id, "vanished-source-node").await?;
         // The claim was last touched ten minutes ago.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes',
-                    updated_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(&pool)
-        .await?;
+        aged::executions_claimed_and_idle_ten_minutes(&pool, sandbox_id).await?;
 
         let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
         let substrate = substrate_with_store_and_client(
@@ -12390,20 +12314,13 @@ mod kubernetes_tests {
                 .ok_or("the suspend snapshot must still be creating")?;
             }
             SuspendEvidenceCase::NewerActivity => {
-                sqlx::query(sql!("UPDATE sandboxes SET last_command_at = NOW() + INTERVAL '1 second' WHERE id = $1"))
-                    .bind(sandbox_id).execute(&db.pool).await?;
+                aged::last_command_a_second_ahead(&db.pool, sandbox_id).await?;
             }
             SuspendEvidenceCase::ReplacedExecution => {
-                // Raw on purpose: the only test of the local-backup-pending
-                // read's generation match, which alone refuses the handoff
-                // while the pod UID still matches. No writer is known to
-                // change an execution's generation in place.
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions SET generation = 2 WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&db.pool)
-                .await?;
+                // The only test of the local-backup-pending read's
+                // generation match, which alone refuses the handoff while
+                // the pod UID still matches.
+                corrupt::execution_generation_rewritten_in_place(&db.pool, sandbox_id).await?;
             }
             SuspendEvidenceCase::ReplacedRecordedUid => {
                 record_test_pod(
@@ -12534,18 +12451,8 @@ mod kubernetes_tests {
         let route = SandboxActivationAttemptId::new();
         let pod_name = "space-sbx-started-created-g7";
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
-        sqlx::query(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-                  state, active, activation_attempt_id, route_activation_id)
-             VALUES ($1, 7, $2, 'space', 'started-pod-uid', '10.90.0.7',
-                     'created', TRUE, $3, $3)",
-        )
-        .bind(sandbox_id)
-        .bind(pod_name)
-        .bind(route.as_uuid())
-        .execute(&pool)
-        .await?;
+        other_release::created_execution_with_pod_ip(&pool, sandbox_id, pod_name, route.as_uuid())
+            .await?;
         let substrate = substrate_with_store_and_client(
             pool.clone(),
             kubernetes_client_returning_live_pod(Pod {
@@ -13571,7 +13478,8 @@ mod kubernetes_tests {
         live_uid: &str,
     ) -> Result<KubernetesSubstrate, BoxError> {
         insert_unplaced_k8s_sandbox(pool, sandbox_id, "failed").await?;
-        insert_running_execution(pool, sandbox_id, 1, pod_name, Some(recorded_uid), None).await?;
+        insert_running_k8s_execution(pool, sandbox_id, 1, pod_name, recorded_uid, None, true)
+            .await?;
         let live = Pod {
             metadata: kube::api::ObjectMeta {
                 name: Some(pod_name.to_string()),
@@ -13995,7 +13903,7 @@ mod kubernetes_tests {
         let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "failed").await?;
         // The pre-persistence state: an active execution with no recorded UID.
-        insert_running_execution(&pool, sandbox_id, 1, &pod_name, None, None).await?;
+        insert_running_k8s_execution(&pool, sandbox_id, 1, &pod_name, "", None, true).await?;
         let captured_deletes = Arc::new(Mutex::new(Vec::new()));
         let substrate = substrate_with_store_client_proxy_port_and_pod(
             pool.clone(),
@@ -14111,7 +14019,7 @@ mod kubernetes_tests {
         let sandbox_id = SandboxId::new();
         let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "failed").await?;
-        insert_running_execution(&pool, sandbox_id, 1, &pod_name, None, None).await?;
+        insert_running_k8s_execution(&pool, sandbox_id, 1, &pod_name, "", None, true).await?;
         let live = Pod {
             metadata: kube::api::ObjectMeta {
                 name: Some(pod_name.clone()),
@@ -14217,14 +14125,7 @@ mod kubernetes_tests {
         let node_id = NodeId::new();
         register_test_worker_node(pool, node_id, "10.0.0.78", "registered").await?;
         place_test_sandbox(pool, sandbox_id, node_id).await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement_changed_at = NOW() - INTERVAL '1 hour'
-              WHERE id = $1",
-        )
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        aged::placement_changed_an_hour_ago(pool, sandbox_id).await?;
         let seeded = placement_changed_at(pool, sandbox_id).await;
         Ok((node_id, seeded))
     }
@@ -14430,12 +14331,7 @@ mod kubernetes_tests {
         let starting_pod = format!("space-sbx-{}-g2", starting.as_uuid().simple());
         insert_unplaced_k8s_sandbox(&pool, starting, "stopped").await?;
         let (starting_node, starting_seeded) = place_on_fresh_node(&pool, starting).await?;
-        sqlx::query(
-            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-        )
-        .bind(starting)
-        .execute(&pool)
-        .await?;
+        aged::stopped_a_minute_ago(&pool, starting).await?;
         insert_running_k8s_execution(&pool, starting, 2, &starting_pod, "uid-start", None, true)
             .await?;
         mark_stopped_evacuation(&pool, starting).await?;
@@ -14699,12 +14595,7 @@ mod kubernetes_tests {
         let started = SandboxId::new();
         let started_pod = format!("space-sbx-{}-g3", started.as_uuid().simple());
         insert_unplaced_k8s_sandbox(&pool, started, "stopped").await?;
-        sqlx::query(
-            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-        )
-        .bind(started)
-        .execute(&pool)
-        .await?;
+        aged::stopped_a_minute_ago(&pool, started).await?;
         insert_running_k8s_execution(&pool, started, 3, &started_pod, "uid-start", None, true)
             .await?;
 
@@ -15192,7 +15083,7 @@ mod kubernetes_tests {
         let sandbox_id = SandboxId::new();
         let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "failed").await?;
-        insert_running_execution(&pool, sandbox_id, 1, &pod_name, None, None).await?;
+        insert_running_k8s_execution(&pool, sandbox_id, 1, &pod_name, "", None, true).await?;
 
         // Absent for the fence check, present for the re-proof: the in-flight
         // create landed in between.
@@ -16016,15 +15907,17 @@ mod kubernetes_tests {
         {
             return Err(format!("sandbox {sandbox_id} has no generation 1 to replace").into());
         }
-        insert_running_execution(
+        insert_running_k8s_execution(
             pool,
             sandbox_id,
             2,
             successor_pod,
-            Some("uid-successor"),
+            "uid-successor",
             None,
+            true,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     fn observed(
