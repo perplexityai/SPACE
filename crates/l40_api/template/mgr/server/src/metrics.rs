@@ -205,6 +205,41 @@ pub fn prefetch_environment_candidate(
 }
 
 metric_vocabulary!(
+    /// What a lookup did with a plain build dir it found on a btrfs template
+    /// cache, where btrfs-send restores need the build as a subvolume parent:
+    /// the `outcome` tag on `template.get.plain_build_repairs`.
+    PlainBuildRepairOutcome {
+        /// The build was removed and the lookup pulls it again.
+        Replaced => "replaced",
+        /// A lookup tried the build within the retry interval; it is served
+        /// as it is.
+        RecentlyTried => "recently_tried",
+        /// The cluster has no release of the digest to pull from object
+        /// storage, as for an imported build, or couldn't say.
+        NoRelease => "no_release",
+        /// A pull, import, delete or recovery check holds the digest.
+        Busy => "busy",
+        /// A sandbox depends on the digest, or sandbox-manager couldn't say
+        /// whether one does.
+        DependentSandboxes => "dependent_sandboxes",
+        /// Removing the build's row or dir failed.
+        RemoveFailed => "remove_failed",
+    }
+);
+
+/// One per lookup that finds a plain build dir on a btrfs template cache.
+/// Any outcome but `replaced` means btrfs-send restores of the digest on
+/// this node keep failing their parent check until a later lookup replaces
+/// the build.
+pub fn plain_build_repair(template: &str, outcome: PlainBuildRepairOutcome) {
+    counter(
+        "template.get.plain_build_repairs",
+        1,
+        &[tag("template", template), tag("outcome", outcome)],
+    );
+}
+
+metric_vocabulary!(
     /// Why a template-manager GC tick failed: the `reason` tag on its
     /// `result:error` series. Every one skips the whole tick, evicting
     /// nothing.

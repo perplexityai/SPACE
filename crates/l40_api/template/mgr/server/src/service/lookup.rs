@@ -264,7 +264,12 @@ impl TemplateManagerService {
         let resolve_started = std::time::Instant::now();
         // Explicit tags need authoritative resolution even on cache hits. Trusted
         // name-only policy refreshes and exact-digest reads can still work offline.
-        let release = if caller_org.is_some() || (req_hash.is_empty() && !req_tag.is_empty()) {
+        // Taken by the first lookup that resolves: this one, or the
+        // replacement of a plain build dir below.
+        let mut resolve = Some(resolve);
+        let mut release = if let Some(resolve) = resolve
+            .take_if(|_| caller_org.is_some() || (req_hash.is_empty() && !req_tag.is_empty()))
+        {
             Some(
                 resolve(template_id, &req_hash, &req_tag, caller_org)
                     .await
@@ -392,15 +397,66 @@ impl TemplateManagerService {
         .await
         {
             Ok(mut resp) => {
-                resp.authorized_org_id = caller_org.map(|org| org.to_string());
-                crate::metrics::get_cache_hit(&cache_tags);
-                if snapshot_selector.is_none() && resp.snapshot_dir.is_none() {
-                    self.spawn_desired_base_snapshot_reconcile(
-                        template_id.clone(),
-                        "get_template_snapshot_miss",
-                    );
+                // A plain build dir on a btrfs cache can't be the parent of
+                // a btrfs-send restore here; replace it with a fresh pull of
+                // the same digest when that's safe, or serve it as before.
+                // See `plain_build_repair`.
+                let replacement = match self
+                    .plain_build_due_for_repair(template_id, &resp.template_dir)
+                    .await
+                {
+                    Some(build) => {
+                        let resolved = match release.take() {
+                            Some(release) => Some(release),
+                            None => match resolve.take() {
+                                Some(resolve) => {
+                                    resolve(template_id, &build.content_hash, "", caller_org)
+                                        .await
+                                        .ok()
+                                }
+                                None => None,
+                            },
+                        };
+                        let outcome = match resolved {
+                            Some(release)
+                                if release.hash == build.content_hash
+                                    && !release.storage_uris.is_empty() =>
+                            {
+                                self.remove_plain_build(template_id, &build)
+                                    .await
+                                    .map(|()| release)
+                            }
+                            _ => Err(crate::metrics::PlainBuildRepairOutcome::NoRelease),
+                        };
+                        crate::metrics::plain_build_repair(
+                            template_id,
+                            outcome
+                                .as_ref()
+                                .err()
+                                .copied()
+                                .unwrap_or(crate::metrics::PlainBuildRepairOutcome::Replaced),
+                        );
+                        outcome.ok()
+                    }
+                    None => None,
+                };
+                match replacement {
+                    Some(replacement) => {
+                        crate::metrics::get_cache_miss(&cache_tags);
+                        release = Some(replacement);
+                    }
+                    None => {
+                        resp.authorized_org_id = caller_org.map(|org| org.to_string());
+                        crate::metrics::get_cache_hit(&cache_tags);
+                        if snapshot_selector.is_none() && resp.snapshot_dir.is_none() {
+                            self.spawn_desired_base_snapshot_reconcile(
+                                template_id.clone(),
+                                "get_template_snapshot_miss",
+                            );
+                        }
+                        return Ok(Response::new(resp));
+                    }
                 }
-                return Ok(Response::new(resp));
             }
             Err(status) if status.code() != tonic::Code::NotFound => {
                 let reason = if status.code() == tonic::Code::FailedPrecondition {
