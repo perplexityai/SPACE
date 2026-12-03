@@ -360,8 +360,8 @@ pub(crate) enum FirewallRolloutCommands {
     Resume(RolloutChange),
     /// Promote a canary whose node is done to rolling.
     Promote(RolloutChange),
-    /// Abort a canary, rolling or paused rollout for good. Nothing is rolled
-    /// back: nodes keep the rules they were assigned.
+    /// Abort a canary, rolling or paused rollout for good. Nodes still
+    /// assigned what it issued are reassigned the adopted default, if any.
     Abort(RolloutChange),
     /// Roll a former default out again as an ordinary rollout, from a canary
     /// to completion, which adopts it. It never aborts an unfinished rollout.

@@ -395,8 +395,9 @@ impl AdminClient {
         );
         match (action, response.phase.as_str()) {
             ("abort", _) => out.push_str(
-                "\nNothing was rolled back: nodes keep the rules they were assigned. To move \
-                 them back to a former default, run `firewall rollout rollback`.",
+                "\nNodes still assigned what it issued were reassigned the adopted default, \
+                 unless none is adopted yet. Only `firewall rollout rollback` proves a former \
+                 default is enforced.",
             ),
             // A promoted rollout paused before rolling issued anything resumes as a canary.
             ("resume", "canary") => out.push_str(&format!(

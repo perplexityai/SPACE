@@ -133,19 +133,20 @@ change the phase doesn't allow is refused with 409. A stale generation is
 refused with 412 and the rollout's phase and generation. A resume goes back to
 canary unless more than one item has been issued, so a rollout paused right
 after its promotion needs promoting again, and `resume` says so. `abort` ends a
-rollout for good and rolls nothing back: nodes keep the rules they were
-assigned. To move them back, roll back.
+rollout for good. Nodes still assigned what it issued are reassigned the
+adopted default; with none adopted yet, they keep the candidate until a later
+push. Only a rollback proves the fleet enforces a former default.
 
 `rollback` rolls a former default, a revision a completed rollout adopted, out
 again as an ordinary rollout: a canary, promotion and rolling, and completion
 adopts it. `--to` names the revision; without it the server picks the default
 from before the latest rollout, which after an aborted push is the adopted
-default, so the push's nodes move back, and after a completed rollout is the
-default it replaced. It takes `--expected-default` and `--reason` as `push`
-does and answers the same way. It never aborts an unfinished rollout, so abort
-that first. A revision that doesn't exist is refused with 404, and one that was
-never adopted, or no former default at all, with 409. Leave out `--to` only
-interactively, reading the revision the answer prints.
+default, and after a completed rollout is the default it replaced. It takes
+`--expected-default` and `--reason` as `push` does and answers the same way. It
+never aborts an unfinished rollout, so abort that first. A revision that
+doesn't exist is refused with 404, and one that was never adopted, or no former
+default at all, with 409. Leave out `--to` only interactively, reading the
+revision the answer prints.
 
 `rollout show` prints the phase and generation, the rollout's targets (the
 nodes frozen at its start) with their item counts, whether its revision is the
