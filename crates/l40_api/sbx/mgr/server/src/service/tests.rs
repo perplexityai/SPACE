@@ -20697,16 +20697,17 @@ pub(crate) mod service_tests {
     pub(in crate::service) fn register_full_suspend_artifact(
         conn: &crate::db::Connection,
         sandbox_id: &str,
-    ) {
+    ) -> LocalArtifactId {
         // `adopt_suspended_local_artifact` registers-and-pins exactly the
         // shape `sandbox_has_registered_full_suspend_artifact` checks, with no
         // hidden state flip. Its CAS requires a `suspended` row with no pinned
         // artifact, so callers insert as Suspended and move the row to the
         // state under test afterwards.
+        let local_artifact_id = LocalArtifactId::new();
         let adopted = crate::db::adopt_suspended_local_artifact(
             conn,
             sandbox_id,
-            LocalArtifactId::new(),
+            local_artifact_id,
             &format!("/space/cache/{sandbox_id}/snapshot"),
         )
         .unwrap();
@@ -20714,6 +20715,7 @@ pub(crate) mod service_tests {
             adopted,
             "test sandbox must be suspended with no pinned artifact before adoption"
         );
+        local_artifact_id
     }
 
     #[tokio::test]
