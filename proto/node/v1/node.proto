@@ -578,6 +578,10 @@ message FirewallRulesSlotEvidence {
   FirewallRulesSlotOutcome outcome = 3;
   // Set exactly for FAILED and UNKNOWN, from that outcome's reasons.
   FirewallRulesSlotReason reason = 4;
+  // Set only for INSTALL_REFUSED: nft's error, cut to 128 bytes of UTF-8;
+  // ReportFirewallRules keeps at most that. An older node-ctl drops it, so it
+  // may be empty.
+  string error = 5;
 }
 
 enum FirewallRulesSlotOutcome {
@@ -586,7 +590,7 @@ enum FirewallRulesSlotOutcome {
   FIREWALL_RULES_SLOT_OUTCOME_VERIFIED = 1;
   // Mismatched while apply work for the slot was pending.
   FIREWALL_RULES_SLOT_OUTCOME_APPLYING = 2;
-  // The slot enforces something else.
+  // The slot enforces something else, or its install of the revision failed.
   FIREWALL_RULES_SLOT_OUTCOME_FAILED = 3;
   // What the slot enforces couldn't be determined.
   FIREWALL_RULES_SLOT_OUTCOME_UNKNOWN = 4;
@@ -606,6 +610,11 @@ enum FirewallRulesSlotReason {
   FIREWALL_RULES_SLOT_REASON_TABLE_UNREADABLE = 5;
   // UNKNOWN: read, but not shown unchanged at the end.
   FIREWALL_RULES_SLOT_REASON_UNCONFIRMED = 6;
+  // FAILED: an install of the revision failed on the slot and none has
+  // verified there since, and the slot doesn't read back as matching. nft
+  // refused it, timed out, was killed or couldn't start, and the readback
+  // after it didn't match.
+  FIREWALL_RULES_SLOT_REASON_INSTALL_REFUSED = 7;
 }
 
 message ResolveExecutionEnvironmentRequest {

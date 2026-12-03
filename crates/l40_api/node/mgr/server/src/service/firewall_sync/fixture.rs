@@ -7,6 +7,10 @@
 //! and reads each slot before writing it, so a redelivery reapplies only to
 //! slots without a conclusive match. Per-slot results live in memory only; no
 //! node-wide receipt, so a restart over a readable record runs its pass again.
+//! Each slot's failed install of the accepted generation, from a pass or a
+//! start, is in memory only too: a census reports the slot refused until an
+//! install there verifies, and a newer generation forgets it. After a restart
+//! the pass installs again and records a repeated failure anew.
 //! A question about the accepted generation is answered from its round's one
 //! observation (`rounds`), after any assignment in the same request and its
 //! pass; a question about another is not.
@@ -59,6 +63,7 @@
 //!   reset clears it. Sidecars aren't guest traffic: the rules match only
 //!   packets from the guest's tap.
 
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,6 +154,9 @@ struct Wanted {
     claimed: bool,
     /// Unset until listed; `Err` if the pool's inventory could not be read.
     pass: Option<Result<Vec<Item>, String>>,
+    /// Each slot where an install of this generation failed and none has
+    /// verified since, with nft's error.
+    refused: HashMap<u32, String>,
 }
 
 struct Item {
@@ -392,10 +400,17 @@ impl FirewallSync {
         };
         let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
         // A dropped start detaches its nft job, which keeps the slot until it
-        // ends, so a pass meanwhile reads it busy.
+        // ends, so a pass meanwhile reads it busy. Its result isn't remembered,
+        // so the census judges that slot by its table.
         let report = pool
             .apply_firewall_rules_with(&self.assignments, request, host, nft)
             .await;
+        self.wanted.send_if_modified(|wanted| match wanted {
+            Some(wanted) if wanted.generation == accepted.generation => {
+                remember(&mut wanted.refused, lease.slot, &report)
+            }
+            _ => false,
+        });
         let attempt = match report {
             Ok(SlotFirewallReport::Attempted(attempt)) if attempt.verified() => attempt,
             report => {
@@ -509,7 +524,9 @@ impl FirewallSync {
                     detail = done.detail,
                     "firewall slot dispatch finished"
                 );
+                // With the dispatch, so a census sees it pending or remembered.
                 self.update(generation, |wanted| {
+                    remember(&mut wanted.refused, slot_id, &report);
                     if let Some(Ok(items)) = &mut wanted.pass
                         && let Some(item) = items.get_mut(index)
                     {
@@ -634,9 +651,29 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
                 generation,
                 claimed: false,
                 pass: None,
+                refused: HashMap::new(),
             });
             true
         }
+    }
+}
+
+/// Forgets `slot_id`'s failed install once one verifies there, and remembers
+/// one that `report` shows failed; whether either changed anything.
+fn remember(
+    refused: &mut HashMap<u32, String>,
+    slot_id: u32,
+    report: &Result<SlotFirewallReport, JoinError>,
+) -> bool {
+    let Ok(SlotFirewallReport::Attempted(attempt)) = report else {
+        return false;
+    };
+    if attempt.verified() {
+        refused.remove(&slot_id).is_some()
+    } else if let Some(error) = attempt.refused() {
+        refused.insert(slot_id, error.clone()) != Some(error)
+    } else {
+        false
     }
 }
 

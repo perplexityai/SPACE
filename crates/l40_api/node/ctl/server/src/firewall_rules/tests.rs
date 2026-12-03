@@ -254,6 +254,7 @@ fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRespo
             slot_generation: Some(slot_generation),
             outcome: outcome.into(),
             reason: reason.into(),
+            error: String::new(),
         };
     let observation = node_manager::FirewallRulesObservation {
         node_id: NODE.to_string(),
