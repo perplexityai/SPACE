@@ -14,7 +14,7 @@
 //! - passing `None` as `phase_after`'s current phase.
 //!
 //! Each is a silent data defect: a reverted blue-green shrink, a forced drain
-//! presenting as gentle one step from ASG termination, a 502 promising a repair
+//! presenting as gentle one step from ASG termination, a 503 promising a repair
 //! nothing will perform. This module asserts them against a real row.
 //!
 //! Every test runs against a Kubernetes substrate whose API client refuses
@@ -338,7 +338,7 @@ async fn a_same_mode_repeat_leaves_an_unparseable_mode_alone() -> TestResult {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
         "the row is `managed_by = 'space'`, so the substrate patch fails after \
          the commit — which is what lets the committed columns be read below"
     );
@@ -399,12 +399,12 @@ async fn a_fresh_drain_persists_the_requested_replacement_intent() -> TestResult
             },
         )
         .await;
-        // 502: the DB transaction committed, then the substrate patch failed for
+        // 503: the DB transaction committed, then the substrate patch failed for
         // want of a `node_k8s` row. The commit is what this test is about.
         assert_eq!(
             status,
-            StatusCode::BAD_GATEWAY,
-            "expected a post-commit 502"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "expected a post-commit 503"
         );
 
         let after = drain_columns(&db.pool, node_id).await?;
@@ -537,8 +537,8 @@ async fn escalating_commits_the_mode_and_keeps_the_drain() -> TestResult {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
-        "expected a post-commit 502"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected a post-commit 503"
     );
 
     let after = drain_columns(&db.pool, node_id).await?;
@@ -609,8 +609,8 @@ async fn require_undrained_refuses_an_existing_drain_and_starts_a_new_one() -> T
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
-        "expected a post-commit 502"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected a post-commit 503"
     );
     assert_eq!(
         drain_columns(&db.pool, control).await?.mode.as_deref(),
@@ -622,8 +622,8 @@ async fn require_undrained_refuses_an_existing_drain_and_starts_a_new_one() -> T
     let status = post_drain(&state, &actor, fresh, DrainAction::Drain, start_only()).await;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
-        "expected a post-commit 502"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected a post-commit 503"
     );
     let after = drain_columns(&db.pool, fresh).await?;
     assert_eq!(after.phase.as_deref(), Some("draining"));
@@ -690,7 +690,7 @@ async fn a_disagreeing_replacement_intent_is_refused_only_in_flight() -> TestRes
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
         "a fresh drain must be accepted despite the stale intent column"
     );
     assert!(
@@ -754,7 +754,7 @@ async fn the_refusals_reach_the_response_and_write_nothing() -> TestResult {
     Ok(())
 }
 
-/// A 502 on a `draining` node must promise the retry the reconciler will
+/// A 503 on a `draining` node must promise the retry the reconciler will
 /// actually perform — and that promise is computed from the phase the row is
 /// left in, which for a cordon-only request is the phase it already had.
 ///
@@ -798,8 +798,8 @@ async fn a_cordon_on_a_draining_node_promises_the_retry_the_reconciler_performs(
 
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
-        "no apiserver in a unit test, so the cordon patch fails; the 502 body is \
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no apiserver in a unit test, so the cordon patch fails; the 503 body is \
          the subject"
     );
     assert_eq!(
@@ -811,6 +811,114 @@ async fn a_cordon_on_a_draining_node_promises_the_retry_the_reconciler_performs(
     assert_eq!(
         body["db_state"]["drain_phase"], "draining",
         "and the echoed state must be the phase the row actually holds"
+    );
+    Ok(())
+}
+
+/// Every answer after the transition commits says so with `HandlerCommitted`,
+/// and a lock timeout before it doesn't, so a failed audit write advertises a
+/// retry only for a request that wrote nothing.
+///
+/// The `:undrain` is the case that needs it: its phase write committed and its
+/// uncordon failed, and repeated after another operator's new `:drain` it would
+/// accept the draining node and cancel that drain. The `:drain` fails its
+/// cordon after the commit the same way, and the `:terminate`, which patches
+/// nothing, answers its 200 after the commit. The contended `:undrain` waits
+/// on the row lock another transaction holds and answers its 503 before it
+/// writes.
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_answers_after_the_commit_say_the_action_committed() -> TestResult {
+    if !enter_direct_test_process() {
+        return Ok(());
+    }
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = kubernetes_state(&db.pool).await?;
+    let actor = managing_org_admin(&db.pool).await?;
+    let respond = |state: AppState, node_id, action| {
+        let actor = actor.clone();
+        async move {
+            apply_drain_action(
+                State(state),
+                Extension(AuthUser(actor)),
+                node_id,
+                action,
+                DrainRequest::default(),
+            )
+            .await
+            .into_response()
+        }
+    };
+    let committed = |response: &axum::response::Response| {
+        response
+            .extensions()
+            .get::<super::audit::HandlerCommitted>()
+            .is_some()
+    };
+    let draining = Drain::V1 {
+        phase: "draining",
+        mode: NodeDrainMode::Gentle,
+    };
+
+    for (drain, action, expected) in [
+        (
+            draining,
+            DrainAction::Undrain,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            Drain::None,
+            DrainAction::Drain,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            Drain::V1 {
+                phase: "drained",
+                mode: NodeDrainMode::Gentle,
+            },
+            DrainAction::Terminate,
+            StatusCode::OK,
+        ),
+    ] {
+        let node_id = insert_k8s_node(&db.pool, drain).await?;
+        let response = respond(state.clone(), node_id, action).await;
+        assert_eq!(response.status(), expected, "{action:?}");
+        assert!(
+            committed(&response),
+            "{action:?}: answered after its commit, so a repeat can act on state \
+             another operator has changed since"
+        );
+    }
+
+    let node_id = insert_k8s_node(&db.pool, draining).await?;
+    let contended_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("lock_timeout", "20ms")]),
+        )
+        .await?;
+    let contended_state = kubernetes_state(&contended_pool).await?;
+    let mut lock = db.pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM nodes WHERE id = $1 FOR UPDATE"))
+        .bind(node_id)
+        .execute(&mut *lock)
+        .await?;
+    let response = respond(contended_state, node_id, DrainAction::Undrain).await;
+    lock.rollback().await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !committed(&response),
+        "a lock timeout before the commit wrote nothing, and keeps its retry"
+    );
+    assert_eq!(
+        drain_columns(&db.pool, node_id).await?.phase.as_deref(),
+        Some("draining"),
+        "and the contended :undrain must indeed have written nothing"
     );
     Ok(())
 }
@@ -1001,11 +1109,11 @@ async fn a_v2_drain_records_its_generation_and_deadline_with_the_phase() -> Test
     ] {
         // Accepted, not refused: this harness's substrate answers no API
         // server, so the cordon the accepted repeat converges after its
-        // commit answers 502.
+        // commit answers 503.
         assert_eq!(
             post_drain(&state, &actor, node_id, DrainAction::Drain, repeat).await,
-            StatusCode::BAD_GATEWAY,
-            "a repeat is accepted; this harness's cordon after the commit answers 502"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a repeat is accepted; this harness's cordon after the commit answers 503"
         );
         assert_eq!(
             v2_columns(&db.pool, node_id).await?.2,
@@ -1046,8 +1154,8 @@ async fn a_v2_drain_records_its_generation_and_deadline_with_the_phase() -> Test
                 },
             )
             .await,
-            StatusCode::BAD_GATEWAY,
-            "a shorter hold is accepted; this harness's cordon after the commit answers 502"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a shorter hold is accepted; this harness's cordon after the commit answers 503"
         );
         assert_eq!(
             deadline_and_start(&db.pool, node_id).await?,
@@ -1300,7 +1408,7 @@ async fn a_v2_drain_at_the_evacuation_cap_is_refused_with_a_retry() -> TestResul
 
     // A repeat that only shortens a drain in flight takes no other slot: it
     // isn't refused at the cap (this harness's substrate answers no API
-    // server, so the accepted repeat's cordon answers 502 after its commit),
+    // server, so the accepted repeat's cordon answers 503 after its commit),
     // and its deadline moves.
     assert_ne!(
         post_drain(
@@ -1390,7 +1498,7 @@ async fn undrain_of_a_v2_node_leaves_its_cancel_pending() -> TestResult {
 /// `:undrain` of a v2 node leaves the node's cordon for the controller to
 /// lift once the node answers unsealed, so it asks the substrate nothing:
 /// with no reachable API server it answers 200 where a v1 node's undrain,
-/// whose uncordon fails, answers 502.
+/// whose uncordon fails, answers 503.
 #[tokio::test(flavor = "current_thread")]
 async fn undrain_of_a_v2_node_leaves_its_cordon_to_the_controller() -> TestResult {
     if !enter_direct_test_process() {
@@ -1410,7 +1518,7 @@ async fn undrain_of_a_v2_node_leaves_its_cordon_to_the_controller() -> TestResul
         },
     )
     .await?;
-    for (node_id, expected) in [(v2, StatusCode::OK), (v1, StatusCode::BAD_GATEWAY)] {
+    for (node_id, expected) in [(v2, StatusCode::OK), (v1, StatusCode::SERVICE_UNAVAILABLE)] {
         let (status, body) = post_drain_response(
             &state,
             &actor,
@@ -1667,7 +1775,7 @@ async fn a_v1_drain_is_refused_only_while_v2_is_on() -> TestResult {
         }
     }
     // The undrain commits its phase write; its uncordon, against the test's
-    // Kubernetes client, then answers 502, as for any v1 undrain here.
+    // Kubernetes client, then answers 503, as for any v1 undrain here.
     let (status, body) = post_drain_response(
         &enabled,
         &actor,
@@ -2106,7 +2214,7 @@ impl V2DrainProbe for PreviewThenHideSandboxes {
 /// A v2 drain starts on worker nodes only: a builder's node-api serves no
 /// `DrainNode`. Its `:drain {engine: v2}` is a 409 saying so, under the
 /// lock, writing nothing, asking the node nothing and touching no cordon
-/// (the substrate, which no API server answers, would make it a 502). A v1
+/// (the substrate, which no API server answers, would make it a 503). A v1
 /// drain of the builder with the switch off starts as before.
 #[tokio::test(flavor = "current_thread")]
 async fn a_v2_drain_of_a_builder_is_refused() -> TestResult {
@@ -2175,7 +2283,7 @@ async fn a_v2_drain_of_a_builder_is_refused() -> TestResult {
 /// may still be sealed, and only the cluster controller lifts its cordon,
 /// once the cancel lands: `:uncordon` is a 409 (`code`
 /// `drain_v2_cancel_pending`) that asks the substrate nothing, where a node
-/// with no drain is uncordoned through the substrate (a 502 here, with no
+/// with no drain is uncordoned through the substrate (a 503 here, with no
 /// API server to answer). `:cordon` is unchanged. A v2 drain in a phase
 /// isn't a cancel pending: its `:uncordon` gets the transition's conflict,
 /// which names `:undrain`, without the cancel's code.
@@ -2212,7 +2320,7 @@ async fn uncordon_is_refused_while_a_v2_cancel_is_pending() -> TestResult {
     .await?;
     assert_eq!(
         status,
-        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
         "an undrained node's uncordon reaches the substrate: {body}"
     );
     let (status, body) = post_drain_response(

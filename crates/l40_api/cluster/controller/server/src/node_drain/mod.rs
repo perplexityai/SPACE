@@ -2580,7 +2580,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         // Cordon convergence: admin `POST :drain` commits
         // `drain_phase='draining'` in Phase 1 and patches
         // `spec.unschedulable` in Phase 2 best-effort. If Phase 2
-        // fails it persists `drain_last_error` and returns 502,
+        // fails it persists `drain_last_error` and returns 503,
         // delegating recovery to this reconciler. Re-assert every
         // tick (idempotent on an already-cordoned Node). On failure,
         // record drain_last_error and bail for this node — advancing

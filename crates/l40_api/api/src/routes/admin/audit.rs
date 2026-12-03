@@ -171,6 +171,17 @@ impl AdminAuditTarget {
     }
 }
 
+/// A handler's word, as a response extension, that its write committed before
+/// it answered, whatever the status. [`super::require_admin_auth`] then
+/// advertises no retry if the request's audit write fails.
+///
+/// `nodes.rs` `apply_drain_action` returns it on every answer after its
+/// transaction commits, the 503 for a failed cordon change and a lock timeout
+/// on its re-read among them: a repeat of a committed node action can act on
+/// state another operator has changed since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HandlerCommitted;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdminAuditTargetType {
     ApiKey,

@@ -140,8 +140,9 @@ register() {
         # The verification probe refused the node (role or id mismatch, a
         # malformed endpoint): retrying cannot change the answer.
         400) die "$node: registration refused: ${response%$'\n'*}" ;;
-        # 502 is the probe not reaching node-api yet; anything else (an expired
-        # session, an API still starting) is retried too, until the deadline.
+        # 503 (502 from an older API) is the probe not reaching node-api
+        # yet; anything else (an expired session, an API still starting) is
+        # retried too, until the deadline.
         *)
           [[ "$status" != 401 ]] || token=""
           last="$node: HTTP $status ${response%$'\n'*}"

@@ -31,7 +31,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-use super::audit::{self, AdminAuditEntry};
+use super::audit::{self, AdminAuditEntry, HandlerCommitted};
 use super::node_store::{self, AdminNodeRow, AdminNodeStore, NodeOccupancy, SandboxOccupancy};
 use super::support::{
     api_error, db_error, format_optional_time, format_time, read_db_error,
@@ -1348,8 +1348,8 @@ fn refuse_without_node_drain(
 /// - **Written** gates the best-effort `drain_last_error` write. A divergence is
 ///   worth recording whenever this request wrote, even when nothing will repair
 ///   it — `:undrain` is that case, and the trace is all the operator gets.
-/// - **Will re-assert** is what the 502 body promises. It depends on the phase
-///   the node is *left* in, not on whether this request wrote it, and a 502 that
+/// - **Will re-assert** is what the 503 body promises. It depends on the phase
+///   the node is *left* in, not on whether this request wrote it, and a 503 that
 ///   says a retry is coming is an instruction to wait.
 ///
 /// They disagree on three reachable shapes, which is why they are computed
@@ -1365,13 +1365,13 @@ fn refuse_without_node_drain(
 ///
 /// Every row assumes `managed_by = 'k8s'`. On a direct-managed node the
 /// re-asserts column is `no` throughout, and separately every `:drain` against
-/// one 502s for want of a `node_k8s` row.
+/// one 503s for want of a `node_k8s` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecoveryHints {
     /// Did this request write the drain columns? Gates the best-effort
     /// `drain_last_error` write.
     drain_columns_written: bool,
-    /// Will the node-drain reconciler re-assert cordon on its own? What the 502
+    /// Will the node-drain reconciler re-assert cordon on its own? What the 503
     /// body promises.
     reconciler_will_reassert: bool,
 }
@@ -1638,7 +1638,7 @@ fn in_flight_replace_conflict(
 /// disabled case explicitly; this predicate assumes it away.
 ///
 /// Extracted for the same reason as [`terminate_blocked_by_occupancy`] — this is
-/// what the 502 body promises an operator, and a 502 that says a retry is coming
+/// what the 503 body promises an operator, and a 503 that says a retry is coming
 /// is an instruction to wait. Three edges come apart here, and a predicate that
 /// asks "is a phase set?" gets two of them right:
 ///
@@ -2298,9 +2298,17 @@ async fn apply_drain_action(
     }
     let new_phase = phase_after(&transition, current.drain_phase.as_deref());
 
+    // A failed commit carries no `HandlerCommitted`: `db_error` answers a lost
+    // lock race only for a transaction Postgres rolled back, and anything else
+    // is a 500, which already advertises no retry.
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
+    // Every answer from here on carries `HandlerCommitted`, so a failed audit
+    // write advertises no retry (`require_admin_auth`): a repeat acts on the
+    // node as it is then, which another operator may have changed since. A
+    // v1 `:undrain` whose uncordon failed, repeated after a new `:drain`
+    // started, would accept the draining node and cancel that drain.
     let RecoveryHints {
         drain_columns_written,
         reconciler_will_reassert,
@@ -2352,9 +2360,13 @@ async fn apply_drain_action(
     let refreshed = match store.fetch(node_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "Node not found").into_response();
+            return (
+                Extension(HandlerCommitted),
+                api_error(StatusCode::NOT_FOUND, "Node not found"),
+            )
+                .into_response();
         }
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
     // No drainability on the action responses: this is a post-transition echo,
     // not a ranking, and the census probes would be work nobody reads.
@@ -2367,7 +2379,7 @@ async fn apply_drain_action(
         .await
     {
         Ok(map) => map.get(&node_id).copied().unwrap_or_default().occupancy,
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
 
     let success = substrate_outcome.is_ok();
@@ -2387,12 +2399,15 @@ async fn apply_drain_action(
     });
 
     if let Err(substrate_err) = substrate_outcome {
-        // DB transition succeeded; the substrate diverged. Surface a 502
+        // DB transition succeeded; the substrate diverged. Surface a 503
         // with the committed DB state in the body so operators can see the
-        // partial progress and either retry or wait for the drain
-        // reconciler to re-assert cordon.
+        // partial progress and decide from it, or wait for the drain
+        // reconciler to re-assert cordon. Not a 502: an edge proxy in front
+        // of the console may replace a 502 or 504 with its own page, and
+        // this body is what the operator needs.
         return (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Extension(HandlerCommitted),
             Json(serde_json::json!({
                 "error": substrate_err.message,
                 "db_state": admin_node_response(refreshed, Some(occupancy), None),
@@ -2402,7 +2417,11 @@ async fn apply_drain_action(
             .into_response();
     }
 
-    Json(admin_node_response(refreshed, Some(occupancy), None)).into_response()
+    (
+        Extension(HandlerCommitted),
+        Json(admin_node_response(refreshed, Some(occupancy), None)),
+    )
+        .into_response()
 }
 
 struct SubstrateConvergeError {
