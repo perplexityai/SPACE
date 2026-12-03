@@ -15,11 +15,15 @@
 //! wait on that pod; the drive's log line names the sandbox.
 //!
 //! `sandbox.worker.earlier_release_state.count` is how many entries of each
-//! kind of node state that only earlier releases wrote the node holds under the
-//! sandbox cache root, tagged by `kind` (`EarlierReleaseState`), so the code
-//! that tolerates a kind can be removed once no node holds any. Every node
-//! counts the whole cache root at most every five minutes and emits all kinds,
-//! zeros included, when the sweep ends. A kind the sweep could not count gets
+//! kind the node holds, tagged by `kind` (`EarlierReleaseState`). Some kinds
+//! are node state under the sandbox cache root that only earlier releases
+//! wrote, so the code that tolerates a kind can be removed once no node holds
+//! any. The others are entries of the cache and run roots whose name parses as
+//! a sandbox id but is not its canonical spelling, or that are not real
+//! directories, so the code's four readings of "sandbox directory" can become
+//! one once no node holds any. Every node counts the whole cache root and then
+//! the run root at most every five minutes and emits all kinds, zeros
+//! included, when the sweep ends. A kind the sweep could not count gets
 //! no point; `sandbox.worker.earlier_release_state.count_failed`, emitted for
 //! every kind on every sweep, is then 1 for it and otherwise 0. A node shows no
 //! `count` series for a kind over a window longer than its sweep (five minutes
