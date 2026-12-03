@@ -469,6 +469,7 @@ pplx-space-cluster-trigger-queue = [
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",
   "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
 ]
 pplx-space-build-mgr-store = ["pplx-space-build-mgr-server"]
 pplx-space-byok-store = ["pplx-space-api", "pplx-space-credmgr"]
@@ -507,6 +508,7 @@ pplx-space-node-registration-store = [
   "pplx-space-credmgr",
   "pplx-space-direct-coordinator",
   "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
   "pplx-space-substrate-direct",
 ]
 pplx-space-node-mgr-store = ["pplx-space-node-mgr"]
@@ -537,6 +539,7 @@ pplx-space-postgres-pool = [
   "pplx-space-credmgr",
   "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
@@ -591,6 +594,7 @@ pplx-space-sandbox-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
@@ -613,6 +617,7 @@ pplx-space-snapshot-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
 ]

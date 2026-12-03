@@ -6,7 +6,8 @@
 //! ([`wake_trace`], [`retry_deferral`]), the mark a Native data-plane request
 //! puts on its own task ([`native_access`]), the per-client live cap's
 //! reservation handles ([`client_live_cap`]), the `Retry-After` hints substrate
-//! refusals carry ([`retry_after`]), and [`ControllerError`], the error
+//! refusals carry ([`retry_after`]), the class a cluster activation token is
+//! charged as ([`activation_class`]), and [`ControllerError`], the error
 //! substrate callers answer with.
 
 use std::{
@@ -47,6 +48,7 @@ use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
 
 use pplx_space_postgres_pool::{Db, Executor};
 
+pub mod activation_class;
 pub mod client_live_cap;
 pub mod controller_error;
 pub mod metrics;

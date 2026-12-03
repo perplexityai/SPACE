@@ -6,15 +6,15 @@
 use pplx_space_public_api::SandboxLifecycleAction;
 use pplx_space_sandbox_model::SandboxId;
 
-use super::SandboxAction;
+use crate::action::SandboxAction;
 
-#[cfg(test)]
-pub(crate) mod recorded;
+#[cfg(any(test, feature = "test-support"))]
+pub mod recorded;
 
 /// A lifecycle request a user made, named for what they asked. A wake that their command or
 /// access implies counts too, even when it is queued as the system's wake, with no actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserLifecycleRequest {
+pub enum UserLifecycleRequest {
     /// A verb `SandboxController::action` runs, including a wake that the
     /// user's own activity implied. `SandboxAction::ImplicitWake` also names
     /// the wake that reaching the runtime for a data-plane request, ingress
@@ -57,7 +57,7 @@ impl From<SandboxLifecycleAction> for UserLifecycleRequest {
 
 /// What [`admit_user_lifecycle`] decided for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserLifecycleAdmission {
+pub enum UserLifecycleAdmission {
     /// The request proceeds.
     Admitted,
 }
@@ -98,17 +98,17 @@ pub(crate) enum UserLifecycleAdmission {
 ///   suspend completed during the call, or recreate the pod of a non-dormant sandbox that lost
 ///   it; neither is admitted.
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "test-support")),
     expect(
         unused_variables,
         reason = "every request is admitted alike, so nothing reads the sandbox or the request"
     )
 )]
-pub(crate) fn admit_user_lifecycle(
+pub fn admit_user_lifecycle(
     sandbox_id: SandboxId,
     request: UserLifecycleRequest,
 ) -> UserLifecycleAdmission {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     recorded::record(sandbox_id, request);
     UserLifecycleAdmission::Admitted
 }

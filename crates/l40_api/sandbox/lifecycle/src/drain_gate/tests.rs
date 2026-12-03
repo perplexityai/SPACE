@@ -1,215 +1,6 @@
-use super::{
-    NodeDrain, SandboxAction, post_wake_lifecycle_allows_started_update,
-    wake_lifecycle_allows_started_update,
-};
+use super::NodeDrain;
+use crate::action::SandboxAction;
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase};
-use pplx_space_sandbox_model::SandboxLifecycle;
-
-#[test]
-fn placement_affecting_actions_match_design() {
-    for action in [
-        SandboxAction::Start,
-        SandboxAction::Wake,
-        SandboxAction::Resume,
-        SandboxAction::Restore,
-    ] {
-        assert!(
-            action.affects_lifecycle(),
-            "expected {action} to be placement-affecting",
-        );
-    }
-}
-
-#[test]
-fn cleanup_and_snapshot_actions_are_not_blocked() {
-    for action in [
-        SandboxAction::Stop,
-        SandboxAction::Kill,
-        SandboxAction::Pause,
-        SandboxAction::Suspend,
-        SandboxAction::Checkpoint,
-        SandboxAction::EnableSnapshots,
-        SandboxAction::DisableSnapshots,
-    ] {
-        assert!(
-            !action.affects_lifecycle(),
-            "expected {action} to be allowed through during drain",
-        );
-    }
-}
-
-#[test]
-fn lifecycle_action_activation_class_marks_only_resource_adding_actions() {
-    use crate::cluster_admission::ClusterActivationClass;
-
-    assert_eq!(
-        SandboxAction::Start.activation_class(None),
-        Some(ClusterActivationClass::Cold),
-    );
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Created)),
-        Some(ClusterActivationClass::Cold),
-    );
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Stopped)),
-        Some(ClusterActivationClass::Cold),
-    );
-    // `start` on a suspended sandbox is a restore activation (snapshot load).
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Suspended)),
-        Some(ClusterActivationClass::Restore),
-    );
-    // A start that joins an in-flight restore adds no new slot.
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Restoring)),
-        None,
-    );
-    // Retry/no-op start against a running or terminal sandbox must not charge.
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Started)),
-        None,
-    );
-    assert_eq!(
-        SandboxAction::Start.activation_class(Some(SandboxLifecycle::Failed)),
-        None,
-    );
-    assert_eq!(
-        SandboxAction::Restore.activation_class(None),
-        Some(ClusterActivationClass::Restore),
-    );
-    assert_eq!(
-        SandboxAction::Restore.activation_class(Some(SandboxLifecycle::Suspended)),
-        Some(ClusterActivationClass::Restore),
-    );
-    // Redundant resume/restore against an already-active sandbox must not
-    // charge a shared activation token.
-    assert_eq!(
-        SandboxAction::Restore.activation_class(Some(SandboxLifecycle::Started)),
-        None,
-    );
-    assert_eq!(
-        SandboxAction::Restore.activation_class(Some(SandboxLifecycle::Restoring)),
-        None,
-    );
-    assert_eq!(
-        SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Created)),
-        Some(ClusterActivationClass::Cold),
-    );
-    assert_eq!(
-        SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Stopped)),
-        Some(ClusterActivationClass::Cold),
-    );
-    assert_eq!(
-        SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Suspended)),
-        Some(ClusterActivationClass::Restore),
-    );
-    assert_eq!(
-        SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Started)),
-        None,
-    );
-    assert_eq!(
-        SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Paused)),
-        None,
-    );
-    assert!(SandboxAction::Wake.activation_class(None).is_none());
-    assert_eq!(
-        SandboxAction::Resume.activation_class(Some(SandboxLifecycle::Paused)),
-        None,
-    );
-
-    // The implicit access / control-wake charge (`implicit_activation_class`)
-    // is a one-line delegation to `Wake.activation_class`, so cover every
-    // remaining lifecycle here: only the dormant slot-reoccupying states
-    // charge; `paused` (resident, cheap resume) and every live / in-flight /
-    // terminal state is a no-op reconnect.
-    for lifecycle in [
-        SandboxLifecycle::Creating,
-        SandboxLifecycle::Starting,
-        SandboxLifecycle::Restoring,
-        SandboxLifecycle::Pausing,
-        SandboxLifecycle::Paused,
-        SandboxLifecycle::Resuming,
-        SandboxLifecycle::Suspending,
-        SandboxLifecycle::Stopping,
-        SandboxLifecycle::Deleting,
-        SandboxLifecycle::Checkpointing,
-        SandboxLifecycle::Failed,
-    ] {
-        assert_eq!(
-            SandboxAction::Wake.activation_class(Some(lifecycle)),
-            None,
-            "expected implicit wake from {lifecycle} to be a no-op activation class",
-        );
-    }
-}
-
-#[test]
-fn from_str_round_trips_for_known_actions() {
-    for action in [
-        SandboxAction::Start,
-        SandboxAction::Wake,
-        SandboxAction::Resume,
-        SandboxAction::Restore,
-        SandboxAction::Suspend,
-        SandboxAction::Stop,
-        SandboxAction::Kill,
-        SandboxAction::Pause,
-        SandboxAction::Checkpoint,
-        SandboxAction::EnableSnapshots,
-        SandboxAction::DisableSnapshots,
-    ] {
-        let parsed: SandboxAction = action.as_str().parse().expect("known action parses");
-        assert_eq!(parsed, action, "round-trip mismatch for {action}");
-    }
-}
-
-#[test]
-fn from_str_rejects_unknown_action() {
-    let err = "frobnicate".parse::<SandboxAction>().unwrap_err();
-    assert!(err.to_string().contains("frobnicate"));
-}
-
-#[test]
-fn wake_entry_accepts_recoverable_states_and_rejects_teardown_states() {
-    for lifecycle in [
-        SandboxLifecycle::Created,
-        SandboxLifecycle::Creating,
-        SandboxLifecycle::Starting,
-        SandboxLifecycle::Started,
-        SandboxLifecycle::Restoring,
-        SandboxLifecycle::Pausing,
-        SandboxLifecycle::Paused,
-        SandboxLifecycle::Resuming,
-        SandboxLifecycle::Suspending,
-        SandboxLifecycle::Suspended,
-        SandboxLifecycle::Checkpointing,
-    ] {
-        assert!(
-            post_wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should allow post-wake completion"
-        );
-    }
-
-    for lifecycle in [
-        SandboxLifecycle::Stopping,
-        SandboxLifecycle::Stopped,
-        SandboxLifecycle::Deleting,
-        SandboxLifecycle::Quarantined,
-        SandboxLifecycle::Failed,
-    ] {
-        assert!(
-            !post_wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should reject post-wake completion"
-        );
-    }
-
-    for lifecycle in pplx_space_sandbox_store::StoredSandboxLifecycle::tombstones_as_str() {
-        assert!(
-            !wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should reject wake before substrate work"
-        );
-    }
-}
 
 fn state(phase: NodeDrainPhase, mode: NodeDrainMode) -> NodeDrain {
     NodeDrain::V1 { phase, mode }
@@ -331,7 +122,7 @@ fn the_gate_prefers_a_blocking_candidate_then_a_refusing_one() {
 /// meanwhile, since the allow-list's own match names it nowhere.
 #[test]
 fn every_action_is_listed_for_a_sealed_node() {
-    use crate::controllers::substrate::ExecutionActivityKind;
+    use pplx_space_substrate::ExecutionActivityKind;
     let expected = |action: SandboxAction| match action {
         SandboxAction::Suspend
         | SandboxAction::Stop
@@ -383,11 +174,11 @@ fn every_action_is_listed_for_a_sealed_node() {
 /// whatever the drain state, without saying the drain will make it durable.
 #[test]
 fn a_v2_refusal_is_a_retryable_503() {
-    use crate::controllers::ControllerRetryAfterCause::{
-        NodeDrain as ForNow, NodeDrainUntilUndrained,
-    };
     use axum::response::IntoResponse as _;
     use pplx_space_node_drain::V2DrainPhase;
+    use pplx_space_substrate::ControllerRetryAfterCause::{
+        NodeDrain as ForNow, NodeDrainUntilUndrained,
+    };
     let v2 = |phase| NodeDrain::V2 { phase };
     let undrain_text = "it would leave the sandbox stopped, which a v2 drain doesn't move: \
                         retry once the node is undrained, or delete the sandbox";

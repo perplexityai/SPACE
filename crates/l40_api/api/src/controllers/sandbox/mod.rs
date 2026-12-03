@@ -86,13 +86,6 @@ impl From<pplx_space_sandbox_teardown::direct::observed_reads::ObservedStateRow>
     }
 }
 
-/// Budget for blocking create/restore/wake/access waits. Sized below the
-/// per-request node-RPC channel timeout (see
-/// [`super::substrate::NODE_RPC_BLOCKING_BUDGET`]) so SPACE returns a
-/// structured, retryable response — with the sandbox id — before tonic severs
-/// the channel with a bare `Cancelled` (the opaque 408 cliff).
-const DEFAULT_BLOCKING_WAIT_TIMEOUT: Duration = super::substrate::NODE_RPC_BLOCKING_BUDGET;
-
 /// How long after a lifecycle flip a `started` sandbox is still treated as
 /// plausibly waking by [`SandboxWakeSignal::is_plausibly_waking`].
 ///
@@ -841,6 +834,7 @@ use responses::*;
 
 pub(crate) use org::sandbox_matches_federated_owner;
 pub use org::{SandboxAccessScope, SandboxPageCursor};
+use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
 pub(crate) use queries::org_byok_enabled;
 #[cfg(all(test, feature = "kubernetes"))]

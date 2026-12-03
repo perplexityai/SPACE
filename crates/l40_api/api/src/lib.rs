@@ -43,7 +43,12 @@ pub mod public_sandbox_operations;
 mod public_sandbox_projection;
 pub mod public_sessions;
 pub mod public_template_operations;
-pub mod reconcile_queue;
+pub mod reconcile_queue {
+    pub use pplx_space_sandbox_lifecycle::reconcile_queue::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
 mod run;

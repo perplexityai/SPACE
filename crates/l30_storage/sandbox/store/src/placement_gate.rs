@@ -1,6 +1,7 @@
-//! The read behind the api's drain gate on placement-affecting calls:
-//! whether a sandbox is portable for a restore elsewhere, and the drain
-//! columns of its primary node, `COALESCE(target_node_id, active_node_id)`.
+//! The read behind the drain gate (`pplx-space-sandbox-lifecycle`'s
+//! `drain_gate`) on placement-affecting calls: whether a sandbox is portable
+//! for a restore elsewhere, and the drain columns of its primary node,
+//! `COALESCE(target_node_id, active_node_id)`.
 //!
 //! A plain read: it takes no lock and runs on the executor its caller passes.
 //! The caller decides what the columns mean for the request, including the

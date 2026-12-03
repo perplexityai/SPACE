@@ -19,7 +19,7 @@ pub(super) fn record(sandbox_id: SandboxId, request: UserLifecycleRequest) {
 }
 
 /// The requests admitted for `sandbox_id` so far, in order.
-pub(crate) fn admitted(sandbox_id: SandboxId) -> Vec<UserLifecycleRequest> {
+pub fn admitted(sandbox_id: SandboxId) -> Vec<UserLifecycleRequest> {
     ADMITTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

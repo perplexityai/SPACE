@@ -21,7 +21,7 @@ use std::time::Duration;
 use pplx_space_env_vars::{env_flag_var, parse_positive_f64_env, valid_positive_f64};
 use pplx_space_feature_flags::{Attributes, FeatureFlagClient, SPACE_CLUSTER_RATE_LIMITER_FLAG};
 use pplx_space_sandbox_metrics::admission::{
-    AdmissionDecision, AdmissionOperationClass, AdmissionRejectReason, ClusterUnscheduledPodBacklog,
+    AdmissionDecision, AdmissionRejectReason, ClusterUnscheduledPodBacklog,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -190,20 +190,7 @@ fn parse_optional_duration_secs(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClusterActivationClass {
-    Cold,
-    Restore,
-}
-
-impl ClusterActivationClass {
-    const fn metric_class(self) -> AdmissionOperationClass {
-        match self {
-            Self::Cold => AdmissionOperationClass::ColdActivation,
-            Self::Restore => AdmissionOperationClass::RestoreActivation,
-        }
-    }
-}
+pub use pplx_space_substrate::activation_class::ClusterActivationClass;
 
 /// Admission rejects only when the cluster is out of activation capacity. Every
 /// other failure mode (Redis error, capacity-probe error, missing store) fails

@@ -1,6 +1,6 @@
 use super::*;
-use crate::controllers::ControllerRetryAfterCause;
-use crate::controllers::substrate::ActivationRejectionKind;
+use pplx_space_substrate::ActivationRejectionKind;
+use pplx_space_substrate::ControllerRetryAfterCause;
 
 type ReconnectTagTuple = (
     &'static str,
@@ -226,11 +226,10 @@ fn a_live_cap_refusal_is_its_own_error_kind_apart_from_cluster_admission() {
     );
     assert!(refused.is_live_cap_refusal());
     assert!(!refused.is_cluster_admission_rejection());
-    let saturated = crate::controllers::substrate::ActivationRejectionKind::EmptyCluster
-        .controller_error(
-            "no eligible node".into(),
-            Some(std::time::Duration::from_secs(5)),
-        );
+    let saturated = pplx_space_substrate::ActivationRejectionKind::EmptyCluster.controller_error(
+        "no eligible node".into(),
+        Some(std::time::Duration::from_secs(5)),
+    );
     assert!(saturated.is_cluster_admission_rejection());
     assert!(!saturated.is_live_cap_refusal());
 }
@@ -242,7 +241,7 @@ fn a_substrate_live_cap_refusal_converts_to_the_live_cap_error_kind() {
     let refused = SubstrateError::AdmissionRejected {
         message: "client at its live sandbox cap".to_string(),
         retry_after: Some(std::time::Duration::from_secs(5)),
-        kind: crate::controllers::substrate::ActivationRejectionKind::LiveCap,
+        kind: pplx_space_substrate::ActivationRejectionKind::LiveCap,
         live_cap: true,
     };
     let converted = ControllerError::from(refused);
@@ -253,7 +252,7 @@ fn a_substrate_live_cap_refusal_converts_to_the_live_cap_error_kind() {
 
 mod activation_timeout_tests {
     use super::*;
-    use crate::models::SandboxActivationRequest;
+    use crate::reconnect::SandboxActivationRequest;
 
     #[test]
     fn caller_ready_timeout_is_clamped_to_alb_budget() {
@@ -282,7 +281,7 @@ mod activation_timeout_tests {
         let options = resolve_activation_options(None, true).unwrap();
         assert_eq!(
             DEFAULT_BLOCKING_WAIT_TIMEOUT,
-            crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET
+            pplx_space_substrate::NODE_RPC_BLOCKING_BUDGET
         );
         assert_eq!(options.ready_timeout, DEFAULT_BLOCKING_WAIT_TIMEOUT);
     }

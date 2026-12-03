@@ -5020,6 +5020,7 @@ dependencies = [
  "pplx-space-sandbox-admission",
  "pplx-space-sandbox-admission-store",
  "pplx-space-sandbox-grpc",
+ "pplx-space-sandbox-lifecycle",
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-pod",
@@ -8639,6 +8640,33 @@ dependencies = [
  "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
  "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-sandbox-lifecycle"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-cluster-trigger-queue",
+ "pplx-space-events",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-drain",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-store",
+ "pplx-space-state-reconciliation",
+ "pplx-space-substrate",
+ "serde",
+ "thiserror 2.0.20",
  "tracing",
 ]
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::controllers::substrate::ActivationRejectionKind;
+use pplx_space_substrate::ActivationRejectionKind;
 
 #[test]
 fn only_a_request_shape_is_not_defaulted() {
