@@ -40,6 +40,7 @@ pplx-space-accounts = { workspace = true, features = ["sqlx"] }
 pplx-space-firewall-rules-model = { workspace = true }
 pplx-space-firewall-rules-protocol = { workspace = true }
 pplx-space-node-model = { workspace = true }
+pplx-space-node-registration-store = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-rollout-queue = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
