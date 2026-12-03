@@ -62,7 +62,11 @@ is a store.
   `node/test/fixtures`), Kubernetes worker nodes registered through the
   node-registration store's writer; `pplx-space-snapshot-test-fixtures`
   (path `snapshot/test/fixtures`), raw snapshot-catalog writes for states no
-  snapshot-store verb can produce from a test, one module per reason.
+  snapshot-store verb can produce from a test, one module per reason;
+  `pplx-space-public-operation-test-fixtures` (path
+  `public/operation/test/fixtures`), raw `public_operations` and
+  `public_idempotency_records` writes for time passing and another
+  release's statements.
 - Does not belong: a fixture only the owning crate's tests use (those
   tests); test doubles and fixtures that are not one area's rows or objects
   (`test_support`, as `pplx-space-db-test-fixtures` holds the database setup

@@ -10,6 +10,7 @@ use super::*;
 use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 
+use pplx_space_public_operation_test_fixtures::{DbTime, aged, other_release};
 use pplx_space_test_env::TestResult;
 
 #[tokio::test]
@@ -218,14 +219,7 @@ async fn create_operation_reuses_key_after_idempotency_retention_expires() -> Te
         .create_operation(input.clone())
         .await?
         .expect_created();
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records
-         SET expires_at = NOW() - INTERVAL '1 second'
-         WHERE operation_id = $1"
-    ))
-    .bind(first_operation_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_idempotency_record_expired(&db.pool, first_operation_id).await?;
 
     let second_operation_id = store.create_operation(input).await?.expect_created();
     assert_ne!(second_operation_id, first_operation_id);
@@ -891,13 +885,11 @@ async fn admission_claims_a_new_operation_only_on_an_otherwise_idle_sandbox(
                     );
                 }
                 if matches!(ahead, SandboxAhead::StaleClaim) {
-                    sqlx::query(sql!(
-                        "UPDATE public_operations
-                         SET claimed_at = NOW() - INTERVAL '10 minutes'
-                         WHERE operation_id = $1"
-                    ))
-                    .bind(earlier.as_uuid())
-                    .execute(&db.pool)
+                    aged::operation_claimed(
+                        &db.pool,
+                        earlier,
+                        DbTime::Ago(Duration::from_secs(10 * 60)),
+                    )
                     .await?;
                 }
             }
@@ -1201,14 +1193,7 @@ async fn admission_holds_an_organization_to_its_inline_limit() -> TestResult {
     assert_eq!(claim_wakes(&store).await?.operations.len(), 1);
     claimed(admit(org_id, OperationKind::DeleteSandbox).await?);
     let (_, stale) = claimed(admit(org_id, wake).await?);
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '10 minutes'
-         WHERE operation_id = $1"
-    ))
-    .bind(stale.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_claimed(&db.pool, stale, DbTime::Ago(Duration::from_secs(10 * 60))).await?;
     let (finished_token, finished) = claimed(admit(org_id, wake).await?);
     assert!(
         store
@@ -2033,21 +2018,10 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
     )
     .await?;
     // Backdated: only time passing brings an operation's retention to its end.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET gc_after = NOW() - INTERVAL '1 second'
-         WHERE operation_id IN ($1, $2, $3)"
-    ))
-    .bind(terminal_operation.as_uuid())
-    .bind(queued_operation.as_uuid())
-    .bind(idempotent_operation.as_uuid())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records SET expires_at = NOW() - INTERVAL '1 second'"
-    ))
-    .execute(&db.pool)
-    .await?;
+    for operation_id in [terminal_operation, queued_operation, idempotent_operation] {
+        aged::operation_retention_ended(&db.pool, operation_id).await?;
+    }
+    aged::every_idempotency_record_expired(&db.pool).await?;
 
     let report = store
         .gc_expired(PublicOperationGcRequest {
@@ -2135,14 +2109,7 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
     )
     .await?;
     // Backdated: only time passing brings an operation's retention to its end.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET gc_after = NOW() - INTERVAL '1 second'
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_retention_ended(&db.pool, operation_id).await?;
 
     let report = store
         .gc_expired(PublicOperationGcRequest {
@@ -2539,13 +2506,11 @@ async fn renewing_a_claim_prevents_stale_dispatcher_takeover() -> TestResult {
         panic!("operation should be claimed");
     };
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-             SET claimed_at = NOW() - INTERVAL '2 minutes'
-             WHERE operation_id = $1"
-    ))
-    .bind(operation.id.as_uuid())
-    .execute(&db.pool)
+    aged::operation_claimed(
+        &db.pool,
+        operation.id,
+        DbTime::Ago(Duration::from_secs(2 * 60)),
+    )
     .await?;
 
     assert!(
@@ -2777,19 +2742,6 @@ async fn bind_file_key(
     .await?)
 }
 
-async fn expire_keys(pool: &PgPool, org_id: OrgId, keys: &[&str]) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records
-         SET expires_at = NOW() - INTERVAL '1 second'
-         WHERE org_id = $1 AND idempotency_key = ANY($2)"
-    ))
-    .bind(org_id)
-    .bind(keys)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// An expired binding takes the next request's fingerprint, and from then on
 /// refuses the first one.
 #[tokio::test]
@@ -2802,7 +2754,7 @@ async fn an_expired_key_binding_takes_the_next_request() -> TestResult {
     assert!(bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'a').await?);
     assert!(bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'a').await?);
     assert!(!bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'b').await?);
-    expire_keys(&db.pool, org_id, &["key"]).await?;
+    aged::idempotency_record_expired(&db.pool, org_id, "key").await?;
     assert!(bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'b').await?);
     assert!(!bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'a').await?);
     Ok(())
@@ -2857,13 +2809,7 @@ async fn a_response_reservation_answers_replays_without_repeating_work() -> Test
         panic!("a released key is reserved again");
     };
 
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records SET created_at = NOW() - INTERVAL '601 seconds'
-         WHERE org_id = $1"
-    ))
-    .bind(org_id)
-    .execute(&db.pool)
-    .await?;
+    aged::org_idempotency_records_created_601_seconds_ago(&db.pool, org_id).await?;
     let ResponseReservation::OutcomeUnknown { reserved_at, .. } = reserve(&same).await? else {
         panic!("a pending reservation past its lifetime has an unknown outcome");
     };
@@ -2888,7 +2834,7 @@ async fn a_response_reservation_answers_replays_without_repeating_work() -> Test
     // A reservation whose work may have happened keeps the key for good,
     // and its replays report the outcome unknown at once, with what it noted.
     // Its retention ends, and the next reservation clears the record.
-    expire_keys(&db.pool, org_id, &[key.as_str()]).await?;
+    aged::idempotency_record_expired(&db.pool, org_id, key.as_str()).await?;
     let ResponseReservation::Reserved(third) = reserve(&same).await? else {
         panic!("an unused key is reserved");
     };
@@ -2930,7 +2876,7 @@ where
 {
     let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
     assert!(bind_file_key(&db.pool, org_id, FILE_WRITE, "key", 'a').await?);
-    expire_keys(&db.pool, org_id, &["key"]).await?;
+    aged::idempotency_record_expired(&db.pool, org_id, "key").await?;
 
     let mut renewal = db.pool.begin().await?;
     renew(&mut renewal, org_id).await?;
@@ -2973,19 +2919,9 @@ async fn a_renewed_key_binding_survives_a_sweep_that_deletes_by_id() -> TestResu
     let pool = db.pool.clone();
     let sweep = async move {
         // The retention DELETE as such a controller runs it.
-        sqlx::query(sql!(
-            "DELETE FROM public_idempotency_records
-             WHERE id IN (
-                 SELECT id
-                 FROM public_idempotency_records
-                 WHERE expires_at <= NOW()
-                 ORDER BY expires_at ASC, id ASC
-                 LIMIT 100
-             )"
-        ))
-        .execute(&pool)
-        .await
-        .map(drop)
+        other_release::retention_delete_without_recheck(&pool)
+            .await
+            .map_err(sqlx::Error::from)
     };
     let survived = renewal_survives_a_waiting_sweep(
         &db,

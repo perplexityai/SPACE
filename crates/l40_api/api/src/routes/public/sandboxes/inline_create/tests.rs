@@ -18,7 +18,7 @@ mod postgres {
 
     use pplx_space_db_test_fixtures::TestDbResult;
     use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
-    use pplx_space_sql_locator::sql;
+    use pplx_space_public_operation_test_fixtures::{DbTime, aged};
     use tokio::sync::Notify;
 
     use pplx_space_service_lifecycle::DrainSignal;
@@ -274,13 +274,11 @@ mod postgres {
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET claimed_at = NOW() - INTERVAL '10 minutes'
-             WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .execute(&fixture.db.pool)
+        aged::operation_claimed(
+            &fixture.db.pool,
+            operation_id,
+            DbTime::Ago(Duration::from_secs(10 * 60)),
+        )
         .await?;
         Ok(())
     }
@@ -573,12 +571,7 @@ mod postgres {
         // Not before its retry time; then the dispatcher takes it, with the
         // same payload and claim.
         assert!(dispatcher_claim(&fixture).await?.operations.is_empty());
-        sqlx::query(sql!(
-            "UPDATE public_operations SET next_attempt_at = NOW() WHERE operation_id = $1"
-        ))
-        .bind(response.operation_id.as_uuid())
-        .execute(&fixture.db.pool)
-        .await?;
+        aged::operation_due(&fixture.db.pool, response.operation_id).await?;
         let claim = dispatcher_claim(&fixture).await?;
         assert_eq!(claim.operations.len(), 1);
         assert_eq!(claim.operations[0].id, response.operation_id);

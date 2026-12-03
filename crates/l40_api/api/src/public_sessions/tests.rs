@@ -4,6 +4,7 @@ use pplx_space_data_plane_session_store::direct::SessionRoute;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_public_api::PublicOperationEventType;
+use pplx_space_public_operation_test_fixtures::aged;
 use pplx_space_sql_locator::sql;
 
 use super::*;
@@ -276,15 +277,7 @@ async fn create_session_reuses_key_after_idempotency_retention_expires() -> Test
     };
 
     let first = create_unrefused(&store, input.clone()).await?;
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records
-         SET expires_at = NOW() - INTERVAL '1 second'
-         WHERE org_id = $1 AND idempotency_key = $2"
-    ))
-    .bind(org_id)
-    .bind(key.as_str())
-    .execute(&db.pool)
-    .await?;
+    aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
 
     let second = create_unrefused(&store, input).await?;
     assert_ne!(second.id, first.id);
@@ -454,15 +447,7 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
 
     // Past retention the key starts a new session in the same six, and its
     // record replaces the expired one rather than colliding with it.
-    sqlx::query(sql!(
-        "UPDATE public_idempotency_records
-         SET expires_at = NOW() - INTERVAL '1 second'
-         WHERE org_id = $1 AND idempotency_key = $2"
-    ))
-    .bind(org_id)
-    .bind(key.as_str())
-    .execute(&db.pool)
-    .await?;
+    aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
     let (renewed, statements) = create_statements(&store, input).await?;
     assert_ne!(renewed.id, first.id);
     assert_eq!(statements.len(), 6, "{statements:#?}");

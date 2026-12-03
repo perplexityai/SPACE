@@ -14,6 +14,7 @@ use pplx_space_public_api::{
     OperationId, OperationTargetType, PublicOperationEventType, PublicSandboxId, SandboxResources,
 };
 use pplx_space_public_operation_store::operations::PublicOperationRow;
+use pplx_space_public_operation_test_fixtures::{DbTime, aged};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateId, TemplateName, TemplateReference, TemplateTag};
@@ -327,14 +328,7 @@ async fn delete_execution_renews_claim_while_a_phase_is_blocked() -> TestResult 
     });
     started.notified().await;
     let mut tx = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-            SET claimed_at = NOW() - INTERVAL '2 seconds'
-          WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
+    aged::operation_claimed(&mut *tx, operation_id, DbTime::Ago(Duration::from_secs(2))).await?;
     // Read the backdated claim before committing it, so a renewal can't
     // replace it first; a renewal stamps a claim more than the one-second
     // staleness window after it.
@@ -1284,15 +1278,7 @@ async fn claim_records_how_long_the_operation_waited_in_the_queue() -> TestResul
         "sbx_queue_wait",
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET requested_at = NOW() - INTERVAL '30 seconds',
-             next_attempt_at = NOW() - INTERVAL '30 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_requested_and_due_30_seconds_ago(&db.pool, operation_id).await?;
 
     let values = pplx_space_metrics_emit::test_capture::capture_values_guard();
     tick(&single_claim_config(), &store, &AlwaysSuccessExecutor).await?;
@@ -1311,18 +1297,7 @@ async fn claim_records_how_long_the_operation_waited_in_the_queue() -> TestResul
 }
 
 async fn backdate_operations(pool: &PgPool, operation_ids: &[OperationId]) -> TestResult {
-    let operation_ids = operation_ids
-        .iter()
-        .map(|operation_id| operation_id.as_uuid())
-        .collect::<Vec<_>>();
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET created_at = NOW() - INTERVAL '1801 seconds'
-         WHERE operation_id = ANY($1)"
-    ))
-    .bind(&operation_ids)
-    .execute(pool)
-    .await?;
+    aged::operations_created_1801_seconds_ago(pool, operation_ids).await?;
     Ok(())
 }
 

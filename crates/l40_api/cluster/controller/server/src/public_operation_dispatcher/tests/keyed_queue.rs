@@ -140,14 +140,7 @@ async fn operation_events(
 /// Make `operation_id` due now, as if its backoff had run out: only time
 /// passing does that.
 async fn make_due(pool: &PgPool, operation_id: OperationId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET next_attempt_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(pool)
-    .await?;
+    aged::operation_due(pool, operation_id).await?;
     Ok(())
 }
 
@@ -410,14 +403,35 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
     for sandbox in 0..4 {
         let key = format!("{SLOW_PREFIX}{sandbox}");
         let wake = create_op(&store, org_id, OperationKind::WakeSandbox, &key).await?;
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET next_attempt_at = NOW() + INTERVAL '100 milliseconds'
-             WHERE operation_id = $1"
-        ))
-        .bind(wake.as_uuid())
-        .execute(&db.pool)
+        // Claimed, then handed back for 100 ms with the dispatcher's
+        // busy-sandbox hand-back (no attempt charged, its first start
+        // undone): it ends queued, with no claim token, no attempts and no
+        // start, so the claim treats it as never started. Unlike a fresh
+        // wake it keeps claim generation 1 and its claim stamp, and it has
+        // none of the claim and hand-back events production appends; this
+        // test reads none of them.
+        let token = format!("handed-back-{wake}");
+        pplx_space_public_operation_store::operations::claim_created(
+            &mut *db.pool.acquire().await?,
+            wake,
+            &token,
+        )
         .await?;
+        if !pplx_space_public_operation_store::operations::requeue_claimed(
+            &db.pool,
+            wake,
+            &token,
+            pplx_space_public_operation_store::operations::Requeue {
+                progress_message: "waiting for an earlier operation on the same sandbox",
+                retry_after_secs: 0.1,
+                count_attempt: false,
+                undo_first_start: true,
+            },
+        )
+        .await?
+        {
+            return Err("the wake's claim was lost".into());
+        }
         bypassed.push(wake);
         bypassed.push(create_op(&store, org_id, OperationKind::DeleteSandbox, &key).await?);
     }
@@ -645,14 +659,7 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     let later = create_op(&store, org_id, OperationKind::DeleteSandbox, "sbx_stale").await?;
 
     // The replica running `first` stops renewing.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '120 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(first.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_claimed(&db.pool, first, DbTime::Ago(Duration::from_secs(120))).await?;
 
     let recovered = claim_all(&store).await?;
     assert_eq!(claimed_ids(&recovered), vec![first]);
@@ -701,14 +708,7 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     )
     .await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![delete]);
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '120 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(delete.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_claimed(&db.pool, delete, DbTime::Ago(Duration::from_secs(120))).await?;
     make_due(&db.pool, wake).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![delete]);
     Ok(())
@@ -890,13 +890,8 @@ async fn busy_key_hand_back_delay(
             return Err("the running delete's claim was lost".into());
         }
     } else {
-        sqlx::query(sql!(
-            "UPDATE public_operations SET claimed_at = NOW() - INTERVAL '1 hour'
-             WHERE operation_id = $1"
-        ))
-        .bind(running.as_uuid())
-        .execute(&db.pool)
-        .await?;
+        aged::operation_claimed(&db.pool, running, DbTime::Ago(Duration::from_secs(60 * 60)))
+            .await?;
     }
     let delay_secs: f64 = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
