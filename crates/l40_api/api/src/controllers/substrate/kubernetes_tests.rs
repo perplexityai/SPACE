@@ -1,12 +1,14 @@
 //! Tests of the Kubernetes adapter that reach code only this crate has, kept
-//! beside the `Substrate` wrapper so the adapter can move into its own crate
-//! without them. Each group names what keeps its tests here:
+//! beside the re-export of the `Substrate` wrapper so the adapter and the
+//! wrapper can live in their own crates without them. Each group names what
+//! keeps its tests here:
 //!
 //! - `cluster_admission`: the Redis-backed `ClusterSandboxAdmission` or
 //!   `ClientLiveCap`.
 //! - `sandbox_controller`: `SandboxController` or its helpers.
 //! - `direct_substrate`: `DirectSubstrate`.
-//! - `dispatch`: the `Substrate` wrapper's dispatch to the adapter.
+//! - `dispatch`: the `Substrate` wrapper's dispatch to the adapter; nothing
+//!   keeps it here now that the wrapper is in `pplx-space-sandbox-lifecycle`.
 //! - `controller_fixtures`: the fixtures `controllers::test_fixtures` seeds.
 //!
 //! They build the adapter with `kubernetes::test_fixtures`.

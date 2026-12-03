@@ -25,9 +25,9 @@ itself, under `crates/l40_api/substrate/direct/src/`, use the fixtures in
 `adapter_characterization_tests/` does; they run with
 `cargo test -p pplx-space-substrate-kubernetes`. Kubernetes tests that reach
 code only `pplx-space-api` has (cluster admission, `SandboxController`,
-Direct, the `Substrate` wrapper) sit in api's
-`controllers/substrate/kubernetes_tests/` beside the wrapper, and compile only
-with api's `kubernetes` feature: CI's `--workspace --all-features` run
+Direct) sit in api's `controllers/substrate/kubernetes_tests/`, beside the
+re-export of the `Substrate` wrapper, and compile only with api's
+`kubernetes` feature: CI's `--workspace --all-features` run
 includes them, but `cargo test -p pplx-space-api` silently skips them.
 
 api's dev-dependency on the adapter means every api test build compiles the

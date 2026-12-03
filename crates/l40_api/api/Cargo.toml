@@ -29,6 +29,7 @@ kubernetes = [
     "dep:kube",
     "dep:k8s-openapi",
     "dep:pplx-space-sandbox-pod",
+    "pplx-space-sandbox-lifecycle/kubernetes",
     "pplx-space-rpc-auth/k8s",
     "pplx-space-substrate/kubernetes",
     "pplx-space-substrate-placement/kubernetes",

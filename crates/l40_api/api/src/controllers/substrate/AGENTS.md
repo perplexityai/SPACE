@@ -1,5 +1,10 @@
 # Substrate Controller
 
+The `Substrate` wrapper over the two adapters lives in
+`pplx-space-sandbox-lifecycle`
+(`crates/l40_api/sandbox/lifecycle/src/substrate.rs`); this crate's
+`controllers/substrate.rs` re-exports it, so callers keep their paths.
+
 ## Kubernetes API Access
 
 Do not issue direct, naked Kubernetes API LIST calls from request paths or
@@ -76,8 +81,8 @@ For new work:
   `Unsupported` trait defaults (`list_pool_configs`, `upsert_pool_config`,
   `disable_pool_config`, `select_ready_worker_node_api_target`) are debt,
   not precedent.
-- `Substrate`'s variants (`Inner` in `controllers/substrate.rs`) stay
-  private; shared code builds one with `Substrate::from_direct` or
+- `Substrate`'s variants (`Inner` in the wrapper) stay private; shared
+  code builds one with `Substrate::from_direct` or
   `Substrate::from_kubernetes`.
   For a static fact about the substrate, add a `SubstrateCapabilities` field
   with a doc comment, set it in `::DIRECT` and `::KUBERNETES`, and read it
@@ -88,11 +93,11 @@ For new work:
   `as_kubernetes()` only to bind and use the payload. A presence test on it,
   or comparing `capabilities()` with either const, asks which substrate is
   running: add a capability. archcheck's `pattern_ratchet.kubernetes_access`
-  counts `as_kubernetes(` calls in production code outside this module, and
-  a new caller fails it: the baseline only shrinks. It cannot tell a presence
-  test from a use; review catches that. `pattern_ratchet.capability_identity`
-  flags either const named in production code outside the two
-  `capabilities()` implementations.
+  counts `as_kubernetes(` calls in production code outside the wrapper's
+  module, and a new caller fails it: the baseline only shrinks. It cannot
+  tell a presence test from a use; review catches that.
+  `pattern_ratchet.capability_identity` flags either const named in
+  production code outside the two `capabilities()` implementations.
 - `managed_by()` names the running substrate for SQL row scope and wire
   labels; never parse it to decide behavior beyond the one existing parse,
   `failed_active_execution_scope` (`transient_lifecycle_sweeper/store.rs`).
