@@ -292,8 +292,8 @@ pub(crate) mod service_tests {
     use pplx_space_node_model::NodeManagedBy;
     use pplx_space_sandbox_model::{
         ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId,
-        SandboxQuarantineHistoryAction, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
-        SandboxQuarantineSource, SandboxRouteIdentity, SpaceApiRouteIdentity,
+        SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
+        SandboxRouteIdentity, SpaceApiRouteIdentity,
     };
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
@@ -6163,21 +6163,9 @@ pub(crate) mod service_tests {
             Some("orphaned_sandbox_row_missing".to_string())
         );
         let episode = crate::db::test_fixtures::quarantine_audit(&conn, sandbox_id).unwrap();
-        let entered = episode
-            .history
-            .first()
-            .expect("the episode records its entry");
         assert_eq!(
             episode.next_action,
             SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
-        );
-        assert_eq!(
-            entered.action,
-            SandboxQuarantineHistoryAction::EnteredQuarantine.as_str()
-        );
-        assert_eq!(
-            entered.reason_code.as_deref(),
-            Some(SandboxQuarantineReasonCode::OrphanedSandboxRowMissing.as_str())
         );
     }
 

@@ -26,6 +26,8 @@ fn retention_is_bounded_and_preserves_recent_malformed_and_active_evidence() {
         &conn,
         pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
     );
+    // The entry row the releases that wrote the table added for `active`.
+    crate::db::test_fixtures::other_release::quarantine_history_entry(&conn, &active.to_string());
     history(&conn, "active-old-episode", &active.to_string(), "1");
     let mut cursor = QuarantineHistoryPruner::default();
     let first = cursor.next_batch(&conn, now).unwrap();

@@ -276,33 +276,6 @@ pub(super) struct QuarantineEpisode<'a> {
     pub(super) timestamp: &'a str,
 }
 
-fn insert_quarantine_history(
-    conn: &Connection,
-    episode: &QuarantineEpisode<'_>,
-    quarantine_id: &str,
-    action: SandboxQuarantineHistoryAction,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '{}')",
-        params![
-            uuid::Uuid::now_v7().to_string(),
-            quarantine_id,
-            episode.sandbox_id,
-            episode.timestamp,
-            episode.source.as_str(),
-            action.as_str(),
-            episode.reason_code.as_str(),
-            episode.reason_message,
-            episode.next_action.as_str()
-        ],
-    )?;
-    Ok(())
-}
-
 /// Cleanup can discard resident memory while retaining newer filesystem data.
 /// The orphan reason alone allows recovery from older snapshots, so these
 /// episodes need an explicit owner outside automatic legacy recovery. Older
@@ -451,12 +424,7 @@ pub(super) fn insert_new_quarantine_episode(
             episode.next_action.as_str()
         ],
     )?;
-    insert_quarantine_history(
-        conn,
-        episode,
-        &quarantine_id,
-        SandboxQuarantineHistoryAction::EnteredQuarantine,
-    )
+    Ok(())
 }
 
 pub fn insert_quarantined_sandbox_in_transaction(
@@ -573,13 +541,6 @@ impl PauseFailedRecoveryTarget {
             Self::Paused => SandboxState::Paused,
         }
     }
-
-    pub(super) const fn history_action(self) -> SandboxQuarantineHistoryAction {
-        match self {
-            Self::Started => SandboxQuarantineHistoryAction::RecoveredToStarted,
-            Self::Paused => SandboxQuarantineHistoryAction::RecoveredToPaused,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -588,11 +549,6 @@ pub enum PauseFailedRecoveryError {
     Database(#[from] Error),
     #[error("pause-failed sandbox state CAS affected {changed} rows for {sandbox_id}")]
     SandboxStateInvariant {
-        sandbox_id: SandboxId,
-        changed: usize,
-    },
-    #[error("pause-failed recovery history CAS affected {changed} rows for {sandbox_id}")]
-    HistoryInvariant {
         sandbox_id: SandboxId,
         changed: usize,
     },
@@ -661,35 +617,6 @@ pub fn recover_pause_failed_quarantine(
         return Err(PauseFailedRecoveryError::SandboxStateInvariant {
             sandbox_id: *id,
             changed,
-        });
-    }
-    let recorded = tx.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         SELECT ?1, quarantine_id, sandbox_id, ?2, source, ?3,
-                reason_code, 'runtime state became definitive after pause failure',
-                NULL, evidence_json
-           FROM sandbox_quarantine_state
-          WHERE sandbox_id = ?4
-            AND quarantine_id = ?5
-            AND source = ?6
-            AND reason_code = ?7",
-        params![
-            uuid::Uuid::now_v7().to_string(),
-            now()?,
-            target.history_action().as_str(),
-            &sandbox_id,
-            &quarantine_id,
-            source,
-            reason
-        ],
-    )?;
-    if recorded != 1 {
-        return Err(PauseFailedRecoveryError::HistoryInvariant {
-            sandbox_id: *id,
-            changed: recorded,
         });
     }
     let cleared = tx.execute(

@@ -4094,7 +4094,7 @@ fn update_auto_lifecycle_resets_runtime_state_and_next_event() {
 }
 
 #[test]
-fn mark_quarantined_persists_current_state_and_history() {
+fn mark_quarantined_persists_current_state() {
     let conn = test_conn();
     insert_test_sandbox(
         &conn,
@@ -4144,38 +4144,6 @@ fn mark_quarantined_persists_current_state_and_history() {
     assert_eq!(current.4, "firecracker launch and cleanup failed");
     assert_eq!(
         current.5,
-        SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
-    );
-
-    let history: (String, String, String, String, String) = conn
-        .query_row(
-            "SELECT quarantine_id, source, action, reason_code, next_action
-             FROM sandbox_quarantine_history
-             WHERE sandbox_id = ?1",
-            params!["sandbox-1"],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(history.0, current.0);
-    assert_eq!(history.1, SandboxQuarantineSource::SbxManager.as_str());
-    assert_eq!(
-        history.2,
-        SandboxQuarantineHistoryAction::EnteredQuarantine.as_str()
-    );
-    assert_eq!(
-        history.3,
-        SandboxQuarantineReasonCode::ColdActivationFirecrackerLaunchFailed.as_str()
-    );
-    assert_eq!(
-        history.4,
         SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
     );
 }
@@ -7284,43 +7252,21 @@ fn pause_failed_quarantine_recovers_to_definitive_runtime_state() {
         let sandbox_id = pause_failed_test_row(&conn);
         let id = sandbox_id.to_string();
         assert!(recover_pause_failed_quarantine(&conn, &sandbox_id, target).unwrap());
-        let recovered: (String, Option<String>, Option<String>, Option<String>, bool) = conn
+        let recovered: (String, Option<String>, bool) = conn
             .query_row(
                 "SELECT CASE WHEN s.cleanup_state IS NULL THEN s.state ELSE 'cleanup_' || s.cleanup_state END,
                         s.failure_reason,
-                        history.action,
-                        history.next_action,
                         NOT EXISTS (
                             SELECT 1 FROM sandbox_quarantine_state
                              WHERE sandbox_id = s.id
                         )
                    FROM sandboxes s
-                   LEFT JOIN sandbox_quarantine_history history
-                     ON history.sandbox_id = s.id
-                    AND history.action IN ('recovered_to_started', 'recovered_to_paused')
                   WHERE s.id = ?1",
                 params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(
-            recovered,
-            (
-                target.sandbox_state().to_string(),
-                None,
-                Some(target.history_action().to_string()),
-                None,
-                true,
-            )
-        );
+        assert_eq!(recovered, (target.sandbox_state().to_string(), None, true));
         assert!(!recover_pause_failed_quarantine(&conn, &sandbox_id, target).unwrap());
     }
 }
@@ -10299,6 +10245,7 @@ mod accepted_shapes_single_statement;
 mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
 mod cleanup_state_split;
+mod delete_quarantine_history;
 mod local_network_policy_clear;
 mod network_policy_live_gateway;
 mod pinned_artifact_capture;
