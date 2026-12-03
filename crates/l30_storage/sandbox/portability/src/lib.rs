@@ -207,6 +207,31 @@ pub fn fresh_ready_snapshot_exists(sandbox_alias: &str) -> String {
     artifact_identity_or_legacy(sandbox_alias, &exact, &legacy)
 }
 
+/// [`fresh_ready_snapshot_exists`] evaluated on its own for `sandbox_id`'s
+/// `sandboxes` row; `None` when the row is absent. No production read
+/// returns it for a given sandbox: the transient sweeper's candidate list
+/// returns it as `ready_snapshot` only for aged rows of one lifecycle, and
+/// every other caller composes it into a larger predicate. This is for
+/// tests, here and, under the `test-support` feature, in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn eval_fresh_ready_snapshot_exists(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> Result<Option<bool>, pplx_space_postgres_pool::DbError> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let predicate = fresh_ready_snapshot_exists("s");
+        pplx_space_sql_locator::sql!(format!(
+            "SELECT {predicate} FROM sandboxes s WHERE s.id = $1"
+        ))
+    });
+    Ok(
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?,
+    )
+}
+
 /// Returns a SQL fragment evaluating to TRUE iff the snapshot aliased as
 /// `snapshot_alias` **is** the sandbox's tracked current local artifact — the
 /// exact artifact identity a marked row's restore resolves its source by.
@@ -2281,12 +2306,11 @@ pub fn portable_for_restore_affinity(sandbox_alias: &str) -> String {
 /// — `pplx_space_sandbox_residency`'s docs point here for it — and it is the
 /// oracle the executed forms are differentially tested against in
 /// `drain_gate_differential_tests`. Neither of those needs `pub`, since that
-/// test is in this crate; it is exposed under the `test-support` feature for
-/// `pplx-space-api`'s `live_residents_tests`, which uses it cross-crate as the
-/// same oracle. So it stays the definition of the question; it is just not how
-/// the question gets asked. Reach for [`drain_gate_blockers_for_node`]
-/// instead, always: this form's access path does not survive a
-/// production-sized `sandboxes`.
+/// test is in this crate; it is also behind the `test-support` feature, though
+/// no other crate's tests use it today. So it stays the definition of the
+/// question; it is just not how the question gets asked. Reach for
+/// [`drain_gate_blockers_for_node`] instead, always: this form's access path
+/// does not survive a production-sized `sandboxes`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn drain_gate_blocks_source_release(sandbox_alias: &str, node_expr: &str) -> String {
     let target_pinned = drain_gate_target_pinned_blocks(sandbox_alias, node_expr);

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
-use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
+use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker;
 use pplx_space_sandbox_store::drain::{
@@ -1294,14 +1294,9 @@ async fn restore_pending_keeps_failed_restore_with_bumped_placement() -> TestRes
     // Sanity: the freshness-gated predicate would indeed drop this row —
     // proving the bug the marker-gated predicate fixes is real, not
     // hypothetical.
-    let fresh_gated = format!(
-        "SELECT EXISTS(SELECT 1 FROM sandboxes s WHERE s.id = $1 AND {})",
-        fresh_ready_snapshot_exists("s")
-    );
-    let still_fresh: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(fresh_gated.as_str())))
-        .bind(failed_restore)
-        .fetch_one(pool)
-        .await?;
+    let still_fresh = eval_fresh_ready_snapshot_exists(pool, failed_restore)
+        .await?
+        .unwrap_or(false);
     assert!(
         !still_fresh,
         "the bumped placement must make the freshness gate drop this row (the bug)"

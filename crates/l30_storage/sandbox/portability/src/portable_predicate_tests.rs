@@ -16,7 +16,8 @@ use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 
 use crate::{
-    fresh_ready_snapshot_exists, gone_node_stopped_resident_spared, portable_for_restore_affinity,
+    eval_fresh_ready_snapshot_exists, gone_node_stopped_resident_spared,
+    portable_for_restore_affinity,
 };
 use pplx_space_db_test_fixtures::pg_test_db;
 use sqlx::PgPool;
@@ -94,19 +95,6 @@ async fn eval_portable_for_restore_affinity(
     sandbox_id: SandboxId,
 ) -> TestResult<bool> {
     let predicate = portable_for_restore_affinity("s");
-    let query = format!("SELECT {predicate} FROM sandboxes s WHERE s.id = $1");
-    let result: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(sandbox_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(result.unwrap_or(false))
-}
-
-async fn eval_fresh_ready_snapshot_exists(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> TestResult<bool> {
-    let predicate = fresh_ready_snapshot_exists("s");
     let query = format!("SELECT {predicate} FROM sandboxes s WHERE s.id = $1");
     let result: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
         .bind(sandbox_id)
@@ -299,7 +287,9 @@ async fn portability_predicates_truth_table() -> TestResult {
             }
         }
 
-        let fresh = eval_fresh_ready_snapshot_exists(pool, sandbox_id).await?;
+        let fresh = eval_fresh_ready_snapshot_exists(pool, sandbox_id)
+            .await?
+            .unwrap_or(false);
         let restore = eval_portable_for_restore_affinity(pool, sandbox_id).await?;
         assert_eq!(
             (fresh, restore),
@@ -384,7 +374,11 @@ async fn portability_requires_snapshot_storage_location_row() -> TestResult {
     // Deliberately omit the snapshot_storage_locations insert.
 
     assert!(!eval_portable_for_restore_affinity(pool, sandbox_id).await?);
-    assert!(!eval_fresh_ready_snapshot_exists(pool, sandbox_id).await?);
+    assert!(
+        !eval_fresh_ready_snapshot_exists(pool, sandbox_id)
+            .await?
+            .unwrap_or(false)
+    );
     Ok(())
 }
 
@@ -428,7 +422,11 @@ async fn portability_requires_backup_for_the_current_local_artifact() -> TestRes
     .execute(pool)
     .await?;
 
-    assert!(!eval_fresh_ready_snapshot_exists(pool, sandbox_id).await?);
+    assert!(
+        !eval_fresh_ready_snapshot_exists(pool, sandbox_id)
+            .await?
+            .unwrap_or(false)
+    );
 
     let current_backup_id = Uuid::now_v7();
     sqlx::query(
@@ -450,7 +448,11 @@ async fn portability_requires_backup_for_the_current_local_artifact() -> TestRes
     .execute(pool)
     .await?;
 
-    assert!(eval_fresh_ready_snapshot_exists(pool, sandbox_id).await?);
+    assert!(
+        eval_fresh_ready_snapshot_exists(pool, sandbox_id)
+            .await?
+            .unwrap_or(false)
+    );
     Ok(())
 }
 
