@@ -292,6 +292,13 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
              VALUES ($2, $1, gen_random_uuid(), 'disk')",
         ),
         (
+            // Only the `creating` clause refuses it: the restore-source check
+            // lets through an upload from the active node that has gone quiet.
+            "snapshot still being created on its active node",
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id)
+             VALUES (gen_random_uuid(), $1, 'full', 'creating', NOW() - INTERVAL '8 days', $2)",
+        ),
+        (
             "execution swapped",
             "WITH retired AS (
                  UPDATE sandbox_k8s_executions
@@ -356,6 +363,26 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     assert_eq!(
         row_state(pool, candidate.sandbox_id).await?.lifecycle,
         "started"
+    );
+
+    // A create that crashed before its pod ran: the guard admits a
+    // pending-pod lifecycle whose execution is stale, so only the lost
+    // shape's lifecycle refuses it. The second statement backdates the
+    // lifecycle change the first one stamped.
+    let candidate = insert_lost_candidate(pool).await?;
+    for statement in [
+        "UPDATE sandboxes SET lifecycle = 'creating' WHERE id = $1 AND $2::uuid IS NOT NULL",
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '8 days'
+          WHERE id = $1 AND $2::uuid IS NOT NULL",
+        "UPDATE sandbox_k8s_executions SET state = 'creating'
+          WHERE sandbox_id = $1 AND active AND $2::uuid IS NOT NULL",
+    ] {
+        exec(pool, statement, &candidate).await?;
+    }
+    assert_eq!(plan_and_mark(pool, &candidate).await?, (false, false));
+    assert_eq!(
+        row_state(pool, candidate.sandbox_id).await?.lifecycle,
+        "creating"
     );
 
     // A snapshot still being created.

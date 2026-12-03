@@ -7,7 +7,7 @@
 //! cadence, classifies them against the kube reflector cache and durable
 //! artifact and policy evidence, then finalizes intended deletion, projects a
 //! recoverable row back to `suspended`, gives up as lost (`failed`) a row
-//! nothing can restart and nothing has used for the idle period, or moves
+//! nothing can restart once it has been quiet for the idle period, or moves
 //! genuinely ambiguous state to the inert `quarantined` hold state.
 //!
 //! The lost outcome covers a pod-name candidate in a live-pod lifecycle that
@@ -18,9 +18,16 @@
 //! re-checks). It needs the apiserver's word that the pod is gone or
 //! terminated: an uncached read by name in the namespace the execution
 //! recorded, which no label narrows. With that it skips the
-//! repeated-observation grace. Such a row that hasn't been idle for `lost_idle` yet is deferred,
-//! not quarantined, until it has. Without the apiserver's word, as for an
-//! unready pod, the row keeps the quarantine path.
+//! repeated-observation grace. The idle period, `lost_idle`, is a settling
+//! time, not a retention period: the row's last command, access and use, its
+//! last lifecycle change and its active execution's last update must all be
+//! at least that old, so a row with any of them recent is left alone. Such a
+//! row that isn't quiet yet is deferred, not quarantined; once it is quiet,
+//! a later sweep can give it up, within `max_lost_per_minute`. Without the
+//! apiserver's word, as for an unready pod, the row keeps the quarantine
+//! path. A
+//! `max_lost_per_minute` of `0` turns the outcome off: no pod evidence admits
+//! it, so such a row takes the quarantine path under the usual grace.
 //!
 //! A recovery to `suspended` restores the row's snapshot, which loses what
 //! the node holding the sandbox wrote since, and the activity clocks can't
@@ -160,7 +167,10 @@ const DEFAULT_MAX_LOST_PER_MINUTE: u32 = 60;
 /// Well above the rate a large backlog needs: a million rows clear in under
 /// four hours at about 4,200 a minute.
 const MAX_LOST_PER_MINUTE_CEILING: u32 = 10_000;
-const DEFAULT_LOST_IDLE: Duration = Duration::from_hours(7 * 24);
+/// The same as [`LOST_IDLE_FLOOR`]. A settling time, not a retention
+/// period: a row with a recent activity clock, lifecycle change or
+/// execution update is left alone.
+const DEFAULT_LOST_IDLE: Duration = Duration::from_mins(5);
 /// So a typo can't make every row idle at once; low enough for a test
 /// cluster to watch the outcome happen.
 const LOST_IDLE_FLOOR: Duration = Duration::from_mins(5);
@@ -323,7 +333,8 @@ impl ReconcilerConfig {
                     LOST_IDLE_CEILING,
                 )
                 .max(LOST_IDLE_FLOOR),
-            max_lost_per_minute: config.bounded_u32(
+            // `0` turns the lost outcome off.
+            max_lost_per_minute: config.bounded_u32_allow_zero(
                 "SPACE_API_RECONCILER_MAX_LOST_PER_MINUTE",
                 DEFAULT_MAX_LOST_PER_MINUTE,
                 MAX_LOST_PER_MINUTE_CEILING,
@@ -1186,6 +1197,12 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                 }
             },
             OrphanKind::Forgotten => (PodEvidence::NotApplicable, PodGone::Unconfirmed),
+        };
+        // With the lost outcome off, no pod evidence admits it.
+        let gone = if self.config.max_lost_per_minute == 0 {
+            PodGone::Unconfirmed
+        } else {
+            gone
         };
 
         // Every candidate needs the repeated-observation grace before a

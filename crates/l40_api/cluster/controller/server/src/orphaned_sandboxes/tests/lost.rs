@@ -497,6 +497,52 @@ async fn a_row_not_idle_yet_is_deferred_not_quarantined() {
     assert_eq!(report.quarantined, 0);
 }
 
+/// A lost limit of `0` turns the outcome off: a row it would give up, or
+/// hold until idle, with its pod absent, waits out the grace and is then
+/// planned a quarantine, in dry-run and live alike, with no lost write.
+#[tokio::test]
+async fn a_zero_lost_limit_keeps_the_quarantine_path() {
+    for dry_run in [false, true] {
+        let idle = candidate_with_id(1, "idle");
+        let recent = candidate_with_id(2, "recent");
+        let sink = FakeSink::new(vec![idle.clone(), recent.clone()]);
+        sink.lose(idle.sandbox_id);
+        sink.await_idle(recent.sandbox_id);
+        let mut reconciler =
+            Reconciler::new(lost_config(dry_run, 0), FakePresence::default(), sink);
+        let now = Instant::now();
+
+        let report = reconciler.tick(now).await;
+        assert_eq!(report.within_grace, 2, "dry_run={dry_run}");
+        assert_eq!(reconciler.planned_quarantines_this_sweep, 0);
+
+        let report = reconciler.tick(now + Duration::from_secs(61)).await;
+        assert_eq!(
+            reconciler.planned_quarantines_this_sweep, 2,
+            "dry_run={dry_run}"
+        );
+        if dry_run {
+            assert_eq!(report.dry_run_classified, 2);
+            assert_eq!(reconciler.sink.action_count(), 0);
+        } else {
+            assert_eq!(report.quarantined, 2);
+        }
+        assert_eq!(report.deferred, 0, "dry_run={dry_run}");
+        assert_eq!(report.lost, 0, "dry_run={dry_run}");
+        assert_eq!(report.batches, 1, "dry_run={dry_run}");
+        assert!(reconciler.lost_history.is_empty(), "dry_run={dry_run}");
+        assert!(
+            reconciler
+                .sink
+                .lost_write_namespaces
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "dry_run={dry_run}"
+        );
+    }
+}
+
 /// A terminal pod the cache reports is re-read from the apiserver before the
 /// row is given up; an unknown answer there defers it, and so does a cache
 /// miss whose read can't answer.
