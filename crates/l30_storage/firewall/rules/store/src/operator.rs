@@ -357,6 +357,9 @@ async fn revert(
     .bind(revision)
     .fetch_all((&mut *tx).into_sqlx())
     .await?;
+    if moved.is_empty() {
+        return Ok(());
+    }
     // Key share: a woken node can't be deleted before this commits.
     let workers = sqlx::query_scalar::<_, NodeId>(sql!(
         "SELECT id
