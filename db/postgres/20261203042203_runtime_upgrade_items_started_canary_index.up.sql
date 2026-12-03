@@ -1,0 +1,106 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Expression B-tree on runtime_upgrade_items for started-canary subject lookups
+-- in subject_id order.
+--
+-- Canary candidate selection and stranded-subject probes (items/nodeless.rs,
+-- nodeless_stranded.rs, and node-bound canary planning) prioritize pending
+-- items that already recorded real progress before falling back to untouched
+-- items:
+--   campaign_id = $1 AND phase = $2
+--   AND last_error IS NOT NULL
+--   AND NOT starts_with(last_error, 'before fresh run started: ')
+--   AND (attempts > 0 OR starts_with(last_error, 'after partial move: '))
+--   ORDER BY subject_id
+-- With only runtime_upgrade_items_campaign_phase_subject_idx on
+-- (campaign_id, phase, subject_id), a canary campaign whose thousands of
+-- pending items are all untouched (last_error IS NULL or prefixed with
+-- 'before fresh run started: ') walks every pending row in subject_id order
+-- looking for a started item that doesn't exist.
+--
+-- Splitting the two boolean expressions into separate key columns matches
+-- PostgreSQL's canonicalized WHERE clauses directly via
+-- match_boolean_index_clause (top-level AND is flattened before index matching,
+-- whereas NOT starts_with(...) matches column 3 = false and the OR clause
+-- matches column 5 = true). Because starts_with(text, text) is IMMUTABLE and
+-- STRICT, starts_with(last_error, 'before fresh run started: ') evaluates to
+-- NULL when last_error IS NULL, true for unstarted-release markers, and false
+-- only for non-NULL errors without that prefix. Every untouched pending row
+-- therefore has column 3 IS NULL or true, and placing subject_id at column 4
+-- ahead of (attempts > 0 OR starts_with(last_error, 'after partial move: '))
+-- keeps the entire column 3 = false slice pre-sorted by subject_id (including
+-- subject_id > $cursor keyset seeks) with no Sort node under both
+-- force_custom_plan and force_generic_plan (once callers inline the fixed
+-- receipt prefixes):
+-- - Force-restart canary scans whose attempts = 0 items record pre-attempt
+--   progress receipts in last_error constrain column 3 = false alone and walk
+--   subject_id in order directly.
+-- - Nodeless, memory-drop, and node-bound sandboxes canary scans additionally
+--   constrain column 5 = true, which PostgreSQL evaluates in-index as an Index
+--   Cond while still returning rows in subject_id order with no Sort node.
+-- runtime_upgrade_items_campaign_phase_subject_idx stays for rolling-phase,
+-- untouched-fallback, and phase-count queries.
+--
+-- Not partial on phase = 'pending' or started items: the migration guard
+-- forbids partial indexes in forward and rollback migrations (see
+-- db/README.md). Untouched rows (where column 3 is NULL or true) and non-pending
+-- phases therefore carry entries here too; subject_id makes every key within a
+-- (campaign_id, subject_kind) distinct (and nearly unique across campaigns), so
+-- B-tree deduplication rarely merges entries and the index scales linearly with
+-- runtime_upgrade_items.
+--
+-- runtime_upgrade_items_set_updated_at updates updated_at on every UPDATE, and
+-- updated_at isn't indexed on runtime_upgrade_items. Phase transitions (claim,
+-- finish_item_phase, redrive_expired, release_lapsed_in_finished, retry_failed,
+-- and insert_pending's skipped-to-pending upsert) already change phase, which
+-- is indexed by runtime_upgrade_items_campaign_phase_subject_idx, so they were
+-- already non-HOT. Lease-heartbeat renewals (RenewStore::extend, updating
+-- lease_expires_at and updated_at) touch none of campaign_id, phase,
+-- last_error, attempts, or subject_id, so they remain HOT. Only two bounded
+-- same-phase updates become non-HOT so this index stays current: retire_skipped
+-- (bumping attempts to RETIRED_ATTEMPTS once on already-skipped rows) and
+-- mark_leased_partial_move (recording the initial partial-move marker in
+-- last_error once per leased attempt).
+--
+-- CONCURRENTLY because runtime_upgrade_items takes writes during active rollout
+-- leasing, heartbeats, and completion receipts: a plain CREATE INDEX holds
+-- SHARE and blocks those writes for the build's duration, whereas CONCURRENTLY
+-- takes SHARE UPDATE EXCLUSIVE so DML continues. That makes this a
+-- single-statement `-- no-transaction` migration, which space-db-migrator
+-- doesn't retry.
+--
+-- IF NOT EXISTS is omitted on purpose: a failed or cancelled concurrent build
+-- can leave an INVALID index behind with no _sqlx_migrations row, and IF NOT
+-- EXISTS would let a rerun skip the broken index and record the migration as
+-- applied. (If the migrator process is terminated after PostgreSQL finishes
+-- validating the index on the server but before SQLx inserts the
+-- _sqlx_migrations row, the valid index also lacks a history row and the next
+-- run likewise fails with 42P07.) To recover, first confirm no session still
+-- holds SHARE UPDATE EXCLUSIVE on public.runtime_upgrade_items via
+-- pg_stat_progress_create_index and pg_locks (reported as in_progress by the
+-- migrator), then run `DROP INDEX CONCURRENTLY IF EXISTS
+-- public.idx_runtime_upgrade_items_started_canary;` manually and rerun
+-- `space-db-migrator control-plane up`. Don't run `space-db-migrator
+-- control-plane down` to clean up an unrecorded failed build, because `down`
+-- rolls back the previous recorded migration in _sqlx_migrations.
+--
+-- Because `-- no-transaction` allows only one statement, this file can't set
+-- its own lock_timeout or statement_timeout and inherits the session's bounds:
+-- space_migrator's 5min lock_timeout and 10min statement_timeout on incremental
+-- deploys (unbounded if bootstrap-roles hasn't provisioned space_migrator yet,
+-- or the 1s/5s session settings leaked by earlier migrations during empty-table
+-- catalog replays; see db/README.md). Phase 2 of CREATE INDEX CONCURRENTLY
+-- waits for every transaction in the database holding a snapshot older than the
+-- second table scan, regardless of which tables that transaction reads, so a
+-- long-lived transaction can push the build past the session timeout and leave
+-- an INVALID index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_runtime_upgrade_items_started_canary
+    ON public.runtime_upgrade_items USING btree (
+        campaign_id,
+        phase,
+        starts_with(last_error, 'before fresh run started: '),
+        subject_id,
+        (attempts > 0 OR starts_with(last_error, 'after partial move: '))
+    );
