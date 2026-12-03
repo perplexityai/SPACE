@@ -16,8 +16,6 @@ pub(crate) mod kubernetes;
 
 pub(crate) use pplx_space_sandbox_admission::cluster_admission::test_support::enabled_config;
 
-#[cfg(feature = "kubernetes")]
-pub(crate) use pplx_space_runtime_environment_policy_store::test_support::set_default_environment;
 pub(crate) use pplx_space_template_release_store::test_support::insert_release;
 
 /// A Direct substrate over the test database; it needs no apiserver.

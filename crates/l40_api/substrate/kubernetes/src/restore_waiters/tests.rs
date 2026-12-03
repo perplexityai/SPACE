@@ -10,7 +10,7 @@ fn waiters_with_capacity(capacity: usize) -> RestoreWaiters {
         K8sStore::new(
             pool,
             "space".to_string(),
-            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
         ),
         CancellationToken::new(),
         TaskTracker::new(),
@@ -72,7 +72,7 @@ async fn poller_is_tracked_and_stops_on_shutdown() {
         K8sStore::new(
             pool,
             "space".to_string(),
-            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
         ),
         shutdown_token.clone(),
         task_tracker.clone(),

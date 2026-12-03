@@ -37,10 +37,10 @@ pub enum SyncNodeInventoryError {
     Db {
         name: String,
         #[source]
-        source: crate::controllers::substrate::SubstrateError,
+        source: pplx_space_substrate::SubstrateError,
     },
     #[error("DB absence reconciliation failed: {0}")]
-    ReconcileMissing(#[source] crate::controllers::substrate::SubstrateError),
+    ReconcileMissing(#[source] pplx_space_substrate::SubstrateError),
 }
 
 /// Upsert kube Nodes selected for sandboxes or carrying a node-api pod into
@@ -121,7 +121,7 @@ pub(super) async fn sync_labeled_nodes_to_db(
             .await
         {
             Ok(changed) => changed,
-            Err(crate::controllers::substrate::SubstrateError::NodeTombstoned { message }) => {
+            Err(pplx_space_substrate::SubstrateError::NodeTombstoned { message }) => {
                 tracing::info!(
                     node = %name,
                     role = %role,

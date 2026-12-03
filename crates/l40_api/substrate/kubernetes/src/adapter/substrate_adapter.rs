@@ -1,9 +1,9 @@
 //! `SubstrateAdapter` implementation for `KubernetesSubstrate`.
 
 use super::*;
-use crate::controllers::substrate::runtime_upgrade::UpgradeActivation;
 use pplx_space_node_model::NodePoolName;
 use pplx_space_node_registration_store::lookup as node_lookup;
+use pplx_space_substrate::runtime_upgrade::UpgradeActivation;
 
 impl SubstrateAdapter for KubernetesSubstrate {
     fn managed_by(&self) -> &'static str {
@@ -28,7 +28,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
     async fn complete_activation_lease(
         &self,
         sandbox_id: SandboxId,
-        completion: Option<super::super::super::ActivationLeaseCompletion>,
+        completion: Option<pplx_space_substrate::ActivationLeaseCompletion>,
     ) {
         if let Some(completion) = completion {
             self.store
@@ -148,7 +148,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         {
             OpenPoolSlotDeleteLock::Locked(slot) => slot,
             OpenPoolSlotDeleteLock::NotFound => {
-                return super::super::super::delete_observed_execution_via_node_api(
+                return pplx_space_substrate::delete_observed_execution_via_node_api(
                     self, sandbox_id, target,
                 )
                 .await;
@@ -211,7 +211,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         options: ActivationOptions,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ExecutionActivation, SubstrateError> {
         if !options.blocking {
             return Err(SubstrateError::Conflict {
@@ -541,7 +541,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         result.map(|(binding, owned_attempt)| {
             let mut activation = ExecutionActivation::owned(binding);
             activation.lease_completion = owned_attempt.map(|(attempt_id, generation)| {
-                super::super::super::ActivationLeaseCompletion {
+                pplx_space_substrate::ActivationLeaseCompletion {
                     generation,
                     attempt_id,
                 }
@@ -555,7 +555,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         sandbox_id: SandboxId,
         options: ActivationOptions,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ActivationCompletion, SubstrateError> {
         // User-API restore is always to `Started` — the HTTP wake/restore
         // contract returns a running sandbox. Only the drain pipeline's
@@ -601,7 +601,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         sandbox: &Sandbox,
         timeout: Duration,
         wake_activity: Option<ExecutionActivityKind>,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<ExecutionActivation, SubstrateError> {
         self.wake_execution_with_metric_identity_and_activity(
             sandbox,
@@ -616,7 +616,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
     async fn runtime_client(
         &self,
         sandbox_id: SandboxId,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<RuntimeClient, ControllerError> {
         let sandbox_before_resolution = self
             .store
@@ -745,7 +745,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         sandbox: &Sandbox,
         activity: ExecutionActivityKind,
         timeout: Duration,
-        charge: crate::controllers::substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<RuntimeClient, ControllerError> {
         if is_suspended_lifecycle(&sandbox.lifecycle) {
             Self::should_allow_access_recovery(sandbox, activity)?;
@@ -959,8 +959,8 @@ impl SubstrateAdapter for KubernetesSubstrate {
         &self,
         claim: &PooledExecutionClaim,
         client_id: Option<&pplx_space_accounts::ClientId>,
-        on_transient: crate::controllers::substrate::AdoptionLabelTransient,
-    ) -> Result<crate::controllers::substrate::AdoptionLabelOutcome, ControllerError> {
+        on_transient: pplx_space_substrate::AdoptionLabelTransient,
+    ) -> Result<pplx_space_substrate::AdoptionLabelOutcome, ControllerError> {
         self.execute_label_adopted_execution(claim, client_id, on_transient)
             .await
     }

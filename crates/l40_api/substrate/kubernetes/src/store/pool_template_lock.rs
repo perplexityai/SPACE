@@ -23,7 +23,7 @@ impl K8sStore {
     /// the template is marked `deleting` it takes no lock and doesn't queue
     /// behind the delete's cleanup; it waits only on a mark that hasn't
     /// committed yet, which takes no config row.
-    pub(in crate::controllers::substrate::kubernetes) async fn lock_template_against_twin_inserts(
+    pub(crate) async fn lock_template_against_twin_inserts(
         &self,
         tx: &mut Tx<'_>,
         template_name: &str,
@@ -36,7 +36,7 @@ impl K8sStore {
 
     /// The template whose release pool config `config_id` belongs to; `None`
     /// when there's no such config. Takes no lock.
-    pub(in crate::controllers::substrate::kubernetes) async fn pool_config_template(
+    pub(crate) async fn pool_config_template(
         &self,
         conn: &mut Tx<'_>,
         config_id: Uuid,

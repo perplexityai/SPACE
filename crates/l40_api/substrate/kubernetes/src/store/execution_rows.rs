@@ -5,10 +5,7 @@ use super::*;
 use pplx_space_node_model::NodeDrain;
 
 impl K8sStore {
-    pub(in crate::controllers::substrate::kubernetes) fn execution_pod_name(
-        sandbox_id: SandboxId,
-        generation: i64,
-    ) -> String {
+    pub(crate) fn execution_pod_name(sandbox_id: SandboxId, generation: i64) -> String {
         format!(
             "space-sbx-{}-g{}",
             sandbox_id.as_uuid().simple(),
@@ -27,7 +24,7 @@ impl K8sStore {
     /// pod's name, route identity, and readiness identity. The row is
     /// inactive, so nothing routes to it. A no-op when the sandbox already
     /// has execution rows.
-    pub(in crate::controllers::substrate::kubernetes) async fn retire_pool_reserved_generation(
+    pub(crate) async fn retire_pool_reserved_generation(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
@@ -318,7 +315,7 @@ impl K8sStore {
         Ok(())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn require_sandbox(
+    pub(crate) async fn require_sandbox(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Sandbox, SubstrateError> {
@@ -333,7 +330,7 @@ impl K8sStore {
     /// Read only after publishing the execution claim under the sandbox row
     /// lock. A timeout accepted before that claim may have updated the policy
     /// since the activation caller loaded its original sandbox snapshot.
-    pub(in crate::controllers::substrate::kubernetes) async fn auto_lifecycle_policy_after_claim(
+    pub(crate) async fn auto_lifecycle_policy_after_claim(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, SubstrateError> {
@@ -346,7 +343,7 @@ impl K8sStore {
             })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn prior_state_exists(
+    pub(crate) async fn prior_state_exists(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
@@ -363,7 +360,7 @@ impl K8sStore {
     /// use that list wholesale: on a race it includes a successor's pod, which
     /// the caller never observed. Bounding it below the fenced generation
     /// keeps the collection and excludes the successor by construction.
-    pub(in crate::controllers::substrate::kubernetes) async fn tracked_execution_pod_names_before_generation(
+    pub(crate) async fn tracked_execution_pod_names_before_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -382,7 +379,7 @@ impl K8sStore {
     /// still collect — the orphan left when a create cleanup marked its row
     /// inactive and then failed its Kubernetes delete, which no other pass
     /// retries because they all select active rows.
-    pub(in crate::controllers::substrate::kubernetes) async fn inactive_execution_pod_names(
+    pub(crate) async fn inactive_execution_pod_names(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Vec<String>, SubstrateError> {
@@ -393,7 +390,7 @@ impl K8sStore {
 
     /// Return every pod name recorded for the sandbox so sandbox deletion can
     /// issue idempotent deletes for stale generations as well as the active one.
-    pub(in crate::controllers::substrate::kubernetes) async fn tracked_execution_pod_names(
+    pub(crate) async fn tracked_execution_pod_names(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Vec<String>, SubstrateError> {
@@ -441,11 +438,7 @@ impl K8sStore {
     /// (`node_drain.v2.orphaned_seal_refusals`) and answer `true`. Only a
     /// sealed refusal runs this statement; a failure to read is logged and
     /// answers `false`, as a row naming no node does.
-    pub(in crate::controllers::substrate::kubernetes) async fn note_sealed_refusal(
-        &self,
-        sandbox_id: SandboxId,
-        node_said: &str,
-    ) -> bool {
+    pub(crate) async fn note_sealed_refusal(&self, sandbox_id: SandboxId, node_said: &str) -> bool {
         let row =
             pplx_space_sandbox_store::row_reads::home_node_drain(&self.pool, sandbox_id).await;
         match row {
@@ -556,7 +549,7 @@ impl K8sStore {
     }
 
     #[cfg(test)]
-    pub(in crate::controllers::substrate::kubernetes) async fn ensure_active_execution_claim(
+    pub(crate) async fn ensure_active_execution_claim(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<SandboxExecutionClaim, SubstrateError> {
@@ -591,7 +584,7 @@ impl K8sStore {
     /// an active execution exists and a claim would reuse it. Read without a
     /// lock: a concurrent claim can mint first, so a caller treats it as a
     /// hint and keeps its post-claim checks.
-    pub(in crate::controllers::substrate::kubernetes) async fn unclaimed_execution_generation(
+    pub(crate) async fn unclaimed_execution_generation(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<i64>, SubstrateError> {
@@ -600,7 +593,7 @@ impl K8sStore {
             .db_context("failed to read the next Kubernetes execution generation")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn ensure_active_execution_claim_for_lifecycle(
+    pub(crate) async fn ensure_active_execution_claim_for_lifecycle(
         &self,
         sandbox_id: SandboxId,
         expected_lifecycle: SandboxLifecycle,
@@ -716,7 +709,7 @@ impl K8sStore {
         Ok(claim)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn replace_active_execution_claim_if_generation(
+    pub(crate) async fn replace_active_execution_claim_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -790,7 +783,7 @@ impl K8sStore {
     }
 
     #[cfg(test)]
-    pub(in crate::controllers::substrate::kubernetes) async fn ensure_active_execution_row(
+    pub(crate) async fn ensure_active_execution_row(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<SandboxExecutionRow, SubstrateError> {
@@ -800,7 +793,7 @@ impl K8sStore {
     }
 
     #[cfg(test)]
-    pub(in crate::controllers::substrate::kubernetes) async fn finish_active_execution_if_generation(
+    pub(crate) async fn finish_active_execution_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -820,7 +813,7 @@ impl K8sStore {
         Ok(finished)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn abandon_created_unmaterialized_create_claim(
+    pub(crate) async fn abandon_created_unmaterialized_create_claim(
         &self,
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
@@ -840,7 +833,7 @@ impl K8sStore {
     /// create-in-flight early return until the stale-create age expires. The
     /// UPDATE CASes on `creating + pod_uid IS NULL + pod_ip IS NULL`, so a row
     /// a concurrent attempt already materialized is never touched.
-    pub(in crate::controllers::substrate::kubernetes) async fn abandon_unmaterialized_create_claim(
+    pub(crate) async fn abandon_unmaterialized_create_claim(
         &self,
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
@@ -878,7 +871,7 @@ impl K8sStore {
     /// as a subquery inside the retirement UPDATE) instead lets A retire B's
     /// adopted claim on a stale READ COMMITTED snapshot while B's own
     /// materialization races on a different row and affects zero rows.
-    pub(in crate::controllers::substrate::kubernetes) async fn abandon_unmaterialized_create_claim_by_generation(
+    pub(crate) async fn abandon_unmaterialized_create_claim_by_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -956,7 +949,7 @@ impl K8sStore {
     /// [`Self::abandon_unmaterialized_create_claim_by_generation`]) and scoped
     /// to a not-yet-routable row (`pod_ip IS NULL`), so a successor another
     /// attempt already materialized to a running pod is never clobbered.
-    pub(in crate::controllers::substrate::kubernetes) async fn reset_active_execution_to_creating_if_generation(
+    pub(crate) async fn reset_active_execution_to_creating_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -990,7 +983,7 @@ impl K8sStore {
         Ok(reset)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn active_execution_is_generation(
+    pub(crate) async fn active_execution_is_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -1002,7 +995,7 @@ impl K8sStore {
         .db_context("failed to check active Kubernetes execution generation")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn active_execution_status(
+    pub(crate) async fn active_execution_status(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {

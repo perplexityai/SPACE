@@ -79,7 +79,7 @@ async fn create_handles_node_refusal(#[case] refusal: NodeRefusal) -> TestResult
     } else {
         "true"
     };
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files_and(&[(
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files_and(&[(
         "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
         (refusal != NodeRefusal::MemoryWithFlagUnset).then(|| std::ffi::OsStr::new(enabled)),
     )]) {

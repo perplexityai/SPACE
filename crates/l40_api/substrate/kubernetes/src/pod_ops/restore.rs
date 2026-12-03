@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(in crate::controllers::substrate::kubernetes) struct SuspendRestorePlan {
+pub(crate) struct SuspendRestorePlan {
     pub source_node_name: Option<String>,
     pub storage_uri: Option<String>,
     /// The artifact `storage_uri` holds, which sandbox-manager compares its
@@ -16,7 +16,7 @@ pub(in crate::controllers::substrate::kubernetes) struct SuspendRestorePlan {
 /// kube-verified repair of an active execution row whose pod metadata a dead
 /// wake handler never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum ExecutionHydrationOutcome {
+pub(crate) enum ExecutionHydrationOutcome {
     /// A live Running pod matching the active execution's generation was
     /// found and its `pod_uid`/`pod_ip` were persisted onto the execution
     /// row. The execution is now routable.
@@ -113,7 +113,7 @@ impl KubernetesSubstrate {
     /// instant this returns. Each caller's converge CAS (the sweeper's and
     /// the redrive's) re-checks routability inside the `UPDATE` itself; do
     /// not treat this outcome as proof for any other lifecycle write.
-    pub(in crate::controllers::substrate::kubernetes) async fn hydrate_restored_execution(
+    pub(crate) async fn hydrate_restored_execution(
         &self,
         sandbox_id: SandboxId,
         budget: Duration,
@@ -220,7 +220,7 @@ impl KubernetesSubstrate {
         }))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn suspend_restore_plan(
+    pub(crate) async fn suspend_restore_plan(
         &self,
         sandbox: &Sandbox,
         snapshot: RestoreSnapshotChoice,
@@ -385,7 +385,7 @@ impl KubernetesSubstrate {
     /// without a ready remote snapshot gets. The sweep only lists a stopped
     /// evacuation once that artifact is ready, so reaching this is drift
     /// rather than a wait.
-    pub(in crate::controllers::substrate::kubernetes) async fn stopped_evacuation_restore_plan(
+    pub(crate) async fn stopped_evacuation_restore_plan(
         &self,
         sandbox: &Sandbox,
     ) -> Result<SuspendRestorePlan, SubstrateError> {

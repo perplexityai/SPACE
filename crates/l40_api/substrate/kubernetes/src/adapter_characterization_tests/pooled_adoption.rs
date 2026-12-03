@@ -13,7 +13,7 @@ use prost::Message as _;
 
 use super::super::wait_ready::ConnectedCommandReadiness;
 use super::*;
-use crate::controllers::substrate::kubernetes::test_fixtures::pooled_adoption::*;
+use crate::test_fixtures::pooled_adoption::*;
 use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 
 fn assert_setup_precedes_wake(worker: &ScriptedWorker) {
@@ -31,7 +31,7 @@ fn assert_setup_precedes_wake(worker: &ScriptedWorker) {
 /// it adopts the route identity with a Wake.
 #[tokio::test(flavor = "current_thread")]
 async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let inputs = PooledInputs::new();
@@ -111,7 +111,7 @@ async fn activation_ids(pool: &PgPool, sandbox_id: SandboxId) -> Result<Activati
 /// not advertise split operation receipts before applying any setup.
 #[tokio::test(flavor = "current_thread")]
 async fn started_pooled_adoption_refuses_a_worker_without_split_receipts() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let inputs = PooledInputs::new();
@@ -176,7 +176,7 @@ async fn started_pooled_adoption_releases_its_attempt_only_when_no_wake_may_be_p
     #[case] wake_failure: Option<tonic::Status>,
     #[case] expected: Result<(), StatusCode>,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -224,7 +224,7 @@ async fn started_pooled_adoption_releases_its_attempt_only_when_no_wake_may_be_p
 /// acknowledged the Wake, which in turn lets that attempt be released.
 #[tokio::test(flavor = "current_thread")]
 async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -303,7 +303,7 @@ async fn pooled_readiness_poll_outlasts_a_slow_first_probe(
     #[case] first_probe: SlowFirstProbe,
     #[case] expected_probes: usize,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let client_deadline = START_WAIT_COMMAND_PROBE_TIMEOUT + START_WAIT_COMMAND_PROBE_CLIENT_MARGIN;
@@ -413,7 +413,7 @@ async fn pooled_readiness_poll_outlasts_a_slow_first_probe(
 /// the node, and its `DeadlineExceeded` would stand in for that answer.
 #[tokio::test(flavor = "current_thread")]
 async fn pooled_readiness_poll_reports_the_nodes_last_answer_at_the_deadline() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let not_started = tonic::Status::failed_precondition("sandbox not started");

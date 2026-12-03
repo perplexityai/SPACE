@@ -173,7 +173,7 @@ enum HealthyReflectorResolution {
 async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
     #[case] mode: HealthyReflectorResolution,
 ) -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;

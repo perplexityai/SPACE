@@ -25,7 +25,7 @@ impl KubernetesSubstrate {
     /// waiter disconnects. The tracked task also remains part of graceful
     /// service shutdown, matching the detached restore-leader path. This is
     /// the adapter's [`SubstrateAdapter::suspend_execution`].
-    pub(in crate::controllers::substrate::kubernetes) async fn suspend_execution_tracked(
+    pub(crate) async fn suspend_execution_tracked(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<PublishedLocalArtifact>, SubstrateError> {
@@ -481,16 +481,14 @@ where
     result
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn generation_suspend_rpc_should_retry(
-    error: &tonic::Status,
-) -> bool {
+pub(crate) fn generation_suspend_rpc_should_retry(error: &tonic::Status) -> bool {
     matches!(
         error.code(),
         tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
     ) || pplx_space_common_grpc::is_temporary_tcp_failure(error)
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn published_generation_suspend_artifact(
+pub(crate) fn published_generation_suspend_artifact(
     response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
     endpoint_addr: &str,
 ) -> Result<PublishedLocalArtifact, SubstrateError> {
@@ -575,7 +573,7 @@ pub async fn observe_generation_teardown_with_node_api(
 /// It also returns that code when a generation it had just read as ready to
 /// complete stopped being ready before it completed; that race reads as a
 /// refusal for the one call, and the caller parks and asks again either way.
-pub(in crate::controllers::substrate::kubernetes) fn failed_teardown_observation(
+pub(crate) fn failed_teardown_observation(
     error: tonic::Status,
     endpoint_addr: &str,
 ) -> Result<GenerationTeardownEvidence, SubstrateError> {
@@ -589,7 +587,7 @@ pub(in crate::controllers::substrate::kubernetes) fn failed_teardown_observation
 
 /// The response half of [`observe_generation_teardown_with_node_api`],
 /// separate so the mapping is testable without a node.
-pub(in crate::controllers::substrate::kubernetes) fn generation_teardown_evidence(
+pub(crate) fn generation_teardown_evidence(
     response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
     endpoint_addr: &str,
 ) -> Result<GenerationTeardownEvidence, SubstrateError> {
@@ -609,7 +607,7 @@ pub(in crate::controllers::substrate::kubernetes) fn generation_teardown_evidenc
     }
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn suspend_pod_deletion_confirmation(
+pub(crate) fn suspend_pod_deletion_confirmation(
     outcome: K8sBlockingDeleteOutcome,
     pod_name: &str,
     timeout_secs: u64,
@@ -634,7 +632,7 @@ pub(in crate::controllers::substrate::kubernetes) fn suspend_pod_deletion_confir
 }
 
 impl KubernetesSubstrate {
-    pub(in crate::controllers::substrate::kubernetes) async fn finish_suspend_handoff(
+    pub(crate) async fn finish_suspend_handoff(
         &self,
         sandbox_id: SandboxId,
         expected_generation: ExecutionGeneration,

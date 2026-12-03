@@ -4,7 +4,7 @@
 use super::*;
 
 impl KubernetesSubstrate {
-    pub(in crate::controllers::substrate::kubernetes) fn endpoint_for_pod_ip(
+    pub(crate) fn endpoint_for_pod_ip(
         pod_ip: PodIp,
         port: u16,
     ) -> Result<tonic::transport::Endpoint, SubstrateError> {
@@ -12,31 +12,31 @@ impl KubernetesSubstrate {
         Ok(node_api_endpoint(
             &addr,
             POD_WORKER_CONNECT_TIMEOUT,
-            crate::controllers::substrate::NODE_RPC_TIMEOUT,
+            pplx_space_substrate::NODE_RPC_TIMEOUT,
         )?)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn pod_worker_client(
+    pub(crate) async fn pod_worker_client(
         pod_ip: PodIp,
         port: u16,
         connect_timeout: Duration,
-    ) -> Option<crate::controllers::substrate::RuntimeClient> {
+    ) -> Option<pplx_space_substrate::RuntimeClient> {
         Self::worker_client_at(&pod_ip.socket_addr(port).to_string(), connect_timeout).await
     }
 
     /// [`Self::pod_worker_client`] for a node-api address resolved some other
     /// way, such as by node name.
-    pub(in crate::controllers::substrate::kubernetes) async fn worker_client_at(
+    pub(crate) async fn worker_client_at(
         addr: &str,
         connect_timeout: Duration,
-    ) -> Option<crate::controllers::substrate::RuntimeClient> {
+    ) -> Option<pplx_space_substrate::RuntimeClient> {
         let endpoint = pplx_space_common_grpc::internal_transport::qualify_endpoint(addr);
         Self::worker_channel_at(addr, connect_timeout)
             .await
-            .map(|channel| crate::controllers::substrate::RuntimeClient::new(channel, endpoint))
+            .map(|channel| pplx_space_substrate::RuntimeClient::new(channel, endpoint))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn pod_worker_channel(
+    pub(crate) async fn pod_worker_channel(
         pod_ip: PodIp,
         port: u16,
         connect_timeout: Duration,
@@ -48,10 +48,10 @@ impl KubernetesSubstrate {
         let endpoint = node_api_endpoint(
             addr,
             connect_timeout,
-            crate::controllers::substrate::NODE_RPC_TIMEOUT,
+            pplx_space_substrate::NODE_RPC_TIMEOUT,
         )
         .ok()?;
-        crate::controllers::substrate::node_api_connect_endpoint(endpoint)
+        pplx_space_substrate::node_api_connect_endpoint(endpoint)
             .await
             .ok()?
             .connect()
@@ -59,20 +59,20 @@ impl KubernetesSubstrate {
             .ok()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn pod_worker_internal_client(
+    pub(crate) async fn pod_worker_internal_client(
         pod_ip: PodIp,
         port: u16,
         connect_timeout: Duration,
         require_split_receipt_capability: bool,
-    ) -> Result<Option<crate::controllers::substrate::RuntimeInternalClient>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::RuntimeInternalClient>, SubstrateError> {
         let Some(channel) = Self::pod_worker_channel(pod_ip, port, connect_timeout).await else {
             return Ok(None);
         };
-        let policy_health_channel = crate::controllers::substrate::node_api_channel(
+        let policy_health_channel = pplx_space_substrate::node_api_channel(
             channel.clone(),
             pplx_space_bearer_token::SpaceBearerToken::NodeApiInternal,
         );
-        crate::controllers::substrate::require_activation_policy_support(
+        pplx_space_substrate::require_activation_policy_support(
             policy_health_channel,
             connect_timeout,
         )
@@ -82,13 +82,13 @@ impl KubernetesSubstrate {
         })?;
         if !require_split_receipt_capability {
             return Ok(Some(WorkerApiInternalClient::new(
-                crate::controllers::substrate::node_api_channel(
+                pplx_space_substrate::node_api_channel(
                     channel,
                     pplx_space_bearer_token::SpaceBearerToken::NodeApiInternal,
                 ),
             )));
         }
-        let health_channel = crate::controllers::substrate::node_api_channel(
+        let health_channel = pplx_space_substrate::node_api_channel(
             channel.clone(),
             pplx_space_bearer_token::SpaceBearerToken::NodeApiInternal,
         );
@@ -133,31 +133,29 @@ impl KubernetesSubstrate {
             });
         }
         Ok(Some(WorkerApiInternalClient::new(
-            crate::controllers::substrate::node_api_channel(
+            pplx_space_substrate::node_api_channel(
                 channel,
                 pplx_space_bearer_token::SpaceBearerToken::NodeApiInternal,
             ),
         )))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn builder_node_client(
-        &self,
-    ) -> Result<BuilderClient, ControllerError> {
+    pub(crate) async fn builder_node_client(&self) -> Result<BuilderClient, ControllerError> {
         self.builder_node_client_at("space-builder-node-api:9800")
             .await
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn builder_node_client_at(
+    pub(crate) async fn builder_node_client_at(
         &self,
         addr: &str,
     ) -> Result<BuilderClient, ControllerError> {
         let endpoint = node_api_endpoint(
             addr,
             POD_WORKER_CONNECT_TIMEOUT,
-            crate::controllers::substrate::NODE_RPC_TIMEOUT,
+            pplx_space_substrate::NODE_RPC_TIMEOUT,
         )
         .map_err(ControllerError::from)?;
-        let channel = crate::controllers::substrate::node_api_connect_endpoint(endpoint)
+        let channel = pplx_space_substrate::node_api_connect_endpoint(endpoint)
             .await?
             .connect_with_retry(
                 "builder-node-api",
@@ -170,11 +168,9 @@ impl KubernetesSubstrate {
                     "builder node-api not available: {err}"
                 ))
             })?;
-        Ok(BuilderClient::new(
-            crate::controllers::substrate::node_api_channel(
-                channel,
-                pplx_space_bearer_token::SpaceBearerToken::NodeApi,
-            ),
-        ))
+        Ok(BuilderClient::new(pplx_space_substrate::node_api_channel(
+            channel,
+            pplx_space_bearer_token::SpaceBearerToken::NodeApi,
+        )))
     }
 }

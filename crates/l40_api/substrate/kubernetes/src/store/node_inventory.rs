@@ -11,7 +11,7 @@ impl K8sStore {
     /// `instance_id` is the EC2 instance the Node's `providerID` names.
     /// `None` keeps the recorded instance while the Node's UID is unchanged;
     /// on a UID change it clears it, since a new Node may be another machine.
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_k8s_node_inventory(
+    pub(crate) async fn persist_k8s_node_inventory(
         &self,
         upsert: K8sNodeRoleUpsert<'_>,
     ) -> Result<bool, SubstrateError> {
@@ -31,7 +31,7 @@ impl K8sStore {
 
     /// Demote stale ready rows missing from a credible full-cluster Kubernetes
     /// membership snapshot without deleting node or sandbox placement records.
-    pub(in crate::controllers::substrate::kubernetes) async fn demote_unobserved_k8s_nodes(
+    pub(crate) async fn demote_unobserved_k8s_nodes(
         &self,
         live_node_names: &[String],
         missing_grace: Duration,
@@ -165,7 +165,7 @@ impl K8sStore {
                         "failed to re-check node tombstone"
                     }
                 };
-                crate::controllers::substrate::substrate_db_error(what, &source)
+                pplx_space_substrate::substrate_db_error(what, &source)
             }
         })
     }

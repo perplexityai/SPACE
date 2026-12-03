@@ -21,7 +21,7 @@ use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::test_fixtures::k8s_store_postgres_tests::*;
+use crate::test_fixtures::k8s_store_postgres_tests::*;
 use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
@@ -313,7 +313,7 @@ async fn postgres_store_with_max_connections(max_connections: u32) -> TestResult
         store: K8sStore::new(
             pool.clone(),
             "space".to_string(),
-            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
         ),
         pool,
         _db: db,
@@ -1056,7 +1056,7 @@ async fn started_recovery_handoff_reports_lost_ownership() -> TestResult {
 async fn finish_suspended_execution_for_test(
     fixture: &PostgresStore,
     sandbox_id: SandboxId,
-) -> TestResult<super::super::super::PublishedLocalArtifact> {
+) -> TestResult<pplx_space_substrate::PublishedLocalArtifact> {
     finish_suspended_execution_with_artifact(fixture, sandbox_id, LocalArtifactId::new()).await
 }
 
@@ -1067,7 +1067,7 @@ async fn finish_suspended_execution_with_artifact(
     fixture: &PostgresStore,
     sandbox_id: SandboxId,
     artifact_id: LocalArtifactId,
-) -> TestResult<super::super::super::PublishedLocalArtifact> {
+) -> TestResult<pplx_space_substrate::PublishedLocalArtifact> {
     let claim = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -1116,7 +1116,7 @@ async fn finish_suspended_execution_with_artifact(
     let pod_uid = execution
         .pod_uid
         .expect("test execution must have a pod UID");
-    let published_artifact = super::super::super::PublishedLocalArtifact {
+    let published_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: artifact_id,
         kind: ArtifactKind::Full,
     };
@@ -5408,7 +5408,7 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
     let store = K8sStore::new(
         fixture.pool.clone(),
         "space".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let generation = execution.generation;
     let persist = tokio::spawn(async move {
@@ -5799,7 +5799,7 @@ async fn seed_started_evacuation_restoring(
     {
         return Err("the evacuation suspend claim matched nothing".into());
     }
-    let artifact = super::super::super::PublishedLocalArtifact {
+    let artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -6788,7 +6788,7 @@ async fn finish_suspended_execution_rejects_uncommitted_running_execution(
             sandbox_id,
             generation,
             &pod_uid,
-            super::super::super::PublishedLocalArtifact {
+            pplx_space_substrate::PublishedLocalArtifact {
                 id: LocalArtifactId::new(),
                 kind: ArtifactKind::Full,
             },
@@ -6811,7 +6811,7 @@ async fn suspend_commit_rejects_artifact_claimed_for_prune(fixture: &PostgresSto
     let typed_sandbox_id = sandbox_id;
     let (generation, pod_uid) = seed_suspending(fixture, sandbox_id).await?;
 
-    let published_artifact = super::super::super::PublishedLocalArtifact {
+    let published_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -6867,7 +6867,7 @@ async fn finish_suspended_execution_rejects_mismatched_artifact(
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
     let (generation, pod_uid) = seed_suspending(fixture, sandbox_id).await?;
-    let committed_artifact = super::super::super::PublishedLocalArtifact {
+    let committed_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -6881,7 +6881,7 @@ async fn finish_suspended_execution_rejects_mismatched_artifact(
         )
         .await?;
 
-    let mismatched_artifact = super::super::super::PublishedLocalArtifact {
+    let mismatched_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -6915,7 +6915,7 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
     let pod_uid = execution
         .pod_uid
         .expect("seeded execution must have a pod UID");
-    let published_artifact = super::super::super::PublishedLocalArtifact {
+    let published_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -6967,7 +6967,7 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
         "the retirement handoff must accept the exact artifact after projection finalizes"
     );
 
-    let mismatched_artifact = super::super::super::PublishedLocalArtifact {
+    let mismatched_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -7028,7 +7028,7 @@ async fn finish_suspended_execution_accepts_matching_projection_race(
         return Err("the successor execution was not retired".into());
     }
 
-    let successor_artifact = super::super::super::PublishedLocalArtifact {
+    let successor_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -7297,7 +7297,7 @@ async fn suspend_commit_finishes_after_exact_execution_is_forgotten(
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
     let pod_uid = PodUid::parse("forgotten-suspend-pod-uid")?;
-    let published_artifact = super::super::super::PublishedLocalArtifact {
+    let published_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -7389,7 +7389,7 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
     ];
     for (case, source_node, before_suspend, live_location, accepted) in cases {
         let sandbox_id = SandboxId::new();
-        let artifact = super::super::super::PublishedLocalArtifact {
+        let artifact = pplx_space_substrate::PublishedLocalArtifact {
             id: LocalArtifactId::new(),
             kind: ArtifactKind::Full,
         };
@@ -7525,7 +7525,7 @@ async fn committed_suspend_artifact_belongs_to_the_active_execution(
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
     let stale_artifact_id = LocalArtifactId::new();
-    let current_artifact = super::super::super::PublishedLocalArtifact {
+    let current_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -7611,7 +7611,7 @@ async fn stale_worker_suspend_result_cannot_retire_replacement() -> TestResult {
     let fixture = postgres_store().await?;
     let sandbox_id = SandboxId::new();
     let typed_sandbox_id = sandbox_id;
-    let stale_artifact = super::super::super::PublishedLocalArtifact {
+    let stale_artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };
@@ -9115,7 +9115,7 @@ async fn stale_restore_rollback_is_guarded_by_lease_token(fixture: &PostgresStor
             id,
             Some(old_token),
             None,
-            crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+            pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
         )
         .await?;
     // A stale-token rollback must not flip the newer retry to `suspended`
@@ -9143,7 +9143,7 @@ async fn stale_restore_rollback_is_guarded_by_lease_token(fixture: &PostgresStor
             id,
             Some(new_token),
             None,
-            crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+            pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
         )
         .await?;
     // A matching-token rollback reverts, and leaving `restoring` clears the
@@ -9191,7 +9191,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
                 fresh_clean_id,
                 None,
                 None,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
     }
@@ -9270,7 +9270,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
                 redrove_clean_id,
                 None,
                 None,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
     }
@@ -9303,7 +9303,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
                 fresh_timeout_id,
                 None,
                 None,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
     }
@@ -9354,7 +9354,7 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
                 redrove_timeout_id,
                 None,
                 None,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
     }
@@ -10264,7 +10264,7 @@ async fn a_contended_execution_guard_answers_retryable_not_failed() -> TestResul
     let store = K8sStore::new(
         store_pool,
         "space".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let typed = sandbox_id;
 
@@ -10281,7 +10281,7 @@ async fn a_contended_execution_guard_answers_retryable_not_failed() -> TestResul
         matches!(error, SubstrateError::LockContention { .. }),
         "a held row lock must classify as contention, got {error:?}"
     );
-    let surfaced: crate::controllers::ControllerError = error.into();
+    let surfaced: pplx_space_substrate::ControllerError = error.into();
     assert_eq!(
         surfaced.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -10335,7 +10335,7 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
     let store = K8sStore::new(
         store_pool,
         "space".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let node_id = NodeId::new();
 
@@ -10367,7 +10367,7 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
         matches!(converging, SubstrateError::LockContention { .. }),
         "a wake's placement write must stay classified as contention, got {converging:?}"
     );
-    let surfaced: crate::controllers::ControllerError = converging.into();
+    let surfaced: pplx_space_substrate::ControllerError = converging.into();
     assert_eq!(
         surfaced.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -10385,7 +10385,7 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
         matches!(duplicating, SubstrateError::Failed { .. }),
         "a create's placement write must be demoted, not reported retryable, got {duplicating:?}"
     );
-    let surfaced: crate::controllers::ControllerError = duplicating.into();
+    let surfaced: pplx_space_substrate::ControllerError = duplicating.into();
     assert_eq!(
         surfaced.status(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -10576,7 +10576,7 @@ async fn seed_evacuated_suspended(fixture: &PostgresStore, sandbox_id: SandboxId
     }
     let generation = ExecutionGeneration::new(generation)?;
     let pod_uid = PodUid::parse(&pod_uid)?;
-    let artifact = super::super::super::PublishedLocalArtifact {
+    let artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };

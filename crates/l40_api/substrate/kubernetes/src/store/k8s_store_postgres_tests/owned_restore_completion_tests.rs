@@ -131,7 +131,7 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 sandbox_id,
                 Some(token),
                 None,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
         let SandboxRecord {

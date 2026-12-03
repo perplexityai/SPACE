@@ -970,7 +970,7 @@ impl KubernetesSubstrate {
 
     /// Idempotent best-effort delete of each tracked pod name. An already-gone
     /// pod is the expected case, not a failure.
-    pub(in crate::controllers::substrate::kubernetes) async fn delete_tracked_pods(
+    pub(crate) async fn delete_tracked_pods(
         &self,
         pod_names: Vec<String>,
     ) -> Result<(), SubstrateError> {

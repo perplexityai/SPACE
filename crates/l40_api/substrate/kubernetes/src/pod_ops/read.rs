@@ -2,14 +2,14 @@
 //! and remembering the node a resolved pod landed on.
 
 use super::*;
-use crate::controllers::substrate::kubernetes::wait_ready::{
+use crate::wait_ready::{
     PodGet, PodProxyWaitTarget, ReadinessFallbackPermit, cached_settles_pre_ip,
 };
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
 #[derive(Debug)]
-pub(in crate::controllers::substrate::kubernetes) enum ReadinessFallback {
+pub(crate) enum ReadinessFallback {
     Ip((PodIp, PodIpSource), Option<u64>),
     PendingAlive,
     TerminalOrAbsent,
@@ -71,7 +71,7 @@ impl<'a> ReadinessLookupMode<'a> {
 /// Failure observed by a shared in-flight single-pod `GET` in
 /// `KubernetesSubstrate::pod_get_coalescer`.
 #[derive(Debug)]
-pub(in crate::controllers::substrate::kubernetes) enum PodGetFailure {
+pub(crate) enum PodGetFailure {
     Kube(KubeError),
     TimedOut(Duration),
 }
@@ -115,7 +115,7 @@ enum ResolutionGetKind<'a> {
 /// How [`KubernetesSubstrate::lookup_cached_pod`] decides whether a cached
 /// [`SandboxPodView`] is authoritative while the reflector watch is healthy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum CacheTrustPolicy {
+pub(crate) enum CacheTrustPolicy {
     /// Trusts settled entries (`status.podIP`, terminal phase, or unbound
     /// `Pending+Unschedulable`) on a healthy watch; unsettled `Pending` waits
     /// on `pod_events` up to `reflector_wait` and then falls through to `GET`.
@@ -255,7 +255,7 @@ impl KubernetesSubstrate {
     /// Reads `pod_name` trusting the reflector cache only once the cached
     /// status is settled on a healthy watch, falling back to a bounded,
     /// coalesced `GET` on unsettled `Pending` entries or an unhealthy watch.
-    pub(in crate::controllers::substrate::kubernetes) async fn read_sandbox_pod_settled(
+    pub(crate) async fn read_sandbox_pod_settled(
         &self,
         pod_name: &str,
     ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
@@ -323,7 +323,7 @@ impl KubernetesSubstrate {
     /// Used before reusing annotations stamped on an existing restore pod so a
     /// deleted `Pending` pod still lingering in the reflector cache cannot mask
     /// a newer remote snapshot in Postgres.
-    pub(in crate::controllers::substrate::kubernetes) async fn read_sandbox_pod_settled_bounded(
+    pub(crate) async fn read_sandbox_pod_settled_bounded(
         &self,
         pod_name: &str,
         expected_uid: Option<&str>,
@@ -351,9 +351,7 @@ impl KubernetesSubstrate {
             .healthy_watch_generation(self.pod_reflector_ready.is_ready())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) fn pod_reflector_watch_healthy(
-        &self,
-    ) -> bool {
+    pub(crate) fn pod_reflector_watch_healthy(&self) -> bool {
         self.healthy_pod_watch_generation().is_some()
     }
 
@@ -431,7 +429,7 @@ impl KubernetesSubstrate {
         probe()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn read_cached_sandbox_pod_for_uid(
+    pub(crate) async fn read_cached_sandbox_pod_for_uid(
         &self,
         pod_name: &str,
         expected_uid: Option<&str>,
@@ -565,7 +563,7 @@ impl KubernetesSubstrate {
     /// joins a pre-caller non-terminal pod without an assigned IP (including an
     /// unbound `Pending + Unschedulable` pod that could bind before the caller
     /// arrived).
-    pub(in crate::controllers::substrate::kubernetes) async fn fetch_sandbox_pod_bounded(
+    pub(crate) async fn fetch_sandbox_pod_bounded(
         &self,
         pod_name: &str,
         expected_uid: Option<&str>,
@@ -777,7 +775,7 @@ impl KubernetesSubstrate {
     /// two paths is not retryable even for operations that converge. Relaxing
     /// either one requires threading the disposition down through it, not
     /// flipping the constant.
-    pub(in crate::controllers::substrate::kubernetes) async fn remember_pod_node_placement(
+    pub(crate) async fn remember_pod_node_placement(
         &self,
         sandbox_id: SandboxId,
         pod: &SandboxPodView,
@@ -843,7 +841,7 @@ impl KubernetesSubstrate {
     /// Read-only counterpart to the repairing resolver. Missing, terminal, or
     /// replaced pods belong to recovery; a reachability probe cannot delete
     /// them or change execution tracking while its request can be cancelled.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_reachable_pod_ip(
+    pub(crate) async fn resolve_reachable_pod_ip(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<PodIp>, SubstrateError> {
@@ -917,7 +915,7 @@ impl KubernetesSubstrate {
             .flatten())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip(
+    pub(crate) async fn resolve_pod_ip(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<PodIp>, SubstrateError> {
@@ -927,7 +925,7 @@ impl KubernetesSubstrate {
             .map(|pod| pod.ip))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip_settled(
+    pub(crate) async fn resolve_pod_ip_settled(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<PodIp>, SubstrateError> {
@@ -942,7 +940,7 @@ impl KubernetesSubstrate {
     /// IP unresolved so readiness can keep observing the shared reflector.
     /// Only an address for the execution and pod `target` names is returned,
     /// with where it comes from.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_ip_for_readiness(
+    pub(crate) async fn resolve_pod_ip_for_readiness(
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
@@ -956,7 +954,7 @@ impl KubernetesSubstrate {
             .await
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_cached_pod_ip_for_readiness(
+    pub(crate) async fn resolve_cached_pod_ip_for_readiness(
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
@@ -995,7 +993,7 @@ impl KubernetesSubstrate {
         res
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn fallback_resolve_pod_ip_for_readiness(
+    pub(crate) async fn fallback_resolve_pod_ip_for_readiness(
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
@@ -1062,7 +1060,7 @@ impl KubernetesSubstrate {
 
     /// [`Self::resolve_pod_ip`], with the identity of the pod the address
     /// belongs to.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_instance(
+    pub(crate) async fn resolve_pod_instance(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
@@ -1078,7 +1076,7 @@ impl KubernetesSubstrate {
     /// Like [`Self::resolve_pod_instance`], but requires an IP-settled view on
     /// cached `Pending` entries so callers that treat `Ok(None)` as "no live
     /// runtime" re-verify via `pod_events` / bounded `GET` before skipping RPCs.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_instance_settled(
+    pub(crate) async fn resolve_pod_instance_settled(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
@@ -1529,7 +1527,7 @@ impl KubernetesSubstrate {
             }
         } else if self.k8s.activation_client_attribution.is_enabled()
             && let Some(pod_uid) = pod_uid.as_deref()
-            && crate::controllers::substrate::kubernetes::store::attribution_update(
+            && crate::store::attribution_update(
                 &row.lifecycle,
                 Some(pod_uid),
                 Some(pod_uid),

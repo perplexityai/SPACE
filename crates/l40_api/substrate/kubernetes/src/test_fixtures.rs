@@ -49,9 +49,9 @@ use pplx_space_template_model::TemplateName;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::controllers::substrate::SubstrateAdapter;
-use crate::controllers::substrate::kubernetes::test_substrate::assemble_substrate;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::test_substrate::assemble_substrate;
+use pplx_space_substrate::SubstrateAdapter;
 
 pub use super::pool::resolve_pool_template_release_for_tests;
 pub use super::test_substrate::seeded_substrate;
@@ -1140,7 +1140,7 @@ pub async fn restore_for_user(
     metric_identity: SandboxApiMetricIdentity,
     sandbox_id: SandboxId,
     options: ActivationOptions,
-    charge: crate::controllers::substrate::RecoveryCharge,
+    charge: pplx_space_substrate::RecoveryCharge,
     target: SandboxLifecycle,
 ) -> Result<ActivationCompletion, SubstrateError> {
     substrate
@@ -1159,7 +1159,7 @@ pub async fn wake_with_activity(
     sandbox: &Sandbox,
     timeout: Duration,
     metric_identity: SandboxApiMetricIdentity,
-    charge: crate::controllers::substrate::RecoveryCharge,
+    charge: pplx_space_substrate::RecoveryCharge,
     activity: Option<ExecutionActivityKind>,
 ) -> Result<ExecutionActivation, SubstrateError> {
     substrate
@@ -1551,7 +1551,7 @@ pub mod pooled_adoption {
 
     use super::adapter_characterization_tests::*;
 
-    use crate::controllers::substrate::{PooledExecutionClaim, PooledExecutionClaimRequest};
+    use pplx_space_substrate::{PooledExecutionClaim, PooledExecutionClaimRequest};
     pub const POOLED_POD_NAME: &str = "space-sbx-pooled-g1";
 
     pub const POOLED_POD_UID: &str = "pooled-pod-uid";
@@ -1798,6 +1798,30 @@ pub mod hydration_and_suspend {
 
     pub const HYDRATE_POD: &str = "space-sbx-hydrate-g2";
 
+    /// Long enough that a correct suspend retirement never misses it on a slow
+    /// runner; the doubles answer the DELETE and the absence check immediately.
+    pub const BLOCKING_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// Mark `artifact` as the sandbox's current full suspend artifact: the
+    /// marker a node's suspend publication sets.
+    pub async fn mark_suspend_artifact(
+        pool: &(impl Clone + Into<Db>),
+        sandbox_id: SandboxId,
+        artifact: LocalArtifactId,
+    ) -> Result<(), BoxError> {
+        let db: Db = pool.clone().into();
+        let mut tx = db.begin().await?;
+        pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+            &mut tx,
+            sandbox_id,
+            Some((artifact, ArtifactKind::Full)),
+            pplx_space_snapshot_model::ArtifactOrigin::Suspend,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     #[derive(Debug, Clone, Copy)]
     pub enum HydrationPod {
         /// The apiserver has no pod at the execution's name.
@@ -1987,7 +2011,7 @@ pub mod k8s_store_postgres_tests {
         let store = K8sStore::new(
             pool.clone(),
             "space".to_string(),
-            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
         );
         match store.begin_restore_lifecycle(sandbox_id, false).await? {
             RestoreClaim::FreshFromSuspended {
@@ -2006,7 +2030,7 @@ pub mod adapter_characterization_tests {
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::debug_reads;
 
-    use crate::controllers::substrate::{ActorRef, CreateBootMode, SandboxResources, TemplateRef};
+    use pplx_space_substrate::{ActorRef, CreateBootMode, SandboxResources, TemplateRef};
     pub type TestResult = Result<(), BoxError>;
 
     /// A documentation-range (TEST-NET-1) address for pods no test intends to

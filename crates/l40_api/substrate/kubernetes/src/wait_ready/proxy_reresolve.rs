@@ -13,9 +13,9 @@ fn pod_rv(pod: &SandboxPodView) -> Option<u64> {
     pod.resource_version()?.parse().ok()
 }
 
-pub(in crate::controllers::substrate::kubernetes) type TermKey = (Option<String>, Option<String>);
+pub(crate) type TermKey = (Option<String>, Option<String>);
 
-pub(in crate::controllers::substrate::kubernetes) fn pod_term_key(p: &SandboxPodView) -> TermKey {
+pub(crate) fn pod_term_key(p: &SandboxPodView) -> TermKey {
     (
         p.uid().map(str::to_owned),
         p.resource_version().map(str::to_owned),
@@ -23,7 +23,7 @@ pub(in crate::controllers::substrate::kubernetes) fn pod_term_key(p: &SandboxPod
 }
 
 #[derive(Default)]
-pub(in crate::controllers::substrate::kubernetes) struct PreIpHandoff {
+pub(crate) struct PreIpHandoff {
     unseen_get_done: AtomicBool,
     from_live_get: AtomicBool,
     has_live_rv: AtomicBool,
@@ -32,7 +32,7 @@ pub(in crate::controllers::substrate::kubernetes) struct PreIpHandoff {
 }
 
 impl PreIpHandoff {
-    pub(in crate::controllers::substrate::kubernetes) fn mark_unseen_get_done(&self) {
+    pub(crate) fn mark_unseen_get_done(&self) {
         self.unseen_get_done.store(true, Ordering::Relaxed);
     }
 
@@ -40,7 +40,7 @@ impl PreIpHandoff {
         self.unseen_get_done.load(Ordering::Relaxed)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) fn set_checked_term(&self, key: TermKey) {
+    pub(crate) fn set_checked_term(&self, key: TermKey) {
         *self.checked_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
 
@@ -51,7 +51,7 @@ impl PreIpHandoff {
             .clone()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) fn record_live_get(&self, rv: Option<u64>) {
+    pub(crate) fn record_live_get(&self, rv: Option<u64>) {
         self.from_live_get.store(true, Ordering::Relaxed);
         self.has_live_rv.store(rv.is_some(), Ordering::Relaxed);
         self.live_rv.store(rv.unwrap_or(0), Ordering::Relaxed);

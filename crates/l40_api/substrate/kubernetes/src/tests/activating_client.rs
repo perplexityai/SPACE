@@ -13,10 +13,10 @@ use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::pod_ops::{
+use crate::pod_ops::{
     ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership,
 };
-use crate::controllers::substrate::{KeyResolution, SubstrateError};
+use pplx_space_substrate::{KeyResolution, SubstrateError};
 
 /// A started sandbox recorded as activated by `background-client`, whose
 /// generation-2 execution lost its pod; a ready portable snapshot lets
@@ -146,7 +146,7 @@ async fn a_rebuilt_pod_is_labeled_with_its_activating_client(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = sandbox_with_a_lost_background_execution(&pool).await?;
-    let mut sandbox = crate::controllers::sandbox::fetch_sandbox(&pool, sandbox_id)
+    let mut sandbox = pplx_space_substrate::fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
     // The caller's copy is stale: the rebuild reads the record from the row.
@@ -204,11 +204,11 @@ async fn a_rebuilt_pod_is_labeled_with_its_activating_client(
 #[derive(Default)]
 struct AtLiveCap(Mutex<usize>, bool);
 
-impl crate::controllers::substrate::ActivationAdmission for AtLiveCap {
+impl pplx_space_substrate::ActivationAdmission for AtLiveCap {
     fn admit(
         &self,
-        _class: crate::controllers::substrate::ActivationAdmissionClass,
-    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+        _class: pplx_space_substrate::ActivationAdmissionClass,
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 
@@ -216,7 +216,7 @@ impl crate::controllers::substrate::ActivationAdmission for AtLiveCap {
         &self,
         _client: ClientId,
         _sandbox: SandboxId,
-    ) -> crate::controllers::substrate::LiveCapFuture<'_> {
+    ) -> pplx_space_substrate::LiveCapFuture<'_> {
         *self.0.lock().expect("count mutex poisoned") += 1;
         Box::pin(async { Err(at_cap()) })
     }
@@ -225,7 +225,7 @@ impl crate::controllers::substrate::ActivationAdmission for AtLiveCap {
         &self,
         _client: ClientId,
         _sandbox: SandboxId,
-    ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
         *self.0.lock().expect("count mutex poisoned") += 1;
         Box::pin(async { Err(at_cap()) })
     }
@@ -243,10 +243,10 @@ impl crate::controllers::substrate::ActivationAdmission for AtLiveCap {
 async fn no_configured_cap_skips_the_takeover_precheck() {
     let substrate = substrate_with_unreachable_store();
     let admission = Arc::new(AtLiveCap(Mutex::new(0), true));
-    let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
         Some(&admission),
-        crate::controllers::substrate::CapPolicy::Check,
-        crate::controllers::substrate::ActivationAttribution::inherit_unresolved(),
+        pplx_space_substrate::CapPolicy::Check,
+        pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
     substrate
         .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new())
@@ -257,10 +257,10 @@ async fn no_configured_cap_skips_the_takeover_precheck() {
     // Configured, the same call reads the record, so the unreachable store
     // fails it: the skip above is what kept the read away.
     let configured = Arc::new(AtLiveCap::default());
-    let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
         Some(&configured),
-        crate::controllers::substrate::CapPolicy::Check,
-        crate::controllers::substrate::ActivationAttribution::inherit_unresolved(),
+        pplx_space_substrate::CapPolicy::Check,
+        pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
     substrate
         .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new())
@@ -268,11 +268,11 @@ async fn no_configured_cap_skips_the_takeover_precheck() {
         .expect_err("a configured cap reads the record first");
 }
 
-fn at_cap() -> crate::controllers::substrate::ActivationAdmissionRejection {
-    crate::controllers::substrate::ActivationAdmissionRejection::new(
+fn at_cap() -> pplx_space_substrate::ActivationAdmissionRejection {
+    pplx_space_substrate::ActivationAdmissionRejection::new(
         "client live sandbox cap reached".to_string(),
         Some(std::time::Duration::from_secs(5)),
-        crate::controllers::substrate::ActivationRejectionKind::LiveCap,
+        pplx_space_substrate::ActivationRejectionKind::LiveCap,
     )
 }
 
@@ -283,22 +283,19 @@ fn at_cap() -> crate::controllers::substrate::ActivationAdmissionRejection {
 /// Kubernetes only: Direct has no check point (the "Per-client live cap"
 /// row in `direct.rs`'s gap table).
 #[rstest::rstest]
-#[case::checked_where_the_pod_is_created(crate::controllers::substrate::CapPolicy::Check, true)]
-#[case::a_call_that_claimed_no_lease(
-    crate::controllers::substrate::CapPolicy::ReserveAtClaim,
-    true
-)]
-#[case::reserved_upstream(crate::controllers::substrate::CapPolicy::Reserved, false)]
-#[case::not_capped(crate::controllers::substrate::CapPolicy::Skip, false)]
+#[case::checked_where_the_pod_is_created(pplx_space_substrate::CapPolicy::Check, true)]
+#[case::a_call_that_claimed_no_lease(pplx_space_substrate::CapPolicy::ReserveAtClaim, true)]
+#[case::reserved_upstream(pplx_space_substrate::CapPolicy::Reserved, false)]
+#[case::not_capped(pplx_space_substrate::CapPolicy::Skip, false)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_pod_create_is_checked_against_the_live_cap_by_its_cap_policy(
-    #[case] cap: crate::controllers::substrate::CapPolicy,
+    #[case] cap: pplx_space_substrate::CapPolicy,
     #[case] checked: bool,
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = sandbox_with_a_lost_background_execution(&pool).await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
@@ -307,10 +304,10 @@ async fn a_pod_create_is_checked_against_the_live_cap_by_its_cap_policy(
         mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
     );
     let admission = Arc::new(AtLiveCap::default());
-    let charge = crate::controllers::substrate::RecoveryCharge::exempt(
+    let charge = pplx_space_substrate::RecoveryCharge::exempt(
         Some(&admission),
         cap,
-        crate::controllers::substrate::ActivationAttribution::inherit_unresolved(),
+        pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
 
     let result = substrate
@@ -452,12 +449,12 @@ async fn a_record_only_repair_leaves_the_execution_state_alone() -> TestResult {
 /// activation names a client, and tracking it leaves the record as it was.
 #[tokio::test(flavor = "current_thread")]
 async fn attribution_off_leaves_the_pod_unlabeled_and_the_record_alone() -> TestResult {
-    use crate::controllers::substrate::ActivationClientAttribution;
+    use pplx_space_substrate::ActivationClientAttribution;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = sandbox_with_a_lost_background_execution(&pool).await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&pool, sandbox_id)
         .await?
         .expect("inserted sandbox must be visible");
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
@@ -580,10 +577,10 @@ async fn a_redrive_checks_the_cap_only_for_a_pod_still_unschedulable(
     let substrate =
         substrate_with_store_and_client(pool, pod_get_client(pinned_pod(pod_name, bound_to)));
     let admission = Arc::new(AtLiveCap::default());
-    let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
         Some(&admission),
-        crate::controllers::substrate::CapPolicy::Check,
-        crate::controllers::substrate::ActivationAttribution::inherit_unresolved(),
+        pplx_space_substrate::CapPolicy::Check,
+        pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
     let mut sandbox = test_sandbox_with_lifecycle("restoring");
     sandbox.activating_client_id = Some(ClientId::parse("alpha")?);

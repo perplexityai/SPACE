@@ -7,7 +7,7 @@ use pplx_space_sandbox_store::k8s_executions::pod_tracking as k8s_execution_pod_
 use pplx_space_sandbox_store::pod_tracking;
 
 impl K8sStore {
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_pod_tracking(
+    pub(crate) async fn forget_pod_tracking(
         &self,
         sandbox_id: SandboxId,
         placement_clock: PlacementClock,
@@ -49,7 +49,7 @@ impl K8sStore {
         Ok(())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_pod_tracking_if_generation(
+    pub(crate) async fn forget_pod_tracking_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -69,7 +69,7 @@ impl K8sStore {
         .map(PodTrackingCleanup::retired)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_missing_pod_tracking_if_unchanged(
+    pub(crate) async fn forget_missing_pod_tracking_if_unchanged(
         &self,
         sandbox_id: SandboxId,
         observed_row: &ActiveExecutionStatusRow,
@@ -128,7 +128,7 @@ impl K8sStore {
     /// The check and the retirement share one transaction under the
     /// execution-mutation lock execution creation also takes, so a start can't
     /// slip a new execution in between. `Ok(false)` changes nothing.
-    pub(in crate::controllers::substrate::kubernetes) async fn retire_executions_predating_current_stop(
+    pub(crate) async fn retire_executions_predating_current_stop(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
@@ -163,7 +163,7 @@ impl K8sStore {
     /// pinned disk artifact, has no active execution, and is still placed on
     /// `source_node_id` or already released; see
     /// [`pod_tracking::release_published_stopped_evacuation`].
-    pub(in crate::controllers::substrate::kubernetes) async fn release_stopped_evacuation_placement(
+    pub(crate) async fn release_stopped_evacuation_placement(
         &self,
         sandbox_id: SandboxId,
         source_node_id: NodeId,
@@ -195,7 +195,7 @@ impl K8sStore {
     /// caller reports the supersession instead of clearing a row it never saw.
     /// The sandbox lock is the same one every multi-row execution mutation
     /// takes, so the check and the clear cannot straddle a concurrent create.
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_pod_tracking_if_no_active_execution(
+    pub(crate) async fn forget_pod_tracking_if_no_active_execution(
         &self,
         sandbox_id: SandboxId,
         placement_clock: PlacementClock,
@@ -243,7 +243,7 @@ impl K8sStore {
     /// A filled UID is a pod the row didn't track before, so the sandbox's
     /// record is set to `pod_client`, the pod's `space.pplx.net/client-id`
     /// label, in the same transaction (see `runtime_attribution`).
-    pub(in crate::controllers::substrate::kubernetes) async fn backfill_missing_pod_uid(
+    pub(crate) async fn backfill_missing_pod_uid(
         &self,
         sandbox_id: SandboxId,
         identity: &ExecutionIdentity,
@@ -306,7 +306,7 @@ impl K8sStore {
     /// [`Preserve`](PlacementClock::Preserve) it (see that type's docs), which
     /// is the one thing [`Self::forget_pod_tracking_if_generation`] cannot
     /// express.
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_fenced_pod_tracking(
+    pub(crate) async fn forget_fenced_pod_tracking(
         &self,
         sandbox_id: SandboxId,
         identity: &ExecutionIdentity,
@@ -347,7 +347,7 @@ impl K8sStore {
         Ok(true)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn converge_failed_recovery_after_pod_absence_if_generation(
+    pub(crate) async fn converge_failed_recovery_after_pod_absence_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -420,7 +420,7 @@ impl K8sStore {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn forget_pod_tracking_if_generation_and_attempt(
+    pub(crate) async fn forget_pod_tracking_if_generation_and_attempt(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -448,7 +448,7 @@ impl K8sStore {
     /// belongs to no current or future runtime and is safe to delete under a
     /// UID precondition. Returns `false` when no such row exists, so a pod the
     /// store has no record of is never treated as retired.
-    pub(in crate::controllers::substrate::kubernetes) async fn execution_generation_retired(
+    pub(crate) async fn execution_generation_retired(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -461,7 +461,7 @@ impl K8sStore {
         .db_context("failed to read execution retirement")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn cleanup_replaced_pod_tracking_if_generation(
+    pub(crate) async fn cleanup_replaced_pod_tracking_if_generation(
         &self,
         sandbox_id: SandboxId,
         generation: i64,

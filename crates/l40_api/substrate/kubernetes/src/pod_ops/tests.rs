@@ -30,7 +30,7 @@ fn activation_assignment_retains_the_database_canonical_id_across_clones() {
     let assignment = ActivationAttemptAssignment::new(
         requested_id,
         SandboxTransitionTargetState::Started,
-        crate::controllers::substrate::KeyResolution::Unresolved,
+        pplx_space_substrate::KeyResolution::Unresolved,
     );
 
     assignment.clone().record_assigned(assigned_id, 1);
@@ -969,16 +969,14 @@ mod v2_drain_restore_tests;
 mod stopped_restore_plan_tests {
 
     use super::*;
-    use crate::controllers::sandbox::fetch_sandbox;
-    use crate::controllers::substrate::kubernetes::test_fixtures::{
-        mock_kubernetes_client, substrate_with_store_and_client,
-    };
+    use crate::test_fixtures::{mock_kubernetes_client, substrate_with_store_and_client};
     use pplx_space_db_test_fixtures::publish_ready_disk_artifact;
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_sandbox_model::SandboxId;
     use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
     use pplx_space_snapshot_model::LocalArtifactId;
+    use pplx_space_substrate::fetch_sandbox;
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
     use std::sync::Mutex;
@@ -996,7 +994,7 @@ mod stopped_restore_plan_tests {
     /// every retry defers without minting an execution.
     #[tokio::test(flavor = "current_thread")]
     async fn stopped_start_deferred_on_a_lingering_pod_mints_no_execution() -> TestResult {
-        use crate::controllers::substrate::kubernetes::test_fixtures::{
+        use crate::test_fixtures::{
             running_pod_kubernetes_client_with_create_barrier,
             substrate_with_store_client_proxy_port_and_pod,
         };
@@ -1756,7 +1754,7 @@ mod stopped_restore_plan_tests {
     /// marker (the "Drain and evacuation" gap row in `direct.rs`).
     #[tokio::test(flavor = "current_thread")]
     async fn a_user_start_is_refused_while_a_stopped_re_placement_backs_off() -> TestResult {
-        use crate::controllers::substrate::SubstrateAdapter;
+        use pplx_space_substrate::SubstrateAdapter;
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let pool = db.pool.clone();
         let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
@@ -1772,7 +1770,7 @@ mod stopped_restore_plan_tests {
                 crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
                 sandbox_id,
                 BLOCKING_START,
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
 

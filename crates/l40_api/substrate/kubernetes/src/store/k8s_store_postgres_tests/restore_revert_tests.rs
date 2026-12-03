@@ -176,7 +176,7 @@ async fn insert_execution(
             1,
             activation_attempt_id,
             SandboxTransitionTargetState::Started.as_str(),
-            crate::controllers::substrate::kubernetes::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+            crate::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
         )
         .await?;
     fence.commit().await?;
@@ -391,7 +391,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
                     1,
                     redrive_attempt,
                     SandboxTransitionTargetState::Started.as_str(),
-                    crate::controllers::substrate::kubernetes::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
+                    crate::ACTIVATION_ATTEMPT_LEASE_TTL_SECS,
                 )
                 .await?;
                 takeover.commit().await?;
@@ -421,7 +421,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
                 sandbox_id,
                 case.with_token.then_some(token),
                 claim_attempt,
-                crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
             )
             .await?;
 
@@ -463,7 +463,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         let selected = if case.expected == Expected::NotReverted {
             None
         } else {
-            let sandbox = crate::controllers::sandbox::fetch_sandbox(&fixture.pool, sandbox_id)
+            let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
                 .await?
                 .expect("sandbox row exists");
             fixture
@@ -562,7 +562,7 @@ pub(super) async fn without_retirement_a_failed_restore_revert_moves_only_the_li
             sandbox_id,
             Some(token),
             None,
-            crate::controllers::substrate::AbandonedRestoreRetirement::Disabled,
+            pplx_space_substrate::AbandonedRestoreRetirement::Disabled,
         )
         .await?;
 

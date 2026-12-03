@@ -156,7 +156,7 @@ fn node_json(name: &str, uid: &str) -> serde_json::Value {
 /// so the authority's node check finds it.
 #[tokio::test(flavor = "current_thread")]
 async fn sync_binds_a_registered_builder_to_its_node_uid() -> pplx_space_test_env::TestResult {
-    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_pods_and_nodes;
+    use crate::test_fixtures::substrate_with_store_client_pods_and_nodes;
     use axum::http::{Method, Request, Response, StatusCode};
     use kube::client::{Body, ClientBuilder};
     use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
@@ -271,7 +271,7 @@ async fn sync_binds_a_registered_builder_to_its_node_uid() -> pplx_space_test_en
 /// keeps an instance its row already names.
 #[tokio::test(flavor = "current_thread")]
 async fn sync_records_the_instance_an_aws_provider_id_names() -> pplx_space_test_env::TestResult {
-    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_pods_and_nodes;
+    use crate::test_fixtures::substrate_with_store_client_pods_and_nodes;
     use axum::http::{Request, Response, StatusCode};
     use kube::client::{Body, ClientBuilder};
 

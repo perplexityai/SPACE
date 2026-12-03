@@ -10,7 +10,7 @@ use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 use pplx_space_sandbox_test_fixtures::other_release::LegacyLifecycle;
 
 use super::*;
-use crate::controllers::substrate::{ObservedPod, RecordedExecution};
+use pplx_space_substrate::{ObservedPod, RecordedExecution};
 
 fn client(id: &str) -> ClientId {
     ClientId::parse(id).expect("test client id")
@@ -502,7 +502,7 @@ async fn with_attribution_off_the_uid_fill_leaves_the_record_and_its_lock_alone(
     let store = K8sStore::new(
         fixture.pool.clone(),
         "space".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Disabled,
+        pplx_space_substrate::ActivationClientAttribution::Disabled,
     );
     let sandbox_id = SandboxId::new();
     let pod_name = K8sStore::execution_pod_name(sandbox_id, 1);

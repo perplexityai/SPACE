@@ -45,7 +45,7 @@ enum ReflectorReadiness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ReflectorReadyError {
+pub enum ReflectorReadyError {
     #[error("reflector writer dropped before initial sync")]
     WriterDropped,
 }
@@ -108,7 +108,7 @@ impl ReflectorReady {
         *self.state.borrow() == ReflectorReadiness::Ready
     }
 
-    pub(crate) async fn wait_until_ready(&self) -> Result<(), ReflectorReadyError> {
+    pub async fn wait_until_ready(&self) -> Result<(), ReflectorReadyError> {
         let mut state = self.state.subscribe();
         loop {
             match *state.borrow_and_update() {
@@ -138,7 +138,7 @@ impl ReflectorReady {
 /// Signal broadcast by [`PodEventPublisher`] after updating the sandbox-pod
 /// reflector store or watch-health state.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(in crate::controllers::substrate::kubernetes) enum PodEventSignal {
+pub(crate) enum PodEventSignal {
     /// A single pod (`Apply` or `Delete`) was updated in `Store<SandboxPodView>`.
     Pod(String),
     /// `watcher::Event::InitDone` swapped a rebuilt list buffer into
@@ -293,7 +293,7 @@ impl PodEvents {
     }
 
     #[cfg(test)]
-    pub(in crate::controllers::substrate::kubernetes) fn queued_events(&self) -> usize {
+    pub(crate) fn queued_events(&self) -> usize {
         self.tx.upgrade().map_or(0, |tx| tx.len())
     }
 

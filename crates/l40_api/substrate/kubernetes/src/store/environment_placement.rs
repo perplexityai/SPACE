@@ -2,15 +2,15 @@
 //! gate: the template build's binding, or a fork's source snapshot's.
 
 use super::*;
-use crate::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+use pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate;
 
 impl K8sStore {
     /// The environment work that boots `template` at `content_hash` runs
     /// under `gate`, unparsed: with the gate on, the binding of the release a
     /// create resolves
-    /// ([`crate::controllers::substrate::environment_placement::resolved_work_environment`]),
+    /// ([`pplx_space_substrate_placement::environment_placement::resolved_work_environment`]),
     /// else the named release's.
-    pub(in crate::controllers::substrate::kubernetes) async fn work_environment(
+    pub(crate) async fn work_environment(
         &self,
         gate: EnvironmentPlacementGate,
         template: &str,
@@ -19,12 +19,12 @@ impl K8sStore {
         // A pod may land on any node, so no candidate's own inventory row can
         // gate it: the build's holders have to agree.
         let scope =
-            crate::controllers::substrate::environment_placement::BindingScope::ReleaseOrHolders;
+            pplx_space_substrate_placement::environment_placement::BindingScope::ReleaseOrHolders;
         // A pod requires its work's environment only with the gate on, so
         // only then does it boot the twin a create resolves to; otherwise it
         // boots the named release's build, whose binding it renders.
         if gate.refuses() {
-            crate::controllers::substrate::environment_placement::resolved_work_environment(
+            pplx_space_substrate_placement::environment_placement::resolved_work_environment(
                 gate,
                 &self.pool,
                 template,
@@ -33,7 +33,7 @@ impl K8sStore {
             )
             .await
         } else {
-            crate::controllers::substrate::environment_placement::work_environment(
+            pplx_space_substrate_placement::environment_placement::work_environment(
                 gate,
                 &self.pool,
                 template,
@@ -48,7 +48,7 @@ impl K8sStore {
     /// The environment snapshot `snapshot_id` was produced under, unparsed;
     /// `None` when it records none or there's no such snapshot. A fork boots
     /// its source's disk artifact, so this is the fork's binding.
-    pub(in crate::controllers::substrate::kubernetes) async fn snapshot_environment(
+    pub(crate) async fn snapshot_environment(
         &self,
         snapshot_id: &str,
     ) -> Result<Option<String>, SubstrateError> {
@@ -68,7 +68,7 @@ impl K8sStore {
     /// The environment the ready disk snapshot of `sandbox_id`'s local
     /// artifact `artifact_id` was produced under, unparsed; `None` when it
     /// records none or there's no such snapshot.
-    pub(in crate::controllers::substrate::kubernetes) async fn disk_artifact_environment(
+    pub(crate) async fn disk_artifact_environment(
         &self,
         sandbox_id: SandboxId,
         artifact_id: LocalArtifactId,
@@ -84,7 +84,7 @@ impl K8sStore {
 
     /// [`Self::disk_artifact_environment`] for `sandbox_id`'s current local
     /// artifact.
-    pub(in crate::controllers::substrate::kubernetes) async fn current_disk_artifact_environment(
+    pub(crate) async fn current_disk_artifact_environment(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<String>, SubstrateError> {

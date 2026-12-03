@@ -55,7 +55,7 @@ impl K8sStore {
         .transpose()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn claim_started_recovery(
+    pub(crate) async fn claim_started_recovery(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<StartedRecoveryClaim, SubstrateError> {
@@ -129,7 +129,7 @@ impl K8sStore {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn started_recovery_restore_context(
+    pub(crate) async fn started_recovery_restore_context(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
@@ -211,7 +211,7 @@ impl K8sStore {
     /// The window reuses the settle bound the lost-sandbox give-up applies
     /// to the same rows, which ties the client's retry window to that
     /// constant. It is well inside the stuck-snapshot reaper's age.
-    pub(in crate::controllers::substrate::kubernetes) async fn started_recovery_source_publishing(
+    pub(crate) async fn started_recovery_source_publishing(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
@@ -224,7 +224,7 @@ impl K8sStore {
         .db_context("failed to check for an in-flight started recovery upload")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn replace_started_recovery_execution(
+    pub(crate) async fn replace_started_recovery_execution(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
@@ -352,7 +352,7 @@ impl K8sStore {
         })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn complete_started_recovery(
+    pub(crate) async fn complete_started_recovery(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -459,7 +459,7 @@ impl K8sStore {
         Ok(())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn observe_started_recovery(
+    pub(crate) async fn observe_started_recovery(
         &self,
         sandbox_id: SandboxId,
         generation: i64,

@@ -384,7 +384,7 @@ async fn owner_rolls_back_before_its_wake(
             sandbox_id,
             Some(owner_token),
             None,
-            crate::controllers::substrate::AbandonedRestoreRetirement::Disabled,
+            pplx_space_substrate::AbandonedRestoreRetirement::Disabled,
         )
         .await?;
     assert!(

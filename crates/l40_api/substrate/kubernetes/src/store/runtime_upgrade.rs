@@ -3,19 +3,19 @@
 //! catalog's certified edges.
 
 use super::*;
-use crate::controllers::substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecution};
 use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecution};
 
 /// An execution the control plane recorded, with the identity of what it
 /// records: the checkpoint's snapshot for a restore, the published execution
 /// for a start.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::controllers::substrate::kubernetes) struct RecordedActivation {
-    pub(in crate::controllers::substrate::kubernetes) subject: String,
+pub(crate) struct RecordedActivation {
+    pub(crate) subject: String,
     /// The checkpoint's local artifact, for a restore whose snapshot row
     /// records one.
-    pub(in crate::controllers::substrate::kubernetes) local_artifact_id: Option<LocalArtifactId>,
-    pub(in crate::controllers::substrate::kubernetes) execution: RecordedExecution,
+    pub(crate) local_artifact_id: Option<LocalArtifactId>,
+    pub(crate) execution: RecordedExecution,
 }
 
 struct RecordedExecutionRow {
@@ -66,7 +66,7 @@ impl K8sStore {
     /// `storage_uri`, or, for a restore with none, the snapshot of the
     /// sandbox's current local artifact. `None` when no snapshot row records
     /// it. It doesn't select a checkpoint of its own: the restore plan did.
-    pub(in crate::controllers::substrate::kubernetes) async fn restore_checkpoint_execution(
+    pub(crate) async fn restore_checkpoint_execution(
         &self,
         sandbox_id: SandboxId,
         storage_uri: Option<&str>,
@@ -98,7 +98,7 @@ impl K8sStore {
     /// period name the same upgrade, and a later stop names a new one even
     /// with the same execution. `None` when nothing is published, or the
     /// publish carried no execution.
-    pub(in crate::controllers::substrate::kubernetes) async fn last_published_execution(
+    pub(crate) async fn last_published_execution(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<RecordedActivation>, SubstrateError> {
@@ -111,7 +111,7 @@ impl K8sStore {
     }
 
     /// Every environment in the catalog that isn't retired, with its edges.
-    pub(in crate::controllers::substrate::kubernetes) async fn unretired_runtime_environments(
+    pub(crate) async fn unretired_runtime_environments(
         &self,
     ) -> Result<Vec<CatalogEnvironment>, SubstrateError> {
         let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(&self.pool)
@@ -127,7 +127,7 @@ impl K8sStore {
     }
 
     /// The cluster's runtime environment policy.
-    pub(in crate::controllers::substrate::kubernetes) async fn runtime_environment_policy(
+    pub(crate) async fn runtime_environment_policy(
         &self,
     ) -> Result<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicy, SubstrateError>
     {
@@ -135,12 +135,10 @@ impl K8sStore {
         pplx_space_runtime_environment_policy_store::get(&self.pool)
             .await
             .map_err(|error| match error {
-                GetPolicyError::Database(error) => {
-                    crate::controllers::substrate::substrate_db_error(
-                        "failed to read the runtime environment policy",
-                        &error,
-                    )
-                }
+                GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
+                    "failed to read the runtime environment policy",
+                    &error,
+                ),
                 error => SubstrateError::Failed {
                     message: format!("failed to read the runtime environment policy: {error}"),
                 },

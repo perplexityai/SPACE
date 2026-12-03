@@ -4,36 +4,34 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) struct SelectedWakeOutcome {
-    pub(in crate::controllers::substrate::kubernetes) dispatch: WakeDispatchStatus,
-    pub(in crate::controllers::substrate::kubernetes) landed: bool,
-    pub(in crate::controllers::substrate::kubernetes) pod_ip: Option<PodIp>,
+pub(crate) struct SelectedWakeOutcome {
+    pub(crate) dispatch: WakeDispatchStatus,
+    pub(crate) landed: bool,
+    pub(crate) pod_ip: Option<PodIp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum WakeDispatchStatus {
+pub(crate) enum WakeDispatchStatus {
     NotDispatched,
     MayHaveLanded,
 }
 
 impl WakeDispatchStatus {
-    pub(in crate::controllers::substrate::kubernetes) const fn was_dispatched(self) -> bool {
+    pub(crate) const fn was_dispatched(self) -> bool {
         matches!(self, Self::MayHaveLanded)
     }
 
     /// An operation owner may be released after failure only when no node-side
     /// work or delayed completion receipt can exist.
-    pub(in crate::controllers::substrate::kubernetes) const fn operation_release_is_safe(
-        self,
-    ) -> bool {
+    pub(crate) const fn operation_release_is_safe(self) -> bool {
         matches!(self, Self::NotDispatched)
     }
 }
 
 #[derive(Debug)]
-pub(in crate::controllers::substrate::kubernetes) struct ActivationWakeFailure {
-    pub(in crate::controllers::substrate::kubernetes) error: SubstrateError,
-    pub(in crate::controllers::substrate::kubernetes) dispatch: WakeDispatchStatus,
+pub(crate) struct ActivationWakeFailure {
+    pub(crate) error: SubstrateError,
+    pub(crate) dispatch: WakeDispatchStatus,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,17 +46,15 @@ struct SelectedWakeSettings {
 }
 
 impl ActivationWakeFailure {
-    pub(in crate::controllers::substrate::kubernetes) const fn was_dispatched(&self) -> bool {
+    pub(crate) const fn was_dispatched(&self) -> bool {
         self.dispatch.was_dispatched()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) const fn operation_release_is_safe(
-        &self,
-    ) -> bool {
+    pub(crate) const fn operation_release_is_safe(&self) -> bool {
         self.dispatch.operation_release_is_safe()
     }
 
-    pub(in crate::controllers::substrate::kubernetes) fn into_error(self) -> SubstrateError {
+    pub(crate) fn into_error(self) -> SubstrateError {
         self.error
     }
 }
@@ -68,7 +64,7 @@ impl KubernetesSubstrate {
     /// from the execution row's cached IP. The complete route and immutable
     /// Pod UID fence both the lookup and the persistence CAS so a stale cached
     /// address or same-name replacement cannot receive node-api credentials.
-    pub(in crate::controllers::substrate::kubernetes) async fn selected_wake_pod_ip(
+    pub(crate) async fn selected_wake_pod_ip(
         &self,
         sandbox_id: SandboxId,
         expected: &pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity,
@@ -214,7 +210,7 @@ impl KubernetesSubstrate {
     /// this read prevents a concurrent route replacement from producing a
     /// binding that mixes the predecessor's endpoint with the successor's
     /// generation and Pod name.
-    pub(in crate::controllers::substrate::kubernetes) async fn selected_wake_binding(
+    pub(crate) async fn selected_wake_binding(
         &self,
         sandbox_id: SandboxId,
         expected: &pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity,
@@ -249,7 +245,7 @@ impl KubernetesSubstrate {
     /// completed. A complete route keeps the live Pod/UID/store fences; a
     /// pre-route legacy row uses the same resolver fallback that existed
     /// before route identities were introduced.
-    pub(in crate::controllers::substrate::kubernetes) async fn completed_execution_binding(
+    pub(crate) async fn completed_execution_binding(
         &self,
         sandbox_id: SandboxId,
         execution: &ActiveExecutionStatusRow,
@@ -287,10 +283,7 @@ impl KubernetesSubstrate {
     /// one place prevents individual lifecycle entry points from collapsing a
     /// completed fence into a joined operation or applying the split-receipt
     /// capability to B/B initialization.
-    pub(in crate::controllers::substrate::kubernetes) async fn execute_activation_wake_action<
-        F,
-        D,
-    >(
+    pub(crate) async fn execute_activation_wake_action<F, D>(
         &self,
         sandbox_id: SandboxId,
         action: ActivationWakeAction,
@@ -414,10 +407,7 @@ impl KubernetesSubstrate {
         let wait = async {
             let started_at = Instant::now();
             let mut selected_pod_ip = None;
-            let mut connection: Option<(
-                PodIp,
-                crate::controllers::substrate::RuntimeInternalClient,
-            )> = None;
+            let mut connection: Option<(PodIp, pplx_space_substrate::RuntimeInternalClient)> = None;
             loop {
                 let reused_selection = selected_pod_ip.is_some();
                 let mut waiting_for_pod_ip = false;

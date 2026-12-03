@@ -21,7 +21,7 @@ impl K8sStore {
     /// When the write moves the row to a different pod, or the record lags a
     /// labeled pod's label, the sandbox's record is set to it in the same
     /// transaction (see `runtime_attribution`).
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_pod_metadata(
+    pub(crate) async fn persist_pod_metadata(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -73,7 +73,7 @@ impl K8sStore {
     /// `running` row that already records it is kept. Every other row,
     /// including one a suspend or retire has moved on, is left as it is.
     /// Returns whether the row records the address.
-    pub(in crate::controllers::substrate::kubernetes) async fn record_confirmed_pod_ip(
+    pub(crate) async fn record_confirmed_pod_ip(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -179,7 +179,7 @@ impl K8sStore {
     /// once its pod has an IP. A start of a stopped sandbox learns its pod's
     /// IP only here, and suspend claims only a `running` execution. Every
     /// other state is kept.
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_selected_route_pod_ip(
+    pub(crate) async fn persist_selected_route_pod_ip(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -203,7 +203,7 @@ impl K8sStore {
         })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn claim_active_execution_pod_materialization(
+    pub(crate) async fn claim_active_execution_pod_materialization(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -233,7 +233,7 @@ impl K8sStore {
         Ok(claimed)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_materialized_pod_metadata(
+    pub(crate) async fn persist_materialized_pod_metadata(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -277,7 +277,7 @@ impl K8sStore {
         Ok(Some(resulting_state))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_pod_node_placement(
+    pub(crate) async fn persist_pod_node_placement(
         &self,
         placement: PodNodePlacement<'_>,
     ) -> Result<(), SubstrateError> {
@@ -352,7 +352,7 @@ impl K8sStore {
     /// sandbox the caller already names, so their retry converges on the same
     /// row and a bounded lock wait should stay a 503. Demoting those too would
     /// turn the bound this change exists to make safe back into a 500.
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_pod_node_placement_after_pod_exists(
+    pub(crate) async fn persist_pod_node_placement_after_pod_exists(
         &self,
         placement: PodNodePlacement<'_>,
         retry: PlacementRetryDisposition,

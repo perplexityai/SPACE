@@ -479,12 +479,12 @@ async fn disconnected_suspend_waiter_does_not_cancel_continuation() {
 #[test]
 fn teardown_suspend_budget_covers_remote_durability_work() {
     assert!(
-        TEARDOWN_SUSPEND_DURABILITY_BUDGET > crate::controllers::substrate::NODE_RPC_TIMEOUT,
+        TEARDOWN_SUSPEND_DURABILITY_BUDGET > pplx_space_substrate::NODE_RPC_TIMEOUT,
         "remote snapshot durability can outlive a single node-RPC timeout"
     );
     assert!(
         TEARDOWN_SUSPEND_DURABILITY_BUDGET
-            < Duration::from_secs(crate::controllers::substrate::ALB_IDLE_TIMEOUT_SECS),
+            < Duration::from_secs(pplx_space_substrate::ALB_IDLE_TIMEOUT_SECS),
         "the API must answer before the outer load-balancer timeout"
     );
 }

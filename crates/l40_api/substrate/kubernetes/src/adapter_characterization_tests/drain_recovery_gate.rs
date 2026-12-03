@@ -185,7 +185,7 @@ async fn started_on_a_v2_node(
     insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
     let node_id = node_in_drain(pool, Some("v2"), phase).await?.id;
     place_on(pool, sandbox_id, node_id).await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(pool, sandbox_id)
         .await?
         .ok_or("the inserted sandbox")?;
     Ok((sandbox_id, sandbox))
@@ -218,7 +218,7 @@ async fn no_entry_path_recovers_a_started_sandbox_under_a_v2_drain() -> TestResu
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
     let substrate = substrate_with_store(pool.clone());
-    let charge = crate::controllers::substrate::RecoveryCharge::exempt_for_tests;
+    let charge = pplx_space_substrate::RecoveryCharge::exempt_for_tests;
     for phase in [Some("draining"), None, Some("drained")] {
         let (sandbox_id, sandbox) = started_on_a_v2_node(pool, phase).await?;
         let budget = Duration::from_secs(10);
@@ -442,7 +442,7 @@ async fn a_lost_pod_under_a_v2_drain_leaves_a_resident_sandbox_placed_for_its_ba
 {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
-    let charge = crate::controllers::substrate::RecoveryCharge::exempt_for_tests;
+    let charge = pplx_space_substrate::RecoveryCharge::exempt_for_tests;
     let budget = Duration::from_secs(10);
     let drains = [
         (Some("v2"), Some("draining")),
@@ -456,7 +456,7 @@ async fn a_lost_pod_under_a_v2_drain_leaves_a_resident_sandbox_placed_for_its_ba
                 let case = format!("{lifecycle} {engine:?} {phase:?} {fate:?}");
                 let (sandbox_id, node_id, substrate, log) =
                     resident_with_a_lost_pod(pool, lifecycle, engine, phase, fate).await?;
-                let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
+                let sandbox = pplx_space_substrate::fetch_sandbox(pool, sandbox_id)
                     .await?
                     .ok_or("the inserted sandbox")?;
 
@@ -554,7 +554,7 @@ async fn a_lost_pod_under_a_v2_drain_leaves_a_resident_sandbox_placed_for_its_ba
 async fn a_lost_pod_without_a_v2_drain_still_unplaces_a_resident_sandbox() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
-    let charge = crate::controllers::substrate::RecoveryCharge::exempt_for_tests;
+    let charge = pplx_space_substrate::RecoveryCharge::exempt_for_tests;
     let budget = Duration::from_secs(10);
     for lifecycle in [SandboxLifecycle::Started, SandboxLifecycle::Paused] {
         for phase in [None, Some("draining")] {

@@ -34,7 +34,7 @@ impl KubernetesSubstrate {
     /// `pub(super)` for the sibling test module, which drives it end to end —
     /// the pre-flight below is a data-isolation check whose wiring nothing else
     /// would catch if it stopped being called.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_node_group_placement(
+    pub(crate) async fn resolve_node_group_placement(
         &self,
         sandbox: &Sandbox,
         context: &PodCreateContext<'_>,
@@ -157,7 +157,7 @@ impl KubernetesSubstrate {
     /// published for a disk restore, which cold boots it. Like the
     /// node-group placement, it's resolved from the current rows at every
     /// build.
-    pub(in crate::controllers::substrate::kubernetes) async fn resolve_pod_environment(
+    pub(crate) async fn resolve_pod_environment(
         &self,
         sandbox: &Sandbox,
         context: &PodCreateContext<'_>,
@@ -279,7 +279,7 @@ impl KubernetesSubstrate {
     /// The environment a fork's pod renders under the gate: it boots the
     /// disk artifact of source snapshot `snapshot_id`, so it's bound to the
     /// environment that snapshot was produced under, not the template's.
-    pub(in crate::controllers::substrate::kubernetes) async fn fork_pod_environment(
+    pub(crate) async fn fork_pod_environment(
         &self,
         snapshot_id: &str,
     ) -> Result<Option<PodEnvironment>, SubstrateError> {
@@ -298,7 +298,7 @@ impl KubernetesSubstrate {
     /// The environment a pod booting `template` at `content_hash` renders
     /// under the gate: the build's binding
     /// (`environment_placement::work_environment`).
-    pub(in crate::controllers::substrate::kubernetes) async fn template_pod_environment(
+    pub(crate) async fn template_pod_environment(
         &self,
         template: &str,
         content_hash: &str,
@@ -313,7 +313,7 @@ impl KubernetesSubstrate {
 
     /// `pub(super)` for the sibling test module, which renders each context's
     /// pod to assert the boundary actually reaches the PodSpec.
-    pub(in crate::controllers::substrate::kubernetes) fn sandbox_pod_request<'a>(
+    pub(crate) fn sandbox_pod_request<'a>(
         &self,
         sandbox: &'a Sandbox,
         execution: &'a SandboxExecutionRow,
@@ -578,14 +578,14 @@ impl KubernetesSubstrate {
     }
 }
 
-/// [`crate::controllers::substrate::environment_placement::bound_pod_environment`],
+/// [`pplx_space_substrate_placement::environment_placement::bound_pod_environment`],
 /// with an unparseable binding failing the pod build.
 fn rendered_pod_environment(
-    gate: crate::controllers::substrate::environment_placement::EnvironmentPlacementGate,
+    gate: pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate,
     subject: impl std::fmt::Display,
     value: Option<String>,
 ) -> Result<Option<PodEnvironment>, SubstrateError> {
-    crate::controllers::substrate::environment_placement::bound_pod_environment(
+    pplx_space_substrate_placement::environment_placement::bound_pod_environment(
         gate, subject, value,
     )
     .map_err(|error| SubstrateError::Failed {
@@ -598,7 +598,7 @@ fn rendered_pod_environment(
 /// and reads as unbound, so shadow places exactly as off; on, it fails the
 /// pod build.
 fn places_as_off_in_shadow<T>(
-    gate: crate::controllers::substrate::environment_placement::EnvironmentPlacementGate,
+    gate: pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate,
     what: &str,
     read: Result<Option<T>, SubstrateError>,
 ) -> Result<Option<T>, SubstrateError> {

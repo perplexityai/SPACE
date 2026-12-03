@@ -12,7 +12,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::store::{K8sStore, UserRestoreObservation};
-use crate::controllers::substrate::SubstrateError;
+use pplx_space_substrate::SubstrateError;
 
 pub(super) const RESTORE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_RESTORE_POLL_INTERVAL: Duration = Duration::from_millis(50);

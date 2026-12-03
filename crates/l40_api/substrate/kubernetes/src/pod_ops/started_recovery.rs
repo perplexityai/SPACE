@@ -30,10 +30,7 @@ pub(super) fn started_recovery_replacement_event_details(
 }
 
 impl KubernetesSubstrate {
-    pub(in crate::controllers::substrate::kubernetes) fn started_recovery_source_node_available(
-        &self,
-        source_node_name: &str,
-    ) -> bool {
+    pub(crate) fn started_recovery_source_node_available(&self, source_node_name: &str) -> bool {
         if !self.k8s.caches.nodes_ready() || !self.pod_reflector_ready.is_ready() {
             return false;
         }
@@ -48,7 +45,7 @@ impl KubernetesSubstrate {
         })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn handoff_started_recovery_execution(
+    pub(crate) async fn handoff_started_recovery_execution(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,

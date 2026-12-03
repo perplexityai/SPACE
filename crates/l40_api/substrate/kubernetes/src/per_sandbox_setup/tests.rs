@@ -8,11 +8,11 @@ use pplx_space_template_model::TemplateName;
 use uuid::Uuid;
 
 use super::*;
-use crate::controllers::substrate::{
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_substrate::{
     ActorRef, CreateBootMode, CreateExecutionRequest, PooledExecutionClaim,
     PooledExecutionClaimRequest, SandboxResources, TemplateRef,
 };
-use pplx_space_sandbox_model::SandboxId;
 
 fn actor() -> ActorRef {
     ActorRef::new(

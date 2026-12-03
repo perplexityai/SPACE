@@ -10,9 +10,9 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_test_env::TestResult;
 
 use super::*;
-use crate::controllers::sandbox::fetch_sandbox;
-use crate::controllers::substrate::kubernetes::test_fixtures::{POD_IP, WORKER_NODE};
+use crate::test_fixtures::{POD_IP, WORKER_NODE};
 use pplx_space_node_test_fixtures::register_k8s_node_fixture;
+use pplx_space_substrate::fetch_sandbox;
 
 /// The start that meets the stale pod retires its execution and creates no
 /// pod, but the row stays `stopped` on the node holding its disk. The retry

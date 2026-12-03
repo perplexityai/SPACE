@@ -756,10 +756,10 @@ impl KubernetesSubstrate {
         &self,
         claim: &PooledExecutionClaim,
         client_id: Option<&pplx_space_accounts::ClientId>,
-        on_transient: crate::controllers::substrate::AdoptionLabelTransient,
-    ) -> Result<crate::controllers::substrate::AdoptionLabelOutcome, ControllerError> {
+        on_transient: pplx_space_substrate::AdoptionLabelTransient,
+    ) -> Result<pplx_space_substrate::AdoptionLabelOutcome, ControllerError> {
         use super::pooled::AdoptionLabelWrite;
-        use crate::controllers::substrate::{AdoptionLabelOutcome, AdoptionLabelTransient};
+        use pplx_space_substrate::{AdoptionLabelOutcome, AdoptionLabelTransient};
 
         let Some(client_id) = self.k8s.activation_client_attribution.gate(client_id) else {
             return Ok(AdoptionLabelOutcome::Labeled);

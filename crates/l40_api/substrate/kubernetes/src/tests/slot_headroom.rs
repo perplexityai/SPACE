@@ -4,9 +4,9 @@
 use axum::http::StatusCode;
 
 use super::*;
-use crate::controllers::ControllerError;
-use crate::controllers::substrate::kubernetes::test_fixtures::slot_headroom::*;
-use crate::controllers::substrate::{NetworkSlotHeadroom, NetworkSlotHeadroomUnknown};
+use crate::test_fixtures::slot_headroom::*;
+use pplx_space_substrate::ControllerError;
+use pplx_space_substrate::{NetworkSlotHeadroom, NetworkSlotHeadroomUnknown};
 
 #[tokio::test(flavor = "current_thread")]
 async fn headroom_is_full_only_when_every_eligible_node_is_full() {

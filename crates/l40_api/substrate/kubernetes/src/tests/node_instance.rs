@@ -17,7 +17,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::store::PlacementRetryDisposition;
+use crate::store::PlacementRetryDisposition;
 
 const NODE_NAME: &str = "space-test-instance-node";
 

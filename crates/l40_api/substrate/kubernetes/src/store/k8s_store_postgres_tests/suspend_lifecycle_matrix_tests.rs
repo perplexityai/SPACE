@@ -114,7 +114,7 @@ async fn suspend_claim_and_commit_move_only_their_stored_lifecycles() -> TestRes
         }
 
         let (sandbox_id, generation, pod_uid) = seed(&fixture, stored).await?;
-        let artifact = super::super::super::super::PublishedLocalArtifact {
+        let artifact = pplx_space_substrate::PublishedLocalArtifact {
             id: LocalArtifactId::new(),
             kind: ArtifactKind::Full,
         };

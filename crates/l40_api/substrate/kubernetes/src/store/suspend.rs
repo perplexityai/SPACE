@@ -5,12 +5,12 @@ use super::*;
 use pplx_space_node_model::NodeDrain;
 
 impl K8sStore {
-    pub(in crate::controllers::substrate::kubernetes) async fn finish_suspended_execution(
+    pub(crate) async fn finish_suspended_execution(
         &self,
         sandbox_id: SandboxId,
         expected_generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
-        published_artifact: super::super::super::PublishedLocalArtifact,
+        published_artifact: pplx_space_substrate::PublishedLocalArtifact,
     ) -> Result<(), SubstrateError> {
         let mut tx = self
             .pool
@@ -96,12 +96,12 @@ impl K8sStore {
         Ok(())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn persist_or_accept_suspend_commit(
+    pub(crate) async fn persist_or_accept_suspend_commit(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
-        published_artifact: super::super::super::PublishedLocalArtifact,
+        published_artifact: pplx_space_substrate::PublishedLocalArtifact,
     ) -> Result<(), SubstrateError> {
         let mut tx = self
             .pool
@@ -204,7 +204,7 @@ impl K8sStore {
         Ok(())
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn claim_suspend_execution(
+    pub(crate) async fn claim_suspend_execution(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
@@ -255,7 +255,7 @@ impl K8sStore {
     /// Match the node's exact suspend observation to an unfinished backup.
     /// The committed sandbox artifact marker is absent or from the prior cycle
     /// until finalization. This separate evidence authorizes only waiting.
-    pub(in crate::controllers::substrate::kubernetes) async fn local_suspend_backup_pending(
+    pub(crate) async fn local_suspend_backup_pending(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
@@ -273,12 +273,12 @@ impl K8sStore {
         })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn committed_suspend_artifact(
+    pub(crate) async fn committed_suspend_artifact(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
-    ) -> Result<Option<super::super::super::PublishedLocalArtifact>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::PublishedLocalArtifact>, SubstrateError> {
         let what = "failed to load committed Kubernetes suspend artifact";
         let marker = pplx_space_sandbox_store::suspend_reads::committed_marker(
             &self.pool,
@@ -314,7 +314,7 @@ impl K8sStore {
                         ),
                     });
                 }
-                Ok(Some(super::super::super::PublishedLocalArtifact {
+                Ok(Some(pplx_space_substrate::PublishedLocalArtifact {
                     id: artifact_id,
                     kind: artifact_kind,
                 }))
@@ -335,12 +335,12 @@ impl K8sStore {
     /// taken by the active execution's node after the suspend began, ready and
     /// with a live storage location, so a stale or foreign artifact cannot
     /// finalize this suspend.
-    pub(in crate::controllers::substrate::kubernetes) async fn durable_suspend_snapshot_artifact(
+    pub(crate) async fn durable_suspend_snapshot_artifact(
         &self,
         sandbox_id: SandboxId,
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
-    ) -> Result<Option<super::super::super::PublishedLocalArtifact>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::PublishedLocalArtifact>, SubstrateError> {
         let row = pplx_space_sandbox_store::suspend_reads::durable_suspend_artifact(
             &self.pool,
             sandbox_id,
@@ -357,7 +357,7 @@ impl K8sStore {
                     ),
                 }
             })?;
-            Ok(super::super::super::PublishedLocalArtifact {
+            Ok(pplx_space_substrate::PublishedLocalArtifact {
                 id: LocalArtifactId::from_uuid(row.local_artifact_id),
                 kind,
             })
@@ -416,7 +416,7 @@ impl K8sStore {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn finalize_missing_suspending_pod_with_current_snapshot(
+    pub(crate) async fn finalize_missing_suspending_pod_with_current_snapshot(
         &self,
         sandbox_id: SandboxId,
         generation: i64,

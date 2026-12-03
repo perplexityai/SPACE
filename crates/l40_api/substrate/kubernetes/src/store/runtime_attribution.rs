@@ -70,7 +70,7 @@ impl TrackedPod {
 /// - the same pod, unlabeled: nothing.
 ///
 /// A value equal to the current `record` is also `None`.
-pub(in crate::controllers::substrate::kubernetes) fn attribution_update(
+pub(crate) fn attribution_update(
     lifecycle: &str,
     previous_uid: Option<&str>,
     pod_uid: Option<&str>,
@@ -155,7 +155,7 @@ impl K8sStore {
     /// of `generation` already tracks, writing nothing else: the pod metadata
     /// write would also re-derive the row's state, which a record-only repair
     /// must not touch. A no-op unless the row still tracks `pod_uid`.
-    pub(in crate::controllers::substrate::kubernetes) async fn repair_runtime_attribution(
+    pub(crate) async fn repair_runtime_attribution(
         &self,
         sandbox_id: SandboxId,
         generation: i64,

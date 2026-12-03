@@ -7,28 +7,21 @@ mod tests;
 pub(super) use connected_command_ready::CommandReadyPod;
 #[cfg(test)]
 pub(super) use connected_command_ready::ConnectedCommandReadiness;
-pub(in crate::controllers::substrate::kubernetes) use fallback_gate::{
-    ReadinessFallbackGate, ReadinessFallbackPermit,
-};
+pub(crate) use fallback_gate::{ReadinessFallbackGate, ReadinessFallbackPermit};
 
 use super::pod_ops::ReadinessFallback;
 use super::store::PlacementRetryDisposition;
 use super::support::*;
 use super::*;
 use proxy_reresolve::PostIpProxyState;
-pub(in crate::controllers::substrate::kubernetes) use proxy_reresolve::{
-    PreIpHandoff, TermKey, pod_term_key,
-};
+pub(crate) use proxy_reresolve::{PreIpHandoff, TermKey, pod_term_key};
 
 const LOG_TARGET: &str = module_path!();
 
 type BoxedReadinessFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SubstrateError>> + Send + 'a>>;
 
-pub(in crate::controllers::substrate::kubernetes) fn cached_settles_pre_ip(
-    pod: &SandboxPodView,
-    alive_ok: bool,
-) -> bool {
+pub(crate) fn cached_settles_pre_ip(pod: &SandboxPodView, alive_ok: bool) -> bool {
     let alive = terminal_pod_phase(pod).is_none();
     (alive && (assigned_pod_ip(pod).ok().flatten().is_some() || alive_ok))
         || unbound_unschedulable_message(pod).is_some()
@@ -41,7 +34,7 @@ enum PodEventWake {
 }
 
 #[derive(Debug)]
-pub(in crate::controllers::substrate::kubernetes) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
+pub(crate) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
     Observed(Option<T>),
     TimedOut,
 }
@@ -909,7 +902,7 @@ impl KubernetesSubstrate {
     /// enough to tell, is an error, so a teardown keeps the execution tracked
     /// for retry.
     pub(super) async fn runtime_at(
-        client: &mut crate::controllers::substrate::RuntimeClient,
+        client: &mut pplx_space_substrate::RuntimeClient,
         sandbox_id: SandboxId,
         pod_ip: PodIp,
         target: &PodProxyWaitTarget<'_>,
@@ -1066,7 +1059,7 @@ fn serves_target(
 /// `sandbox_id`'s entries as the worker behind `client` reports them, or
 /// `None` when it does not answer within `wait`.
 async fn node_sandboxes(
-    client: &mut crate::controllers::substrate::RuntimeClient,
+    client: &mut pplx_space_substrate::RuntimeClient,
     sandbox_id: SandboxId,
     wait: Duration,
 ) -> Option<Vec<pplx_space_sbx_mgr_client::proto::SandboxInfo>> {

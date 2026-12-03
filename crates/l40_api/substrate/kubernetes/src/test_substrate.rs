@@ -12,10 +12,8 @@ use pplx_space_postgres_pool::Db;
 
 use super::execution::RecoveryJoinBackoffPolicy;
 use super::*;
-use crate::controllers::substrate::runtime_upgrade::{
-    RuntimePolicyCache, RuntimeUpgradeAtActivation,
-};
-use crate::controllers::substrate::{AbandonedRestoreRetirement, ActivationClientAttribution};
+use pplx_space_substrate::runtime_upgrade::{RuntimePolicyCache, RuntimeUpgradeAtActivation};
+use pplx_space_substrate::{AbandonedRestoreRetirement, ActivationClientAttribution};
 
 /// The namespace a substrate built here keeps its sandbox pods and their
 /// `sandbox_k8s_executions` rows in.
@@ -137,7 +135,7 @@ pub(super) fn assemble_substrate(
             abandoned_restore_retirement: AbandonedRestoreRetirement::Enabled,
             runtime_upgrade_at_activation: RuntimeUpgradeAtActivation::Disabled,
             environment_placement:
-                crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::Off,
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::Off,
             activation_client_attribution: ActivationClientAttribution::Enabled,
             restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
             caches,
@@ -291,11 +289,11 @@ pub(super) fn substrate_with_pod_cache_feed(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl KubernetesSubstrate {
     /// This substrate with the process's watch of sandbox refusals running on
     /// its apiserver client, as [`Self::try_from_env`] starts it.
-    pub(crate) fn with_pod_sandbox_rejection_watch(mut self) -> Self {
+    pub fn with_pod_sandbox_rejection_watch(mut self) -> Self {
         self.pod_sandbox_rejections = pod_sandbox_rejections::PodSandboxRejections::start(
             self.k8s.client.clone(),
             &self.k8s.sandbox_namespace,
@@ -305,7 +303,7 @@ impl KubernetesSubstrate {
 
     /// This substrate with a live sandbox-pod reflector running on its
     /// apiserver client, as [`Self::try_from_env`] starts it.
-    pub(crate) fn with_pod_reflector(mut self) -> Self {
+    pub fn with_pod_reflector(mut self) -> Self {
         let (pod_store, pod_indexes, pod_events, pod_reflector_ready) =
             pod_reflector::start(self.k8s.client.clone(), self.k8s.sandbox_namespace.clone());
         self.pod_store = pod_store;

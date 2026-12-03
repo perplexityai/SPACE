@@ -176,7 +176,7 @@ async fn the_recovery_claims_refuse_a_started_sandbox_under_a_v2_drain() -> Test
                 );
                 assert_eq!(executions(&fixture.pool, sandbox_id).await?, 0, "{case}");
                 let response = axum::response::IntoResponse::into_response(
-                    crate::controllers::ControllerError::from(error),
+                    pplx_space_substrate::ControllerError::from(error),
                 );
                 assert_eq!(
                     response.status(),

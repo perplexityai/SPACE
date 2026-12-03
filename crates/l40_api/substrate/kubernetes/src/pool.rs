@@ -11,14 +11,13 @@ use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
-use crate::controllers::{
-    ControllerError, db_contention_error, pool_store_error,
-    substrate::{
-        AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, PooledExecutionClaim,
-        PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
-    },
+use pplx_space_substrate::controller_error::{ControllerError, db_contention_error};
+use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+use pplx_space_substrate::{
+    AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, PooledExecutionClaim,
+    PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
+    pool_store_error,
 };
-use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 
 use super::K8sStore;
 
@@ -132,7 +131,7 @@ pub(super) async fn upsert_pool_config(
     // twin's config takes the same change. The original's stays the one
     // reported: it's the release the request names, and the pool a rollback
     // resolves to.
-    let resolved = crate::controllers::resolved_create_release(
+    let resolved = pplx_space_substrate::controller_error::resolved_create_release(
         &mut tx,
         &request.template_name,
         &release.content_hash,
@@ -307,7 +306,7 @@ async fn claim_pooled_execution_tx(
             };
             // A create claims the slots of the release it resolves to
             // (`resolved_release_sql`), which may be a twin.
-            let release_id = crate::controllers::resolved_create_release(
+            let release_id = pplx_space_substrate::controller_error::resolved_create_release(
                 &mut *tx,
                 request.template,
                 &release.content_hash,
@@ -853,14 +852,14 @@ async fn fetch_pool_config(
 }
 
 pub(super) fn pool_eligible_for_request(
-    boot_mode: super::super::CreateBootMode,
+    boot_mode: pplx_space_substrate::CreateBootMode,
     backend: &str,
     wait_until_ready: bool,
     disk_mib: Option<u32>,
     file_changes_enabled: bool,
     implicit_wake_enabled: bool,
 ) -> bool {
-    super::super::default_pool_eligible_for_request(
+    pplx_space_substrate::default_pool_eligible_for_request(
         boot_mode,
         backend,
         wait_until_ready,

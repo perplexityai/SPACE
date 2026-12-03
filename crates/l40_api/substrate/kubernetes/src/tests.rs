@@ -40,21 +40,21 @@ mod kubernetes_tests {
 
     use super::*;
 
-    use crate::controllers::sandbox::fetch_sandbox;
-    use crate::controllers::substrate::kubernetes::store::{
+    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use crate::store::{
         ActivationFenceOwnership, ActivationRoutePublication, classify_activation_route_publication,
     };
-    use crate::controllers::substrate::kubernetes::test_substrate::assemble_substrate;
-    use crate::controllers::substrate::{
-        PooledExecutionClaim, PublishedLocalArtifact, RecordedExecution, SubstrateAdapter,
-        TeardownProgress,
-    };
-    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use crate::test_substrate::assemble_substrate;
     use axum::http::{Method, Request, Response, StatusCode};
     use http_body_util::BodyExt;
     use k8s_openapi::api::core::v1::{
         NodeAddress as K8sNodeAddress, NodeStatus as K8sNodeStatus, PodCondition, PodIP,
         PodSpec as K8sPodSpec, PodStatus as K8sPodStatus, Taint,
+    };
+    use pplx_space_substrate::fetch_sandbox;
+    use pplx_space_substrate::{
+        PooledExecutionClaim, PublishedLocalArtifact, RecordedExecution, SubstrateAdapter,
+        TeardownProgress,
     };
 
     use kube::client::{Body, ClientBuilder};
@@ -265,7 +265,7 @@ mod kubernetes_tests {
             );
             assert_eq!(
                 error.sandbox_not_running_refusal(),
-                Some(crate::controllers::SandboxNotRunning {
+                Some(pplx_space_substrate::controller_error::SandboxNotRunning {
                     sandbox_id: sandbox.id,
                     lifecycle,
                 }),
@@ -1334,7 +1334,7 @@ mod kubernetes_tests {
 
     #[tokio::test]
     async fn split_operation_producer_does_not_call_uncapable_node_api() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2178,7 +2178,7 @@ mod kubernetes_tests {
     async fn resident_restore_joins_shim_after_missing_context_wake(
         #[case] target: SandboxLifecycle,
     ) -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2227,7 +2227,7 @@ mod kubernetes_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn wake_rejecting_the_callers_credential_is_retryable() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2257,7 +2257,7 @@ mod kubernetes_tests {
         // Assert: a retryable answer, given at once, rather than a conflict
         // that ends the operation.
         let error = result.expect_err("a refused credential cannot wake the sandbox");
-        let status = crate::controllers::ControllerError::from(error).status();
+        let status = pplx_space_substrate::ControllerError::from(error).status();
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             wake_attempts.load(Ordering::SeqCst),
@@ -2269,7 +2269,7 @@ mod kubernetes_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn split_operation_waits_for_transient_receipt_capability() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2317,7 +2317,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn split_operation_capability_deadline_is_a_clean_no_send_failure() -> Result<(), BoxError>
     {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2370,7 +2370,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn legacy_paused_restore_preserves_handoff_without_route_identity() -> Result<(), BoxError>
     {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2418,7 +2418,7 @@ mod kubernetes_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn paused_restore_requires_existing_route_acknowledgement() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2471,7 +2471,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn started_restore_does_not_use_command_readiness_as_identity_evidence()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2512,7 +2512,7 @@ mod kubernetes_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn route_ack_join_uses_phase_deadline_without_clean_rollback() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2650,7 +2650,7 @@ mod kubernetes_tests {
                     &leader_sandbox,
                     SandboxApiMetricIdentity::ecw("connect"),
                     Duration::from_secs(3),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -2667,7 +2667,7 @@ mod kubernetes_tests {
                     &follower_sandbox,
                     SandboxApiMetricIdentity::ecw("connect"),
                     Duration::from_secs(3),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -2713,7 +2713,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn started_access_redrives_when_suspend_finalization_retires_execution()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -2785,7 +2785,7 @@ mod kubernetes_tests {
                     &access_sandbox,
                     SandboxApiMetricIdentity::native("runtime_client"),
                     Duration::from_secs(5),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -2950,7 +2950,7 @@ mod kubernetes_tests {
         #[case] finalize: bool,
         #[case] prior_marker: bool,
     ) -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -3084,7 +3084,7 @@ mod kubernetes_tests {
                     &sandbox,
                     budget,
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -3323,7 +3323,7 @@ mod kubernetes_tests {
                     Some(ActivationAttemptAssignment::new(
                         activation_attempt_id,
                         SandboxTransitionTargetState::Started,
-                        crate::controllers::substrate::KeyResolution::Unresolved,
+                        pplx_space_substrate::KeyResolution::Unresolved,
                     )),
                 ),
             ),
@@ -3472,7 +3472,7 @@ mod kubernetes_tests {
                     Some(ActivationAttemptAssignment::new(
                         fallback_attempt_id,
                         SandboxTransitionTargetState::Started,
-                        crate::controllers::substrate::KeyResolution::Unresolved,
+                        pplx_space_substrate::KeyResolution::Unresolved,
                     )),
                 ),
             )
@@ -3599,7 +3599,7 @@ mod kubernetes_tests {
                     &owner_sandbox,
                     Duration::from_secs(1),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -3696,7 +3696,7 @@ mod kubernetes_tests {
                 &stale_sandbox,
                 Duration::from_secs(5),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -3728,7 +3728,7 @@ mod kubernetes_tests {
                 &stale_sandbox,
                 Duration::from_secs(5),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -3759,7 +3759,7 @@ mod kubernetes_tests {
                 &stale_sandbox,
                 Duration::from_secs(5),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
             .expect_err("restore without a source must fail");
@@ -3792,12 +3792,12 @@ mod kubernetes_tests {
             .restore_execution_inner(
                 SandboxApiMetricIdentity::ecw("connect"),
                 sandbox_id,
-                crate::controllers::substrate::ActivationOptions {
+                pplx_space_substrate::ActivationOptions {
                     blocking: true,
                     ready_timeout: Duration::from_secs(5),
                 },
                 RestoreIntent::user(
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     WakeTarget::Explicit(pplx_space_sandbox_model::SandboxLifecycle::Started),
                 ),
             )
@@ -3823,12 +3823,12 @@ mod kubernetes_tests {
             .restore_execution_inner(
                 SandboxApiMetricIdentity::ecw("connect"),
                 sandbox_id,
-                crate::controllers::substrate::ActivationOptions {
+                pplx_space_substrate::ActivationOptions {
                     blocking: true,
                     ready_timeout: Duration::from_secs(5),
                 },
                 RestoreIntent::user(
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     WakeTarget::Explicit(pplx_space_sandbox_model::SandboxLifecycle::Started),
                 ),
             )
@@ -3917,7 +3917,7 @@ mod kubernetes_tests {
                 .restore_execution_inner(
                     SandboxApiMetricIdentity::native("node_drain.evacuate"),
                     sandbox_id,
-                    crate::controllers::substrate::ActivationOptions {
+                    pplx_space_substrate::ActivationOptions {
                         blocking: true,
                         ready_timeout: Duration::from_secs(2),
                     },
@@ -3925,7 +3925,7 @@ mod kubernetes_tests {
                         RestoreIntent::drain(None, target)
                     } else {
                         RestoreIntent::user(
-                            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                             WakeTarget::Explicit(target),
                         )
                     },
@@ -3988,7 +3988,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(5),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
         completer.await??;
@@ -4036,12 +4036,12 @@ mod kubernetes_tests {
             .restore_execution_inner(
                 SandboxApiMetricIdentity::ecw("connect"),
                 sandbox_id,
-                crate::controllers::substrate::ActivationOptions {
+                pplx_space_substrate::ActivationOptions {
                     blocking: true,
                     ready_timeout: Duration::from_secs(5),
                 },
                 RestoreIntent::user(
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     WakeTarget::Explicit(pplx_space_sandbox_model::SandboxLifecycle::Started),
                 ),
             )
@@ -4073,7 +4073,7 @@ mod kubernetes_tests {
                 SandboxTransitionTargetState::Started,
             )
             .await?;
-        let completion = Some(crate::controllers::substrate::ActivationLeaseCompletion {
+        let completion = Some(pplx_space_substrate::ActivationLeaseCompletion {
             generation: execution.generation,
             attempt_id,
         });
@@ -4314,11 +4314,11 @@ mod kubernetes_tests {
                 .start_execution(
                     SandboxApiMetricIdentity::native("start"),
                     sandbox_id,
-                    crate::controllers::substrate::ActivationOptions {
+                    pplx_space_substrate::ActivationOptions {
                         blocking: true,
                         ready_timeout: Duration::from_secs(1),
                     },
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
                 .expect_err("no worker Wake can be dispatched");
@@ -4402,11 +4402,11 @@ mod kubernetes_tests {
             .start_execution(
                 SandboxApiMetricIdentity::native("start"),
                 sandbox_id,
-                crate::controllers::substrate::ActivationOptions {
+                pplx_space_substrate::ActivationOptions {
                     blocking: true,
                     ready_timeout: Duration::from_secs(5),
                 },
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
         completer.await??;
@@ -4447,7 +4447,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_millis(200),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             ),
         )
         .await
@@ -4552,7 +4552,7 @@ mod kubernetes_tests {
                 &stale_restoring,
                 Duration::from_secs(10),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
             .expect_err("wake must defer to suspend after refreshing its joined restore");
@@ -4614,7 +4614,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_millis(200),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             ),
         )
         .await
@@ -4654,19 +4654,19 @@ mod kubernetes_tests {
         let grace = Duration::from_millis(1_000);
         substrate.budgets.retry_deferral_grace = grace;
 
-        let deferral = crate::retry_deferral::RetryDeferral::new();
+        let deferral = pplx_space_substrate::retry_deferral::RetryDeferral::new();
 
         // Act.
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            crate::retry_deferral::scope(
+            pplx_space_substrate::retry_deferral::scope(
                 Some(deferral.clone()),
                 substrate.wake_execution_with_metric_identity(
                     &sandbox,
                     Duration::from_secs(60),
                     SandboxApiMetricIdentity::native("wake"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 ),
             ),
         )
@@ -4699,7 +4699,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn follower_losing_expiry_reclaim_keeps_original_budget_and_new_lease_hint()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -4744,7 +4744,7 @@ mod kubernetes_tests {
                     &first_sandbox,
                     Duration::from_secs(15),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -4756,7 +4756,7 @@ mod kubernetes_tests {
                     &second_sandbox,
                     Duration::from_millis(400),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -4810,7 +4810,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn wake_follower_reclaims_expired_restore_with_remaining_readiness_budget()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -4837,7 +4837,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(2),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -4859,7 +4859,7 @@ mod kubernetes_tests {
     /// pod and no node publication has to arrive first.
     #[tokio::test(flavor = "current_thread")]
     async fn an_owned_restore_commits_started_before_it_returns() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -4882,7 +4882,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(2),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -4897,7 +4897,7 @@ mod kubernetes_tests {
     /// so a finished restore leaves nothing a re-drive could take over.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fenced_restore_clears_its_fence_as_it_sends_its_wake() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         // Arrange.
@@ -4927,7 +4927,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(2),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -4952,7 +4952,7 @@ mod kubernetes_tests {
     /// the dead owner, and finishes the restore.
     #[tokio::test(flavor = "current_thread")]
     async fn a_takeover_creates_the_pod_its_dead_owner_never_created() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         // Arrange.
@@ -5004,7 +5004,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(2),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
 
@@ -5032,7 +5032,7 @@ mod kubernetes_tests {
     /// the row's token as soon as the owner fences its execution.
     #[tokio::test(flavor = "current_thread")]
     async fn a_restore_taken_over_before_its_wake_sends_none() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         // Arrange.
@@ -5084,7 +5084,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(2),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
 
@@ -5107,7 +5107,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_request_reclaims_a_lapsed_restore_and_dials_it_once_started() -> Result<(), BoxError>
     {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -5129,7 +5129,7 @@ mod kubernetes_tests {
                 sandbox_id,
                 SandboxApiMetricIdentity::native("restoring_access"),
                 Duration::from_secs(5),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
 
@@ -5154,7 +5154,7 @@ mod kubernetes_tests {
     /// revert may still retire it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_redriven_restore_hands_out_no_binding_until_it_is_started() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -5200,14 +5200,14 @@ mod kubernetes_tests {
                 Some(1),
                 tokio::time::Instant::now() + Duration::from_millis(1_200),
                 SandboxApiMetricIdentity::native("restoring_access"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
 
         let error = binding.expect_err("a restoring execution must not be handed out");
         assert_eq!(
             error.retry_after_cause(),
-            Some(crate::controllers::ControllerRetryAfterCause::RestoreInFlight),
+            Some(pplx_space_substrate::ControllerRetryAfterCause::RestoreInFlight),
             "{error:?}"
         );
         let lifecycle = sandbox_lifecycle(&pool, sandbox_id).await?;
@@ -5305,7 +5305,7 @@ mod kubernetes_tests {
                 .len(),
             1,
         );
-        assert!(lease_remaining_secs > crate::controllers::substrate::NODE_RPC_TIMEOUT_SECS as f64);
+        assert!(lease_remaining_secs > pplx_space_substrate::NODE_RPC_TIMEOUT_SECS as f64);
         Ok(())
     }
 
@@ -5336,7 +5336,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(1),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
             .expect_err("injected Kubernetes Pod create failure must reach the caller");
@@ -5403,7 +5403,7 @@ mod kubernetes_tests {
                     &sandbox,
                     Duration::from_secs(5),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5499,7 +5499,7 @@ mod kubernetes_tests {
                         &sandbox,
                         Duration::from_secs(2),
                         SandboxApiMetricIdentity::ecw("connect"),
-                        crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                     )
                     .await
             }));
@@ -5570,7 +5570,7 @@ mod kubernetes_tests {
         )
         .bind(sandbox_id)
         .bind(
-            i64::try_from(crate::controllers::substrate::NODE_RPC_TIMEOUT_SECS)
+            i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
                 .expect("node RPC timeout seconds fit i64")
                 + 1,
         )
@@ -5602,7 +5602,7 @@ mod kubernetes_tests {
                     &first_sandbox,
                     SandboxApiMetricIdentity::ecw("spaced"),
                     Duration::from_secs(1),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5624,7 +5624,7 @@ mod kubernetes_tests {
                     &second_sandbox,
                     SandboxApiMetricIdentity::ecw("spaced"),
                     Duration::from_secs(1),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5650,7 +5650,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn expired_recovery_reclaimed_by_runtime_access_publishes_completion()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -5668,7 +5668,7 @@ mod kubernetes_tests {
         )
         .bind(sandbox_id)
         .bind(
-            i64::try_from(crate::controllers::substrate::NODE_RPC_TIMEOUT_SECS)
+            i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
                 .expect("node RPC timeout seconds fit i64")
                 + 1,
         )
@@ -5692,7 +5692,7 @@ mod kubernetes_tests {
                 &sandbox,
                 ExecutionActivityKind::Access,
                 Duration::from_secs(2),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
         let state = active_execution_row(&pool, sandbox_id).await?.state;
@@ -5761,7 +5761,7 @@ mod kubernetes_tests {
                     &first_sandbox,
                     Duration::from_secs(1),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5777,7 +5777,7 @@ mod kubernetes_tests {
                     &second_sandbox,
                     Duration::from_secs(1),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5836,7 +5836,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(1),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
             .expect_err("an unobservable pod create must remain retryable");
@@ -5911,7 +5911,7 @@ mod kubernetes_tests {
                     &follower_sandbox,
                     Duration::from_secs(8),
                     SandboxApiMetricIdentity::ecw("connect"),
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
         });
@@ -5970,7 +5970,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(1),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             ),
         )
         .await?
@@ -6012,7 +6012,7 @@ mod kubernetes_tests {
         )
         .bind(sandbox_id)
         .bind(i64::try_from(
-            crate::controllers::substrate::NODE_RPC_TIMEOUT_SECS - 1,
+            pplx_space_substrate::NODE_RPC_TIMEOUT_SECS - 1,
         )?)
         .fetch_one(&pool)
         .await?;
@@ -6028,7 +6028,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(5),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             ),
         )
         .await?
@@ -6193,7 +6193,7 @@ mod kubernetes_tests {
             let request = substrate.sandbox_pod_request(
                 sandbox,
                 &execution,
-                crate::controllers::substrate::kubernetes::pod_ops::SandboxPodRequestInputs {
+                crate::pod_ops::SandboxPodRequestInputs {
                     sandbox_owner: &owner,
                     auto_lifecycle_json: "{}",
                     network_policy_json: "{}",
@@ -6297,7 +6297,7 @@ mod kubernetes_tests {
             let request = substrate.sandbox_pod_request(
                 &sandbox,
                 &execution,
-                crate::controllers::substrate::kubernetes::pod_ops::SandboxPodRequestInputs {
+                crate::pod_ops::SandboxPodRequestInputs {
                     sandbox_owner: &owner,
                     auto_lifecycle_json,
                     network_policy_json,
@@ -6440,7 +6440,7 @@ mod kubernetes_tests {
                         Some(ActivationAttemptAssignment::new(
                             SandboxActivationAttemptId::new(),
                             SandboxTransitionTargetState::Started,
-                            crate::controllers::substrate::KeyResolution::Unresolved,
+                            pplx_space_substrate::KeyResolution::Unresolved,
                         )),
                     ),
                 )
@@ -6638,7 +6638,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn node_reported_pod_ip_serves_from_the_cache_before_kubelet_publishes()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         for served_pod_uid in [Some("node-preserved-uid"), Some("other-uid"), None] {
@@ -6718,7 +6718,7 @@ mod kubernetes_tests {
     /// the binding name the same pod.
     #[tokio::test(flavor = "current_thread")]
     async fn pod_proxy_wait_binds_the_address_of_its_target_pod() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -6881,21 +6881,21 @@ mod kubernetes_tests {
                 "no node",
                 false,
                 false,
-                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                pplx_space_substrate::ControllerRetryAfterCause::NodeDrain,
                 "its node is draining; retry shortly",
             ),
             (
                 "no drain recorded",
                 true,
                 false,
-                crate::controllers::ControllerRetryAfterCause::NodeDrainUntilUndrained,
+                pplx_space_substrate::ControllerRetryAfterCause::NodeDrainUntilUndrained,
                 "an orphaned seal, which only an operator ends by unsealing the node",
             ),
             (
                 "a v2 drain",
                 true,
                 true,
-                crate::controllers::ControllerRetryAfterCause::NodeDrain,
+                pplx_space_substrate::ControllerRetryAfterCause::NodeDrain,
                 "its node is draining; retry shortly",
             ),
         ] {
@@ -6935,7 +6935,7 @@ mod kubernetes_tests {
                 message.contains(says) && message.contains("activations are sealed"),
                 "{case}: {message}"
             );
-            let error = crate::controllers::ControllerError::from(error);
+            let error = pplx_space_substrate::ControllerError::from(error);
             assert_eq!(error.retry_after_cause(), Some(cause), "{case}");
             let response = axum::response::IntoResponse::into_response(error);
             assert_eq!(
@@ -6959,7 +6959,7 @@ mod kubernetes_tests {
     /// published IP, which binds as without a node report.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unconfirmed_node_address_waits_for_kubelet() -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -7222,9 +7222,7 @@ mod kubernetes_tests {
         // Arrange: the auto-suspend race. The marker still names the previous
         // cycle's ready suspend snapshot A, and the node is uploading a newer
         // suspend B, which hides A, so started recovery has no source.
-        use crate::controllers::substrate::kubernetes::store::{
-            StartedRecoveryRestoreContext, StartedRecoveryRestoreSource,
-        };
+        use crate::store::{StartedRecoveryRestoreContext, StartedRecoveryRestoreSource};
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let pool = db.pool.clone();
         let sandbox_id = SandboxId::new();
@@ -7292,12 +7290,12 @@ mod kubernetes_tests {
         ));
 
         // It maps to a retryable 503 with Retry-After.
-        let response = crate::controllers::ControllerError::from(handoff.clone());
+        let response = pplx_space_substrate::ControllerError::from(handoff.clone());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.retry_after().is_some());
         assert_eq!(
             response.retry_after_cause(),
-            Some(crate::controllers::ControllerRetryAfterCause::RestoreInFlight)
+            Some(pplx_space_substrate::ControllerRetryAfterCause::RestoreInFlight)
         );
 
         // Once the upload's latest attempt started past settle, both answer
@@ -7421,7 +7419,7 @@ mod kubernetes_tests {
             let error = substrate
                 .runtime_client(
                     sandbox_id,
-                    crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                 )
                 .await
                 .expect_err("unverified prior state must fail closed");
@@ -7562,7 +7560,7 @@ mod kubernetes_tests {
         let assignment = ActivationAttemptAssignment::new(
             SandboxActivationAttemptId::new(),
             SandboxTransitionTargetState::Started,
-            crate::controllers::substrate::KeyResolution::Unresolved,
+            pplx_space_substrate::KeyResolution::Unresolved,
         );
 
         // Act.
@@ -7714,7 +7712,7 @@ mod kubernetes_tests {
                     Some(ActivationAttemptAssignment::new(
                         SandboxActivationAttemptId::new(),
                         SandboxTransitionTargetState::Started,
-                        crate::controllers::substrate::KeyResolution::Unresolved,
+                        pplx_space_substrate::KeyResolution::Unresolved,
                     )),
                 ),
             )
@@ -8507,7 +8505,7 @@ mod kubernetes_tests {
                 &sandbox,
                 Duration::from_secs(1),
                 SandboxApiMetricIdentity::ecw("connect"),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
             .expect_err("unconfirmed Pod deletion must keep recovery retryable");
@@ -8558,7 +8556,7 @@ mod kubernetes_tests {
             store: K8sStore::new(
                 pool.clone(),
                 "space".to_string(),
-                crate::controllers::substrate::ActivationClientAttribution::Enabled,
+                pplx_space_substrate::ActivationClientAttribution::Enabled,
             ),
             node_group_placement: NodeGroupPlacementResolver::new(pool, true),
             ..substrate
@@ -9040,19 +9038,17 @@ mod kubernetes_tests {
     /// applies no live cap, so a test sees whether a path reached the charge.
     struct EmptyClusterAdmission;
 
-    impl crate::controllers::substrate::ActivationAdmission for EmptyClusterAdmission {
+    impl pplx_space_substrate::ActivationAdmission for EmptyClusterAdmission {
         fn admit(
             &self,
-            _class: crate::controllers::substrate::ActivationAdmissionClass,
-        ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+            _class: pplx_space_substrate::ActivationAdmissionClass,
+        ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
             Box::pin(async {
-                Err(
-                    crate::controllers::substrate::ActivationAdmissionRejection::new(
-                        "no start-eligible node".to_string(),
-                        None,
-                        crate::controllers::substrate::ActivationRejectionKind::EmptyCluster,
-                    ),
-                )
+                Err(pplx_space_substrate::ActivationAdmissionRejection::new(
+                    "no start-eligible node".to_string(),
+                    None,
+                    pplx_space_substrate::ActivationRejectionKind::EmptyCluster,
+                ))
             })
         }
 
@@ -9060,7 +9056,7 @@ mod kubernetes_tests {
             &self,
             _client: pplx_space_accounts::ClientId,
             _sandbox: SandboxId,
-        ) -> crate::controllers::substrate::LiveCapFuture<'_> {
+        ) -> pplx_space_substrate::LiveCapFuture<'_> {
             Box::pin(async { Ok(None) })
         }
 
@@ -9068,7 +9064,7 @@ mod kubernetes_tests {
             &self,
             _client: pplx_space_accounts::ClientId,
             _sandbox: SandboxId,
-        ) -> crate::controllers::substrate::ActivationAdmissionFuture<'_> {
+        ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
             Box::pin(async { Ok(()) })
         }
 
@@ -9101,7 +9097,7 @@ mod kubernetes_tests {
                 &sandbox,
                 SandboxApiMetricIdentity::native("runtime_client"),
                 Duration::from_secs(1),
-                crate::controllers::substrate::RecoveryCharge::enforce_for_tests(Some(&admission)),
+                pplx_space_substrate::RecoveryCharge::enforce_for_tests(Some(&admission)),
             )
             .await
             .expect_err("a follower must wait for the active recovery owner");
@@ -9110,7 +9106,7 @@ mod kubernetes_tests {
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             error.retry_after_cause(),
-            Some(crate::controllers::ControllerRetryAfterCause::RestoreInFlight),
+            Some(pplx_space_substrate::ControllerRetryAfterCause::RestoreInFlight),
             "a follower must join recovery before cluster admission is charged",
         );
         assert!(
@@ -9149,7 +9145,7 @@ mod kubernetes_tests {
                 &sandbox,
                 SandboxApiMetricIdentity::native("runtime_client"),
                 Duration::from_secs(1),
-                crate::controllers::substrate::RecoveryCharge::enforce_for_tests(Some(&admission)),
+                pplx_space_substrate::RecoveryCharge::enforce_for_tests(Some(&admission)),
             )
             .await
             .expect_err("access must join suspend finalization before activation admission");
@@ -9160,7 +9156,7 @@ mod kubernetes_tests {
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             error.retry_after_cause(),
-            Some(crate::controllers::ControllerRetryAfterCause::RestoreInFlight),
+            Some(pplx_space_substrate::ControllerRetryAfterCause::RestoreInFlight),
         );
         let max_generation = execution_rows(&pool, sandbox_id)
             .await?
@@ -10266,7 +10262,7 @@ mod kubernetes_tests {
     async fn create_ending_early_gives_back_exactly_what_it_claimed(
         #[case] end: CreateEnd,
     ) -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
 
@@ -10340,19 +10336,19 @@ mod kubernetes_tests {
                 .collect::<Vec<_>>()
         };
 
-        let actor = crate::controllers::substrate::ActorRef::new(
+        let actor = pplx_space_substrate::ActorRef::new(
             UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
             OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
             pplx_space_accounts::Email::parse("early-create-exit@example.com")?,
         );
         let template = TemplateName::parse("seed")?;
-        let template_ref = crate::controllers::substrate::TemplateRef {
+        let template_ref = pplx_space_substrate::TemplateRef {
             template: &template,
             content_hash: Some("sha256:seed"),
-            boot_mode: crate::controllers::substrate::CreateBootMode::Cold,
+            boot_mode: pplx_space_substrate::CreateBootMode::Cold,
             runtime: "fc",
         };
-        let resources = crate::controllers::substrate::SandboxResources {
+        let resources = pplx_space_substrate::SandboxResources {
             vcpu: None,
             memory_mib: None,
             disk_mib: None,
@@ -10394,7 +10390,7 @@ mod kubernetes_tests {
             template_network_policy: &template_network_policy,
             template_network_policy_generation: 1,
             restore_from: matches!(end, Some(CreateEnd::ForkRestoreWithoutArtifactUri)).then(
-                || crate::controllers::substrate::SnapshotRef {
+                || pplx_space_substrate::SnapshotRef {
                     snapshot_id: "snapshot-without-uri",
                     storage_uri: None,
                     source_sandbox_id: SandboxId::new(),
@@ -10826,8 +10822,7 @@ mod kubernetes_tests {
         assert_eq!(adapter::WARM_POOL_SETUP_RPC_TIMEOUT, Duration::from_secs(5));
         assert!(adapter::WARM_POOL_SETUP_RPC_TIMEOUT < NODE_RPC_TIMEOUT);
         assert!(
-            adapter::WARM_POOL_SETUP_RPC_TIMEOUT
-                < crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET
+            adapter::WARM_POOL_SETUP_RPC_TIMEOUT < pplx_space_substrate::NODE_RPC_BLOCKING_BUDGET
         );
     }
 
@@ -10933,15 +10928,15 @@ mod kubernetes_tests {
         slot_id: Uuid,
         reserved_sandbox_id: SandboxId,
         release_id: Uuid,
-        actor: crate::controllers::substrate::ActorRef,
+        actor: pplx_space_substrate::ActorRef,
         env: BTreeMap<String, String>,
         auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
         network_policy: pplx_space_net_common::NetworkPolicyV1,
     }
 
     impl PoolClaimFixture {
-        fn request(&self) -> crate::controllers::substrate::PooledExecutionClaimRequest<'_> {
-            crate::controllers::substrate::PooledExecutionClaimRequest {
+        fn request(&self) -> pplx_space_substrate::PooledExecutionClaimRequest<'_> {
+            pplx_space_substrate::PooledExecutionClaimRequest {
                 metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity {
                     op: "create",
                     surface: crate::metrics::sandbox::api::SandboxApiSurface::Native,
@@ -11141,7 +11136,7 @@ mod kubernetes_tests {
         use pplx_space_content_digest::{ContentHash, Digest};
         use pplx_space_execution_spec::VcpuCount;
 
-        use crate::controllers::substrate::ActorRef;
+        use pplx_space_substrate::ActorRef;
 
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let org_id = OrgId::new();
@@ -11168,9 +11163,12 @@ mod kubernetes_tests {
         insert_generic_seed_template(&db.pool).await?;
         insert_default_workers_group(&db.pool).await?;
         let content_hash = ContentHash::new(Digest::sha256([0x77; 32]));
-        let release_id =
-            crate::test_support::insert_release(&db.pool, "seed", &content_hash.to_string())
-                .await?;
+        let release_id = pplx_space_template_release_store::test_support::insert_release(
+            &db.pool,
+            "seed",
+            &content_hash.to_string(),
+        )
+        .await?;
         let mut tx = db.pool.begin().await?;
         let config_id = WarmPoolStore::upsert_manual_config(
             &mut *tx,
@@ -11255,7 +11253,7 @@ mod kubernetes_tests {
             store: K8sStore::new(
                 db.pool.clone(),
                 "space".to_string(),
-                crate::controllers::substrate::ActivationClientAttribution::Enabled,
+                pplx_space_substrate::ActivationClientAttribution::Enabled,
             ),
             node_group_placement: NodeGroupPlacementResolver::new(db.pool.clone(), true),
             ..substrate_with_inventory_caches(vec![pooled_pod], nodes)
@@ -11314,7 +11312,7 @@ mod kubernetes_tests {
             )
             .await?;
             fixture.substrate.k8s.environment_placement =
-                crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::On;
 
             let attempt = fixture
                 .substrate
@@ -11395,7 +11393,7 @@ mod kubernetes_tests {
             )
             .await?;
             fixture.substrate.k8s.environment_placement =
-                crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::On;
 
             let attempt = fixture
                 .substrate
@@ -11443,7 +11441,7 @@ mod kubernetes_tests {
             )
             .await?;
             fixture.substrate.k8s.environment_placement =
-                crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::On;
 
             let attempt = fixture
                 .substrate
@@ -11468,8 +11466,8 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn adopting_an_admitted_warm_slot_requires_its_node_to_publish_the_environment()
     -> Result<(), BoxError> {
-        use crate::controllers::substrate::{AdmittedPoolClaim, AdmittedPoolClaimLookup};
         use pplx_space_sandbox_pod::{ENVIRONMENT_USABLE_LABEL_VALUE, environment_label_key};
+        use pplx_space_substrate::{AdmittedPoolClaim, AdmittedPoolClaimLookup};
         const E0: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let booted_e1 = booted(E1);
@@ -11498,7 +11496,7 @@ mod kubernetes_tests {
             )
             .await?;
             fixture.substrate.k8s.environment_placement =
-                crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::On;
             let claim_id = Uuid::now_v7();
             let mut tx = fixture.db.pool.begin().await?;
             let claimed = pplx_space_cluster_pool::WarmPoolStore::claim_ready_slot(
@@ -11626,9 +11624,8 @@ mod kubernetes_tests {
             .await?;
 
         assert!(attempt.claim.is_none(), "no pooled pod can satisfy it");
-        let Some(crate::controllers::substrate::PooledClaimRefusal::PlacementIncompatible {
-            message,
-        }) = attempt.refusal.as_ref()
+        let Some(pplx_space_substrate::PooledClaimRefusal::PlacementIncompatible { message }) =
+            attempt.refusal.as_ref()
         else {
             panic!(
                 "a dedicated-only boundary is a permanent refusal, not a retryable miss: {:?}",
@@ -11876,9 +11873,7 @@ mod kubernetes_tests {
         assert!(
             matches!(
                 attempt.refusal,
-                Some(
-                    crate::controllers::substrate::PooledClaimRefusal::PlacementIncompatible { .. }
-                )
+                Some(pplx_space_substrate::PooledClaimRefusal::PlacementIncompatible { .. })
             ),
             "a standing refusal has to be distinguishable from a retryable miss: {:?}",
             attempt.refusal
@@ -13403,7 +13398,7 @@ mod kubernetes_tests {
     fn restore_cleanup_requires_clean_error_and_proof_wake_was_not_dispatched() {
         use super::super::execution::wake_failure_should_revert_to_suspended;
         use super::super::pod_ops::WakeDispatchStatus;
-        use crate::controllers::substrate::SubstrateError;
+        use pplx_space_substrate::SubstrateError;
 
         // A timeout may have left the wake RPC in flight with a live pod/VM.
         // Reverting to `suspended` (which neither the orphaned-sandbox nor the
@@ -13686,7 +13681,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn fenced_retire_stops_the_runtime_recorded_for_an_unpublished_pod()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         for (served_pod_uid, reports_address, stopped) in [
@@ -13777,7 +13772,7 @@ mod kubernetes_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn fenced_retire_confirms_an_unanswered_node_address_through_its_route()
     -> Result<(), BoxError> {
-        if !crate::test_support::enter_sim_worker_process() {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         for stop_route in [RetireStopRoute::Execution, RetireStopRoute::Node] {
@@ -14978,7 +14973,7 @@ mod kubernetes_tests {
         let store = K8sStore::new(
             pool.clone(),
             "space".to_string(),
-            crate::controllers::substrate::ActivationClientAttribution::Enabled,
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
         );
         let sandbox_id = SandboxId::new();
         let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());

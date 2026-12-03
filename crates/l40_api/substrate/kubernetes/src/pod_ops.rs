@@ -1,20 +1,16 @@
-use crate::controllers::substrate::{KeyResolution, RecoveryCharge};
 use pplx_space_accounts::ClientId;
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_substrate::{KeyResolution, RecoveryCharge};
 
 use super::support::*;
 use super::*;
-use crate::controllers::substrate::kubernetes::store::{
+use crate::store::{
     ActiveExecutionState, ActiveExecutionStatusRow, FailedRecoveryPodAbsenceOutcome,
     PlacementRetryDisposition, PodNodePlacement, PodTeardownOwner, PodTrackingCleanup,
     PodTrackingCleanupCause, SandboxExecutionClaim, StartedRecoveryReplacement,
     StartedRecoveryRestoreContext, StartedRecoveryRestoreSource, stopped_evacuation_pending,
-};
-use crate::node_group_placement::{
-    PlacementSubject, ResolvePath as NodeGroupResolvePath, ResolvedPlacement, RestoreSourceNode,
-    check_local_restore_source,
 };
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_events::{
@@ -29,6 +25,10 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_pod::{
     EvacuationPlacement, NodeGroupPlacement, PodEnvironment, PodToleration,
+};
+use pplx_space_substrate_placement::node_group_placement::{
+    PlacementSubject, ResolvePath as NodeGroupResolvePath, ResolvedPlacement, RestoreSourceNode,
+    check_local_restore_source,
 };
 use rand::RngExt;
 

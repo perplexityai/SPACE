@@ -4,7 +4,7 @@ use super::super::support::*;
 use super::super::*;
 
 #[derive(Clone, Copy)]
-pub(in crate::controllers::substrate::kubernetes) enum CommandReadyPod<'a> {
+pub(crate) enum CommandReadyPod<'a> {
     PreResolved(PodIp),
     /// Preserve the pre-route legacy behavior: resolve the active execution on
     /// each retry without claiming that guest readiness proves route identity.
@@ -17,7 +17,7 @@ pub(in crate::controllers::substrate::kubernetes) enum CommandReadyPod<'a> {
 
 /// How [`KubernetesSubstrate::probe_connected_client_until_command_ready`]
 /// ended.
-pub(in crate::controllers::substrate::kubernetes) enum ConnectedCommandReadiness {
+pub(crate) enum ConnectedCommandReadiness {
     Ready,
     /// The readiness deadline passed first.
     TimedOut(SwallowedCommandProbes),
@@ -28,20 +28,20 @@ pub(in crate::controllers::substrate::kubernetes) enum ConnectedCommandReadiness
 /// both end every probe at its deadline, which the timeout's phase cannot
 /// tell apart.
 #[derive(Debug, Default)]
-pub(in crate::controllers::substrate::kubernetes) struct SwallowedCommandProbes {
+pub(crate) struct SwallowedCommandProbes {
     /// See `poll_until_command_ready`: set only by a probe that genuinely
     /// returned gRPC `Unavailable`, so the timeout message names node-mgr
     /// only when a probe actually implicated it.
-    pub(in crate::controllers::substrate::kubernetes) saw_unavailable: bool,
+    pub(crate) saw_unavailable: bool,
     /// Probes that ended in `DeadlineExceeded`, counting those the outer
     /// timeout ended without a status.
-    pub(in crate::controllers::substrate::kubernetes) deadline_exceeded: usize,
+    pub(crate) deadline_exceeded: usize,
     /// The latest status a probe returned.
-    pub(in crate::controllers::substrate::kubernetes) last_status: Option<tonic::Status>,
+    pub(crate) last_status: Option<tonic::Status>,
 }
 
 impl KubernetesSubstrate {
-    pub(in crate::controllers::substrate::kubernetes) async fn poll_until_command_ready(
+    pub(crate) async fn poll_until_command_ready(
         &self,
         sandbox_id: SandboxId,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -325,7 +325,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn poll_connected_client_until_command_ready(
+    pub(crate) async fn poll_connected_client_until_command_ready(
         &self,
         client: &mut NodeApiClient,
         sandbox_id: SandboxId,
@@ -371,7 +371,7 @@ impl KubernetesSubstrate {
     /// Probes the connected node until the guest reports command readiness
     /// or `ready_timeout` passes. Starts no probe once the deadline has
     /// passed: one with no budget left would end before it reached the node.
-    pub(in crate::controllers::substrate::kubernetes) async fn probe_connected_client_until_command_ready(
+    pub(crate) async fn probe_connected_client_until_command_ready(
         client: &mut NodeApiClient,
         sandbox_id: SandboxId,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -489,7 +489,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn worker_client_for_pod_ip(
+    pub(crate) async fn worker_client_for_pod_ip(
         &self,
         pod_ip: PodIp,
     ) -> Result<RuntimeClient, ControllerError> {
@@ -501,7 +501,7 @@ impl KubernetesSubstrate {
     /// [`Self::worker_client_for_pod_ip`] on the channel kept for `pod`'s
     /// instance while its connection is open; see
     /// [`super::super::pod_worker_channels`]. A failed dial fails the same way.
-    pub(in crate::controllers::substrate::kubernetes) async fn kept_worker_client(
+    pub(crate) async fn kept_worker_client(
         &self,
         pod: &ResolvedPodInstance,
     ) -> Result<RuntimeClient, ControllerError> {
@@ -516,22 +516,22 @@ impl KubernetesSubstrate {
             .client(key, async move {
                 let endpoint =
                     Self::endpoint_for_pod_ip(pod_ip, port).map_err(ControllerError::from)?;
-                Ok(crate::controllers::substrate::connect_worker_watched(endpoint).await?)
+                Ok(pplx_space_substrate::connect_worker_watched(endpoint).await?)
             })
             .await
     }
 
     /// The kept worker client a runtime or access path hands out for
     /// `sandbox_id`'s resolved `pod`. A Native data-plane request (see
-    /// [`crate::controllers::substrate::native_access`]) gets
+    /// [`pplx_space_substrate::native_access`]) gets
     /// [`Self::native_kept_worker_client`]; every other caller gets
     /// [`Self::kept_worker_client`], unchanged.
-    pub(in crate::controllers::substrate::kubernetes) async fn access_kept_worker_client(
+    pub(crate) async fn access_kept_worker_client(
         &self,
         sandbox_id: SandboxId,
         pod: &ResolvedPodInstance,
     ) -> Result<RuntimeClient, ControllerError> {
-        if crate::controllers::substrate::native_access::active() {
+        if pplx_space_substrate::native_access::active() {
             return self.native_kept_worker_client(sandbox_id, pod).await;
         }
         self.kept_worker_client(pod).await
@@ -547,8 +547,8 @@ impl KubernetesSubstrate {
     /// replacement is dialed at its own address; and no pod returns the first
     /// dial's error, so the caller's recovery path takes over at once. The
     /// client also reports how it used its connection if the request holds it
-    /// long; see [`super::super::super::KeptCallReport`].
-    pub(in crate::controllers::substrate::kubernetes) async fn native_kept_worker_client(
+    /// long; see [`pplx_space_substrate::KeptCallReport`].
+    pub(crate) async fn native_kept_worker_client(
         &self,
         sandbox_id: SandboxId,
         pod: &ResolvedPodInstance,
@@ -580,7 +580,7 @@ impl KubernetesSubstrate {
 
     /// The kept client for `pod`, its miss dialed with the default policy
     /// or, given `first_dial`, once within it; reported as
-    /// [`super::super::super::KeptCallReport`] describes.
+    /// [`pplx_space_substrate::KeptCallReport`] describes.
     async fn kept_worker_client_reported(
         &self,
         pod: &ResolvedPodInstance,
@@ -599,7 +599,7 @@ impl KubernetesSubstrate {
                 let endpoint =
                     Self::endpoint_for_pod_ip(pod_ip, port).map_err(ControllerError::from)?;
                 let Some(bound) = first_dial else {
-                    return crate::controllers::substrate::connect_worker_watched(endpoint)
+                    return pplx_space_substrate::connect_worker_watched(endpoint)
                         .await
                         .map_err(ControllerError::from);
                 };
@@ -608,7 +608,7 @@ impl KubernetesSubstrate {
                 // redials at the bound every other caller's channel has.
                 tokio::time::timeout(
                     bound,
-                    crate::controllers::substrate::connect_worker_watched_with(
+                    pplx_space_substrate::connect_worker_watched_with(
                         endpoint,
                         pplx_space_common_grpc::GrpcRetryPolicy::none(),
                     ),
@@ -625,7 +625,7 @@ impl KubernetesSubstrate {
         Ok(client.with_report(handout.kept, handout.connection_age, handout.idle))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) fn should_allow_access_recovery(
+    pub(crate) fn should_allow_access_recovery(
         sandbox: &Sandbox,
         activity: ExecutionActivityKind,
     ) -> Result<(), ControllerError> {
@@ -638,7 +638,7 @@ impl KubernetesSubstrate {
                     .parse::<pplx_space_sandbox_model::SandboxLifecycle>()
                 {
                     Ok(lifecycle) => ControllerError::sandbox_not_running(
-                        crate::controllers::SandboxNotRunning {
+                        pplx_space_substrate::controller_error::SandboxNotRunning {
                             sandbox_id: sandbox.id,
                             lifecycle,
                         },

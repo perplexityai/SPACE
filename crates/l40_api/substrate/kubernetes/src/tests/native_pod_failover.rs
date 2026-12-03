@@ -12,7 +12,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_test_env::TestResult;
 
 use super::*;
-use crate::controllers::substrate::native_access;
+use pplx_space_substrate::native_access;
 
 /// The Native first dial's one second, plus the re-resolution and a dial to
 /// a live peer, with room for a slow CI host; well under the full budget.
@@ -131,7 +131,7 @@ async fn moved_pod(lifecycle: &str) -> TestResult<MovedPod> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_native_request_follows_a_moved_pod_after_a_one_second_dial() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let moved = moved_pod("started").await?;
@@ -169,7 +169,7 @@ async fn a_native_request_follows_a_moved_pod_after_a_one_second_dial() -> TestR
 /// restore.
 #[tokio::test(flavor = "current_thread")]
 async fn a_native_request_does_not_follow_a_moved_pod_into_a_restore() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let moved = moved_pod("restoring").await?;
@@ -190,7 +190,7 @@ async fn a_native_request_does_not_follow_a_moved_pod_into_a_restore() -> TestRe
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_native_request_to_a_removed_pod_returns_after_its_first_dial() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -236,7 +236,7 @@ async fn a_native_request_to_a_removed_pod_returns_after_its_first_dial() -> Tes
 /// re-resolves the pod.
 #[tokio::test(flavor = "current_thread")]
 async fn any_other_caller_waits_out_the_full_budget_on_the_old_address() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let moved = moved_pod("started").await?;

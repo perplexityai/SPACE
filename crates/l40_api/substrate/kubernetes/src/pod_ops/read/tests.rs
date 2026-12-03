@@ -6,15 +6,11 @@ use sqlx::PgPool;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::support::{
-    delete_can_skip_runtime_cleanup, is_nodemgr_unreachable,
-};
-use crate::controllers::substrate::kubernetes::test_fixtures::{
+use crate::support::{delete_can_skip_runtime_cleanup, is_nodemgr_unreachable};
+use crate::test_fixtures::{
     KubeLog, KubeReply, kube_status, pod_reply, scripted_kube_client, scripted_kube_client_async,
 };
-use crate::controllers::substrate::kubernetes::test_substrate::{
-    TEST_SANDBOX_NAMESPACE, substrate_with_pod_cache_feed,
-};
+use crate::test_substrate::{TEST_SANDBOX_NAMESPACE, substrate_with_pod_cache_feed};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -502,23 +498,23 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
             "apiserver brownout/timeout must propagate rather than skipping runtime cleanup: {err:?}"
         );
         assert!(
-            !crate::controllers::substrate::kubernetes::execution::wake_failure_should_revert_to_suspended(
+            !crate::execution::wake_failure_should_revert_to_suspended(
                 Some(&err),
-                crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::NotDispatched,
+                crate::pod_ops::WakeDispatchStatus::NotDispatched,
             ),
             "KubeApiUnavailable must keep restoring state rather than reverting to suspended: {err:?}"
         );
         assert!(
-            crate::controllers::substrate::kubernetes::execution::wake_failure_should_release_restore_lease(
+            crate::execution::wake_failure_should_release_restore_lease(
                 Some(&err),
-                crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::NotDispatched,
+                crate::pod_ops::WakeDispatchStatus::NotDispatched,
             ),
             "pre-Wake KubeApiUnavailable must expire the owned restore lease: {err:?}"
         );
         assert!(
-            !crate::controllers::substrate::kubernetes::execution::wake_failure_should_release_restore_lease(
+            !crate::execution::wake_failure_should_release_restore_lease(
                 Some(&err),
-                crate::controllers::substrate::kubernetes::pod_ops::WakeDispatchStatus::MayHaveLanded,
+                crate::pod_ops::WakeDispatchStatus::MayHaveLanded,
             ),
             "dispatched Wake must retain restore lease ownership on KubeApiUnavailable: {err:?}"
         );
@@ -565,9 +561,7 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
         (FaultReply::Status(_, _), true) => {
             let readiness_err = readiness.expect_err("transient readiness status fails slice");
             assert!(
-                crate::controllers::substrate::create_wait_should_preserve_node_work(
-                    &readiness_err
-                ),
+                pplx_space_substrate::create_wait_should_preserve_node_work(&readiness_err),
                 "transient readiness GET failure must preserve Timeout semantics, got {readiness_err:?}"
             );
         }
@@ -590,7 +584,7 @@ async fn unfenced_teardown_settled_resolver_rechecks_lagging_pending_cache() -> 
     let temp_store = K8sStore::new(
         db.pool.clone(),
         TEST_SANDBOX_NAMESPACE.to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let exec_row = temp_store.ensure_active_execution_row(sandbox_id).await?;
     let pod_uid = Uuid::now_v7().to_string();
@@ -650,7 +644,7 @@ async fn missing_pod_cleanup_refusal_surfaces_retryable_contention_instead_of_ab
     let store = K8sStore::new(
         db.pool.clone(),
         TEST_SANDBOX_NAMESPACE.to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let exec = store.ensure_active_execution_row(sandbox_id).await?;
     store

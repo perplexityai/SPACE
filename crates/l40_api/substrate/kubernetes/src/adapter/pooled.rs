@@ -3,11 +3,11 @@
 //! an adopted pod.
 
 use super::*;
-use crate::controllers::substrate::environment_placement::pool_pod_environment;
-use crate::controllers::substrate::kubernetes::SandboxPodKey;
+use crate::SandboxPodKey;
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
 
-pub(in crate::controllers::substrate::kubernetes) fn pooled_route_identity_adoption_request(
+pub(crate) fn pooled_route_identity_adoption_request(
     claim: &PooledExecutionClaim,
 ) -> Result<pplx_space_sbx_mgr_client::proto::WakeRequest, ControllerError> {
     let pool_slot_id = pooled_route_activation_id(claim)?;
@@ -162,7 +162,7 @@ impl KubernetesSubstrate {
     /// already holds. Unbound work, and every mode but on, admits. A node the
     /// cache doesn't have is [`PooledPodEnvironment::Unknown`], as for the
     /// node-group check: a cold Node reflector says nothing about the node.
-    pub(in crate::controllers::substrate::kubernetes) async fn pooled_pod_environment(
+    pub(crate) async fn pooled_pod_environment(
         &self,
         template: &str,
         claim: &PooledExecutionClaim,
@@ -231,7 +231,7 @@ fn pod_boots_environment(pod: &SandboxPodView, environment: &EnvironmentReferenc
 /// What [`KubernetesSubstrate::pooled_pod_environment`] says of a warm pod's
 /// worker and node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum PooledPodEnvironment {
+pub(crate) enum PooledPodEnvironment {
     /// The node publishes the work's environment, or nothing is gated.
     Admitted,
     /// The node's labels don't publish the work's environment.
@@ -254,7 +254,9 @@ impl KubernetesSubstrate {
             .set_sandbox_auto_lifecycle_policy(
                 pplx_space_sbx_mgr_client::proto::SetAutoLifecyclePolicyRequest {
                     sandbox_id: claim.sandbox_id.to_string(),
-                    policy: Some(crate::controllers::auto_lifecycle::policy_to_proto(policy)),
+                    policy: Some(
+                        pplx_space_sbx_mgr_client::auto_lifecycle::policy::policy_to_proto(policy),
+                    ),
                     authority: PolicyAuthority::Cluster.as_proto_i32(),
                 },
                 WARM_POOL_SETUP_RPC_TIMEOUT,
@@ -318,7 +320,7 @@ impl KubernetesSubstrate {
         // error until handled.)
         let NodeFilesystemSetup::EnsureArtifactDirPermissions = node_fs;
         let policy_proto =
-            super::super::super::override_request_policy(network_policy.override_policy.as_ref());
+            pplx_space_substrate::override_request_policy(network_policy.override_policy.as_ref());
 
         // Step: sandbox metadata. Flip the sandbox from the pool's root owner
         // to the adopter and replace process env before wake.

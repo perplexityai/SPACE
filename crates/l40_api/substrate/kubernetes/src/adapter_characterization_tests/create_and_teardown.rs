@@ -12,9 +12,9 @@ use super::super::test_fixtures::{
     substrate_with_store_client_proxy_port_and_pods,
 };
 use super::*;
-use crate::controllers::substrate::{PodIdentityFence, RecordedExecution};
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
 use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+use pplx_space_substrate::{PodIdentityFence, RecordedExecution};
 
 // ── create_execution ────────────────────────────────────────────────────────
 
@@ -246,7 +246,7 @@ async fn gated_create_fixture(pool: &PgPool) -> Result<(KubernetesSubstrate, Kub
     });
     let mut substrate = substrate_with_store_and_client(pool.clone(), client);
     substrate.k8s.environment_placement =
-        crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
+        pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::On;
     Ok((substrate, log))
 }
 
@@ -321,7 +321,7 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
 
     let _ = substrate
         .create_execution(CreateExecutionRequest {
-            restore_from: Some(crate::controllers::substrate::SnapshotRef {
+            restore_from: Some(pplx_space_substrate::SnapshotRef {
                 snapshot_id: &snapshot_id,
                 storage_uri: Some(source_uri),
                 source_sandbox_id: source,
@@ -404,7 +404,7 @@ enum TeardownCase {
 async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
     #[case] case: TeardownCase,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -607,7 +607,7 @@ async fn teardown_keeps_execution_tracked_when_the_node_cannot_finish(
 /// node-reported address kubelet has not published is confirmed the same way.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delete_reaches_the_node_api_when_its_pod_worker_is_gone() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     for published in [true, false] {
@@ -714,7 +714,7 @@ enum BestEffortNodeFailure {
 async fn teardown_continues_past_a_best_effort_node_failure(
     #[case] failure: BestEffortNodeFailure,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -824,7 +824,7 @@ async fn teardown_continues_past_a_best_effort_node_failure(
         // The substrate's wait budget, not the node RPC timeout, ends the
         // wait, so the teardown frees its dispatcher slot.
         assert!(
-            started.elapsed() < crate::controllers::substrate::NODE_RPC_TIMEOUT,
+            started.elapsed() < pplx_space_substrate::NODE_RPC_TIMEOUT,
             "the teardown wait budget must end the node-local delete wait"
         );
         assert!(
@@ -1055,7 +1055,7 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     );
     assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "suspended");
     assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 0);
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&db.pool, sandbox_id)
         .await?
         .expect("sandbox row exists");
     assert_eq!(sandbox.placement, "unplaced");

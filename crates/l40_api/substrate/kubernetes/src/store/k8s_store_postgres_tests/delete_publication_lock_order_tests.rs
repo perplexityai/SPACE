@@ -3,9 +3,9 @@ use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
 use super::node_registration_tests::insert_node_row;
 use super::*;
-use crate::controllers::substrate::{ObservedPod, RecordedExecution};
 use pplx_space_internal_api_server::{proto::PublishedSandboxState, publish_sandbox_states};
 use pplx_space_k8s_ids::PodName;
+use pplx_space_substrate::{ObservedPod, RecordedExecution};
 
 #[tokio::test]
 async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestResult {
@@ -140,7 +140,7 @@ async fn missing_pod_cleanup_serializes_with_unattributed_pod_uid_backfill() -> 
     let store = K8sStore::new(
         pool.clone(),
         "space".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Disabled,
+        pplx_space_substrate::ActivationClientAttribution::Disabled,
     );
     let sandbox_id = SandboxId::new();
     let attempt = SandboxActivationAttemptId::new();

@@ -31,7 +31,7 @@
 //! missed events from the last resource version, or as an error or re-list.
 //!
 //! A stale count is never used to refuse: the cap then checks the pending set
-//! alone (see `crate::client_live_cap`), so a frozen index can't keep a client
+//! alone (see `pplx_space_substrate::client_live_cap`), so a frozen index can't keep a client
 //! refused for sandboxes it has already deleted.
 
 use std::{
@@ -46,7 +46,7 @@ use pplx_space_sandbox_pod::STOPPED_MATERIALIZATION_CHECKPOINT;
 use tokio::time::Instant;
 
 use super::sandbox_pod_view::{SandboxPodKey, SandboxPodView};
-use crate::controllers::substrate::{
+use pplx_space_substrate::{
     CountedIds, LiveCountExclusions, LiveSandboxCount, LiveSandboxCountUnknown,
 };
 

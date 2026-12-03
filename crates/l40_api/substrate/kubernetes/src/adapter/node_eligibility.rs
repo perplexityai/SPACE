@@ -5,7 +5,7 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum NetworkSlotCapacityPreflight {
+pub(crate) enum NetworkSlotCapacityPreflight {
     Available,
     Full,
     Unknown,
@@ -24,7 +24,7 @@ fn node_ready(node: &Node) -> bool {
         .unwrap_or(false)
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn node_schedulable(node: &Node) -> bool {
+pub(crate) fn node_schedulable(node: &Node) -> bool {
     !node
         .spec
         .as_ref()
@@ -40,9 +40,7 @@ pub(in crate::controllers::substrate::kubernetes) fn node_schedulable(node: &Nod
 /// count toward eligible start capacity. A missing label or any other value
 /// leaves the node eligible — matching `NotIn`, which is satisfied by nodes
 /// that lack the key.
-pub(in crate::controllers::substrate::kubernetes) fn node_not_placement_blocked(
-    node: &Node,
-) -> bool {
+pub(crate) fn node_not_placement_blocked(node: &Node) -> bool {
     node.metadata
         .labels
         .as_ref()
@@ -58,7 +56,7 @@ pub(in crate::controllers::substrate::kubernetes) fn node_not_placement_blocked(
 /// The inverse of the soft `NotIn` preference `build_sandbox_pod` stamps: a
 /// missing label or any other value reads as ready, so an unlabeled node (no
 /// writer deployed, node just joined) is never treated as degraded.
-pub(in crate::controllers::substrate::kubernetes) fn node_services_not_ready(node: &Node) -> bool {
+pub(crate) fn node_services_not_ready(node: &Node) -> bool {
     node.metadata
         .labels
         .as_ref()
@@ -87,10 +85,7 @@ fn node_network_slot_capacity(node: &Node) -> Option<u64> {
         .or(Some(advertised))
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn node_network_slot_available(
-    node: &Node,
-    network_slots: &NodeNetworkSlots,
-) -> bool {
+pub(crate) fn node_network_slot_available(node: &Node, network_slots: &NodeNetworkSlots) -> bool {
     let Some(node_name) = node.metadata.name.as_deref() else {
         return false;
     };
@@ -100,7 +95,7 @@ pub(in crate::controllers::substrate::kubernetes) fn node_network_slot_available
     network_slots.requested_on(node_name) < capacity
 }
 
-pub(in crate::controllers::substrate::kubernetes) fn network_slot_capacity_preflight(
+pub(crate) fn network_slot_capacity_preflight(
     nodes: &[std::sync::Arc<Node>],
     network_slots: &NodeNetworkSlots,
     config: &SandboxPodConfigValues,
@@ -139,11 +134,11 @@ pub(in crate::controllers::substrate::kubernetes) fn network_slot_capacity_prefl
 /// node-ctl isn't advertising the node-manager's slot capacity on the Node,
 /// which the metric should show
 /// whether or not the cluster is full.
-pub(in crate::controllers::substrate::kubernetes) fn network_slot_headroom(
+pub(crate) fn network_slot_headroom(
     eligible_nodes: &[std::sync::Arc<Node>],
     network_slots: &NodeNetworkSlots,
-) -> crate::controllers::substrate::NetworkSlotHeadroom {
-    use crate::controllers::substrate::NetworkSlotHeadroom;
+) -> pplx_space_substrate::NetworkSlotHeadroom {
+    use pplx_space_substrate::NetworkSlotHeadroom;
     let slotless_nodes = eligible_nodes
         .iter()
         .any(|node| node_network_slot_capacity(node).is_none());
@@ -175,7 +170,7 @@ impl KubernetesSubstrate {
     /// readiness finalizer. Requiring a live proxy means a preserved create can
     /// actually be reached by the client's data-plane retry; anything else
     /// falls through to teardown, exactly as before this change.
-    pub(in crate::controllers::substrate::kubernetes) async fn preservable_create_node(
+    pub(crate) async fn preservable_create_node(
         &self,
         sandbox_uuid: SandboxId,
         pod_name: &str,
@@ -244,7 +239,7 @@ impl KubernetesSubstrate {
         .flatten()
     }
 
-    pub(in crate::controllers::substrate) fn try_resolve_node_api_endpoint(
+    pub fn try_resolve_node_api_endpoint(
         &self,
         target: &NodeApiTarget<'_>,
     ) -> Result<String, SubstrateError> {

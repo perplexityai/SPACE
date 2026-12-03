@@ -11,7 +11,7 @@ const K8S_THROTTLE_RETRY_MAX_JITTER: Duration = Duration::from_millis(75);
 
 /// Run a Kubernetes pod request, retrying it with jittered backoff while the
 /// apiserver throttles it.
-pub(in crate::controllers::substrate::kubernetes) async fn retry_kube_throttling<T, Fut, F>(
+pub(crate) async fn retry_kube_throttling<T, Fut, F>(
     operation: &'static str,
     mut call: F,
 ) -> Result<T, KubeError>
@@ -107,7 +107,7 @@ impl KubernetesSubstrate {
     /// GET is required because the filtered reflector store also drops terminal
     /// pods that can still exist behind a finalizer. If the object is still
     /// present, one final GET at the deadline decides the bounded outcome.
-    pub(in crate::controllers::substrate::kubernetes) async fn k8s_blocking_delete_sandbox_pod_if_uid(
+    pub(crate) async fn k8s_blocking_delete_sandbox_pod_if_uid(
         &self,
         pod_name: &str,
         expected_uid: &PodUid,
@@ -502,7 +502,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn delete_pod_and_forget_tracking(
+    pub(crate) async fn delete_pod_and_forget_tracking(
         &self,
         sandbox_id: SandboxId,
         pod_name: &str,

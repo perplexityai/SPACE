@@ -34,8 +34,8 @@ use pplx_space_common_grpc::ConnectionWatch;
 use pplx_space_k8s_ids::PodUid;
 use tonic::transport::Channel;
 
-use crate::controllers::ControllerError;
-use crate::controllers::substrate::RuntimeClient;
+use pplx_space_substrate::ControllerError;
+use pplx_space_substrate::RuntimeClient;
 
 /// Tags `grpc.client.channel_cache`, as the dial tags its connect spans.
 const SERVICE: &str = "worker-node-api";

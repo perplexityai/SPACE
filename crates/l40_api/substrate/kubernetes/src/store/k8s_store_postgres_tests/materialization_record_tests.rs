@@ -9,7 +9,7 @@ use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions};
 use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 
 use super::*;
-use crate::controllers::substrate::{ObservedPod, RecordedExecution};
+use pplx_space_substrate::{ObservedPod, RecordedExecution};
 
 async fn materialized_at(
     pool: &PgPool,
@@ -532,7 +532,7 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
     {
         return Err("the running execution claims the suspend".into());
     }
-    let artifact = super::super::super::super::PublishedLocalArtifact {
+    let artifact = pplx_space_substrate::PublishedLocalArtifact {
         id: LocalArtifactId::new(),
         kind: ArtifactKind::Full,
     };

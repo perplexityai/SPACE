@@ -141,6 +141,7 @@ members = [
     "crates/l40_api/federated/identity/resolver",
     "crates/l40_api/substrate/core",
     "crates/l40_api/substrate/direct",
+    "crates/l40_api/substrate/kubernetes",
     "crates/l40_api/substrate/placement",
     "crates/l20_domain/api/route",
     "crates/l10_foundation/byte/size",
@@ -692,6 +693,7 @@ pplx-space-service-lifecycle = { path = "crates/l10_foundation/service/lifecycle
 pplx-space-state-reconciliation = { path = "crates/l20_domain/state/reconciliation" }
 pplx-space-substrate = { path = "crates/l40_api/substrate/core" }
 pplx-space-substrate-direct = { path = "crates/l40_api/substrate/direct" }
+pplx-space-substrate-kubernetes = { path = "crates/l40_api/substrate/kubernetes" }
 pplx-space-substrate-placement = { path = "crates/l40_api/substrate/placement" }
 pplx-space-service-mutex = { path = "crates/l10_foundation/service/mutex" }
 pplx-space-keyed-lock = { path = "crates/l10_foundation/keyed/lock" }

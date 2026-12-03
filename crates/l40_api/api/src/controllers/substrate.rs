@@ -1,5 +1,5 @@
 #[cfg(feature = "kubernetes")]
-pub mod kubernetes;
+pub use pplx_space_substrate_kubernetes as kubernetes;
 pub mod twin_readers;
 
 pub use pplx_space_substrate::*;

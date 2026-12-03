@@ -76,7 +76,7 @@ mode = "required"
 patterns = ['\bSubstrateCapabilities\s*::\s*(?:DIRECT|KUBERNETES)\b']
 allow = [
   "crates/l40_api/substrate/direct/src/lib.rs",
-  "crates/l40_api/api/src/controllers/substrate/kubernetes/adapter/substrate_adapter.rs",
+  "crates/l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs",
 ]
 
 [rules.pattern_ratchet.capability_identity.no_crossing]
@@ -463,6 +463,7 @@ pplx-space-cluster-pool = [
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-store",
   "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-cluster-trigger-queue = [
   "pplx-space-api",
@@ -510,6 +511,7 @@ pplx-space-node-registration-store = [
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-lifecycle",
   "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-node-mgr-store = ["pplx-space-node-mgr"]
 pplx-space-node-runtime-manager-store = [
@@ -543,6 +545,7 @@ pplx-space-postgres-pool = [
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
   "pplx-space-substrate-placement",
   "pplx-space-template-builds",
 ]
@@ -552,12 +555,14 @@ pplx-space-runtime-environment-catalog-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-runtime-environment-policy-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",
@@ -567,12 +572,12 @@ pplx-space-sandbox-admission-store = [
   "pplx-space-sandbox-admission",
 ]
 pplx-space-sandbox-portability = [
-  "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-node-registration-store",
   "pplx-space-sandbox-store",
   "pplx-space-snapshot-store",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-sandbox-quarantine-store = [
   "pplx-space-api",
@@ -598,6 +603,7 @@ pplx-space-sandbox-store = [
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
   "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-sandbox-teardown = [
   "pplx-space-api",
@@ -605,6 +611,7 @@ pplx-space-sandbox-teardown = [
   "pplx-space-internal-api-server",
   "pplx-space-runtime-upgrade-campaign-store",
   "pplx-space-sandbox-store",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-sbx-mgr-migrations = ["pplx-space-sbx-mgr-store"]
 pplx-space-sbx-mgr-store = ["pplx-space-db-migrate", "pplx-space-sbx-mgr"]
@@ -620,6 +627,7 @@ pplx-space-snapshot-store = [
   "pplx-space-sandbox-lifecycle",
   "pplx-space-snapshot-retention",
   "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
 ]
 pplx-space-storage-vend-store = ["pplx-space-credmgr"]
 pplx-space-template-mgr-store = ["pplx-space-template-mgr"]
@@ -647,6 +655,7 @@ pplx-space-template-release-store = [
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
   "pplx-space-substrate-placement",
   "pplx-space-template-builds",
 ]
@@ -655,6 +664,7 @@ pplx-space-template-store = [
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
+  "pplx-space-substrate-kubernetes",
   "pplx-space-template-builds",
 ]
 pplx-space-volmgr-store = ["pplx-space-volmgr"]

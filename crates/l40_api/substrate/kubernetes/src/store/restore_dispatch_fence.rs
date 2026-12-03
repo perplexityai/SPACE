@@ -39,7 +39,7 @@ impl K8sStore {
     /// switch is on. Renewal stops once a fence it has renewed is gone (the
     /// owner cleared it to send its Wake, or a takeover did); until the
     /// execution claim writes the fence there is nothing to renew.
-    pub(in crate::controllers::substrate::kubernetes) fn renew_unsent_user_restore_fence_until_dropped(
+    pub(crate) fn renew_unsent_user_restore_fence_until_dropped(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
@@ -82,7 +82,7 @@ impl K8sStore {
     /// Whether the user restore `restore_lease_token` owns holds the fence on
     /// the sandbox's active execution of `generation`, and so owns its pod
     /// create, when the switch is on.
-    pub(in crate::controllers::substrate::kubernetes) async fn holds_restore_dispatch_fence(
+    pub(crate) async fn holds_restore_dispatch_fence(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -104,7 +104,7 @@ impl K8sStore {
     /// Holds the sandbox row lock the takeover also takes, so the two
     /// serialize: a takeover that commits first changes the token this checks,
     /// and one that comes second finds no fence to take.
-    pub(in crate::controllers::substrate::kubernetes) async fn confirm_user_restore_dispatch(
+    pub(crate) async fn confirm_user_restore_dispatch(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,

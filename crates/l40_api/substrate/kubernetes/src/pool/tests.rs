@@ -5,9 +5,6 @@ use super::*;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::controllers::substrate::{
-    ActorRef, AdoptionLabelOutcome, AdoptionLabelTransient, SubstrateAdapter,
-};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use axum::http::StatusCode;
 use pplx_space_accounts::{Email, OrgId, UserId};
@@ -16,6 +13,9 @@ use pplx_space_cluster_pool::PoolConfigOwner;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_sql_locator::sql;
+use pplx_space_substrate::{
+    ActorRef, AdoptionLabelOutcome, AdoptionLabelTransient, SubstrateAdapter,
+};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use pplx_space_test_env::TestResult;
@@ -511,7 +511,7 @@ fn claim_test_context(
 #[test]
 fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
     assert!(pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "fc",
         false,
         None,
@@ -519,7 +519,7 @@ fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
         true,
     ));
     assert!(pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "fc",
         true,
         None,
@@ -527,7 +527,7 @@ fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
         false,
     ));
     assert!(!pool_eligible_for_request(
-        super::super::super::CreateBootMode::Cold,
+        pplx_space_substrate::CreateBootMode::Cold,
         "fc",
         false,
         None,
@@ -535,7 +535,7 @@ fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
         true,
     ));
     assert!(!pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "runc",
         false,
         None,
@@ -543,7 +543,7 @@ fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
         true,
     ));
     assert!(!pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "fc",
         false,
         None,
@@ -555,7 +555,7 @@ fn pool_eligibility_requires_fc_pool_boot_and_wake_path() {
 #[test]
 fn pool_eligibility_skips_requests_requiring_immediate_runtime_work() {
     assert!(!pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "fc",
         false,
         None,
@@ -563,7 +563,7 @@ fn pool_eligibility_skips_requests_requiring_immediate_runtime_work() {
         true,
     ));
     assert!(!pool_eligible_for_request(
-        super::super::super::CreateBootMode::Fallthrough,
+        pplx_space_substrate::CreateBootMode::Fallthrough,
         "fc",
         false,
         Some(1024),
@@ -1050,7 +1050,7 @@ async fn upsert_pool_config_uses_store_namespace() -> TestResult {
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
 
     let config = upsert_pool_config(
@@ -1092,7 +1092,7 @@ async fn upsert_pool_config_resolves_the_original_not_a_twin() -> TestResult {
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
 
     let config = upsert_pool_config(
@@ -1130,11 +1130,14 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
     let twin = register_newer_untagged_twin(&db.pool, &e1).await?;
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |target_ready_slots| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -1285,7 +1288,7 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |target_ready_slots, enabled, template_release_id| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -1330,7 +1333,10 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
     upsert_pool_config(&store, request(2, true, None), true).await?;
     // The default moves to B's environment, and the autoscaler makes the
     // pool of B, which creates resolve to now, and owns it.
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     insert_autoscaled_pool_config(
         &db.pool,
         twin_b,
@@ -1349,7 +1355,10 @@ async fn a_named_twins_detach_after_the_default_moves_changes_only_that_twin() -
         ]
     );
 
-    crate::test_support::set_default_environment(&db.pool, &e2).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e2,
+    )
+    .await?;
     let detached = upsert_pool_config(&store, request(0, false, Some(twin_b)), true).await?;
     assert_eq!(detached.template_release_id, twin_b);
     let after_detach = vec![
@@ -1418,7 +1427,7 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let bare = "c".repeat(64);
     let mut conn = db.pool.acquire().await?;
@@ -1505,7 +1514,7 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |memory_mib| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -1537,12 +1546,18 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
 
     // With E1 the default, the upsert writes the E1 twin's config, for this
     // shape and another one.
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     let config = upsert_pool_config(&store, request(2048), true).await?;
     upsert_pool_config(&store, request(4096), true).await?;
     assert_eq!(state(twin_e1, 2048).await?, (true, 2));
     // The default moves on, and the next upsert writes the E2 twin's config.
-    crate::test_support::set_default_environment(&db.pool, &e2).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e2,
+    )
+    .await?;
     upsert_pool_config(&store, request(2048), true).await?;
     assert_eq!(state(twin_e2, 2048).await?, (true, 2));
 
@@ -1574,11 +1589,14 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let config = upsert_pool_config(
         &store,
@@ -1669,7 +1687,7 @@ async fn a_pool_write_on_a_template_being_deleted_takes_no_template_lock() -> Te
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let config = upsert_pool_config(
         &store,
@@ -1754,11 +1772,14 @@ async fn an_upsert_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
     insert_ready_pool_slot(&db.pool).await?;
     let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
     let e1 = format!("sha256:{}", "7".repeat(64));
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |target_ready_slots| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -1868,7 +1889,10 @@ async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> Test
         Some(&e1),
     )
     .await?;
-    crate::test_support::set_default_environment(&db.pool, &e1).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, &e1,
+    )
+    .await?;
     let actor = ActorRef::new(slot.user_id, slot.org_id, Email::parse("pool@example.com")?);
     let env = BTreeMap::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
@@ -1917,7 +1941,7 @@ async fn upsert_pool_config_rejects_encryptable_configs() -> TestResult {
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |enabled| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -1966,7 +1990,7 @@ async fn upsert_pool_config_preserves_and_explicitly_resets_disk_capacity() -> T
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let request = |disk_mib, reset_disk_to_template_default| ClusterPoolConfigRequest {
         template_name: "seed".to_string(),
@@ -2019,7 +2043,7 @@ async fn disable_pool_config_preserves_autoscaler_ownership() -> TestResult {
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
     let config_id = slot.config_id;
 
@@ -2043,7 +2067,7 @@ async fn upsert_pool_config_takes_manual_ownership_from_autoscaler() -> TestResu
     let store = K8sStore::new(
         db.pool.clone(),
         "sandboxes".to_string(),
-        crate::controllers::substrate::ActivationClientAttribution::Enabled,
+        pplx_space_substrate::ActivationClientAttribution::Enabled,
     );
 
     // act
@@ -2691,7 +2715,7 @@ async fn postgres_rollback_pooled_execution_claim_removes_the_adoption_label(
     #[case] slot_after: SlotAfter,
 ) -> TestResult {
     use super::super::test_fixtures::scripted_kube_client;
-    use crate::controllers::substrate::ActivationClientAttribution;
+    use pplx_space_substrate::ActivationClientAttribution;
 
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;
@@ -2749,8 +2773,8 @@ async fn label_adopted_execution_without_a_client_sends_nothing() -> TestResult 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_label_adopted_execution_with_attribution_off_sends_nothing() -> TestResult {
     use super::super::test_fixtures::{kube_status, scripted_kube_client};
-    use crate::controllers::substrate::ActivationClientAttribution;
     use pplx_space_accounts::ClientId;
+    use pplx_space_substrate::ActivationClientAttribution;
 
     let db = pg_test_db().await?;
     let slot = insert_ready_pool_slot(&db.pool).await?;

@@ -4,10 +4,6 @@ use super::support::{
 };
 use super::wait_ready::CommandReadyPod;
 use super::*;
-use crate::controllers::substrate::runtime_upgrade::UpgradeActivation;
-use crate::controllers::substrate::{
-    ActivationOptions, CapPolicy, ChargeState, KeyResolution, RecoveryCharge,
-};
 use crate::metrics::sandbox::api::{RestoreClaimLap, WakeCoalesceOutcome};
 use pplx_space_events::{
     SandboxEvent, SandboxEventBoolField, SandboxEventDetails, SandboxEventSource, SandboxEventType,
@@ -16,6 +12,10 @@ use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxLifecycle, SandboxTransitionTargetState,
 };
 use pplx_space_sandbox_pod::EvacuationPlacement;
+use pplx_space_substrate::runtime_upgrade::UpgradeActivation;
+use pplx_space_substrate::{
+    ActivationOptions, CapPolicy, ChargeState, KeyResolution, RecoveryCharge,
+};
 use pplx_space_work_coalescer::{
     JoinError as CoalesceJoinError, Role as CoalesceRole, WorkOutcome,
 };
@@ -292,7 +292,7 @@ impl KubernetesSubstrate {
     ) -> Result<
         (
             RecoveryCharge,
-            Option<crate::client_live_cap::LiveReservation>,
+            Option<pplx_space_substrate::client_live_cap::LiveReservation>,
         ),
         SubstrateError,
     > {
@@ -429,9 +429,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn publish_started_recovery_result<
-        T,
-    >(
+    pub(crate) async fn publish_started_recovery_result<T>(
         &self,
         sandbox_id: SandboxId,
         generation: Option<i64>,
@@ -461,7 +459,7 @@ impl KubernetesSubstrate {
     }
 
     fn record_restore_pod_placement(&self, pod_name: &str, generation: u64) {
-        let Some(trace) = crate::wake_trace::current() else {
+        let Some(trace) = pplx_space_substrate::wake_trace::current() else {
             return;
         };
         let Some(pod) = self.cached_restore_pod(pod_name, generation) else {
@@ -827,7 +825,7 @@ impl KubernetesSubstrate {
         lease_remaining_hint: Option<Duration>,
         backoff: &mut RecoveryJoinBackoff,
     ) -> Result<UserRestoreJoin, SubstrateError> {
-        let _wait = crate::wake_trace::RestoreWait::start();
+        let _wait = pplx_space_substrate::wake_trace::RestoreWait::start();
         let mut last_lease_deadline =
             lease_remaining_hint.map(|remaining| Instant::now() + remaining);
         if tokio::time::timeout_at(join_deadline, tokio::time::sleep(backoff.next_delay()))
@@ -910,7 +908,7 @@ impl KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         timeout: Duration,
         charge: RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::RuntimeClient, ControllerError> {
+    ) -> Result<pplx_space_substrate::RuntimeClient, ControllerError> {
         let (_, join_deadline) = ready_wait_bounds(timeout);
         let sandbox = self
             .store
@@ -1030,7 +1028,7 @@ impl KubernetesSubstrate {
         timeout: Duration,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         charge: RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::RuntimeClient, ControllerError> {
+    ) -> Result<pplx_space_substrate::RuntimeClient, ControllerError> {
         let (_, join_deadline) = ready_wait_bounds(timeout);
         self.wake_execution_with_metric_identity(sandbox, timeout, metric_identity, charge)
             .await
@@ -1048,9 +1046,9 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         deadline: Instant,
-    ) -> Result<crate::controllers::substrate::RuntimeClient, ControllerError> {
+    ) -> Result<pplx_space_substrate::RuntimeClient, ControllerError> {
         let binding = self.binding_once_started(sandbox_id, deadline).await?;
-        crate::controllers::substrate::node_api_client::connect_worker(binding.runtime_endpoint)
+        pplx_space_substrate::node_api_client::connect_worker(binding.runtime_endpoint)
             .await
             .map_err(ControllerError::from)
     }
@@ -1510,7 +1508,9 @@ impl KubernetesSubstrate {
         // with `Reserved` reserves nothing of its own: the charge carries this
         // reservation into the wake's detached leader.
         let mut intent = intent;
-        intent.charge = charge.with_live(&crate::client_live_cap::LiveHandoff::new(live));
+        intent.charge = charge.with_live(&pplx_space_substrate::client_live_cap::LiveHandoff::new(
+            live,
+        ));
         let sandbox = self.store.require_sandbox(sandbox_id).await?;
         let activation = self
             .wake_execution_inner(
@@ -1619,13 +1619,13 @@ impl KubernetesSubstrate {
                     let run_sandbox = wake_sandbox.clone();
                     let handling = restore_claim_handling.clone();
                     let intent = intent.clone();
-                    let wake_trace = crate::wake_trace::current();
+                    let wake_trace = pplx_space_substrate::wake_trace::current();
                     // The run is detached, so it re-enters the owner's retry
                     // deferral explicitly, as it does the wake trace.
-                    let retry_deferral = crate::retry_deferral::current();
-                    crate::wake_trace::scope(
+                    let retry_deferral = pplx_space_substrate::retry_deferral::current();
+                    pplx_space_substrate::wake_trace::scope(
                         wake_trace,
-                        crate::retry_deferral::scope(retry_deferral, async move {
+                        pplx_space_substrate::retry_deferral::scope(retry_deferral, async move {
                             substrate
                                 .wake_execution_uncoalesced(
                                     &run_sandbox,
@@ -1827,17 +1827,19 @@ impl KubernetesSubstrate {
                     // `Conflict`, not `RestoreInFlight`, so this lap has no
                     // other sleep or deadline check — pace it inside the
                     // readiness budget and stop when the budget elapses.
-                    // Under the dispatcher's `crate::retry_deferral` scope
+                    // Under the dispatcher's `pplx_space_substrate::retry_deferral` scope
                     // (never set by HTTP callers), this is the one step that
                     // changes: it keeps the fast first retries for
                     // `RETRY_DEFERRAL_GRACE`, then returns `RestoreInFlight`
                     // and records the deferral instead of holding its slot.
                     let conflicted_for =
                         conflict_started.get_or_insert_with(Instant::now).elapsed();
-                    let deferring = crate::retry_deferral::current().is_some();
+                    let deferring = pplx_space_substrate::retry_deferral::current().is_some();
                     if deferring
                         && conflicted_for >= self.budgets.retry_deferral_grace
-                        && crate::retry_deferral::defer_retry_wait("restore_claim_conflict")
+                        && pplx_space_substrate::retry_deferral::defer_retry_wait(
+                            "restore_claim_conflict",
+                        )
                     {
                         return Err(SubstrateError::restore_in_flight(format!(
                             "sandbox {sandbox_id} restore claim is unavailable; deferring \
@@ -1922,9 +1924,9 @@ impl KubernetesSubstrate {
         let shutdown_token = self.shutdown_token.clone();
         let sandbox_id = prepared.sandbox.id;
         let leader_span = tracing::info_span!("substrate.wake.leader", sandbox_id = %sandbox_id);
-        let wake_trace = crate::wake_trace::current();
+        let wake_trace = pplx_space_substrate::wake_trace::current();
         let leader = self.task_tracker.spawn(
-            crate::wake_trace::scope(wake_trace, async move {
+            pplx_space_substrate::wake_trace::scope(wake_trace, async move {
                 // Boxed: `drive_prepared_wake` is the largest future on this
                 // path, so only a pointer to it moves with the task.
                 let mut drive = Box::pin(substrate.drive_prepared_wake(PreparedWakeDrive {
@@ -2174,7 +2176,7 @@ impl KubernetesSubstrate {
             }
             .map(|attempt_id| (attempt_id, fence.execution.generation));
             let active_execution = fence.execution;
-            if let Some(trace) = crate::wake_trace::current() {
+            if let Some(trace) = pplx_space_substrate::wake_trace::current() {
                 if restore_plan.is_none() {
                     trace.no_restore();
                 } else if let Ok(generation) = u64::try_from(active_execution.generation) {

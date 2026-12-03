@@ -5,7 +5,7 @@ use super::*;
 use pplx_space_sandbox_store::k8s_executions::activation_fence;
 
 impl K8sStore {
-    pub(in crate::controllers::substrate::kubernetes) async fn begin_activation_execution_row(
+    pub(crate) async fn begin_activation_execution_row(
         &self,
         sandbox_id: SandboxId,
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
@@ -36,7 +36,7 @@ impl K8sStore {
         Ok(claim.row)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn assign_activation_attempt(
+    pub(crate) async fn assign_activation_attempt(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -92,7 +92,7 @@ impl K8sStore {
     /// manager returned the exact typed acknowledgement. This upgrades rows
     /// created before `route_activation_id` existed without recreating the
     /// unsafe publish-before-adopt ordering.
-    pub(in crate::controllers::substrate::kubernetes) async fn publish_legacy_route_identity_after_ack(
+    pub(crate) async fn publish_legacy_route_identity_after_ack(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -135,7 +135,7 @@ impl K8sStore {
 
     /// Use one database clock to distinguish the execution retired by STOP
     /// from a replacement that booted before its START published completion.
-    pub(in crate::controllers::substrate::kubernetes) async fn execution_predates_current_stop(
+    pub(crate) async fn execution_predates_current_stop(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -147,7 +147,7 @@ impl K8sStore {
         .db_context("failed to identify execution retired by stop")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn complete_activation_attempt(
+    pub(crate) async fn complete_activation_attempt(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -164,7 +164,7 @@ impl K8sStore {
         Ok(changed == 1)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn release_activation_attempt_best_effort(
+    pub(crate) async fn release_activation_attempt_best_effort(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -191,7 +191,7 @@ impl K8sStore {
     /// activation may already have been stopped again; its exact lease can be
     /// released without changing the newer lifecycle or published route identity.
     /// Potentially dispatched, unfinished work must retain its lease.
-    pub(in crate::controllers::substrate::kubernetes) async fn release_finished_activation_attempt_best_effort(
+    pub(crate) async fn release_finished_activation_attempt_best_effort(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -230,7 +230,7 @@ impl K8sStore {
     /// too, it would leave such a row alone for good while its VM is alive.
     /// The kept expiry stays until the next attempt overwrites it; nothing
     /// but the sweeper reads it without an attempt.
-    pub(in crate::controllers::substrate::kubernetes) async fn give_up_activation_attempt_best_effort(
+    pub(crate) async fn give_up_activation_attempt_best_effort(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -254,7 +254,7 @@ impl K8sStore {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn abandon_activation_attempt_superseded_by_suspend(
+    pub(crate) async fn abandon_activation_attempt_superseded_by_suspend(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -271,7 +271,7 @@ impl K8sStore {
         Ok(changed == 1)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn abandon_activation_attempt_superseded_by_suspend_best_effort(
+    pub(crate) async fn abandon_activation_attempt_superseded_by_suspend_best_effort(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
@@ -430,7 +430,7 @@ impl K8sStore {
     /// nothing and backs off. A `false` return is either that lost race or a
     /// benign already-cleared-by-another-access — the caller re-reads lifecycle
     /// to tell them apart.
-    pub(in crate::controllers::substrate::kubernetes) async fn clear_command_ready_pending(
+    pub(crate) async fn clear_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
@@ -439,7 +439,7 @@ impl K8sStore {
             .db_context("failed to clear command_ready_pending")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn reconcile_activation_fence(
+    pub(crate) async fn reconcile_activation_fence(
         &self,
         sandbox_id: SandboxId,
         requested_attempt_id: SandboxActivationAttemptId,

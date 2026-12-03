@@ -231,7 +231,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
 async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apiserver_503(
     #[case] mode: u8,
 ) -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pg_test_db().await?;

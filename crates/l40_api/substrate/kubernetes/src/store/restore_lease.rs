@@ -10,8 +10,7 @@ use pplx_space_sandbox_store::restore_lease;
 /// artifact is durable, but no restore path boots a disk artifact into a
 /// sandbox from `suspended` yet. Retryable, so a wake in flight completes once
 /// a release that can is deployed. Unphased: no readiness wait ran.
-pub(in crate::controllers::substrate::kubernetes) fn memory_dropped_restore_pending()
--> SubstrateError {
+pub(crate) fn memory_dropped_restore_pending() -> SubstrateError {
     SubstrateError::Timeout {
         message: "cannot restore suspended sandbox yet: its memory was dropped, its disk is \
                   durable, and restoring a disk-only suspended sandbox is not supported yet"
@@ -22,7 +21,7 @@ pub(in crate::controllers::substrate::kubernetes) fn memory_dropped_restore_pend
 
 /// A memory drop holds the row sealed while it copies the disk. Retryable:
 /// the drop commits, gives up or its seal lapses within a minute.
-pub(in crate::controllers::substrate::kubernetes) fn memory_drop_in_progress() -> SubstrateError {
+pub(crate) fn memory_drop_in_progress() -> SubstrateError {
     SubstrateError::Timeout {
         message: "cannot restore suspended sandbox yet: a memory drop of it is in progress"
             .to_string(),
@@ -34,7 +33,7 @@ impl K8sStore {
     /// Post-CAS-loss snapshot of the restore gate. Fresh execution work keeps
     /// ownership live after the original lease deadline so an already-issued
     /// Kubernetes or worker request cannot overlap a replacement owner.
-    pub(in crate::controllers::substrate::kubernetes) async fn fetch_restore_ownership_snapshot(
+    pub(crate) async fn fetch_restore_ownership_snapshot(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<(SandboxLifecycle, Option<String>, f64), SubstrateError> {
@@ -83,7 +82,7 @@ impl K8sStore {
     /// Observe the outcome of a user restore whose lease another request
     /// holds. One snapshot query so the lifecycle, lease, marker, and active
     /// execution routability are read consistently.
-    pub(in crate::controllers::substrate::kubernetes) async fn observe_user_restore(
+    pub(crate) async fn observe_user_restore(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<UserRestoreObservation, SubstrateError> {
@@ -99,7 +98,7 @@ impl K8sStore {
     /// The API process owns one polling loop which supplies this complete set;
     /// request futures subscribe to its per-sandbox watch channels instead of
     /// issuing independent queries while a restore is in flight.
-    pub(in crate::controllers::substrate::kubernetes) async fn observe_user_restores(
+    pub(crate) async fn observe_user_restores(
         &self,
         sandbox_ids: &[SandboxId],
     ) -> Result<HashMap<SandboxId, UserRestoreObservation>, SubstrateError> {
@@ -227,12 +226,12 @@ impl K8sStore {
     /// transaction, so the next user claim takes the row over and adopts the
     /// execution instead of waiting out its execution-age window (see
     /// `pplx_space_sandbox_store::restore_dispatch_fence`).
-    pub(in crate::controllers::substrate::kubernetes) async fn revert_restore_claim_to_suspended(
+    pub(crate) async fn revert_restore_claim_to_suspended(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Option<Uuid>,
         activation_attempt: Option<(SandboxActivationAttemptId, i64)>,
-        retirement: crate::controllers::substrate::AbandonedRestoreRetirement,
+        retirement: pplx_space_substrate::AbandonedRestoreRetirement,
     ) -> Result<RestoreClaimRevert, SubstrateError> {
         let mut tx = self
             .pool
@@ -345,7 +344,7 @@ impl K8sStore {
         Ok(outcome)
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn begin_restore_lifecycle(
+    pub(crate) async fn begin_restore_lifecycle(
         &self,
         sandbox_id: SandboxId,
         require_evacuation_marker: bool,
@@ -360,7 +359,7 @@ impl K8sStore {
     /// became a stopped evacuation would otherwise claim it and restore it
     /// toward a lifecycle the user no longer has, and a failure would leave it
     /// `restoring`, since that claim is never rolled back.
-    pub(in crate::controllers::substrate::kubernetes) async fn begin_evacuation_restore_lifecycle(
+    pub(crate) async fn begin_evacuation_restore_lifecycle(
         &self,
         sandbox_id: SandboxId,
         target: SandboxLifecycle,
@@ -529,7 +528,7 @@ impl K8sStore {
         }
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn claim_markerless_restoring_restore_lease(
+    pub(crate) async fn claim_markerless_restoring_restore_lease(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<RestoreClaim>, SubstrateError> {
@@ -605,7 +604,7 @@ impl K8sStore {
     /// runs no lifecycle-controller completion, stays `restoring` until the
     /// node's published state converges it, and a user request may not dial
     /// it until then.
-    pub(in crate::controllers::substrate::kubernetes) async fn complete_owned_user_restore(
+    pub(crate) async fn complete_owned_user_restore(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
@@ -615,7 +614,7 @@ impl K8sStore {
             .db_context("failed to complete owned sandbox restore")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn release_user_restore_lease(
+    pub(crate) async fn release_user_restore_lease(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
@@ -629,7 +628,7 @@ impl K8sStore {
             .db_context("failed to release sandbox restore lease")
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn prepare_wake_sandbox(
+    pub(crate) async fn prepare_wake_sandbox(
         &self,
         sandbox: &Sandbox,
         sandbox_id: SandboxId,

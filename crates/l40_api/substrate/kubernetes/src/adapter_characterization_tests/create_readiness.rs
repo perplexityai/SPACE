@@ -146,7 +146,7 @@ enum StalledGetOutcome {
 async fn create_bounds_stalled_readiness_pod_gets(
     #[case] expected: StalledGetOutcome,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -452,7 +452,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     #[case] cleanup_delete: CleanupDelete,
     #[case] expected: ExpectedEnd,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -735,7 +735,7 @@ enum OwnerPod {
 #[case::times_out_without_disturbing_the_owner(OwnerPod::NeverAssigned)]
 #[tokio::test(flavor = "current_thread")]
 async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;

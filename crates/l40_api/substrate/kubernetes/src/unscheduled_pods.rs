@@ -49,7 +49,7 @@ use kube::runtime::watcher;
 use tokio::{sync::Notify, time::Instant};
 
 use super::sandbox_pod_view::SandboxPodView;
-use crate::controllers::substrate::{UnscheduledPodBacklog, UnscheduledPodBacklogUnknown};
+use pplx_space_substrate::{UnscheduledPodBacklog, UnscheduledPodBacklogUnknown};
 
 /// Cadence at which `pod_reflector` reconfirms unbound sandbox pods while the
 /// watch stream is silent and the backlog is at or above the configured trip

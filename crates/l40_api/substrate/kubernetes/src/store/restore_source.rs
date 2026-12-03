@@ -10,7 +10,7 @@ use pplx_space_sandbox_store::restore_source;
 /// already names one, and whether its source node's local copy counts.
 /// `K8sStore::selected_suspend_restore_storage_uri` holds the full rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::controllers::substrate::kubernetes) enum RestoreSnapshotChoice {
+pub(crate) enum RestoreSnapshotChoice {
     /// The source node's local copy, or the remote snapshot the user-restore
     /// rule selects: the current local artifact's, a placement-fresh one, or
     /// on a retry the one the restore started from.
@@ -29,7 +29,7 @@ impl K8sStore {
     /// is in either; a v1 drain is not this read's. It reads every `nodes`
     /// row behind the name, as the user-API drain gate's executions fallback
     /// does, since one Kubernetes node can carry several.
-    pub(in crate::controllers::substrate::kubernetes) async fn restore_pin_v2_drain(
+    pub(crate) async fn restore_pin_v2_drain(
         &self,
         k8s_node_name: &str,
     ) -> Result<Option<NodeDrain>, SubstrateError> {
@@ -52,7 +52,7 @@ impl K8sStore {
     /// (`drain_engine = 'v2'`, from
     /// [`pplx_space_sandbox_store::row_reads::home_node_drain`]). A drain
     /// engine this build doesn't know does not count.
-    pub(in crate::controllers::substrate::kubernetes) async fn home_node_in_v2_drain(
+    pub(crate) async fn home_node_in_v2_drain(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, SubstrateError> {
@@ -65,7 +65,7 @@ impl K8sStore {
         ))
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn restore_source_node_name(
+    pub(crate) async fn restore_source_node_name(
         &self,
         sandbox: &Sandbox,
     ) -> Result<Option<String>, SubstrateError> {
@@ -126,7 +126,7 @@ impl K8sStore {
     /// a missing name — retiring an execution marks the row inactive without
     /// deleting it, so it keeps naming the drained node long after the teardown
     /// cleared the placement columns.
-    pub(in crate::controllers::substrate::kubernetes) async fn restore_source_plan(
+    pub(crate) async fn restore_source_plan(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<UnplacedRestoreSource, SubstrateError> {
@@ -160,7 +160,7 @@ impl K8sStore {
         })
     }
 
-    pub(in crate::controllers::substrate::kubernetes) async fn selected_suspend_restore_storage_uri(
+    pub(crate) async fn selected_suspend_restore_storage_uri(
         &self,
         sandbox: &Sandbox,
         snapshot: RestoreSnapshotChoice,
@@ -304,7 +304,7 @@ impl K8sStore {
     /// bytes — `BeginArtifactBackup` accepts `(Disk, Snapshot)`, so a
     /// user-taken disk snapshot is a plausible sibling row, and a
     /// timestamp-only freshness rule would happily load it.
-    pub(in crate::controllers::substrate::kubernetes) async fn selected_stopped_restore_storage_uri(
+    pub(crate) async fn selected_stopped_restore_storage_uri(
         &self,
         sandbox: &Sandbox,
     ) -> Result<Option<String>, SubstrateError> {
@@ -338,7 +338,7 @@ impl K8sStore {
     /// `pplx_space_sandbox_store::restore_source::stopped_evacuation_restore_source`
     /// selects it: its docs say what scopes it to the stopped evacuation, why
     /// the pin is required, and why it orders newest first.
-    pub(in crate::controllers::substrate::kubernetes) async fn selected_stopped_evacuation_restore_source(
+    pub(crate) async fn selected_stopped_evacuation_restore_source(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<StoppedEvacuationRestoreSource>, SubstrateError> {
@@ -383,7 +383,7 @@ impl K8sStore {
     /// same-generation pod that bound elsewhere overwrites it, and a recovery
     /// that failed with its pod gone clears it. A node missed that way, or
     /// named only by a pruned row, can still be chosen.
-    pub(in crate::controllers::substrate::kubernetes) async fn stopped_replacement_excluded_nodes(
+    pub(crate) async fn stopped_replacement_excluded_nodes(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Vec<String>, SubstrateError> {

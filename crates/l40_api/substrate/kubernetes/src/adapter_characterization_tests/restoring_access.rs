@@ -11,8 +11,8 @@ use super::super::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
 use super::super::test_fixtures::{KubeLog, kube_status, scripted_kube_client};
 use super::super::tests::insert_ready_full_snapshot_relative_to_lifecycle;
 use super::*;
-use crate::controllers::ControllerRetryAfterCause;
 use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+use pplx_space_substrate::ControllerRetryAfterCause;
 
 const POD_UID: &str = "restoring-pod-uid";
 /// The restore's pod runs here, behind a live worker, so a client that
@@ -118,7 +118,7 @@ async fn restoring_with_pod(
             Some(POD_IP),
         )),
     );
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(pool, sandbox_id)
         .await?
         .expect("sandbox row exists");
     Ok(Restoring {
@@ -320,7 +320,7 @@ fn assert_retryable_restore_in_flight(error: &ControllerError) {
 #[tokio::test(flavor = "current_thread")]
 async fn access_on_a_restoring_sandbox_joins_the_restore_before_dialing() -> TestResult {
     // The joined client connects to the worker over internal RPC.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -340,7 +340,7 @@ async fn access_on_a_restoring_sandbox_joins_the_restore_before_dialing() -> Tes
             &restoring.sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(10),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await;
     let lifecycle_at_return = sandbox_lifecycle(&db.pool, sandbox_id).await?;
@@ -365,7 +365,7 @@ async fn access_on_a_restoring_sandbox_joins_the_restore_before_dialing() -> Tes
 /// claim the restore itself and fail at pod creation.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -404,9 +404,7 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
                 tokio::time::Instant::now() + Duration::from_secs(10),
                 move || async move {
                     run_release.notified().await;
-                    Ok(crate::controllers::substrate::ExecutionActivation::joined(
-                        binding,
-                    ))
+                    Ok(pplx_space_substrate::ExecutionActivation::joined(binding))
                 },
             )
             .await
@@ -427,7 +425,7 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
                 &suspended_view,
                 Duration::from_secs(10),
                 access_identity(),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await;
         let lifecycle_at_return = sandbox_lifecycle(&request_pool, sandbox_id).await;
@@ -459,7 +457,7 @@ async fn a_restore_run_that_completes_before_started_is_dialed_only_once_started
 /// it joins dials it, rather than failing a restore that already succeeded.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_that_finished_before_the_join_is_dialed() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -473,7 +471,7 @@ async fn a_restore_that_finished_before_the_join_is_dialed() -> TestResult {
             sandbox_id,
             access_identity(),
             Duration::from_secs(10),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await;
 
@@ -487,7 +485,7 @@ async fn a_restore_that_finished_before_the_join_is_dialed() -> TestResult {
 async fn access_on_a_restoring_sandbox_is_refused_retryably_when_the_restore_lingers() -> TestResult
 {
     // Credentials make the pod connectable, so only the gate can refuse it.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -501,7 +499,7 @@ async fn access_on_a_restoring_sandbox_is_refused_retryably_when_the_restore_lin
             &restoring.sandbox,
             ExecutionActivityKind::Access,
             LINGERING_RESTORE_ACCESS_BUDGET,
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
         .expect_err("a restoring pod must not be dialed");
@@ -515,7 +513,7 @@ async fn access_on_a_restoring_sandbox_is_refused_retryably_when_the_restore_lin
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_client_on_a_restoring_sandbox_joins_the_restore_before_dialing() -> TestResult {
     // The joined client connects to the worker over internal RPC.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -532,7 +530,7 @@ async fn runtime_client_on_a_restoring_sandbox_joins_the_restore_before_dialing(
         .substrate
         .runtime_client(
             sandbox_id,
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await;
     let lifecycle_at_return = sandbox_lifecycle(&db.pool, sandbox_id).await?;
@@ -551,7 +549,7 @@ async fn runtime_client_on_a_restoring_sandbox_joins_the_restore_before_dialing(
 #[tokio::test(flavor = "current_thread")]
 async fn reachable_runtime_client_finds_no_client_for_a_restoring_sandbox() -> TestResult {
     // Credentials make the pod connectable, so only the gate can refuse it.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -583,7 +581,7 @@ async fn reachable_runtime_client_finds_no_client_for_a_restoring_sandbox() -> T
 /// wake of its own (the scripted worker answers no wake).
 #[tokio::test(flavor = "current_thread")]
 async fn access_on_an_evacuating_sandbox_waits_for_the_drain() -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -603,7 +601,7 @@ async fn access_on_an_evacuating_sandbox_waits_for_the_drain() -> TestResult {
             &restoring.sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(10),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await;
     let lifecycle_at_return = sandbox_lifecycle(&db.pool, sandbox_id).await?;
@@ -624,7 +622,7 @@ async fn access_on_an_evacuating_sandbox_waits_for_the_drain() -> TestResult {
 async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
     #[values("suspended", "failed")] abandoned_to: &'static str,
 ) -> TestResult {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -658,7 +656,7 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
                     sandbox_id,
                     lease_token,
                     None,
-                    crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+                    pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
                 )
                 .await?;
         } else if let Some(node_id) = restore_node {
@@ -685,7 +683,7 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
             &restoring.sandbox,
             ExecutionActivityKind::Access,
             Duration::from_secs(10),
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
         .expect_err("an abandoned restore serves no client");
@@ -714,7 +712,7 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
     // Credentials make the pod connectable, so only the gate can refuse it.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -736,7 +734,7 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
             &restoring.sandbox,
             ExecutionActivityKind::Access,
             LINGERING_RESTORE_ACCESS_BUDGET,
-            crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await
         .expect_err("a restoring pod must not be dialed");
@@ -749,7 +747,7 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
             sandbox_id,
             restoring.lease_token,
             None,
-            crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
+            pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
         )
         .await?;
 
@@ -773,8 +771,8 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
 async fn a_failed_restore_rollback_deletes_its_pod_only_with_retirement_enabled() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     for retirement in [
-        crate::controllers::substrate::AbandonedRestoreRetirement::Enabled,
-        crate::controllers::substrate::AbandonedRestoreRetirement::Disabled,
+        pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
+        pplx_space_substrate::AbandonedRestoreRetirement::Disabled,
     ] {
         let sandbox_id = SandboxId::new();
         let mut restoring =
@@ -832,7 +830,7 @@ async fn a_restoring_sandbox_without_a_resolved_pod_joins_the_restore(
     #[values(true, false)] via_access: bool,
 ) -> TestResult {
     // The joined client connects to the worker over internal RPC.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -872,7 +870,7 @@ async fn a_restoring_sandbox_without_a_resolved_pod_joins_the_restore(
                 &restoring.sandbox,
                 ExecutionActivityKind::Access,
                 Duration::from_secs(10),
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
     } else {
@@ -880,7 +878,7 @@ async fn a_restoring_sandbox_without_a_resolved_pod_joins_the_restore(
             .substrate
             .runtime_client(
                 sandbox_id,
-                crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await
     };
@@ -901,7 +899,7 @@ async fn a_restoring_sandbox_without_a_resolved_pod_joins_the_restore(
 #[tokio::test(flavor = "current_thread")]
 async fn probe_runtime_client_finds_no_client_for_a_restoring_pod() -> TestResult {
     // Credentials make the pod connectable, so only the gate can refuse it.
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;

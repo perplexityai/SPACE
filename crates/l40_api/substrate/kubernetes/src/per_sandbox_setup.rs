@@ -41,7 +41,7 @@ use pplx_space_sandbox_pod::SandboxRuntimePodMetadata;
 
 use super::SubstrateError;
 use super::ensure_network_policy_annotation_size;
-use crate::controllers::substrate::{
+use pplx_space_substrate::{
     ActorRef, CreateExecutionRequest, PooledExecutionClaimRequest, SandboxResources,
 };
 
@@ -150,7 +150,7 @@ impl PerSandboxSetup {
     /// Build the warm-pool-adoption setup from a [`PooledExecutionClaimRequest`].
     pub(super) fn from_claim_request(
         request: &PooledExecutionClaimRequest<'_>,
-        claim: &crate::controllers::substrate::PooledExecutionClaim,
+        claim: &pplx_space_substrate::PooledExecutionClaim,
     ) -> Self {
         // Tripwire for the change that lifts the encrypted-create pool bypass:
         // adoption cannot apply encryption to an already-booted member, so the

@@ -40,7 +40,7 @@ use tokio_util::{
     task::TaskTracker,
 };
 
-use crate::controllers::substrate::SubstrateError;
+use pplx_space_substrate::SubstrateError;
 
 /// The kubelet event reason for a pod sandbox the runtime failed to start.
 const FAILED_CREATE_POD_SANDBOX_REASON: &str = "FailedCreatePodSandBox";

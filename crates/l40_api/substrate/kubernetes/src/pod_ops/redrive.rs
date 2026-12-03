@@ -5,7 +5,7 @@ use super::*;
 
 /// Result of a cross-node re-drive attempt on an `Unschedulable` source-pinned
 /// restore pod.
-pub(in crate::controllers::substrate::kubernetes) enum RedriveOutcome {
+pub(crate) enum RedriveOutcome {
     /// The pinned pod was confirmed unschedulable, torn down, and a source-less
     /// successor was created and persisted under the same generation.
     Redriven(Arc<SandboxPodView>),
@@ -305,7 +305,7 @@ impl KubernetesSubstrate {
     /// through here so the counter sees every attempt, including the ones
     /// that return before any placement sample is emitted.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::controllers::substrate::kubernetes) async fn redrive_unschedulable_restore_cross_node_recorded(
+    pub(crate) async fn redrive_unschedulable_restore_cross_node_recorded(
         &self,
         path: crate::metrics::sandbox::restore::RedrivePath,
         sandbox: &Sandbox,

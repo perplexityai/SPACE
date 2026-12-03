@@ -710,7 +710,7 @@ impl KubernetesSubstrate {
             )
             .await;
         Ok(CreateExecutionOutcome {
-            lease_completion: Some(super::super::super::ActivationLeaseCompletion {
+            lease_completion: Some(pplx_space_substrate::ActivationLeaseCompletion {
                 generation: execution.generation,
                 attempt_id: activation_attempt_id,
             }),

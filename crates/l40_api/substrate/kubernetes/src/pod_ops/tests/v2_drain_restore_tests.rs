@@ -4,10 +4,8 @@
 //! retryable refusal and create no pod; nothing else changes.
 
 use super::*;
-use crate::controllers::sandbox::fetch_sandbox;
-use crate::controllers::substrate::kubernetes::test_fixtures::{
-    mock_kubernetes_client, substrate_with_store_and_client,
-};
+use crate::test_fixtures::{mock_kubernetes_client, substrate_with_store_and_client};
+use pplx_space_substrate::fetch_sandbox;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use std::sync::Mutex;
@@ -187,7 +185,7 @@ fn assert_retryable_drain_refusal(case: &str, error: SubstrateError) {
         "{case}: {error:?}"
     );
     let response = axum::response::IntoResponse::into_response(
-        crate::controllers::ControllerError::from(error),
+        pplx_space_substrate::ControllerError::from(error),
     );
     assert_eq!(
         response.status(),

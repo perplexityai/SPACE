@@ -8,15 +8,13 @@ use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::{Pod, PodIP, PodStatus};
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
-use crate::controllers::substrate::kubernetes::test_fixtures::{
-    kube_status, pod_reply, scripted_kube_client,
-};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::test_fixtures::{kube_status, pod_reply, scripted_kube_client};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 use super::*;
-use crate::controllers::substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
-use crate::controllers::substrate::{ActivationOptions, RecoveryCharge, SubstrateAdapter};
+use pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
+use pplx_space_substrate::{ActivationOptions, RecoveryCharge, SubstrateAdapter};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -320,7 +318,7 @@ async fn user_restore_subject(
 async fn restore(
     substrate: &KubernetesSubstrate,
     sandbox_id: SandboxId,
-) -> Result<crate::controllers::substrate::ActivationCompletion, SubstrateError> {
+) -> Result<pplx_space_substrate::ActivationCompletion, SubstrateError> {
     substrate
         .restore_execution(
             SandboxApiMetricIdentity::native("restore"),
@@ -336,7 +334,7 @@ async fn restore(
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_user_restore_off_a_blocked_environment_wakes_by_the_upgrade() -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -389,7 +387,7 @@ async fn a_user_restore_off_a_blocked_environment_wakes_by_the_upgrade() -> Resu
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_user_restore_wakes_as_recorded_while_the_decision_is_disabled() -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -412,7 +410,7 @@ async fn a_user_restore_wakes_as_recorded_while_the_decision_is_disabled() -> Re
 #[tokio::test(flavor = "current_thread")]
 async fn a_stranded_sandbox_is_refused_before_any_wake_and_its_restore_released()
 -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -527,7 +525,7 @@ async fn a_stopped_start_off_a_blocked_environment_wakes_by_the_upgrade(
     #[case] deprecated: bool,
     #[case] upgrades: bool,
 ) -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -539,9 +537,9 @@ async fn a_stopped_start_off_a_blocked_environment_wakes_by_the_upgrade(
     // execution below records.
     let node_id = pplx_space_node_test_fixtures::register_k8s_node_fixture(
         &pool,
-        crate::controllers::substrate::kubernetes::test_fixtures::WORKER_NODE,
+        crate::test_fixtures::WORKER_NODE,
         pplx_space_node_model::NodeRole::Worker,
-        crate::controllers::substrate::kubernetes::test_fixtures::POD_IP,
+        crate::test_fixtures::POD_IP,
     )
     .await?;
     pplx_space_sandbox_store::create::record_created_placement(&pool, sandbox_id, node_id).await?;
@@ -616,7 +614,7 @@ async fn a_stopped_start_off_a_blocked_environment_wakes_by_the_upgrade(
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_evacuation_restore_keeps_the_sandboxs_environment() -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -654,7 +652,7 @@ async fn an_evacuation_restore_keeps_the_sandboxs_environment() -> Result<(), Bo
 /// policy as it is now.
 #[tokio::test(flavor = "current_thread")]
 async fn a_resume_discards_memory_only_under_the_current_policy() -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -665,7 +663,7 @@ async fn a_resume_discards_memory_only_under_the_current_policy() -> Result<(), 
     let decide = || {
         substrate.activation_runtime_upgrade(
             sandbox_id,
-            crate::controllers::substrate::runtime_upgrade::UpgradeActivation::Restore,
+            pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             None,
         )
     };
@@ -704,7 +702,7 @@ async fn a_resume_discards_memory_only_under_the_current_policy() -> Result<(), 
 #[tokio::test(flavor = "current_thread")]
 async fn a_pre_metadata_checkpoint_restores_as_recorded_while_legacy_work_is_permitted()
 -> Result<(), BoxError> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -719,7 +717,7 @@ async fn a_pre_metadata_checkpoint_restores_as_recorded_while_legacy_work_is_per
     let upgrade = substrate
         .activation_runtime_upgrade(
             sandbox_id,
-            crate::controllers::substrate::runtime_upgrade::UpgradeActivation::Restore,
+            pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
         )
         .await?;
@@ -733,7 +731,7 @@ async fn a_pre_metadata_checkpoint_restores_as_recorded_while_legacy_work_is_per
 #[tokio::test(flavor = "current_thread")]
 async fn a_resume_upgrades_only_a_checkpoint_with_a_local_artifact_identity() -> Result<(), BoxError>
 {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     assert!(
@@ -759,7 +757,7 @@ async fn resume_decision(
     Ok(substrate
         .activation_runtime_upgrade(
             sandbox_id,
-            crate::controllers::substrate::runtime_upgrade::UpgradeActivation::Restore,
+            pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
         )
         .await?)

@@ -1,7 +1,7 @@
 //! Postgres access for the Kubernetes substrate.
 //!
 //! Every database error here is classified through `DbContext::db_context`
-//! (`super::super::substrate_db_error`): a contention SQLSTATE becomes a
+//! (`pplx_space_substrate::substrate_db_error`): a contention SQLSTATE becomes a
 //! `SubstrateError::LockContention` — a 503 the public and ECW translators
 //! keep attributed to this database — and everything else stays a
 //! `SubstrateError::Failed` 500. `db_context` is the only mapper any
@@ -11,7 +11,6 @@
 use std::{collections::HashMap, time::Duration};
 
 use super::PodIp;
-use crate::controllers::substrate::ExecutionIdentity;
 use crate::metrics::sandbox::api::RouteIdentityDecisionReason;
 use pplx_space_accounts::{NodeId, SandboxOwner, UserId};
 use pplx_space_artifact_model::{ExactStorageUri, StorageUri};
@@ -31,11 +30,13 @@ use pplx_space_sandbox_model::{
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotState};
 #[cfg(test)]
 use pplx_space_sql_locator::sql;
+use pplx_space_substrate::ExecutionIdentity;
 use uuid::Uuid;
 
-use crate::{controllers::sandbox::fetch_sandbox as fetch_api_sandbox, models::Sandbox};
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::fetch_sandbox as fetch_api_sandbox;
 
-use crate::controllers::substrate::{
+use pplx_space_substrate::{
     DbContext, PublishedLocalArtifact, SubstrateError, reject_deleting_current_local_artifact,
 };
 
@@ -62,7 +63,7 @@ pub(super) struct K8sStore {
     pool: Db,
     namespace: String,
     /// Off, pod tracking never writes the sandbox's record.
-    attribution: crate::controllers::substrate::ActivationClientAttribution,
+    attribution: pplx_space_substrate::ActivationClientAttribution,
     /// Off, user restores write no dispatch fence and claims take none over.
     restore_dispatch_fence: super::RestoreDispatchFence,
 }
@@ -854,7 +855,7 @@ impl RestoreClaimRevert {
 }
 
 fn recovery_lease_ttl_secs() -> i64 {
-    i64::try_from(crate::controllers::substrate::NODE_RPC_TIMEOUT_SECS)
+    i64::try_from(pplx_space_substrate::NODE_RPC_TIMEOUT_SECS)
         .expect("node RPC timeout seconds fit i64")
 }
 
@@ -882,7 +883,7 @@ impl K8sStore {
     pub(super) fn new(
         pool: impl Into<Db>,
         namespace: String,
-        attribution: crate::controllers::substrate::ActivationClientAttribution,
+        attribution: pplx_space_substrate::ActivationClientAttribution,
     ) -> Self {
         Self {
             pool: pool.into(),

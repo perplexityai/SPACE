@@ -1,6 +1,6 @@
 //! The Kubernetes substrate: a pod per sandbox execution, placed by
-//! kube-scheduler. The rules for changing it are in the parent directory's
-//! `AGENTS.md`.
+//! kube-scheduler. The rules for changing it are in
+//! `crates/l40_api/api/src/controllers/substrate/AGENTS.md`.
 //!
 //! # Gaps
 //!
@@ -88,11 +88,11 @@ use store::{
     StartedRecoveryObservation, UserRestoreObservation,
 };
 
-use crate::{
-    controllers::ControllerError, models::Sandbox, node_group_placement::NodeGroupPlacementResolver,
-};
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::ControllerError;
+use pplx_space_substrate_placement::node_group_placement::NodeGroupPlacementResolver;
 
-use super::{
+use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateExecutionOutcome,
     CreateExecutionRequest, ExecutionActivation, ExecutionActivityKind, ExecutionBinding,
     ExecutionIdentity, ExecutionRoutabilityCheck, NODE_RPC_TIMEOUT, NodeApiTarget,
@@ -135,12 +135,12 @@ const DEFAULT_CREATE_COMMAND_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `poll_until_command_ready` (≤ `create_command_ready_timeout`) run
 /// **sequentially**, so their per-phase defaults can sum past the node-RPC
 /// channel timeout. This outer budget — held below it via
-/// [`crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET`] — caps the
+/// [`pplx_space_substrate::NODE_RPC_BLOCKING_BUDGET`] — caps the
 /// combined wait so a slow create returns a structured, retryable response
 /// (sandbox id preserved, pod left running to converge) before the channel
 /// timeout fires. It is the authoritative bound regardless of per-phase env
 /// overrides.
-const CREATE_READY_BUDGET: Duration = crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET;
+const CREATE_READY_BUDGET: Duration = pplx_space_substrate::NODE_RPC_BLOCKING_BUDGET;
 /// Margin reserved inside the [`CREATE_READY_BUDGET`]-bounded waits so the
 /// inner readiness wait — which knows which phase stalled and records the
 /// timeout metrics — fires strictly before the outer budget cancels it with
@@ -161,7 +161,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     PRESERVE_DECISION_BUDGET.as_secs()
-        < crate::controllers::substrate::NODE_RPC_TIMEOUT
+        < pplx_space_substrate::NODE_RPC_TIMEOUT
             .as_secs()
             .saturating_sub(CREATE_READY_BUDGET.as_secs()),
     "preserve decision budget must fit inside the post-budget response margin"
@@ -454,17 +454,19 @@ pub struct KubernetesState {
     pub k8s_blocking_delete_timeout: Duration,
     /// Whether a failed restore claim's rollback retires its execution
     /// (`SPACE_ABANDONED_RESTORE_RETIREMENT_ENABLED`, default off).
-    pub abandoned_restore_retirement: super::AbandonedRestoreRetirement,
+    pub abandoned_restore_retirement: pplx_space_substrate::AbandonedRestoreRetirement,
     /// Whether resume and start decide a runtime upgrade
     /// (`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED`, default off).
-    pub runtime_upgrade_at_activation: super::runtime_upgrade::RuntimeUpgradeAtActivation,
+    pub runtime_upgrade_at_activation:
+        pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation,
     /// How a bound sandbox pod renders its environment
     /// (`SPACE_ENVIRONMENT_PLACEMENT_GATE`, default off): recorded in shadow
     /// and on, and required as a node label only when it's on.
-    pub environment_placement: super::environment_placement::EnvironmentPlacementGate,
+    pub environment_placement:
+        pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate,
     /// Whether pods are labeled and the record written
     /// (`SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED`, default off).
-    pub activation_client_attribution: super::ActivationClientAttribution,
+    pub activation_client_attribution: pplx_space_substrate::ActivationClientAttribution,
     /// Whether user restores fence their unsent Wake and re-drives take over
     /// an expired fence (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`, default off).
     pub restore_dispatch_fence: RestoreDispatchFence,
@@ -480,16 +482,19 @@ pub enum KubernetesStateInitError {
     NodeSelectorLabels(#[from] NodeSelectorLabelsParseError),
     #[error(transparent)]
     EnvironmentPlacementGate(
-        #[from] super::environment_placement::EnvironmentPlacementGateParseError,
+        #[from]
+        pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGateParseError,
     ),
 }
 
 impl KubernetesState {
     /// Whether this substrate runs its environment placement gate's mode
     /// alongside its resume-time runtime upgrades
-    /// ([`super::environment_placement::EnvironmentPlacementGate::check_kubernetes_support`]),
+    /// ([`pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::check_kubernetes_support`]),
     /// both as it read them; startup fails otherwise.
-    pub fn check_environment_placement_support(&self) -> Result<(), super::SubstrateError> {
+    pub fn check_environment_placement_support(
+        &self,
+    ) -> Result<(), pplx_space_substrate::SubstrateError> {
         self.environment_placement
             .check_kubernetes_support(self.runtime_upgrade_at_activation)
     }
@@ -533,14 +538,14 @@ impl KubernetesState {
             create_command_ready_timeout,
             create_data_plane_ready_timeout,
             k8s_blocking_delete_timeout: DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT,
-            abandoned_restore_retirement: super::AbandonedRestoreRetirement::from_env(),
+            abandoned_restore_retirement: pplx_space_substrate::AbandonedRestoreRetirement::from_env(),
             runtime_upgrade_at_activation:
-                super::runtime_upgrade::RuntimeUpgradeAtActivation::from_env(),
+                pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation::from_env(),
             environment_placement:
-                super::environment_placement::EnvironmentPlacementGate::from_environment(
+                pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::from_environment(
                     &pplx_space_env_vars::ProcessEnvironment,
                 )?,
-            activation_client_attribution: super::ActivationClientAttribution::from_env(),
+            activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
             restore_dispatch_fence: RestoreDispatchFence::from_env(),
             sandbox_proxy_port: DEFAULT_SANDBOX_PROXY_PORT,
             node_api_port: DEFAULT_SANDBOX_PROXY_PORT,
@@ -961,7 +966,7 @@ pub struct KubernetesSubstrate {
     recovery_join_backoff: execution::RecoveryJoinBackoffPolicy,
     /// The runtime environment policy the resume- and start-time upgrade
     /// decision reads, shared by clones.
-    runtime_policy: super::runtime_upgrade::RuntimePolicyCache,
+    runtime_policy: pplx_space_substrate::runtime_upgrade::RuntimePolicyCache,
     /// Readiness, preserve-decision, suspend and connect budgets. Production
     /// takes the default, which is the constants each one names.
     budgets: SubstrateBudgets,
@@ -971,7 +976,11 @@ pub struct KubernetesSubstrate {
 
 /// Shared across substrate clones so every request on a pod sees one gate.
 type WakeCoalescer = Arc<
-    pplx_space_work_coalescer::WorkCoalescer<SandboxId, super::ExecutionActivation, SubstrateError>,
+    pplx_space_work_coalescer::WorkCoalescer<
+        SandboxId,
+        pplx_space_substrate::ExecutionActivation,
+        SubstrateError,
+    >,
 >;
 
 type PodGetCoalescer = Arc<
@@ -986,7 +995,7 @@ impl KubernetesSubstrate {
     /// Whether this substrate's creates boot the twin they resolve to: the
     /// Kubernetes worker boots a create's required environment, which a pod
     /// carries only with the environment placement gate `on`
-    /// ([`super::Substrate::boots_template_twins`]).
+    /// (`Substrate::boots_template_twins` in `pplx-space-api`).
     pub(crate) fn boots_template_twins(&self) -> bool {
         self.capabilities().boots_required_environment && self.k8s.environment_placement.refuses()
     }
@@ -1045,7 +1054,8 @@ impl KubernetesSubstrate {
                     node_group_placement,
                     cancel_tracker: CancelRateTracker::with_default_budget(),
                     recovery_join_backoff: execution::RecoveryJoinBackoffPolicy::default(),
-                    runtime_policy: super::runtime_upgrade::RuntimePolicyCache::default(),
+                    runtime_policy:
+                        pplx_space_substrate::runtime_upgrade::RuntimePolicyCache::default(),
                     budgets: SubstrateBudgets::default(),
                     shutdown_token,
                     task_tracker,
@@ -1076,8 +1086,8 @@ impl KubernetesSubstrate {
 
     /// Mark the sandbox-pod watch as failed, as a watch error does, so tests
     /// can drive the live cap's and unscheduled-pod backlog's stale paths.
-    #[cfg(test)]
-    pub(crate) fn mark_pod_watch_error_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_pod_watch_error_for_test(&self) {
         self.pod_client_index.mark_watch_error();
         self.pod_unscheduled_index.mark_watch_error();
     }
@@ -1085,23 +1095,23 @@ impl KubernetesSubstrate {
     /// Backdate a sandbox-pod watch failure to `since` so tests can verify
     /// both sides of the unscheduled-pod backlog stale-hold window without
     /// sleeping.
-    #[cfg(test)]
-    pub(crate) fn mark_pod_watch_error_at_for_test(&self, since: tokio::time::Instant) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_pod_watch_error_at_for_test(&self, since: tokio::time::Instant) {
         self.pod_client_index.mark_watch_error();
         self.pod_unscheduled_index.mark_watch_error_at(since);
     }
 
     /// Count `ids`'s live sandboxes from the sandbox-pod reflector. See
-    /// [`crate::controllers::substrate::Substrate::live_sandboxes_for_client`].
-    pub(super) fn live_sandboxes_for_client(
+    /// `Substrate::live_sandboxes_for_client` in `pplx-space-api`.
+    pub fn live_sandboxes_for_client(
         &self,
-        ids: &super::CountedIds,
+        ids: &pplx_space_substrate::CountedIds,
         activating: Option<SandboxId>,
         already_pending: &std::collections::HashSet<SandboxId>,
-    ) -> super::LiveSandboxCount {
+    ) -> pplx_space_substrate::LiveSandboxCount {
         self.pod_client_index.count(
             ids,
-            &super::LiveCountExclusions {
+            &pplx_space_substrate::LiveCountExclusions {
                 activating,
                 already_pending,
             },
@@ -1178,8 +1188,8 @@ impl KubernetesSubstrate {
     /// slot in the index until the scheduler places them. So concurrent
     /// activations can pass a nearly full cluster and wait `Pending`; this
     /// is a guardrail that catches a full cluster, not a reservation.
-    pub fn network_slot_headroom(&self) -> super::NetworkSlotHeadroom {
-        use super::{NetworkSlotHeadroom, NetworkSlotHeadroomUnknown};
+    pub fn network_slot_headroom(&self) -> pplx_space_substrate::NetworkSlotHeadroom {
+        use pplx_space_substrate::{NetworkSlotHeadroom, NetworkSlotHeadroomUnknown};
         let Some(nodes) = self.eligible_start_nodes() else {
             return NetworkSlotHeadroom::Unknown(NetworkSlotHeadroomUnknown::NodeCacheCold);
         };
@@ -1191,7 +1201,7 @@ impl KubernetesSubstrate {
 
     /// Unscheduled sandbox pods waiting on `kube-scheduler` in the sandbox
     /// namespace, from the sandbox-pod reflector index.
-    pub fn unscheduled_pod_backlog(&self) -> super::UnscheduledPodBacklog {
+    pub fn unscheduled_pod_backlog(&self) -> pplx_space_substrate::UnscheduledPodBacklog {
         self.pod_unscheduled_index
             .count(self.pod_reflector_ready.is_ready())
     }
@@ -1226,7 +1236,7 @@ impl KubernetesSubstrate {
     /// subsets, while retries of the same sandbox see a stable list. A cold
     /// node cache returns just the source — the bare-pin mode, whose
     /// `Unschedulable` outcome the in-request watch already handles.
-    pub(super) fn restore_node_shortlist(
+    pub(crate) fn restore_node_shortlist(
         &self,
         sandbox_id: SandboxId,
         source_node: &str,
@@ -1439,11 +1449,14 @@ impl KubernetesSubstrate {
     /// `kube::Client` directly so callers can't bypass the substrate boundary.
     pub async fn set_node_schedulability(
         &self,
-        request: super::NodeSchedulabilityRequest<'_>,
-        desired: super::NodeSchedulability,
+        request: pplx_space_substrate::NodeSchedulabilityRequest<'_>,
+        desired: pplx_space_substrate::NodeSchedulability,
     ) -> Result<(), SubstrateError> {
         use kube::api::{Patch, PatchParams};
-        let unschedulable = matches!(desired, super::NodeSchedulability::Unschedulable);
+        let unschedulable = matches!(
+            desired,
+            pplx_space_substrate::NodeSchedulability::Unschedulable
+        );
         // RFC 7396 JSON merge patch on a single field — same shape `kubectl
         // cordon` uses. Avoids the apiVersion/kind/name metadata that
         // server-side apply would require.
@@ -1467,6 +1480,7 @@ mod adapter;
 #[cfg(test)]
 pub(crate) mod adapter_characterization_tests;
 mod execution;
+mod metrics;
 mod node_sync;
 mod per_sandbox_setup;
 mod pod_ops;

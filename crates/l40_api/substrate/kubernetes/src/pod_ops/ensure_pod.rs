@@ -2,11 +2,11 @@
 //! helpers.
 
 use super::*;
-use crate::controllers::substrate::CapPolicy;
+use pplx_space_substrate::CapPolicy;
 
 /// From here on a pod may exist even if this future is dropped: any later
 /// drop of the reservation lets it lapse instead of releasing it.
-fn mark_pod_may_exist(live: &mut Option<crate::client_live_cap::LiveReservation>) {
+fn mark_pod_may_exist(live: &mut Option<pplx_space_substrate::client_live_cap::LiveReservation>) {
     if let Some(live) = live.as_mut() {
         live.pod_may_exist();
     }
@@ -14,7 +14,7 @@ fn mark_pod_may_exist(live: &mut Option<crate::client_live_cap::LiveReservation>
 
 /// Let a live-cap reservation lapse after one TTL instead of releasing it: a
 /// pod may exist that the reflectors haven't shown yet.
-fn keep_live(live: Option<crate::client_live_cap::LiveReservation>) {
+fn keep_live(live: Option<pplx_space_substrate::client_live_cap::LiveReservation>) {
     if let Some(live) = live {
         live.keep();
     }
@@ -66,7 +66,7 @@ pub(super) fn restore_placement_sample(
 }
 
 impl KubernetesSubstrate {
-    pub(in crate::controllers::substrate::kubernetes) async fn require_observed_create_claim_in_flight(
+    pub(crate) async fn require_observed_create_claim_in_flight(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
@@ -186,7 +186,8 @@ impl KubernetesSubstrate {
         &self,
         charge: Option<&RecoveryCharge>,
         sandbox: &Sandbox,
-    ) -> Result<Option<crate::client_live_cap::LiveReservation>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::client_live_cap::LiveReservation>, SubstrateError>
+    {
         let Some(charge) = charge else {
             return Ok(None);
         };
@@ -203,12 +204,13 @@ impl KubernetesSubstrate {
     /// would decide, the pod is re-read first: one that has bound, or that a
     /// concurrent re-drive already replaced, needs no successor, so the
     /// re-drive keeps it and the cap isn't asked.
-    pub(in crate::controllers::substrate::kubernetes) async fn check_live_cap_for_redrive(
+    pub(crate) async fn check_live_cap_for_redrive(
         &self,
         charge: Option<&RecoveryCharge>,
         sandbox: &Sandbox,
         pod_name: &str,
-    ) -> Result<Option<crate::client_live_cap::LiveReservation>, SubstrateError> {
+    ) -> Result<Option<pplx_space_substrate::client_live_cap::LiveReservation>, SubstrateError>
+    {
         let decides = charge.is_some_and(|charge| {
             matches!(charge.cap(), CapPolicy::Check | CapPolicy::ReserveAtClaim)
                 && charge.live_cap_configured()
@@ -234,7 +236,7 @@ impl KubernetesSubstrate {
     /// for, a restore or a started recovery. `None` (the start and access
     /// paths) selects a restore plan when one is needed and places the pod as
     /// a user restore does.
-    pub(in crate::controllers::substrate::kubernetes) async fn ensure_pod_exists(
+    pub(crate) async fn ensure_pod_exists(
         &self,
         sandbox: &Sandbox,
         restore: Option<&RestoreIntent>,

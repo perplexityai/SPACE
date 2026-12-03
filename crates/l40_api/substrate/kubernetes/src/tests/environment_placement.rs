@@ -11,8 +11,8 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
 use super::*;
-use crate::controllers::substrate::environment_placement::EnvironmentPlacementGate;
 use pplx_space_sandbox_pod::PodEnvironment;
+use pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -34,7 +34,7 @@ fn required(value: &str) -> Option<PodEnvironment> {
 }
 
 /// Firecracker execution metadata bound to `environment`, or unbound.
-pub(in crate::controllers::substrate::kubernetes) fn execution(
+pub(crate) fn execution(
     environment: Option<&str>,
 ) -> Result<pplx_space_execution_spec::ExecutionMetadata, BoxError> {
     let metadata = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
@@ -319,7 +319,7 @@ async fn on_requires_the_binding_of_what_the_pod_boots() -> Result<(), BoxError>
 #[tokio::test(flavor = "current_thread")]
 async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
 -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
     let release = seed_release(&db.pool).await?;
@@ -361,7 +361,7 @@ async fn a_pool_pod_records_its_release_binding_and_requires_it_only_when_on()
 /// dropped, which the contract migration does.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pool_of_a_twin_runs_under_the_twin_binding() -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let mut substrate = substrate_with_store(db.pool.clone());
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
@@ -406,7 +406,10 @@ async fn a_pod_renders_the_resolved_twin_only_with_the_gate_on() -> Result<(), B
     let mut substrate = substrate_with_store(db.pool.clone());
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
     register_release(&db.pool, HASH, Some(E0)).await?;
-    crate::test_support::set_default_environment(&db.pool, E0).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, E0,
+    )
+    .await?;
 
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
     assert_eq!(
@@ -435,19 +438,22 @@ async fn a_pod_renders_the_resolved_twin_only_with_the_gate_on() -> Result<(), B
 #[tokio::test(flavor = "current_thread")]
 async fn a_warm_pod_is_checked_against_its_slots_release_after_the_default_moves()
 -> Result<(), BoxError> {
-    use crate::controllers::substrate::PooledExecutionClaim;
-    use crate::controllers::substrate::kubernetes::adapter::PooledPodEnvironment;
+    use crate::adapter::PooledPodEnvironment;
     use k8s_openapi::api::core::v1::{Pod, PodSpec};
     use pplx_space_sandbox_pod::{
         ENVIRONMENT_REQUIRED_ANNOTATION_VALUE, ENVIRONMENT_USABLE_LABEL_VALUE,
         SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
         SandboxPodConfigValues, environment_label_key,
     };
+    use pplx_space_substrate::PooledExecutionClaim;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     sandbox(&db.pool, "suspended", Some(E1), None, None).await?;
     let original = seed_release(&db.pool).await?;
     register_release(&db.pool, HASH, Some(E0)).await?;
-    crate::test_support::set_default_environment(&db.pool, E0).await?;
+    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+        &db.pool, E0,
+    )
+    .await?;
     let node = |name: &str, publishes: &str| {
         let mut labels = SandboxPodConfigValues::default()
             .base_node_selector()
@@ -545,7 +551,7 @@ async fn a_warm_pod_is_checked_against_its_slots_release_after_the_default_moves
 #[tokio::test(flavor = "current_thread")]
 async fn a_release_without_a_binding_takes_its_environment_from_the_build_inventory()
 -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let mut substrate = substrate_with_store(db.pool.clone());
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
@@ -631,7 +637,7 @@ async fn hold_build_at(
 /// work that names no release: only the original's own holders can.
 #[tokio::test(flavor = "current_thread")]
 async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let mut substrate = substrate_with_store(db.pool.clone());
@@ -679,7 +685,7 @@ async fn a_twin_holder_doesnt_bind_an_unbound_original() -> Result<(), BoxError>
 #[tokio::test(flavor = "current_thread")]
 async fn a_bare_originals_pool_excludes_bindings_under_the_prefixed_spelling()
 -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     let bare = HASH.trim_start_matches("sha256:");
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -726,7 +732,7 @@ async fn a_bare_originals_pool_excludes_bindings_under_the_prefixed_spelling()
 /// still doesn't.
 #[tokio::test(flavor = "current_thread")]
 async fn an_initial_environment_release_doesnt_hide_the_originals_holder() -> Result<(), BoxError> {
-    use crate::controllers::substrate::environment_placement::pool_pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
     const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     let initial =
         pplx_space_execution_catalog::catalog::initial_environment_reference().to_string();
@@ -808,7 +814,7 @@ async fn every_pod_build_path_renders_the_environment() {
         let request = substrate.sandbox_pod_request(
             &sandbox,
             &execution,
-            crate::controllers::substrate::kubernetes::pod_ops::SandboxPodRequestInputs {
+            crate::pod_ops::SandboxPodRequestInputs {
                 sandbox_owner: &owner,
                 auto_lifecycle_json: "{}",
                 network_policy_json: "{}",
@@ -951,7 +957,7 @@ async fn register_disk_artifact(
 /// first.
 #[test]
 fn pod_environment_follows_the_gate() {
-    use crate::controllers::substrate::environment_placement::pod_environment;
+    use pplx_space_substrate_placement::environment_placement::pod_environment;
     assert_eq!(
         pod_environment(EnvironmentPlacementGate::Off, reference(E1)),
         None
@@ -971,9 +977,7 @@ fn pod_environment_follows_the_gate() {
 
 /// The environment of `pod`, a captured pod create: its annotation, and
 /// whether every required node-affinity term requires its label.
-pub(in crate::controllers::substrate::kubernetes) fn created_pod_environment(
-    pod: &serde_json::Value,
-) -> (Option<String>, bool) {
+pub(crate) fn created_pod_environment(pod: &serde_json::Value) -> (Option<String>, bool) {
     use pplx_space_sandbox_pod::SANDBOX_ENVIRONMENT_ANNOTATION;
     let annotation = pod
         .pointer("/metadata/annotations")
@@ -1080,7 +1084,7 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
             return Err("no execution to record the pod on".into());
         }
     }
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
+    let sandbox = pplx_space_substrate::fetch_sandbox(&db.pool, id)
         .await?
         .expect("the seeded sandbox");
     let generation = match substrate_with_store(db.pool.clone())
@@ -1309,7 +1313,7 @@ async fn a_pinned_restore_is_refused_before_its_pod_when_the_source_node_lacks_t
 /// switch: on runs while upgrades are off, and fails startup with them on.
 #[tokio::test(flavor = "current_thread")]
 async fn startup_refuses_on_only_alongside_resume_time_upgrades() -> Result<(), BoxError> {
-    use crate::controllers::substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
+    use pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
     // The check reads only the two switches, so the store never connects.
     let mut substrate = substrate_with_unreachable_store();
     substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
@@ -1318,7 +1322,7 @@ async fn startup_refuses_on_only_alongside_resume_time_upgrades() -> Result<(), 
     substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
     assert!(matches!(
         substrate.k8s.check_environment_placement_support(),
-        Err(crate::controllers::substrate::SubstrateError::Unsupported { .. })
+        Err(pplx_space_substrate::SubstrateError::Unsupported { .. })
     ));
     substrate.k8s.environment_placement = EnvironmentPlacementGate::Shadow;
     substrate.k8s.check_environment_placement_support()?;
