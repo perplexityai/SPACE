@@ -1315,3 +1315,52 @@ fn a_malformed_binding_keeps_only_an_org_specific_verdict_for_prefetch() {
         TagResolveOutcome::Error
     ));
 }
+
+#[test]
+fn twin_metadata_preserves_a_custom_guest_kernel_on_e1_and_refuses_kernel_swaps() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch::X86_64;
+    use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_partition};
+    use pplx_space_execution_spec::{ArtifactComponentKind::Kernel, ExecutionMetadata};
+    use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
+    let cat = CompiledEnvironment::cached_for_architecture(X86_64).unwrap();
+    let e0 = cat.iter().find(|e| e.is_initial()).unwrap();
+    let is_e1 = |e: &&CompiledEnvironment| e.definition().allows_pinned_guest_kernel();
+    let e1 = cat.iter().find(is_e1).unwrap().definition();
+    let s0 = e0.definition().execution_requirements().unwrap();
+    let ck = |fill: u8| {
+        let mut c = s0.components()[0].clone();
+        c.digest = Some(Digest::sha256([fill; 32]));
+        c.version = Some("6.1.155-custom".parse().unwrap());
+        c
+    };
+    assert_eq!(ck(0x5a).kind, Kernel);
+    let (rt0, st0) = (s0.runtime().clone(), s0.state_format().cloned());
+    let src = ExecutionMetadata::new(rt0, s0.guest(), st0, vec![ck(0x5a)]).unwrap();
+    let mut manifest = TemplateManifest::default();
+    (manifest.runtime, manifest.arch) = ("fc".into(), "x86_64".into());
+    manifest.set_execution_metadata(src.clone());
+    let m_bytes = serde_json::to_vec(&manifest).unwrap();
+    let meta_bytes = |exec: ExecutionMetadata| {
+        let mut meta = TemplateMetadata::default();
+        meta.set_execution_metadata(exec);
+        serde_json::to_vec(&meta).unwrap()
+    };
+    let (shared, twin_exec) = (
+        meta_bytes(src.clone()),
+        e1.cold_boot_execution(&src).unwrap(),
+    );
+    let twin_bytes = meta_bytes(twin_exec.clone());
+    let bound = bind_manifest_to_metadata(&m_bytes, &shared, &twin_bytes).unwrap();
+    assert_eq!(
+        release_partition(&bound, &twin_bytes).unwrap(),
+        template_cache_partition(Some(e1.reference()))
+    );
+    let parsed: TemplateManifest = serde_json::from_slice(&bound).unwrap();
+    assert_eq!(parsed.execution_metadata().unwrap(), Some(&twin_exec));
+    let swapped = e1.execution_requirements_with_boot_component(&ck(0x5b));
+    for bad in [e1.execution_requirements().unwrap(), swapped.unwrap()] {
+        let res = bind_manifest_to_metadata(&m_bytes, &shared, &meta_bytes(bad));
+        assert_eq!(res, Err(PullFailure::ExecutionMetadataInvalid));
+    }
+}

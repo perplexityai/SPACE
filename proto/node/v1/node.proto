@@ -623,6 +623,11 @@ message ResolveExecutionEnvironmentRequest {
     space.execution.v1.ExecutionMetadata cold_boot_source = 3;
     space.execution.v1.ExecutionMetadata restore_source = 4;
   }
+  // Optional pinned guest kernel for new cold-boot resolution on environments
+  // that allow SHA-256-pinned guest kernels. Mutually exclusive with compatible.
+  // An old peer ignores this field and returns the environment's stock kernel,
+  // so callers must verify the returned execution carries the requested digest.
+  optional space.execution.v1.ArtifactComponent boot_component = 6;
 }
 
 enum ExecutionEnvironmentSelection {

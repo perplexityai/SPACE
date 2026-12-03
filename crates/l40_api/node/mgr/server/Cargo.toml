@@ -108,6 +108,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 # The slot pool tests seed and inspect rows through the store's raw
 # connection with rusqlite, binding u64 values as SqliteU64.
 pplx-space-node-mgr-store = { workspace = true, features = ["test-support"] }
+pplx-space-node-runtime-core = { workspace = true, features = ["test-support"] }
 pplx-space-sqlite = { workspace = true }
 rusqlite = { workspace = true }
 pplx-space-test-env = { workspace = true }

@@ -10,6 +10,8 @@ use crate::proto::{
     resolve_execution_environment_request::Compatible,
 };
 
+pub const CUSTOM_KERNEL_ELIGIBLE_METADATA: &str = "x-space-custom-kernel-eligible";
+
 #[derive(Debug)]
 pub struct SelectedEnvironment {
     pub definition: EnvironmentDefinition,
@@ -69,7 +71,14 @@ pub fn decode(
     definition.check_execution(&execution)?;
     let (Compatible::ColdBootSource(source) | Compatible::RestoreSource(source)) = request;
     let source = ExecutionMetadata::try_from(source)?;
-    definition.check_cold_boot_source(&source)?;
+    let expected_exec = definition.cold_boot_execution(&source)?;
+    let key = |c: &pplx_space_execution_spec::ArtifactComponentMetadata| {
+        (c.kind, c.digest, c.role.clone())
+    };
+    let got_c = execution.components().iter().map(key);
+    if !got_c.eq(expected_exec.components().iter().map(key)) {
+        return Err(SelectionResponseError::Requirements);
+    }
     if matches!(request, Compatible::RestoreSource(_))
         && source.state_format() != execution.state_format()
     {

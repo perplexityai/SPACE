@@ -324,6 +324,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         definition_schema_version: DEFINITION_SCHEMA,
                         compatible: None,
                         reference: reference.map(|value| value.to_string()),
+                        boot_component: None,
                     },
                 )
                 .await

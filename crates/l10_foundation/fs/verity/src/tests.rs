@@ -31,6 +31,31 @@ fn unsealed_files_cannot_be_used_as_authenticated_inputs() {
 }
 
 #[test]
+fn compute_digests_matches_kernel_fixture_and_merkle_boundaries() {
+    let empty = compute_digests([].as_slice()).unwrap();
+    let e_sha = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert_eq!(empty.content_digest.to_string(), e_sha);
+    let (fix, v, nb) = (
+        b"immutable fixture\n".to_vec(),
+        |n, b| vec![b; n],
+        129 * 4096 + 17,
+    );
+    let inputs = [fix, vec![], v(4096, 0x5a), v(4097, 0x5a), v(nb, 0xa5)];
+    let hexes = [
+        "538890f3b0728ca40aa86c811bb2e4626e4efa4fb68e9248ee4339bf4d6746d7",
+        "3d248ca542a24fc62d1c43b916eae5016878e2533c88238480b26128a1f1af95",
+        "dae733f4cb5a63767cb1041a2bd774ca90c91dfd490554e5edab17886d474600",
+        "d2619d9db529bfcc1b0179d7f22a3275ef40456580ebd246fb1c0faa70cc1f6c",
+        "ce2a93c2bf0fad254af4b3afc1525ffe9148efbdfcd5b7f7a88ef50b04dcde95",
+    ];
+    for (bytes, hex) in inputs.into_iter().zip(hexes) {
+        let d = compute_digests(bytes.as_slice()).unwrap();
+        assert_eq!(d.size, bytes.len() as u64);
+        assert_eq!(d.verity_digest.to_string(), format!("sha256:{hex}"));
+    }
+}
+
+#[test]
 fn sealing_preserves_links_and_checks_the_actual_inode() {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
@@ -60,6 +85,13 @@ fn sealing_preserves_links_and_checks_the_actual_inode() {
     seal(&file, expected).expect("privileged btrfs lane must support fs-verity");
     assert_eq!(file.metadata().unwrap().ino(), inode);
     assert_eq!(measure(&file).unwrap(), expected);
+    let multi_source = directory.path().join("multi");
+    std::fs::write(&multi_source, vec![0xa5_u8; 129 * 4096 + 17]).unwrap();
+    let multi_file = open_readonly(&multi_source).unwrap();
+    let hex = "sha256:ce2a93c2bf0fad254af4b3afc1525ffe9148efbdfcd5b7f7a88ef50b04dcde95";
+    let expected_multi: VerityDigest = hex.parse().unwrap();
+    seal(&multi_file, expected_multi).unwrap();
+    assert_eq!(measure(&multi_file).unwrap(), expected_multi);
     assert_eq!(
         File::options()
             .write(true)

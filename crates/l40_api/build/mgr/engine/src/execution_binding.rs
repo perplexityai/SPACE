@@ -151,6 +151,7 @@ impl BuildExecutionBinding {
                     definition_schema_version: DEFINITION_SCHEMA,
                     reference: None,
                     compatible: Some(request.clone()),
+                    boot_component: None,
                 })
                 .await?
                 .into_inner();
@@ -167,6 +168,7 @@ impl BuildExecutionBinding {
                             definition_schema_version: DEFINITION_SCHEMA,
                             reference: Some(fallback_reference.to_string()),
                             compatible: None,
+                            boot_component: None,
                         })
                         .await?
                         .into_inner();
@@ -189,6 +191,8 @@ impl BuildExecutionBinding {
                     definition_schema_version: DEFINITION_SCHEMA,
                     compatible: None,
                     reference: reference.map(|value| value.to_string()),
+                    // Scratch builds resolve only stock environment kernels; custom recipe pins stay unbound in for_scratch.
+                    boot_component: None,
                 })
                 .await?
                 .into_inner(),
@@ -223,7 +227,7 @@ impl BuildExecutionBinding {
                 "verified environment reference",
             ));
         }
-        let execution = definition.bind_execution(execution)?;
+        let execution = Self::bind_stock_execution(&definition, execution)?;
         Ok(Self {
             definition,
             execution,
@@ -234,7 +238,16 @@ impl BuildExecutionBinding {
         &self,
         execution: ExecutionMetadata,
     ) -> Result<ExecutionMetadata, BuildExecutionBindingError> {
-        Ok(self.definition.bind_execution(execution)?)
+        Self::bind_stock_execution(&self.definition, execution)
+    }
+
+    fn bind_stock_execution(
+        definition: &EnvironmentDefinition,
+        execution: ExecutionMetadata,
+    ) -> Result<ExecutionMetadata, BuildExecutionBindingError> {
+        let bound = definition.bind_execution(execution)?;
+        definition.check_cold_boot_source(&bound)?;
+        Ok(bound)
     }
 
     pub(super) fn configure_scratch(

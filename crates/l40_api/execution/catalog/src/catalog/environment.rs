@@ -540,6 +540,25 @@ impl CompiledEnvironment {
     pub fn kernel(&self) -> Option<&PinnedKernel> {
         self.kernel.as_ref()
     }
+
+    /// Construct bound execution metadata for cold-booting `source` under `self`,
+    /// rejecting stock kernels belonging to a different compiled environment.
+    pub fn cold_boot_execution(
+        &self,
+        source: &ExecutionMetadata,
+    ) -> Result<ExecutionMetadata, pplx_space_execution_common::environment::EnvironmentBindingError>
+    {
+        use pplx_space_execution_common::environment::EnvironmentBindingError::BootComponents as ErrBoot;
+        let execution = self.definition.cold_boot_execution(source)?;
+        if let (Some(stock), [k]) = (self.kernel(), execution.components())
+            && let Some(d) = k.digest.filter(|d| *d != stock.sha256)
+            && super::is_compiled_kernel_digest(d).map_err(|_| ErrBoot)?
+        {
+            return Err(ErrBoot);
+        }
+        Ok(execution)
+    }
+
     /// File pins supplement the descriptor's identities with publication sizes.
     /// Roles and formats come from the descriptor, never from installation paths.
     pub fn boot_artifact(
@@ -651,13 +670,13 @@ fn certify_upgrade_edges(
         {
             return Err(invalid(UpgradeEdgeProblem::RuntimeUnchanged));
         }
-        let source_execution = source
+        source
             .definition
             .execution_requirements()
             .map_err(|error| invalid(UpgradeEdgeProblem::SourceRequirements(error)))?;
         target
             .definition
-            .check_cold_boot_source(&source_execution)
+            .check_upgrade_edge_from(&source.definition)
             .map_err(|error| invalid(UpgradeEdgeProblem::NotColdBootCompatible(error)))?;
         let target_reference = target.definition.reference();
         let source = environments

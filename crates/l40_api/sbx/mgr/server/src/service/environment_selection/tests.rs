@@ -110,3 +110,51 @@ async fn only_missing_acknowledgement_retains_the_exact_source_during_rollout() 
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn exact_execution_sends_boot_component_and_fails_closed_when_ignored() {
+    use pplx_space_content_digest::Digest;
+    use std::time::Duration;
+    let env_vars = [("EPPO_SDK_KEY", None), ("SPACE_FLAGD_ENABLED", None)];
+    if !crate::service::tests::enter_route_test_process(&env_vars) {
+        return;
+    }
+    let cat = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
+    let is_e1 = |e: &&CompiledEnvironment| e.name() == "fc-1.17.0-linux-6.1.155";
+    let e1 = cat.iter().find(is_e1).unwrap().definition();
+    let stock_e1 = e1.execution_requirements().unwrap();
+    let mut boot = stock_e1.components()[0].clone();
+    let c_ver = Some("6.1.155-custom".parse().unwrap());
+    (boot.digest, boot.version) = (Some(Digest::sha256([0x5a; 32])), c_ver);
+    let custom_e1 = e1.execution_requirements_with_boot_component(&boot);
+    let custom_e1 = custom_e1.unwrap();
+    for (ret, ok) in [(custom_e1.clone(), true), (stock_e1, false)] {
+        let (def, b) = (e1.clone(), boot.clone());
+        let handle = move |req: ResolveExecutionEnvironmentRequest| {
+            let want = (Some(def.reference().to_string()), Some((&b).into()));
+            assert_eq!((req.reference, req.boot_component), want);
+            let mut r = ResolveExecutionEnvironmentResponse::default();
+            (r.definition, r.execution) = (Some((&def).into()), Some((&ret).into()));
+            Ok(r)
+        };
+        let nm = FakeNodeManager::default();
+        let node = nm.unary("ResolveExecutionEnvironment", handle).serve();
+        let mut opts = SandboxManagerServiceOptions::for_test();
+        opts.node_manager = node.connector();
+        let svc = SandboxManagerService::new_with_options(crate::db::test_conn(), opts);
+        let res = svc.admit_exact_execution(&custom_e1).await;
+        if ok {
+            res.unwrap();
+        } else {
+            let e = res.unwrap_err();
+            let fp = tonic::Code::FailedPrecondition;
+            assert!(e.code() == fp && e.message().contains("boot component"));
+        }
+        svc.shutdown_token.cancel();
+        svc.task_tracker.close();
+        let wait = svc.task_tracker.wait();
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .unwrap();
+    }
+}

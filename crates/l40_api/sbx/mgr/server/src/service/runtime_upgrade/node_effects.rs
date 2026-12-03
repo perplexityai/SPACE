@@ -445,9 +445,22 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
     async fn resolve_target(
         &self,
         target: EnvironmentReference,
+        source: &ExecutionMetadata,
     ) -> Result<ExecutionMetadata, Status> {
-        let mut node = self.node();
-        crate::service::environment_selection::resolve_exact(&mut node, target)
+        use crate::service::environment_selection as sel;
+        let boot = sel::compiled_custom_kernel_environment(target).and_then(|e| {
+            source.environment()?;
+            let b = e
+                .cold_boot_execution(source)
+                .ok()?
+                .components()
+                .first()?
+                .clone();
+            e.kernel()
+                .is_none_or(|k| Some(k.sha256) != b.digest)
+                .then_some(b)
+        });
+        sel::resolve_exact(&mut self.node(), target, boot.as_ref())
             .await
             .map(|selected| selected.execution)
     }

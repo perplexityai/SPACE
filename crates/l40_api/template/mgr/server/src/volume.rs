@@ -2430,15 +2430,21 @@ fn bind_manifest_to_metadata(
     let source = cold_boot_source_requirements(source)?;
     let catalog = CompiledEnvironment::cached_for_architecture(execution.guest().architecture)
         .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
-    let definition = CompiledEnvironment::of_execution(catalog, &execution)
-        .ok_or(PullFailure::ExecutionMetadataInvalid)?
-        .definition();
-    definition
+    let inv_err = |_| PullFailure::ExecutionMetadataInvalid;
+    let target = CompiledEnvironment::of_execution(catalog, &execution)
+        .ok_or(PullFailure::ExecutionMetadataInvalid)?;
+    target
+        .definition()
         .check_execution(&execution)
-        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
-    definition
-        .check_cold_boot_source(&source)
-        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+        .map_err(inv_err)?;
+    let expected = target.cold_boot_execution(&source).map_err(inv_err)?;
+    let key = |c: &pplx_space_execution_spec::ArtifactComponentMetadata| {
+        (c.kind, c.role.clone(), c.digest, c.format.clone())
+    };
+    let got_k = execution.components().iter().map(key);
+    if !got_k.eq(expected.components().iter().map(key)) {
+        return Err(PullFailure::ExecutionMetadataInvalid);
+    }
     manifest.set_execution_metadata(execution);
     manifest.set_guest_image(twin.guest_image);
     serde_json::to_vec(&manifest).map_err(|_| PullFailure::ManifestMalformed)

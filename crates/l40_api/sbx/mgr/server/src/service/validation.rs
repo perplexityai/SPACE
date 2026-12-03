@@ -435,13 +435,18 @@ pub(super) fn base_snapshot_matches_execution(
         return false;
     }
     match producer {
-        Ok(producer) if producer.execution().environment() == execution.environment() => true,
+        Ok(producer)
+            if producer.execution().environment() == execution.environment()
+                && boot_components_match(producer.execution(), execution) =>
+        {
+            true
+        }
         Ok(producer) => {
             tracing::info!(
                 snapshot_dir,
                 producer = ?producer.execution().environment(),
                 consumer = ?execution.environment(),
-                "base snapshot was captured under another environment; booting cold"
+                "base snapshot was captured under another execution binding; booting cold"
             );
             false
         }
@@ -454,6 +459,26 @@ pub(super) fn base_snapshot_matches_execution(
             false
         }
     }
+}
+
+fn boot_components_match(
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+    consumer: &pplx_space_execution_spec::ExecutionMetadata,
+) -> bool {
+    producer.components().len() == consumer.components().len()
+        && consumer.components().iter().all(|exp| {
+            exp.digest.is_some()
+                && producer
+                    .component(exp.kind, exp.role.as_ref())
+                    .is_some_and(|act| {
+                        let fmt_ok = act
+                            .format
+                            .as_ref()
+                            .zip(exp.format.as_ref())
+                            .is_none_or(|(l, r)| l == r);
+                        act.digest == exp.digest && fmt_ok
+                    })
+        })
 }
 
 /// The environment a bound pod requires its create to boot a build of

@@ -273,7 +273,7 @@ fn managed_e0_survives_cache_loss_without_selecting_other_installs() {
     );
 }
 
-fn synthetic_initial_environment() -> crate::catalog::InitialEnvironment {
+pub(super) fn synthetic_initial_environment() -> crate::catalog::InitialEnvironment {
     use crate::catalog::InitialEnvironment;
     InitialEnvironment::for_test(
         pin("1.15.1", 1),

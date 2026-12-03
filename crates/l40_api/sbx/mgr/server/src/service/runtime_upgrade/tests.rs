@@ -342,6 +342,7 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
     async fn resolve_target(
         &self,
         target: EnvironmentReference,
+        _source: &ExecutionMetadata,
     ) -> Result<ExecutionMetadata, Status> {
         self.called("resolve");
         let resolved = self.resolved.lock().unwrap().clone();
@@ -1419,6 +1420,18 @@ async fn only_a_certified_upgrade_edge_is_followed() {
         error.message().contains("no compiled environment"),
         "{error}"
     );
+    assert!(!h.fake.calls().contains(&"preserve"));
+
+    let h = harness(SandboxState::Suspended);
+    let mut wire = pplx_space_execution_common::proto::ExecutionMetadata::from(&h.envs.target);
+    wire.components[0].digest = Some(format!("sha256:{}", "5a".repeat(32)));
+    let custom_e1 = ExecutionMetadata::try_from(&wire).unwrap();
+    h.fake.disk.lock().unwrap().checkpoint_execution = Some(custom_e1);
+    let mut req = h.request(operation(), RuntimeUpgradeTargetState::Started);
+    req.target = reference(&h.envs.source);
+    let err = h.upgrader.upgrade(req).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+    assert_eq!(h.fake.completed.load(Ordering::SeqCst), 0);
     assert!(!h.fake.calls().contains(&"preserve"));
 }
 
