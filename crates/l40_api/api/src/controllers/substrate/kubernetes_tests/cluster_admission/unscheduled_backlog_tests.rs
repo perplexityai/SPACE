@@ -435,3 +435,70 @@ async fn silent_watch_reconfirms_drained_scheduler_queue_and_fails_open_if_recon
         .await
         .expect("stalled watch + hung reconfirmation fails open once max_stale (30s) expires");
 }
+
+#[tokio::test]
+async fn unscheduled_pod_backlog_refuses_before_spending_redis_bucket_token()
+-> pplx_space_test_env::TestResult {
+    let Some((_node, url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
+        return Ok(());
+    };
+    // Isolate from the other tests that exercise the fixed activation bucket
+    // key on logical DBs 0 and 1 of the shared test Redis server.
+    let url = format!("{}/2", url.trim_end_matches('/'));
+    let bucket = pplx_space_sandbox_admission_store::ActivationBucket::from_url(&url)?;
+    bucket.clear().await?;
+    let pool = sqlx::PgPool::connect_lazy("postgres://unused").expect("lazy pool");
+    let labels = pplx_space_sandbox_pod::SandboxPodConfigValues::default()
+        .base_node_selector()
+        .into_labels();
+    let ready_node =
+        crate::controllers::substrate::kubernetes::test_fixtures::node_with_network_slots(
+            "ready-node",
+            labels,
+            Some(8),
+            None,
+            true,
+            false,
+        );
+    let pending: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "pending-sbx", "namespace": "space" },
+        "spec": { "containers": [] },
+        "status": { "phase": "Pending" },
+    }))
+    .expect("valid pod");
+    let substrate = crate::test_support::kubernetes::kubernetes(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
+            vec![pending],
+            vec![(*ready_node).clone()],
+            pool,
+        ),
+    );
+    let config = ClusterSandboxAdmissionConfig {
+        refill_rps: 0.001,
+        burst: 1.0,
+        max_unscheduled_pods: std::num::NonZeroU64::new(1),
+        ..crate::test_support::enabled_config()
+    };
+    let adm = pplx_space_sandbox_admission::cluster_admission::test_support::admission(
+        substrate,
+        config,
+        Some(bucket.clone()),
+    );
+
+    let error = adm
+        .admit_cold_create()
+        .await
+        .expect_err("backlog at ceiling must refuse before touching Redis");
+    assert_eq!(error.kind(), ActivationRejectionKind::UnscheduledPodBacklog);
+
+    // The single token in the bucket must still be available for a non-cold activation.
+    adm.admit_activation(ClusterActivationClass::Cold).await?;
+    // That activation spent it: with a working one-token bucket the next one is
+    // refused, so the bucket really reached the limiter.
+    let error = adm
+        .admit_activation(ClusterActivationClass::Cold)
+        .await
+        .expect_err("the follow-up activation spent the bucket's only token");
+    assert_eq!(error.kind(), ActivationRejectionKind::RateLimited);
+    Ok(())
+}

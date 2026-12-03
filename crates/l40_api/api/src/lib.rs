@@ -10,7 +10,7 @@
 pub(crate) mod api_surface;
 pub mod auth;
 pub mod client_classification;
-pub mod client_concurrency;
+pub use pplx_space_sandbox_admission::client_concurrency;
 pub mod client_live_cap;
 pub mod cluster_admission;
 pub mod command_stream;
@@ -25,8 +25,7 @@ mod fork_operation_store;
 pub mod fork_operations;
 mod ingress_activation;
 pub mod inline_operations;
-pub(crate) mod limiter_flags;
-pub(crate) mod limiter_liveness;
+pub(crate) use pplx_space_sandbox_admission::limiter_liveness;
 pub mod metrics;
 pub mod middleware;
 pub mod models;

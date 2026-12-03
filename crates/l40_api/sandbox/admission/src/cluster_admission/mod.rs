@@ -15,6 +15,7 @@
 
 use std::future::Future;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use pplx_space_env_vars::{env_flag_var, parse_positive_f64_env, valid_positive_f64};
@@ -24,19 +25,20 @@ use pplx_space_sandbox_metrics::admission::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::AdmissionSignals;
 use crate::client_live_cap::{ClientLiveCap, ClientLiveCapConfig, LiveCapRefusal};
-use crate::controllers::substrate::{
-    ActivationAdmission, ActivationAdmissionClass, ActivationAdmissionFuture,
-    ActivationAdmissionRejection, ActivationRejectionKind, LiveCapFuture, NetworkSlotHeadroom,
-    Substrate, UnscheduledPodBacklog, UnscheduledPodBacklogUnknown,
-};
 use pplx_space_accounts::ClientId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_substrate::retry_after::RETRY_AFTER_FLOOR;
 pub(crate) use pplx_space_substrate::retry_after::{capacity_retry_after, jittered_retry_after};
+use pplx_space_substrate::{
+    ActivationAdmission, ActivationAdmissionClass, ActivationAdmissionFuture,
+    ActivationAdmissionRejection, ActivationRejectionKind, LiveCapFuture, NetworkSlotHeadroom,
+    UnscheduledPodBacklog, UnscheduledPodBacklogUnknown,
+};
 
-#[cfg(test)]
-mod direct_inventory_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -59,7 +61,7 @@ const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
 
 #[derive(Clone)]
 pub struct ClusterSandboxAdmission {
-    substrate: Substrate,
+    substrate: Arc<dyn AdmissionSignals>,
     bucket: Option<ActivationBucket>,
     config: ClusterSandboxAdmissionConfig,
     feature_flags: FeatureFlagClient,
@@ -232,7 +234,7 @@ impl ClusterAdmissionError {
     }
 }
 
-impl From<ClusterAdmissionError> for crate::controllers::ControllerError {
+impl From<ClusterAdmissionError> for pplx_space_substrate::ControllerError {
     fn from(error: ClusterAdmissionError) -> Self {
         let ClusterAdmissionError {
             kind,
@@ -246,7 +248,7 @@ impl From<ClusterAdmissionError> for crate::controllers::ControllerError {
 impl ClusterSandboxAdmission {
     /// The cluster limiter and the live cap, both configured from the
     /// environment.
-    pub fn new(substrate: Substrate, feature_flags: FeatureFlagClient) -> Self {
+    pub fn new(substrate: impl AdmissionSignals + Clone, feature_flags: FeatureFlagClient) -> Self {
         let live_cap = ClientLiveCap::new(substrate.clone(), feature_flags.clone());
         Self::with_config(
             substrate,
@@ -269,7 +271,7 @@ impl ClusterSandboxAdmission {
     }
 
     pub fn with_config(
-        substrate: Substrate,
+        substrate: impl AdmissionSignals + Clone,
         config: ClusterSandboxAdmissionConfig,
         feature_flags: FeatureFlagClient,
     ) -> Self {
@@ -284,7 +286,7 @@ impl ClusterSandboxAdmission {
             feature_flags.clone(),
         );
         Self {
-            substrate,
+            substrate: Arc::new(substrate),
             bucket,
             config,
             feature_flags,
@@ -341,7 +343,7 @@ impl ClusterSandboxAdmission {
             interval_secs = crate::limiter_liveness::HEARTBEAT_INTERVAL.as_secs(),
             "cluster activation limiter liveness heartbeat starting"
         );
-        crate::limiter_liveness::run_heartbeat(
+        pplx_space_service_lifecycle::run_heartbeat(
             crate::limiter_liveness::HEARTBEAT_INTERVAL,
             shutdown_token,
             pplx_space_sandbox_metrics::admission::cluster_heartbeat,
@@ -391,7 +393,7 @@ impl ClusterSandboxAdmission {
         // already metered inside `prepare_activation_admission`, which admits
         // open without the bucket.
         if !prepare_activation_admission(
-            &self.substrate,
+            &*self.substrate,
             &self.config,
             self.admission_enabled(),
             class,
@@ -553,7 +555,7 @@ fn build_bucket(url: Option<&str>) -> Option<ActivationBucket> {
 /// their own switches, so they still apply with the limiter off or after a
 /// failed node-count probe; those fail open only the limiter's gates.
 async fn prepare_activation_admission(
-    substrate: &Substrate,
+    substrate: &dyn AdmissionSignals,
     config: &ClusterSandboxAdmissionConfig,
     enabled: bool,
     class: ClusterActivationClass,
@@ -603,7 +605,7 @@ async fn prepare_activation_admission(
 /// fail-open reason when the node-count probe failed, so the caller skips the
 /// bucket, and `None` when the guard passed.
 async fn limiter_gates(
-    substrate: &Substrate,
+    substrate: &dyn AdmissionSignals,
     config: &ClusterSandboxAdmissionConfig,
     class: ClusterActivationClass,
 ) -> Result<Option<AdmissionRejectReason>, ClusterAdmissionError> {
@@ -692,7 +694,7 @@ async fn limiter_gates(
 /// refusal spends no token. An unreadable headroom only books its reason: the decision counter is
 /// written once per activation, by whichever gate decides it.
 fn check_network_slot_headroom(
-    substrate: &Substrate,
+    substrate: &dyn AdmissionSignals,
     class: ClusterActivationClass,
 ) -> Result<(), ClusterAdmissionError> {
     let headroom = substrate.network_slot_headroom();
@@ -740,7 +742,7 @@ fn check_network_slot_headroom(
 ///   routine watch reconnect never rejects healthy traffic and a broken watch
 ///   after cluster recovery can't wedge cold creates permanently.
 fn check_unscheduled_pod_backlog(
-    substrate: &Substrate,
+    substrate: &dyn AdmissionSignals,
     class: ClusterActivationClass,
     max_unscheduled_pods: NonZeroU64,
     max_stale: Option<Duration>,

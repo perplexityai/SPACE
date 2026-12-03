@@ -10,49 +10,15 @@ use sqlx::PgPool;
 use testcontainers::ContainerAsync;
 use testcontainers_modules::redis::Redis;
 
+use super::test_support::{admission, admission_with_flags, enabled_config};
 use super::*;
-use crate::controllers::substrate::Substrate;
 use pplx_space_sandbox_admission_store::ActivationBucket;
 // Direct is only a placeholder capacity source for most of this module's tests:
 // they need zero or some eligible nodes. `capacity_probe_failure_fails_open`
 // needs a count that fails, which only Direct's can.
-use crate::test_support::{direct_substrate, enabled_config};
+use crate::direct_test_fixtures::direct_substrate;
 
 use pplx_space_test_env::TestResult;
-
-fn admission(
-    substrate: Substrate,
-    config: ClusterSandboxAdmissionConfig,
-    bucket: Option<ActivationBucket>,
-) -> ClusterSandboxAdmission {
-    // No provider installed, which under the env-master-first policy leaves the
-    // environment authoritative — so admission behavior here stays driven by
-    // config, as every test below but the policy one wants.
-    admission_with_flags(substrate, config, bucket, FeatureFlagClient::disabled())
-}
-
-fn admission_with_flags(
-    substrate: Substrate,
-    config: ClusterSandboxAdmissionConfig,
-    bucket: Option<ActivationBucket>,
-    feature_flags: FeatureFlagClient,
-) -> ClusterSandboxAdmission {
-    let config = sanitize_config(config);
-    substrate.set_unscheduled_pod_reconfirm_threshold(config.max_unscheduled_pods);
-    let live_cap = crate::client_live_cap::ClientLiveCap::with_config(
-        substrate.clone(),
-        crate::client_live_cap::ClientLiveCapConfig::default(),
-        feature_flags.clone(),
-    );
-    ClusterSandboxAdmission {
-        substrate,
-        bucket,
-        config,
-        feature_flags,
-        flag_attributes: crate::limiter_flags::attributes(None),
-        live_cap,
-    }
-}
 
 /// A bucket pointed at a real Redis, plus an optional container handle that
 /// must be kept alive for the bucket's lifetime.
@@ -152,7 +118,7 @@ fn sanitize_config_falls_back_to_absolute_cluster_defaults() {
         enabled: false,
         refill_rps: f64::NAN,
         burst: 0.0,
-        ..crate::test_support::enabled_config()
+        ..test_support::enabled_config()
     });
 
     assert!(!config.enabled);
@@ -166,7 +132,7 @@ fn sanitize_config_clamps_sub_one_burst_up_to_one() {
     // would permanently rate-limit the cluster; it must clamp up to 1.0.
     let config = sanitize_config(ClusterSandboxAdmissionConfig {
         burst: 0.25,
-        ..crate::test_support::enabled_config()
+        ..test_support::enabled_config()
     });
     assert!((config.burst - 1.0).abs() < f64::EPSILON);
 }
@@ -317,7 +283,7 @@ fn widest_jitter_offset_lands_on_the_gateway_retry_after() {
     );
     assert_eq!(
         retry_after_with_jitter(RETRY_AFTER_FLOOR, RETRY_AFTER_JITTER),
-        crate::controllers::substrate::GATEWAY_RETRY_AFTER
+        pplx_space_substrate::GATEWAY_RETRY_AFTER
     );
 }
 
@@ -490,10 +456,10 @@ fn every_hint_in_the_window_survives_header_rendering_unchanged() {
     // Each second the sampler can draw reaches the caller as that same second.
     // This is what the whole-second quantization buys, and it is a property of
     // this module's window rather than of the renderer — the renderer's own
-    // rounding is pinned beside it in `controllers::tests`.
+    // rounding is pinned in space-api's `controllers::tests`.
     for jitter_secs in 0..=RETRY_AFTER_JITTER.as_secs() {
         let hint = retry_after_with_jitter(RETRY_AFTER_FLOOR, Duration::from_secs(jitter_secs));
-        let rendered = crate::controllers::retry_after_header_value(hint)
+        let rendered = pplx_space_public_api_http::retry_after_header_value(hint)
             .expect("a whole-second hint renders as a header value");
         assert_eq!(
             rendered.to_str().expect("header value is ASCII"),
@@ -595,7 +561,7 @@ async fn exhausted_bucket_rate_limits_activation() -> TestResult {
     let config = ClusterSandboxAdmissionConfig {
         refill_rps: config_refill_rps,
         burst: 1.0,
-        ..crate::test_support::enabled_config()
+        ..test_support::enabled_config()
     };
     let admission = admission(direct_substrate(&db.pool), config, Some(bucket));
 
@@ -679,7 +645,7 @@ async fn with_config_builds_bucket_from_config_redis_url() -> TestResult {
         refill_rps: 0.001,
         burst: 1.0,
         redis_url: Some(url),
-        ..crate::test_support::enabled_config()
+        ..test_support::enabled_config()
     };
     let admission = ClusterSandboxAdmission::with_config(
         direct_substrate(&db.pool),
@@ -792,60 +758,4 @@ fn unscheduled_pod_backlog_config_parses_disable_sentinels_and_sanitizes_zero_du
         ..ClusterSandboxAdmissionConfig::default()
     });
     assert_eq!(sanitized.unscheduled_pod_max_stale, None);
-}
-
-#[cfg(feature = "kubernetes")]
-#[tokio::test]
-async fn unscheduled_pod_backlog_refuses_before_spending_redis_bucket_token() -> TestResult {
-    let Some((_node, url)) = try_redis_url().await? else {
-        return Ok(());
-    };
-    // Isolate from the other tests that exercise the fixed activation bucket
-    // key on logical DBs 0 and 1 of the shared test Redis server.
-    let url = format!("{}/2", url.trim_end_matches('/'));
-    let bucket = ActivationBucket::from_url(&url)?;
-    bucket.clear().await?;
-    let pool = PgPool::connect_lazy("postgres://unused").expect("lazy pool");
-    let labels = pplx_space_sandbox_pod::SandboxPodConfigValues::default()
-        .base_node_selector()
-        .into_labels();
-    let ready_node =
-        crate::controllers::substrate::kubernetes::test_fixtures::node_with_network_slots(
-            "ready-node",
-            labels,
-            Some(8),
-            None,
-            true,
-            false,
-        );
-    let pending: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
-        "metadata": { "name": "pending-sbx", "namespace": "space" },
-        "spec": { "containers": [] },
-        "status": { "phase": "Pending" },
-    }))
-    .expect("valid pod");
-    let substrate = crate::test_support::kubernetes::kubernetes(
-        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
-            vec![pending],
-            vec![(*ready_node).clone()],
-            pool,
-        ),
-    );
-    let config = ClusterSandboxAdmissionConfig {
-        refill_rps: 0.001,
-        burst: 1.0,
-        max_unscheduled_pods: std::num::NonZeroU64::new(1),
-        ..enabled_config()
-    };
-    let adm = admission(substrate, config, Some(bucket.clone()));
-
-    let error = adm
-        .admit_cold_create()
-        .await
-        .expect_err("backlog at ceiling must refuse before touching Redis");
-    assert_eq!(error.kind(), ActivationRejectionKind::UnscheduledPodBacklog);
-
-    // The single token in the bucket must still be available for a non-cold activation.
-    adm.admit_activation(ClusterActivationClass::Cold).await?;
-    Ok(())
 }

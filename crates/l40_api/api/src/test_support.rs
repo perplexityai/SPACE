@@ -1,6 +1,5 @@
 use sqlx::PgPool;
 
-use crate::cluster_admission::ClusterSandboxAdmissionConfig;
 use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
 
 // The sim worker's process credentials, which Direct's tests also use.
@@ -15,6 +14,8 @@ pub(crate) use pplx_space_node_api_sim::{
 #[cfg(feature = "kubernetes")]
 pub(crate) mod kubernetes;
 
+pub(crate) use pplx_space_sandbox_admission::cluster_admission::test_support::enabled_config;
+
 #[cfg(feature = "kubernetes")]
 pub(crate) use pplx_space_runtime_environment_policy_store::test_support::set_default_environment;
 pub(crate) use pplx_space_template_release_store::test_support::insert_release;
@@ -22,21 +23,6 @@ pub(crate) use pplx_space_template_release_store::test_support::insert_release;
 /// A Direct substrate over the test database; it needs no apiserver.
 pub(crate) fn direct_substrate(pool: &PgPool) -> Substrate {
     Substrate::from_direct(DirectSubstrate::new(pool.clone()))
-}
-
-/// An enabled cluster-admission config with no Redis URL, so the admission
-/// it configures has no token bucket.
-pub(crate) fn enabled_config() -> ClusterSandboxAdmissionConfig {
-    ClusterSandboxAdmissionConfig {
-        enabled: true,
-        refill_rps: 6.0,
-        burst: 60.0,
-        redis_url: None,
-        slot_check_enabled: false,
-        max_unscheduled_pods: None,
-        unscheduled_pod_max_stale: ClusterSandboxAdmissionConfig::default()
-            .unscheduled_pod_max_stale,
-    }
 }
 
 /// Create organization `id`, with no parent, theme or logo.

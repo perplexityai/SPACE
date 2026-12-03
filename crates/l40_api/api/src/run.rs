@@ -268,7 +268,7 @@ pub async fn run_with(
         // written only at startup is exported in one window and then absent,
         // so a monitor on it would see no data instead of the count.
         let listed_accounts = password_session_emails.len();
-        task_tracker.spawn(crate::limiter_liveness::run_heartbeat(
+        task_tracker.spawn(pplx_space_service_lifecycle::run_heartbeat(
             crate::limiter_liveness::HEARTBEAT_INTERVAL,
             shutdown_token.child_token(),
             move || {
