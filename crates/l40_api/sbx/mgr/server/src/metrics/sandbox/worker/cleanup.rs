@@ -23,24 +23,10 @@ pub fn cleanup_retry() {
     counter("sandbox.worker.cleanup.retries", 1, &[]);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActivationCleanupOutcome {
-    Requested,
-    Superseded,
-}
-
-impl ActivationCleanupOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Requested => "requested",
-            Self::Superseded => "superseded",
-        }
-    }
-}
-
-impl fmt::Display for ActivationCleanupOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    ActivationCleanupOutcome {
+        Requested => "requested",
+        Superseded => "superseded",
     }
 }
 

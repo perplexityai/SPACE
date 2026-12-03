@@ -3,34 +3,15 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteVerificationBundleReloadResult {
-    Updated,
-    Unchanged,
-    Absent,
-    Missing,
-    Invalid,
-    Stale,
-    Conflict,
-}
-
-impl RouteVerificationBundleReloadResult {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Updated => "updated",
-            Self::Unchanged => "unchanged",
-            Self::Absent => "absent",
-            Self::Missing => "missing",
-            Self::Invalid => "invalid",
-            Self::Stale => "stale",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-
-impl fmt::Display for RouteVerificationBundleReloadResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    RouteVerificationBundleReloadResult {
+        Updated => "updated",
+        Unchanged => "unchanged",
+        Absent => "absent",
+        Missing => "missing",
+        Invalid => "invalid",
+        Stale => "stale",
+        Conflict => "conflict",
     }
 }
 
@@ -89,52 +70,21 @@ pub fn net_gateway_route_verification(value: usize, status: NetGatewayRouteVerif
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetGatewayRouteSecurityPushOperation {
-    Identity,
-    VerificationKeys,
-}
-
-impl NetGatewayRouteSecurityPushOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::VerificationKeys => "verification_keys",
-        }
+metric_vocabulary! {
+    NetGatewayRouteSecurityPushOperation {
+        Identity => "identity",
+        VerificationKeys => "verification_keys",
     }
 }
 
-impl fmt::Display for NetGatewayRouteSecurityPushOperation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetGatewayRouteSecurityPushOutcome {
-    Applied,
-    /// There is no local route identity to push at all.
-    Absent,
-    Diverged,
-    Unsupported,
-    Failed,
-}
-
-impl NetGatewayRouteSecurityPushOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Applied => "applied",
-            Self::Absent => "absent",
-            Self::Diverged => "diverged",
-            Self::Unsupported => "unsupported",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for NetGatewayRouteSecurityPushOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    NetGatewayRouteSecurityPushOutcome {
+        Applied => "applied",
+        /// There is no local route identity to push at all.
+        Absent => "absent",
+        Diverged => "diverged",
+        Unsupported => "unsupported",
+        Failed => "failed",
     }
 }
 
