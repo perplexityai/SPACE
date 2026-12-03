@@ -8,6 +8,7 @@ import space_smoke as smoke
 from space_smoke.drain_v2 import STATUS_FENCE_FIELD, TICK_SECONDS
 from space_smoke.drain_v2_stale_state import TERMINATE_HELD_PREFIX
 from space_smoke.runtime import InconclusiveSmoke
+from space_smoke.stale_state_seed import STALE_EXECUTION_AGE_SECONDS
 
 PATH = "/tmp/space-smoke-v2-stale-pins.txt"
 # The random memory each resident holds before its suspend, its digest read
@@ -50,9 +51,12 @@ _TERMINAL = ("succeeded", "failed", "canceled", "expired")
 #   a resident suspended until durable and deleted on the node only, then,
 #   through the stale seed, `active_node_id` set back to the worker beside
 #   the pin the suspend left, and an active `sandbox_k8s_executions` row put
-#   back naming the worker (those two fields are seed-tier); checked before
+#   back naming the worker: a stale active execution last updated past the
+#   restore-ownership window, as one left by a dead process, with no
+#   activation attempt open (those fields are seed-tier; its age is
+#   `STALE_EXECUTION_AGE_SECONDS`, twelve of the 300 s windows); checked before
 #   the drain as `suspended`, both pointers on the worker, that execution
-#   active, no pod running, no open operation, the marker naming a ready
+#   active, both its clocks as seeded, no pod running, no open operation, the marker naming a ready
 #   full snapshot with a live location (the newest ready full remote
 #   capture, which the restore selectors read), and, once the node
 #   reported, absent from the stored report itself;
@@ -138,10 +142,13 @@ def v2_drain_terminates_past_stale_pins(test: smoke.CommandSandboxFixture) -> No
     def seeded_execution(record: dict[str, Any]) -> dict[str, Any] | None:
         return next((e for e in record["executions"] if e["id"] == execution_id), None)
 
-    def expect_active_shape(*, released_ok: bool = False) -> dict[str, Any]:
+    def expect_active_shape(*, released_ok: bool = False, clocks: bool = False) -> dict[str, Any]:
         """The active record as the seed left it; with `released_ok`, a
         release of it (both pointers and the clock NULL, the execution
-        inactive) is the shape too, recorded as such."""
+        inactive) is the shape too, recorded as such. With `clocks`, the
+        put-back execution must also read back as seeded: last updated at
+        least `STALE_EXECUTION_AGE_SECONDS` ago, with no activation attempt
+        open."""
 
         record = active_record()
         row, execution = record["row"], seeded_execution(record)
@@ -158,6 +165,11 @@ def v2_drain_terminates_past_stale_pins(test: smoke.CommandSandboxFixture) -> No
                 ("the put-back execution isn't active on the worker",
                  not released and (execution is None or not execution["active"]
                                    or execution["k8s_node_name"] != drain.node_name)),
+                ("the put-back execution wasn't last updated past the restore-ownership window",
+                 clocks and (execution is None
+                             or float(execution["updated_age_seconds"]) < STALE_EXECUTION_AGE_SECONDS)),
+                ("the put-back execution has an activation attempt open",
+                 clocks and (execution is None or bool(execution["activation_attempt_open"]))),
                 ("a pod is running", any(pod["phase"] == "Running" for pod in record["pods"])),
                 ("an operation owns the sandbox", bool(record["open_operations"])),
                 ("the marker names no ready full snapshot with a live location",
@@ -253,7 +265,7 @@ def v2_drain_terminates_past_stale_pins(test: smoke.CommandSandboxFixture) -> No
             test.verify(pointed and execution_id is not None,
                         "the stale seed didn't put back the active record's pointer and execution",
                         pointed=pointed, execution_id=execution_id)
-            expect_active_shape()
+            expect_active_shape(clocks=True)
             captures = {
                 sandbox_id: sorted(uri for src in seed.snapshot_sources(sandbox_id) if src["state"] == "ready"
                                    for uri in src["live_uris"])

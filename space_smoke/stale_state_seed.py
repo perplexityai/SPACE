@@ -22,7 +22,8 @@ it writes, and nothing else:
   cleared.
 - Postgres: for one real suspended sandbox its pin already names, the node
   set back as its `active_node_id`, and an active execution put back after
-  pod tracking retired its last one.
+  pod tracking retired its last one, last updated past the restore-ownership
+  window and with no activation attempt open.
 
 It reads a worker's sandbox-manager SQLite database, and never writes it.
 
@@ -46,6 +47,14 @@ SEED_GROUP_KEY = "space-smoke-stale-group"
 SEED_POD_PREFIX = "space-smoke-stale-"
 # Rows written per statement, so that one statement holds no lock for long.
 CLONE_BATCH = 10_000
+# How long an active execution counts as a restore that may still be in
+# flight after its last update: the control plane's restore-ownership window
+# (`RESTORE_EXECUTION_OWNERSHIP_TTL`, 300 s, in crates/l20_domain/rpc/contracts).
+RESTORE_EXECUTION_OWNERSHIP_TTL_SECONDS = 300
+# How long ago a put-back active execution was last updated: twelve
+# ownership windows, well past the window and the drain's own runtime, as an
+# execution a dead process left behind.
+STALE_EXECUTION_AGE_SECONDS = 12 * RESTORE_EXECUTION_OWNERSHIP_TTL_SECONDS
 # sandbox-manager's database on a Kind worker, as the node container sees it.
 NODE_DB_PATH = "/space/run/sandbox-manager/sbx-manager.db"
 _TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
@@ -178,7 +187,9 @@ SELECT metadata->>'{group_key}',
 
 # Put an active execution back on a real sandbox whose last execution pod
 # tracking retired: a clone of that execution, active, under the next
-# generation and a pod name no pod has.
+# generation and a pod name no pod has, last updated `{stale_age}` seconds
+# ago and with no activation attempt. No trigger rewrites `updated_at` on
+# this table, and the insert sets it, so its column default doesn't apply.
 _REACTIVATE_EXECUTION_SQL = """\
 INSERT INTO sandbox_k8s_executions
 SELECT (jsonb_populate_record(NULL::sandbox_k8s_executions, to_jsonb(e) || jsonb_build_object(
@@ -186,7 +197,8 @@ SELECT (jsonb_populate_record(NULL::sandbox_k8s_executions, to_jsonb(e) || jsonb
          'pod_name', '{pod_prefix}' || e.sandbox_id || '-' || (e.generation + 1),
          'pod_uid', NULL, 'pod_ip', NULL, 'active', TRUE, 'state', '{state}',
          'terminated_at', NULL, 'activation_attempt_id', NULL,
-         'activation_attempt_expires_at', NULL, 'activation_attempt_target_state', NULL
+         'activation_attempt_expires_at', NULL, 'activation_attempt_target_state', NULL,
+         'updated_at', to_jsonb(NOW() - make_interval(secs => {stale_age}))
        ))).*
   FROM (SELECT * FROM sandbox_k8s_executions WHERE sandbox_id = '{sandbox_id}'
          ORDER BY generation DESC LIMIT 1) e
@@ -214,11 +226,14 @@ UPDATE sandboxes SET active_node_id = '{node}'
 RETURNING id;
 """
 
-# One sandbox's Kubernetes executions, oldest first.
+# One sandbox's Kubernetes executions, oldest first, with how long ago each
+# was last updated and whether an activation attempt of it is still open.
 _EXECUTIONS_SQL = """\
 SELECT row_to_json(e)::text FROM (
   SELECT id::text, generation, state, active, k8s_node_name, pod_name,
-         terminated_at::text AS terminated_at
+         terminated_at::text AS terminated_at,
+         EXTRACT(EPOCH FROM NOW() - updated_at)::float8 AS updated_age_seconds,
+         COALESCE(activation_attempt_expires_at > NOW(), FALSE) AS activation_attempt_open
     FROM sandbox_k8s_executions WHERE sandbox_id = '{sandbox_id}' ORDER BY generation
 ) e;
 """
@@ -436,13 +451,15 @@ class StaleStateSeed:
 
     def reactivate_execution(self, sandbox_id: str, *, state: str = "running") -> str | None:
         """Put an active execution back on a real sandbox whose last one pod
-        tracking retired; the id of the one it wrote, if it wrote one."""
+        tracking retired, last updated `STALE_EXECUTION_AGE_SECONDS` ago with
+        no activation attempt; the id of the one it wrote, if it wrote one."""
 
         if state not in ("running", "created"):
             raise ValueError(f"refusing execution state {state!r}")
         out = self._psql(
             _REACTIVATE_EXECUTION_SQL.format(
-                sandbox_id=_uuid(sandbox_id), pod_prefix=SEED_POD_PREFIX, state=state
+                sandbox_id=_uuid(sandbox_id), pod_prefix=SEED_POD_PREFIX, state=state,
+                stale_age=int(STALE_EXECUTION_AGE_SECONDS),
             ),
             "re-activate a real sandbox's execution",
         )
@@ -487,7 +504,9 @@ class StaleStateSeed:
 
     def executions(self, sandbox_id: str) -> list[dict[str, Any]]:
         """The sandbox's Kubernetes executions, oldest first: id, generation,
-        state, whether active, node, pod name and when it ended."""
+        state, whether active, node, pod name, when it ended, how many
+        seconds ago it was last updated, and whether an activation attempt
+        of it is open."""
 
         out = self._psql(_EXECUTIONS_SQL.format(sandbox_id=_uuid(sandbox_id)), "read a sandbox's executions")
         return [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
