@@ -283,6 +283,7 @@ members = [
     "crates/l20_domain/credential/injection",
     "crates/l40_api/credential/provider/client",
     "crates/l20_domain/credential/provider/proto",
+    "crates/l40_api/credential/references",
     "crates/l50_app/volmgr/svc",
     "crates/l40_api/volmgr/client",
     "crates/l40_api/volmgr/server",
@@ -543,6 +544,7 @@ pplx-space-byok-store = { path = "crates/l30_storage/byok/store" }
 pplx-space-storage-vend-store = { path = "crates/l30_storage/storage/vend/store" }
 pplx-space-credential-provider-client = { path = "crates/l40_api/credential/provider/client" }
 pplx-space-credential-provider-proto = { path = "crates/l20_domain/credential/provider/proto" }
+pplx-space-credential-references = { path = "crates/l40_api/credential/references" }
 pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
 pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }

@@ -9,7 +9,7 @@ use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::credential_references as wire;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReferenceError {
+pub enum ReferenceError {
     #[error("credential reference not found")]
     NotFound,
     #[error("request_id was already used with a different request")]
@@ -20,7 +20,7 @@ pub(crate) enum ReferenceError {
     Database(#[from] DbError),
 }
 
-pub(crate) fn definition(
+pub fn definition(
     request: &wire::RegisterCredentialReferenceRequest,
 ) -> Result<ValidatedCredentialReference, ReferenceError> {
     match request {
@@ -30,7 +30,7 @@ pub(crate) fn definition(
     }
 }
 
-pub(crate) async fn register(
+pub async fn register(
     db: &Db,
     organization: OrgId,
     request_id: &IdempotencyKey,
@@ -66,7 +66,7 @@ pub(crate) async fn register(
     Ok(reply.response)
 }
 
-pub(crate) async fn retire(
+pub async fn retire(
     db: &Db,
     organization: OrgId,
     id: CredentialReferenceId,

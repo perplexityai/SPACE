@@ -15,7 +15,7 @@ pub mod client_live_cap;
 pub mod cluster_admission;
 pub mod command_stream;
 pub mod controllers;
-mod credential_injection;
+use pplx_space_credential_references as credential_injection;
 pub mod e2b;
 pub mod egress_profiles;
 pub mod external_console;
