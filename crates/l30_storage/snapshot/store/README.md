@@ -1,8 +1,9 @@
 # Snapshot catalog store
 
 `pplx-space-snapshot-store` is the owning PostgreSQL storage layer for the
-durable snapshot catalog. It is not an object-storage backend and does not
-read or delete snapshot bytes.
+durable snapshot catalog. It is not an object-storage backend. Its catalog
+operations don't read or delete snapshot bytes; the `objects` module below is
+the one exception, and it never deletes.
 
 ## Owned aggregate
 
@@ -97,7 +98,7 @@ location, and leaves any row already registered under that id as it is. Delete
 removes the storage locations before the
 snapshot inside the caller's existing authorization-and-lock transaction. The
 store does not decide whether deletion or retry is safe and does not touch
-storage-backend bytes.
+storage-backend bytes through these catalog operations.
 
 The `lost` module holds what the lost-sandbox give-ups run in their flip's
 transaction: the `FOR UPDATE` locks they take on `creating` full uploads
@@ -132,9 +133,21 @@ debug views), `public` (the snapshots the public API advertises),
 (uploads still in flight, and their guarded transitions: a node's finalize and
 heartbeat, and the stuck-upload reaper's give-up).
 
-Others are named for the path that issues them. `orphan_locations` pages
-orphan storage locations and deletes one that is still an orphan, for the
-storage sweeper.
+The `orphan_locations` module owns orphan storage locations, which the
+snapshot-storage sweeper reaps. The sweeper pages them and deletes one that
+is still an orphan; nothing here deletes bytes. `orphan_unowned_location`
+takes any executor and registers a prefix no snapshot row owns as an orphan.
+Given a pool, as the memory drop's lost commit does, the registration commits
+on its own, and no later rollback undoes it. `orphan_pending` tells a writer
+that derives a prefix from a stable identity whether the sweeper may still
+delete what it writes there.
+
+The `objects` module is the one place this crate touches storage-backend
+bytes: it reads, copies and writes single files under a snapshot prefix in
+S3 for callers that project one artifact into another. It decides nothing
+about which rows those files belong to.
+
+Others are named for the path that issues them.
 `quarantine_recovery` holds the recovery plan's two snapshot lookups and the
 `FOR SHARE` locks publication recovery takes on the snapshot and its location.
 `retention` holds retention's discovery read, the locks and re-checks its

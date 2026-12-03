@@ -94,6 +94,10 @@ pub struct AppState {
     /// call `GET /nodes/{node_id}/drain-v2-preview` and `:drain`'s up-front
     /// stopped-sandbox check make.
     pub v2_drain_probe: std::sync::Arc<dyn admin::nodes::V2DrainProbe>,
+    /// Whether `POST /admin/api/v1/sandboxes/{id}:drop-memory` accepts a
+    /// drop. Read from the same switch the cluster controller's executor
+    /// reads; see [`crate::controllers::sandbox::memory_drop`].
+    pub memory_drop_enabled: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +325,10 @@ impl AppState {
             drain_v2_enabled,
             drain_v2_max_evacuating,
             v2_drain_probe: std::sync::Arc::new(admin::nodes::NodeApiV2DrainProbe),
+            memory_drop_enabled: pplx_space_env_vars::env_flag_var(
+                crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
+                false,
+            ),
         })
     }
 

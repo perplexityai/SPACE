@@ -500,7 +500,8 @@ enum RolledBack {
     FenceOvertakenByAnotherClaim,
     /// The owner still renews the fence it holds.
     FenceStillRenewed,
-    /// A writer that keeps the row `suspended` holds a live restore lease.
+    /// A writer that keeps the row `suspended` holds a live restore lease:
+    /// a memory drop's seal.
     SealedByALiveLease,
     /// A drain marked the row for evacuation.
     MarkedForEvacuation,
@@ -587,10 +588,18 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
         let result = store.begin_restore_lifecycle(sandbox_id, false).await;
 
         // Assert: a suspended row the execution-age guard holds reports
-        // `Conflict`; one under a live lease reports it in flight.
+        // `Conflict`; one a memory drop holds sealed reports the drop in
+        // progress, which is retryable.
         match (shape, result) {
-            (RolledBack::SealedByALiveLease, result) => {
-                assert_in_flight(result, &format!("{shape:?}"));
+            (
+                RolledBack::SealedByALiveLease,
+                Err(SubstrateError::Timeout {
+                    message,
+                    phase: None,
+                }),
+            ) if message == super::super::restore_lease::memory_drop_in_progress().to_string() => {}
+            (RolledBack::SealedByALiveLease, other) => {
+                panic!("{shape:?}: expected the memory drop in progress, got {other:?}")
             }
             (_, Err(SubstrateError::Conflict { .. })) => {}
             (_, other) => panic!("{shape:?}: expected the guards' Conflict, got {other:?}"),

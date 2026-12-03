@@ -2876,7 +2876,9 @@ mod shutdown_cancel;
 
 mod postgres_backed {
 
-    use super::super::lifecycle_writer_tests::{insert_created, place_on, seal_suspended};
+    use super::super::lifecycle_writer_tests::{
+        insert_created, lease_evacuation_restoring, place_on,
+    };
     use super::super::store::failed_active_execution_scope;
     use super::*;
     use crate::lifecycle_writer_test_support::relabel;
@@ -3167,9 +3169,10 @@ mod postgres_backed {
     /// A Direct row (a test construct: node drain runs only on Kubernetes, and
     /// the drain verbs don't check the substrate) whose evacuation suspended it off its node and whose
     /// evacuation restore then claimed it: `restoring`, marked `started`,
-    /// unplaced. With `sealed`, a memory drop sealed the `suspended` row with a
-    /// restore lease, which the claim keeps; otherwise the row holds none. Its
-    /// clocks are as the claim left them.
+    /// unplaced. With `sealed`, the row holds the restore lease a previous
+    /// release's claim kept from a memory drop's seal on the `suspended` row
+    /// (`lease_evacuation_restoring`); otherwise it holds none. Its clocks are
+    /// as the claim left them.
     async fn insert_evacuation_restoring(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -3180,12 +3183,12 @@ mod postgres_backed {
         if !unplace_after_pod_teardown(&mut *pool.acquire().await?, sandbox_id).await? {
             return Err("the unplace matched no row".into());
         }
-        if sealed {
-            seal_suspended(pool, sandbox_id, Uuid::now_v7()).await?;
-        }
         claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
             .await?
             .ok_or("the evacuation restore claim was refused")?;
+        if sealed {
+            lease_evacuation_restoring(pool, sandbox_id, Uuid::now_v7()).await?;
+        }
         Ok(())
     }
 
