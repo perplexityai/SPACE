@@ -133,9 +133,10 @@ change the phase doesn't allow is refused with 409. A stale generation is
 refused with 412 and the rollout's phase and generation. A resume goes back to
 canary unless more than one item has been issued, so a rollout paused right
 after its promotion needs promoting again, and `resume` says so. `abort` ends a
-rollout for good. Nodes still assigned what it issued are reassigned the
-adopted default; with none adopted yet, they keep the candidate until a later
-push. Only a rollback proves the fleet enforces a former default.
+rollout for good. Depending on the server version and whether a default is
+adopted, nodes may still be assigned its revision:
+`rollout items <rollout> --json` shows each node's `current_assignment`. Only
+a rollback proves the fleet enforces a former default.
 
 `rollback` rolls a former default, a revision a completed rollout adopted, out
 again as an ordinary rollout: a canary, promotion and rolling, and completion
