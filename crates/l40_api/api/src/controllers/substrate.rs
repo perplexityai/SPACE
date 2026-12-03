@@ -467,8 +467,10 @@ impl Substrate {
 
     /// How many sandboxes with a live runtime the client ids `ids` select
     /// hold, other than `activating` and the sandboxes in `already_pending`.
-    /// A synchronous cache read: Kubernetes counts from the sandbox-pod
-    /// reflector, and Direct, with no in-memory inventory, answers
+    /// A synchronous cache read, as
+    /// [`AdmissionSignals::live_sandboxes_for_client`](pplx_space_sandbox_admission::AdmissionSignals::live_sandboxes_for_client)
+    /// requires: Kubernetes counts from the sandbox-pod reflector, and Direct,
+    /// with no in-memory inventory, answers
     /// [`LiveSandboxCountUnknown::Unsupported`], so the live cap admits.
     /// Without the `kubernetes` feature only Direct is built, so the
     /// parameters go unread.
@@ -504,10 +506,10 @@ impl Substrate {
     /// placement-ineligible nodes such as Kubernetes nodes outside the sandbox
     /// pod selector or blocked by scheduling taints.
     ///
-    /// Returns `None` when capacity can't be determined confidently — e.g. the
-    /// Kubernetes node reflector cache hasn't completed its initial LIST — so
-    /// the caller can fail open rather than treating an unknown as an empty
-    /// cluster. `Some(0)` is a confident "no start-capable nodes".
+    /// Returns `None` when capacity can't be determined confidently, e.g. the
+    /// Kubernetes node reflector cache hasn't completed its initial LIST.
+    /// [`AdmissionSignals::eligible_start_node_count`](pplx_space_sandbox_admission::AdmissionSignals::eligible_start_node_count)
+    /// states what admission does with `None` and `Some(0)`.
     pub async fn eligible_start_node_count(&self) -> Result<Option<u64>, SubstrateError> {
         match &self.inner {
             Inner::Direct(substrate) => Ok(Some(substrate.eligible_start_node_count().await?)),
@@ -517,7 +519,9 @@ impl Substrate {
     }
 
     /// Whether any node [`Self::eligible_start_node_count`] counts has a free
-    /// network slot. A cache read: it makes no apiserver or database call.
+    /// network slot. A cache read, as
+    /// [`AdmissionSignals::network_slot_headroom`](pplx_space_sandbox_admission::AdmissionSignals::network_slot_headroom)
+    /// requires.
     pub fn network_slot_headroom(&self) -> NetworkSlotHeadroom {
         match &self.inner {
             Inner::Direct(_) => {
@@ -531,7 +535,9 @@ impl Substrate {
     /// Unscheduled sandbox pods (`spec.nodeName` unset, neither deleting nor
     /// terminal, and not already marked `PodScheduled=False,
     /// reason=Unschedulable`) waiting on `kube-scheduler` in the sandbox
-    /// namespace. A cache read: it makes no apiserver or database call.
+    /// namespace. A cache read, as
+    /// [`AdmissionSignals::unscheduled_pod_backlog`](pplx_space_sandbox_admission::AdmissionSignals::unscheduled_pod_backlog)
+    /// requires.
     pub fn unscheduled_pod_backlog(&self) -> UnscheduledPodBacklog {
         match &self.inner {
             Inner::Direct(_) => {
@@ -544,7 +550,9 @@ impl Substrate {
 
     /// Configure the unscheduled-pod ceiling at or above which silent-watch
     /// background reconfirmation runs on the Kubernetes pod reflector (`None`
-    /// disables background reconfirmation).
+    /// disables background reconfirmation). The admission engines call it
+    /// through
+    /// [`AdmissionSignals::set_unscheduled_pod_reconfirm_threshold`](pplx_space_sandbox_admission::AdmissionSignals::set_unscheduled_pod_reconfirm_threshold).
     pub(crate) fn set_unscheduled_pod_reconfirm_threshold(
         &self,
         threshold: Option<std::num::NonZeroU64>,

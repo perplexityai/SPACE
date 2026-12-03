@@ -2,6 +2,11 @@
 //! as space-api's `Substrate` does on Direct: its own attribution, live count
 //! and eligible-node count, no slot headroom or unscheduled-pod backlog, and
 //! no reflector to reconfirm.
+//!
+//! api's tests pin `Substrate`'s real Direct arm:
+//! `cold_cache_direct_substrate_and_non_cold_activations_admit`,
+//! `direct_admits_as_unknown` and `direct_inventory_tests`. A change to that
+//! arm updates this fixture too.
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;

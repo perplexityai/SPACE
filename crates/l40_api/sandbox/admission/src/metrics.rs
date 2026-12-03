@@ -1,5 +1,7 @@
 //! The metric families the per-client limiters emit. Their names keep the
-//! `sandbox.api.` prefix of the space-api process that emits them.
+//! `sandbox.api.` prefix they had in space-api; `client_live_cap` is also
+//! emitted by the cluster controller, whose public-operation dispatcher builds
+//! its own live cap.
 
 use pplx_space_substrate::metrics::sandbox::api::ClientIdTag;
 

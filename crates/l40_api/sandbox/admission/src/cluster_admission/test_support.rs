@@ -37,7 +37,7 @@ pub fn admission(
 }
 
 /// [`admission`] with `feature_flags`.
-pub fn admission_with_flags(
+pub(crate) fn admission_with_flags(
     substrate: impl AdmissionSignals + Clone,
     config: ClusterSandboxAdmissionConfig,
     bucket: Option<ActivationBucket>,

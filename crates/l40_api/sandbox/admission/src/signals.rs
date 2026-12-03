@@ -9,14 +9,16 @@ use pplx_space_substrate::{
 };
 
 /// What the cluster limiter and the live cap read from the running
-/// substrate. space-api's `Substrate` implements it by calling its own
-/// methods of the same names, which document each answer.
+/// substrate, and the one reflector setting the cluster limiter applies when
+/// it is built. space-api's `Substrate` implements it by calling its own
+/// methods of the same names.
 pub trait AdmissionSignals: Send + Sync + 'static {
     /// Whether this substrate records activating clients.
     fn activation_client_attribution(&self) -> ActivationClientAttribution;
 
     /// How many of `ids`' sandboxes have a live runtime, not counting
-    /// `activating` or any of `already_pending`.
+    /// `activating` or any of `already_pending`. A cache read at most: it
+    /// makes no apiserver or database call.
     fn live_sandboxes_for_client(
         &self,
         ids: &CountedIds,
@@ -24,14 +26,18 @@ pub trait AdmissionSignals: Send + Sync + 'static {
         already_pending: &HashSet<SandboxId>,
     ) -> LiveSandboxCount;
 
-    /// The worker nodes that can accept a new sandbox start, or `None` when
-    /// that can't be told.
+    /// The worker nodes that can accept a new sandbox start. `Ok(None)` when
+    /// the count can't be known, so admission's empty-cluster guard fails
+    /// open; `Ok(Some(0))` only when no node can take a start, which
+    /// admission refuses as `empty_cluster`.
     fn eligible_start_node_count(&self) -> BoxFuture<'_, Result<Option<u64>, SubstrateError>>;
 
-    /// Whether any start-eligible node has a free network slot.
+    /// Whether any start-eligible node has a free network slot. A cache read
+    /// at most: it makes no apiserver or database call.
     fn network_slot_headroom(&self) -> NetworkSlotHeadroom;
 
-    /// The unscheduled sandbox pods waiting on the scheduler.
+    /// The unscheduled sandbox pods waiting on the scheduler. A cache read at
+    /// most: it makes no apiserver or database call.
     fn unscheduled_pod_backlog(&self) -> UnscheduledPodBacklog;
 
     /// The unscheduled-pod ceiling at or above which the pod reflector

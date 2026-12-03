@@ -11,12 +11,15 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The environment overrides of `pplx_space_test_hooks::test_hook`, which the
-# cluster limiter's burst and refill reads take.
+# The environment override of `pplx_space_test_hooks::test_hook_var` that the
+# cluster limiter's burst read (`SPACE_CLUSTER_ACTIVATION_ADMISSION_BURST`)
+# takes. The refill rate is a plain environment read in every build.
 test-hooks = ["pplx-space-test-hooks/test-hooks"]
-# Test constructors and fixtures for other crates' tests: the limiters with
-# their state under a prefix of their own, and the configs and flag backends
-# their tests share. Enable it only from [dev-dependencies].
+# The test constructors other crates' tests use: cluster admissions over a
+# given bucket (`cluster_admission::test_support`), Redis-backed concurrency
+# limiters (`client_concurrency::test_support`), and live caps whose pending
+# set sits under a prefix of their own (`ClientLiveCap::{for_tests,
+# isolated}`). No flag backends. Enable it only from `[dev-dependencies]`.
 test-support = ["pplx-space-sandbox-admission-store/test-support"]
 
 [dependencies]
