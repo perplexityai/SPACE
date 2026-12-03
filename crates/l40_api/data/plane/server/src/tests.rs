@@ -3778,6 +3778,55 @@ fn unauthenticated_limiter_caps_per_source_ip() {
 }
 
 #[test]
+fn unauthenticated_limiter_holds_cap_while_guards_churn() {
+    const CAP: usize = 2;
+    const THREADS: usize = 12;
+    const ITERATIONS: usize = 20_000;
+
+    let limiter = Arc::new(UnauthenticatedUpgradeLimiter::new(CAP));
+    let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
+    // Guards the limiter has granted and the test still holds. It rises after
+    // a grant and falls before the drop, so it never overstates them.
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_live = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+    let threads = (0..THREADS)
+        .map(|_| {
+            let limiter = Arc::clone(&limiter);
+            let live = Arc::clone(&live);
+            let max_live = Arc::clone(&max_live);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..ITERATIONS {
+                    let Ok(guard) = limiter.try_register(ip) else {
+                        continue;
+                    };
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(now, Ordering::SeqCst);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let max_live = max_live.load(Ordering::SeqCst);
+    assert!(
+        max_live <= CAP,
+        "{max_live} guards were live at once under a cap of {CAP}"
+    );
+    let live = live.load(Ordering::SeqCst);
+    assert_eq!(live, 0);
+    if let Some(counter) = limiter.counts.get(&ip) {
+        assert_eq!(counter.load(Ordering::SeqCst), live);
+    }
+}
+
+#[test]
 fn terminal_session_defaults_to_shell_command() {
     let session = AttachedSession {
         cache_epoch: 1,
