@@ -218,25 +218,32 @@ async fn kubernetes_row_for_finalize_inserts_each_shape() -> TestResult {
 async fn node_hold_cells_insert_each_cell_on_its_node_columns() -> TestResult {
     let db = pg_test_db().await?;
     let node = NodeId::new();
-    let cells: Vec<_> = [
+    // Every node-column and marker shape crossed with every stored lifecycle
+    // value, so each value reaches the fixture.
+    let shapes = [
         (true, false, None),
         (false, true, Some("started")),
         (true, true, Some("stopped")),
         (false, false, None),
-    ]
-    .into_iter()
-    .zip(matrix_values())
-    .map(
-        |((active, target, marker), lifecycle)| matrix::NodeHoldCell {
-            id: SandboxId::new(),
-            node,
-            lifecycle,
-            active,
-            target,
-            marker,
-        },
-    )
-    .collect();
+    ];
+    let cells: Vec<_> = shapes
+        .into_iter()
+        .flat_map(|shape| {
+            matrix_values()
+                .into_iter()
+                .map(move |lifecycle| (shape, lifecycle))
+        })
+        .map(
+            |((active, target, marker), lifecycle)| matrix::NodeHoldCell {
+                id: SandboxId::new(),
+                node,
+                lifecycle,
+                active,
+                target,
+                marker,
+            },
+        )
+        .collect();
 
     matrix::node_hold_cells(&db.pool, &cells, SubstrateKind::Kubernetes).await?;
     assert_eq!(
