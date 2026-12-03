@@ -2260,6 +2260,10 @@ impl Drop for NativeSessionAttachPermit {
     }
 }
 
+/// Caps the WebSocket upgrades from one source IP that have not yet
+/// authenticated. Every live guard's counter is the one in `counts` for its
+/// IP, and that counter equals the number of live guards for the IP. Once
+/// every guard for an IP has finished dropping, the IP has no entry.
 pub(super) struct UnauthenticatedUpgradeLimiter {
     pub(super) cap_per_ip: usize,
     pub(super) counts: DashMap<IpAddr, Arc<AtomicUsize>>,
@@ -2277,16 +2281,26 @@ impl UnauthenticatedUpgradeLimiter {
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<UnauthenticatedUpgradeGuard, ()> {
-        let counter = self
-            .counts
-            .entry(ip)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        let previous = counter.fetch_add(1, Ordering::AcqRel);
-        if previous >= self.cap_per_ip {
-            counter.fetch_sub(1, Ordering::AcqRel);
-            return Err(());
-        }
+        // The entry holds the shard lock until the match ends. Every increment
+        // happens under that lock, so a plain load then fetch_add is enough: a
+        // drop can only lower the count in between. A refusal leaves the
+        // count as it was.
+        let counter = match self.counts.entry(ip) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                let counter = entry.get();
+                if counter.load(Ordering::Acquire) >= self.cap_per_ip {
+                    return Err(());
+                }
+                counter.fetch_add(1, Ordering::AcqRel);
+                Arc::clone(counter)
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                if self.cap_per_ip == 0 {
+                    return Err(());
+                }
+                Arc::clone(entry.insert(Arc::new(AtomicUsize::new(1))).value())
+            }
+        };
         Ok(UnauthenticatedUpgradeGuard {
             limiter: Arc::clone(self),
             ip,
@@ -2303,8 +2317,11 @@ pub(super) struct UnauthenticatedUpgradeGuard {
 
 impl Drop for UnauthenticatedUpgradeGuard {
     fn drop(&mut self) {
+        // A registration may have reused the counter since it reached 0, or
+        // a later guard may own the entry now: remove only this guard's
+        // counter, and only while it is still 0.
         if decrement_counter(&self.counter) == 0 {
-            self.limiter.counts.remove(&self.ip);
+            remove_zero_counter(&self.limiter.counts, &self.ip, &self.counter);
         }
     }
 }
