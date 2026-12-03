@@ -94,8 +94,8 @@ For new work:
   or comparing `capabilities()` with either const, asks which substrate is
   running: add a capability. archcheck's `pattern_ratchet.kubernetes_access`
   counts `as_kubernetes(` calls in production code outside the wrapper's
-  module, and a new caller fails it: the baseline only shrinks. It cannot
-  tell a presence test from a use; review catches that.
+  module and this one, and a new caller fails it: the baseline only
+  shrinks. It cannot tell a presence test from a use; review catches that.
   `pattern_ratchet.capability_identity` flags either const named in
   production code outside the two `capabilities()` implementations.
 - `managed_by()` names the running substrate for SQL row scope and wire

@@ -49,7 +49,6 @@ pplx-space-node-model = { workspace = true }
 pplx-space-node-registration-store = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true }
-pplx-space-runtime-upgrade-campaign-store = { workspace = true }
 pplx-space-sandbox-admission = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }

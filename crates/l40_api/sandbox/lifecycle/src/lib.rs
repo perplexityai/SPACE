@@ -18,8 +18,7 @@
 //!   built for both the ECW and the native `/v1` timeout routes;
 //! - [`reconcile_queue`]: the node reconcile queue;
 //! - [`substrate`]: the `Substrate` wrapper over the Direct and Kubernetes
-//!   adapters, which every sandbox call goes through, and its twin-metadata
-//!   readers;
+//!   adapters, which every sandbox call goes through;
 //! - [`DEFAULT_BLOCKING_WAIT_TIMEOUT`]: the budget for blocking waits, which
 //!   [`reconnect`] clamps a caller's ready timeout to.
 //!

@@ -1,13 +1,11 @@
 #[cfg(feature = "kubernetes")]
 pub use pplx_space_substrate_kubernetes as kubernetes;
-pub mod twin_readers;
 
 pub use pplx_space_substrate::*;
 pub use pplx_space_substrate_direct as direct;
 pub use pplx_space_substrate_placement::environment_placement;
 #[cfg(feature = "kubernetes")]
 pub use pplx_space_substrate_placement::node_group_placement;
-pub use twin_readers::{KubernetesNodePresence, PreparedTwinReaders, TwinWorkerReader};
 
 #[cfg(feature = "kubernetes")]
 pub use kubernetes::ReflectorReady;
@@ -33,9 +31,6 @@ mod readiness_stub {
 pub use readiness_stub::ReflectorReady;
 
 use std::{collections::HashMap, time::Duration};
-
-#[cfg(feature = "kubernetes")]
-use std::sync::Arc;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_api_route::wait_ready_lifecycle_request;
@@ -187,20 +182,6 @@ impl Substrate {
             Inner::Direct(_) => None,
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => substrate.live_node_names(),
-        }
-    }
-
-    /// Reader for [`pplx_space_runtime_upgrade_campaign_store::TwinReaders`] on
-    /// this substrate: unfiltered on Direct, and filtered against the node
-    /// reflector plus direct `Node` `404` confirmation on Kubernetes.
-    pub fn twin_worker_reader(&self) -> TwinWorkerReader {
-        match &self.inner {
-            Inner::Direct(substrate) => TwinWorkerReader::unfiltered(substrate.managed_by()),
-            #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => TwinWorkerReader::with_kubernetes_presence(
-                substrate.managed_by(),
-                Arc::new((**substrate).clone()),
-            ),
         }
     }
 

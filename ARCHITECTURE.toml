@@ -49,6 +49,8 @@ mode = "required"
 [rules.pattern_ratchet.kubernetes_access]
 patterns = ['\bas_kubernetes\s*\(']
 allow = [
+  "crates/l40_api/api/src/controllers/substrate.rs",
+  "crates/l40_api/api/src/controllers/substrate/**",
   "crates/l40_api/sandbox/lifecycle/src/substrate.rs",
   "crates/l40_api/sandbox/lifecycle/src/substrate/**",
 ]
@@ -575,7 +577,6 @@ pplx-space-runtime-environment-policy-store = [
 pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
-  "pplx-space-sandbox-lifecycle",
 ]
 pplx-space-sandbox-admission-store = [
   "pplx-space-sandbox-admission",

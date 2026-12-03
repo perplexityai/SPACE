@@ -8761,7 +8761,6 @@ dependencies = [
  "pplx-space-node-registration-store",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
- "pplx-space-runtime-upgrade-campaign-store",
  "pplx-space-sandbox-admission",
  "pplx-space-sandbox-metrics",
  "pplx-space-sandbox-model",

@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::substrate::ExecutionActivityKind;
 use super::substrate::{
     NodeApiTarget, NodeInventoryEntry, Substrate, SubstrateAdapter, SubstrateError,
+    SubstrateTwinWorkerReader,
 };
 use super::{ControllerError, TemplateReleaseMiss, db_contention_error};
 use crate::controllers::auto_lifecycle::validate_v1_policy;
