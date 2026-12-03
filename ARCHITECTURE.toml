@@ -472,7 +472,7 @@ pplx-space-cluster-trigger-queue = [
 ]
 pplx-space-build-mgr-store = ["pplx-space-build-mgr-server"]
 pplx-space-byok-store = ["pplx-space-api", "pplx-space-credmgr"]
-pplx-space-credential-injection-store = ["pplx-space-api", "pplx-space-credmgr"]
+pplx-space-credential-injection-store = ["pplx-space-credential-references", "pplx-space-credmgr"]
 pplx-space-data-plane-session-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
@@ -533,6 +533,7 @@ pplx-space-postgres-pool = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",
+  "pplx-space-credential-references",
   "pplx-space-credmgr",
   "pplx-space-federated-identity-resolver",
   "pplx-space-internal-api-server",
@@ -541,7 +542,7 @@ pplx-space-postgres-pool = [
   "pplx-space-substrate-direct",
   "pplx-space-substrate-placement",
 ]
-pplx-space-public-operation-store = ["pplx-space-api"]
+pplx-space-public-operation-store = ["pplx-space-api", "pplx-space-credential-references"]
 pplx-space-runtime-environment-catalog-store = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",

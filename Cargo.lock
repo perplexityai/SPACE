@@ -4961,6 +4961,7 @@ dependencies = [
  "pplx-space-cpu-arch",
  "pplx-space-credential-injection",
  "pplx-space-credential-injection-store",
+ "pplx-space-credential-references",
  "pplx-space-data-plane-session-store",
  "pplx-space-db-test-fixtures",
  "pplx-space-direct-coordinator",
@@ -5869,6 +5870,24 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "pplx-space-credential-references"
+version = "0.8.2"
+dependencies = [
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-credential-injection",
+ "pplx-space-credential-injection-store",
+ "pplx-space-guest-process",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "serde",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
