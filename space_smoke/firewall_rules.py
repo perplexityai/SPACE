@@ -62,6 +62,10 @@ SETTINGS: Mapping[str, str] = {
     "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS": "space-node-ctl",
     "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS": "space-node-ctl",
     "node-manager:SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED": "true",
+    # One ready slot kept idle, so an idle slot's namespace can be read back;
+    # the Kind chart runs no warm pool, as Kubernetes nodes don't.
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": "1",
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": "1",
     "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": "true",
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_ENABLED": "true",
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": str(TICK_SECONDS),
@@ -70,6 +74,13 @@ SETTINGS: Mapping[str, str] = {
     "api:SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED": "true",
     "admin-api:SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED": "true",
 }
+# What the Kind charts themselves set among the settings' keys; every other
+# key is unset.
+CHART_STANDING: Mapping[str, str] = {
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": "0",
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": "0",
+}
+WITHHOLD_REPORT_KEY = "node-ctl:SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT"
 NODE_CTL_ACCOUNT = "space-node-ctl"
 # Issue, first check, the node's fetch, sync, install and census, its
 # report, and the check that accepts it: well under a minute at these
@@ -78,6 +89,12 @@ ITEM_DONE_TIMEOUT_SECONDS = 300.0
 # Several revisits: a canary that would move on, or a default that would
 # change, has had its chance.
 HOLD_SECONDS = 4 * REVISIT_SECONDS
+# A withheld report: many revisits, each asking again and getting no answer.
+WITHHELD_HOLD_SECONDS = 9 * REVISIT_SECONDS
+# A promoted rollout issues the rest and completes once each is done.
+COMPLETION_TIMEOUT_SECONDS = 300.0
+# A node's pass over its slots, after a fetch and sync.
+RULES_TIMEOUT_SECONDS = 120.0
 POLL_SECONDS = 2.0
 # A drop is a SYN that never returns; a connect to the listener takes
 # milliseconds.
@@ -145,7 +162,7 @@ class FirewallRulesControl(AdminApi, Protocol):
 
     def probe_from_node_shell(self, node_name: str, targets: Sequence[TcpTarget], *, timeout: float) -> list[Any]: ...
 
-    def firewall_rules_readbacks(self, node_name: str, sandbox_id: str) -> list[FirewallRulesReadback]: ...
+    def firewall_rules_readbacks(self, node_name: str, sandbox_id: str | None) -> list[FirewallRulesReadback]: ...
 
     def acquire_worker_cordon_mutation(self) -> Callable[[], None]: ...
 
@@ -224,16 +241,26 @@ class FirewallRulesAssertions:
                 "an unfinished firewall rollout is already on the bench and no abort exists: "
                 f"{[entry.get('id') for entry in unfinished]}; recreate the bench"
             )
-        nodes = self._get(NODES_PATH)
+        workers = [
+            node for node in self._get(NODES_PATH)
+            if node.get("role") == "worker" and node.get("managed_by") == "k8s"
+            and node.get("state") != "deleted" and not node.get("deleted_at")
+        ]
         live = [
             Worker(node_id=str(node["id"]), name=str(node["k8s_node_name"]))
-            for node in nodes
-            if node.get("role") == "worker" and node.get("managed_by") == "k8s" and node.get("state") == "ready"
-            and not node.get("deleted_at") and (node.get("status") or {}).get("reachable") and node.get("k8s_node_name")
+            for node in workers
+            if node.get("state") == "ready" and (node.get("status") or {}).get("reachable") and node.get("k8s_node_name")
         ]
         self._fixture.record("live_workers", [vars(worker) for worker in live])
         if len(live) < 2:
             raise InconclusiveSmoke(f"the bench has {len(live)} live sandbox workers; a canary needs two")
+        # A push targets every worker that isn't deleted; one that can't
+        # report would hold a promoted rollout open for good.
+        if len(live) != len(workers):
+            raise InconclusiveSmoke(
+                f"{sorted(str(node.get('k8s_node_name') or node.get('id')) for node in workers if str(node['id']) not in {w.node_id for w in live})} "
+                "is a target that isn't live, so no rollout could complete"
+            )
         allowed = self._control.cluster_api_allowed_service_accounts() or ""
         if NODE_CTL_ACCOUNT not in {entry.strip() for entry in allowed.split(",")}:
             raise InconclusiveSmoke(
@@ -241,6 +268,12 @@ class FirewallRulesAssertions:
             )
         self._workers = sorted(live, key=lambda worker: worker.node_id)
         return self._workers
+
+    @property
+    def workers(self) -> list[Worker]:
+        """The live workers `require_served` saved, in node ID order: every push's targets."""
+
+        return list(self._workers)
 
     def worker(self, node_id: str) -> Worker:
         named = [worker for worker in self._workers if worker.node_id == node_id]
@@ -260,9 +293,9 @@ class FirewallRulesAssertions:
         standing = self._control.firewall_rules_env()
         self._fixture.record("firewall_rules_env_before", standing)
         wanted = {key: value for key, value in SETTINGS.items() if key in standing}
-        # No Kind chart sets them, so a literal is what a run left behind
-        # without a record; taking it as standing would keep it for good.
-        left = {key: value for key, value in standing.items() if value is not None}
+        # Anything but the chart's value is what a run left behind without a
+        # record; taking it as standing would keep it for good.
+        left = {key: value for key, value in standing.items() if value != CHART_STANDING.get(key)}
         if left:
             raise SmokeConfigurationError(
                 f"the bench already sets {left}; no Kind chart sets them, so an earlier run left them "
@@ -286,6 +319,13 @@ class FirewallRulesAssertions:
         self._fixture.verify(
             after == {**standing, **wanted}, "every workload must run the firewall rules settings", observed=after
         )
+
+    def withhold_report(self, worker: Worker) -> None:
+        """Have node-ctl drop every report from `worker`, which still fetches and syncs; put back with the rest."""
+
+        self._control.set_firewall_rules_env({WITHHOLD_REPORT_KEY: worker.name}, restore=False)
+        after = self._control.firewall_rules_env().get(WITHHOLD_REPORT_KEY)
+        self._fixture.verify(after == worker.name, "node-ctl must run with the withheld report", observed=after)
 
     def restore_settings(self) -> None:
         """Put the recorded settings back, public API first, as a phase; cleanup retries a failure."""
@@ -416,6 +456,23 @@ class FirewallRulesAssertions:
 
     # --- the canary ---------------------------------------------------------------
 
+    def require_canary(self, pushed: Pushed, worker: Worker) -> None:
+        """The controller picks `worker` as the canary; picking another is scheduling, not a verdict."""
+
+        deadline = self._clock() + ITEM_DONE_TIMEOUT_SECONDS
+        while True:
+            issued = [item for item in self.items(pushed.rollout_id) if item.get("issued")]
+            if issued:
+                break
+            self._fixture.verify(self._clock() < deadline, "the controller must issue a canary", rollout_id=pushed.rollout_id)
+            self._wait(POLL_SECONDS)
+        self._fixture.verify(len(issued) == 1, "only the canary may be issued the revision", issued=issued)
+        if issued[0].get("node_id") != worker.node_id:
+            raise InconclusiveSmoke(
+                f"the controller issued {[item.get('node_id') for item in issued]} as the canary, not {worker.name}, "
+                "whose earlier canary the scenario's guests were placed for"
+            )
+
     def await_canary_done(self, pushed: Pushed) -> Worker:
         """Only one worker is issued the revision, and its report makes its item done; that worker."""
 
@@ -466,6 +523,100 @@ class FirewallRulesAssertions:
             )
             issued = [item for item in self.items(pushed.rollout_id) if item.get("issued")]
             self._fixture.verify(len(issued) == 1, "only the canary may be issued the revision", issued=issued)
+            if self._clock() >= deadline:
+                return
+            self._wait(POLL_SECONDS)
+
+    def promote(self, pushed: Pushed) -> None:
+        """Promote at the generation a fresh read returns; the generation must rise."""
+
+        self.expect_node_managers_unchanged("before the promotion")
+        before = self.rollout(pushed.rollout_id)
+        generation = int(before["generation"])
+        response = self._control.console_api(
+            "POST",
+            f"{ROLLOUTS_PATH}/{pushed.rollout_id}:promote",
+            {"reason": "space_smoke: the canary is done"},
+            if_match=generation,
+        )
+        self._fixture.record(f"promote_{pushed.rollout_id}", {"status": response.status, "body": response.body})
+        self._fixture.verify(
+            response.status == 200 and isinstance(response.body, dict) and response.body.get("phase") == "rolling",
+            f"the API must promote the rollout at generation {generation}",
+            status=response.status,
+            body=response.body,
+        )
+        after = self.rollout(pushed.rollout_id)
+        self._fixture.verify(
+            int(response.body["generation"]) > generation and int(after["generation"]) > generation,
+            "a promotion must raise the rollout's generation",
+            before=generation,
+            answered=response.body,
+            after=after.get("generation"),
+        )
+
+    def await_completed(self, pushed: Pushed) -> None:
+        """Every saved target done, the rollout complete and its revision the default."""
+
+        targets = sorted(worker.node_id for worker in self._workers)
+        deadline = self._clock() + COMPLETION_TIMEOUT_SECONDS
+        while True:
+            rollout = self.rollout(pushed.rollout_id)
+            items = self.items(pushed.rollout_id)
+            self._guard_census(items)
+            self._fixture.verify(
+                not any(item.get("phase") == "failed" for item in items), "no target may fail", items=items
+            )
+            if rollout.get("phase") == "completed":
+                break
+            self._fixture.verify(
+                rollout.get("phase") == "rolling", "a promoted rollout rolls until it completes", rollout=rollout
+            )
+            self._fixture.verify(self._clock() < deadline, "the promoted rollout must complete", rollout=rollout, items=items)
+            self._wait(POLL_SECONDS)
+        self.expect_node_managers_unchanged("before the completion was accepted")
+        self._fixture.verify(
+            sorted(str(item["node_id"]) for item in items) == targets
+            and int(rollout.get("targets") or 0) == len(targets)
+            and all(item.get("phase") == "done" and (item.get("evidence") or {}).get("accepted_round") is not None
+                    for item in items),
+            "the rollout completes with every saved target done from an accepted report, and no other",
+            targets=targets,
+            items=items,
+            rollout=rollout,
+        )
+        adopted = self._get(RULES_PATH)
+        self._keep({"adopted": adopted})
+        self._fixture.verify(
+            rollout.get("adopted") is True
+            and adopted.get("adopted_revision_id") == pushed.revision_id
+            and rule_ids(adopted.get("revision") or {"rules": []}) == rule_ids(pushed.revision),
+            "a completed rollout's revision is the default",
+            rollout=rollout,
+            adopted=adopted,
+        )
+
+    def hold_withheld(self, pushed: Pushed, worker: Worker, *, adopted: str) -> None:
+        """For many revisits `worker`'s item isn't done, the promoted rollout doesn't complete and the default stays."""
+
+        deadline = self._clock() + WITHHELD_HOLD_SECONDS
+        while True:
+            rollout = self.rollout(pushed.rollout_id)
+            items = self.items(pushed.rollout_id)
+            withheld = [item for item in items if item.get("node_id") == worker.node_id]
+            self._fixture.verify(
+                rollout.get("phase") == "rolling" and rollout.get("finished_at") is None and not rollout.get("adopted"),
+                "a promoted rollout with a target that never reports must keep rolling, unadopted",
+                rollout=rollout,
+            )
+            self._fixture.verify(
+                len(withheld) == 1 and withheld[0].get("phase") != "done" and withheld[0].get("issued"),
+                f"{worker.name}'s item must be issued and never done without its report",
+                items=items,
+            )
+            self._fixture.verify(
+                self.adopted() == adopted, "the default must not change without a report", expected=adopted
+            )
             if self._clock() >= deadline:
                 return
             self._wait(POLL_SECONDS)
@@ -551,11 +702,7 @@ class FirewallRulesAssertions:
         self._fixture.verify(readback.exit_code == 0, f"{what} must hold table ip space_firewall_rules", readback=evidence)
         entries = [entry for entry in json.loads(readback.stdout).get("nftables") or () if isinstance(entry, dict)]
         chains = [entry["chain"] for entry in entries if "chain" in entry]
-        comments = [
-            str(entry["rule"].get("comment"))
-            for entry in entries
-            if "rule" in entry and entry["rule"].get("chain") == "guest_drop"
-        ]
+        comments = _comments(readback)
         self._fixture.verify(
             [chain.get("name") for chain in chains] == ["guest_drop"]
             and comments == [f"space-firewall-rule:{rule_id}" for rule_id in expected],
@@ -576,3 +723,35 @@ class FirewallRulesAssertions:
             )
         self._fixture.verify(len(readbacks) == 1, f"sandbox {sandbox_id} must run in one namespace", readbacks=[vars(r) for r in readbacks])
         self._judge_readback(readbacks[0], rule_ids(revision), f"sandbox {sandbox_id}'s namespace")
+
+    def await_rules(self, guest: Ecw, on: Worker, revision: Mapping[str, Any]) -> None:
+        """Wait until the guest's namespace enforces `revision`, then judge it: a pass follows the sync."""
+
+        expected = [f"space-firewall-rule:{rule_id}" for rule_id in rule_ids(revision)]
+        deadline = self._clock() + RULES_TIMEOUT_SECONDS
+        while self._clock() < deadline:
+            readbacks = self._control.firewall_rules_readbacks(on.name, guest.sandbox.sandbox_id)
+            if len(readbacks) == 1 and readbacks[0].exit_code == 0 and _comments(readbacks[0]) == expected:
+                break
+            self._wait(POLL_SECONDS)
+        self.expect_rules(guest, on, revision)
+
+    def expect_idle_rules(self, on: Worker, revision: Mapping[str, Any]) -> None:
+        """Each idle slot's namespace on `on` enforces exactly `revision`'s rules; there is one at least."""
+
+        readbacks = self._control.firewall_rules_readbacks(on.name, None)
+        self._fixture.verify(bool(readbacks), f"{on.name} must keep an idle slot", worker=on.name)
+        for readback in readbacks:
+            self._judge_readback(readback, rule_ids(revision), f"idle slot {readback.netns} on {on.name}")
+
+
+def _comments(readback: FirewallRulesReadback) -> list[str]:
+    try:
+        entries = json.loads(readback.stdout).get("nftables") or ()
+    except ValueError:
+        return []
+    return [
+        str(entry["rule"].get("comment"))
+        for entry in entries
+        if isinstance(entry, dict) and "rule" in entry and entry["rule"].get("chain") == "guest_drop"
+    ]

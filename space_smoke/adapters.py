@@ -729,13 +729,17 @@ def _recorded_network_pool_max_slots(recorded: str) -> tuple[str | None, dict[st
     return env, {str(node): int(count) for node, count in capacities.items()}
 
 
-def _is_slot_pool_node_manager_lease(document: Mapping[str, object]) -> bool:
+def _stamped_by_holder(document: Mapping[str, object], annotation: str) -> bool:
     # The marker carries the holder that stamped it, so a marker left behind
-    # by a dead slot-pool holder doesn't vouch for a later holder that kept it.
-    marker = _lease_annotations(document).get(NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION)
+    # by a dead holder doesn't vouch for a later holder that kept it.
+    marker = _lease_annotations(document).get(annotation)
     spec = document.get("spec")
     holder = spec.get("holderIdentity") if isinstance(spec, dict) else None
     return isinstance(marker, str) and bool(marker) and marker == holder
+
+
+def _is_slot_pool_node_manager_lease(document: Mapping[str, object]) -> bool:
+    return _stamped_by_holder(document, NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION)
 
 
 def _append_lease_annotation_ops(
@@ -1178,6 +1182,10 @@ TEMPLATE_CAMPAIGN_ENV_VALUES = frozenset({"", "true", "false"})
 # node-manager's binding before node-ctl delivers (node-ctl doesn't resend a
 # Sync node-manager refused), the controller, and the public APIs last.
 FIREWALL_RULES_ENV_ANNOTATION = "space.pplx.net/smoke-firewall-rules-env"
+# Stamped on the node-ctl Lease by the firewall rules writer, so a killed
+# writer's Lease can be reclaimed, as the slot-pool writer's node-manager
+# Lease can.
+FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION = "space.pplx.net/smoke-firewall-rules-node-ctl-holder"
 FIREWALL_RULES_WORKLOADS = ("internal-api", "node-manager", "node-ctl", "controller", "api", "admin-api")
 FIREWALL_RULES_DAEMONSETS: Mapping[str, tuple[str, str]] = {
     "node-manager": (f"space-{NODE_MANAGER}", NODE_MANAGER),
@@ -1192,7 +1200,13 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS": {"", "space-node-ctl"}.__contains__,
     "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS": {"", "space-node-ctl"}.__contains__,
     "node-manager:SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": {"0", "1"}.__contains__,
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": {"0", "1"}.__contains__,
     "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    # A test hook naming the one worker whose reports node-ctl drops.
+    "node-ctl:SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT": lambda v: bool(
+        re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", v)
+    ),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
@@ -4948,19 +4962,18 @@ class KindHarness:
     def _write_firewall_rules_daemonset(self, workload: str, assignments: Mapping[str, str | None]) -> None:
         """One write and rollout under that DaemonSet's own Lease, held only for it.
 
-        node-manager's is stamped as the network-slot writer's is, so a
-        killed holder's Lease can be reclaimed.
+        Each is stamped with its holder, as the network-slot writer's
+        node-manager Lease is, so a killed holder's Lease can be reclaimed.
         """
 
         daemonset, container = FIREWALL_RULES_DAEMONSETS[workload]
         if workload == "node-manager":
             release = self.acquire_worker_network_slots_mutation()
-            owned = lambda: self._node_manager_lease_ownership  # noqa: E731
+            ownership = self._node_manager_lease_ownership
         else:
-            release = self.acquire_node_ctl_mutation()
-            owned = lambda: self._node_ctl_lease_ownership  # noqa: E731
+            release = self.acquire_node_ctl_mutation(stamped=True)
+            ownership = self._node_ctl_lease_ownership
         try:
-            ownership = owned()
             if ownership is None:
                 raise SmokeConfigurationError(f"refusing a {daemonset} write without its mutation Lease")
             self._renew_lease(ownership, f"a firewall rules write on {daemonset}")
@@ -5046,17 +5059,30 @@ class KindHarness:
             f"stop the firewall rules destinations on {node_name}",
         )
 
-    def firewall_rules_readbacks(self, node_name: str, sandbox_id: str) -> list[FirewallRulesReadback]:
-        """`nft -j list table ip space_firewall_rules` in the slot network namespace the sandbox's VM runs in.
+    def firewall_rules_readbacks(self, node_name: str, sandbox_id: str | None) -> list[FirewallRulesReadback]:
+        """`nft -j list table ip space_firewall_rules` in slot network namespaces, found on the node.
 
-        The namespace is the one the node names for its Firecracker process.
+        With `sandbox_id`, the namespace the node names for its Firecracker
+        process; without, each slot namespace (one with a guest tap) no VM
+        runs in.
         """
 
-        uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
-        select = [
-            f"pid=$(pgrep -f '^/firecracker --id {uuid_text}( |$)' | head -n1)",
-            'names=""; [ -n "$pid" ] && names=$(ip netns identify "$pid")',
-        ]
+        if sandbox_id is not None:
+            uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
+            select = [
+                f"pid=$(pgrep -f '^/firecracker --id {uuid_text}( |$)' | head -n1)",
+                'names=""; [ -n "$pid" ] && names=$(ip netns identify "$pid")',
+            ]
+        else:
+            select = [
+                'busy=" "',
+                "for pid in $(pgrep -f '^/firecracker --id '); do busy=\"$busy$(ip netns identify \"$pid\") \"; done",
+                'names=""',
+                "for name in $(ip netns list | awk '{print $1}'); do",
+                '  case "$busy" in *" $name "*) continue;; esac',
+                '  nsenter --net="/var/run/netns/$name" ip link show tap0 >/dev/null 2>&1 && names="$names $name"',
+                "done",
+            ]
         script = "\n".join(
             [
                 "set -u",
@@ -8744,10 +8770,21 @@ class KindHarness:
     # its one-hour default on an unparseable value, and restoring must not
     # change what the bench ran with.
 
-    def acquire_node_ctl_mutation(self) -> Callable[[], None]:
+    def acquire_node_ctl_mutation(self, *, stamped: bool = False) -> Callable[[], None]:
+        """`stamped` marks this holder on the Lease, so it can be reclaimed if it dies holding it."""
+
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        stamp = (FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION,) if stamped else ()
         ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-node-ctl-{context_hash}", "worker node-ctl DaemonSet mutation"
+            f"space-smoke-node-ctl-{context_hash}",
+            "worker node-ctl DaemonSet mutation",
+            # Only a stamped holder reclaims a dead stamped one; others keep
+            # waiting out a dead holder's Lease, as before.
+            reclaim_dead_holder=(
+                partial(_stamped_by_holder, annotation=FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION) if stamped else None
+            ),
+            holder_annotations=stamp,
+            clear_on_release=stamp,
         )
         self._node_ctl_lease_ownership = ownership
 
