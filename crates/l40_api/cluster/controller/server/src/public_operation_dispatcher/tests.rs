@@ -21,6 +21,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateId, TemplateName, TemplateReference, TemplateTag};
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
