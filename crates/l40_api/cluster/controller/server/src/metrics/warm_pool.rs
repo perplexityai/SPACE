@@ -195,6 +195,19 @@ pub fn dead_claimed_slots_drained(count: usize) {
     }
 }
 
+/// Config refills deferred in `finalize_pass_creates` because the pod cache
+/// wasn't yet ready or a database outage left worker slot-budget accounting
+/// incomplete.
+pub fn deferred_refill_configs(count: usize) {
+    if count > 0 {
+        counter(
+            "warm_pool.reconcile.deferred_refill_configs",
+            count as u64,
+            &[],
+        );
+    }
+}
+
 pub fn reconcile_stage_duration(
     stage: &str,
     content_hash: &str,

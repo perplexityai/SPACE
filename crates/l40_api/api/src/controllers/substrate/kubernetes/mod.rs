@@ -70,7 +70,7 @@ use sandbox_pod_view::NodeNetworkSlots;
 use sandbox_pod_view::SandboxPodIndexes;
 pub use sandbox_pod_view::{
     SandboxContainerState, SandboxContainerStatuses, SandboxContainerTerminated,
-    SandboxContainerWaiting, SandboxPodKey, SandboxPodView,
+    SandboxContainerWaiting, SandboxPodKey, SandboxPodView, quantity_as_u64,
 };
 // Nameable so out-of-crate reconcilers can hold the cache bundle and consult
 // `nodes_ready()`, not just read `caches.nodes`. Without this the type is

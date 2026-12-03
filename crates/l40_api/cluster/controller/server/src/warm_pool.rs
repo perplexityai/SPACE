@@ -9,7 +9,7 @@ mod template_annotations;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,14 @@ use futures_util::{
     FutureExt,
     stream::{self, StreamExt},
 };
-use k8s_openapi::api::core::v1::{Node, Pod};
-use kube::{Api, Client, Error as KubeError, runtime::reflector::Store};
+use k8s_openapi::api::core::v1::Node;
+#[cfg(test)]
+use k8s_openapi::api::core::v1::Pod;
+#[cfg(test)]
+use kube::Api;
+use kube::{Client, Error as KubeError, runtime::reflector::Store};
 use pplx_space_api::controllers::substrate::environment_placement::pool_pod_environment;
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
+use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_api::controllers::substrate::{ReflectorReady, Substrate};
 use pplx_space_api::node_group_placement::{
     NodeGroupPlacementResolveError, NodeGroupPlacementResolver, PlacementSubject,
@@ -30,9 +34,7 @@ use pplx_space_cluster_pool::{
     PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, WarmPoolStore,
 };
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_pod::{
-    DEFAULT_SANDBOX_PROXY_PORT, PodEnvironment, SANDBOX_POOL_ROLE_WARM, SandboxPodConfigValues,
-};
+use pplx_space_sandbox_pod::{DEFAULT_SANDBOX_PROXY_PORT, PodEnvironment, SandboxPodConfigValues};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     sync::Semaphore,
@@ -42,12 +44,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::env_config::EnvConfig;
+
 use self::node_health::{NodeEvictionScope, NodeHealthSnapshot};
 use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
 use self::probe::SbxManagerWarmSlotReadyProbe;
+use self::slot_lifecycle::{
+    DeferredConfigRefill, ObserveWarmingOutcome, UnscheduledReapBackoffState,
+    cached_warm_pods_by_name, unscheduled_warming_slot_timeout_from,
+};
 #[cfg(test)]
-use self::slot_lifecycle::should_cleanup_warming_slot_after_create_error;
-use self::slot_lifecycle::{create_warming_slot_result, create_warming_slots};
+use self::slot_lifecycle::{
+    UNSCHEDULED_WARMING_TIMEOUT_ENV, create_warming_slots, effective_warming_slot_timeout,
+    pod_is_scheduler_unschedulable, should_cleanup_warming_slot_after_create_error,
+};
 use self::sweeps::ReceiptBackstopState;
 use self::telemetry::{
     ConfigInventoryPublication, ConfigInventoryState, ConfigReconcileResult, emit_config_inventory,
@@ -142,6 +152,7 @@ pub struct Config {
     pub namespace: String,
     pub reconcile_interval: Duration,
     pub warming_slot_timeout: Duration,
+    pub unscheduled_warming_slot_timeout: Option<Duration>,
     pub max_concurrent_configs: usize,
     io_timeouts: ReconcileIoTimeouts,
     pub pod: SandboxPodConfigValues,
@@ -151,10 +162,12 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self, WarmPoolError> {
+        let env = EnvConfig(&pplx_space_env_vars::ProcessEnvironment);
         Ok(Self {
             namespace: sandbox_namespace_from_env(),
             reconcile_interval: DEFAULT_RECONCILE_INTERVAL,
             warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+            unscheduled_warming_slot_timeout: unscheduled_warming_slot_timeout_from(&env),
             max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
             io_timeouts: ReconcileIoTimeouts {
                 postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
@@ -184,6 +197,7 @@ pub(crate) async fn run(
         config.pod,
         ReconcilerTuning {
             warming_slot_timeout: config.warming_slot_timeout,
+            unscheduled_warming_slot_timeout: config.unscheduled_warming_slot_timeout,
             claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
             max_concurrent_configs: config.max_concurrent_configs,
             io_timeouts: config.io_timeouts,
@@ -197,6 +211,9 @@ pub(crate) async fn run(
     tracing::info!(
         reconcile_interval_ms = config.reconcile_interval.as_millis(),
         warming_slot_timeout_ms = config.warming_slot_timeout.as_millis(),
+        unscheduled_warming_slot_timeout_ms = config
+            .unscheduled_warming_slot_timeout
+            .map(|d| d.as_millis()),
         max_concurrent_configs = config.max_concurrent_configs,
         "warm pool reconciler starting"
     );
@@ -262,6 +279,7 @@ async fn run_pass(reconciler: &Reconciler) {
                 deleted_cleanup_pending_slots = summary.deleted_cleanup_pending_slots,
                 deleted_cordoned_slots = summary.deleted_cordoned_slots,
                 deleted_unhealthy_node_slots = summary.deleted_unhealthy_node_slots,
+                deferred_refill_configs = summary.deferred_refill_configs,
                 "warm pool reconcile completed"
             );
         }
@@ -277,7 +295,7 @@ async fn run_pass(reconciler: &Reconciler) {
     }
 }
 
-fn reconcile_config_concurrency(value: usize) -> usize {
+pub(super) fn reconcile_config_concurrency(value: usize) -> usize {
     value.clamp(1, MAX_RECONCILE_CONFIG_CONCURRENCY)
 }
 
@@ -453,6 +471,7 @@ struct Reconciler {
     namespace: String,
     pod_config: SandboxPodConfigValues,
     warming_slot_timeout: Duration,
+    unscheduled_warming_slot_timeout: Option<Duration>,
     claimed_slot_timeout: Duration,
     max_concurrent_configs: usize,
     create_permits: Arc<Semaphore>,
@@ -464,6 +483,10 @@ struct Reconciler {
     /// Persisted fairness cursor for the orphan sweep, so successive ticks
     /// rotate across the whole backlog instead of re-processing the same prefix.
     orphan_sweep_cursor: AtomicUsize,
+    /// Round-robin cursor rotating `configs` across ticks for `network-slots` fairness.
+    config_reconcile_cursor: AtomicUsize,
+    /// Per-config exponential cooldown across consecutive unscheduled warming reaps.
+    unscheduled_reap_backoff: Mutex<UnscheduledReapBackoffState>,
     /// Cross-tick keyset cursors and cadence gate for the two receipt
     /// backstops; see [`sweeps::RECEIPT_BACKSTOP_INTERVAL`]. Reset to the table
     /// start on process restart, which only shortens the current lap.
@@ -487,6 +510,7 @@ struct Reconciler {
 /// knobs are added.
 struct ReconcilerTuning {
     warming_slot_timeout: Duration,
+    unscheduled_warming_slot_timeout: Option<Duration>,
     claimed_slot_timeout: Duration,
     max_concurrent_configs: usize,
     io_timeouts: ReconcileIoTimeouts,
@@ -520,6 +544,7 @@ pub struct ReconcileSummary {
     pub deleted_cleanup_pending_slots: usize,
     pub deleted_cordoned_slots: usize,
     pub deleted_unhealthy_node_slots: usize,
+    pub deferred_refill_configs: usize,
     reconciled_slot_counts: Option<PoolSlotCounts>,
     failed_required_operations: usize,
 }
@@ -547,6 +572,7 @@ impl Reconciler {
             namespace,
             pod_config,
             warming_slot_timeout: tuning.warming_slot_timeout,
+            unscheduled_warming_slot_timeout: tuning.unscheduled_warming_slot_timeout,
             claimed_slot_timeout: tuning.claimed_slot_timeout,
             max_concurrent_configs: tuning.max_concurrent_configs,
             create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -556,6 +582,8 @@ impl Reconciler {
             inventory_publications: Mutex::new(HashMap::new()),
             orphan_sweep: tuning.orphan_sweep,
             orphan_sweep_cursor: AtomicUsize::new(0),
+            config_reconcile_cursor: AtomicUsize::new(0),
+            unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
@@ -740,7 +768,9 @@ impl Reconciler {
         report_invalid_config_rows("autoscale-configs", &deleted_configs.invalid_rows);
         report_invalid_config_rows("reconcilable-configs", &reconcilable.invalid_rows);
         report_invalid_config_rows("recently-disabled-configs", &recently_disabled.invalid_rows);
-        let invalid_reconcilable_rows = reconcilable.invalid_rows.len();
+        let invalid_config_ids: Vec<Uuid> =
+            reconcilable.invalid_rows.iter().map(|row| row.id).collect();
+        let invalid_reconcilable_rows = invalid_config_ids.len();
         let deleted_configs = deleted_configs.configs;
         let mut configs = reconcilable.configs;
         let recently_disabled_configs = recently_disabled.configs;
@@ -762,6 +792,7 @@ impl Reconciler {
             .lock()
             .expect("config inventory publication mutex poisoned")
             .retain(|config_id, _| inventory_config_ids.contains(config_id));
+        self.prune_unscheduled_reap_backoff(&reconcilable_config_ids);
         configs.sort_by(|left, right| {
             left.template_name
                 .as_str()
@@ -769,6 +800,10 @@ impl Reconciler {
                 .then_with(|| right.created_at.cmp(&left.created_at))
                 .then_with(|| right.id.cmp(&left.id))
         });
+        if !configs.is_empty() {
+            let off = self.config_reconcile_cursor.fetch_add(1, Ordering::Relaxed) % configs.len();
+            configs.rotate_left(off);
+        }
         let mut summary = ReconcileSummary {
             enabled_pool_configs: configs.iter().filter(|config| config.enabled).count(),
             ..Default::default()
@@ -777,13 +812,13 @@ impl Reconciler {
         summary += self.delete_stale_claimed_slots().await?;
         summary += self.sweep_receipt_backstops().await?;
 
-        // Snapshot worker-node health once per tick from the shared Node
-        // reflector so concurrent per-config workers share a consistent view.
-        let node_health = NodeHealthSnapshot::capture(&self.node_store, &self.pod_config);
-
-        let config_results = reconcile_configs(configs, self.max_concurrent_configs, |config| {
-            let node_health = &node_health;
-            async move { self.reconcile_config(&config, node_health).await }
+        let nh =
+            NodeHealthSnapshot::capture(&self.node_store, &self.pod_cache.store, &self.pod_config);
+        self.record_invalid_configs_unbound_warming_slots(&invalid_config_ids, &nh)
+            .await?;
+        let mut config_results = reconcile_configs(configs, self.max_concurrent_configs, |c| {
+            let nh = &nh;
+            async move { self.reconcile_config_deferred(&c, nh, None).await }
         })
         .await;
         if self.shutdown_token.is_cancelled()
@@ -793,6 +828,9 @@ impl Reconciler {
         {
             return Err(WarmPoolError::Shutdown);
         }
+        config_results.sort_by_key(|entry| entry.rotated_order);
+        summary.deferred_refill_configs +=
+            self.finalize_pass_creates(&mut config_results, &nh).await?;
         {
             let mut report = self.pass_report();
             report.configs = config_results.len() + invalid_reconcilable_rows;
@@ -802,8 +840,9 @@ impl Reconciler {
                 .count()
                 + invalid_reconcilable_rows;
         }
+        let emitted_at = Instant::now();
         for config_result in config_results {
-            self.emit_config_result(&config_result, Instant::now());
+            self.emit_config_result(&config_result, emitted_at);
             let (config, result) = config_result.into_parts();
             match result {
                 Ok(config_summary) => summary += config_summary,
@@ -849,7 +888,7 @@ impl Reconciler {
         let should_emit = publications.get(&config.id).is_none_or(|previous| {
             previous.config != config_state
                 || previous.succeeded != succeeded
-                || now.duration_since(previous.emitted_at) >= CONFIG_INVENTORY_HEARTBEAT
+                || now.saturating_duration_since(previous.emitted_at) >= CONFIG_INVENTORY_HEARTBEAT
         });
         if should_emit {
             publications.insert(
@@ -997,15 +1036,15 @@ impl Reconciler {
         }
     }
 
-    async fn reconcile_config(
+    pub(super) async fn reconcile_config_deferred(
         &self,
         config: &PoolConfig,
         node_health: &NodeHealthSnapshot,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
+        override_now: Option<Instant>,
+    ) -> Result<(ReconcileSummary, Option<DeferredConfigRefill>), WarmPoolError> {
         if self.shutdown_token.is_cancelled() {
             return Err(WarmPoolError::Shutdown);
         }
-        let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &self.namespace);
         // Resolved ahead of every stage that *adds* capacity, because the
         // candidate set gates this config's growth and not merely its refill.
         //
@@ -1221,13 +1260,20 @@ impl Reconciler {
                 self.observe_ready_slots(config),
             )
             .await?;
-        summary += self
-            .reconcile_config_stage_or_continue(
-                config,
-                ConfigStage::ObserveWarmingSlots,
-                self.observe_warming_slots(config, eviction_scope),
-            )
+        let mut obs = ObserveWarmingOutcome::default();
+        let obs_stage = self
+            .reconcile_config_stage_or_continue(config, ConfigStage::ObserveWarmingSlots, async {
+                self.observe_warming_slots_into(config, eviction_scope, &mut obs)
+                    .await?;
+                Ok(std::mem::take(&mut obs.summary))
+            })
             .await?;
+        let obs_failed = obs_stage.failed_required_operations > 0;
+        summary += obs_stage;
+        summary += obs.summary;
+        let reap_now = override_now.unwrap_or_else(Instant::now);
+        let obs_complete = self.pod_cache.ready.is_ready() && !obs_failed;
+        self.record_unscheduled_reaps(config, &obs, obs_complete, reap_now);
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
@@ -1235,7 +1281,6 @@ impl Reconciler {
                 self.delete_excess_open_slots(config),
             )
             .await?;
-        // Refill stays fail-closed when its authoritative count is unavailable.
         let counts = self
             .reconcile_config_stage(
                 config,
@@ -1243,96 +1288,34 @@ impl Reconciler {
                 self.timed_postgres("slot-counts", self.store.slot_counts(config.id)),
             )
             .await?;
-        // Zero when the candidate set could not be resolved: this config may
-        // shrink but not grow until an operator fixes the template row or the
-        // node groups.
-        let wanted = match node_group_placement.as_ref() {
-            Some(_) => {
-                usize::try_from(slots_to_create(config, counts.warming, counts.open())).unwrap_or(0)
-            }
-            None => 0,
-        };
-        // The environment the config's pods run under, which they record
-        // while the environment placement gate evaluates and require a node
-        // label for while it's on: the template build's binding. Read only
-        // for a tick that creates. With the gate on, a failed read creates
-        // nothing and books a failed required operation, so the config reports
-        // as failing as it does for an unresolved candidate set; in shadow it
-        // reads as unbound, as off would.
-        let environment = if wanted == 0 {
-            Ok(None)
-        } else {
-            let read = self.pool_environment(config).await?;
-            read.inspect_err(|error| {
-                if environment_read_warned {
-                    tracing::debug!(
-                        pool_config_id = %config.id,
-                        template_release_id = %config.template_release_id,
-                        %error,
-                        "warm pool: the template build's environment could not be read; \
-                         not creating slots for this config this tick"
-                    );
-                } else {
-                    tracing::warn!(
-                        pool_config_id = %config.id,
-                        template_release_id = %config.template_release_id,
-                        %error,
-                        "warm pool: the template build's environment could not be read; \
-                         not creating slots for this config this tick"
-                    );
-                }
-            })
-        };
-        let create_count = match environment {
-            Ok(_) => wanted,
-            Err(_) => {
-                summary.failed_required_operations += 1;
-                0
-            }
-        };
-        let environment = environment.ok().flatten();
-        let required_environment = environment
-            .filter(|env| env.required)
-            .map(|env| env.reference);
-        let effective_pod_config = node_health.effective_pool_pod_config(
-            &self.pod_config,
-            placement_ref,
-            required_environment.as_ref(),
-        );
-
-        // Fan the per-tick refill out concurrently instead of awaiting each
-        // create serially. `create_count` already bounds the work to the
-        // configured budget (the min of the open deficit, `refill_per_tick`,
-        // and the remaining `max_warming_slots`); the concurrency derived from
-        // this config's `refill_per_tick` only caps how many of those creates
-        // are in flight at once. A single slot failure is logged and skipped —
-        // it neither aborts the tick nor blocks the other creates, where the
-        // prior sequential loop returned on the first error and abandoned the
-        // rest of the refill.
-        let concurrency = warm_slot_create_concurrency(config);
-        let results = create_warming_slots(create_count, concurrency, || {
-            self.create_warming_slot(
-                config,
-                &pods,
-                &effective_pod_config,
-                placement_ref,
-                environment,
-            )
-        })
-        .await;
-        if results
-            .iter()
-            .any(|res| res.as_ref().is_err_and(WarmPoolError::is_shutdown))
-        {
-            return Err(WarmPoolError::Shutdown);
-        }
-        summary += create_warming_slot_result(config, results);
-
-        let counts = counts_after_create(counts, summary.created_slots);
-        emit_slot_gauges(config, counts);
         summary.reconciled_slot_counts = Some(counts);
-
-        Ok(summary)
+        self.maybe_clear_unscheduled_reap_backoff(config, &obs, obs_failed, counts);
+        let resolved_pl = node_group_placement.as_ref().map(|p| p.placement());
+        if !self
+            .record_surviving_unbound_warming_slots(config, counts, resolved_pl, node_health)
+            .await?
+        {
+            summary.failed_required_operations += 1;
+        }
+        // Zero when placement failed or the pod cache is cold; budgeted in rotated order later.
+        let wanted = (node_group_placement.is_some() && self.pod_cache.ready.is_ready())
+            .then(|| usize::try_from(slots_to_create(config, counts.warming, counts.open())).ok())
+            .flatten()
+            .unwrap_or(0);
+        if wanted == 0 || obs.reaped_unscheduled_slots > 0 {
+            emit_slot_gauges(config, counts);
+            return Ok((summary, None));
+        }
+        Ok((
+            summary,
+            Some(DeferredConfigRefill {
+                counts_before_create: counts,
+                desired_creates: wanted,
+                placement: placement_ref.cloned(),
+                environment_read_warned,
+                override_now,
+            }),
+        ))
     }
 
     async fn reconcile_config_stage_or_continue<F>(
@@ -1361,7 +1344,7 @@ impl Reconciler {
     /// teardown stages, which a stalled query must not hold up, and a timeout
     /// is a failed read. In shadow a timeout reads as unbound, as the
     /// resolver's own read failures do there, so shadow places as off would.
-    async fn pool_environment(
+    pub(super) async fn pool_environment(
         &self,
         config: &PoolConfig,
     ) -> Result<PoolEnvironmentRead, WarmPoolError> {
@@ -1396,25 +1379,6 @@ impl Reconciler {
     }
 }
 
-fn cached_warm_pods_by_name(
-    pod_store: &Store<SandboxPodView>,
-    config: &PoolConfig,
-) -> HashMap<String, Arc<SandboxPodView>> {
-    let config_id = config.id.to_string();
-    pod_store
-        .state()
-        .into_iter()
-        .filter(|pod| warm_pool_pod_matches_config(pod, &config_id))
-        .filter(|pod| !pod.name().is_empty())
-        .map(|pod| (pod.name().to_string(), pod))
-        .collect()
-}
-
-fn warm_pool_pod_matches_config(pod: &SandboxPodView, config_id: &str) -> bool {
-    pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM)
-        && pod.label(SandboxPodKey::PoolConfigId) == Some(config_id)
-}
-
 async fn reconcile_configs<F, Fut>(
     configs: Vec<PoolConfig>,
     concurrency: usize,
@@ -1422,21 +1386,26 @@ async fn reconcile_configs<F, Fut>(
 ) -> Vec<ConfigReconcileResult>
 where
     F: Fn(PoolConfig) -> Fut,
-    Fut: Future<Output = Result<ReconcileSummary, WarmPoolError>>,
+    Fut: Future<Output = Result<(ReconcileSummary, Option<DeferredConfigRefill>), WarmPoolError>>,
 {
-    stream::iter(configs)
-        .map(|config| {
+    stream::iter(configs.into_iter().enumerate())
+        .map(|(rotated_order, config)| {
             let result_config = config.clone();
             let future = reconcile_config(config);
             async move {
-                let result = match AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(result) => result,
-                    Err(panic) => Err(WarmPoolError::WorkerPanicked(panic_payload_message(&panic))),
+                let (result, deferred) = match AssertUnwindSafe(future).catch_unwind().await {
+                    Ok(Ok((summary, deferred))) => (Ok(summary), deferred),
+                    Ok(Err(err)) => (Err(err), None),
+                    Err(p) => (
+                        Err(WarmPoolError::WorkerPanicked(panic_payload_message(&p))),
+                        None,
+                    ),
                 };
-
                 ConfigReconcileResult {
+                    rotated_order,
                     config: result_config,
                     result,
+                    deferred,
                 }
             }
         })

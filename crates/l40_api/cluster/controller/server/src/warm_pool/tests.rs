@@ -36,12 +36,12 @@ use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_NODE_SELECTOR_VALUE, DEFAULT_SANDBOX_POD_IMAGE, DEFAULT_SANDBOX_RUNTIME_CLASS,
     SANDBOX_INTERNAL_SECRET_NAME_ENV, SANDBOX_NODE_SELECTOR_LABELS_ENV,
     SANDBOX_NODE_SELECTOR_VALUE_ENV, SANDBOX_POD_IMAGE_ENV, SANDBOX_POOL_CONFIG_ID_KEY,
-    SANDBOX_POOL_ROLE_KEY, TEMPLATE_PRESENT_LABEL_VALUE, TemplateEnvironmentWrite,
-    template_build_presence_label_key, template_write_annotation_key_for,
+    SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM, TEMPLATE_PRESENT_LABEL_VALUE,
+    TemplateEnvironmentWrite, template_build_presence_label_key, template_write_annotation_key_for,
 };
 use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -201,6 +201,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -214,6 +215,8 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -257,6 +260,7 @@ pub(super) fn reconcile_test_reconciler(
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -270,6 +274,8 @@ pub(super) fn reconcile_test_reconciler(
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -1025,6 +1031,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -1041,6 +1048,8 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -1167,6 +1176,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -1183,6 +1193,8 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -1261,6 +1273,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -1274,6 +1287,8 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -1361,6 +1376,87 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     let warming_slots = store.warming_slots(config_id).await?;
     assert_eq!(warming_slots[0].template_release_id, template_release_id);
     assert_eq!(warming_slots[0].content_hash, content_hash);
+
+    // Now fail `ObserveWarmingSlots` while another warming slot remains open,
+    // verifying refill still creates the remaining deficit up to
+    // `target_ready_slots` and charges surviving warming slots against worker
+    // `network-slots` headroom without double-spending them.
+    let surviving_warming = store
+        .insert_warming_slot(NewPoolSlot {
+            config_id,
+            template_release_id,
+            reserved_sandbox_id: SandboxId::new(),
+            template_name: &template_name,
+            content_hash,
+            vcpu: VcpuCount::try_from_u32(2)?,
+            memory: MemorySize::mib(1024)?,
+            pod_name: "space-sbx-warming-surviving-g1",
+            pod_namespace: "space",
+        })
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET created_at = NOW() - INTERVAL '11 minutes'
+         WHERE id = $1"
+    ))
+    .bind(warming_slots[0].id)
+    .execute(&db.pool)
+    .await?;
+    let worker_snap = |slots: &'static str| {
+        super::readiness_tests::cap(
+            [super::readiness_tests::wnode_slots(
+                "worker-1",
+                false,
+                true,
+                super::readiness_tests::OK,
+                Some(slots),
+            )],
+            &pool_pod_config(),
+        )
+    };
+    config.target_ready_slots = 3;
+    config.refill_per_tick = 3;
+    config.max_warming_slots = 3;
+    observation_failure.store(true, Ordering::SeqCst);
+    let warming_obs_summary = reconciler
+        .reconcile_config(&config, &worker_snap("4"))
+        .await?;
+    assert!(
+        !observation_failure.load(Ordering::SeqCst),
+        "the injected warming-slot observation failure must be exercised"
+    );
+    assert_eq!(warming_obs_summary.failed_required_operations, 1);
+    assert!(!warming_obs_summary.completed_required_operations());
+    assert!(
+        store
+            .stale_unbound_claimed_slot_exists(warming_slots[0].id, Duration::ZERO)
+            .await?
+    );
+    assert_eq!(warming_obs_summary.created_slots, 2);
+    assert_eq!(store.slot_counts(config_id).await?.warming, 3);
+
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET created_at = NOW() - INTERVAL '11 minutes'
+         WHERE id = $1"
+    ))
+    .bind(surviving_warming.id)
+    .execute(&db.pool)
+    .await?;
+    config.target_ready_slots = 5;
+    config.refill_per_tick = 5;
+    config.max_warming_slots = 5;
+    observation_failure.store(true, Ordering::SeqCst);
+    let headroom_summary = reconciler
+        .reconcile_config(&config, &worker_snap("4"))
+        .await?;
+    assert!(!observation_failure.load(Ordering::SeqCst));
+    assert_eq!(headroom_summary.failed_required_operations, 1);
+    assert_eq!(
+        headroom_summary.created_slots, 2,
+        "2 surviving warming slots must stay charged against the 4-slot worker"
+    );
+    assert_eq!(store.slot_counts(config_id).await?.warming, 4);
     Ok(())
 }
 
@@ -1642,6 +1738,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
@@ -1655,6 +1752,8 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
@@ -2301,7 +2400,8 @@ fn cached_cordoned_node_names_filters_reflector_state() {
     node_writer.apply_watcher_event(&Event::InitDone);
 
     let cfg = pool_pod_config();
-    let snap = NodeHealthSnapshot::capture(&node_store, &cfg);
+    let (pod_store, _) = reflector::store();
+    let snap = NodeHealthSnapshot::capture(&node_store, &pod_store, &cfg);
     let reason = |n| snap.eviction_reason(n, &cfg, false, None, None);
     assert_eq!(
         reason("cordoned-worker"),
@@ -2845,10 +2945,13 @@ async fn reconcile_configs_runs_configs_concurrently_and_isolates_failures() {
                         slow_started.notify_one();
                         release_slow.notified().await;
                         completed_tx.send(config.id).unwrap();
-                        return Ok(ReconcileSummary {
-                            created_slots: 1,
-                            ..Default::default()
-                        });
+                        return Ok((
+                            ReconcileSummary {
+                                created_slots: 1,
+                                ..Default::default()
+                            },
+                            None,
+                        ));
                     }
 
                     completed_tx.send(config.id).unwrap();
@@ -2858,10 +2961,13 @@ async fn reconcile_configs_runs_configs_concurrently_and_isolates_failures() {
                         )));
                     }
 
-                    Ok(ReconcileSummary {
-                        marked_ready_slots: 1,
-                        ..Default::default()
-                    })
+                    Ok((
+                        ReconcileSummary {
+                            marked_ready_slots: 1,
+                            ..Default::default()
+                        },
+                        None,
+                    ))
                 }
             })
             .await

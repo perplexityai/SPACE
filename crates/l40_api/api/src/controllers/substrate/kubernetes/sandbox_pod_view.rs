@@ -307,9 +307,86 @@ fn find_key(retained: &[(SandboxPodKey, Box<str>)], key: SandboxPodKey) -> Optio
         .map(|(_, value)| &**value)
 }
 
-/// A whole-number quantity such as a network-slot request or capacity.
-pub(super) fn quantity_as_u64(quantity: &Quantity) -> Option<u64> {
-    quantity.0.parse::<u64>().ok()
+/// Parse a Kubernetes [`Quantity`] into an exact nonnegative whole-number `u64`
+/// (plain integers, decimal/binary SI suffixes, and scientific notation),
+/// rejecting negative, fractional (`"500m"`), malformed, or overflowing values.
+pub fn quantity_as_u64(quantity: &Quantity) -> Option<u64> {
+    let raw = quantity.0.as_str();
+    if !raw.is_empty()
+        && !raw.starts_with('+')
+        && let Ok(val) = raw.parse::<u64>()
+    {
+        return Some(val);
+    }
+    let (neg, rest) = raw.strip_prefix('-').map_or_else(
+        || (false, raw.strip_prefix('+').unwrap_or(raw)),
+        |r| (true, r),
+    );
+    let (int_part, after_int) = rest.split_at(rest.bytes().take_while(u8::is_ascii_digit).count());
+    let (frac_part, suffix) = match after_int.strip_prefix('.') {
+        Some(s) => s.split_at(s.bytes().take_while(u8::is_ascii_digit).count()),
+        None => ("", after_int),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let bin_exp = ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei"]
+        .iter()
+        .position(|s| *s == suffix)
+        .map(|i| u32::try_from((i + 1) * 10).expect("<= 60"));
+    let dec_exp = match suffix {
+        _ if bin_exp.is_some() => None,
+        "" => Some(0_i64),
+        "n" => Some(-9),
+        "u" => Some(-6),
+        "m" => Some(-3),
+        "k" => Some(3),
+        "M" => Some(6),
+        "G" => Some(9),
+        "T" => Some(12),
+        "P" => Some(15),
+        "E" => Some(18),
+        s => Some(s.strip_prefix(['e', 'E'])?.parse::<i64>().ok()?),
+    };
+    let (int_t, frac_t) = (
+        int_part.trim_start_matches('0'),
+        frac_part.trim_end_matches('0'),
+    );
+    if int_t.is_empty() && frac_t.is_empty() {
+        return Some(0);
+    }
+    if neg {
+        return None;
+    }
+    let parse_digits = |a: &str, b: &str| {
+        a.bytes().chain(b.bytes()).try_fold(0_u128, |acc, d| {
+            acc.checked_mul(10)?.checked_add(u128::from(d - b'0'))
+        })
+    };
+    if let Some(exp) = dec_exp {
+        let (a, b, eff) = if frac_t.is_empty() {
+            let core = int_t.trim_end_matches('0');
+            (
+                core,
+                "",
+                exp.checked_add(i64::try_from(int_t.len() - core.len()).ok()?)?,
+            )
+        } else {
+            (
+                int_t,
+                frac_t,
+                exp.checked_sub(i64::try_from(frac_t.len()).ok()?)?,
+            )
+        };
+        let m = u64::try_from(parse_digits(a, b)?).ok()?;
+        return m.checked_mul(10_u64.checked_pow(u32::try_from(eff).ok()?)?);
+    }
+    let (bin, fd) = (bin_exp?, u32::try_from(frac_t.len()).ok()?);
+    let mut m = (fd <= bin).then(|| parse_digits(int_t, frac_t))??;
+    for _ in 0..fd {
+        (m % 5 == 0).then(|| m /= 5)?;
+    }
+    u64::try_from(m.checked_mul(1_u128.checked_shl(bin - fd)?)?).ok()
 }
 
 impl From<Pod> for SandboxPodView {
