@@ -120,6 +120,22 @@ async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement
     })
 }
 
+/// The sandbox's route identity node and execution generation, and the last
+/// execution generation its provenance reserved; an error when it lacks
+/// either row.
+async fn route_and_reservation(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(NodeId, i64, i64)> {
+    let route = stored_route_identity(pool, sandbox_id).await?;
+    let (_, last_execution_generation) = stored_route_provenance(pool, sandbox_id).await?;
+    Ok((
+        NodeId::from_uuid(route.current_node_id),
+        route.execution_generation,
+        last_execution_generation,
+    ))
+}
+
 #[rstest::rstest]
 #[case::explicit(None)]
 #[case::command(Some(ExecutionActivityKind::Command))]
@@ -662,17 +678,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
         .ok()
         .map(|record| record.status);
     let placed = placement(&fixture.pool, sandbox_id).await?;
-    let route = sqlx::query_as::<_, (NodeId, i64, i64)>(sql!(
-        "SELECT route.current_node_id, route.execution_generation,
-                provenance.last_execution_generation
-           FROM sandbox_direct_route_identities route
-           JOIN sandbox_direct_route_provenance provenance
-             ON provenance.sandbox_id = route.sandbox_id
-          WHERE route.sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let route = route_and_reservation(&fixture.pool, sandbox_id).await?;
     let restored_elsewhere = Placement {
         lifecycle: "started".to_owned(),
         placement: "on_node".to_owned(),
@@ -846,19 +852,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
                 }
             }
         };
-        let route = || async {
-            sqlx::query_as::<_, (NodeId, i64, i64)>(sql!(
-                "SELECT route.current_node_id, route.execution_generation,
-                        provenance.last_execution_generation
-                   FROM sandbox_direct_route_identities route
-                   JOIN sandbox_direct_route_provenance provenance
-                     ON provenance.sandbox_id = route.sandbox_id
-                  WHERE route.sandbox_id = $1"
-            ))
-            .bind(sandbox_id.as_uuid())
-            .fetch_one(&fixture.pool)
-            .await
-        };
+        let route = || route_and_reservation(&fixture.pool, sandbox_id);
 
         if first_wake_fails {
             source.fail_next_wake(sandbox_id.to_string()).await;

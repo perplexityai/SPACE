@@ -13,6 +13,14 @@ postgres = ["node_direct", "sandbox_direct_route_identities", "sandbox_direct_ro
 [lints]
 workspace = true
 
+[features]
+default = []
+# Exposes `test_support::provenance`, a read of a sandbox's stored route and
+# execution generations, to other crates' test suites as a dev-dependency
+# feature, for the Direct substrate's route-provenance tests. This crate's
+# unit tests get it under `cfg(test)`.
+test-support = []
+
 [dependencies]
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["derive", "json", "postgres", "time", "uuid"] }

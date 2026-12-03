@@ -38,5 +38,8 @@ pub mod nodes;
 pub mod route_identities;
 pub mod route_provenance;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests;

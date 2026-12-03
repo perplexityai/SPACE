@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::route_identities::{self, RouteIdentityRow};
 use crate::route_provenance::{self, ReservedGenerations};
+use crate::test_support::provenance;
 
 async fn sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
     insert_suspended_sandbox(
@@ -93,17 +94,6 @@ async fn retain(
     .await?;
     tx.commit().await?;
     Ok(())
-}
-
-async fn provenance(pool: &PgPool, sandbox_id: SandboxId) -> TestDbResult<Option<(i64, i64)>> {
-    Ok(sqlx::query_as::<_, (i64, i64)>(sql!(
-        "SELECT last_route_generation, last_execution_generation
-         FROM sandbox_direct_route_provenance
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_optional(pool)
-    .await?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -341,6 +331,41 @@ async fn provenance_retains_only_higher_generations() -> TestDbResult<()> {
         provenance(pool, sandbox_id).await?,
         Some((8, 9)),
         "a route identity below the stored generations keeps them"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_support_provenance_reads_each_sandboxes_stored_generations() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    let other_id = sandbox(pool).await?;
+    let route = |value| RouteGeneration::new(value).expect("positive route generation");
+    let execution = |value| ExecutionGeneration::new(value).expect("positive execution generation");
+
+    assert_eq!(provenance(pool, sandbox_id).await?, None);
+    // Unequal generations tell the two columns apart.
+    retain(pool, sandbox_id, route(3), execution(5)).await?;
+    retain(pool, other_id, route(8), execution(2)).await?;
+    assert_eq!(provenance(pool, sandbox_id).await?, Some((3, 5)));
+    assert_eq!(provenance(pool, other_id).await?, Some((8, 2)));
+
+    let reserved = route_provenance::advance_generations(pool, sandbox_id)
+        .await?
+        .expect("the sandbox has provenance");
+    assert_eq!(
+        provenance(pool, sandbox_id).await?,
+        Some((
+            reserved.last_route_generation,
+            reserved.last_execution_generation
+        )),
+        "reads what the reservation returned"
+    );
+    assert_eq!(
+        provenance(pool, other_id).await?,
+        Some((8, 2)),
+        "another sandbox's reservation leaves this one"
     );
     Ok(())
 }

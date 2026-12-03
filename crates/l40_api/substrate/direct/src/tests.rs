@@ -1028,6 +1028,14 @@ async fn stored_route_identity(
         .ok_or_else(|| format!("sandbox {sandbox_id} has no route identity").into())
 }
 
+/// The sandbox's stored Direct route provenance as `(last_route_generation,
+/// last_execution_generation)`; an error when it has none.
+async fn stored_route_provenance(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(i64, i64)> {
+    pplx_space_direct_store::test_support::provenance(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no route provenance").into())
+}
+
 /// Store a Direct route identity (substrate `space`, no pod UID) on `node_id`
 /// for a sandbox that has none, through the guarded write owned restores and
 /// pooled claims use. Unlike them it writes no route provenance:
@@ -3589,14 +3597,7 @@ async fn direct_route_provenance_survives_active_receipt_clear() -> TestResult {
         .clear_direct_route_identity(sandbox_id)
         .await?;
 
-    let retained: (i64, i64) = sqlx::query_as(sql!(
-        "SELECT last_route_generation, last_execution_generation
-         FROM sandbox_direct_route_provenance
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
     assert_eq!(retained, (7, 7));
 
     let target_node_id = NodeId::new();
@@ -3641,14 +3642,7 @@ async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> Te
         route_identity(&fixture.pool, sandbox_id).await?.is_none(),
         "the clear must delete the active receipt"
     );
-    let retained: (i64, i64) = sqlx::query_as(sql!(
-        "SELECT last_route_generation, last_execution_generation
-         FROM sandbox_direct_route_provenance
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
     assert_eq!(retained, (7, 9));
     Ok(())
 }
@@ -3726,14 +3720,7 @@ async fn direct_reservation_recovers_authoritative_source_node_provenance() -> T
         reserved.current_node_id.as_deref(),
         Some(target_node_id.to_string().as_str())
     );
-    let retained: (i64, i64) = sqlx::query_as(sql!(
-        "SELECT last_route_generation, last_execution_generation
-         FROM sandbox_direct_route_provenance
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_one(&fixture.pool)
-    .await?;
+    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
     assert_eq!(retained, (10, 10));
     drop(server);
     Ok(())
