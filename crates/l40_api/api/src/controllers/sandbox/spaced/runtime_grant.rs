@@ -28,7 +28,7 @@ impl GuestAccess<'_> {
             &self.lifecycle.substrate,
             self.lifecycle.cluster_admission.as_ref(),
             true, // initial connect → charge the dormant entrypoint wake
-            self.controller.route_ed25519_authority.as_deref(),
+            self.route_ed25519_authority.as_deref(),
             db,
             sandbox,
             metric_identity,

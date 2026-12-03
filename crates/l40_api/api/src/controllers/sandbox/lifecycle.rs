@@ -1,10 +1,10 @@
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 #[cfg(test)]
+use super::SandboxController;
+#[cfg(test)]
 use super::responses::update_and_fetch_post_wake_sandbox;
-use super::{
-    DEFAULT_BLOCKING_WAIT_TIMEOUT, SandboxController, sandbox_store_db_error, wake_completion,
-};
+use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error, wake_completion};
 use crate::client_live_cap::{LiveHandoff, LiveReservation};
 #[cfg(test)]
 use crate::controllers::ControllerRetryAfterCause;
@@ -630,8 +630,8 @@ pub(super) async fn charge_control_wake_activation(
     charge_implicit_activation(admission, sandbox).await
 }
 
-impl super::sandbox_lifecycle::SandboxLifecycle {
-    pub(super) async fn resume_request_with_current_policy(
+impl super::lifecycle_controller::LifecycleController {
+    async fn resume_request_with_current_policy(
         &self,
         db: &Db,
         id: SandboxId,
@@ -717,7 +717,7 @@ impl super::sandbox_lifecycle::SandboxLifecycle {
     /// token, then charge the cluster bucket. The reservation is `None` when
     /// the action isn't charged here or no cap applies; hold it until the
     /// action ends, and keep it if the action succeeds.
-    pub(super) async fn admit_action_cluster_activation(
+    async fn admit_action_cluster_activation(
         &self,
         action: SandboxAction,
         lifecycle: Option<SandboxLifecycle>,
@@ -842,7 +842,7 @@ async fn run_stop_or_kill(
     }
 }
 
-impl super::sandbox_lifecycle::SandboxLifecycle {
+impl super::lifecycle_controller::LifecycleController {
     async fn delete_observed_sandbox(&self, db: &Db, id: SandboxId) -> Result<(), ControllerError> {
         let observed = pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
             db,
@@ -2148,9 +2148,7 @@ impl super::sandbox_lifecycle::SandboxLifecycle {
             "status": status.as_str(),
         }))
     }
-}
 
-impl SandboxController {
     pub async fn stats(
         &self,
         db: &Db,
@@ -2214,7 +2212,7 @@ mod characterization_tests;
 #[cfg(all(test, feature = "kubernetes"))]
 mod kubernetes_suspend_tests;
 
-// Coverage-gap acknowledgment: `SandboxController::control_runtime_client`'s
+// Coverage-gap acknowledgment: `LifecycleController::control_runtime_client`'s
 // ordering invariant (drain check must run before any substrate call that can
 // implicit-recover a pod) is not unit-testable here because the `Substrate`
 // enum dispatches to concrete `direct::DirectSubstrate` / kubernetes impls and

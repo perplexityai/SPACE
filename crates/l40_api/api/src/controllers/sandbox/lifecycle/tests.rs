@@ -1134,14 +1134,14 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
                 crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
             ));
         let mut client = controller
-            .lifecycle
-            .substrate
+            .substrate()
             .runtime_client(
                 id,
                 crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
         let request = controller
+            .lifecycle
             .resume_request_with_current_policy(
                 &Db::from(db.pool.clone()),
                 id,

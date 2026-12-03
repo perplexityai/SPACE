@@ -391,10 +391,11 @@ impl GuestAccess<'_> {
         })?;
 
         if invalidated {
-            let controller = self.controller.clone();
+            let lifecycle = self.lifecycle.clone();
+            let route_ed25519_authority = self.route_ed25519_authority.clone();
             let db = db.clone();
             tokio::spawn(async move {
-                controller
+                GuestAccess::new(&lifecycle, &route_ed25519_authority)
                     .recover_loopback_bridge_after_proxy_failure(db, sandbox_id, port)
                     .await;
             });
@@ -403,7 +404,7 @@ impl GuestAccess<'_> {
         Ok(())
     }
 
-    pub(super) async fn recover_loopback_bridge_after_proxy_failure(
+    async fn recover_loopback_bridge_after_proxy_failure(
         &self,
         db: Db,
         sandbox_id: SandboxId,
@@ -507,7 +508,7 @@ impl GuestAccess<'_> {
         };
 
         let request = match loopback_bridge_request(
-            self.controller.route_ed25519_authority.as_deref(),
+            self.route_ed25519_authority.as_deref(),
             &sandbox,
             pplx_space_sbx_mgr_client::proto::SpacedCloseLoopbackBridgeRequest {
                 sandbox_id: sandbox_id.to_string(),
@@ -604,7 +605,7 @@ impl GuestAccess<'_> {
         // and marking `applied` while clients hit 502 is the failure mode this
         // path is meant to prevent.
         let request = loopback_bridge_request(
-            self.controller.route_ed25519_authority.as_deref(),
+            self.route_ed25519_authority.as_deref(),
             sandbox,
             pplx_space_sbx_mgr_client::proto::SpacedOpenLoopbackBridgeRequest {
                 sandbox_id,

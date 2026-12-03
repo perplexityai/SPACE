@@ -496,8 +496,8 @@ pub struct SandboxController {
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
     /// The substrate, cluster admission and feature flags, which the
-    /// lifecycle methods own ([`sandbox_lifecycle::SandboxLifecycle`]).
-    lifecycle: sandbox_lifecycle::SandboxLifecycle,
+    /// lifecycle methods own ([`lifecycle_controller::LifecycleController`]).
+    lifecycle: lifecycle_controller::LifecycleController,
     twin_worker_reader: super::substrate::TwinWorkerReader,
     route_ed25519_authority:
         Option<std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>>,
@@ -542,7 +542,7 @@ impl SandboxController {
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,
-            lifecycle: sandbox_lifecycle::SandboxLifecycle {
+            lifecycle: lifecycle_controller::LifecycleController {
                 substrate,
                 cluster_admission: None,
                 feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
@@ -824,6 +824,7 @@ mod guest_access;
 mod guest_access_delegates;
 mod ingress;
 pub(crate) mod lifecycle;
+mod lifecycle_controller;
 mod lifecycle_delegates;
 pub(crate) mod list_page;
 pub mod memory_drop;
@@ -831,7 +832,6 @@ mod org;
 mod ports;
 mod queries;
 mod responses;
-mod sandbox_lifecycle;
 pub(crate) mod spaced;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;

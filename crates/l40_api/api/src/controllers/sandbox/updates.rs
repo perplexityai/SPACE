@@ -1,4 +1,6 @@
-use super::{SandboxController, sandbox_store_db_error};
+#[cfg(test)]
+use super::SandboxController;
+use super::sandbox_store_db_error;
 use crate::controllers::auto_lifecycle::validate_v1_policy;
 use crate::controllers::substrate::{
     RuntimeCall, RuntimeClient, RuntimeRpcError, SubstrateAdapter, SubstrateError,
@@ -349,7 +351,7 @@ where
     }
 }
 
-impl super::sandbox_lifecycle::SandboxLifecycle {
+impl super::lifecycle_controller::LifecycleController {
     pub async fn set_snapshots_enabled_desired(
         &self,
         db: &Db,
@@ -387,9 +389,7 @@ impl super::sandbox_lifecycle::SandboxLifecycle {
             "reconcile_error": null,
         }))
     }
-}
 
-impl SandboxController {
     pub async fn set_auto_lifecycle_policy(
         &self,
         db: &Db,
@@ -409,10 +409,8 @@ impl SandboxController {
 
         Ok(())
     }
-}
 
-impl super::sandbox_lifecycle::SandboxLifecycle {
-    pub(super) async fn persist_auto_lifecycle_policy(
+    async fn persist_auto_lifecycle_policy(
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         policy: &AutoLifecyclePolicy,
@@ -637,7 +635,7 @@ impl super::sandbox_lifecycle::SandboxLifecycle {
         Ok((client, generation))
     }
 
-    pub(super) async fn send_access_idle_deadline(
+    async fn send_access_idle_deadline(
         &self,
         mut client: RuntimeClient,
         sandbox_id: SandboxId,

@@ -1,59 +1,32 @@
-//! [`SandboxController`]'s one-line delegates to [`SandboxLifecycle`], so its
-//! callers keep calling the controller.
+//! [`SandboxController`]'s one-line delegates to [`LifecycleController`], so
+//! its callers keep calling the controller: one for every `pub` method, and
+//! for every other method that something outside the lifecycle calls.
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;
-use super::sandbox_lifecycle::SandboxLifecycle;
+#[cfg(doc)]
+use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
 use crate::controllers::ControllerError;
 use crate::controllers::substrate::{ActivationClient, RuntimeClient};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::{Sandbox, SandboxActivationRequest};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
 
 impl SandboxController {
-    #[cfg(test)]
-    pub(super) async fn resume_request_with_current_policy(
-        &self,
-        db: &Db,
-        id: SandboxId,
-        client: &mut RuntimeClient,
-        activation: crate::controllers::substrate::ActivationOptions,
-    ) -> Result<pplx_space_sbx_mgr_client::proto::ResumeRequest, ControllerError> {
-        self.lifecycle
-            .resume_request_with_current_policy(db, id, client, activation)
-            .await
-    }
-
-    pub(super) async fn reachable_runtime_client_or_unavailable(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<RuntimeClient, ControllerError> {
-        self.lifecycle
-            .reachable_runtime_client_or_unavailable(sandbox_id)
-            .await
-    }
-
+    /// Forwards to [`LifecycleController::admit_cluster_cold_create`]; see its contract.
+    ///
+    /// [`LifecycleController::admit_cluster_activation`] for a cold create,
+    /// the one activation that always builds a new pod kube-scheduler places,
+    /// which the slot check also reads.
     pub(super) async fn admit_cluster_cold_create(&self) -> Result<(), ControllerError> {
         self.lifecycle.admit_cluster_cold_create().await
     }
 
-    #[cfg(all(test, feature = "kubernetes"))]
-    pub(super) async fn admit_action_cluster_activation(
-        &self,
-        action: SandboxAction,
-        lifecycle: Option<pplx_space_sandbox_model::SandboxLifecycle>,
-        sandbox_id: SandboxId,
-        attribution: &crate::controllers::substrate::ActivationAttribution,
-    ) -> Result<Option<crate::client_live_cap::LiveReservation>, ControllerError> {
-        self.lifecycle
-            .admit_action_cluster_activation(action, lifecycle, sandbox_id, attribution)
-            .await
-    }
-
+    /// Forwards to [`LifecycleController::delete`]; see its contract.
     pub async fn delete(
         &self,
         db: &Db,
@@ -63,6 +36,7 @@ impl SandboxController {
         self.lifecycle.delete(db, id, sandbox).await
     }
 
+    /// Forwards to [`LifecycleController::delete_control_plane`]; see its contract.
     pub async fn delete_control_plane(
         &self,
         db: &Db,
@@ -72,6 +46,7 @@ impl SandboxController {
         self.lifecycle.delete_control_plane(db, id, sandbox).await
     }
 
+    /// Forwards to [`LifecycleController::action`]; see its contract.
     #[allow(clippy::too_many_arguments)]
     pub async fn action(
         &self,
@@ -96,6 +71,17 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to [`LifecycleController::stats`]; see its contract.
+    pub async fn stats(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        id: SandboxId,
+    ) -> Result<pplx_space_sbx_mgr_client::proto::StatsResponse, ControllerError> {
+        self.lifecycle.stats(db, sandbox, id).await
+    }
+
+    /// Forwards to [`LifecycleController::control_runtime_client`]; see its contract.
     pub(crate) async fn control_runtime_client(
         &self,
         db: &Db,
@@ -107,6 +93,7 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to [`LifecycleController::set_snapshots_enabled_desired`]; see its contract.
     pub async fn set_snapshots_enabled_desired(
         &self,
         db: &Db,
@@ -118,14 +105,30 @@ impl SandboxController {
             .await
     }
 
-    pub(super) async fn persist_auto_lifecycle_policy(
-        tx: &mut Tx<'_>,
-        sandbox_id: SandboxId,
-        policy: &AutoLifecyclePolicy,
+    /// Forwards to [`LifecycleController::set_auto_lifecycle_policy`]; see its contract.
+    pub async fn set_auto_lifecycle_policy(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        policy: AutoLifecyclePolicy,
     ) -> Result<(), ControllerError> {
-        SandboxLifecycle::persist_auto_lifecycle_policy(tx, sandbox_id, policy).await
+        self.lifecycle
+            .set_auto_lifecycle_policy(db, sandbox, policy)
+            .await
     }
 
+    /// Forwards to [`LifecycleController::set_access_idle_timeout`]; see its contract.
+    ///
+    /// Persist timeout intent. With `space-api-timeout-lock-bypass` on, a call
+    /// that leaves the normalized policy unchanged and matches any
+    /// `expected_policy` is decided from one unlocked read when that read
+    /// settles runtime presence: created, paused or suspended (stored only),
+    /// or started with a known execution generation (runtime reset). Such a
+    /// call is ordered before any writer still holding the sandbox row lock.
+    /// Every other call reads under the row lock, so its absence decision
+    /// serializes with execution acquisition. The request budget includes
+    /// the transaction and any observation of an already-owned activation;
+    /// this never starts one.
     pub(crate) async fn set_access_idle_timeout(
         &self,
         db: &Db,
@@ -147,6 +150,7 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to [`LifecycleController::update_access_idle_deadline`]; see its contract.
     pub(crate) async fn update_access_idle_deadline(
         &self,
         sandbox: &Sandbox,
@@ -159,28 +163,7 @@ impl SandboxController {
             .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn send_access_idle_deadline(
-        &self,
-        client: RuntimeClient,
-        sandbox_id: SandboxId,
-        generation: i64,
-        observed_at: prost_types::Timestamp,
-        deadline: tokio::time::Instant,
-        operation: AccessIdleOperation,
-    ) -> Result<(), ControllerError> {
-        self.lifecycle
-            .send_access_idle_deadline(
-                client,
-                sandbox_id,
-                generation,
-                observed_at,
-                deadline,
-                operation,
-            )
-            .await
-    }
-
+    /// Forwards to [`LifecycleController::touch_auto_lifecycle_access_if_started`]; see its contract.
     pub(crate) async fn touch_auto_lifecycle_access_if_started(
         &self,
         sandbox: &Sandbox,
@@ -191,6 +174,7 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to [`LifecycleController::rollback`]; see its contract.
     pub async fn rollback(
         &self,
         db: &Db,
@@ -204,6 +188,7 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to [`LifecycleController::rollback_created_sandbox`]; see its contract.
     pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
         self.lifecycle
             .rollback_created_sandbox(db, sandbox_id)
