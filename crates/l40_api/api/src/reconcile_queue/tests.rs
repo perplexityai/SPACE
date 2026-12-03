@@ -260,13 +260,13 @@ mod postgres_tests {
             publish.is_ok() && enqueue.is_ok(),
             "publish={publish:?}, port {operation:?}={enqueue:?}"
         );
-        let mirrored = sqlx::query_scalar::<_, Uuid>(sql!(
-            "SELECT artifact_id FROM node_local_backup_pending WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(mirrored, artifact);
+        let mirrored =
+            pplx_space_sandbox_store::test_support::reads::node_local_backup_rows(pool, node_id)
+                .await?
+                .into_iter()
+                .find(|row| row.sandbox_id == sandbox_id)
+                .ok_or("the census must mirror the sandbox's pending backup")?;
+        assert_eq!(mirrored.artifact_id.as_uuid(), artifact);
         Ok(())
     }
 

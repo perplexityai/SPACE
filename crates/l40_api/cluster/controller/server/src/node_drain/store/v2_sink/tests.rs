@@ -22,6 +22,7 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::k8s_executions::{claim, pool_claim::insert_first_generation};
+use pplx_space_sandbox_store::test_support::reads::{SandboxRowVersion, sandbox_row_version};
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::upload::finalize_attempt;
@@ -586,21 +587,11 @@ async fn a_full_evacuation_is_recorded_once_durable_and_writes_nothing() -> Test
         ("unprojected", unprojected, "not yet"),
         ("another artifact kind", other_kind, "not yet"),
     ] {
-        let before: String = sqlx::query_scalar(sql!(
-            "SELECT row_to_json(s)::TEXT FROM sandboxes s WHERE s.id = $1"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
+        let before = row_version(pool, id).await?;
         for _ in 0..2 {
             assert_eq!(read(pool, node, id, artifact).await?, expected, "{case}");
         }
-        let after: String = sqlx::query_scalar(sql!(
-            "SELECT row_to_json(s)::TEXT FROM sandboxes s WHERE s.id = $1"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
+        let after = row_version(pool, id).await?;
         assert_eq!(after, before, "{case}: nothing written");
     }
     Ok(())
@@ -776,14 +767,12 @@ async fn a_markerless_suspended_row_is_recorded_once_its_artifact_and_a_fresh_sn
     Ok(())
 }
 
-/// The whole row as JSON text: equal before and after iff nothing wrote it.
-async fn row_image(pool: &PgPool, id: SandboxId) -> TestResult<String> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT to_jsonb(s)::TEXT FROM sandboxes s WHERE s.id = $1"
-    ))
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
+/// The row's version: equal before and after iff nothing wrote it, a write
+/// that changes no value included.
+async fn row_version(pool: &PgPool, id: SandboxId) -> TestResult<SandboxRowVersion> {
+    Ok(sandbox_row_version(pool, id)
+        .await?
+        .ok_or("the sandboxes row is missing")?)
 }
 
 /// A v2 drain doesn't move a stopped sandbox: a stopped sandbox's disk the
@@ -810,7 +799,7 @@ async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
     .await?;
     let disk = Uuid::now_v7();
     catalog(pool, id, disk, "disk", "ready").await?;
-    let before = row_image(pool, id).await?;
+    let before = row_version(pool, id).await?;
     let entry = |kind: ArtifactKind| DrainEvacuated {
         sandbox_id: id.to_string(),
         artifact_kind: kind as i32,
@@ -820,7 +809,11 @@ async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
         record_v2_evacuated(pool, node, &entry(ArtifactKind::Disk)).await?,
         EvacuationRecord::NotYet(DISK_NOT_RECORDED.to_owned())
     );
-    assert_eq!(row_image(pool, id).await?, before, "the row isn't written");
+    assert_eq!(
+        row_version(pool, id).await?,
+        before,
+        "the row isn't written"
+    );
     // A stopped row reported with a full snapshot stays on the node.
     assert_eq!(
         record_v2_evacuated(pool, node, &entry(ArtifactKind::Full)).await?,
@@ -1282,15 +1275,15 @@ async fn the_drained_tick_counts_each_durable_suspended_row_once_and_writes_no_s
     // Suspended on the node with no ready snapshot: only durability keeps it
     // out of the count.
     let not_durable = suspended(pool, node_id).await?;
-    let images = |ids: Vec<SandboxId>| async move {
-        let mut images = Vec::new();
+    let versions = |ids: Vec<SandboxId>| async move {
+        let mut versions = Vec::new();
         for id in ids {
-            images.push(row_image(pool, id).await?);
+            versions.push(row_version(pool, id).await?);
         }
-        TestResult::Ok(images)
+        TestResult::Ok(versions)
     };
     let all = vec![unreported, recorded, stopped, not_durable];
-    let before = images(all.clone()).await?;
+    let before = versions(all.clone()).await?;
 
     let total = || async {
         let (_, _, status, _) = columns(pool, node_id).await?;
@@ -1306,7 +1299,7 @@ async fn the_drained_tick_counts_each_durable_suspended_row_once_and_writes_no_s
     expected.sort();
     assert_eq!(total().await?, expected, "each durable row counted once");
     assert_eq!(
-        images(all.clone()).await?,
+        versions(all.clone()).await?,
         before,
         "a sandbox row was written"
     );

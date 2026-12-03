@@ -11,9 +11,10 @@ use pplx_space_node_registration_store::direct::{self, AdminNodeRow};
 use pplx_space_node_registration_store::{
     K8sNodeRegistration, drain_write, inventory, lookup, register_k8s_node, tombstone,
 };
-use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
+use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
+use pplx_space_sandbox_store::test_support::reads::stored_pod_uid;
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use serde_json::Value as JsonValue;
@@ -79,7 +80,7 @@ use stopped_restore_selector_tests::{
 /// asserts on, means one `insta` snapshot pins the full row shape instead of
 /// a hand-picked subset. `pod_uid` is the stored text, not the read verbs'
 /// trimmed value, so a blank UID left by a cleanup reads as `""`, not as NULL.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct ExecutionByGenerationRow {
     lifecycle: String,
     state: String,
@@ -92,16 +93,17 @@ async fn execution_by_generation_row(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult<ExecutionByGenerationRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.state, e.active, e.pod_uid
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1 AND e.generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(pool)
-    .await?)
+    let lifecycle = stored_sandbox_record(pool, sandbox_id).await?.lifecycle;
+    let execution = stored_execution(pool, sandbox_id, generation).await?;
+    let pod_uid = stored_pod_uid(pool, sandbox_id, generation)
+        .await?
+        .ok_or("the sandbox has no execution at that generation")?;
+    Ok(ExecutionByGenerationRow {
+        lifecycle,
+        state: execution.state,
+        active: execution.active,
+        pod_uid,
+    })
 }
 
 /// Typed reader for a `sandboxes` row's restore-lifecycle columns, keyed by
@@ -5670,15 +5672,9 @@ async fn persist_pod_metadata_normalizes_blank_pod_uid_to_null(
         )
         .await?;
 
-    let active_pod_uid: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT pod_uid
-         FROM sandbox_k8s_executions
-         WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .fetch_one(&fixture.pool)
-    .await?;
+    let active_pod_uid = stored_pod_uid(&fixture.pool, sandbox_id, execution.generation)
+        .await?
+        .ok_or("the sandbox has no execution at that generation")?;
     assert_eq!(active_pod_uid, None);
 
     Ok(())
@@ -8781,17 +8777,9 @@ async fn forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable(
         )
         .await?;
 
-    let fresh_query = format!(
-        "SELECT EXISTS (
-             SELECT 1 FROM sandboxes s WHERE s.id = $1 AND {}
-         )",
-        fresh_ready_snapshot_exists("s")
-    );
-    let selectable_before: bool =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(fresh_query.as_str())))
-            .bind(sandbox_id)
-            .fetch_one(&fixture.pool)
-            .await?;
+    let selectable_before = eval_fresh_ready_snapshot_exists(&fixture.pool, sandbox_id)
+        .await?
+        .unwrap_or(false);
     assert!(
         selectable_before,
         "the ready snapshot must be selectable before the retire"
@@ -8811,11 +8799,9 @@ async fn forget_pod_tracking_preserve_keeps_markerless_snapshot_selectable(
         "a preserving retire must not bump placement_changed_at"
     );
 
-    let selectable_after: bool =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(fresh_query.as_str())))
-            .bind(sandbox_id)
-            .fetch_one(&fixture.pool)
-            .await?;
+    let selectable_after = eval_fresh_ready_snapshot_exists(&fixture.pool, sandbox_id)
+        .await?
+        .unwrap_or(false);
     assert!(
         selectable_after,
         "the ready snapshot must stay selectable after a preserving retire — \

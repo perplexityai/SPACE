@@ -43,7 +43,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db, try_pg_test_db};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_execution_spec::DiskIoLimits;
-use pplx_space_sandbox_portability::fresh_ready_snapshot_exists;
+use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::create::{
@@ -434,12 +434,9 @@ fn min_age() -> PositiveDuration {
 }
 
 async fn wake_selector_admits(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    let fresh = fresh_ready_snapshot_exists("s");
-    let query = format!("SELECT {fresh} FROM sandboxes s WHERE s.id = $1");
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?)
+    Ok(eval_fresh_ready_snapshot_exists(pool, sandbox_id)
+        .await?
+        .ok_or("the sandboxes row is missing")?)
 }
 
 #[test]

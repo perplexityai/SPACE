@@ -348,15 +348,16 @@ impl Mirror {
     }
 
     async fn queue(&self) -> TestResult<Vec<(SandboxId, Uuid, String)>> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT sandbox_id, artifact_id, artifact_kind
-               FROM node_local_backup_pending
-              WHERE node_id = $1
-              ORDER BY sandbox_id"
-        ))
-        .bind(self.node_id)
-        .fetch_all(self.pool())
-        .await?)
+        Ok(
+            pplx_space_sandbox_store::test_support::reads::node_local_backup_rows(
+                self.pool(),
+                self.node_id,
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.sandbox_id, row.artifact_id.as_uuid(), row.artifact_kind))
+            .collect(),
+        )
     }
 
     async fn gate(&self) -> TestResult<Option<OffsetDateTime>> {
