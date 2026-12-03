@@ -3277,6 +3277,21 @@ class TcpTarget:
 
 
 @dataclass(frozen=True)
+class FirewallRulesReadback:
+    """One `nft -j list table ip space_firewall_rules` in a slot's network namespace.
+
+    `netns` is the name the node's lookup found; `exit_code`, `stdout` and
+    `stderr` are nft's own.
+    """
+
+    node_name: str
+    netns: str
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
 class TcpProbe:
     """Whether a TCP connect from one network namespace completed.
 

@@ -134,6 +134,7 @@ from space_smoke.execution_environment import (
     catalog_reference,
     expect_runtime,
 )
+from space_smoke.firewall_rules import FirewallRulesAssertions, FirewallRulesControl
 from space_smoke.runtime_upgrade_campaign import CampaignControl, TemplateCampaignAssertions
 from space_smoke.warm_pool_policy import (
     WarmPoolPolicyAssertions,
@@ -3012,6 +3013,34 @@ class KindAdmin(ScenarioFixture):
                 self, self._campaign_control, self._context.scope
             )
         return self._campaign_assertions
+
+    _probe_sandboxes: EcwScenarioSandboxes | None = None
+
+    def create_probe_sandbox(self) -> Ecw:
+        """Another run-owned sandbox of this scenario's template, with internet access, to probe from.
+
+        Created only when called, so a scenario creates it once the bench is
+        ready for it; cleanup is armed before the create.
+        """
+
+        if self._probe_sandboxes is None:
+            raise SmokeConfigurationError("probe sandboxes need the kind backend and the ECW SDK surface")
+        return Ecw(self._context, self._probe_sandboxes.create(allow_internet_access=True), self._probe_sandboxes)
+
+    _firewall_rules_control: FirewallRulesControl | None = None
+    _firewall_rules_assertions: FirewallRulesAssertions | None = None
+
+    @property
+    def firewall_rules(self) -> FirewallRulesAssertions:
+        """Firewall rules rollouts, pushed and read through the admin API and judged on the workers."""
+
+        if self._firewall_rules_control is None:
+            raise SmokeConfigurationError("firewall rules control is only available on the kind backend")
+        if self._firewall_rules_assertions is None:
+            self._firewall_rules_assertions = FirewallRulesAssertions(
+                self, self._firewall_rules_control, self._context.scope, self.create_probe_sandbox
+            )
+        return self._firewall_rules_assertions
 
     _warm_pool_policy_control: WarmPoolPolicyControl | None = None
     _warm_pool_policy_ecw: WarmPoolPolicyEcw | None = None
