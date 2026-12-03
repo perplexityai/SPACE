@@ -108,7 +108,8 @@ pub enum Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unknown {
-    /// Not a slot the apply takes, such as a transitional one.
+    /// Not a slot the apply takes, such as a transitional one, or not yet
+    /// reached since it last changed.
     Ineligible,
     NamespaceMissing,
     NamespaceUnreadable,
@@ -128,6 +129,24 @@ pub enum Refusal {
     /// The job panicked, or never ran.
     #[error("the observation job did not finish")]
     Unfinished,
+}
+
+/// What apply work says of a slot. A closure only answers `applying`.
+pub(crate) trait Progress: Send + 'static {
+    /// Apply work for this target and generation is pending.
+    fn applying(&self, slot_id: u32, target: &SlotTarget) -> bool;
+
+    /// Whether an eligible slot at this ready seq counts; one changed since
+    /// apply work last reached it reads ineligible until it is reached.
+    fn counts(&self, _slot_id: u32, _seq: u64) -> bool {
+        true
+    }
+}
+
+impl<F: Fn(u32, &SlotTarget) -> bool + Send + 'static> Progress for F {
+    fn applying(&self, slot_id: u32, target: &SlotTarget) -> bool {
+        self(slot_id, target)
+    }
 }
 
 /// An eligible slot the sweep reached, with its namespace pinned if it could be.
@@ -161,15 +180,15 @@ impl NetworkPool {
         .await
     }
 
-    /// `applying` says whether apply work for a target is pending; `budget`
-    /// is how long the sweep keeps starting reads.
+    /// `progress` says what apply work has reached; `budget` is how long the
+    /// sweep keeps starting reads.
     pub(crate) async fn observe_firewall_rules_with(
         self: &Arc<Self>,
         assignments: &Arc<FirewallAssignments>,
         request: (NodeId, u64),
         host: Arc<dyn SlotHost>,
         nft: Arc<Nft<'static>>,
-        applying: impl Fn(u32, &SlotTarget) -> bool + Send + 'static,
+        progress: impl Progress,
         budget: Duration,
     ) -> Result<FirewallObservation, Refusal> {
         let (pool, assignments) = (self.clone(), assignments.clone());
@@ -181,7 +200,7 @@ impl NetworkPool {
                 request,
                 &*host,
                 &*nft,
-                &applying,
+                &progress,
                 deadline,
             )
         };
@@ -202,12 +221,13 @@ fn observe_blocking(
     (node_id, generation): (NodeId, u64),
     host: &dyn SlotHost,
     nft: &Nft<'_>,
-    applying: &dyn Fn(u32, &SlotTarget) -> bool,
+    progress: &dyn Progress,
     deadline: Instant,
 ) -> Result<FirewallObservation, Refusal> {
     let desired = runnable(assignments.current(), node_id, generation)?;
     // An unread inventory reads nothing; the final one reports the gap.
     let records = pool.all_records().unwrap_or_default();
+    let seqs = pool.ready_seqs();
     let (mut slots, mut reached) = (Vec::with_capacity(records.len()), Vec::new());
     for record in records {
         // One job reads every slot, so shutdown and the deadline are checked
@@ -217,14 +237,16 @@ fn observe_blocking(
         }
         let slot_id = record.info.slot;
         let mut target = SlotTarget::of(&record.info);
-        let outcome = if !eligible(record.state, record.health, &record.info.sandbox_id) {
+        let counts = progress.counts(slot_id, seqs.get(&slot_id).copied().unwrap_or(0));
+        let outcome = if !counts || !eligible(record.state, record.health, &record.info.sandbox_id)
+        {
             SlotOutcome::Unknown(Unknown::Ineligible)
         } else if Instant::now() >= deadline {
             // Left unreached, so the census calls it unread.
             SlotOutcome::Unknown(Unknown::Unconfirmed)
         } else {
             let path = host.namespace_path(&record.info);
-            let pending = || applying(slot_id, &target);
+            let pending = || progress.applying(slot_id, &target);
             let (outcome, pinned) = read(&desired.revision, &path, nft, pending);
             target.namespace = pinned.as_ref().map(|(_, namespace)| *namespace);
             reached.push(Reached {
@@ -242,7 +264,7 @@ fn observe_blocking(
         });
     }
     host.observed();
-    let census = finalize(pool, &reached, &mut slots);
+    let census = finalize(pool, progress, &reached, &mut slots);
     // Last, so readings of a superseded generation are never returned.
     runnable(assignments.current(), node_id, generation)?;
     Ok(FirewallObservation {
@@ -287,8 +309,14 @@ fn read(
 
 /// Judges the census on a final inventory, and leaves a reading only if its
 /// slot and namespace are still the ones read.
-fn finalize(pool: &NetworkPool, reached: &[Reached], slots: &mut Vec<SlotEvidence>) -> Census {
+fn finalize(
+    pool: &NetworkPool,
+    progress: &dyn Progress,
+    reached: &[Reached],
+    slots: &mut Vec<SlotEvidence>,
+) -> Census {
     let now = pool.all_records().ok();
+    let seqs = pool.ready_seqs();
     let by_slot: HashMap<_, _> = now
         .iter()
         .flatten()
@@ -336,6 +364,11 @@ fn finalize(pool: &NetworkPool, reached: &[Reached], slots: &mut Vec<SlotEvidenc
             continue;
         }
         let slot_id = record.info.slot;
+        // Changed since the first inventory too: no reading of it counts.
+        if !progress.counts(slot_id, seqs.get(&slot_id).copied().unwrap_or(0)) {
+            account(slots, &mut entries, record, Unknown::Ineligible);
+            continue;
+        }
         let Some(&(index, stands, gone)) = readings.get(&slot_id) else {
             gaps.push(CensusGap::Unread { slot_id });
             account(slots, &mut entries, record, Unknown::Unconfirmed);
@@ -353,7 +386,7 @@ fn finalize(pool: &NetworkPool, reached: &[Reached], slots: &mut Vec<SlotEvidenc
     Census { gaps }
 }
 
-/// Makes `record`'s slot say why its gap is unknown, at its final lifecycle.
+/// Makes `record`'s slot say why it is unknown, at its final lifecycle.
 /// An unreadable namespace at that lifecycle already says why it is unread.
 fn account(
     slots: &mut Vec<SlotEvidence>,

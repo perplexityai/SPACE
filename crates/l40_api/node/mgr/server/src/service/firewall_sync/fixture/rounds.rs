@@ -13,14 +13,14 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use tokio::sync::oneshot;
 
-use super::{BoundSlots, FirewallSync};
+use super::{BoundSlots, Counted, FirewallSync};
 use crate::proto::{
     FirewallRulesCensus, FirewallRulesCensusGap, FirewallRulesCensusGapKind,
     FirewallRulesObservation, FirewallRulesSlotEvidence, FirewallRulesSlotOutcome,
     FirewallRulesSlotReason,
 };
 use crate::slot_pool::firewall_rules::observe::{
-    CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
+    CensusGap, Failure, Progress, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
 };
 use crate::slot_pool::{FirewallObservation, NetworkPool, NotRunnable, SlotTarget};
 
@@ -217,9 +217,11 @@ impl FirewallSync {
                 return;
             }
             let (host, nft) = (sync.fixture.host.clone(), sync.fixture.nft.clone());
-            let pending = sync.clone();
-            let applying = move |slot_id: u32, target: &SlotTarget| {
-                pending.applying(generation, slot_id, target)
+            // After the lock, so a queued sweep doesn't count from an older moment.
+            let progress = Swept {
+                counted: sync.counted(generation),
+                sync: sync.clone(),
+                generation,
             };
             // The record names the node.
             let answer = match sync.assignments.current() {
@@ -230,7 +232,7 @@ impl FirewallSync {
                             (accepted.node_id, generation),
                             host,
                             nft,
-                            applying,
+                            progress,
                             SWEEP_BUDGET,
                         )
                         .await
@@ -274,6 +276,23 @@ impl FirewallSync {
             }),
             Some(Err(_)) => false,
         }
+    }
+}
+
+/// A sweep's view of the binding's apply work.
+struct Swept {
+    sync: Arc<FirewallSync>,
+    generation: u64,
+    counted: Counted,
+}
+
+impl Progress for Swept {
+    fn applying(&self, slot_id: u32, target: &SlotTarget) -> bool {
+        self.sync.applying(self.generation, slot_id, target)
+    }
+
+    fn counts(&self, slot_id: u32, seq: u64) -> bool {
+        self.counted.counts(slot_id, seq)
     }
 }
 

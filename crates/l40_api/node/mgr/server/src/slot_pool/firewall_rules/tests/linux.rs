@@ -23,8 +23,28 @@ pub(crate) fn list(namespace: &TestNamespace, args: &[&str]) -> Value {
 
 /// The owned table in `namespace`, without the handles nft assigns.
 pub(crate) fn owned_table(namespace: &TestNamespace) -> Vec<Value> {
+    owned(namespace.name()).expect("nft lists the owned table")
+}
+
+/// The owned table in the named namespace, if nft lists one, without handles.
+pub(crate) fn owned(namespace: &str) -> Option<Vec<Value>> {
+    let output = list_owned(namespace);
+    output
+        .status
+        .success()
+        .then(|| without_handles(&output.stdout))
+}
+
+fn list_owned(namespace: &str) -> Output {
+    let netns = File::open(format!("/run/netns/{namespace}")).unwrap();
     let table = ["-j", "list", "table", "ip", "space_firewall_rules"];
-    let mut listed = list(namespace, &table)["nftables"].as_array().unwrap()[1..].to_vec();
+    let budget = crate::host_command::PROBE_BUDGET;
+    contained(|| crate::firewall::rules::nft(&netns, &table, b"", budget)).unwrap()
+}
+
+fn without_handles(listing: &[u8]) -> Vec<Value> {
+    let listing: Value = serde_json::from_slice(listing).unwrap();
+    let mut listed = listing["nftables"].as_array().unwrap()[1..].to_vec();
     for object in &mut listed {
         for body in object.as_object_mut().unwrap().values_mut() {
             body.as_object_mut().unwrap().remove("handle");

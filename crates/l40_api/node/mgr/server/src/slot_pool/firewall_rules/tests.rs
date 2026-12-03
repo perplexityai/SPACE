@@ -246,6 +246,27 @@ pub(crate) fn busy(pool: &Arc<NetworkPool>, slot_id: u32) -> impl Send {
     SlotGuard::try_acquire(pool, slot_id).unwrap()
 }
 
+/// Claims the slot as a create, reset or destroy does, until dropped.
+pub(crate) fn claimed(pool: &Arc<NetworkPool>, slot_id: u32) -> impl Send {
+    let claim = super::super::reset::ResetClaim::acquire(pool, slot_id).unwrap();
+    // As a finished transition does, so the release asks for no reset.
+    claim.disarm();
+    claim
+}
+
+/// Revalidates the ready slot as startup recovery and adoption do.
+pub(crate) fn revalidate(pool: &NetworkPool, slot_id: u32) {
+    let generation = pool.record(slot_id).unwrap().unwrap().info.generation;
+    let update = crate::slot_pool::ReadyValidationUpdate::Healthy {
+        slot_id,
+        generation,
+        previous_state: SlotState::Ready,
+    };
+    let mut conn = pool.db.lock().unwrap();
+    crate::slot_pool::apply_ready_validation_updates(&mut conn, pool, &pool.config(), &[update])
+        .unwrap();
+}
+
 /// Poisons the pool's store lock, so every read of it fails.
 pub(crate) fn poison(pool: &Arc<NetworkPool>) {
     let pool = pool.clone();
@@ -532,7 +553,8 @@ fn only_healthy_ready_or_leased_slots_are_eligible() {
 }
 
 // Catches nft run, ownership skipped or kept, the assignment read early or
-// after the target checks, or work started during shutdown.
+// after the target checks, a changed target owned before it is refused, or
+// work started during shutdown.
 #[tokio::test]
 async fn refusals_never_run_nft() {
     let (pool, _jobs) = pool(1);
@@ -606,6 +628,15 @@ async fn refusals_never_run_nft() {
     ] {
         assert!(matches!(refused(0, Some(expected)).await, NotRun::Changed));
     }
+    // Work listed for the slot while idle doesn't read busy while the lease's start holds it.
+    let start = busy(&pool, 0);
+    let idle = SlotTarget {
+        slot_generation: 1,
+        sandbox_id: None,
+        namespace: None,
+    };
+    assert!(matches!(refused(0, Some(idle)).await, NotRun::Changed));
+    drop(start);
 
     std::fs::remove_file(host.link(0)).unwrap();
     assert!(matches!(

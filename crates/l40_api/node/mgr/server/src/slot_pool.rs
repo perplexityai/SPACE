@@ -452,6 +452,12 @@ pub struct NetworkPool {
     // Slots owned by a live `reset::SlotGuard`; only a guard inserts or removes
     // an entry. The scheduler and worker read it directly; one test seeds it.
     active_resets: Mutex<HashSet<u32>>,
+    // The last seq each slot was claimed or revalidated at, from one counter,
+    // so the firewall census can tell a slot changed since its pass listed it.
+    // In memory only: a slot not changed in this process is 0.
+    ready_seqs: Mutex<(u64, HashMap<u32, u64>)>,
+    // Woken when a claimed slot is released or a slot revalidated.
+    pub(crate) slots_changed: tokio::sync::Notify,
     sandbox_mutations: std::sync::Arc<Mutex<HashMap<String, SandboxMutationOwnership>>>,
     sandbox_mutations_released: std::sync::Arc<tokio::sync::Notify>,
     cleanup_reset_db_failures: DashMap<ResetKey, u32>,
@@ -466,6 +472,35 @@ impl NetworkPool {
     /// sink; other node-status changes, such as the execution policy, mark here.
     pub(crate) fn mark_node_status_dirty(&self) {
         self.node_status_dirty.mark_node_status_dirty();
+    }
+
+    /// Before a claim's or revalidation's write, so a reader that sees the
+    /// write sees the new seq.
+    pub(crate) fn raise_ready_seq(&self, slot_id: u32) {
+        let mut seqs = self
+            .ready_seqs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seqs.0 += 1;
+        let seq = seqs.0;
+        seqs.1.insert(slot_id, seq);
+    }
+
+    pub(crate) fn ready_seq(&self, slot_id: u32) -> u64 {
+        let seqs = self
+            .ready_seqs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seqs.1.get(&slot_id).copied().unwrap_or(0)
+    }
+
+    /// Read after the records they describe: a seq read later can only be newer.
+    pub(crate) fn ready_seqs(&self) -> HashMap<u32, u64> {
+        let seqs = self
+            .ready_seqs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seqs.1.clone()
     }
 
     pub(crate) fn try_claim_sandbox_mutation(
@@ -637,6 +672,8 @@ impl NetworkPool {
             startup_leases: Mutex::new(startup_leases),
             startup_young_leases,
             active_resets: Mutex::new(HashSet::new()),
+            ready_seqs: Mutex::default(),
+            slots_changed: tokio::sync::Notify::new(),
             sandbox_mutations: Default::default(),
             sandbox_mutations_released: Default::default(),
             cleanup_reset_db_failures: DashMap::new(),
@@ -692,6 +729,8 @@ impl NetworkPool {
             startup_leases: Mutex::new(HashSet::new()),
             startup_young_leases: HashMap::new(),
             active_resets: Mutex::new(HashSet::new()),
+            ready_seqs: Mutex::default(),
+            slots_changed: tokio::sync::Notify::new(),
             sandbox_mutations: Default::default(),
             sandbox_mutations_released: Default::default(),
             cleanup_reset_db_failures: DashMap::new(),

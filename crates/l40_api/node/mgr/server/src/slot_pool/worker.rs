@@ -1130,7 +1130,7 @@ async fn validate_and_apply_recoverable_idle_records(
             let Ok(mut conn) = pool.db.lock() else {
                 return Err(());
             };
-            match apply_ready_validation_updates(&mut conn, &apply_config, updates) {
+            match apply_ready_validation_updates(&mut conn, pool, &apply_config, updates) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     tracing::error!(error = %error, "failed to persist network slot validation updates");
@@ -1236,6 +1236,7 @@ pub(super) enum ReadyValidationUpdate {
 
 pub(super) fn apply_ready_validation_updates(
     conn: &mut Connection,
+    pool: &NetworkPool,
     config: &NetworkPoolConfig,
     updates: &[ReadyValidationUpdate],
 ) -> pplx_space_node_mgr_store::Result<()> {
@@ -1248,6 +1249,8 @@ pub(super) fn apply_ready_validation_updates(
                 generation,
                 previous_state,
             } => {
+                // Under pool.db, before the write, as a claim raises it.
+                pool.raise_ready_seq(*slot_id);
                 slots::worker::mark_validated_ready(
                     &tx,
                     *slot_id,
@@ -1274,7 +1277,9 @@ pub(super) fn apply_ready_validation_updates(
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    pool.slots_changed.notify_one();
+    Ok(())
 }
 
 pub(super) fn schedule_topup_retry(pool: std::sync::Arc<NetworkPool>) {

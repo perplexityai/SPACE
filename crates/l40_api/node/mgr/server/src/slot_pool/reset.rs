@@ -198,8 +198,12 @@ impl ResetClaim {
         pool: &std::sync::Arc<NetworkPool>,
         slot_id: u32,
     ) -> Option<std::sync::Arc<Self>> {
+        let guard = SlotGuard::try_acquire(pool, slot_id)?;
+        // Under the guard and before any write: a firewall reader that sees the
+        // change sees the seq, and can't apply until the claim is released.
+        pool.raise_ready_seq(slot_id);
         Some(std::sync::Arc::new(Self {
-            guard: Some(SlotGuard::try_acquire(pool, slot_id)?),
+            guard: Some(guard),
             retry: AtomicBool::new(true),
             notify: schedule_reset_retry,
         }))
@@ -231,6 +235,7 @@ impl Drop for ResetClaim {
             let pool = guard.pool.clone();
             let slot_id = guard.slot_id;
             drop(guard);
+            pool.slots_changed.notify_one();
             if armed {
                 (self.notify)(pool, slot_id);
             }

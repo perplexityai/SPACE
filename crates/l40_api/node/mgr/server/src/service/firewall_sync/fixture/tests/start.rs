@@ -375,3 +375,44 @@ async fn an_uncertain_start_refuses_only_itself() {
     let seen = (Some(13), Some(installed(13)), true);
     assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }
+
+// Catches a start that applies while a catch-up holds its slot, which a
+// pooled lease can take mid-apply, so that the launch is refused as busy.
+#[tokio::test]
+async fn a_start_waits_out_a_catch_up_on_its_slot() {
+    let bound = bind_all(None, Some(12)).await;
+    let (binding, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        bound.service.pool.clone(),
+    );
+    // Readied after the pass, and its catch-up held mid-install.
+    let (entered, release) = gate(&bound.host.installed);
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .remove(&bound.namespaces[0]);
+    drop(crate::slot_pool::firewall_rules::tests::claimed(&pool, 0));
+    bounded(entered).await.unwrap();
+    let lease = pooled(&bound.service).await;
+    assert_eq!(lease.slot, 0);
+    let looked = Arc::new(AtomicBool::new(false));
+    let seen = looked.clone();
+    hook(&bound.host.looked_up, move || {
+        seen.store(true, Ordering::SeqCst)
+    });
+    let waiters = binding.catching_up.receiver_count();
+    let (start, link) = (binding.clone(), bound.host.link(0));
+    let started =
+        tokio::spawn(async move { start.start(&pool, &lease, &link, async { Ok(()) }).await });
+    // Waiting, or past its slot's lookup.
+    bounded(async {
+        while binding.catching_up.receiver_count() == waiters && !looked.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    release.send(()).unwrap();
+    bounded(started).await.unwrap().unwrap();
+}

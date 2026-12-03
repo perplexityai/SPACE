@@ -80,7 +80,7 @@ async fn bind_slots(
     let mut service = service_for_unit_tests().await;
     let count = u32::try_from(states.len()).unwrap();
     service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(count));
-    let kinds = ["uts", "net", "ipc", "cgroup"];
+    let kinds = ["uts", "net", "ipc", "cgroup", "mnt", "pid"];
     assert!(
         states.len() <= kinds.len(),
         "more slots than namespace kinds"
@@ -215,6 +215,26 @@ async fn settled(service: &NodeManagerService) {
 fn nothing_armed(service: &NodeManagerService) -> bool {
     let sync = service.firewall_sync.clone().unwrap();
     sync.wanted.borrow().is_none()
+}
+
+/// Until a catch-up or start has applied to `slot` at its current ready seq.
+async fn reached(sync: &FirewallSync, pool: &NetworkPool, slot: u32) {
+    bounded(async {
+        loop {
+            let seq = pool.ready_seqs().get(&slot).copied().unwrap_or(0);
+            if sync
+                .reached
+                .lock()
+                .unwrap()
+                .get(&slot)
+                .is_some_and(|r| r.1 == seq)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// Until the slot apply's job returns.

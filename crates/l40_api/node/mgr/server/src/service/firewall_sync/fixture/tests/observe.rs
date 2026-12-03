@@ -383,3 +383,99 @@ fn evidence_is_the_observation_in_the_reports_terms() {
     let gaps = gaps.into_iter().map(|(gap, _)| gap).collect();
     assert_eq!(observed(8, gaps, domain).evidence(EPOCH), Ok(expected));
 }
+
+// Catches a slot claimed, revalidated or leased since the pass listed it
+// counted before anything reached it, whether still eligible at the census's
+// end or not, a claim or revalidation that raises no seq or wakes no catch-up,
+// a catch-up that skips a slot or counts only a match or a missing namespace,
+// a start that counts only a match, a slot changed again after a catch-up
+// reached it counted on that older reach, or a slot unchanged since startup
+// left uncounted.
+#[tokio::test]
+async fn a_slot_changed_after_the_pass_counts_once_applied() {
+    use crate::slot_pool::firewall_rules::tests::{claimed, revalidate};
+    use SlotState::{Dirty, Missing, Ready};
+    let states = [Ready, Ready, Ready, Ready, Dirty, Ready];
+    let bound = bind_slots(BoundSlots::All, None, Some(12), WAIT, &states).await;
+    let (binding, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        &bound.service.pool,
+    );
+    let scrub = |slot: usize| {
+        let mut tables = bound.host.tables.lock().unwrap();
+        tables.remove(&bound.namespaces[slot]);
+    };
+    let outcomes = |reply: SyncFirewallRulesResponse| {
+        let observation = reply.observation.unwrap();
+        let outcomes = observation.slots.iter();
+        let outcomes = outcomes.map(|slot| (slot.outcome(), slot.reason()));
+        (observation.census_gaps, outcomes.collect::<Vec<_>>())
+    };
+    // Each slot's install from here doesn't take.
+    let untaken = |slot: usize| {
+        let (host, namespace) = (bound.host.clone(), bound.namespaces[slot]);
+        hook(&bound.host.installed, move || {
+            host.tables.lock().unwrap().remove(&namespace);
+        });
+    };
+    const UNCOUNTED: (Slot, Reason) = (Slot::Unknown, Reason::Ineligible);
+
+    // Readied, then leased before the catch-up reached it.
+    pool.raise_ready_seq(0);
+    scrub(0);
+    let lease = super::start::pooled(&bound.service).await;
+    assert_eq!(lease.slot, 0);
+    // Rebuilt in place, its claim still held, at the generation the pass listed.
+    let rebuilt = claimed(pool, 1);
+    scrub(1);
+    scrub(2);
+    revalidate(pool, 2);
+    reached(&binding, pool, 2).await;
+    // Readied, then gone by the end of the census.
+    pool.raise_ready_seq(3);
+    scrub(3);
+    let gone = pool.clone();
+    hook(&bound.host.observed, move || set_slot(&gone, 3, Missing, 1));
+    // Leased without a claim, as a startup lease recovered after the pass.
+    set_slot(pool, 4, SlotState::Leased, 2);
+    let recovered = bound.namespaces[4];
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .insert(recovered, installed(12));
+    // What the store reads as a match: complete, every slot verified or ineligible.
+    let round_7 = sync(&bound.service, asking(7, 12)).await.unwrap();
+    let (gaps, round_7) = outcomes(round_7);
+    assert_eq!(gaps, []);
+    let expected = [
+        UNCOUNTED, UNCOUNTED, VERIFIED, UNCOUNTED, VERIFIED, VERIFIED,
+    ];
+    assert_eq!(round_7, expected);
+
+    untaken(0);
+    let link = bound.host.link(0);
+    let started = binding.start(pool, &lease, &link, async { Ok(()) });
+    assert!(bounded(started).await.is_err());
+    untaken(1);
+    // Rebuilt, and its namespace gone before the catch-up reaches it.
+    let unlinked = claimed(pool, 5);
+    std::fs::remove_file(bound.host.link(5)).unwrap();
+    drop((rebuilt, unlinked));
+    reached(&binding, pool, 5).await;
+    // Revalidated again after a catch-up reached it.
+    scrub(2);
+    revalidate(pool, 2);
+    reached(&binding, pool, 2).await;
+    let round_8 = sync(&bound.service, asking(8, 12)).await.unwrap();
+    let (gaps, round_8) = outcomes(round_8);
+    let missing = FirewallRulesCensusGap {
+        kind: Gap::Missing.into(),
+        slot_id: Some(5),
+    };
+    assert_eq!(gaps, [missing]);
+    let gone = (Slot::Unknown, Reason::NamespaceMissing);
+    let expected = [MISMATCHED, MISMATCHED, VERIFIED, UNCOUNTED, VERIFIED, gone];
+    assert_eq!(round_8, expected);
+}

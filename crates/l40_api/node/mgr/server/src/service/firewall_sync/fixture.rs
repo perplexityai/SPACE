@@ -25,9 +25,15 @@
 //! A node-wide binding also gates each runtime launch (`start`). A start waits
 //! for the pass to settle, then applies the accepted assignment to its own slot
 //! and launches only on a conclusive match there. A refused, dropped or failed
-//! start affects nothing else. Nothing signals a slot created after its pass
-//! listed.
+//! start affects nothing else.
+//!
+//! A slot claimed or revalidated after its pass listed it, as a create, reset
+//! or rebuild does, doesn't count in a census until the worker's catch-up, or a
+//! start, applies to it. The catch-up runs when the pool releases a slot and
+//! the pass has settled, on idle slots only; a start waits out a catch-up on
+//! its slot, which a pooled lease can take while it runs.
 
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,7 +60,7 @@ use crate::proto::{
 };
 use crate::slot_pool::firewall_rules::{SlotHost, runnable};
 use crate::slot_pool::{
-    NamespaceIdentity, NetworkPool, SlotFirewallReport, SlotFirewallRequest, SlotTarget,
+    NamespaceIdentity, NetworkPool, NotRun, SlotFirewallReport, SlotFirewallRequest, SlotTarget,
 };
 
 mod rounds;
@@ -108,6 +114,10 @@ pub(crate) struct FirewallSync {
     /// A gated start reads and an acceptance writes, so none lands between a
     /// start's readback and its launch's outcome.
     order: Arc<RwLock<()>>,
+    /// Each slot's latest generation and ready seq a catch-up or start applied.
+    reached: std::sync::Mutex<HashMap<u32, (u64, u64)>>,
+    /// The slot a catch-up is applying to, set before it looks the slot up.
+    catching_up: watch::Sender<Option<u32>>,
 }
 
 /// The latest generation armed, and how far its pass got.
@@ -122,8 +132,31 @@ struct Wanted {
 struct Item {
     slot_id: u32,
     expected: Option<SlotTarget>,
+    /// The slot's ready seq when listed.
+    seq: u64,
     /// Unset until this run of the pass reaches the slot.
     dispatch: Option<FirewallSlotDispatch>,
+}
+
+/// Which slots a census counts, as of one moment: any unchanged since
+/// startup, and any whose current ready seq the pass listed or a catch-up or
+/// start reached.
+pub(super) struct Counted {
+    generation: u64,
+    /// Unset counts every slot, as before the pass lists or once the binding ends.
+    listed: Option<HashMap<u32, u64>>,
+    reached: HashMap<u32, (u64, u64)>,
+}
+
+impl Counted {
+    pub(super) fn counts(&self, slot_id: u32, seq: u64) -> bool {
+        let Some(listed) = &self.listed else {
+            return true;
+        };
+        seq == 0
+            || listed.get(&slot_id) == Some(&seq)
+            || self.reached.get(&slot_id) == Some(&(self.generation, seq))
+    }
 }
 
 impl Wanted {
@@ -160,6 +193,8 @@ impl NodeManagerService {
             rounds: std::sync::Mutex::default(),
             sweeps: tokio::sync::Mutex::new(()),
             order: Arc::default(),
+            reached: std::sync::Mutex::default(),
+            catching_up: watch::Sender::new(None),
         });
         sync.arm_recorded();
         self.device_op_tasks
@@ -305,7 +340,7 @@ impl FirewallSync {
             return Err(refused("the binding ended".into()));
         }
         // After startup only a delivery arms a pass, so once this one settles
-        // the worker stays off the slot until `_order` drops.
+        // the worker's pass stays off the slot until `_order` drops.
         let mut wanted = self.wanted.subscribe();
         let idle = wanted.wait_for(|wanted| {
             wanted
@@ -319,6 +354,13 @@ impl FirewallSync {
                 }
             }
             () = self.ended.cancelled() => return Err(refused("the binding ended".into())),
+        }
+        // A catch-up that looks the slot up after its lease refuses it unowned,
+        // and one that looked earlier is marked by then.
+        let mut catching_up = self.catching_up.subscribe();
+        let free = catching_up.wait_for(|slot| *slot != Some(lease.slot));
+        if tokio::time::timeout_at(deadline, free).await.is_err() {
+            return Err(refused("a catch-up still holds the slot".into()));
         }
         let accepted = match self.assignments.current() {
             Ok(Some(accepted)) => accepted,
@@ -336,12 +378,18 @@ impl FirewallSync {
             }),
             skip_matching: false,
         };
+        // Before the apply, so the seq it records is never newer than what it applied to.
+        let seq = pool.ready_seq(lease.slot);
         let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
         // A dropped start detaches its nft job, which keeps the slot until it
         // ends, so a pass meanwhile reads it busy.
         let report = pool
             .apply_firewall_rules_with(&self.assignments, request, host, nft)
             .await;
+        // Any attempt counts, so a census judges a mismatch it left.
+        if let Ok(SlotFirewallReport::Attempted(_)) = &report {
+            self.reach(accepted.generation, lease.slot, seq);
+        }
         let attempt = match report {
             Ok(SlotFirewallReport::Attempted(attempt)) if attempt.verified() => attempt,
             report => {
@@ -419,6 +467,10 @@ impl FirewallSync {
                     () = pool.shutdown_token.cancelled() => return,
                     // The sender lives in `self`, so this never fails.
                     _ = changed.changed() => continue,
+                    () = pool.slots_changed.notified() => {
+                        self.catch_up(&pool).await;
+                        continue;
+                    }
                 }
             };
             let work = match self.left(generation) {
@@ -472,32 +524,120 @@ impl FirewallSync {
     /// The run's slots: the bound one at whatever occupies it when reached, or
     /// every eligible one at the incarnation read.
     async fn list(&self, pool: &Arc<NetworkPool>) -> Result<Vec<Item>, String> {
-        let found: Vec<(u32, Option<SlotTarget>)> = match self.fixture.slots {
+        let (found, seqs): (Vec<(u32, Option<SlotTarget>)>, _) = match self.fixture.slots {
             #[cfg(test)]
-            BoundSlots::One(slot_id) => vec![(slot_id, None)],
+            BoundSlots::One(slot_id) => (vec![(slot_id, None)], pool.ready_seqs()),
             BoundSlots::All => {
-                let reader = pool.clone();
-                // Off the runtime, as pool.db's lock blocks.
-                let found = pool
-                    .task_tracker
-                    .spawn_blocking(move || reader.firewall_targets())
-                    .await;
-                match found {
-                    Ok(Ok(found)) => found
-                        .into_iter()
-                        .map(|(slot_id, found)| (slot_id, Some(found)))
-                        .collect(),
-                    Ok(Err(error)) => return Err(error.to_string()),
-                    Err(error) => return Err(error.to_string()),
-                }
+                let (found, seqs) = targets(pool).await?;
+                let found = found
+                    .into_iter()
+                    .map(|(slot_id, found)| (slot_id, Some(found)));
+                (found.collect(), seqs)
             }
         };
         let item = |(slot_id, expected)| Item {
             slot_id,
             expected,
+            seq: seqs.get(&slot_id).copied().unwrap_or(0),
             dispatch: None,
         };
         Ok(found.into_iter().map(item).collect())
+    }
+
+    /// Applies the accepted assignment to each idle slot the census doesn't
+    /// count yet, one at a time, stopping for a delivery's pass or shutdown.
+    async fn catch_up(&self, pool: &Arc<NetworkPool>) {
+        let Some((node_id, generation)) = self.idle() else {
+            return;
+        };
+        let (found, seqs) = match targets(pool).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(generation, %error, "firewall slot inventory failed");
+                return;
+            }
+        };
+        let counted = self.counted(generation);
+        for (slot_id, target) in found {
+            let seq = seqs.get(&slot_id).copied().unwrap_or(0);
+            if target.sandbox_id.is_some() || counted.counts(slot_id, seq) {
+                continue;
+            }
+            if pool.shutdown_token.is_cancelled() || self.idle() != Some((node_id, generation)) {
+                return;
+            }
+            let request = SlotFirewallRequest {
+                node_id,
+                generation,
+                slot_id,
+                expected: Some(target),
+                skip_matching: true,
+            };
+            let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
+            self.catching_up.send_replace(Some(slot_id));
+            let report = pool
+                .apply_firewall_rules_with(&self.assignments, request, host, nft)
+                .await;
+            self.catching_up.send_replace(None);
+            // Busy or changed reaches nothing: the next release, or the lease's
+            // start, does. A missing namespace counts, so a census reports it.
+            if matches!(
+                report,
+                Ok(SlotFirewallReport::Attempted(_)
+                    | SlotFirewallReport::NotRun(NotRun::Namespace(_)))
+            ) {
+                self.reach(generation, slot_id, seq);
+            }
+            let done = dispatch(&report);
+            tracing::info!(
+                generation,
+                slot_id,
+                outcome = ?done.outcome(),
+                detail = done.detail,
+                "firewall slot catch-up finished"
+            );
+        }
+    }
+
+    /// The armed generation and its node, once its pass has settled.
+    fn idle(&self) -> Option<(NodeId, u64)> {
+        let wanted = self.wanted.borrow();
+        let wanted = wanted.as_ref().filter(|w| w.claimed && w.settled())?;
+        Some((wanted.node_id, wanted.generation))
+    }
+
+    /// Records that `generation` was applied to the slot at `seq`. An older
+    /// record replacing a newer one only leaves the slot uncounted for longer.
+    fn reach(&self, generation: u64, slot_id: u32, seq: u64) {
+        let mut reached = self
+            .reached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reached.insert(slot_id, (generation, seq));
+    }
+
+    pub(super) fn counted(&self, generation: u64) -> Counted {
+        let listed = match self.wanted.borrow().as_ref() {
+            _ if self.ended.is_cancelled() => None,
+            Some(Wanted {
+                generation: armed,
+                pass: Some(Ok(items)),
+                ..
+            }) if *armed == generation => {
+                Some(items.iter().map(|item| (item.slot_id, item.seq)).collect())
+            }
+            _ => None,
+        };
+        let reached = self
+            .reached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Counted {
+            generation,
+            listed,
+            reached,
+        }
     }
 
     fn left(&self, generation: u64) -> Left {
@@ -580,6 +720,26 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
             });
             true
         }
+    }
+}
+
+/// Every slot an apply would take now, and the ready seqs read after them.
+async fn targets(
+    pool: &Arc<NetworkPool>,
+) -> Result<(Vec<(u32, SlotTarget)>, HashMap<u32, u64>), String> {
+    let reader = pool.clone();
+    // Off the runtime, as pool.db's lock blocks.
+    let found = pool
+        .task_tracker
+        .spawn_blocking(move || {
+            let found = reader.firewall_targets()?;
+            Ok::<_, crate::slot_pool::SlotStoreError>((found, reader.ready_seqs()))
+        })
+        .await;
+    match found {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
     }
 }
 

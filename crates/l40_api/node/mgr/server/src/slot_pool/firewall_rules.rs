@@ -298,6 +298,14 @@ fn apply_blocking(
     }
     let owned = pool.lookup_eligible(request.slot_id).and_then(|record| {
         host.looked_up();
+        // Before the guard too, so work listed for an idle slot since leased
+        // can't make that lease's launch read busy; superseded work still
+        // reads not current.
+        let changed = |target: &SlotTarget| !target.same_occupant(&SlotTarget::of(&record.info));
+        if request.expected.as_ref().is_some_and(changed) {
+            runnable(assignments.current(), request.node_id, request.generation)?;
+            return Err(NotRun::Changed);
+        }
         pool.own(record)
     });
     let owned = match owned {

@@ -44,7 +44,7 @@ fn reads_real_tables_and_leaves_drift_alone() {
                 (NODE, 12),
                 host,
                 Arc::new(nft),
-                |_, _| false,
+                |_: u32, _: &SlotTarget| false,
                 SWEEP_BUDGET,
             ))
             .unwrap()
