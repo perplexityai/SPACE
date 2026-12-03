@@ -377,40 +377,76 @@ async fn a_wake_during_delivery_fetches_once_more_and_only_typed_authorized_wake
     node.quiet().await;
 }
 
+/// A Sync that fails, a refusal too, or never answers leaves its pass
+/// unfinished: the pass is fetched again on a failed Fetch's backoff, and
+/// what that Fetch answers is synced. Catches a failed or timed-out Sync
+/// taken as delivered, a retry without the backoff, one whose delay doesn't
+/// double or start over, ignores a wake, or resends the old request.
 #[tokio::test(start_paused = true)]
-async fn each_wake_syncs_only_a_fetched_assignment_at_most_once() {
+async fn an_unanswered_sync_is_fetched_and_synced_again() {
     let mut node = Node::started().await;
     let (empty, sync_empty) = assigned(1, r#"{"schema_version":1,"rules":[]}"#);
-
-    node.wake().await;
-    node.fetch()
-        .await
-        .send(Err(Status::unavailable("cluster API down")))
-        .unwrap();
+    let (b, sync_b) = assigned(2, "revision B");
 
     // A round without its issue time can't be bounded, so it isn't asked about.
     let mut undated = round(1, 1, Duration::ZERO);
     undated.issued_at = None;
     node.fetched(asked(undated)).await;
 
-    // An empty ruleset is an instruction; a failed Sync isn't resent.
-    node.wake().await;
-    node.fetch().await.send(Ok(empty.clone())).unwrap();
+    // An empty ruleset is an instruction. A node-manager without its binding
+    // refuses until it restarts with it, which wakes nothing.
+    node.fetched(empty.clone()).await;
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_empty);
+    reply
+        .send(Err(Status::failed_precondition("no binding")))
+        .unwrap();
+    let failed_at = Instant::now();
+    node.fetch().await.send(Ok(empty)).unwrap();
+    assert_eq!(failed_at.elapsed(), FETCH_RETRY_FIRST);
     let (request, reply) = node.sync().await;
     assert_eq!(request, sync_empty);
     reply
         .send(Err(Status::unavailable("node-manager restarting")))
         .unwrap();
 
-    // The next wake redelivers, and a Sync that never answers times out.
-    node.wake().await;
-    node.fetch().await.send(Ok(empty)).unwrap();
+    // The retry syncs what its own Fetch answers.
+    let failed_at = Instant::now();
+    node.fetch().await.send(Ok(b.clone())).unwrap();
+    assert_eq!(failed_at.elapsed(), 2 * FETCH_RETRY_FIRST);
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_b);
+    reply.send(Ok(Default::default())).unwrap();
+    node.quiet().await;
+
+    // A Sync that never answers times out on its own budget, and the delay
+    // starts over.
+    node.fetched(b.clone()).await;
+    let synced_at = Instant::now();
     let _never_answered = node.sync().await;
+    node.fetch().await.send(Ok(b.clone())).unwrap();
+    assert_eq!(
+        synced_at.elapsed(),
+        SYNC_BUDGET + CONNECT_MARGIN + FETCH_RETRY_FIRST
+    );
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_b);
+    reply
+        .send(Err(Status::unavailable("node-manager restarting")))
+        .unwrap();
+
+    let failed_at = Instant::now();
     node.wake().await;
-    // Its own deadline: `QUIET` would also pass an observation's watchdog.
-    tokio::time::timeout(SYNC_BUDGET + 2 * CONNECT_MARGIN, node.fetch())
-        .await
-        .expect("an assignment-only Sync times out on its own budget");
+    node.fetch().await.send(Ok(b)).unwrap();
+    assert_eq!(
+        failed_at.elapsed(),
+        Duration::ZERO,
+        "a wake retries at once"
+    );
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_b);
+    reply.send(Ok(Default::default())).unwrap();
+    node.quiet().await;
 }
 
 /// A Fetch that fails, the startup one included, is retried after a wait
@@ -457,8 +493,9 @@ async fn a_failed_fetch_is_retried_until_one_is_answered() {
 }
 
 // Catches a pending round left for a later wake, a question inferred for an
-// older peer's round, a generation rewritten, or a report of a refusal, of an
-// answer to another round, node or generation, or of a failed Sync.
+// older peer's round, a generation rewritten, a refusal in a reply retried,
+// or a report of a refusal, of an answer to another round, node or
+// generation, or of a failed Sync.
 #[tokio::test(start_paused = true)]
 async fn only_an_answer_to_the_fetched_question_is_reported() {
     use FirewallRulesReportOutcome::Accepted;
@@ -478,6 +515,8 @@ async fn only_an_answer_to_the_fetched_question_is_reported() {
         ..Default::default()
     };
     reply.send(Ok(refused)).unwrap();
+    // A refusal in a reply is an answer, so the pass is done.
+    node.quiet().await;
 
     // Both, neither rewritten, and answers to anything else.
     let both = FetchFirewallRulesResponse {
@@ -615,8 +654,8 @@ async fn a_rounds_age_at_fetch_bounds_its_observation_and_report() {
     assert_eq!((request, budget), (sync_assignment, SYNC_BUDGET));
     reply.send(Ok(Default::default())).unwrap();
 
-    // An older round leaves its Report time; a Sync that never answers ends
-    // the pass, and the next one asks a round still that old again.
+    // An older round leaves its Report time; a Sync that never answers is
+    // retried, and the retry asks a round still that old again.
     let older = Duration::from_secs(200);
     node.fetched(asked(round(9, 12, older))).await;
     let (_, _never_answered, budget) = node.sync_within().await;
@@ -624,7 +663,6 @@ async fn a_rounds_age_at_fetch_bounds_its_observation_and_report() {
         (SYNC_BUDGET..OBSERVE_BUDGET).contains(&budget),
         "{budget:?}"
     );
-    node.wake().await;
     node.fetch()
         .await
         .send(Ok(asked(round(9, 12, older))))

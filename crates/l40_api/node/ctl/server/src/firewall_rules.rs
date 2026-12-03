@@ -2,8 +2,9 @@
 //! once at start and again on each typed `FirewallRulesChanged` wake, sends
 //! them unchanged to node-manager, and reports node-manager's answer to a
 //! pending round. A wake means "fetch again", never "install this revision",
-//! and stays pending until a Fetch is answered: a failed one is retried after
-//! a capped backoff.
+//! and stays pending until a Fetch and the Sync it leads to are answered: a
+//! pass with either unanswered is fetched again after a capped backoff, so a
+//! retry delivers current instructions.
 //! A Report is only ever resent unchanged, after an error that may hide a
 //! stored report or a transient one; node-manager's replay protection and the
 //! control plane's acceptance decide the rest. A worker delivers only with
@@ -40,8 +41,8 @@ const WITHHOLD_REPORT_HOOK: &str = "SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_R
 const K8S_NODE_NAME_ENV: &str = "SPACE_K8S_NODE_NAME";
 
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
-/// After a failed Fetch, the wait before the next: this, doubling up to
-/// [`FETCH_RETRY_MAX`]. A wake ends a wait early.
+/// After a pass whose Fetch or Sync wasn't answered, the wait before the
+/// next: this, doubling up to [`FETCH_RETRY_MAX`]. A wake ends a wait early.
 const FETCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 const FETCH_RETRY_MAX: Duration = Duration::from_secs(60);
 const SYNC_BUDGET: Duration = Duration::from_secs(10);
@@ -246,9 +247,18 @@ pub(crate) fn spawn(hops: impl Hops, reporting: Report) -> (Wake, AbortOnDropHan
     let delivery = tokio::spawn(async move {
         loop {
             notify.notified().await;
-            // A wake stays pending until a Fetch is answered.
+            // A wake stays pending until a pass's hops are answered.
             let mut retry_in = FETCH_RETRY_FIRST;
-            while !deliver(&hops, reporting).await {
+            let mut repeat = false;
+            while let Err(Unanswered(hop, error)) = deliver(&hops, reporting).await {
+                // A peer that keeps refusing is retried at the cap; once is
+                // enough to say so.
+                if repeat {
+                    tracing::debug!(hop, %error, "firewall rules hop unanswered again");
+                } else {
+                    tracing::warn!(hop, %error, "firewall rules hop unanswered; retrying");
+                }
+                repeat = true;
                 tokio::select! {
                     () = tokio::time::sleep(retry_in) => {}
                     () = notify.notified() => {}
@@ -335,35 +345,36 @@ impl Question {
     }
 }
 
-/// One pass; false when its Fetch wasn't answered, so the pass didn't happen.
-async fn deliver(hops: &impl Hops, reporting: Report) -> bool {
+/// The hop a pass ended at without a reply, and why.
+struct Unanswered(&'static str, Status);
+
+/// One pass, unfinished unless its Fetch and any Sync were answered.
+async fn deliver(hops: &impl Hops, reporting: Report) -> Result<(), Unanswered> {
     let FetchFirewallRulesResponse {
         node_id,
         assignment,
         pending_round,
     } = match tokio::time::timeout(FETCH_BUDGET + CONNECT_MARGIN, hops.fetch()).await {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "firewall rules fetch failed");
-            return false;
-        }
+        Ok(Err(error)) => return Err(Unanswered("fetch", error)),
         Err(_elapsed) => {
-            tracing::warn!("firewall rules fetch timed out");
-            return false;
+            let error = Status::deadline_exceeded("firewall rules fetch timed out");
+            return Err(Unanswered("fetch", error));
         }
     };
-    sync_and_report(hops, reporting, node_id, assignment, pending_round).await;
-    true
+    sync_and_report(hops, reporting, node_id, assignment, pending_round).await
 }
 
 /// Sync what a Fetch answered and report node-manager's answer to its round.
+/// Every refusal is retried: node-manager can come to accept without a wake,
+/// by a restart with its binding on, an upgrade or a deleted record.
 async fn sync_and_report(
     hops: &impl Hops,
     reporting: Report,
     node_id: String,
     assignment: Option<FirewallRulesAssignment>,
     pending_round: Option<FirewallRulesPendingRound>,
-) {
+) -> Result<(), Unanswered> {
     // Asked only while the round leaves its answer at least an assignment's
     // budget, read once so the Sync gets the budget that admitted it.
     let question = pending_round.and_then(Question::of).and_then(|question| {
@@ -372,7 +383,7 @@ async fn sync_and_report(
     });
     // No assignment leaves local state alone; one to an empty revision doesn't.
     if assignment.is_none() && question.is_none() {
-        return;
+        return Ok(());
     }
     let budget = question.as_ref().map_or(SYNC_BUDGET, |&(_, budget)| budget);
     let request = node_manager::SyncFirewallRulesRequest {
@@ -390,22 +401,23 @@ async fn sync_and_report(
         ),
         question: question.as_ref().map(|(question, _)| question.local()),
     };
-    // A lost reply proves neither outcome, so this claims neither.
+    // A lost reply proves neither outcome, so this claims neither. Resending
+    // is safe: node-manager replays an accepted assignment and a round's
+    // observation.
     let reply =
         match tokio::time::timeout(budget + CONNECT_MARGIN, hops.sync(request, budget)).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "node-manager didn't answer firewall sync");
-                return;
-            }
+            Ok(Err(error)) => return Err(Unanswered("sync", error)),
             Err(_elapsed) => {
-                tracing::warn!("node-manager didn't answer firewall sync in time");
-                return;
+                let error = Status::deadline_exceeded("node-manager didn't answer in time");
+                return Err(Unanswered("sync", error));
             }
         };
     tracing::debug!(?reply.acceptance, ?reply.dispatch, "node-manager answered firewall sync");
+    // From here the pass is answered, so a Report is never retried by fetching
+    // again.
     let Some((question, _)) = question else {
-        return;
+        return Ok(());
     };
     let Some(observation) = reply.observation else {
         tracing::info!(
@@ -413,23 +425,24 @@ async fn sync_and_report(
             unanswered = reply.unanswered,
             "firewall round unanswered"
         );
-        return;
+        return Ok(());
     };
     if reporting == Report::Withhold {
         tracing::warn!(
             question.round,
             "firewall rules report withheld by a test hook"
         );
-        return;
+        return Ok(());
     }
     let Some(report) = question.report(&node_id, observation) else {
         tracing::warn!(
             question.round,
             "node-manager answered another firewall question"
         );
-        return;
+        return Ok(());
     };
     send(hops, report, question.deadline).await;
+    Ok(())
 }
 
 /// Sends `report` until the control plane answers it, resending it unchanged
