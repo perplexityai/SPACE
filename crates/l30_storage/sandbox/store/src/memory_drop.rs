@@ -71,6 +71,13 @@ pub struct MemoryDropCandidate {
     pub full_snapshot_id: SnapshotId,
     /// Its storage location's connection string, unvalidated.
     pub storage_connection_string: String,
+    /// Whether the sandbox's rootfs is encrypted (`COALESCE(s.volume_encryption, FALSE)`).
+    pub volume_encryption: bool,
+    /// The template digest recorded on `sandboxes.content_hash`, if any.
+    pub sandbox_content_hash: Option<String>,
+    /// The template digest recorded on the pinned full snapshot's
+    /// `snapshots.content_hash`, if any.
+    pub snapshot_content_hash: Option<String>,
 }
 
 /// Whether to read the candidate under a row lock.
@@ -106,8 +113,6 @@ pub enum MemoryDropRefusal {
     /// The row is placed, or a restore is about to take it: an active node,
     /// an evacuation claim or an active execution.
     Placed,
-    /// The row is volume-encrypted.
-    Encrypted,
     /// The pin isn't a `full` `suspend` artifact.
     NotFullSuspendPin,
     /// No ready, unorphaned snapshot row holds the pinned artifact.
@@ -131,7 +136,6 @@ impl MemoryDropRefusal {
             Self::NotSuspended => "not_suspended",
             Self::Sealed => "memory_drop_in_progress",
             Self::Placed => "placed",
-            Self::Encrypted => "encrypted",
             Self::NotFullSuspendPin => "not_full_suspend_pin",
             Self::NoDurableCopy => "no_durable_copy",
             Self::NewerFullSnapshot => "newer_full_snapshot",
@@ -149,9 +153,6 @@ pub(super) const UNPLACED: &str = "s.active_node_id IS NULL
                  WHERE ske.sandbox_id = s.id
                    AND ske.active
             )";
-
-/// Not volume-encrypted on `s`.
-pub(super) const UNENCRYPTED: &str = "NOT COALESCE(s.volume_encryption, FALSE)";
 
 /// Pinned to a `full` `suspend` artifact on `s`.
 pub(super) const FULL_SUSPEND_PIN: &str = "s.current_local_artifact_kind = 'full'
@@ -230,35 +231,43 @@ pub(super) fn durable_copy() -> String {
     )
 }
 
+pub(super) type CandidateRow = (
+    OrgId,
+    LocalArtifactId,
+    SnapshotId,
+    String,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
 pub(super) fn candidate_from_row(
-    (org_id, pinned_artifact_id, full_snapshot_id, storage_connection_string): (
-        OrgId,
-        LocalArtifactId,
-        SnapshotId,
-        String,
-    ),
+    (
+        org_id,
+        pinned_artifact_id,
+        full_snapshot_id,
+        storage_connection_string,
+        volume_encryption,
+        sandbox_content_hash,
+        snapshot_content_hash,
+    ): CandidateRow,
 ) -> MemoryDropCandidate {
     MemoryDropCandidate {
         org_id,
         pinned_artifact_id,
         full_snapshot_id,
         storage_connection_string,
+        volume_encryption,
+        sandbox_content_hash,
+        snapshot_content_hash,
     }
 }
 
 pub(super) fn refusal_from_tail(
-    (unplaced, unencrypted, full_suspend_pin, durable, newest, node_gone): (
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-    ),
+    (unplaced, full_suspend_pin, durable, newest, node_gone): (bool, bool, bool, bool, bool),
 ) -> Option<MemoryDropRefusal> {
     [
         (unplaced, MemoryDropRefusal::Placed),
-        (unencrypted, MemoryDropRefusal::Encrypted),
         (full_suspend_pin, MemoryDropRefusal::NotFullSuspendPin),
         (durable, MemoryDropRefusal::NoDurableCopy),
         (newest, MemoryDropRefusal::NewerFullSnapshot),
@@ -272,7 +281,8 @@ static CANDIDATE_PLAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     let durable = durable_copy();
     let newest = newest_full_snapshot();
     sql!(format!(
-        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string
+        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string,
+                COALESCE(s.volume_encryption, FALSE), s.content_hash, sn.content_hash
            FROM sandboxes s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
@@ -281,7 +291,6 @@ static CANDIDATE_PLAIN_SQL: LazyLock<String> = LazyLock::new(|| {
             AND s.lifecycle = 'suspended'
             AND {LEASE_EXPIRED}
             AND {UNPLACED}
-            AND {UNENCRYPTED}
             AND {FULL_SUSPEND_PIN}
             AND {durable}
             AND {newest}
@@ -295,7 +304,8 @@ static CANDIDATE_LOCKED_SQL: LazyLock<String> = LazyLock::new(|| {
     let durable = durable_copy();
     let newest = newest_full_snapshot();
     sql!(format!(
-        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string
+        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string,
+                COALESCE(s.volume_encryption, FALSE), s.content_hash, sn.content_hash
            FROM sandboxes s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
@@ -304,7 +314,6 @@ static CANDIDATE_LOCKED_SQL: LazyLock<String> = LazyLock::new(|| {
             AND s.lifecycle = 'suspended'
             AND {LEASE_EXPIRED}
             AND {UNPLACED}
-            AND {UNENCRYPTED}
             AND {FULL_SUSPEND_PIN}
             AND {durable}
             AND {newest}
@@ -324,7 +333,6 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
                 COALESCE((s.lifecycle = 'suspended'), FALSE) AS suspended,
                 COALESCE(({LEASE_EXPIRED}), FALSE) AS unsealed,
                 COALESCE(({UNPLACED}), FALSE) AS unplaced,
-                COALESCE(({UNENCRYPTED}), FALSE) AS unencrypted,
                 COALESCE(({FULL_SUSPEND_PIN}), FALSE) AS full_suspend_pin,
                 EXISTS (
                     SELECT 1
@@ -355,8 +363,6 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
 /// * a Kubernetes row, `suspended`, with no live restore lease (no other drop
 ///   holds its seal), no active node, no evacuation claim and no active
 ///   execution: nothing is restoring it or about to;
-/// * not volume-encrypted. A BYOK artifact is sealed to its role, so its
-///   rootfs can't be relabelled as a disk artifact by copying it;
 /// * pinned to a `full` `suspend` artifact with a ready, unorphaned snapshot
 ///   row: the bytes the pin names are durable;
 /// * that snapshot row is the sandbox's newest full snapshot by `(timestamp,
@@ -384,8 +390,7 @@ pub async fn candidate(
         CandidateRead::Plain => CANDIDATE_PLAIN_SQL.as_str(),
         CandidateRead::Locked => CANDIDATE_LOCKED_SQL.as_str(),
     };
-    type Row = (OrgId, LocalArtifactId, SnapshotId, String);
-    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+    let row: Option<CandidateRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(sandbox_id)
         // A bind, not a `'k8s'` literal: the label's spelling stays with
         // `SubstrateKind`.
@@ -402,7 +407,7 @@ pub async fn refusal(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<MemoryDropRefusal>, DbError> {
-    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool);
+    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(REFUSAL_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
@@ -414,7 +419,6 @@ pub async fn refusal(
         suspended,
         unsealed,
         unplaced,
-        unencrypted,
         full_suspend_pin,
         durable,
         newest,
@@ -437,7 +441,6 @@ pub async fn refusal(
     }
     Ok(refusal_from_tail((
         unplaced,
-        unencrypted,
         full_suspend_pin,
         durable,
         newest,
@@ -585,12 +588,16 @@ pub async fn commit(
             AND s.restore_lease_token = $4
             AND s.current_local_artifact_id = $3
             AND s.current_local_artifact_kind = 'full'
+            AND COALESCE(s.volume_encryption, FALSE) = $5
+            AND s.content_hash IS NOT DISTINCT FROM $6
             AND {NODE_GONE}"
     ))))
     .bind(sandbox_id)
     .bind(disk_artifact_id)
     .bind(candidate.pinned_artifact_id)
     .bind(token)
+    .bind(candidate.volume_encryption)
+    .bind(&candidate.sandbox_content_hash)
     .execute(executor.into_sqlx())
     .await?;
     Ok(result.rows_affected() == 1)

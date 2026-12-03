@@ -342,6 +342,7 @@ pub(crate) struct SandboxSeed<'a> {
     pub(crate) managed_by: pplx_space_node_model::SubstrateKind,
     pub(crate) template: &'a str,
     pub(crate) content_hash: &'a str,
+    pub(crate) volume_encryption: bool,
     pub(crate) network_policy_override: Option<&'a serde_json::Value>,
     pub(crate) lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle,
     pub(crate) placement: SeedPlacement,
@@ -362,6 +363,7 @@ impl SandboxSeed<'static> {
             managed_by: pplx_space_node_model::SubstrateKind::Space,
             template: "seed",
             content_hash: "sha256:seed",
+            volume_encryption: false,
             network_policy_override: None,
             lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(lifecycle),
             placement: SeedPlacement::Unplaced,
@@ -442,7 +444,7 @@ where
             egress_profiles: &[],
             activating_client_id: None,
         },
-        false,
+        seed.volume_encryption,
         restores.then(uuid::Uuid::now_v7),
         60,
     )
@@ -594,25 +596,63 @@ pub(crate) async fn seed_suspended_off_a_gone_node(
     org_id: pplx_space_accounts::OrgId,
     artifact_id: pplx_space_snapshot_model::LocalArtifactId,
 ) -> pplx_space_db_test_fixtures::TestDbResult<pplx_space_accounts::NodeId> {
+    seed_suspended_off_a_gone_node_with(pool, sandbox_id, user_id, org_id, artifact_id, false, None)
+        .await
+}
+
+/// [`seed_suspended_off_a_gone_node`] with `volume_encryption = true` and
+/// `content_hash`.
+pub(crate) async fn seed_encrypted_suspended_off_a_gone_node(
+    pool: &PgPool,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+    user_id: pplx_space_accounts::UserId,
+    org_id: pplx_space_accounts::OrgId,
+    artifact_id: pplx_space_snapshot_model::LocalArtifactId,
+    content_hash: &str,
+) -> pplx_space_db_test_fixtures::TestDbResult<pplx_space_accounts::NodeId> {
+    seed_suspended_off_a_gone_node_with(
+        pool,
+        sandbox_id,
+        user_id,
+        org_id,
+        artifact_id,
+        true,
+        Some(content_hash),
+    )
+    .await
+}
+
+async fn seed_suspended_off_a_gone_node_with(
+    pool: &PgPool,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+    user_id: pplx_space_accounts::UserId,
+    org_id: pplx_space_accounts::OrgId,
+    artifact_id: pplx_space_snapshot_model::LocalArtifactId,
+    volume_encryption: bool,
+    content_hash: Option<&str>,
+) -> pplx_space_db_test_fixtures::TestDbResult<pplx_space_accounts::NodeId> {
     use pplx_space_sandbox_store::{k8s_executions::materialize, suspend, wake};
     use pplx_space_snapshot_model::ArtifactKind;
 
     let node_id = pplx_space_accounts::NodeId::new();
     let mut tx = pool.begin().await?;
+    let base = SandboxSeed::new(
+        sandbox_id,
+        user_id,
+        org_id,
+        pplx_space_sandbox_model::SandboxLifecycle::Suspending,
+    );
     seed_sandbox_in(
         &mut *tx,
         SandboxSeed {
             managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            content_hash: content_hash.unwrap_or(base.content_hash),
+            volume_encryption,
             lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
                 pplx_space_sandbox_model::SandboxLifecycle::Suspending,
             ),
             placement: SeedPlacement::OnNode(Some(node_id)),
-            ..SandboxSeed::new(
-                sandbox_id,
-                user_id,
-                org_id,
-                pplx_space_sandbox_model::SandboxLifecycle::Suspending,
-            )
+            ..base
         },
     )
     .await?;
