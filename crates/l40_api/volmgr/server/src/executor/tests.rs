@@ -2745,7 +2745,18 @@ fn first_pressure_activation_preserves_writeback_window_granularity() {
             Arc::clone(&timing),
         );
     }
-    wait_until(|| operations.start_count() > 0);
+    // The worker starts each window on a separate command, so wait for the
+    // whole span rather than the first start.
+    wait_until(|| {
+        operations
+            .starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, length)| length)
+            .sum::<u64>()
+            >= 64 * MIB
+    });
 
     // assert
     assert_eq!(
