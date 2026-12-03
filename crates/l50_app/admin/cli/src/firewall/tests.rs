@@ -538,7 +538,7 @@ async fn rollback_names_its_target_only_with_to() {
 type Recorded = (String, Value, Option<String>);
 
 /// Catches a verb sent to the wrong path, without `If-Match` or the reason, an
-/// abort that doesn't say nothing was rolled back or point to rollback, and a
+/// abort that doesn't point to the items or to rollback, and a
 /// resume to canary without the promote-again hint (or a resume to rolling
 /// with it).
 #[tokio::test]
@@ -575,14 +575,17 @@ async fn phase_changes_send_the_generation_and_the_reason() {
             "\nIf it had been promoted, promote it again once `firewall rollout show {R3}` \
              says \"Promotion ready: yes\"."
         );
-        let rolled_back = "\nNothing was rolled back: nodes keep the rules they were assigned. \
-                           To move them back to a former default, run `firewall rollout rollback`.";
+        let abort_note = format!(
+            "\nNodes may still be assigned its revision: `firewall rollout items {R3} --json` \
+             shows each node's current_assignment. Only `firewall rollout rollback` proves a \
+             former default is enforced."
+        );
         for (verb, reason, phase, note) in [
             ("pause", "pause", "paused", ""),
             ("resume", "canary", "canary", promote_again.as_str()),
             ("resume", "rolling", "rolling", ""),
             ("promote", "promote", "rolling", ""),
-            ("abort", "abort", "aborted", rolled_back),
+            ("abort", "abort", "aborted", abort_note.as_str()),
         ] {
             let rendered = client
                 .firewall_command(firewall(&[
