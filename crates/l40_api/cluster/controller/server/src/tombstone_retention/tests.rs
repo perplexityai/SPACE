@@ -1,6 +1,7 @@
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_api::public_template_operations::DeleteTemplateOperationPayload;
 use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_durations::PositiveDuration;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
@@ -11,9 +12,8 @@ use pplx_space_public_operation_engine::public_operations::{
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::debug_reads::record;
-use pplx_space_sandbox_test_fixtures::{
-    DbTime, Lifecycle, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox,
-};
+use pplx_space_sandbox_store::sweeper::{self, FailGuard};
+use pplx_space_sandbox_test_fixtures::{DbTime, Lifecycle, SandboxSeed, aged, seed_sandbox};
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotName,
     SnapshotState,
@@ -27,6 +27,8 @@ use pplx_space_template_model::{
 use pplx_space_template_store::templates::{self, NewTemplate, insert_if_absent};
 
 use std::sync::{Arc, Mutex};
+
+use uuid::Uuid;
 
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state,
@@ -380,15 +382,7 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
     }
     // The fixture's pin update touched `updated_at`; age the row past
     // retention again.
-    force_sandbox(
-        &db.pool,
-        sandboxes[0],
-        SandboxForce {
-            updated_at: Some(DbTime::Ago(8 * DAY)),
-            ..SandboxForce::default()
-        },
-    )
-    .await?;
+    aged::last_updated_ago(&db.pool, sandboxes[0], 8 * DAY).await?;
     // Rows outside the candidate set keep their attached locations: a
     // tombstone still inside retention and an aged row in another lifecycle.
     let mut kept = Vec::new();
@@ -414,15 +408,7 @@ async fn store_prunes_deleted_sandbox_with_attached_storage_location_in_same_bat
         .await?;
         let artifact = LocalArtifactId::new();
         publish_ready_disk_artifact(&db.pool, sandbox_id, artifact, storage_uri).await?;
-        force_sandbox(
-            &db.pool,
-            sandbox_id,
-            SandboxForce {
-                updated_at: Some(DbTime::Ago(age)),
-                ..SandboxForce::default()
-            },
-        )
-        .await?;
+        aged::last_updated_ago(&db.pool, sandbox_id, age).await?;
         kept.push((stored.as_str(), sandbox_id, artifact, storage_uri));
     }
 
@@ -592,15 +578,36 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
         "the pinned tombstone is still counted"
     );
 
-    force_sandbox(
+    // The sandbox goes terminal as an abandoned restore does: Direct's
+    // restore claim (`direct::claim_restore_lease`) moves it to `restoring`,
+    // and an hour later, its lease lapsed, the transient-lifecycle sweeper
+    // fails it (`sweeper::fail_aged_candidate`), keeping its target node.
+    pplx_space_sandbox_store::direct::claim_restore_lease(&db.pool, sandbox_id, 60, Uuid::now_v7())
+        .await?
+        .ok_or("the restore lease wasn't claimed")?;
+    aged::lifecycle_changed_an_hour_ago(&db.pool, sandbox_id).await?;
+    aged::restore_lease_lapsed_an_hour_ago(&db.pool, sandbox_id).await?;
+    sweeper::fail_aged_candidate(
         &db.pool,
         sandbox_id,
-        SandboxForce {
-            lifecycle: Some(StoredSandboxLifecycle::Deleted.into()),
-            ..SandboxForce::default()
-        },
+        SubstrateKind::Space.as_str(),
+        SandboxLifecycle::Restoring,
+        PositiveDuration::new_panic(Duration::from_secs(600)),
+        FailGuard::Aged,
     )
-    .await?;
+    .await?
+    .ok_or("the sweeper didn't fail the restore")?;
+    let failed = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the failed sandbox's row is gone")?;
+    if (
+        failed.lifecycle.as_str(),
+        failed.active_node_id,
+        failed.target_node_id,
+    ) != ("failed", None, Some(node_id))
+    {
+        return Err(format!("{sandbox_id} isn't failed and pinned only by its target").into());
+    }
     let report = store.prune_tombstones(retention, 100).await?;
     assert_eq!(
         report.direct_nodes_deleted, 1,

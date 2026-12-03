@@ -21,8 +21,11 @@
 //!   refusal, acceptance or decode-failure arm for, which a test covers by
 //!   writing it.
 //!
-//! [`seed_sandbox`] and [`seed_execution`] insert a row; [`force_sandbox`]
-//! and [`force_execution`] patch one with no guard.
+//! [`seed_sandbox`] and [`seed_execution`] insert a row with whatever columns
+//! the test gives. The crate's own tests also patch an existing row with no
+//! guard (`force_sandbox`, `force_execution`). Those are crate-private: outside
+//! this crate, the only raw writes it offers to an existing row are the
+//! scenarios in its reason modules, each named for why.
 //!
 //! At the top level, two helpers compose the verbs instead, for the
 //! Kubernetes rows that `pplx-space-api`'s tests and the Kubernetes
@@ -88,17 +91,22 @@
 //!
 //! # Triggers
 //!
-//! The fixtures write through the tables' triggers: a force is a real
-//! `UPDATE`. On `sandboxes` that means a force that changes `lifecycle` also
-//! stamps `lifecycle_changed_at` with `NOW()` and may clear the restore
-//! lease and `preserve_local_artifact_on_restore_failure`, the evacuation
-//! restore target with its restore attempt count and next attempt time, and
-//! `command_ready_pending`; and a force that changes the row moves
-//! `updated_at` to `NOW()` unless it sets `updated_at` to a value other than
-//! the row's current one. `NOW()` is the start time of the transaction, so
-//! inside one transaction, forcing `updated_at` to the value the row already
-//! holds does not count. To backdate a timestamp a trigger stamps, force it
-//! in a second call after the change. See [`SandboxForce`].
+//! The fixtures write through the tables' triggers: each write is a real
+//! `INSERT` or `UPDATE`. The `sandboxes` triggers fire on `UPDATE` only, so an
+//! `INSERT` such as [`seed_sandbox`]'s keeps the timestamps it writes. An
+//! `UPDATE` that changes `lifecycle` also stamps `lifecycle_changed_at` with
+//! `NOW()` and may clear the restore lease and
+//! `preserve_local_artifact_on_restore_failure`, the evacuation restore target
+//! with its restore attempt count and next attempt time, and
+//! `command_ready_pending`; and an `UPDATE` after which any column other
+//! than `updated_at` and the activity clocks (`last_used_at`,
+//! `last_access_at`, `last_command_at`, `next_auto_event_at`) differs,
+//! including one another trigger changed, moves `updated_at` to `NOW()`
+//! unless it sets `updated_at` to a value other than the row's current one.
+//! `NOW()` is the start time of the transaction, so inside one transaction,
+//! setting `updated_at` to the value the row already holds does not count.
+//! To backdate a timestamp a trigger stamps, write it in a second statement
+//! after the change.
 
 use std::time::Duration;
 
@@ -112,9 +120,9 @@ pub mod matrix;
 pub mod other_release;
 mod sandboxes;
 
-pub use executions::{ExecutionForce, ExecutionSeed, force_execution, seed_execution};
+pub use executions::{ExecutionSeed, seed_execution};
 pub use kubernetes::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
-pub use sandboxes::{Lifecycle, Placement, SandboxForce, SandboxSeed, force_sandbox, seed_sandbox};
+pub use sandboxes::{Lifecycle, Placement, SandboxSeed, seed_sandbox};
 
 /// A timestamp relative to the database clock: `NOW()`, the start time of
 /// the transaction that writes it, moved back or forward by a duration. See
@@ -152,8 +160,8 @@ fn whole_secs(age: Duration) -> i64 {
     i64::try_from(age.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// `Ok` when the statement wrote a row; otherwise the `DbErrorKind::NotFound`
-/// a `force_*` fails with, so a scenario on a missing row fails its caller.
+/// `Ok` when the statement wrote a row; otherwise `DbErrorKind::NotFound`, so
+/// a scenario on a missing row fails its caller.
 fn wrote_a_row(result: sqlx::postgres::PgQueryResult) -> Result<(), DbError> {
     if result.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound.into());

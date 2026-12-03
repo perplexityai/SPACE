@@ -1,4 +1,5 @@
-//! `sandboxes` rows: [`seed_sandbox`] and [`force_sandbox`].
+//! `sandboxes` rows: [`seed_sandbox`], and `force_sandbox` for this crate's
+//! own tests.
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
@@ -179,8 +180,9 @@ pub async fn seed_sandbox(
 /// `updated_at` is forced to a value other than the row's current one.
 /// Inside one transaction `NOW()` does not move, so forcing the offset that
 /// wrote the current value does not count.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct SandboxForce {
+pub(crate) struct SandboxForce {
     pub lifecycle: Option<Lifecycle>,
     pub placement: Option<Placement>,
     pub managed_by: Option<SubstrateKind>,
@@ -201,12 +203,17 @@ pub struct SandboxForce {
 /// the store verb that makes the transition whenever one can produce the
 /// state; the guard it keeps is part of what the test exercises.
 ///
+/// Crate-private, and built only for this crate's tests: outside this crate,
+/// the only raw writes it offers to an existing row are the reason modules'
+/// scenarios, which name why.
+///
 /// # Panics
 ///
 /// If `force` sets both `lifecycle` and `lifecycle_changed_at`: the
 /// lifecycle trigger would overwrite the forced timestamp with `NOW()`.
 /// Force `lifecycle_changed_at` in a second call after the lifecycle.
-pub async fn force_sandbox(
+#[cfg(test)]
+pub(crate) async fn force_sandbox(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     force: SandboxForce,
