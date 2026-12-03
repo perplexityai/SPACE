@@ -64,6 +64,9 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub const WORKER_NODE: &str = "node-a";
 /// The pod IP the node-api simulator answers on.
 pub const POD_IP: &str = "127.0.0.1";
+/// The tries the route publication after a legacy resident's acknowledged
+/// Wake makes before it answers a lost lock race as retryable.
+pub const ACKNOWLEDGED_ROUTE_PUBLISH_TRIES: u32 = super::ACKNOWLEDGED_ROUTE_PUBLISH_TRIES;
 
 pub fn node_api_pod_on_node(name: &str, node_name: &str) -> Pod {
     Pod {

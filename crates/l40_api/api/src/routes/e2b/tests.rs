@@ -325,9 +325,22 @@ struct InFlightConnectSuspendRaceFixture {
     requests: Vec<JoinHandle<Response>>,
 }
 
+/// The address of the pod [`build_kubernetes_app_state_fixture`]'s apiserver
+/// already holds at [`CONNECT_SUSPEND_RACE_POD_NAME`], if any.
+#[cfg(feature = "kubernetes")]
+#[derive(Clone, Copy, Debug)]
+enum ExistingPod {
+    None,
+    /// At an address nothing answers on, so only a pod the substrate creates
+    /// is reached.
+    Unreachable,
+    /// At the simulated worker's address, so its execution is woken in place.
+    AtWorker,
+}
+
 #[cfg(feature = "kubernetes")]
 async fn build_kubernetes_app_state_fixture(
-    existing_pod: bool,
+    existing_pod: ExistingPod,
 ) -> TestResult<KubernetesAppStateFixture> {
     let db = pg_test_db().await?;
     let pool = db.pool.clone();
@@ -339,7 +352,12 @@ async fn build_kubernetes_app_state_fixture(
         .start()
         .await?;
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
-    let initial_pod = existing_pod.then(|| Pod {
+    let existing_pod_ip = match existing_pod {
+        ExistingPod::None => None,
+        ExistingPod::Unreachable => Some("127.0.0.2"),
+        ExistingPod::AtWorker => Some("127.0.0.1"),
+    };
+    let initial_pod = existing_pod_ip.map(|pod_ip| Pod {
         metadata: kube::api::ObjectMeta {
             name: Some(CONNECT_SUSPEND_RACE_POD_NAME.to_string()),
             namespace: Some("space".to_string()),
@@ -348,24 +366,36 @@ async fn build_kubernetes_app_state_fixture(
         },
         status: Some(PodStatus {
             phase: Some("Running".to_string()),
-            pod_ip: Some("127.0.0.2".to_string()),
+            pod_ip: Some(pod_ip.to_string()),
             pod_ips: Some(vec![PodIP {
-                ip: "127.0.0.2".to_string(),
+                ip: pod_ip.to_string(),
             }]),
             ..Default::default()
         }),
         ..Default::default()
     });
-    let client = if existing_pod {
-        crate::controllers::substrate::kubernetes::test_fixtures::existing_then_created_running_pod_kubernetes_client(
-            Arc::clone(&pod_creates),
-            CONNECT_SUSPEND_RACE_POD_NAME,
-        )
-    } else {
-        crate::controllers::substrate::kubernetes::test_fixtures::running_pod_kubernetes_client(
-            Arc::clone(&pod_creates),
-            "127.0.0.1",
-        )
+    let client = match existing_pod {
+        ExistingPod::None => {
+            crate::controllers::substrate::kubernetes::test_fixtures::running_pod_kubernetes_client(
+                Arc::clone(&pod_creates),
+                "127.0.0.1",
+            )
+        }
+        ExistingPod::Unreachable => {
+            crate::controllers::substrate::kubernetes::test_fixtures::existing_then_created_running_pod_kubernetes_client(
+                Arc::clone(&pod_creates),
+                CONNECT_SUSPEND_RACE_POD_NAME,
+            )
+        }
+        ExistingPod::AtWorker => {
+            crate::controllers::substrate::kubernetes::test_fixtures::running_pod_kubernetes_client_with_create_barrier(
+                Arc::clone(&pod_creates),
+                "127.0.0.1",
+                None,
+                false,
+                initial_pod.as_ref().map(serde_json::to_value).transpose()?,
+            )
+        }
     };
     let kubernetes =
         crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_proxy_port_and_pod(
@@ -396,13 +426,13 @@ async fn build_kubernetes_app_state_fixture(
 #[cfg(feature = "kubernetes")]
 #[fixture]
 async fn kubernetes_app_state_fixture() -> TestResult<KubernetesAppStateFixture> {
-    build_kubernetes_app_state_fixture(true).await
+    build_kubernetes_app_state_fixture(ExistingPod::Unreachable).await
 }
 
 #[cfg(feature = "kubernetes")]
 #[fixture]
 async fn missing_pod_kubernetes_app_state_fixture() -> TestResult<KubernetesAppStateFixture> {
-    build_kubernetes_app_state_fixture(false).await
+    build_kubernetes_app_state_fixture(ExistingPod::None).await
 }
 
 #[cfg(feature = "kubernetes")]
@@ -4378,7 +4408,7 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
     };
     use crate::test_support::kubernetes::insert_ready_full_snapshot_relative_to_lifecycle;
 
-    let fixture = build_kubernetes_app_state_fixture(false).await?;
+    let fixture = build_kubernetes_app_state_fixture(ExistingPod::None).await?;
     let sandbox_id = SandboxId::new();
     let pod_name = format!("space-sbx-{}-g2", sandbox_id.to_string().replace('-', ""));
     let storage_uri = "s3://space-test/suspend-snapshots/interrupted?region=us-east-1";
@@ -4628,6 +4658,140 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
         Some(fixture.storage_uri)
     );
 
+    Ok(())
+}
+
+/// A connect whose wake loses the race to publish a live execution's route on
+/// every try, after the node acknowledged its Wake, answers the retryable 503
+/// with the one-second `Retry-After` a lost lock race carries. The connect
+/// that retries it joins the same activation and succeeds.
+#[cfg(feature = "kubernetes")]
+#[rstest]
+#[tokio::test(flavor = "current_thread")]
+async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+
+    // Arrange: a paused sandbox whose live execution was recorded before
+    // route identities, so its wake publishes the route once the node
+    // acknowledged the Wake, and every publication tried by the first
+    // connect loses a lock race.
+    let app_state = build_kubernetes_app_state_fixture(ExistingPod::AtWorker).await?;
+    let pool = &app_state.pool;
+    // The node the simulated worker reports in the Wake's acknowledgement, as
+    // a Kubernetes worker's node-api derives it from its Node.
+    let worker =
+        pplx_space_k8s_node_id::space_k8s_node_id(&app_state.worker_node_id.to_string(), "worker");
+    let sandbox_id = SandboxId::new();
+    insert_connect_route_ready_k8s_worker(pool, worker).await?;
+    SandboxSeed {
+        managed_by: "k8s",
+        ..SandboxSeed::new(sandbox_id)
+    }
+    .create(pool)
+    .await?;
+    track_execution(
+        pool,
+        sandbox_id,
+        1,
+        CONNECT_SUSPEND_RACE_POD_NAME,
+        (
+            Some(&format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid")),
+            Some("127.0.0.1"),
+        ),
+        Some(&format!("node-{worker}")),
+    )
+    .await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        worker,
+    )
+    .await?;
+    drive_sandbox_to(pool, sandbox_id, "paused", Some(worker)).await?;
+    insert_connect_route_observed_state(pool, sandbox_id, worker, "paused").await?;
+    let tries =
+        crate::controllers::substrate::kubernetes::test_fixtures::ACKNOWLEDGED_ROUTE_PUBLISH_TRIES;
+    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
+        "CREATE SEQUENCE test_route_publications;
+         CREATE FUNCTION test_route_publication_refusal() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             -- A sequence keeps its count when the refused update rolls back.
+             IF nextval('test_route_publications') <= {tries} THEN
+                 RAISE EXCEPTION USING ERRCODE = '55P03',
+                     MESSAGE = 'injected lost lock race';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER test_route_publication_refusal
+         BEFORE UPDATE OF route_activation_id ON {table}
+         FOR EACH ROW
+         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
+         EXECUTE FUNCTION test_route_publication_refusal();"
+    ))))
+    .execute(pool)
+    .await?;
+    let org = seed_organization(pool).await?;
+    let app = e2b_api_routes()
+        .layer(Extension(AuthOrg(org)))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(app_state.state.clone());
+    let connect = || {
+        connect_route_request(
+            sandbox_id,
+            ConnectRouteRequestShape {
+                label: "empty body",
+                body: None,
+            },
+        )
+    };
+
+    // Act.
+    let response = app.clone().oneshot(connect()?).await?;
+
+    // Assert: the paced, retryable 503 of a lost lock race.
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        body,
+        json!({
+            "code": 503,
+            "message": "Operation conflicted with a concurrent change; retry the request",
+        })
+    );
+
+    // Act: the client retries the connect.
+    let response = app.oneshot(connect()?).await?;
+
+    // Assert: it joins the activation and succeeds.
+    assert_connect_success_response(
+        response,
+        StatusCode::OK,
+        sandbox_id,
+        "empty body",
+        "retry after a lost route publication race",
+    )
+    .await?;
+    let route_activation_id =
+        pplx_space_sandbox_store::k8s_executions::active_execution(pool, sandbox_id, 0)
+            .await?
+            .ok_or("the sandbox has no active execution")?
+            .route_activation_id;
+    assert!(
+        route_activation_id.is_some(),
+        "the retry publishes the route"
+    );
     Ok(())
 }
 

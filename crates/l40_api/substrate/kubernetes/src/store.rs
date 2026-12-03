@@ -1,12 +1,13 @@
 //! Postgres access for the Kubernetes substrate.
 //!
-//! Every database error here is classified through `DbContext::db_context`
-//! (`pplx_space_substrate::substrate_db_error`): a contention SQLSTATE becomes a
-//! `SubstrateError::LockContention` — a 503 the public and ECW translators
-//! keep attributed to this database — and everything else stays a
-//! `SubstrateError::Failed` 500. `db_context` is the only mapper any
-//! statement here should need; a bare `SubstrateError::Failed` on a database
-//! result is a call site that will report a lost lock race as permanent.
+//! Every database error here but one is classified through
+//! `DbContext::db_context` (`pplx_space_substrate::substrate_db_error`): a
+//! contention SQLSTATE becomes a `SubstrateError::LockContention` — a 503 the
+//! public and ECW translators keep attributed to this database — and
+//! everything else stays a `SubstrateError::Failed` 500. `db_context` is the
+//! only mapper any statement here should need; a bare `SubstrateError::Failed`
+//! on a database result is a call site that will report a lost lock race as
+//! permanent. `local_suspend_backup_pending` is the one such site left.
 
 use std::{collections::HashMap, time::Duration};
 

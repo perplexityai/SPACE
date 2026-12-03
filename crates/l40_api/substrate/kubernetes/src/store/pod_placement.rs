@@ -198,9 +198,7 @@ impl K8sStore {
             &pod_ip.to_string(),
         )
         .await
-        .map_err(|err| SubstrateError::Failed {
-            message: format!("failed to persist selected Kubernetes route pod IP: {err}"),
-        })
+        .db_context("failed to persist selected Kubernetes route pod IP")
     }
 
     pub(crate) async fn claim_active_execution_pod_materialization(

@@ -361,6 +361,7 @@ impl KubernetesSubstrate {
                             execution_generation,
                             route_activation_id,
                             expected_pod_uid,
+                            phase_deadline,
                         )
                         .await
                         .map_err(|error| ActivationWakeFailure {
@@ -420,8 +421,20 @@ impl KubernetesSubstrate {
                             selected_pod_ip = pod_ip;
                             waiting_for_pod_ip = selected_pod_ip.is_none();
                         }
+                        // A lost lock race, like a slow apiserver, leaves
+                        // the selected route in place: no Wake has gone out
+                        // from this selection, so poll again until the
+                        // deadline (a resident probe skips its Wake instead)
+                        // rather than hand the race to the client.
                         Err(SubstrateError::Timeout { message, .. }) => {
                             last_pre_dispatch_error = Some(message);
+                            waiting_for_pod_ip = true;
+                        }
+                        // `substrate_db_error` logged the statement: what
+                        // may reach the client carries no database detail.
+                        Err(SubstrateError::LockContention { .. }) => {
+                            last_pre_dispatch_error =
+                                Some(crate::SELECTED_ROUTE_LOCK_RACE.to_string());
                             waiting_for_pod_ip = true;
                         }
                         Err(error) => return Err(error),

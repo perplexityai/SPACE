@@ -3,6 +3,16 @@
 
 use super::*;
 use pplx_space_sandbox_store::k8s_executions::activation_fence;
+use rand::RngExt;
+use tokio::time::Instant;
+
+/// The wait before try `tries + 1` of the post-acknowledgement route
+/// publication: 50 ms, then 100 ms, each with up to half again of jitter so
+/// the writers that collided don't collide again in step.
+fn acknowledged_route_publish_backoff(tries: u32) -> Duration {
+    let base = Duration::from_millis(50).saturating_mul(1 << (tries - 1).min(4));
+    base + base.mul_f64(rand::rng().random_range(0.0..0.5))
+}
 
 impl K8sStore {
     pub(crate) async fn begin_activation_execution_row(
@@ -92,13 +102,76 @@ impl K8sStore {
     /// manager returned the exact typed acknowledgement. This upgrades rows
     /// created before `route_activation_id` existed without recreating the
     /// unsafe publish-before-adopt ordering.
+    ///
+    /// The node has already activated the sandbox when this runs, so a lost
+    /// lock race is retried here, up to `ACKNOWLEDGED_ROUTE_PUBLISH_TRIES`
+    /// tries in all, with no try started once its backoff would reach
+    /// `deadline` (one that starts before it can still wait out its lock
+    /// bound past it), rather than handed back for a client retry that
+    /// would send the Wake again. Both statements are
+    /// single guarded statements, so trying the pair again is safe: a publish
+    /// that already landed matches no row, and the check then finds it. Once
+    /// the tries run out, the error is the retryable
+    /// [`SubstrateError::LockContention`]; a client retry joins this attempt,
+    /// whose lease outlives the request, and sends the same Wake, which the
+    /// node acknowledges again without activating anything.
     pub(crate) async fn publish_legacy_route_identity_after_ack(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
         activation_attempt_id: SandboxActivationAttemptId,
         expected_pod_uid: &str,
+        deadline: Instant,
     ) -> Result<(), SubstrateError> {
+        let mut tries = 1;
+        let published = loop {
+            match self
+                .try_publish_legacy_route_identity_after_ack(
+                    sandbox_id,
+                    generation,
+                    activation_attempt_id,
+                    expected_pod_uid,
+                )
+                .await
+            {
+                // `db_context` makes `LockContention` of exactly the errors
+                // `DbError::is_lock_contention` accepts (40001, 40P01,
+                // 55P03), and of nothing else.
+                Err(SubstrateError::LockContention { message })
+                    if tries < super::super::ACKNOWLEDGED_ROUTE_PUBLISH_TRIES =>
+                {
+                    let backoff = acknowledged_route_publish_backoff(tries);
+                    // A try the backoff would start at or after the
+                    // deadline is not made.
+                    if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                        break Err(SubstrateError::LockContention { message });
+                    }
+                    tokio::time::sleep(backoff).await;
+                    tries += 1;
+                }
+                outcome => break outcome,
+            }
+        }?;
+        if published {
+            Ok(())
+        } else {
+            Err(SubstrateError::Conflict {
+                message: "execution changed before acknowledged legacy route publication"
+                    .to_string(),
+            })
+        }
+    }
+
+    /// One try of [`Self::publish_legacy_route_identity_after_ack`]: whether
+    /// the execution's route is now `activation_attempt_id`, published by
+    /// this call or already.
+    async fn try_publish_legacy_route_identity_after_ack(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        activation_attempt_id: SandboxActivationAttemptId,
+        expected_pod_uid: &str,
+    ) -> Result<bool, SubstrateError> {
         let published = activation_fence::publish_acknowledged_legacy_route(
             &self.pool,
             sandbox_id,
@@ -107,30 +180,30 @@ impl K8sStore {
             expected_pod_uid,
         )
         .await
-        .map_err(|error| SubstrateError::Failed {
-            message: format!("failed to publish acknowledged legacy route identity: {error}"),
-        })?;
+        .db_context("failed to publish acknowledged legacy route identity")?;
         if published == Some(activation_attempt_id.as_uuid()) {
-            return Ok(());
+            return Ok(true);
         }
-        let current = pplx_space_sandbox_store::k8s_executions::active_route_activation_id(
-            &self.pool,
-            sandbox_id,
-            generation,
-            expected_pod_uid,
+        let current = self
+            .acknowledged_route_activation_id(sandbox_id, generation, expected_pod_uid)
+            .await?;
+        Ok(current == Some(activation_attempt_id.as_uuid()))
+    }
+
+    /// The route activation the active execution of `generation` tracking
+    /// `pod_uid` has published, read to tell whether an acknowledged route
+    /// publication that changed nothing had already landed.
+    pub(crate) async fn acknowledged_route_activation_id(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        pod_uid: &str,
+    ) -> Result<Option<Uuid>, SubstrateError> {
+        pplx_space_sandbox_store::k8s_executions::active_route_activation_id(
+            &self.pool, sandbox_id, generation, pod_uid,
         )
         .await
-        .map_err(|error| SubstrateError::Failed {
-            message: format!("failed to verify acknowledged legacy route identity: {error}"),
-        })?;
-        if current == Some(activation_attempt_id.as_uuid()) {
-            Ok(())
-        } else {
-            Err(SubstrateError::Conflict {
-                message: "execution changed before acknowledged legacy route publication"
-                    .to_string(),
-            })
-        }
+        .db_context("failed to verify acknowledged legacy route identity")
     }
 
     /// Use one database clock to distinguish the execution retired by STOP

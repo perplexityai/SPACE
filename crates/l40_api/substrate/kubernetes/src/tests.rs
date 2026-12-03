@@ -26,6 +26,7 @@ pub(super) mod environment_placement;
 mod native_pod_failover;
 mod node_instance;
 mod runtime_upgrade_dispatch;
+mod selected_wake_contention;
 mod slot_headroom;
 mod stopped_start_stale_pod;
 mod substrate_scope;

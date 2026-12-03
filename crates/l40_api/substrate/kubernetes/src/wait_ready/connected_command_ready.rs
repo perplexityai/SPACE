@@ -88,10 +88,27 @@ impl KubernetesSubstrate {
         let mut selected_pod_resolution_error = None;
 
         loop {
+            // No resolution starts once the deadline has passed, so the
+            // timeout below reports the last one that ran.
             if let Some(route_identity) = selected_route_identity
                 && selected_route_pod_ip.is_none()
+                && Instant::now() < deadline
             {
-                match self.selected_wake_pod_ip(sandbox_id, route_identity).await {
+                // The resolution reads the store and the apiserver with no
+                // bound of its own; bound it by the poll's deadline, as the
+                // Wake wait bounds its loop, so a stalled read still ends in
+                // the phase timeout below.
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.selected_wake_pod_ip(sandbox_id, route_identity),
+                )
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    Err(SubstrateError::Timeout {
+                        message: crate::SELECTED_ROUTE_RESOLUTION_TIMED_OUT.to_string(),
+                        phase: None,
+                    })
+                }) {
                     Ok(pod_ip) => {
                         selected_route_pod_ip = pod_ip;
                         selected_pod_resolution_error = None;
@@ -102,6 +119,14 @@ impl KubernetesSubstrate {
                         // caller's readiness deadline. Identity/UID changes
                         // stay terminal and never enter this arm.
                         selected_pod_resolution_error = Some(message);
+                    }
+                    Err(SubstrateError::LockContention { .. }) => {
+                        // A lost lock race is retried the same way. The
+                        // deadline's message may reach the client, so it
+                        // names the race without the database detail
+                        // `substrate_db_error` logged.
+                        selected_pod_resolution_error =
+                            Some(crate::SELECTED_ROUTE_LOCK_RACE.to_string());
                     }
                     Err(error) => return Err(error),
                 }
