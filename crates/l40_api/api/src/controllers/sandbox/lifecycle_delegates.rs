@@ -48,7 +48,10 @@ impl SandboxController {
     }
 
     /// Forwards to `LifecycleController::action`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards LifecycleController::action's parameters unchanged"
+    )]
     pub async fn action(
         &self,
         db: &Db,
