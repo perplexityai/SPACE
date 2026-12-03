@@ -84,10 +84,7 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
             return Err(format!("the creating row {sandbox_id} finalizes as created").into());
         }
     } else if stamp.is_none() && lifecycle != "creating" {
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(lifecycle)
-            .execute(pool)
+        pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, sandbox_id, lifecycle)
             .await?;
     }
     if lifecycle_and_placement(pool, sandbox_id)

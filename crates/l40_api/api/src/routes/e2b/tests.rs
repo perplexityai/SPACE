@@ -591,15 +591,9 @@ async fn missing_pod_suspend_fixture(
     .await?;
     // Time has passed since: the earlier snapshot predates the suspend's
     // lifecycle change, and the sandbox was used after it.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle_changed_at = NOW() - INTERVAL '1 minute',
-                last_command_at = NOW() - INTERVAL '30 seconds',
-                last_access_at = NOW() - INTERVAL '40 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
+    pplx_space_sandbox_test_fixtures::aged::suspend_claimed_a_minute_ago_and_used_since(
+        pool, sandbox_id,
+    )
     .await?;
     pplx_space_snapshot_test_fixtures::aged::date_snapshot(
         pool,
@@ -2956,11 +2950,12 @@ async fn sandbox_list_pages_stop_at_the_byte_budget() -> TestResult {
     // it, so the order is the fixture's and not the database clock's.
     let newest = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
     for (offset, (sandbox_id, _)) in rows.iter().enumerate() {
-        sqlx::query(sql!("UPDATE sandboxes SET created_at = $2 WHERE id = $1"))
-            .bind(*sandbox_id)
-            .bind(newest - time::Duration::seconds(offset as i64))
-            .execute(&db.pool)
-            .await?;
+        pplx_space_sandbox_test_fixtures::aged::created_at(
+            &db.pool,
+            *sandbox_id,
+            newest - time::Duration::seconds(offset as i64),
+        )
+        .await?;
     }
     let expected: Vec<_> = rows.iter().map(|(id, _)| id.to_string()).collect();
     let mut state = AppState::from_pool(db.pool.clone()).await?;
@@ -4414,14 +4409,10 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
     )
     .await?;
     // Time passing: the restore was interrupted ten minutes ago.
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET created_at = NOW() - INTERVAL '10 minutes',
-                updated_at = NOW() - INTERVAL '10 minutes'
-          WHERE sandbox_id = $1 AND generation = 2"
-    ))
-    .bind(sandbox_id)
-    .execute(&fixture.pool)
+    pplx_space_sandbox_test_fixtures::aged::restore_execution_interrupted_ten_minutes_ago(
+        &fixture.pool,
+        sandbox_id,
+    )
     .await?;
     let pinned = json!({
         "apiVersion": "v1", "kind": "Pod",
@@ -5336,14 +5327,8 @@ async fn drive_unplaced_sandbox_to(
         "failed" => {
             // Time passing: the create's last lifecycle change an hour ago,
             // past the sweeper's age, which compares it.
-            sqlx::query(sql!(
-                "UPDATE sandboxes
-                    SET lifecycle_changed_at = NOW() - INTERVAL '1 hour'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
+            pplx_space_sandbox_test_fixtures::aged::lifecycle_changed_an_hour_ago(pool, sandbox_id)
+                .await?;
             pplx_space_sandbox_store::sweeper::fail_aged_candidate(
                 pool,
                 sandbox_id,
@@ -5380,28 +5365,26 @@ async fn insert_legacy_sandbox(
     lifecycle: &str,
     active_node_id: Option<NodeId>,
 ) -> TestResult {
+    use pplx_space_sandbox_test_fixtures::other_release::{
+        LegacyLifecycle, LegacyRow, legacy_row_with_seed_template,
+    };
+
     if !LEGACY_LIFECYCLES.contains(&lifecycle) {
         return Err(format!("production writes {lifecycle}; seed it through its writer").into());
     }
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, template_id, content_hash, network_policy_generation
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'seed', 'hash-seed', 1)"
-    ))
-    .bind(seed.id)
-    .bind(seed.user_id)
-    .bind(seed.org_id)
-    .bind(seed.managed_by)
-    .bind(lifecycle)
-    .bind(if active_node_id.is_some() {
-        "on_node"
-    } else {
-        "unplaced"
-    })
-    .bind(active_node_id)
-    .execute(pool)
+    let lifecycle = LegacyLifecycle::from_stored(lifecycle)
+        .ok_or_else(|| format!("{lifecycle} is no older release's lifecycle"))?;
+    legacy_row_with_seed_template(
+        pool,
+        LegacyRow {
+            id: seed.id,
+            user_id: seed.user_id,
+            org_id: seed.org_id,
+            lifecycle,
+            active_node_id,
+        },
+        pplx_space_node_model::SubstrateKind::parse(seed.managed_by)?,
+    )
     .await?;
     Ok(())
 }
@@ -6712,11 +6695,7 @@ async fn set_sandbox_lifecycle(
     sandbox_id: SandboxId,
     lifecycle: &str,
 ) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     Ok(())
 }
 

@@ -516,16 +516,7 @@ async fn create_failed(pool: &PgPool, substrate: SubstrateKind) -> TestResult<Sa
 /// stamps a past placement, and the population read compares it with
 /// snapshot ages.
 async fn placed_a_minute_ago(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    let moved = sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if moved != 1 {
-        return Err(format!("sandbox {sandbox_id} is gone").into());
-    }
+    pplx_space_sandbox_test_fixtures::aged::placed_a_minute_ago(pool, sandbox_id).await?;
     Ok(())
 }
 
@@ -534,15 +525,7 @@ async fn placed_a_minute_ago(pool: &PgPool, sandbox_id: SandboxId) -> TestResult
 /// change's own time, and the population read compares it with snapshot
 /// ages.
 async fn lifecycle_changed_100_seconds_ago(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    let moved = sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '100 seconds' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if moved != 1 {
-        return Err(format!("sandbox {sandbox_id} is gone").into());
-    }
+    pplx_space_sandbox_test_fixtures::aged::lifecycle_changed_100_seconds_ago(pool, sandbox_id)
+        .await?;
     Ok(())
 }

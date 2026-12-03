@@ -16,7 +16,7 @@ use std::sync::Arc;
 use axum::response::IntoResponse;
 use futures_util::StreamExt as _;
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db_with_max_connections};
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::SandboxConditionType;
 use pplx_space_sandbox_model::SandboxId;
@@ -149,20 +149,8 @@ async fn insert_row(
     stored: &str,
     observed: Observed,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, template_id, content_hash, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'space', $4, 'on_node', $5, 'seed', 'hash-seed', 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(stored)
-    .bind(node_id)
-    .execute(pool.into_sqlx())
-    .await?;
+    pplx_space_sandbox_test_fixtures::matrix::direct_row_on_node(pool, sandbox_id, node_id, stored)
+        .await?;
     let (observed_node_id, status) = match observed {
         Observed::Absent => return Ok(()),
         Observed::NullStatus => (node_id, None),

@@ -152,7 +152,6 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
         ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
     };
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
-    use pplx_space_sql_locator::sql;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let state = crate::routes::AppState::from_pool(db.pool.clone())
@@ -174,22 +173,34 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
     let artifact = uuid::Uuid::now_v7();
     let plain = SandboxId::new();
     let quarantined = SandboxId::new();
+    // Both held by their node's quarantine report, on that node; the
+    // quarantined one pinned to a full suspend artifact the node reported.
     for (sandbox_id, artifact) in [(plain, None), (quarantined, Some(artifact))] {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation, lifecycle,
-                                    placement, active_node_id, current_local_artifact_id,
-                                    current_local_artifact_kind, current_local_artifact_origin)
-             VALUES ($1, $2, $3, 1, 'quarantined', 'placed', $4, $5,
-                     CASE WHEN $5::UUID IS NULL THEN NULL ELSE 'full' END,
-                     CASE WHEN $5::UUID IS NULL THEN NULL ELSE 'suspend' END)"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node_id)
-        .bind(artifact)
-        .execute(&db.pool)
+        crate::test_support::seed_sandbox(
+            &db.pool,
+            crate::test_support::SandboxSeed {
+                placement: crate::test_support::SeedPlacement::OnNode(Some(node_id)),
+                lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                    SandboxLifecycle::Quarantined,
+                ),
+                ..crate::test_support::SandboxSeed::new(
+                    sandbox_id,
+                    UserId::from_uuid(SEED_USER_ID),
+                    OrgId::from_uuid(SEED_ORG_ID),
+                    SandboxLifecycle::Quarantined,
+                )
+            },
+        )
         .await?;
+        if let Some(artifact) = artifact {
+            pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+                &mut *db.pool.acquire().await?,
+                sandbox_id,
+                Some((LocalArtifactId::from_uuid(artifact), ArtifactKind::Full)),
+                ArtifactOrigin::Suspend,
+            )
+            .await?;
+        }
     }
     let quarantine_id = uuid::Uuid::now_v7();
     let evidence = serde_json::json!({});
@@ -323,22 +334,44 @@ async fn the_debug_response_lists_env_names_without_values()
         .await
         .expect("app state from the test pool");
     let sandbox_id = SandboxId::new();
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             network_policy_generation, env
-         )
-         VALUES ($1, $2, $3, 'started', 'unplaced', 'k8s', 1, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(sqlx::types::Json(serde_json::json!({
-        "SYNTHETIC_TOKEN": "synthetic-value-1",
-        "EMPTY": "",
-    })))
-    .execute(&db.pool)
+    // A Kubernetes create with that env, finished `started`.
+    let env = std::collections::BTreeMap::from([
+        ("SYNTHETIC_TOKEN".to_owned(), "synthetic-value-1".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ]);
+    pplx_space_sandbox_store::insert_unplaced(
+        &db.pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        &db.pool, sandbox_id, "started", "on_node", None, true, None,
+    )
+    .await?
+    {
+        return Err("the create finishes started".into());
+    }
     let actor = User {
         id: UserId::new(),
         email: "debug-reader@example.test".to_string(),

@@ -227,3 +227,206 @@ async fn restore_lease_taken_over_replaces_only_the_token() -> TestResult {
     );
     Ok(())
 }
+
+/// The kind of error `result` failed with, if it failed.
+fn error_kind<T>(result: Result<T, crate::DbError>) -> Option<DbErrorKind> {
+    result.err().map(|error| error.kind())
+}
+
+/// A Direct `started` row on a fresh node, as [`seed_sandbox`] leaves it.
+async fn started_row(pool: &PgPool) -> TestResult<SandboxId> {
+    Ok(seed_sandbox(
+        pool,
+        SandboxSeed {
+            lifecycle: SandboxLifecycle::Started.into(),
+            placement: crate::Placement::OnNode,
+            active_node_id: Some(pplx_space_accounts::NodeId::new()),
+            placement_changed_at: Some(crate::DbTime::Now),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_lease_lapsed_moves_only_the_expiry_into_the_past() -> TestResult {
+    let db = pg_test_db().await?;
+    let (sandbox_id, token) = claimed_restore(&db.pool).await?;
+    let before = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+
+    aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        error_kind(aged::restore_lease_lapsed(&db.pool, SandboxId::new()).await),
+        Some(DbErrorKind::NotFound)
+    );
+
+    let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+    assert_eq!(row.restore_lease_token, Some(token));
+    assert_eq!(
+        row.restore_lease_expires_at,
+        Some(row.updated_at - time::Duration::seconds(1))
+    );
+    assert_eq!(
+        (row.lifecycle, row.lifecycle_changed_at),
+        (before.lifecycle, before.lifecycle_changed_at)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn each_lifecycle_and_placement_age_backdates_only_its_column() -> TestResult {
+    let db = pg_test_db().await?;
+    let lifecycle_an_hour = started_row(&db.pool).await?;
+    let lifecycle_100_seconds = started_row(&db.pool).await?;
+    let placed_a_minute = started_row(&db.pool).await?;
+    let before = get(&db.pool, placed_a_minute).await?.ok_or("missing")?;
+
+    aged::lifecycle_changed_an_hour_ago(&db.pool, lifecycle_an_hour).await?;
+    aged::lifecycle_changed_100_seconds_ago(&db.pool, lifecycle_100_seconds).await?;
+    aged::placed_a_minute_ago(&db.pool, placed_a_minute).await?;
+    let missing = SandboxId::new();
+    assert_eq!(
+        [
+            error_kind(aged::lifecycle_changed_an_hour_ago(&db.pool, missing).await),
+            error_kind(aged::lifecycle_changed_100_seconds_ago(&db.pool, missing).await),
+            error_kind(aged::placed_a_minute_ago(&db.pool, missing).await),
+        ],
+        [Some(DbErrorKind::NotFound); 3]
+    );
+
+    // Each statement's `NOW()` is the `updated_at` its trigger stamps.
+    let row = get(&db.pool, lifecycle_an_hour).await?.ok_or("missing")?;
+    assert_eq!(
+        row.lifecycle_changed_at,
+        row.updated_at - time::Duration::hours(1)
+    );
+    assert_eq!(row.lifecycle, "started");
+    let row = get(&db.pool, lifecycle_100_seconds)
+        .await?
+        .ok_or("missing")?;
+    assert_eq!(
+        row.lifecycle_changed_at,
+        row.updated_at - time::Duration::seconds(100)
+    );
+    let row = get(&db.pool, placed_a_minute).await?.ok_or("missing")?;
+    assert_eq!(
+        row.placement_changed_at,
+        Some(row.updated_at - time::Duration::minutes(1))
+    );
+    assert_eq!(
+        (row.lifecycle_changed_at, row.active_node_id),
+        (before.lifecycle_changed_at, before.active_node_id)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn created_at_sets_the_instant() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = started_row(&db.pool).await?;
+    let at = time::OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+
+    aged::created_at(&db.pool, sandbox_id, at).await?;
+    assert_eq!(
+        error_kind(aged::created_at(&db.pool, SandboxId::new(), at).await),
+        Some(DbErrorKind::NotFound)
+    );
+
+    let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+    assert_eq!(row.created_at, at);
+    assert_eq!(row.lifecycle, "started");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_claimed_a_minute_ago_and_used_since_orders_the_three_stamps() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox_id = started_row(&db.pool).await?;
+
+    aged::suspend_claimed_a_minute_ago_and_used_since(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        error_kind(
+            aged::suspend_claimed_a_minute_ago_and_used_since(&db.pool, SandboxId::new()).await
+        ),
+        Some(DbErrorKind::NotFound)
+    );
+
+    let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+    let listed = pplx_space_sandbox_store::direct::sandbox_listing::by_id(&db.pool, sandbox_id)
+        .await?
+        .ok_or("missing")?;
+    let now = row.updated_at;
+    assert_eq!(row.lifecycle_changed_at, now - time::Duration::minutes(1));
+    assert_eq!(
+        (listed.last_command_at, listed.last_access_at),
+        (
+            Some(now - time::Duration::seconds(30)),
+            Some(now - time::Duration::seconds(40))
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_execution_interrupted_ten_minutes_ago_backdates_only_generation_two() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let sandbox_id = with_two_executions(&db.pool).await?;
+    let before = executions(&db.pool, sandbox_id).await?;
+    let first_only = seed_sandbox(&db.pool, SandboxSeed::default()).await?;
+    seed_execution(&db.pool, first_only, ExecutionSeed::default()).await?;
+
+    aged::restore_execution_interrupted_ten_minutes_ago(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        error_kind(aged::restore_execution_interrupted_ten_minutes_ago(&db.pool, first_only).await),
+        Some(DbErrorKind::NotFound)
+    );
+
+    let after = executions(&db.pool, sandbox_id).await?;
+    assert_eq!(
+        (after[0].created_at, after[0].updated_at),
+        (before[0].created_at, before[0].updated_at)
+    );
+    assert_about(
+        after[1].created_at,
+        before[1].created_at - time::Duration::minutes(10),
+    );
+    assert_eq!(
+        after[1].updated_at, after[1].created_at,
+        "one statement's NOW()"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_resident_since_inserts_a_resident_that_old() -> TestResult {
+    let db = pg_test_db().await?;
+    let (sandbox_id, node) = (SandboxId::new(), pplx_space_accounts::NodeId::new());
+    let age = std::time::Duration::from_secs(48 * 60 * 60);
+
+    aged::direct_resident_since(&db.pool, sandbox_id, node, "restoring", age).await?;
+
+    let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+    assert_eq!(row.managed_by, SubstrateKind::Space);
+    assert_eq!(
+        (row.lifecycle.as_str(), row.placement.as_str()),
+        ("restoring", "on_node")
+    );
+    assert_eq!((row.active_node_id, row.target_node_id), (Some(node), None));
+    assert_eq!(
+        (row.user_id.as_uuid(), row.org_id.as_uuid()),
+        (
+            pplx_space_db_test_fixtures::SEED_USER_ID,
+            pplx_space_db_test_fixtures::SEED_ORG_ID
+        )
+    );
+    assert_eq!(
+        row.lifecycle_changed_at,
+        row.created_at - time::Duration::hours(48)
+    );
+    assert_eq!(
+        row.placement_changed_at,
+        Some(row.created_at - time::Duration::hours(2))
+    );
+    Ok(())
+}

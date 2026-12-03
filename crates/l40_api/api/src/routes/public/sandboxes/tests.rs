@@ -2072,15 +2072,8 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
     .then_some(())
     .ok_or("the wedged create's route is accepted")?;
     // An hour passes with the create still wedged.
-    let aged = sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
-    ))
-    .bind(unplaced_id)
-    .execute(&db.pool)
-    .await?;
-    if aged.rows_affected() != 1 {
-        return Err("the wedged create is aged".into());
-    }
+    pplx_space_sandbox_test_fixtures::aged::lifecycle_changed_an_hour_ago(&db.pool, unplaced_id)
+        .await?;
     pplx_space_sandbox_store::sweeper::fail_aged_candidate(
         &db.pool,
         unplaced_id,
@@ -2892,13 +2885,7 @@ async fn set_created_at(
     id: SandboxId,
     created_at: OffsetDateTime,
 ) -> TestDbResult<()> {
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes SET created_at = $2 WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(created_at)
-    .execute(pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::aged::created_at(pool, id, created_at).await?;
     Ok(())
 }
 

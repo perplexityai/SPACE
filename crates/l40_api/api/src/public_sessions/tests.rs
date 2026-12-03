@@ -1101,21 +1101,25 @@ async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<Uuid> {
     Ok(user.id.as_uuid())
 }
 
-async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', 'started', 'placed', 1)"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
+/// A `started` Kubernetes sandbox of `user_id` in `org_id`, through its
+/// create's writers: on a node the substrate didn't report.
+async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> TestResult<Uuid> {
+    let id = pplx_space_sandbox_model::SandboxId::new();
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            placement: crate::test_support::SeedPlacement::OnNode(None),
+            ..crate::test_support::SandboxSeed::new(
+                id,
+                user_id,
+                org_id,
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
     .await?;
-    Ok(id)
+    Ok(id.as_uuid())
 }
 
 /// One terminal session create, replayable with the same key and body.

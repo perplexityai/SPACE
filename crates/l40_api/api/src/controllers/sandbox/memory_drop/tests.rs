@@ -4,20 +4,18 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::{SnapshotArtifact as SnapshotFile, StorageUri};
 use pplx_space_cpu_arch::Arch;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_execution_spec::{ExecutionMetadata, HostCpu, SnapshotExecutionMetadata};
-use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::memory_drop::{
     self, CandidateRead, MemoryDropCandidate, MemoryDropRefusal,
 };
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use serde_json::{Value, json};
@@ -351,34 +349,14 @@ impl Fixture {
     async fn insert(pool: &PgPool, objects: &MapObjects) -> TestResult<Self> {
         let sandbox_id = SandboxId::new();
         let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement,
-                 target_node_id, network_policy_generation,
-                 current_local_artifact_id, current_local_artifact_kind,
-                 current_local_artifact_origin)
-             VALUES ($1, $2::UUID, $3::UUID, $4, 'suspended', 'unplaced',
-                     $5, 1, $6, 'full', 'suspend')"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(NodeId::new())
-        .bind(artifact_id)
-        .execute(pool)
-        .await?;
-        // The last run's node, which has no `node_k8s` mapping: gone.
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-                 state, active, terminated_at)
-             VALUES ($1, 1, $2, 'space-sandboxes', 'worker-gone', 'terminated',
-                     FALSE, NOW() - INTERVAL '1 hour')"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("sbx-{sandbox_id}"))
-        .execute(pool)
+        // Its last run's node, `worker-gone`, has no `node_k8s` mapping: gone.
+        crate::test_support::seed_suspended_off_a_gone_node(
+            pool,
+            sandbox_id,
+            pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
+            pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            artifact_id,
+        )
         .await?;
         let snapshot_id = insert_full_snapshot(pool, sandbox_id, artifact_id, "1 hour").await?;
         let fixture = Self {
@@ -679,17 +657,7 @@ async fn a_redrop_onto_a_disk_retention_is_deleting_is_retryable() -> TestResult
     else {
         panic!("the first drop commits");
     };
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = $2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .bind(fixture.artifact_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    repoint_to_full(&db.pool, &fixture).await?;
     sqlx::query(sql!(
         "UPDATE snapshots SET state = 'deleting' WHERE id = $1"
     ))
@@ -732,18 +700,15 @@ async fn a_redrop_onto_a_disk_retention_is_deleting_is_retryable() -> TestResult
 }
 
 /// Point a dropped row back at its retained full artifact, as an operator
-/// does before a rollback.
+/// does before a rollback. The marker setter writes the same three columns
+/// the operator's repoint does.
 async fn repoint_to_full(pool: &PgPool, fixture: &Fixture) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = $2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .bind(fixture.artifact_id.as_uuid())
-    .execute(pool)
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        fixture.sandbox_id,
+        Some((fixture.artifact_id, ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
     Ok(())
 }
@@ -1347,15 +1312,19 @@ async fn a_drop_whose_pin_moved_hands_its_prefix_to_the_sweeper() -> TestResult 
         return Ok(());
     };
     // Something re-pinned the row while it stayed `suspended`, so the seal
-    // survived and the commit's pin check is what refuses.
+    // survived and the commit's pin check is what refuses: a node's report
+    // of another full suspend artifact, which the marker setter records.
     let (_, disk) = lose_the_commit(&db.pool, |pool, sandbox_id, _| {
         async move {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET current_local_artifact_id = $2 WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(LocalArtifactId::from_uuid(Uuid::now_v7()))
-            .execute(&pool)
+            pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+                &mut *pool.acquire().await.expect("a connection"),
+                sandbox_id,
+                Some((
+                    LocalArtifactId::from_uuid(Uuid::now_v7()),
+                    ArtifactKind::Full,
+                )),
+                ArtifactOrigin::Suspend,
+            )
             .await
             .expect("re-pin the row");
         }
@@ -1376,18 +1345,24 @@ async fn a_drop_that_lost_its_seal_on_the_same_pin_keeps_its_prefix() -> TestRes
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    // A wake claimed the row and a failed restore put it back on the same pin:
-    // leaving `restoring` cleared the seal.
+    // The seal lapsed, a wake claimed the row and a failed restore put it
+    // back on the same pin: leaving `restoring` cleared the wake's lease.
     let (fixture, disk) = lose_the_commit(&db.pool, |pool, sandbox_id, _| {
         async move {
-            for lifecycle in ["restoring", "suspended"] {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(lifecycle)
-                    .execute(&pool)
-                    .await
-                    .expect("move the row");
-            }
+            use pplx_space_sandbox_store::restore_lease;
+            pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&pool, sandbox_id)
+                .await
+                .expect("the seal lapses");
+            restore_lease::claim_user_restore(&pool, sandbox_id, 60, Uuid::now_v7(), 60, None)
+                .await
+                .expect("claim the row")
+                .expect("the wake claims the row");
+            restore_lease::revert_restore_claim_lifecycle(
+                &mut *pool.acquire().await.expect("a connection"),
+                sandbox_id,
+            )
+            .await
+            .expect("revert the claim");
         }
         .boxed()
     })
@@ -1740,12 +1715,11 @@ async fn a_copy_whose_seal_was_taken_stops_at_the_next_renewal() -> TestResult {
     // returns only if a renewal finds the token gone and cancels the copy.
     let objects = slow_objects(db.pool.clone(), slot.clone(), |pool, sandbox_id| {
         async move {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .bind(Uuid::now_v7())
-            .execute(&pool)
+            pplx_space_sandbox_test_fixtures::aged::restore_lease_taken_over(
+                &pool,
+                sandbox_id,
+                Uuid::now_v7(),
+            )
             .await
             .expect("take the seal");
         }

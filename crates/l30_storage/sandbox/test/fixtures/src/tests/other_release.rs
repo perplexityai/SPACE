@@ -9,7 +9,7 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::{debug_reads, get};
 use pplx_space_test_env::TestResult;
 
-use crate::other_release::{self, LegacyLifecycle};
+use crate::other_release::{self, LegacyLifecycle, LegacyRow};
 use crate::{ExecutionSeed, Placement, SandboxSeed, matrix, seed_execution, seed_sandbox};
 
 #[tokio::test(flavor = "current_thread")]
@@ -98,5 +98,71 @@ async fn stopped_row_unplaced_by_pod_teardown_clears_placement_and_keeps_the_exe
             .collect::<Vec<_>>(),
         [Some("since-terminated-node")]
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_lifecycles_round_trip_their_stored_text() {
+    for lifecycle in LegacyLifecycle::ALL {
+        assert_eq!(
+            LegacyLifecycle::from_stored(lifecycle.as_str()),
+            Some(lifecycle)
+        );
+    }
+    assert_eq!(LegacyLifecycle::from_stored("started"), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_rows_store_each_older_release_lifecycle_placed_by_their_node() -> TestResult {
+    let db = pg_test_db().await?;
+    for lifecycle in LegacyLifecycle::ALL {
+        for active_node_id in [None, Some(NodeId::new())] {
+            let row = LegacyRow {
+                id: SandboxId::new(),
+                user_id: pplx_space_accounts::UserId::from_uuid(
+                    pplx_space_db_test_fixtures::SEED_USER_ID,
+                ),
+                org_id: pplx_space_accounts::OrgId::from_uuid(
+                    pplx_space_db_test_fixtures::SEED_ORG_ID,
+                ),
+                lifecycle,
+                active_node_id,
+            };
+            let templated = LegacyRow {
+                id: SandboxId::new(),
+                ..row
+            };
+
+            other_release::legacy_row(&db.pool, row).await?;
+            other_release::legacy_row_with_seed_template(&db.pool, templated, SubstrateKind::Space)
+                .await?;
+
+            let placement = if active_node_id.is_some() {
+                "on_node"
+            } else {
+                "unplaced"
+            };
+            let stored = get(&db.pool, row.id).await?.ok_or("missing")?;
+            assert_eq!(stored.managed_by, SubstrateKind::Kubernetes);
+            assert_eq!(
+                (stored.lifecycle.as_str(), stored.placement.as_str()),
+                (lifecycle.as_str(), placement)
+            );
+            assert_eq!(stored.active_node_id, active_node_id);
+            assert_eq!(stored.template_id, None);
+            let stored = get(&db.pool, templated.id).await?.ok_or("missing")?;
+            assert_eq!(stored.managed_by, SubstrateKind::Space);
+            assert_eq!(
+                (stored.lifecycle.as_str(), stored.placement.as_str()),
+                (lifecycle.as_str(), placement)
+            );
+            assert_eq!(stored.active_node_id, active_node_id);
+            assert_eq!(stored.template_id.as_deref(), Some("seed"));
+            let debug = debug_reads::record(&db.pool, templated.id)
+                .await?
+                .ok_or("missing")?;
+            assert_eq!(debug.content_hash.as_deref(), Some("hash-seed"));
+        }
+    }
     Ok(())
 }
