@@ -1,6 +1,6 @@
 //! `/firewall-rules` and `/firewall-rollouts`: read the adopted firewall
 //! revision, start a rollout of a reviewed candidate against it, and pause,
-//! resume or promote that rollout.
+//! resume, promote or abort that rollout.
 //!
 //! `pplx_space_firewall_rules_store` compares the precondition under its lock
 //! and owns every write. A started rollout adopts nothing.
@@ -230,22 +230,25 @@ struct PhaseResponse {
     generation: u64,
 }
 
-/// The phase changes: `{rollout_id}:pause`, `:resume` and `:promote`.
+/// The phase changes: `{rollout_id}:pause`, `:resume`, `:promote` and
+/// `:abort`.
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Pause,
     Resume,
     Promote,
+    Abort,
 }
 
 impl Action {
-    const ALL: [Self; 3] = [Self::Pause, Self::Resume, Self::Promote];
+    const ALL: [Self; 4] = [Self::Pause, Self::Resume, Self::Promote, Self::Abort];
 
     const fn verb(self) -> &'static str {
         match self {
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::Promote => "promote",
+            Self::Abort => "abort",
         }
     }
 
@@ -254,13 +257,14 @@ impl Action {
             Self::Pause => "firewall-rollout-pause",
             Self::Resume => "firewall-rollout-resume",
             Self::Promote => "firewall-rollout-promote",
+            Self::Abort => "firewall-rollout-abort",
         }
     }
 }
 
 fn parse_action(spec: &str) -> Result<(RolloutId, Action), ApiError> {
-    let usage = "rollout action path must be /firewall-rollouts/{rollout_id}:pause, :resume or \
-                 :promote";
+    let usage = "rollout action path must be /firewall-rollouts/{rollout_id}:pause, :resume, \
+                 :promote or :abort";
     let Some((rollout_id, verb)) = spec.rsplit_once(':') else {
         return Err(api_error(StatusCode::BAD_REQUEST, usage));
     };
@@ -273,7 +277,9 @@ fn parse_action(spec: &str) -> Result<(RolloutId, Action), ApiError> {
         .ok_or_else(|| {
             api_error(
                 StatusCode::NOT_FOUND,
-                format!("unknown rollout action {verb:?}; expected pause, resume or promote"),
+                format!(
+                    "unknown rollout action {verb:?}; expected pause, resume, promote or abort"
+                ),
             )
         })?;
     Ok((rollout_id, action))
@@ -358,7 +364,8 @@ fn change_error(audit: &AuditContext<'_>, error: ChangePhaseError) -> Response {
     }
 }
 
-/// `POST /firewall-rollouts/{rollout_id}:pause`, `:resume` and `:promote`.
+/// `POST /firewall-rollouts/{rollout_id}:pause`, `:resume`, `:promote` and
+/// `:abort`.
 pub(super) async fn dispatch_rollout_action(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
@@ -413,6 +420,7 @@ pub(super) async fn dispatch_rollout_action(
         Action::Pause => store::pause_rollout(&state.pool, rollout_id, &change).await,
         Action::Resume => store::resume_rollout(&state.pool, rollout_id, &change).await,
         Action::Promote => store::promote_rollout(&state.pool, rollout_id, &change).await,
+        Action::Abort => store::abort_rollout(&state.pool, rollout_id, &change).await,
     };
     match changed {
         Ok(changed) => {

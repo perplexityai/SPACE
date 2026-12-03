@@ -367,10 +367,11 @@ async fn act(
     .await
 }
 
-/// Catches an optional or unparsed If-Match, a runtime campaign verb taken
-/// for a firewall one, a path that isn't an action on a rollout answered as
-/// something else, and a body or reason that isn't strictly the one field;
-/// each would write at the generation the request names.
+/// Catches an optional or unparsed If-Match, a phase only the controller
+/// writes taken for an operator's verb, a path that isn't an action on a
+/// rollout answered as something else, and a body or reason that isn't
+/// strictly the one field; each would write at the generation the request
+/// names.
 #[tokio::test(flavor = "current_thread")]
 async fn a_malformed_action_writes_nothing() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -392,7 +393,7 @@ async fn a_malformed_action_writes_nothing() -> TestResult {
             StatusCode::BAD_REQUEST,
         ),
         (
-            &format!("{rollout}:abort"),
+            &format!("{rollout}:complete"),
             &current,
             reason(),
             StatusCode::NOT_FOUND,
@@ -436,9 +437,9 @@ async fn a_malformed_action_writes_nothing() -> TestResult {
 }
 
 /// Catches a change that answers anything but the phase and generation it
-/// left; a stale generation that answers 409, or 412 before the phase's own
-/// refusal; and a lost promotion's retry that promotes again or can't tell it
-/// landed.
+/// left, or an abort that reaches another verb; a stale generation that
+/// answers 409, or 412 before the phase's own refusal; and a lost promotion's
+/// or abort's retry that changes the rollout again or can't tell it landed.
 #[tokio::test(flavor = "current_thread")]
 async fn each_change_answers_the_phase_and_generation_it_left() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -473,6 +474,17 @@ async fn each_change_answers_the_phase_and_generation_it_left() -> TestResult {
         (&json!("not_canary"), &json!("rolling"), &json!(3))
     );
     assert_error_contains(&body, "not_canary");
+
+    assert_eq!(
+        act(&h, rollout, "abort", 3).await,
+        (StatusCode::OK, left("aborted", 4))
+    );
+    let (status, body) = act(&h, rollout, "abort", 3).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        (&body["refusal"], &body["phase"], &body["generation"]),
+        (&json!("finished"), &json!("aborted"), &json!(4))
+    );
     Ok(())
 }
 

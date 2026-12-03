@@ -1,4 +1,4 @@
-//! An operator's phase changes: pause, resume and promote.
+//! An operator's phase changes: pause, resume, promote and abort.
 //!
 //! Each locks the rollout row first, refuses a change its phase doesn't
 //! allow, then a stale generation, and writes nothing on a refusal. Refusals
@@ -19,14 +19,19 @@
 //! if issued then: a pause stops its checks but not the clock its attempt
 //! deadline and proof run on. Only rounds asked after the resume prove it.
 //!
+//! Abort is final and rolls nothing back: items, assignments and rounds stay
+//! as they are. A lease still live on the rollout can no longer issue, check
+//! or renew, and holds its node until it is requeued, failed or lapses.
+//!
 //! Locks, in order: the rollout row, for update, which checks, issuance,
 //! claims and renewals take before any other row, so they serialize with
-//! these changes; then resume's restarted items, for update in node order,
-//! or promotion's issued items and the canary node's assignment row, each
-//! shared, in the order the check takes them. Report acceptance shares only
-//! the assignment lock. Requeues, failures and redrives write items without
-//! the rollout row; a redrive's rows aren't locked in node order, so one that
-//! deadlocks with a resume fails one of the two, to be retried.
+//! these changes; an abort takes only that lock. Then resume's restarted
+//! items, for update in node order, or promotion's issued items and the
+//! canary node's assignment row, each shared, in the order the check takes
+//! them. Report acceptance shares only the assignment lock. Requeues,
+//! failures and redrives write items without the rollout row; a redrive's
+//! rows aren't locked in node order, so one that deadlocks with a resume
+//! fails one of the two, to be retried.
 
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
@@ -264,6 +269,37 @@ async fn check_canary(
     })
 }
 
+/// Abort a canary, rolling or paused rollout: finished, with its slot free
+/// for the next push. Not the shared queue's abort, whose in-flight count
+/// nothing would read: an abort answers as the other changes do.
+pub async fn abort_rollout(
+    db: &Db,
+    rollout_id: RolloutId,
+    change: &PhaseChange,
+) -> Result<PhaseChanged, ChangePhaseError> {
+    let mut tx = begin(db).await?;
+    let aborted = abort(&mut tx, rollout_id, change).await;
+    end_db_transaction(tx, aborted).await
+}
+
+async fn abort(
+    tx: &mut Tx<'_>,
+    rollout_id: RolloutId,
+    change: &PhaseChange,
+) -> Result<PhaseChanged, ChangePhaseError> {
+    let mut operating = Operating::new(tx, rollout_id, change.actor);
+    let header = operating.lock_header().await?;
+    if header.phase.finished() {
+        return Err(header.refuse(PhaseRefusal::Finished));
+    }
+    header.check_generation(change.expected_generation)?;
+    let generation = operating.write(HeaderPhase::Aborted).await?;
+    Ok(PhaseChanged {
+        phase: HeaderPhase::Aborted,
+        generation,
+    })
+}
+
 /// Lock waits must read what the lock's holder committed, whatever the
 /// role's default isolation.
 async fn begin(db: &Db) -> Result<Tx<'static>, DbError> {
@@ -435,9 +471,9 @@ impl OperatorStore for Operating<'_, '_> {
         Err(unsupported("retrying failed items").into())
     }
 
-    /// Only the shared abort reads it, which isn't wired yet.
+    /// Not supported for firewall rollouts; nothing calls it.
     async fn in_flight(&mut self) -> Result<u64, OperatorError> {
-        Err(unsupported("the shared abort").into())
+        Err(unsupported("counting in-flight items").into())
     }
 
     async fn write_phase(&mut self, phase: HeaderPhase) -> Result<u64, OperatorError> {

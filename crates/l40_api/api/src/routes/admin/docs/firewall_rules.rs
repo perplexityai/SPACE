@@ -135,6 +135,11 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
             "Promote a firewall rules rollout past its canary",
             "Moves a canary to rolling once its one issued item is done and its node is still assigned the generation and revision that item issued. The check proved the canary when it wrote the item done; promotion doesn't judge that proof again, however old it is.",
         ),
+        (
+            "abort",
+            "Abort a firewall rules rollout",
+            "Ends a canary, rolling or paused rollout for good and frees its slot, so a new push can start. Nothing is rolled back: the adopted revision, every node's assignment, the rollout's items and any pending round stay as they are, and a node already assigned the rollout's revision keeps it until a later push. The controller no longer drives the rollout. A lease still live on it can no longer issue, check or renew, and keeps its node out of the next rollout until it is requeued, failed or lapses.",
+        ),
     ];
     for (verb, summary, description) in actions {
         paths.insert(

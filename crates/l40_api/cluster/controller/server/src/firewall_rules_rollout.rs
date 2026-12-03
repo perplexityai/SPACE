@@ -28,9 +28,10 @@
 //! shutdown; that lease lapses within `lease`, and a later redrive charges
 //! it if it was issued and takes it back uncharged if not.
 //!
-//! Promotion, pause and resume are an operator's. The controller writes the
-//! rollout's phase only to complete it: every rolling tick, once every saved
-//! target is done, [`complete_rollout`] finishes it and adopts its revision.
+//! Promotion, pause, resume and abort are an operator's. The controller
+//! writes the rollout's phase only to complete it: every rolling tick, once
+//! every saved target is done, [`complete_rollout`] finishes it and adopts its
+//! revision.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before

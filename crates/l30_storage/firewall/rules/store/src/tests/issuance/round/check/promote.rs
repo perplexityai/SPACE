@@ -1,5 +1,5 @@
-//! An operator's pause, resume and promotion, against canaries the check
-//! proved done or left unproven.
+//! An operator's pause, resume, promotion and abort, against canaries the
+//! check proved done or left unproven.
 
 use pplx_space_accounts::UserId;
 
@@ -74,6 +74,10 @@ async fn resume(pool: &PgPool, rollout: RolloutId, generation: u64) -> PhaseResu
 
 async fn promote(pool: &PgPool, rollout: RolloutId, generation: u64) -> PhaseResult {
     promote_rollout(&Db::from(pool.clone()), rollout, &at(generation)).await
+}
+
+async fn abort(pool: &PgPool, rollout: RolloutId, generation: u64) -> PhaseResult {
+    abort_rollout(&Db::from(pool.clone()), rollout, &at(generation)).await
 }
 
 type PhaseResult = Result<PhaseChanged, ChangePhaseError>;
@@ -207,7 +211,8 @@ async fn resume_never_promotes() -> TestResult {
 /// what the header is now, or a finished or paused rollout's refusal reported
 /// as another, or a canary's refusal reported before a stale generation; a
 /// promotion of a canary with no issued item or one not done, or whose node
-/// is assigned another revision; and a refusal that writes.
+/// is assigned another revision; an abort of a finished rollout, or at a
+/// stale generation; and a refusal that writes.
 #[tokio::test(flavor = "current_thread")]
 async fn promotion_refuses_in_order_and_writes_nothing() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -221,6 +226,10 @@ async fn promotion_refuses_in_order_and_writes_nothing() -> TestResult {
     ));
     assert!(matches!(
         pause(pool, missing, 0).await,
+        Err(ChangePhaseError::NotFound)
+    ));
+    assert!(matches!(
+        abort(pool, missing, 0).await,
         Err(ChangePhaseError::NotFound)
     ));
     let phases = [
@@ -256,6 +265,15 @@ async fn promotion_refuses_in_order_and_writes_nothing() -> TestResult {
                 (PhaseRefusal::Finished, phase, g)
             );
         }
+        let refused = if phase.finished() {
+            PhaseRefusal::Finished
+        } else {
+            PhaseRefusal::Stale { expected: g + 7 }
+        };
+        assert_eq!(
+            refusal(abort(pool, rollout, g + 7).await),
+            (refused, phase, g)
+        );
         assert_eq!(header_row(pool, rollout).await?, before);
         set_phase(pool, rollout, "aborted").await?;
     }
@@ -303,6 +321,50 @@ async fn refuses_undone(pool: &PgPool, rollout: RolloutId) -> TestResult {
         (PhaseRefusal::CanaryNotDone, HeaderPhase::Canary, g)
     );
     assert_eq!(header_row(pool, rollout).await?, before);
+    Ok(())
+}
+
+/// Catches an abort refused from an unfinished phase, as pause refuses a
+/// paused one, so a stuck rollout would hold the slot every push needs; one
+/// that answers or writes another phase, generation or actor; and one that
+/// rolls anything back or releases anything: the adopted default, the node's
+/// assignment or wakeup, its pending round, or the item and its live lease.
+#[tokio::test(flavor = "current_thread")]
+async fn an_abort_ends_an_unfinished_rollout_and_leaves_its_work_alone() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for phase in ["canary", "rolling", "paused"] {
+        // The schema frees the slot with the phase, so each new header shows
+        // a push can start once the last one is aborted.
+        let (rollout, target, _) = issued_target(pool, "canary").await?;
+        opened(pool, &target).await?;
+        set_phase(pool, rollout, phase).await?;
+        let node = target.node_id;
+        let before = (state(pool, rollout, node).await?, read_adopted(pool).await?);
+        let g = generation(pool, rollout).await?;
+        assert_eq!(
+            abort(pool, rollout, g).await?,
+            changed(HeaderPhase::Aborted, g + 1),
+            "{phase}"
+        );
+        assert_eq!(
+            header(pool, rollout).await?,
+            (
+                "aborted".to_owned(),
+                (g + 1).cast_signed(),
+                None,
+                Some(OPERATOR)
+            ),
+            "{phase}"
+        );
+        assert_eq!(
+            (state(pool, rollout, node).await?, read_adopted(pool).await?),
+            before,
+            "{phase}"
+        );
+    }
     Ok(())
 }
 
