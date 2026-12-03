@@ -88,6 +88,16 @@ async fn insert_round_trips_every_column() -> TestResult {
     assert_eq!(stored.target_type, None);
     assert_eq!(stored.target_id, None);
     assert_eq!(stored.target_user_id, None);
+
+    let replay = NewAdminAuditEvent {
+        status_code: 500,
+        success: false,
+        ..untargeted
+    };
+    insert_idempotent(&db.pool, replay).await?;
+    let events = list_newest(&db.pool, 10).await?;
+    let stored = events.iter().find(|row| row.id == untargeted.id).unwrap();
+    assert_eq!((stored.status_code, stored.success), (201, true));
     Ok(())
 }
 

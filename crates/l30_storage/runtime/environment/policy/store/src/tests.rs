@@ -57,6 +57,20 @@ async fn set_state_committed(
     Ok(generation)
 }
 
+async fn set_memory_committed(
+    pool: &PgPool,
+    environment: EnvironmentReference,
+    memory_retired: bool,
+    reason: &str,
+) -> Result<u64, SetEnvironmentMemoryError> {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let generation =
+        set_environment_memory_retired(&mut *tx, environment, memory_retired, &change(reason))
+            .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(generation)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn bootstrap_policy_overrides_nothing() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -557,4 +571,121 @@ fn states_round_trip_through_their_wire_values() {
         "retired".parse::<RuntimeEnvironmentState>(),
         Err(UnknownRuntimeEnvironmentState("retired".to_owned()))
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_retirement_transitions_pre_migration_and_locks() -> TestResult {
+    use RuntimeEnvironmentState as S;
+    use SetEnvironmentMemoryError as E;
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let (p, e0, e1, e2) = (&db.pool, environment(0), environment(1), environment(2));
+    assert!(memory_retirement_schema_migrated(p).await?);
+    assert!(matches!(
+        set_memory_committed(p, e1, true, "r").await,
+        Err(E::RetireRequiresDefault(_))
+    ));
+    set_default_committed(p, e0).await?;
+    assert!(matches!(
+        set_memory_committed(p, e0, true, "r").await,
+        Err(E::CannotRetireDefault(_))
+    ));
+    assert!(matches!(
+        set_memory_committed(p, e2, true, "r").await,
+        Err(E::RequiresDeprecated { current: None, .. })
+    ));
+    set_state_committed(p, e1, S::Allowed).await?;
+    let r = set_memory_committed(p, e1, true, "r").await;
+    assert!(matches!(
+        r,
+        Err(E::RequiresDeprecated {
+            current: Some(S::Allowed),
+            ..
+        })
+    ));
+
+    set_state_committed(p, e1, S::Deprecated).await?;
+    let state_change_before = get_record(p).await?.environment_changes[&e1].clone();
+    set_memory_committed(p, e1, true, "retire old memory").await?;
+
+    let rec = get_record(p).await?;
+    assert!(rec.is_memory_retired(e1) && !rec.is_memory_retired(e0));
+    assert_eq!(rec.environment_changes[&e1], state_change_before);
+    assert_eq!(
+        rec.environment_memory_changes[&e1].reason,
+        "retire old memory"
+    );
+    assert_eq!(memory_retired_environments(p).await?, BTreeSet::from([e1]));
+    let def_err = set_default_committed_result(p, e1).await;
+    assert!(matches!(def_err, Err(SetDefaultError::MemoryRetired(_))));
+    let st_err = set_state_committed(p, e1, S::Allowed).await;
+    assert!(matches!(
+        st_err,
+        Err(SetEnvironmentStateError::MemoryRetired(_))
+    ));
+
+    let mut share_tx = p.begin().await?;
+    assert!(environment_is_memory_retired_for_share(&mut *share_tx, e1).await?);
+    let p2 = p.clone();
+    let unretire = tokio::spawn(async move { set_memory_committed(&p2, e1, false, "u").await });
+    wait_for_locked_query(p, "%SET memory_retired%", &unretire).await?;
+    share_tx.commit().await?;
+    unretire.await??;
+    assert!(!get_record(p).await?.is_memory_retired(e1));
+
+    let mut writer = p.begin().await?;
+    set_environment_memory_retired(&mut *writer, e1, true, &change("retire again")).await?;
+    let p3 = p.clone();
+    let reader = tokio::spawn(async move {
+        let mut tx = p3.begin().await?;
+        let r = get_key_share_locked(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(r)
+    });
+    wait_for_locked_query(p, "%FOR KEY SHARE%", &reader).await?;
+    writer.commit().await?;
+    assert!(reader.await??.is_memory_retired(e1));
+
+    set_state_committed(p, e1, S::Blocked).await?;
+    assert_eq!(memory_retired_environments(p).await?, BTreeSet::from([e1]));
+    assert!(matches!(
+        set_memory_committed(p, e1, false, "late").await,
+        Err(E::BlockedCannotUnretire(_))
+    ));
+
+    test_support::reset_to_pre_memory_retirement_schema(p).await?;
+    set_state_committed(p, e1, S::Deprecated).await?;
+    assert!(!memory_retirement_schema_migrated(p).await?);
+    assert!(get_record(p).await?.memory_retired_environments.is_empty());
+    assert!(memory_retired_environments(p).await?.is_empty());
+    assert!(matches!(
+        set_memory_committed(p, e1, true, "pre").await,
+        Err(E::SchemaNotMigrated)
+    ));
+    Ok(())
+}
+
+async fn wait_for_locked_query<T>(
+    p: &PgPool,
+    pat: &str,
+    t: &tokio::task::JoinHandle<T>,
+) -> TestResult {
+    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let q = sql!(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1"
+    );
+    while sqlx::query_scalar::<_, i64>(q)
+        .bind(pat)
+        .fetch_one(p)
+        .await?
+        == 0
+    {
+        assert!(
+            !t.is_finished() && tokio::time::Instant::now() < dl,
+            "{pat} never queued"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
 }

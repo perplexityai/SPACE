@@ -1282,11 +1282,7 @@ write raises. The store keeps the default `allowed`, replaces it but never clear
 and refuses a block while the cluster has no default.
 
 Operators change the policy through the admin API under
-`/admin/api/v1/runtime-environments`, or `space-admin-cli runtime env`: `PUT
-.../default` sets the default and `PUT .../{environment}/state` sets a state,
-each with a required reason recorded with the caller. Both write through the
-store, so a write it refuses, such as blocking the default, comes back as a 409
-that names the rule. The API adds one check of its own, for a write that stops
+`/admin/api/v1/runtime-environments`, or `space-admin-cli runtime env`: `PUT .../default` sets the default, `PUT .../{environment}/state` sets a state, and `PUT .../{environment}/memory` (`space-admin-cli runtime env memory <env> retire|unretire [--strand]`) retires or unretires a `deprecated` environment's checkpoint memory, each with a required reason recorded with the caller. All three write through the store, so store refusals (such as blocking the default or promoting a memory-retired environment back to `allowed` or default before unretiring its memory) return 409 naming the rule. Retiring checkpoint memory requires Kubernetes (501 on Direct; `unretire` still clears an existing flag), `SPACE_MEMORY_DROP_ENABLED` (503 when off, or on any memory write pre-migration), `DISK_PINNED_RESTORE_SUPPORTED` (`false` in this build so `retire` answers 409 until restore-time memory-drop enforcement and disk-pinned suspended cold boot land), a cluster default with a certified `upgrade_edges` entry from the retiring environment (`PUT .../default` likewise refuses targets missing a certified edge from any `deprecated`/`blocked` memory-retired environment unless `strand: true` waives it), `deprecated` state, zero bound in-use template releases (`template_releases_in_use`), and full restore-time memory-drop coverage over attributed runnable sandboxes plus zero unattributed runnable sandboxes or unattributed in-use template releases unless `strand: true` (`--strand`) waives unattributed work (`uncovered` reports `not_kubernetes`, `encrypted`, `node_held`, `unpinned_or_not_ready` and `unattributed`). Memory history (`memory_retired`, `memory_last_change`) stays separate from state-change columns. The API also checks a write that stops
 an environment executing: blocking stops the blocked environment, and the first
 default stops every environment with no state, along with any whose state
 doesn't execute (a block only direct SQL can leave without a default). Such a

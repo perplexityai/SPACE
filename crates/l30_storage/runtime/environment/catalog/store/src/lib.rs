@@ -25,7 +25,7 @@ use pplx_space_sql_locator::sql;
 mod certifications;
 pub use certifications::{
     CatalogIdentity, CertificationOutcome, CertifiedEnvironment, RecomputeOutcome,
-    recompute_all_edges, record_node_certifications,
+    hold_certified_edges_shared, recompute_all_edges, record_node_certifications,
 };
 
 /// A boolean SQL predicate, TRUE iff the node whose id is the SQL

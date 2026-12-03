@@ -2,11 +2,13 @@
 //! (`runtime_environment_policy` and `runtime_environment_states`).
 //!
 //! The policy is one seeded row naming the cluster default, the legacy
-//! permission and a generation, plus a state per environment. [`get`] reads
+//! permission and a generation, plus a state and memory-retirement flag per
+//! environment. [`get`] reads
 //! all of it in one statement ([`get_record`] adds who changed each row and
 //! why), so a reader never sees a default from one
 //! policy and states from another. The write verbs ([`set_default`],
-//! [`set_environment_state`], [`set_legacy_unbound_allowed`]) take the
+//! [`set_environment_state`], [`set_environment_memory_retired`],
+//! [`set_legacy_unbound_allowed`]) take the
 //! caller's open transaction, lock the policy row first, and increment the
 //! generation in the same transaction as the change. They don't tell nodes
 //! about the change: the admin API's write handlers queue the node
@@ -20,27 +22,31 @@
 //!   enforce this: direct SQL can still clear the column, as the migration's
 //!   rollback procedure requires.
 //! * **The default stays `allowed`.** Setting a default records the
-//!   environment as `allowed`, refuses one that is `blocked`, and no state
-//!   write may move the default off `allowed`. The composite foreign key on
-//!   the policy row backs this up: it refuses a non-null default whose state
-//!   isn't `allowed`.
-//! * **Blocking requires a cluster default.** Without one, state rows narrow
-//!   nothing on a node, so a block would sit inert and then take effect
-//!   unannounced when a later write first sets a default.
+//!   environment as `allowed`, refuses one that is `blocked` or memory-retired,
+//!   and no state write may move the default off `allowed`. The composite
+//!   foreign key on the policy row backs this up: it refuses a non-null default
+//!   whose state isn't `allowed`.
+//! * **Blocking or retiring memory requires a cluster default.** Without one,
+//!   state rows narrow nothing and activation upgrades don't move sandboxes.
+//! * **Memory retirement applies only while `deprecated`, and unretiring is
+//!   allowed until `blocked`.** Promoting a memory-retired environment back to
+//!   `allowed` or default requires unretiring its memory first.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.
 //!
 //! # What the columns don't mean
 //!
-//! `updated_at` on either table is trigger-maintained and also changes when a
-//! user is deleted (the `ON DELETE SET NULL` cascade fires the trigger), so it
-//! isn't policy history. The generation restarts at 0 if the schema is rolled
-//! back and reapplied, so it orders and identifies versions only within one
-//! schema lifetime: across a rollback, equal generations can name different
-//! policies.
+//! `updated_at` on the policy row and on `runtime_environment_states` is
+//! trigger-maintained on state writes (`state`, `updated_by_user_id`, `reason`)
+//! and also changes when a user is deleted (the `ON DELETE SET NULL` cascade
+//! fires the trigger), so it isn't policy history. Memory writes stamp
+//! `memory_updated_at` directly without moving `updated_at`. The generation
+//! restarts at 0 if the schema is rolled back and reapplied, so it orders and
+//! identifies versions only within one schema lifetime: across a rollback,
+//! equal generations can name different policies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -54,8 +60,8 @@ mod write;
 
 pub use write::{
     PolicyChange, PolicyChangeReason, PolicyChangeReasonError, SetDefaultError,
-    SetEnvironmentStateError, SetLegacyUnboundAllowedError, set_default, set_environment_state,
-    set_legacy_unbound_allowed,
+    SetEnvironmentMemoryError, SetEnvironmentStateError, SetLegacyUnboundAllowedError, set_default,
+    set_environment_memory_retired, set_environment_state, set_legacy_unbound_allowed,
 };
 
 /// The cluster's state for one execution environment.
@@ -177,16 +183,27 @@ pub struct RecordedChange {
     pub reason: String,
 }
 
-/// The policy as [`get`] reads it, plus each row's [`RecordedChange`].
+/// The policy as [`get`] reads it, plus each row's [`RecordedChange`] and memory-retirement state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeEnvironmentPolicyRecord {
     pub policy: RuntimeEnvironmentPolicy,
+    /// Environments in [`RuntimeEnvironmentPolicy::environments`] with `memory_retired = TRUE`.
+    pub memory_retired_environments: BTreeSet<EnvironmentReference>,
     /// The policy row's last change. `None` at the bootstrap generation, which
     /// no writer made and which carries no reason.
     pub last_change: Option<RecordedChange>,
     /// The last change of each environment's state, keyed like
     /// [`RuntimeEnvironmentPolicy::environments`].
     pub environment_changes: BTreeMap<EnvironmentReference, RecordedChange>,
+    /// Last memory-policy change per environment (`retire` or `unretire`), absent until first write.
+    pub environment_memory_changes: BTreeMap<EnvironmentReference, RecordedChange>,
+}
+
+impl RuntimeEnvironmentPolicyRecord {
+    /// Whether `environment`'s checkpoints have their memory retired.
+    pub fn is_memory_retired(&self, environment: EnvironmentReference) -> bool {
+        self.memory_retired_environments.contains(&environment)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -202,12 +219,34 @@ struct PolicyStateRow {
     state_updated_at: Option<time::OffsetDateTime>,
     state_updated_by_user_id: Option<UserId>,
     state_reason: Option<String>,
+    memory_retired: Option<bool>,
+    memory_updated_at: Option<time::OffsetDateTime>,
+    memory_updated_by_user_id: Option<UserId>,
+    memory_reason: Option<String>,
 }
 
 /// Read the whole policy. Accepts a pool or a transaction connection; takes
 /// no lock.
 pub async fn get(executor: impl Executor<'_>) -> Result<RuntimeEnvironmentPolicy, GetPolicyError> {
     Ok(get_record(executor).await?.policy)
+}
+
+/// Acquire `FOR KEY SHARE` on `runtime_environment_policy` and read the policy record in a
+/// `READ COMMITTED` transaction `tx` (lock held until `tx` ends).
+pub async fn get_key_share_locked<C>(
+    tx: &mut C,
+) -> Result<RuntimeEnvironmentPolicyRecord, GetPolicyError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!("SELECT singleton FROM runtime_environment_policy WHERE singleton FOR KEY SHARE");
+    let row = sqlx::query_scalar::<_, bool>(q)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await;
+    if row.map_err(DbError::from)?.is_none() {
+        return Err(GetPolicyError::PolicyRowMissing);
+    }
+    get_record(tx).await
 }
 
 /// Read the whole policy with who changed each row, when and why. Same
@@ -218,6 +257,9 @@ pub async fn get_record(
     // One statement, so the policy row and the states come from one snapshot
     // even under READ COMMITTED. The LEFT JOIN keeps the policy row when no
     // environment has a state, and yields no rows when the policy row is gone.
+    // `to_jsonb(s)` reads the memory-retirement columns when their migration
+    // has run and yields `NULL` before it has (or after its down migration),
+    // so policy reads stay available across mixed schema rollouts.
     let rows = sqlx::query_as::<_, PolicyStateRow>(sql!(
         "SELECT p.generation, p.default_environment_ref, p.legacy_unbound_allowed,
                 p.updated_at AS policy_updated_at,
@@ -226,7 +268,11 @@ pub async fn get_record(
                 s.environment_ref, s.state,
                 s.updated_at AS state_updated_at,
                 s.updated_by_user_id AS state_updated_by_user_id,
-                s.reason AS state_reason
+                s.reason AS state_reason,
+                (to_jsonb(s) ->> 'memory_retired')::boolean AS memory_retired,
+                (to_jsonb(s) ->> 'memory_updated_at')::timestamptz AS memory_updated_at,
+                (to_jsonb(s) ->> 'memory_updated_by_user_id')::uuid AS memory_updated_by_user_id,
+                to_jsonb(s) ->> 'memory_reason' AS memory_reason
          FROM runtime_environment_policy p
          LEFT JOIN runtime_environment_states s ON TRUE"
     ))
@@ -254,10 +300,12 @@ pub async fn get_record(
     });
 
     let mut environments = BTreeMap::new();
+    let mut memory_retired_environments = BTreeSet::new();
     let mut environment_changes = BTreeMap::new();
+    let mut environment_memory_changes = BTreeMap::new();
     for row in rows {
-        // The state table's columns are NOT NULL; they're optional here only
-        // because of the LEFT JOIN, which fills all of them or none.
+        // The state table's non-memory columns are NOT NULL; they're optional
+        // here only because of the LEFT JOIN, which fills all of them or none.
         let (Some(environment), Some(state), Some(updated_at), Some(reason)) = (
             row.environment_ref,
             row.state,
@@ -274,6 +322,9 @@ pub async fn get_record(
                 source,
             })?;
         environments.insert(environment, state);
+        if row.memory_retired == Some(true) {
+            memory_retired_environments.insert(environment);
+        }
         environment_changes.insert(
             environment,
             RecordedChange {
@@ -282,6 +333,14 @@ pub async fn get_record(
                 reason,
             },
         );
+        if let (Some(updated_at), Some(reason)) = (row.memory_updated_at, row.memory_reason) {
+            let ch = RecordedChange {
+                updated_at,
+                updated_by: row.memory_updated_by_user_id,
+                reason,
+            };
+            environment_memory_changes.insert(environment, ch);
+        }
     }
 
     Ok(RuntimeEnvironmentPolicyRecord {
@@ -291,8 +350,10 @@ pub async fn get_record(
             legacy_unbound_allowed,
             environments,
         },
+        memory_retired_environments,
         last_change,
         environment_changes,
+        environment_memory_changes,
     })
 }
 
@@ -372,6 +433,53 @@ where
         return Err(GetPolicyError::PolicyRowMissing);
     };
     u64::try_from(generation).map_err(|_| GetPolicyError::InvalidGeneration(generation))
+}
+
+/// Read the `deprecated` or `blocked` environments with `memory_retired = true`
+/// (`false` before the memory-retirement migration has run).
+pub async fn memory_retired_environments(
+    executor: impl Executor<'_>,
+) -> Result<BTreeSet<EnvironmentReference>, GetPolicyError> {
+    let rows = sqlx::query_as::<_, (String,)>(sql!(
+        "SELECT s.environment_ref FROM runtime_environment_states s
+          WHERE s.state IN ('deprecated', 'blocked')
+            AND COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE)"
+    ))
+    .fetch_all(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    rows.into_iter().map(|(r,)| parse_environment(&r)).collect()
+}
+
+/// Lock `environment`'s `runtime_environment_states` row `FOR SHARE` in `tx`
+/// (held until `tx` ends; don't lock `runtime_environment_policy` afterward in `tx`).
+pub async fn environment_is_memory_retired_for_share<C>(
+    tx: &mut C,
+    environment: EnvironmentReference,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT COALESCE((SELECT COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE)
+            FROM runtime_environment_states s WHERE s.environment_ref = $1 FOR SHARE), FALSE)"
+    ))
+    .bind(environment.to_string())
+    .fetch_one((&mut *tx).into_sqlx())
+    .await?)
+}
+
+/// Whether `runtime_environment_states.memory_retired` exists in the schema.
+pub async fn memory_retirement_schema_migrated(
+    executor: impl Executor<'_>,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+          WHERE attrelid = 'runtime_environment_states'::regclass
+            AND attname = 'memory_retired' AND NOT attisdropped)"
+    ))
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 fn parse_environment(value: &str) -> Result<EnvironmentReference, GetPolicyError> {

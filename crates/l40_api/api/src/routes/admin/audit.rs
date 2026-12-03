@@ -1,7 +1,7 @@
 use crate::routes::public::error::database_error;
 use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
 use pplx_space_node_model::NodeGroupId;
-use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 
 use axum::{
     Json,
@@ -104,6 +104,7 @@ impl From<AdminAuditEventRecord> for AdminAuditEvent {
 }
 
 pub(super) struct AdminAuditRequestEntry<'a> {
+    pub id: Option<Uuid>,
     pub actor: &'a User,
     pub method: &'a str,
     pub path: &'a str,
@@ -216,27 +217,33 @@ pub(super) async fn record_request(
     db: &Db,
     entry: AdminAuditRequestEntry<'_>,
 ) -> Result<(), DbError> {
-    pplx_space_admin_audit_store::insert(
-        db,
-        NewAdminAuditEvent {
-            id: Uuid::now_v7(),
-            actor_user_id: entry.actor.id,
-            actor_org_id: entry.actor.org_id,
-            actor_email: &entry.actor.email,
-            method: entry.method,
-            path: entry.path,
-            status_code: i32::from(entry.status_code),
-            success: (200..400).contains(&entry.status_code),
-            duration_ms: entry.duration_ms,
-            target_org_id: entry.target.map(|target| target.org_id),
-            target_type: entry.target.map(|target| target.target_type.as_str()),
-            target_id: entry.target.and_then(|target| target.target_id.as_deref()),
-            target_user_id: entry.target.and_then(|target| target.user_id),
-        },
-    )
-    .await?;
+    pplx_space_admin_audit_store::insert_idempotent(db, into_new_event(entry)).await
+}
 
-    Ok(())
+/// Persist an admin request audit event inside the caller's open transaction.
+pub(super) async fn record_request_with_executor(
+    executor: impl Executor<'_>,
+    entry: AdminAuditRequestEntry<'_>,
+) -> Result<(), DbError> {
+    pplx_space_admin_audit_store::insert(executor, into_new_event(entry)).await
+}
+
+fn into_new_event(entry: AdminAuditRequestEntry<'_>) -> NewAdminAuditEvent<'_> {
+    NewAdminAuditEvent {
+        id: entry.id.unwrap_or_else(Uuid::now_v7),
+        actor_user_id: entry.actor.id,
+        actor_org_id: entry.actor.org_id,
+        actor_email: &entry.actor.email,
+        method: entry.method,
+        path: entry.path,
+        status_code: i32::from(entry.status_code),
+        success: (200..400).contains(&entry.status_code),
+        duration_ms: entry.duration_ms,
+        target_org_id: entry.target.map(|target| target.org_id),
+        target_type: entry.target.map(|target| target.target_type.as_str()),
+        target_id: entry.target.and_then(|target| target.target_id.as_deref()),
+        target_user_id: entry.target.and_then(|target| target.user_id),
+    }
 }
 
 /// Parameters for an audit entry. Groups the fixed fields together so we can

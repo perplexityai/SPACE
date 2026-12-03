@@ -94,10 +94,15 @@ pub struct AppState {
     /// call `GET /nodes/{node_id}/drain-v2-preview` and `:drain`'s up-front
     /// stopped-sandbox check make.
     pub v2_drain_probe: std::sync::Arc<dyn admin::nodes::V2DrainProbe>,
-    /// Whether `POST /admin/api/v1/sandboxes/{id}:drop-memory` accepts a
-    /// drop. Read from the same switch the cluster controller's executor
+    /// Whether `:drop-memory` and `PUT .../memory` (`action: retire`) are enabled.
+    /// Read from the same switch the cluster controller's executor
     /// reads; see [`crate::controllers::sandbox::memory_drop`].
     pub memory_drop_enabled: bool,
+    /// Endpoint policy for checkpoint memory-drop coverage checks (read once at startup).
+    pub memory_drop_endpoint_policy:
+        pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy,
+    /// Whether worker cold-boot restore from a `disk`-pinned `suspended` sandbox is supported.
+    pub disk_pinned_restore_supported: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -347,6 +352,8 @@ impl AppState {
                 crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
                 false,
             ),
+            memory_drop_endpoint_policy: memory_drop_endpoint_policy_from_env(),
+            disk_pinned_restore_supported: admin::DISK_PINNED_RESTORE_SUPPORTED,
         })
     }
 
@@ -355,6 +362,22 @@ impl AppState {
             self.pool.clone(),
             self.data_plane_base_url.clone(),
         )
+    }
+}
+
+fn memory_drop_endpoint_policy_from_env()
+-> pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy {
+    use crate::controllers::sandbox::memory_drop::{
+        MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR, MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR,
+    };
+    use pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy;
+
+    if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_PLAINTEXT_ENDPOINTS_VAR, false) {
+        MemoryDropEndpointPolicy::AllowPlaintextEndpoints
+    } else if pplx_space_env_vars::env_flag_var(MEMORY_DROP_ALLOW_ENDPOINT_OVERRIDES_VAR, false) {
+        MemoryDropEndpointPolicy::AllowHttpsOverrides
+    } else {
+        MemoryDropEndpointPolicy::DefaultEndpoints
     }
 }
 

@@ -268,6 +268,21 @@ pub enum RecomputeOutcome {
     Recomputed { changed: u64 },
 }
 
+/// Hold a transaction-scoped shared advisory lock on `runtime_environments` edges in `tx`
+/// until `tx` ends. The caller must pass its open transaction.
+pub async fn hold_certified_edges_shared<C>(tx: &mut C) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, $2))");
+    sqlx::query(q)
+        .bind(CATALOG_AGGREGATE_LOCK_KEY)
+        .bind(CATALOG_AGGREGATE_LOCK_SEED)
+        .execute(tx.into_sqlx())
+        .await?;
+    Ok(())
+}
+
 async fn try_aggregate_lock<C>(tx: &mut C) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
