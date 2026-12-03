@@ -109,24 +109,13 @@ pub fn space_api_route_token_authorization(
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SpacedEndpointAttestationResult {
-    Ok,
-    DeferredIdentityFreePoolDonor,
-    LocalBindingRejected,
-    UdsPeerRejected,
-    Unavailable,
-}
-
-impl SpacedEndpointAttestationResult {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::DeferredIdentityFreePoolDonor => "deferred_identity_free_pool_donor",
-            Self::LocalBindingRejected => "local_binding_rejected",
-            Self::UdsPeerRejected => "uds_peer_rejected",
-            Self::Unavailable => "unavailable",
-        }
+metric_vocabulary! {
+    SpacedEndpointAttestationResult {
+        Ok => "ok",
+        DeferredIdentityFreePoolDonor => "deferred_identity_free_pool_donor",
+        LocalBindingRejected => "local_binding_rejected",
+        UdsPeerRejected => "uds_peer_rejected",
+        Unavailable => "unavailable",
     }
 }
 
@@ -141,18 +130,10 @@ pub fn spaced_endpoint_attestation(result: SpacedEndpointAttestationResult, code
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteStreamCloseReason {
-    IdentityChanged,
-    LifecycleTeardown,
-}
-
-impl RouteStreamCloseReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::IdentityChanged => "identity_changed",
-            Self::LifecycleTeardown => "lifecycle_teardown",
-        }
+metric_vocabulary! {
+    RouteStreamCloseReason {
+        IdentityChanged => "identity_changed",
+        LifecycleTeardown => "lifecycle_teardown",
     }
 }
 
