@@ -6,7 +6,7 @@
 //! identifies one today; every verb here checks both, so a row that has only
 //! one half is never treated as an orphan.
 
-use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 
 use pplx_space_accounts::OrgId;
 use pplx_space_artifact_model::ExactStorageUri;
@@ -122,6 +122,7 @@ pub(crate) fn route_parts(uri: &ExactStorageUri) -> (String, &str, Option<&str>,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn canonical_route_key(uri: &ExactStorageUri) -> String {
     let (prefix, region, endpoint, path_style) = route_parts(uri);
     match endpoint {
@@ -130,9 +131,64 @@ pub(crate) fn canonical_route_key(uri: &ExactStorageUri) -> String {
     }
 }
 
-fn canonical_route_key_wire(wire: &str) -> String {
-    ExactStorageUri::parse(wire)
-        .map_or_else(|_| format!("raw\n{wire}"), |u| canonical_route_key(&u))
+fn insert_route_lock(locks: &mut BTreeMap<String, bool>, key: String, exclusive: bool) {
+    locks
+        .entry(key)
+        .and_modify(|ex| *ex |= exclusive)
+        .or_insert(exclusive);
+}
+
+fn collect_uri_locks(locks: &mut BTreeMap<String, bool>, uri: &ExactStorageUri) {
+    let p = uri.parsed();
+    let base = match p.endpoint.as_deref() {
+        Some(ep) => format!("s3://{}\n{}\n1:{ep}\n", p.bucket, p.region),
+        None => format!("s3://{}\n{}\n0:\n", p.bucket, p.region),
+    };
+    if p.key_prefix.is_empty() {
+        insert_route_lock(locks, base, true);
+        return;
+    }
+    insert_route_lock(locks, base.clone(), false);
+    let mut anc = String::new();
+    for seg in p.key_prefix.split('/').filter(|s| !s.is_empty()) {
+        if !anc.is_empty() {
+            insert_route_lock(locks, format!("{base}{anc}"), false);
+            anc.push('/');
+        }
+        anc.push_str(seg);
+    }
+    insert_route_lock(locks, format!("{base}{anc}"), true);
+}
+
+fn collect_wire_locks(locks: &mut BTreeMap<String, bool>, wire: &str) {
+    match ExactStorageUri::parse(wire) {
+        Ok(uri) => collect_uri_locks(locks, &uri),
+        Err(_) => insert_route_lock(locks, format!("raw\n{wire}"), true),
+    }
+}
+
+async fn acquire_route_locks(
+    tx: &mut impl TxHandle,
+    locks: BTreeMap<String, bool>,
+) -> Result<(), DbError> {
+    if locks.is_empty() {
+        return Ok(());
+    }
+    let (keys, exclusives): (Vec<String>, Vec<bool>) = locks.into_iter().unzip();
+    let q = sql!(
+        "SELECT CASE WHEN t.ex
+                     THEN pg_advisory_xact_lock(hashtextextended(t.k, $3))
+                     ELSE pg_advisory_xact_lock_shared(hashtextextended(t.k, $3))
+                END
+           FROM unnest($1::TEXT[], $2::BOOL[]) AS t(k, ex)"
+    );
+    sqlx::query(q)
+        .bind(keys)
+        .bind(exclusives)
+        .bind(ROUTE_LOCK_SEED)
+        .execute(tx.cx())
+        .await?;
+    Ok(())
 }
 
 async fn lock_advisory(tx: &mut impl TxHandle, key: &str, seed: i64) -> Result<(), DbError> {
@@ -158,12 +214,14 @@ pub(crate) async fn lock_snapshot_stage(
     lock_advisory(tx, &id.as_uuid().to_string(), SNAPSHOT_LOCK_SEED).await
 }
 
-/// Serialize staging, attachment, and orphan transitions on `storage_uri`'s route.
+/// Serialize staging, attachment, and orphan transitions on `storage_uri` and overlapping prefixes.
 pub(crate) async fn lock_storage_route(
     tx: &mut impl TxHandle,
     storage_uri: &ExactStorageUri,
 ) -> Result<(), DbError> {
-    lock_advisory(tx, &canonical_route_key(storage_uri), ROUTE_LOCK_SEED).await
+    let mut locks = BTreeMap::new();
+    collect_uri_locks(&mut locks, storage_uri);
+    acquire_route_locks(tx, locks).await
 }
 
 fn same_storage_route(existing_wire: &str, target: &ExactStorageUri) -> bool {
@@ -237,7 +295,9 @@ static STAGE_BLOCKED_SQL: LazyLock<String> = LazyLock::new(|| {
 static ORPHAN_UNOWNED_SQL: LazyLock<String> = LazyLock::new(|| {
     let s1 = same_route_sql("ssl.storage_connection_string", "$2", 4);
     let s2 = same_route_sql("other.storage_connection_string", "$2", 4);
+    let o2 = overlapping_route_sql("other.storage_connection_string", "$2", 4);
     let s3 = same_route_sql("existing.storage_connection_string", "$2", 4);
+    let o3 = overlapping_route_sql("live.storage_connection_string", "$2", 4);
     sql!(format!(
         "WITH retired_stage AS (
              UPDATE snapshot_storage_locations ssl SET orphaned_at = clock_timestamp()
@@ -245,7 +305,9 @@ static ORPHAN_UNOWNED_SQL: LazyLock<String> = LazyLock::new(|| {
                 AND ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL AND {s1}
                 AND NOT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)
                 AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations other
-                                 WHERE other.id <> $1 AND other.orphaned_at IS NULL AND {s2})
+                                 WHERE other.id <> $1
+                                   AND (other.orphaned_at IS NULL OR other.snapshot_id IS NOT NULL)
+                                   AND ({s2} OR {o2}))
              RETURNING ssl.id
          ), inserted_orphan AS (
              INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id, orphaned_at)
@@ -253,6 +315,8 @@ static ORPHAN_UNOWNED_SQL: LazyLock<String> = LazyLock::new(|| {
               WHERE NOT EXISTS (SELECT 1 FROM snapshots WHERE id = $1)
                 AND NOT EXISTS (SELECT 1 FROM retired_stage)
                 AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations existing WHERE {s3})
+                AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations live
+                                 WHERE (live.orphaned_at IS NULL OR live.snapshot_id IS NOT NULL) AND {o3})
              RETURNING id
          )
          SELECT EXISTS (SELECT 1 FROM retired_stage) OR EXISTS (SELECT 1 FROM inserted_orphan)"
@@ -261,17 +325,19 @@ static ORPHAN_UNOWNED_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static ORPHAN_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
     let same = same_route_sql("storage_connection_string", "$1", 2);
+    let overlap = overlapping_route_sql("storage_connection_string", "$1", 2);
     sql!(format!(
         "SELECT EXISTS (SELECT 1 FROM snapshot_storage_locations
-                         WHERE snapshot_id IS NULL AND orphaned_at IS NOT NULL AND {same})"
+                         WHERE snapshot_id IS NULL AND orphaned_at IS NOT NULL AND ({same} OR {overlap}))"
     ))
 });
 
 static ACTIVE_STAGE_CONFLICTS_SQL: LazyLock<String> = LazyLock::new(|| {
     let same = same_route_sql("ssl.storage_connection_string", "$2", 3);
+    let overlap = overlapping_route_sql("ssl.storage_connection_string", "$2", 3);
     sql!(format!(
         "SELECT EXISTS (SELECT 1 FROM snapshot_storage_locations ssl
-                         WHERE ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL AND ssl.id <> $1 AND {same})"
+                         WHERE ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL AND ssl.id <> $1 AND ({same} OR {overlap}))"
     ))
 });
 
@@ -336,13 +402,12 @@ async fn stage_unowned_in_tx(
     .bind(snapshot_id.as_uuid())
     .fetch_optional(tx.cx())
     .await?;
-    let mut keys = BTreeSet::from([canonical_route_key(storage_uri)]);
+    let mut locks = BTreeMap::new();
+    collect_uri_locks(&mut locks, storage_uri);
     if let Some(ref old_uri) = peek {
-        keys.insert(canonical_route_key_wire(old_uri));
+        collect_wire_locks(&mut locks, old_uri);
     }
-    for key in keys {
-        lock_advisory(tx, &key, ROUTE_LOCK_SEED).await?;
-    }
+    acquire_route_locks(tx, locks).await?;
     if route_id_bool(tx, &STAGE_BLOCKED_SQL, snapshot_id, storage_uri).await? {
         return Ok(None);
     }
@@ -467,7 +532,9 @@ async fn orphan_staged_in_tx(
     else {
         return Ok(false);
     };
-    lock_advisory(tx, &canonical_route_key_wire(&wire), ROUTE_LOCK_SEED).await?;
+    let mut locks = BTreeMap::new();
+    collect_wire_locks(&mut locks, &wire);
+    acquire_route_locks(tx, locks).await?;
     let upd = sql!(
         "UPDATE snapshot_storage_locations SET orphaned_at = clock_timestamp()
           WHERE id = $1 AND storage_connection_string = $2 AND created_at = $3
@@ -509,13 +576,11 @@ async fn expire_abandoned_in_tx(
     if candidates.is_empty() {
         return Ok(0);
     }
-    let keys: BTreeSet<String> = candidates
-        .iter()
-        .map(|(_, w)| canonical_route_key_wire(w))
-        .collect();
-    for key in keys {
-        lock_advisory(tx, &key, ROUTE_LOCK_SEED).await?;
+    let mut locks = BTreeMap::new();
+    for (_, w) in &candidates {
+        collect_wire_locks(&mut locks, w);
     }
+    acquire_route_locks(tx, locks).await?;
     let (ids, wires): (Vec<Uuid>, Vec<String>) = candidates.into_iter().unzip();
     let upd = sqlx::AssertSqlSafe(EXPIRE_UPDATE_SQL.as_str());
     Ok(sqlx::query(upd)

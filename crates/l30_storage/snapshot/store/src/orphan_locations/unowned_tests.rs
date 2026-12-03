@@ -508,5 +508,38 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     tx_s.commit().await?;
     assert!(is_loc_err(ins_y.await?, id5));
     assert!(has_staged_unowned_location(p, id5).await? && unattached(p, id5).await?);
+
+    let (par_6, chd_6) = (SnapshotId::new(), SnapshotId::new());
+    let par_u6 = parse_uri(format!(
+        "s3://test-bucket/{sbx}/copies/{par_6}?region=us-east-1"
+    ))?;
+    let chd_u6 = parse_uri(format!(
+        "s3://test-bucket/{sbx}/copies/{par_6}/retry/{chd_6}?region=us-east-1"
+    ))?;
+    let mut tx_par = p.begin().await?;
+    assert!(orphan_unowned_location(&mut tx_par, par_6, &par_u6, org_id).await?);
+    let (pool, cu6) = (p.clone(), chd_u6.clone());
+    let chd_stage = tokio::spawn(async move { stage(&pool, chd_6, &cu6).await });
+    wait_for_blocked_lock(&mut tx_par).await?;
+    tx_par.commit().await?;
+    assert!(chd_stage.await??.is_none() && !has_staged_unowned_location(p, chd_6).await?);
+    assert!(orphan_pending(p, &chd_u6).await?);
+
+    let (par_7, chd_7) = (SnapshotId::new(), SnapshotId::new());
+    let par_u7 = parse_uri(format!(
+        "s3://test-bucket/{sbx}/copies/{par_7}?region=us-east-1"
+    ))?;
+    let chd_u7 = parse_uri(format!(
+        "s3://test-bucket/{sbx}/copies/{par_7}/retry/{chd_7}?region=us-east-1"
+    ))?;
+    let mut tx_chd = p.begin().await?;
+    assert!(stage(&mut tx_chd, chd_7, &chd_u7).await?.is_some());
+    let (pool, pu7) = (p.clone(), par_u7.clone());
+    let par_orp =
+        tokio::spawn(async move { orphan_unowned_location(&pool, par_7, &pu7, org_id).await });
+    wait_for_blocked_lock(&mut tx_chd).await?;
+    tx_chd.commit().await?;
+    assert!(!par_orp.await?? && !orphan_pending(p, &par_u7).await?);
+    assert!(has_staged_unowned_location(p, chd_7).await?);
     Ok(())
 }
