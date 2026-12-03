@@ -758,7 +758,8 @@ Policy-bearing cold creation and internal pool adoption require a trusted
 caller. Cold creation and pool adoption also require policy authority for a
 nonzero sandbox-policy generation, even without an override. Requests with no
 overrides and generation zero remain available to otherwise admitted callers
-and inherit the template's policy. Guest-bridge accounts already have separate
+and inherit the template's policy. Durable-artifact snapshot copies, classed or
+not, also require a trusted caller. Guest-bridge accounts already have separate
 method restrictions.
 
 `Local` policy is node-administrator-owned, including normal standalone use and
