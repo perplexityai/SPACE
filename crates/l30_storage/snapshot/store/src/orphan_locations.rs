@@ -242,14 +242,14 @@ static ACTIVE_STAGE_CONFLICTS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 const EXPIRE_ELIGIBLE_SQL: &str = "ssl.snapshot_id IS NULL AND ssl.orphaned_at IS NULL
    AND starts_with(ssl.storage_connection_string, 's3://' || $2 || '/')
-   AND strpos(ssl.storage_connection_string, '/' || ssl.id::text || '?') > 0
+   AND regexp_replace(split_part(ssl.storage_connection_string, '?', 1), '^.*/', '') = ssl.id::text
    AND ssl.created_at < NOW() - make_interval(secs => $1::BIGINT)
    AND NOT EXISTS (SELECT 1 FROM snapshot_storage_location_encrypted_fields ef WHERE ef.snapshot_storage_location_id = ssl.id)
    AND NOT EXISTS (SELECT 1 FROM snapshots sn WHERE sn.id = ssl.id)";
 
 static EXPIRE_SELECT_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
-        "SELECT ssl.id, ssl.storage_connection_string FROM snapshot_storage_locations ssl WHERE {EXPIRE_ELIGIBLE_SQL}"
+        "SELECT ssl.id, ssl.storage_connection_string FROM snapshot_storage_locations ssl WHERE {EXPIRE_ELIGIBLE_SQL} ORDER BY ssl.created_at ASC, ssl.id ASC LIMIT 256"
     ))
 });
 
@@ -583,6 +583,7 @@ mod tx_sealed {
                 {
                     Box::pin(async move {
                         let mut $tx = self.begin().await?;
+                        super::require_read_committed($h).await?;
                         let out = super::dispatch_op($h, op).await?;
                         $tx.commit().await?;
                         Ok(out)
@@ -592,26 +593,33 @@ mod tx_sealed {
         };
     }
 
-    macro_rules! impl_tx {
-        ($ty:ty) => {
-            impl<'c> Sealed<'c> for $ty {
-                fn run<'a>(self, op: Op<'a>) -> BoxFut<'a>
-                where
-                    'c: 'a,
-                {
-                    Box::pin(async move {
-                        super::require_read_committed(self).await?;
-                        super::dispatch_op(self, op).await
-                    })
-                }
-            }
-        };
-    }
-
     impl_pool!(&'c Db, |tx| &mut tx);
     impl_pool!(&'c sqlx::PgPool, |tx| &mut *tx);
-    impl_tx!(&'c mut Tx<'_>);
-    impl_tx!(&'c mut sqlx::PgConnection);
+
+    impl<'c> Sealed<'c> for &'c mut Tx<'_> {
+        fn run<'a>(self, op: Op<'a>) -> BoxFut<'a>
+        where
+            'c: 'a,
+        {
+            Box::pin(async move {
+                super::require_read_committed(self).await?;
+                super::dispatch_op(self, op).await
+            })
+        }
+    }
+
+    impl<'c> Sealed<'c> for &'c mut sqlx::Transaction<'_, sqlx::Postgres> {
+        fn run<'a>(self, op: Op<'a>) -> BoxFut<'a>
+        where
+            'c: 'a,
+        {
+            Box::pin(async move {
+                let conn: &mut sqlx::PgConnection = &mut *self;
+                super::require_read_committed(conn).await?;
+                super::dispatch_op(conn, op).await
+            })
+        }
+    }
 }
 
 /// Pool or open `READ COMMITTED` transaction handle accepted by staged/orphan mutators.

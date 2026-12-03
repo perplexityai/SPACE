@@ -289,16 +289,28 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
         Some(free_u.as_wire().into())
     );
 
+    let ep_only = SnapshotId::new();
+    let ep_only_u = parse_uri(format!(
+        "s3://test-bucket/{sbx}/shared-copy?region=us-east-1&endpoint=https://s3.example.test/{ep_only}?m=a"
+    ))?;
+    assert!(stage(p, ep_only, &ep_only_u).await?.is_some());
     let age_q = sql!(
         "UPDATE snapshot_storage_locations SET created_at = NOW() - INTERVAL '2 hours' WHERE id = ANY($1)"
     );
     sqlx::query(age_q)
-        .bind(vec![restaged.as_uuid(), custom.as_uuid()])
+        .bind(vec![
+            restaged.as_uuid(),
+            custom.as_uuid(),
+            ep_only.as_uuid(),
+        ])
         .execute(p)
         .await?;
     assert_eq!(
         expire_abandoned_staged_locations(p, Duration::from_secs(3600), "test-bucket").await?,
         1
+    );
+    assert!(
+        has_staged_unowned_location(p, ep_only).await? && !orphan_pending(p, &ep_only_u).await?
     );
     assert!(!orphan_pending(p, &c_uri).await? && orphan_pending(p, &uri_b).await?);
     let stage_c = stage(p, custom, &c_ps).await?.unwrap();
@@ -370,7 +382,7 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let (staged_1, stale_1) = (SnapshotId::new(), SnapshotId::new());
     let uri_1 = parse_uri(uri_of(sbx, staged_1))?;
     let mut tx_stage = p.begin().await?;
-    let tok_1a = stage(&mut *tx_stage, staged_1, &uri_1).await?.unwrap();
+    let tok_1a = stage(&mut tx_stage, staged_1, &uri_1).await?.unwrap();
     let (pool, u1) = (p.clone(), uri_1.clone());
     let cleanup =
         tokio::spawn(async move { orphan_unowned_location(&pool, stale_1, &u1, org_id).await });
@@ -385,7 +397,7 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let orphan_2 = SnapshotId::new();
     let uri_2 = parse_uri(uri_of(sbx, orphan_2))?;
     let mut tx_orphan = p.begin().await?;
-    assert!(orphan_unowned_location(&mut *tx_orphan, orphan_2, &uri_2, org_id).await?);
+    assert!(orphan_unowned_location(&mut tx_orphan, orphan_2, &uri_2, org_id).await?);
     let (pool, u2) = (p.clone(), uri_2.clone());
     let stager = tokio::spawn(async move { stage(&pool, orphan_2, &u2).await });
     wait_for_blocked_lock(&mut tx_orphan).await?;
@@ -400,9 +412,9 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let new_snap = disk_snap(adopted, sbx, uri_3.clone()).with_staged_location(stage_3);
     let (_, out_3) = crate::insert(&mut *tx_adopt, &new_snap).await?;
     assert_eq!(out_3, InsertOutcome::Created);
-    let (pool, u3) = (p.clone(), uri_3.clone());
+    let (pool, u3, fresh_late) = (p.clone(), uri_3.clone(), SnapshotId::new());
     let late =
-        tokio::spawn(async move { orphan_unowned_location(&pool, adopted, &u3, org_id).await });
+        tokio::spawn(async move { orphan_unowned_location(&pool, fresh_late, &u3, org_id).await });
     wait_for_blocked_lock(&mut tx_adopt).await?;
     tx_adopt.commit().await?;
     assert!(!late.await?? && !orphan_pending(p, &uri_3).await?);
@@ -445,7 +457,7 @@ async fn route_lock_serializes_stage_adoption_and_failed_copy_cleanup() -> TestR
     let uri_x = parse_uri(format!("s3://test-bucket/{sbx}/{id5}-x?region=us-east-1"))?;
     let uri_y = parse_uri(format!("s3://test-bucket/{sbx}/{id5}-y?region=us-east-1"))?;
     let mut tx_s = p.begin().await?;
-    assert!(stage(&mut *tx_s, id5, &uri_x).await?.is_some());
+    assert!(stage(&mut tx_s, id5, &uri_x).await?.is_some());
     let pool = p.clone();
     let ins_y = tokio::spawn(async move { insert_tx(&pool, &disk_snap(id5, sbx, uri_y)).await });
     wait_for_blocked_lock(&mut tx_s).await?;
