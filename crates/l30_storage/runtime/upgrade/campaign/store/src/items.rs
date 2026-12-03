@@ -19,6 +19,10 @@ pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
 use pplx_space_sql_locator::sql;
 
+use receipts::{
+    NODELESS_RECEIPT_EXACT, NODELESS_RECEIPT_PREFIXES, STARTING_RECEIPT_EXACT,
+    STARTING_RECEIPT_PREFIXES, partial_move_error, sanitized_outcome_str, unstarted_release_error,
+};
 pub(crate) use receipts::{
     RUN_STARTED, STARTED_HOLD_PREFIX, TARGET_RECEIPT_EXACT, TARGET_RECEIPT_PREFIXES,
     TARGET_START_FAILED_CLEANUP_PREFIX, TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX,
@@ -26,10 +30,6 @@ pub(crate) use receipts::{
     UNSTARTED_PREFIX,
 };
 pub use receipts::{leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move};
-use receipts::{
-    NODELESS_RECEIPT_EXACT, NODELESS_RECEIPT_PREFIXES, STARTING_RECEIPT_EXACT,
-    STARTING_RECEIPT_PREFIXES, partial_move_error, sanitized_outcome_str, unstarted_release_error,
-};
 
 /// What re-driving lapsed leases did.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

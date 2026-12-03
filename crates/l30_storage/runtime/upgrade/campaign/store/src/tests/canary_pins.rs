@@ -275,6 +275,11 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
         format!("{TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX}hold"),
         format!("{TARGET_STARTING_PREFIX}hold"),
     );
+    let (pm_s, pm_ch, pm_sth) = (
+        format!("{STARTED_HOLD_PREFIX}{TARGET_START_SETTLED}"),
+        format!("{STARTED_HOLD_PREFIX}{ch}"),
+        format!("{STARTED_HOLD_PREFIX}{sth}"),
+    );
     let cases = [
         (Fr, TARGET_START_SETTLED, Started, false, true),
         (Fr, &*sh, Started, false, true),
@@ -282,6 +287,10 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
         (Fr, &*rh, Started, false, true),
         (Fr, TARGET_STARTING, Failed, false, true),
         (Fr, &*sth, Started, true, true),
+        (Fr, &*pm_s, Started, false, true),
+        (Fr, &*pm_ch, Started, false, true),
+        (Fr, &*pm_sth, Started, true, true),
+        (Fr, &*pm_sth, Started, false, false),
         (Fr, TARGET_STARTING, Starting, true, false),
         (Fr, TARGET_STARTING, Started, false, false),
         (Sbx, TARGET_START_SETTLED, Started, true, false),
@@ -291,23 +300,37 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
     for (idx, (kind, marker, lc, on_tgt, detached)) in cases.into_iter().enumerate() {
         let off = u8::try_from(idx * 2 + 20).unwrap();
         let cid = seed_cmp(pool, (off, off + 1, 1, 2), kind, Rolling).await?;
-        set_reach(pool, worker, true).await?;
         let t_b = if on_tgt { off + 1 } else { off };
         let pair = sorted_sbx(pool, &[(worker, t_b, lc), (worker, off, Started)]).await?;
         let (t_sbx, p_sbx) = (pair[0], pair[1]);
         insert_pending(&db, cid, SubjectKind::Sandbox, &[t_sbx, p_sbx], 4).await?;
-        set_mark(pool, (cid, t_sbx), (1, Some(marker))).await?;
 
-        set_reach(pool, worker, false).await?;
-        let off_n = lease_items(&db, cid, LEASE, 2).await?;
-        set_reach(pool, worker, true).await?;
-        let next = lease_items(&db, cid, LEASE, 2).await?;
-        if detached {
-            assert_eq!(snap(&off_n), (1, t_sbx, None));
-            assert_eq!(snap(&next), (1, p_sbx, Some(worker)));
-        } else {
-            assert!(off_n.is_empty(), "case {idx} ({marker}) must stay gated");
-            assert_eq!((next.len(), next[0].node_id), (1, Some(worker)));
+        for verb in 0..3 {
+            reset_all(pool, cid).await?;
+            set_mark(pool, (cid, t_sbx), (1, Some(marker))).await?;
+            set_reach(pool, worker, false).await?;
+            let mut cur = None;
+            let off_n = match verb {
+                0 => lease_items(&db, cid, LEASE, 2).await?,
+                1 => lease_items_after(&db, cid, &mut cur, LEASE, 2).await?,
+                _ => lease_selected_items(&db, cid, &[t_sbx, p_sbx], LEASE, 2).await?,
+            };
+            set_reach(pool, worker, true).await?;
+            let next = match verb {
+                0 => lease_items(&db, cid, LEASE, 2).await?,
+                1 => lease_items_after(&db, cid, &mut cur, LEASE, 2).await?,
+                _ => lease_selected_items(&db, cid, &[t_sbx, p_sbx], LEASE, 2).await?,
+            };
+            if detached {
+                assert_eq!(snap(&off_n), (1, t_sbx, None));
+                assert_eq!(snap(&next), (1, p_sbx, Some(worker)));
+            } else {
+                assert!(
+                    off_n.is_empty(),
+                    "case {idx}/{verb} ({marker}) must stay gated"
+                );
+                assert_eq!((next.len(), next[0].node_id), (1, Some(worker)));
+            }
         }
     }
     Ok(())
