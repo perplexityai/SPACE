@@ -1,9 +1,13 @@
 //! Unit and DB-backed tests for warm-pool node-health eviction and fail-open gating.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
-use k8s_openapi::api::core::v1::{NodeCondition, NodeSpec, NodeStatus, Taint};
+use k8s_openapi::api::core::v1::{NodeCondition, NodeSpec, NodeStatus, PodCondition, Taint};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
     client::{Body as KubeBody, ClientBuilder},
@@ -13,7 +17,7 @@ use pplx_space_api::controllers::substrate::{
     direct::DirectSubstrate, environment_placement::EnvironmentPlacementGate,
 };
 use pplx_space_byte_size::MemorySize;
-use pplx_space_cluster_pool::NewPoolSlot;
+use pplx_space_cluster_pool::{ManualPoolConfigSpec, NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_execution_spec::{EnvironmentReference, VcpuCount};
@@ -23,26 +27,31 @@ use pplx_space_node_model::{
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
     ENVIRONMENT_USABLE_LABEL_VALUE, NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL,
-    NodeGroupPlacement, SANDBOX_NODE_GROUP_LABEL, SANDBOX_POOL_CONFIG_ID_KEY,
-    SANDBOX_POOL_ROLE_KEY, environment_label_key,
+    NodeGroupPlacement, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_NODE_GROUP_LABEL,
+    SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM,
+    environment_label_key,
 };
+use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateName, TemplateVisibility};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tonic::codegen::http::{Method, Request, StatusCode};
 
+use crate::env_config::EnvConfig;
+
 use super::node_health::{
-    NodeEvictionScope, NodeHealthSnapshot,
+    NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot,
     UnhealthyNodeReason::{self, Cordoned, NotReady},
 };
 use super::probe::{SbxManagerWarmSlotReadyProbe, WARM_SLOT_STARTED_PROBE_TIMEOUT};
 use super::tests::{
     SPACED_WAIT_READY, TestResult, TestWorkerApi, fill_execution_metadata,
-    kubernetes_json_response, pool_pod_config, reconcile_test_reconciler, running_ready_pod,
-    seed_pool_config, seeded_pool_config,
+    kubernetes_json_response, pool_pod_config, pool_slot_created_at, reconcile_test_reconciler,
+    running_ready_pod, seed_pool_config, seeded_pool_config,
 };
 use super::*;
 
 const NR: Option<&str> = Some(NODE_SERVICES_NOT_READY_VALUE);
-const OK: Option<&str> = Some("true");
+pub(super) const OK: Option<&str> = Some("true");
 
 fn node_store_from(nodes: impl IntoIterator<Item = Node>) -> Store<Node> {
     let (store, mut writer) = reflector::store();
@@ -54,8 +63,11 @@ fn node_store_from(nodes: impl IntoIterator<Item = Node>) -> Store<Node> {
     store
 }
 
-fn cap(nodes: impl IntoIterator<Item = Node>, cfg: &SandboxPodConfigValues) -> NodeHealthSnapshot {
-    NodeHealthSnapshot::capture(&node_store_from(nodes), cfg)
+pub(super) fn cap(
+    nodes: impl IntoIterator<Item = Node>,
+    cfg: &SandboxPodConfigValues,
+) -> NodeHealthSnapshot {
+    NodeHealthSnapshot::capture(&node_store_from(nodes), &pod_cache_from([]).store, cfg)
 }
 
 fn pod_cache_from(pods: impl IntoIterator<Item = Pod>) -> PodCache {
@@ -98,6 +110,25 @@ fn wnode(name: &str, cordoned: bool, ready: bool, svc_ready: Option<&str>) -> No
     }
 }
 
+pub(super) fn wnode_slots(
+    name: &str,
+    cord: bool,
+    ready: bool,
+    svc: Option<&str>,
+    slots: Option<&str>,
+) -> Node {
+    let mut node = wnode(name, cord, ready, svc);
+    if let Some(s) = slots {
+        let alloc = node
+            .status
+            .get_or_insert_default()
+            .allocatable
+            .get_or_insert_default();
+        alloc.insert(SANDBOX_NETWORK_SLOTS_RESOURCE.into(), Quantity(s.into()));
+    }
+    node
+}
+
 fn tainted(mut node: Node, key: &str) -> Node {
     node.spec
         .get_or_insert_with(NodeSpec::default)
@@ -115,6 +146,7 @@ fn tainted(mut node: Node, key: &str) -> Node {
 fn wpod(name: &str, cfg: Uuid, node: &str, ready: bool) -> Pod {
     let mut pod = running_ready_pod(&format!("uid-{name}"), "127.0.0.1", node);
     pod.metadata.name = Some(name.into());
+    pod.metadata.resource_version = Some("rv-1".into());
     pod.metadata.labels = Some(BTreeMap::from([
         (SANDBOX_POOL_ROLE_KEY.into(), SANDBOX_POOL_ROLE_WARM.into()),
         (SANDBOX_POOL_CONFIG_ID_KEY.into(), cfg.to_string()),
@@ -128,40 +160,117 @@ fn wpod(name: &str, cfg: Uuid, node: &str, ready: bool) -> Pod {
     pod
 }
 
+fn wpod_state(name: &str, cfg: Uuid, node: Option<&str>, phase: &str) -> Pod {
+    let mut pod = wpod(name, cfg, node.unwrap_or(""), false);
+    pod.spec.as_mut().unwrap().node_name = node.map(Into::into);
+    pod.status.as_mut().unwrap().phase = Some(phase.into());
+    pod
+}
+
+fn wpod_unsched(name: &str, cfg: Uuid) -> Pod {
+    let mut pod = wpod_state(name, cfg, None, "Pending");
+    pod.status.get_or_insert_default().conditions = Some(vec![PodCondition {
+        type_: "PodScheduled".into(),
+        status: "False".into(),
+        reason: Some("Unschedulable".into()),
+        ..Default::default()
+    }]);
+    pod
+}
+
 type SharedVec<T> = Arc<Mutex<Vec<T>>>;
 
 fn empty_node_list() -> serde_json::Value {
     serde_json::json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []})
 }
 
-async fn record_created_pod(
-    req: Request<KubeBody>,
-    crt_s: &SharedVec<Pod>,
-) -> Result<tonic::codegen::http::Response<KubeBody>, Box<dyn std::error::Error + Send + Sync>> {
-    let body = http_body_util::BodyExt::collect(req.into_body())
+type KubeRes =
+    Result<tonic::codegen::http::Response<KubeBody>, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn req_json<T: serde::de::DeserializeOwned>(req: Request<KubeBody>) -> TestResult<T> {
+    let b = http_body_util::BodyExt::collect(req.into_body())
         .await?
         .to_bytes();
-    let pod: Pod = serde_json::from_slice(&body)?;
+    Ok(serde_json::from_slice(&b)?)
+}
+
+async fn record_created_pod(req: Request<KubeBody>, crt_s: &SharedVec<Pod>) -> KubeRes {
+    let pod: Pod = req_json(req).await?;
     crt_s.lock().unwrap().push(pod.clone());
     kubernetes_json_response(StatusCode::CREATED, &pod)
 }
 
+fn kube_err(code: StatusCode, reason: &str) -> KubeRes {
+    let st = serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": reason, "code": code.as_u16()});
+    kubernetes_json_response(code, &st)
+}
+
+#[derive(Default)]
+struct MockKubeFaults {
+    panic_delete_once: AtomicBool,
+    conflict_delete_once: AtomicBool,
+    not_found_delete_once: AtomicBool,
+    ambiguous_post_once: AtomicBool,
+    delete_opts: Mutex<Vec<serde_json::Value>>,
+    pod_gets: Mutex<Vec<String>>,
+}
+
+fn cold_pod_cache(pc: &PodCache) -> PodCache {
+    PodCache {
+        store: pc.store.clone(),
+        ready: ReflectorReady::new(),
+    }
+}
+
 fn mock_kube() -> (Client, SharedVec<String>, SharedVec<Pod>) {
+    mock_kube_faults(None)
+}
+
+fn mock_kube_faults(
+    faults: Option<Arc<MockKubeFaults>>,
+) -> (Client, SharedVec<String>, SharedVec<Pod>) {
     let (deleted, created): (SharedVec<String>, SharedVec<Pod>) = Default::default();
     let (del_s, crt_s) = (Arc::clone(&deleted), Arc::clone(&created));
     let svc = tower::service_fn(move |req: Request<KubeBody>| {
-        let (del_s, crt_s) = (Arc::clone(&del_s), Arc::clone(&crt_s));
+        let (del_s, crt_s, faults) = (Arc::clone(&del_s), Arc::clone(&crt_s), faults.clone());
         async move {
             match (req.method().clone(), req.uri().path()) {
                 (Method::GET, "/api/v1/nodes") => {
                     kubernetes_json_response(StatusCode::OK, &empty_node_list())
                 }
+                (Method::GET, p) if p.starts_with("/api/v1/namespaces/space/pods/") => {
+                    if let Some(f) = &faults {
+                        let name = p.rsplit('/').next().unwrap().into();
+                        f.pod_gets.lock().unwrap().push(name);
+                    }
+                    Err(format!("unexpected pod GET: {p}").into())
+                }
                 (Method::DELETE, p) if p.starts_with("/api/v1/namespaces/space/pods/") => {
-                    let name = p.rsplit('/').next().unwrap().into();
+                    let name: String = p.rsplit('/').next().unwrap().into();
                     del_s.lock().unwrap().push(name);
+                    if let Some(f) = &faults {
+                        let opts = req_json(req).await?;
+                        f.delete_opts.lock().unwrap().push(opts);
+                        assert!(
+                            !f.panic_delete_once.swap(false, Ordering::SeqCst),
+                            "simulated delete panic"
+                        );
+                        if f.conflict_delete_once.swap(false, Ordering::SeqCst) {
+                            return kube_err(StatusCode::CONFLICT, "Conflict");
+                        }
+                        if f.not_found_delete_once.swap(false, Ordering::SeqCst) {
+                            return kube_err(StatusCode::NOT_FOUND, "NotFound");
+                        }
+                    }
                     kubernetes_json_response(StatusCode::OK, &Pod::default())
                 }
                 (Method::POST, "/api/v1/namespaces/space/pods") => {
+                    if let Some(f) = &faults
+                        && f.ambiguous_post_once.swap(false, Ordering::SeqCst)
+                    {
+                        let _ = req_json::<Pod>(req).await?;
+                        return kube_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+                    }
                     record_created_pod(req, &crt_s).await
                 }
                 (m, p) => Err(format!("unexpected K8s call: {m} {p}").into()),
@@ -226,6 +335,7 @@ fn eff_scoped(
 }
 
 struct SeededPool {
+    pool: sqlx::PgPool,
     store: WarmPoolStore,
     config_id: Uuid,
     rel_id: Uuid,
@@ -241,6 +351,7 @@ impl SeededPool {
         let hash = ContentHash::new(Digest::sha256([fill; 32]));
         seed_pool_config(pool, &tname, rel_id, config_id, hash).await?;
         Ok(Self {
+            pool: pool.clone(),
             store,
             config_id,
             rel_id,
@@ -284,6 +395,50 @@ impl SeededPool {
             .map(|s| s.id)
             .collect())
     }
+
+    async fn set_target_ready(&self, target_ready_slots: i32) -> TestResult<()> {
+        let mut tx = self.store.pool().begin().await?;
+        let spec = ManualPoolConfigSpec {
+            vcpu: 2,
+            memory_mib: 1024,
+            disk_mib: None,
+            reset_disk_to_template_default: false,
+            target_ready_slots,
+            refill_per_tick: target_ready_slots.max(1),
+            max_warming_slots: target_ready_slots.max(1),
+            namespace: "space",
+            enabled: true,
+            encryptable: false,
+        };
+        WarmPoolStore::upsert_manual_config(&mut tx, self.rel_id, &spec).await?;
+        Ok(tx.commit().await?)
+    }
+
+    async fn clear_open(&self) -> TestResult<()> {
+        self.clear_open_except(None).await
+    }
+
+    async fn clear_open_except(&self, keep: Option<Uuid>) -> TestResult<()> {
+        for slot in self.store.open_slots(self.config_id).await? {
+            if Some(slot.id) != keep {
+                self.store.delete_open_slot(slot.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn age_slot(&self, slot_id: Uuid, age_secs: f64) -> TestResult<()> {
+        sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots
+             SET created_at = NOW() - ($2 * INTERVAL '1 second')
+             WHERE id = $1"
+        ))
+        .bind(slot_id)
+        .bind(age_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[test]
@@ -311,8 +466,9 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
         wnode("ok-2", false, true, OK),
         wnode("ok-3", false, true, OK),
     ]);
-    let off_snap = NodeHealthSnapshot::capture(&fleet, &off_cfg);
-    let on_snap = NodeHealthSnapshot::capture(&fleet, &on_cfg);
+    let empty_pods = pod_cache_from([]);
+    let off_snap = NodeHealthSnapshot::capture(&fleet, &empty_pods.store, &off_cfg);
+    let on_snap = NodeHealthSnapshot::capture(&fleet, &empty_pods.store, &on_cfg);
     assert_eq!(evict(&off_snap, "cordoned", &off_cfg), Some(Cordoned));
     assert_eq!(evict(&off_snap, "kubelet-nr", &off_cfg), None);
     assert_eq!(evict(&off_snap, "svc-nr", &off_cfg), None);
@@ -362,27 +518,14 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
         scoped(wnode("gb-2", false, true, OK), "group-b", &env_b),
     ];
     let grp_snap = cap(grp_nodes, &on_cfg);
-    let tmpl = TemplateCompatSpec {
-        name: TemplateName::parse("app-runtime").unwrap(),
-        org_id: None,
-        visibility: TemplateVisibility::Generic,
-    };
-    let grp_a = NodeGroup {
-        id: NodeGroupId::new(),
-        name: NodeGroupName::parse("group-a").unwrap(),
-        policy: NodeGroupPolicy::Generic { is_default: true },
-        template_allowlist: BTreeSet::new(),
-    };
-    let pl_a = NodeGroupPlacement::for_caller(None, &tmpl, &[grp_a]).unwrap();
+    let pl_a = mk_ng_placement("group-a", TemplateName::parse("app-runtime").unwrap());
     assert!(
         grp_snap
             .eviction_reason("ga-1", &on_cfg, true, Some(&pl_a), None)
             .is_none()
-    );
-    assert!(
-        grp_snap
-            .eviction_reason("ga-1", &on_cfg, true, None, Some(&env_a))
-            .is_none()
+            && grp_snap
+                .eviction_reason("ga-1", &on_cfg, true, None, Some(&env_a))
+                .is_none()
     );
     assert!(!eff_scoped(&grp_snap, &on_cfg, Some(&pl_a), None));
     assert!(!eff_scoped(&grp_snap, &on_cfg, None, Some(&env_a)));
@@ -394,11 +537,11 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
         "maint",
     );
     let t_only = cap([t_a, t_b], &on_cfg);
-    assert_eq!(evict(&t_only, "w-a", &on_cfg), None);
     assert!(
-        t_only
-            .eviction_reason("w-a", &on_cfg, true, Some(&pl_a), Some(&env_a))
-            .is_none()
+        evict(&t_only, "w-a", &on_cfg).is_none()
+            && t_only
+                .eviction_reason("w-a", &on_cfg, true, Some(&pl_a), Some(&env_a))
+                .is_none()
     );
     assert!(!eff(&t_only, &on_cfg) && !eff_scoped(&t_only, &on_cfg, Some(&pl_a), Some(&env_a)));
 
@@ -457,7 +600,10 @@ async fn evict_slots_on_unhealthy_nodes_preserves_flag_off_cordon_and_evicts_bad
 
     let mut off_cfg = pool_pod_config();
     off_cfg.node_services_ready_affinity = false;
-    let off_snap = NodeHealthSnapshot::capture(&node_store, &off_cfg);
+    let off_snap = NodeHealthSnapshot::capture(&node_store, &pod_cache.store, &off_cfg);
+    let mut on_cfg = pool_pod_config();
+    on_cfg.node_services_ready_affinity = true;
+    let on_snap = NodeHealthSnapshot::capture(&node_store, &pod_cache.store, &on_cfg);
     let off_rec = Reconciler {
         pod_cache,
         node_store: node_store.clone(),
@@ -478,9 +624,6 @@ async fn evict_slots_on_unhealthy_nodes_preserves_flag_off_cordon_and_evicts_bad
     ]);
     assert_eq!(p.open_ids().await?, kept_off);
 
-    let mut on_cfg = pool_pod_config();
-    on_cfg.node_services_ready_affinity = true;
-    let on_snap = NodeHealthSnapshot::capture(&node_store, &on_cfg);
     let on_rec = Reconciler {
         pod_config: on_cfg,
         ..off_rec
@@ -533,15 +676,16 @@ async fn reconcile_config_evicts_warming_slot_before_probing_and_blocks_late_unh
         wnode("worker-ok-2", false, true, OK),
     ];
     let node_store = node_store_from(nodes);
-    let snapshot = NodeHealthSnapshot::capture(&node_store, &pod_config);
     let (kube, _, created_pods) = mock_kube();
     let w_pod = wpod(&warming.pod_name, config_id, "worker-services-nr", true);
+    let pod_cache = pod_cache_from([w_pod]);
+    let snapshot = NodeHealthSnapshot::capture(&node_store, &pod_cache.store, &pod_config);
     let ready_probe = SbxManagerWarmSlotReadyProbe {
         sandbox_proxy_port: worker.port(),
         probe_timeout: WARM_SLOT_STARTED_PROBE_TIMEOUT,
     };
     let reconciler = Reconciler {
-        pod_cache: pod_cache_from([w_pod]),
+        pod_cache,
         node_store,
         pod_config: pod_config.clone(),
         ready_probe,
@@ -611,7 +755,7 @@ async fn reconcile_config_reads_post_annotation_eviction_scope_and_refreshes_env
     let mut pod_config = pool_pod_config();
     pod_config.node_services_ready_affinity = true;
     let node_store = node_store_from([worker_a, wnode("worker-no-env-ok", false, true, OK)]);
-    let snapshot = NodeHealthSnapshot::capture(&node_store, &pod_config);
+    let snapshot = NodeHealthSnapshot::capture(&node_store, &pod_cache_from([]).store, &pod_config);
 
     let created_pods: SharedVec<Pod> = Default::default();
     let crt_s = Arc::clone(&created_pods);
@@ -665,5 +809,687 @@ async fn reconcile_config_reads_post_annotation_eviction_scope_and_refreshes_env
     for pod in created_pods.lock().unwrap().iter() {
         assert!(!has_services_affinity(pod) && has_required_expr(pod, &env_key, "In", usable));
     }
+    Ok(())
+}
+
+fn mk_ng_placement(grp: &str, name: TemplateName) -> NodeGroupPlacement {
+    let tmpl = TemplateCompatSpec {
+        name,
+        org_id: None,
+        visibility: TemplateVisibility::Generic,
+    };
+    let ng = NodeGroup {
+        id: NodeGroupId::new(),
+        name: NodeGroupName::parse(grp).unwrap(),
+        policy: NodeGroupPolicy::Generic { is_default: true },
+        template_allowlist: BTreeSet::new(),
+    };
+    NodeGroupPlacement::for_caller(None, &tmpl, &[ng]).unwrap()
+}
+
+#[test]
+fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
+    // Full Kubernetes Quantity syntax coverage lives in `pplx-space-api` (`sandbox_pod_view::tests`).
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let cfg_id = Uuid::now_v7();
+    let wn = |name: &str, ok: Option<&str>, s: &str| wnode_slots(name, false, true, ok, Some(s));
+    let to_qmap = |kv: &[(&str, &str)]| {
+        kv.iter()
+            .map(|(k, v)| ((*k).into(), Quantity((*v).into())))
+            .collect()
+    };
+    let node_res = |name: &str, alloc: &[(&str, &str)], cap_m: &[(&str, &str)]| {
+        let mut n = wnode(name, false, true, OK);
+        let st = n.status.get_or_insert_default();
+        (st.allocatable, st.capacity) = (Some(to_qmap(alloc)), Some(to_qmap(cap_m)));
+        n
+    };
+    let (cpu, s4, s0) = (
+        [("cpu", "4")],
+        [(SANDBOX_NETWORK_SLOTS_RESOURCE, "4")],
+        [(SANDBOX_NETWORK_SLOTS_RESOURCE, "0")],
+    );
+    let no_res = cap([node_res("w-no-res", &cpu, &cpu)], &cfg);
+    assert_eq!(no_res.reserve_slot_budget(5, &cfg, None, None), (5, None));
+    let omit = cap([node_res("w-omit", &cpu, &s4)], &cfg);
+    let mut no_alloc_n = node_res("w-no-alloc", &cpu, &s4);
+    no_alloc_n.status.as_mut().unwrap().allocatable = None;
+    let no_alloc = cap([no_alloc_n], &cfg);
+    let z_alloc = cap([node_res("w-zero", &s0, &s4)], &cfg);
+    let mixed_ns = [
+        wn("w-0", OK, "0"),
+        wn("w-f", OK, "500m"),
+        wn("w-b", OK, "x"),
+        wn("w-k", OK, "1k"),
+    ];
+    let mixed = cap(mixed_ns, &cfg);
+    let av = |s: &NodeHealthSnapshot, pl| s.available_network_slots(&cfg, pl, None);
+    let got = (
+        av(&omit, None),
+        av(&no_alloc, None),
+        av(&z_alloc, None),
+        av(&mixed, None),
+    );
+    assert_eq!(got, (Some(0), Some(4), Some(0), Some(1_000)));
+
+    let with_grp = |mut n: Node, g: &str| {
+        let lbls = n.metadata.labels.get_or_insert_default();
+        lbls.insert(SANDBOX_NODE_GROUP_LABEL.into(), g.into());
+        n
+    };
+    let mut multi_pod = wpod_state("run-multi", cfg_id, Some("w-grp-b"), "Running");
+    let reqs = k8s_openapi::api::core::v1::ResourceRequirements {
+        requests: Some(to_qmap(&[(SANDBOX_NETWORK_SLOTS_RESOURCE, "2")])),
+        ..Default::default()
+    };
+    let ctr = k8s_openapi::api::core::v1::Container {
+        name: "sandbox".into(),
+        resources: Some(reqs),
+        ..Default::default()
+    };
+    multi_pod.spec.get_or_insert_default().containers.push(ctr);
+    let mut term_pod = wpod_state("term-1", cfg_id, Some("w-grp-b"), "Running");
+    let epoch = k8s_openapi::jiff::Timestamp::UNIX_EPOCH;
+    term_pod.metadata.deletion_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(epoch));
+    let pods = pod_cache_from([
+        wpod_state("run-1", cfg_id, Some("w-grp-a"), "Running"),
+        wpod_state("pend-sched", cfg_id, Some("w-grp-a"), "Pending"),
+        wpod_state("done-1", cfg_id, Some("w-grp-a"), "Succeeded"),
+        wpod_state("fail-1", cfg_id, Some("w-grp-a"), "Failed"),
+        multi_pod,
+        term_pod,
+        wpod_state("pend-unbound", cfg_id, None, "Pending"),
+    ]);
+    let ga = with_grp(wn("w-grp-a", OK, "3"), "grp-a");
+    let gb = with_grp(wn("w-grp-b", OK, "5"), "grp-b");
+    let nodes_ab = node_store_from([ga, gb, wn("w-deg", NR, "10")]);
+    let snap = NodeHealthSnapshot::capture(&nodes_ab, &pods.store, &cfg);
+    let pl_a = mk_ng_placement("grp-a", TemplateName::parse("app-runtime").unwrap());
+    let ubs = |name: &str, unscoped| UnboundWarmingSlot {
+        pod_name: name.into(),
+        requested_slots: 1,
+        required_environment: None,
+        unscoped,
+    };
+    let u0 = [
+        ubs("pend-unbound", false),
+        ubs("pend-unbound", false),
+        ubs("run-1", false),
+    ];
+    snap.charge_unbound_warming_pods(&u0, None);
+    assert_eq!(
+        (av(&snap, None), av(&snap, Some(&pl_a))),
+        (Some(2), Some(1))
+    );
+    let snap2 = NodeHealthSnapshot::capture(&nodes_ab, &pods.store, &cfg);
+    snap2.charge_unbound_warming_pods(&u0, None);
+    snap2.charge_unbound_warming_pods(&[ubs("pend-grp-a", false)], Some(&pl_a));
+    assert_eq!(av(&snap2, Some(&pl_a)), Some(0));
+    assert_eq!(snap2.reserve_slot_budget(3, &cfg, None, None), (1, Some(1)));
+    assert_eq!(snap2.reserve_slot_budget(1, &cfg, None, None), (0, Some(0)));
+
+    // Replay sorts narrowest-scope unbound bookings (`{w-grp-a}`) ahead of broader ones (`{w-grp-a, w-grp-b}`).
+    let ord_ns = node_store_from([
+        with_grp(wn("w-grp-a", OK, "1"), "grp-a"),
+        with_grp(wn("w-grp-b", OK, "1"), "grp-b"),
+    ]);
+    let ord_pc = pod_cache_from([
+        wpod_state("ub-broad", cfg_id, None, "Pending"),
+        wpod_state("ub-narrow", cfg_id, None, "Pending"),
+    ]);
+    let ord = NodeHealthSnapshot::capture(&ord_ns, &ord_pc.store, &cfg);
+    ord.charge_unbound_warming_pods(&[ubs("ub-broad", false)], None);
+    ord.charge_unbound_warming_pods(&[ubs("ub-narrow", false)], Some(&pl_a));
+    assert_eq!(ord.reserve_slot_budget(1, &cfg, None, None), (0, Some(0)));
+
+    // > 50% `node-services-ready=false` fails open; unscoped unbound slots reserve 1 slot per worker.
+    let fo_nodes = || {
+        [
+            wn("fo-1", NR, "2"),
+            wn("fo-2", NR, "3"),
+            wn("fo-ok", OK, "1"),
+        ]
+    };
+    assert_eq!(av(&cap(fo_nodes(), &cfg), None), Some(6));
+    let fo = cap(fo_nodes(), &cfg);
+    fo.charge_unbound_warming_pods(&[ubs("unscoped-1", true)], None);
+    assert_eq!(av(&fo, None), Some(3));
+}
+
+#[tokio::test]
+async fn reconcile_once_rotates_configs_and_caps_creates_to_per_node_headroom() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool_a = SeededPool::new(&db.pool, 0x91).await?;
+    let pool_b = SeededPool::new(&db.pool, 0x92).await?;
+    let (store, cfg_a, cfg_b) = (pool_a.store.clone(), pool_a.config_id, pool_b.config_id);
+    pool_a.set_target_ready(2).await?;
+    let resident_slot = pool_a.warming("alpha-resident").await?.id;
+
+    let (kube, _, _) = mock_kube();
+    let node_store = node_store_from([wnode_slots("w-tight", false, true, OK, Some("2"))]);
+    let res_pod = wpod_state("alpha-resident", cfg_a, Some("w-tight"), "Pending");
+    let pod_cache = pod_cache_from([res_pod]);
+    let base_rec = |pc, mc| Reconciler {
+        node_store: node_store.clone(),
+        pod_cache: pc,
+        max_concurrent_configs: mc,
+        ..reconcile_test_reconciler(kube.clone(), store.clone(), db.pool.clone())
+    };
+    let cold_once = base_rec(cold_pod_cache(&pod_cache), 8)
+        .reconcile_once()
+        .await?;
+    assert!(cold_once.created_slots == 0 && cold_once.completed_required_operations());
+    let reconciler = base_rec(pod_cache, 1);
+    for (exp_c, exp_w, clr_p) in [(1, (2, 0), 1), (1, (1, 1), 0), (0, (1, 1), 2)] {
+        assert_eq!(reconciler.reconcile_once().await?.created_slots, exp_c);
+        let wa = store.slot_counts(cfg_a).await?.warming;
+        let wb = store.slot_counts(cfg_b).await?.warming;
+        assert_eq!((wa, wb), exp_w);
+        match clr_p {
+            1 => pool_a.clear_open_except(Some(resident_slot)).await?,
+            2 => pool_b.clear_open_except(Some(resident_slot)).await?,
+            _ => {}
+        }
+    }
+
+    // An unobserved warming pod created before `e1` is published still reserves non-`e1` headroom.
+    let e1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    pool_a.clear_open().await?;
+    pool_b.clear_open().await?;
+    pool_a.set_target_ready(1).await?;
+    let _ = pool_a.warming("alpha-pre-env").await?;
+    let e1_meta = serde_json::json!({"environment": e1});
+    fill_execution_metadata(&db.pool, pool_a.rel_id, &e1_meta).await?;
+    let mut w_e1 = wnode_slots("w-e1", false, true, OK, Some("0"));
+    let lbls = w_e1.metadata.labels.get_or_insert_default();
+    lbls.insert(
+        environment_label_key(&e1.parse()?),
+        ENVIRONMENT_USABLE_LABEL_VALUE.into(),
+    );
+    let gate = DirectSubstrate::new(db.pool.clone())
+        .with_environment_placement_gate(EnvironmentPlacementGate::On);
+    let env_rec = Reconciler {
+        node_store: node_store_from([w_e1, wnode_slots("w-plain", false, true, OK, Some("1"))]),
+        pod_cache: pod_cache_from([]),
+        substrate: Arc::new(Substrate::from_direct(gate)),
+        ..reconciler
+    };
+    assert_eq!(env_rec.reconcile_once().await?.created_slots, 0);
+    assert_eq!(store.slot_counts(cfg_b).await?.warming, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_once_isolates_failed_config_and_conflict_so_healthy_peer_refills() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let pool_a = SeededPool::new(&db.pool, 0x95).await?;
+    let pool_b = SeededPool::new(&db.pool, 0x96).await?;
+    let (store, cfg_a, cfg_b) = (pool_a.store.clone(), pool_a.config_id, pool_b.config_id);
+    pool_b.set_target_ready(2).await?;
+    let a_warming = pool_a.warming("alpha-unsched").await?;
+    pool_a.age_slot(a_warming.id, 35.0).await?;
+
+    let faults = Arc::new(MockKubeFaults {
+        conflict_delete_once: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (kube, _, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+    let node_store = node_store_from([wnode_slots("w-shared", false, true, OK, Some("2"))]);
+    let rec = Reconciler {
+        node_store: node_store.clone(),
+        pod_cache: pod_cache_from([wpod_unsched("alpha-unsched", cfg_a)]),
+        unscheduled_warming_slot_timeout: Some(Duration::from_secs(30)),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let check_warming = || async {
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+            store.slot_counts(cfg_a).await?.warming,
+            store.slot_counts(cfg_b).await?.warming,
+        ))
+    };
+
+    // 1. `409 Conflict` on `cfg_a` keeps its 1 warming slot charged without blocking `cfg_b`.
+    let c_pass = rec.reconcile_once().await?;
+    assert_eq!(
+        (c_pass.created_slots, c_pass.deferred_refill_configs),
+        (1, 0)
+    );
+    assert_eq!(check_warming().await?, (1, 1));
+    pool_b.clear_open().await?;
+
+    // 2. A panic/error in `cfg_a` skips only `cfg_a`, charges its 1 warming slot, and lets `cfg_b` refill 1.
+    faults.panic_delete_once.store(true, Ordering::SeqCst);
+    let p_pass = rec.reconcile_once().await?;
+    assert_eq!(rec.take_pass_report().failed_configs, 1);
+    assert_eq!(
+        (p_pass.created_slots, p_pass.deferred_refill_configs),
+        (1, 0)
+    );
+    assert_eq!(check_warming().await?, (1, 1));
+    pool_b.clear_open().await?;
+
+    // 3. Only when fallback `slot_counts` also fails (DB outage) does `finalize_pass_creates` block refills.
+    let (obs_a, obs_b) = (
+        seeded_pool_config(&store, cfg_a).await,
+        seeded_pool_config(&store, cfg_b).await,
+    );
+    sqlx::query(sql!("ALTER TABLE kubernetes_pool_slots DROP COLUMN state"))
+        .execute(&db.pool)
+        .await?;
+    let db_nh = NodeHealthSnapshot::capture(&node_store, &rec.pod_cache.store, &rec.pod_config);
+    let def_b = slot_lifecycle::DeferredConfigRefill {
+        counts_before_create: PoolSlotCounts::default(),
+        desired_creates: 1,
+        placement: None,
+        environment_read_warned: false,
+        override_now: None,
+    };
+    let mk_res = |rotated_order, config, result, deferred| telemetry::ConfigReconcileResult {
+        rotated_order,
+        config,
+        result,
+        deferred,
+    };
+    let mut results = [
+        mk_res(
+            0,
+            obs_a,
+            Err(WarmPoolError::WorkerPanicked("slot-counts".into())),
+            None,
+        ),
+        mk_res(1, obs_b, Ok(ReconcileSummary::default()), Some(def_b)),
+    ];
+    let deferred = rec.finalize_pass_creates(&mut results, &db_nh).await?;
+    assert!(db_nh.is_budget_incomplete() && deferred == 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_once_runs_admitted_creates_concurrently_and_aborts_on_shutdown() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool_a = SeededPool::new(&db.pool, 0x97).await?;
+    let pool_b = SeededPool::new(&db.pool, 0x98).await?;
+    let (store, cfg_a, cfg_b) = (pool_a.store.clone(), pool_a.config_id, pool_b.config_id);
+    pool_a.set_target_ready(2).await?;
+    let resident_slot = pool_a.warming("alpha-resident").await?.id;
+    let res_pod = wpod_state("alpha-resident", cfg_a, Some("w-wide"), "Pending");
+
+    let sync = Arc::new((
+        std::sync::atomic::AtomicU8::new(0),
+        tokio::sync::Barrier::new(2),
+        AtomicBool::new(false),
+        tokio::sync::Notify::new(),
+    ));
+    let m_sync = Arc::clone(&sync);
+    let svc = tower::service_fn(move |req: Request<KubeBody>| {
+        let sync = Arc::clone(&m_sync);
+        async move {
+            match (req.method().clone(), req.uri().path()) {
+                (Method::GET, "/api/v1/nodes") => {
+                    kubernetes_json_response(StatusCode::OK, &empty_node_list())
+                }
+                (Method::POST, "/api/v1/namespaces/space/pods") => {
+                    let pod: Pod = req_json(req).await?;
+                    let labels = pod.metadata.labels.as_ref();
+                    let is_a = labels.and_then(|l| l.get(SANDBOX_POOL_CONFIG_ID_KEY))
+                        == Some(&cfg_a.to_string());
+                    match (sync.0.load(Ordering::SeqCst), is_a) {
+                        (1, _) if sync.1.wait().await.is_leader() => {
+                            sync.2.store(true, Ordering::SeqCst);
+                        }
+                        (2, true) => panic!("simulated deferred refill panic"),
+                        (3, true) => {
+                            sync.3.notify_one();
+                            return std::future::pending().await;
+                        }
+                        _ => {}
+                    }
+                    kubernetes_json_response(StatusCode::CREATED, &pod)
+                }
+                (m, p) => Err(format!("unexpected K8s call: {m} {p}").into()),
+            }
+        }
+    });
+    let mux_kube = ClientBuilder::new(svc, "space").build();
+    let wide_ns = node_store_from([wnode_slots("w-wide", false, true, OK, Some("3"))]);
+    let wide_rec = Reconciler {
+        node_store: wide_ns.clone(),
+        pod_cache: pod_cache_from([res_pod.clone()]),
+        max_concurrent_configs: 2,
+        ..reconcile_test_reconciler(mux_kube.clone(), store.clone(), db.pool.clone())
+    };
+    let clear_created = || async {
+        pool_a.clear_open_except(Some(resident_slot)).await?;
+        pool_b.clear_open().await
+    };
+
+    sync.0.store(1, Ordering::SeqCst);
+    let conc = tokio::time::timeout(Duration::from_secs(5), wide_rec.reconcile_once()).await??;
+    assert!(conc.created_slots == 2 && sync.2.load(Ordering::SeqCst));
+    clear_created().await?;
+
+    sync.0.store(2, Ordering::SeqCst);
+    assert_eq!(wide_rec.reconcile_once().await?.created_slots, 1);
+    assert_eq!(wide_rec.take_pass_report().failed_configs, 1);
+    clear_created().await?;
+
+    sync.0.store(3, Ordering::SeqCst);
+    let shut_tok = CancellationToken::new();
+    let shut_rec = Reconciler {
+        create_permits: Arc::new(Semaphore::new(1)),
+        shutdown_grace: Some(Duration::from_millis(25)),
+        shutdown_token: shut_tok.clone(),
+        ..wide_rec
+    };
+    let shut_fut = shut_rec.reconcile_once();
+    tokio::pin!(shut_fut);
+    tokio::select! {
+        res = &mut shut_fut => panic!("pass finished before cfg_a POST started: {res:?}"),
+        () = sync.3.notified() => shut_tok.cancel(),
+    }
+    assert!(shut_fut.await.unwrap_err().is_shutdown());
+    assert_eq!(store.slot_counts(cfg_a).await?.warming, 1);
+    assert_eq!(store.slot_counts(cfg_b).await?.warming, 0);
+    Ok(())
+}
+
+#[test]
+fn unscheduled_warming_timeout_parses_bounds_and_distinguishes_pending_pods() {
+    let parse = |val: Option<&str>| {
+        let mut env = pplx_space_test_env::TestEnv::default();
+        if let Some(v) = val {
+            env.set(UNSCHEDULED_WARMING_TIMEOUT_ENV, v);
+        }
+        unscheduled_warming_slot_timeout_from(&EnvConfig(&env))
+    };
+    for v in [None, Some("0"), Some("bad")] {
+        assert_eq!(parse(v), None);
+    }
+    for (v, s) in [("3", 10), ("45", 45), ("9999", 600)] {
+        assert_eq!(parse(Some(v)), Some(Duration::from_secs(s)));
+    }
+    let cfg_id = Uuid::now_v7();
+    let (wt, ut) = (Duration::from_secs(600), Duration::from_secs(30));
+    let unsched = SandboxPodView::from(wpod_unsched("p-unsched", cfg_id));
+    let queued = SandboxPodView::from(wpod_state("p-queued", cfg_id, None, "Pending"));
+    let sched = SandboxPodView::from(wpod_state("p-sched", cfg_id, Some("w-1"), "Pending"));
+    let run = SandboxPodView::from(wpod_state("p-run", cfg_id, None, "Running"));
+    assert!(pod_is_scheduler_unschedulable(&unsched) && !pod_is_scheduler_unschedulable(&queued));
+    assert_eq!(effective_warming_slot_timeout(&unsched, wt, None), wt);
+    let eff_t = |p| effective_warming_slot_timeout(p, wt, Some(ut));
+    let effs = (eff_t(&unsched), eff_t(&queued), eff_t(&sched), eff_t(&run));
+    assert_eq!(effs, (ut, wt, wt, wt));
+
+    let slot_35s = pool_slot_created_at(OffsetDateTime::now_utc() - TimeDuration::seconds(35));
+    let slot_5s = pool_slot_created_at(OffsetDateTime::now_utc() - TimeDuration::seconds(5));
+    let (p5, p35) = (
+        SandboxPodView::from(wpod_unsched_aged("p-ts", cfg_id, 5, None)),
+        SandboxPodView::from(wpod_unsched_aged("p-ts", cfg_id, 35, None)),
+    );
+    let ut_out = slot_lifecycle::unscheduled_pod_timed_out;
+    assert!(ut_out(&p35, &slot_35s, ut) && !ut_out(&p5, &slot_35s, ut));
+    assert!(!ut_out(&p35, &slot_5s, ut));
+    assert!(!should_delete_unready_warming_pod(
+        &sched,
+        &slot_35s,
+        eff_t(&sched)
+    ));
+}
+
+fn wpod_unsched_aged(name: &str, cfg_id: Uuid, age_s: i64, rv: Option<&str>) -> Pod {
+    let mut pod = wpod_unsched(name, cfg_id);
+    let ts =
+        k8s_openapi::jiff::Timestamp::now() - k8s_openapi::jiff::SignedDuration::from_secs(age_s);
+    pod.metadata.creation_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(ts));
+    pod.metadata.resource_version = rv.map(Into::into);
+    pod
+}
+
+#[tokio::test]
+async fn reconcile_config_reaps_unschedulable_slots_recovers_fail_open_and_backs_off_churn()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x93).await?;
+    let (config_id, store) = (p.config_id, p.store.clone());
+    let unsched_slot = p.warming("space-sbx-stuck-unsched").await?;
+    p.age_slot(unsched_slot.id, 35.0).await?;
+    let pname = unsched_slot.pod_name.clone();
+
+    let mut pod_config = pool_pod_config();
+    pod_config.node_services_ready_affinity = true;
+    let nr_w = |n| wnode_slots(n, false, true, NR, Some("4"));
+    let node_store = node_store_from([nr_w("w-nr-1"), nr_w("w-nr-2")]);
+    let faults = Arc::new(MockKubeFaults {
+        conflict_delete_once: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (kube, deleted, created) = mock_kube_faults(Some(Arc::clone(&faults)));
+    let aged = |s| wpod_unsched_aged(&pname, config_id, s, Some("rv-unsched-7"));
+    let mut rec = Reconciler {
+        pod_cache: pod_cache_from([aged(5)]),
+        node_store,
+        pod_config,
+        unscheduled_warming_slot_timeout: Some(Duration::from_secs(30)),
+        warming_slot_timeout: Duration::from_secs(90),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let mut config = seeded_pool_config(&store, config_id).await;
+    let t0 = Instant::now();
+    let add_s = |base: Instant, s| base + Duration::from_secs(s);
+    let run_at = async |r: &Reconciler, c: &PoolConfig, at: Instant| {
+        let snap = NodeHealthSnapshot::capture(&r.node_store, &r.pod_cache.store, &r.pod_config);
+        r.reconcile_config_at(c, &snap, at).await
+    };
+
+    // A young (`5s`) `Unschedulable` pod on an old (`35s`) row sends zero DELETEs; once the pod is
+    // `35s` old, `409 Conflict` keeps the row `warming` with `completed_required_operations()`.
+    let y_sum = run_at(&rec, &config, t0).await?;
+    assert!(y_sum.completed_required_operations() && deleted.lock().unwrap().is_empty());
+    assert_eq!(
+        store.open_slots(config_id).await?[0].state,
+        PoolSlotState::Warming
+    );
+    rec.pod_cache = pod_cache_from([aged(35)]);
+    let c_snap =
+        NodeHealthSnapshot::capture(&rec.node_store, &rec.pod_cache.store, &rec.pod_config);
+    let c_sum = rec.reconcile_config_at(&config, &c_snap, t0).await?;
+    assert!(
+        !c_snap.is_budget_incomplete()
+            && c_sum.completed_required_operations()
+            && (c_sum.deleted_unready_pods, c_sum.created_slots) == (0, 0)
+    );
+    assert_eq!(
+        store.open_slots(config_id).await?[0].state,
+        PoolSlotState::Warming
+    );
+
+    // 1st reap skips refill in that exact pass, then immediately refills on the next `+5s` pass.
+    let reap1 = run_at(&rec, &config, add_s(t0, 5)).await?;
+    assert_eq!((reap1.deleted_unready_pods, reap1.created_slots), (1, 0));
+    assert_eq!(
+        deleted.lock().unwrap().as_slice(),
+        [pname.as_str(), pname.as_str()]
+    );
+    rec.pod_cache = pod_cache_from([]);
+    assert_eq!(run_at(&rec, &config, add_s(t0, 10)).await?.created_slots, 1);
+    assert!(!has_services_affinity(&created.lock().unwrap()[0]));
+
+    // Persistent `Unschedulable` churn steps cooldown through `30s -> 60s -> 90s` (capped at `90s`).
+    let mut cursor = add_s(t0, 10);
+    for cd in [30_u64, 60, 90] {
+        let open = store.open_slots(config_id).await?;
+        assert_eq!(open.len(), 1);
+        p.age_slot(open[0].id, 35.0).await?;
+        rec.pod_cache = pod_cache_from([wpod_unsched(&open[0].pod_name, config_id)]);
+        cursor = add_s(cursor, 35);
+        let reap = run_at(&rec, &config, cursor).await?;
+        assert_eq!((reap.deleted_unready_pods, reap.created_slots), (1, 0));
+        rec.pod_cache = pod_cache_from([]);
+        let pre = run_at(&rec, &config, add_s(cursor, cd - 1)).await?;
+        cursor = add_s(cursor, cd);
+        let post = run_at(&rec, &config, cursor).await?;
+        assert_eq!((pre.created_slots, post.created_slots), (0, 1));
+    }
+
+    // A pre-existing bound pod (`sk`) keeps cooldown armed (even across incomplete observations)
+    // until a newly bound pod (`nb`) shows scheduling progress.
+    let su = store.open_slots(config_id).await?[0].clone();
+    p.age_slot(su.id, 35.0).await?;
+    let sk = p.warming("space-sbx-already-bound").await?;
+    let sk_pod = wpod_state(&sk.pod_name, config_id, Some("w-nr-1"), "Pending");
+    rec.pod_cache = pod_cache_from([sk_pod.clone(), wpod_unsched(&su.pod_name, config_id)]);
+    (config.target_ready_slots, config.max_warming_slots) = (3, 3);
+    cursor = add_s(cursor, 35);
+    let mixed = run_at(&rec, &config, cursor).await?;
+    assert_eq!((mixed.deleted_unready_pods, mixed.created_slots), (1, 0));
+
+    rec.pod_cache = cold_pod_cache(&rec.pod_cache);
+    let c2 = run_at(&rec, &config, add_s(cursor, 2)).await?;
+    rec.pod_cache = pod_cache_from([sk_pod.clone()]);
+    let c5 = run_at(&rec, &config, add_s(cursor, 5)).await?;
+    let nb = p.warming("space-sbx-newly-bound").await?;
+    let nb_pod = wpod_state(&nb.pod_name, config_id, Some("w-nr-2"), "Pending");
+    rec.pod_cache = pod_cache_from([sk_pod, nb_pod]);
+    let c10 = run_at(&rec, &config, add_s(cursor, 10)).await?;
+    assert_eq!(
+        (c2.created_slots, c5.created_slots, c10.created_slots),
+        (0, 0, 1)
+    );
+
+    // Reaching `ready >= target_ready_slots` on a clean pass clears active cooldown; then an
+    // ambiguous `500` POST on an active backoff entry records `created_since_last_reap` so
+    // reaping its retained row via `404 NotFound` DELETE steps into `30s` cooldown.
+    p.clear_open().await?;
+    (config.target_ready_slots, config.max_warming_slots) = (1, 1);
+    let one_reap = slot_lifecycle::ObserveWarmingOutcome {
+        reaped_unscheduled_slots: 1,
+        ..Default::default()
+    };
+    rec.record_unscheduled_reaps(&config, &one_reap, true, add_s(cursor, 15));
+    rec.note_warming_slots_created(config_id);
+    rec.record_unscheduled_reaps(&config, &one_reap, true, add_s(cursor, 20));
+    let rslot = p.ready("space-sbx-ready-reset", "w-nr-1").await?;
+    rec.pod_cache = pod_cache_from([wpod(&rslot.pod_name, config_id, "w-nr-1", true)]);
+    let _ = run_at(&rec, &config, add_s(cursor, 25)).await?;
+    store.delete_open_slot(rslot.id).await?;
+    rec.pod_cache = pod_cache_from([]);
+    let s26 = run_at(&rec, &config, add_s(cursor, 26)).await?;
+    assert_eq!(s26.created_slots, 1);
+    p.clear_open().await?;
+
+    rec.record_unscheduled_reaps(&config, &one_reap, true, add_s(cursor, 28));
+    faults.ambiguous_post_once.store(true, Ordering::SeqCst);
+    let ambig = run_at(&rec, &config, add_s(cursor, 30)).await?;
+    assert_eq!(
+        (ambig.created_slots, ambig.failed_required_operations),
+        (0, 1)
+    );
+    let retained = store.open_slots(config_id).await?[0].clone();
+    p.age_slot(retained.id, 35.0).await?;
+    rec.pod_cache = pod_cache_from([wpod_unsched(&retained.pod_name, config_id)]);
+    faults.not_found_delete_once.store(true, Ordering::SeqCst);
+    let d404 = run_at(&rec, &config, add_s(cursor, 65)).await?;
+    assert_eq!((d404.deleted_unready_pods, d404.created_slots), (1, 0));
+    rec.pod_cache = pod_cache_from([]);
+    let (s70, s95) = (
+        run_at(&rec, &config, add_s(cursor, 70)).await?,
+        run_at(&rec, &config, add_s(cursor, 95)).await?,
+    );
+    assert_eq!((s70.created_slots, s95.created_slots), (0, 1));
+
+    let recorded_opts = faults.delete_opts.lock().unwrap();
+    assert!(!recorded_opts.is_empty());
+    for (idx, opt) in recorded_opts.iter().enumerate() {
+        let pre = &opt["preconditions"];
+        assert!(
+            pre["uid"].as_str().is_some() && pre["resourceVersion"].as_str().is_some(),
+            "missing preconditions at delete {idx}"
+        );
+    }
+    for opt in &recorded_opts[..2] {
+        assert_eq!(
+            opt["preconditions"]["resourceVersion"].as_str(),
+            Some("rv-unsched-7")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_unobserved_and_scheduled_warming_slots_wait_for_full_warming_timeout() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x94).await?;
+    let (config_id, store) = (p.config_id, p.store.clone());
+    let faults = Arc::new(MockKubeFaults::default());
+    let (kube, _, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+    let node_store = node_store_from([wnode_slots("w-ok", false, true, OK, Some("4"))]);
+    let mut rec = Reconciler {
+        node_store,
+        unscheduled_warming_slot_timeout: Some(Duration::from_secs(30)),
+        warming_slot_timeout: Duration::from_secs(90),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&store, config_id).await;
+    let snap = |r: &Reconciler| {
+        NodeHealthSnapshot::capture(&r.node_store, &r.pod_cache.store, &r.pod_config)
+    };
+
+    // 1. A Pending pod merely waiting in `kube-scheduler`'s queue (`unschedulable_message().is_none()`)
+    // keeps the full `90s` `warming_slot_timeout` and still uses preconditions when reaped at `90s`.
+    let q = p.warming("space-sbx-queued-pending").await?;
+    p.age_slot(q.id, 45.0).await?;
+    let mut q_pod = wpod_state(&q.pod_name, config_id, None, "Pending");
+    q_pod.metadata.resource_version = Some("rv-queued-3".into());
+    rec.pod_cache = pod_cache_from([q_pod]);
+    let sq = rec.reconcile_config(&config, &snap(&rec)).await?;
+    assert_eq!((sq.deleted_unready_pods, sq.created_slots), (0, 0));
+    assert_eq!(p.open_ids().await?, BTreeSet::from([q.id]));
+
+    p.age_slot(q.id, 95.0).await?;
+    let sq_exp = rec.reconcile_config(&config, &snap(&rec)).await?;
+    assert_eq!((sq_exp.deleted_unready_pods, sq_exp.created_slots), (1, 1));
+    {
+        let opts = faults.delete_opts.lock().unwrap();
+        assert_eq!(opts.len(), 1);
+        let pre = &opts[0]["preconditions"];
+        assert_eq!(
+            pre["uid"].as_str(),
+            Some(format!("uid-{}", q.pod_name).as_str())
+        );
+        assert_eq!(pre["resourceVersion"].as_str(), Some("rv-queued-3"));
+    }
+    p.clear_open().await?;
+
+    // 2. Scheduled Pending pods and reflector-lagged pods wait for `warming_slot_timeout` with 0 live GETs.
+    let s = p.warming("space-sbx-scheduled-booting").await?;
+    p.age_slot(s.id, 45.0).await?;
+    rec.pod_cache = pod_cache_from([wpod_state(&s.pod_name, config_id, Some("w-ok"), "Pending")]);
+    let ss = rec.reconcile_config(&config, &snap(&rec)).await?;
+    assert!(ss.completed_required_operations());
+    assert_eq!((ss.deleted_missing_pods, ss.deleted_unready_pods), (0, 0));
+    assert_eq!(p.open_ids().await?, BTreeSet::from([s.id]));
+
+    rec.pod_cache = pod_cache_from([]);
+    let snap_e = snap(&rec);
+    let sl = rec.reconcile_config(&config, &snap_e).await?;
+    let sl_counts = (
+        sl.deleted_missing_pods,
+        sl.deleted_unready_pods,
+        sl.created_slots,
+    );
+    assert!(sl.completed_required_operations() && sl_counts == (0, 0, 0));
+    assert!(faults.pod_gets.lock().unwrap().is_empty());
+    assert_eq!(p.open_ids().await?, BTreeSet::from([s.id]));
+
+    p.age_slot(s.id, 95.0).await?;
+    let se = rec.reconcile_config(&config, &snap_e).await?;
+    assert!(se.completed_required_operations());
+    assert_eq!((se.deleted_missing_pods, se.created_slots), (1, 1));
+    assert!(faults.pod_gets.lock().unwrap().is_empty() && !p.open_ids().await?.contains(&s.id));
     Ok(())
 }

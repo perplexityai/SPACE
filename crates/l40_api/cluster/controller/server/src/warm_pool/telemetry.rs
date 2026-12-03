@@ -38,6 +38,7 @@ impl ReconcileSummary {
             deleted_cleanup_pending_slots,
             deleted_cordoned_slots,
             deleted_unhealthy_node_slots,
+            deferred_refill_configs: _,
             reconciled_slot_counts: _,
             failed_required_operations: _,
         } = *self;
@@ -72,6 +73,7 @@ impl ReconcileSummary {
         }
         crate::metrics::warm_pool::slots_evicted_cordoned(self.deleted_cordoned_slots);
         crate::metrics::warm_pool::dead_claimed_slots_drained(self.deleted_dead_claimed_slots);
+        crate::metrics::warm_pool::deferred_refill_configs(self.deferred_refill_configs);
     }
 }
 
@@ -91,14 +93,17 @@ impl std::ops::AddAssign for ReconcileSummary {
         self.deleted_cleanup_pending_slots += rhs.deleted_cleanup_pending_slots;
         self.deleted_cordoned_slots += rhs.deleted_cordoned_slots;
         self.deleted_unhealthy_node_slots += rhs.deleted_unhealthy_node_slots;
+        self.deferred_refill_configs += rhs.deferred_refill_configs;
         self.reconciled_slot_counts = rhs.reconciled_slot_counts.or(self.reconciled_slot_counts);
         self.failed_required_operations += rhs.failed_required_operations;
     }
 }
 
 pub(super) struct ConfigReconcileResult {
+    pub(super) rotated_order: usize,
     pub(super) config: PoolConfig,
     pub(super) result: Result<ReconcileSummary, WarmPoolError>,
+    pub(super) deferred: Option<super::DeferredConfigRefill>,
 }
 
 impl ConfigReconcileResult {

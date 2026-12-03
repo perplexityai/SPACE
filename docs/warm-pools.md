@@ -47,9 +47,13 @@ space-admin-cli warm-pool create \
 
 This pins the pool to the template's current `latest` release. Use
 `--content-hash sha256:...` to pick a different release. `--refill-per-tick`
-and `--max-warming-slots` limit how fast the pool fills. SPACE does not check
-`--target-ready-slots` against cluster capacity, so budget pool sizes to fit
-your nodes.
+and `--max-warming-slots` limit how fast the pool fills, and when matching
+workers advertise `space.pplx.net/network-slots` the controller caps warming
+creates in rotated pool order to remaining worker headroom (with optional faster
+reaping of `Unschedulable` warming pods when
+`SPACE_WARM_POOL_UNSCHEDULED_WARMING_TIMEOUT_SECS` is set to a positive value). SPACE doesn't check
+`--target-ready-slots` against cluster CPU or memory capacity, so budget pool
+sizes to fit your nodes.
 
 ## Check that it works
 

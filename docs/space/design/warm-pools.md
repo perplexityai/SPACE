@@ -264,18 +264,27 @@ stops its reconcilers before another replica takes over.
 Each config passes through these stages on every tick:
 
 1. Delete open slots whose pod no longer matches the config.
-2. Observe ready slots, then observe warming slots. A warming slot is promoted
+2. Evict unclaimed slots on cordoned or unhealthy nodes, exposing the freed
+   deficit for same-tick refill subject to the refill gates.
+3. Observe ready slots, then observe warming slots. A warming slot is promoted
    to `ready` only after the controller connects to its reserved sandbox and
    it reports ready. Warming slots that exceed their timeout, 10 minutes by
-   default, are deleted.
-3. Evict unclaimed slots on cordoned nodes, so the freed deficit refills on
-   schedulable nodes in the same tick.
+   default, are deleted; when `SPACE_WARM_POOL_UNSCHEDULED_WARMING_TIMEOUT_SECS`
+   is set to a valid positive value (clamped to `10..=600`), unscheduled pods
+   marked `PodScheduled=False` (`reason=Unschedulable`) are reaped once both the
+   warming row and the observed pod reach that effective timeout, with
+   per-config exponential refill backoff.
 4. Delete open slots above the target.
 5. Refill:
-   `min(target_ready_slots - open, refill_per_tick, max_warming_slots - warming)`.
-   Creates within one tick run concurrently, and one failed create neither
-   aborts the tick nor blocks the others. When the authoritative slot count is
-   unavailable, refill stays closed.
+   `min(target_ready_slots - open, refill_per_tick, max_warming_slots - warming)`,
+   capped in rotated config order against remaining worker
+   `space.pplx.net/network-slots` headroom when base-matching workers advertise
+   a parseable `network-slots` quantity (known zero headroom grants no creates,
+   while unknown headroom when no base-matching node advertises the resource
+   doesn't cap requested creates). Observation or peer-config failures still
+   reserve surviving warming slots conservatively so healthy configs keep
+   refilling; creates within one tick run concurrently, and refill stays closed
+   when the pod cache isn't warm or the authoritative slot count can't be read.
 
 Cluster-wide stages collect:
 
@@ -381,8 +390,12 @@ readiness have no warm-latency guarantee.
 
 There is no global slot quota. Slot counts at different shapes are not
 comparable, and a quota that counted draining releases could block a new
-release from preparing. Operators approve each policy's floor and ceiling, and
-Kubernetes scheduling supplies the physical backpressure.
+release from preparing. Operators approve each policy's floor and ceiling; when
+base-matching workers advertise a parseable `space.pplx.net/network-slots`
+quantity, the controller caps per-tick creates to remaining worker headroom
+across rotated configs (granting none at known zero headroom, and leaving
+requested creates uncapped when no base-matching node advertises the resource),
+and Kubernetes scheduling supplies the physical backpressure for CPU and memory.
 
 Before enabling policies, compute the zero-demand floor in vCPU and memory per
 shape:
@@ -412,8 +425,8 @@ are draining during a rollover.
 | Claim handoff dies before bind | Stale-claim sweep deletes the slot and pod after the claim timeout. |
 | Boot fails after claim | Slot parked in `cleanup_pending`, then collected; never returned to inventory. |
 | Unclaimed pod missing, mismatched or on a cordoned node | Slot deleted, refilled later. |
-| Warming slot never becomes ready | Deleted after the warming timeout. |
-| Pool pods cannot be scheduled | Refill stays bounded; creates fall back to cold. |
+| Warming slot never becomes ready | Deleted after the warming timeout (or earlier when `SPACE_WARM_POOL_UNSCHEDULED_WARMING_TIMEOUT_SECS` is set to a valid positive value and both the warming row and its observed `Unschedulable` pod reach that effective timeout). |
+| Pool pods can't be scheduled | Refill caps to advertised worker `network-slots` headroom (zero when full, uncapped when no base-matching node advertises the resource) and backs off repeated `Unschedulable` reaps when enabled; creates fall back to cold. |
 | Autoscale step fails | The pass still reconciles the stored configs. Config writes the step made before it failed stay; the rest of the step waits for the next pass. |
 
 ## Limits

@@ -478,3 +478,33 @@ fn view_reads_whether_a_pod_requires_its_environment_label() {
     );
     assert!(!SandboxPodView::from(Pod::default()).requires_environment_label());
 }
+
+#[test]
+fn quantity_as_u64_parses_exact_whole_number_kubernetes_quantities() {
+    let q = |s: &str| quantity_as_u64(&Quantity(s.into()));
+    let valid: &[(&str, u64)] = &[
+        ("0", 0),
+        ("-0", 0),
+        ("+4", 4),
+        ("1k", 1_000),
+        ("1.5k", 1_500),
+        ("1000m", 1),
+        ("2000000u", 2),
+        ("3000000000n", 3),
+        ("2M", 2_000_000),
+        ("1e3", 1_000),
+        ("1.25E2", 125),
+        ("2000e-3", 2),
+        (".5k", 500),
+        ("1Ki", 1_024),
+        ("1.5Ki", 1_536),
+        ("15Ei", 15 * (1_u64 << 60)),
+    ];
+    for &(raw, exp) in valid {
+        assert_eq!(q(raw), Some(exp), "{raw:?}");
+    }
+    let bad = ",.,+,-,-1,-1k,500m,1.5,0.1Ki,1ki,1K,1e,19E,16Ei,18446744073709551616,bogus,4 ";
+    for raw in bad.split(',') {
+        assert_eq!(q(raw), None, "{raw:?}");
+    }
+}
