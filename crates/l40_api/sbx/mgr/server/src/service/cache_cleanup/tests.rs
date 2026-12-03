@@ -107,13 +107,7 @@ fn orphan_materialization_requires_observed_authority_without_overwriting_a_new_
             if let Some(observed) = observed {
                 assert_eq!(fence, observed);
             }
-            let retired: bool = conn
-                .query_row(
-                    "SELECT node_execution_retired FROM sandboxes WHERE id = ?1",
-                    [id.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let retired = crate::db::test_fixtures::node_execution_retired(&conn, id).unwrap();
             assert_eq!(retired, observed.is_none());
         }
     }

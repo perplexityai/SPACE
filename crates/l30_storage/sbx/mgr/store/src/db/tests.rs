@@ -10305,6 +10305,7 @@ mod pinned_artifact_capture;
 mod pool_donors;
 mod state_write_table;
 mod stopped_artifact_pin;
+mod test_fixture_reads;
 mod thin_writer_coverage;
 mod update_state_from;
 mod update_state_matrix;
