@@ -1,10 +1,11 @@
-use crate::api_surface::ApiSurface;
+use pplx_space_accounts_store::ApiSurface;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-use crate::models::{ApiKey, ConsoleSignIn, Organization, User};
+use crate::ConsoleSignIn;
+use pplx_space_accounts_store::{ApiKey, Organization, User};
 use pplx_space_accounts_store::{api_keys, organizations, users};
-use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 
 pub struct ApiKeyAuthContext {
     pub api_key: ApiKey,
@@ -17,15 +18,21 @@ pub struct ApiKeyAuthContext {
     pub actor: Option<User>,
 }
 
-/// bcrypt's work factor for stored passwords. This crate's tests use the
-/// minimum, 4: a cost-12 hash took 0.3-0.5 s on a loaded CI runner, and the
-/// tests that create users or sign in spent most of their time on it.
-/// `verify_password` reads the cost from the stored hash, so the same code
-/// paths run either way.
-const PASSWORD_HASH_COST: u32 = if cfg!(test) { 4 } else { 12 };
+/// bcrypt's work factor for stored passwords, in every build. Tests that only
+/// need a user to exist seed it with [`hash_password_for_tests`] instead.
+const PASSWORD_HASH_COST: u32 = 12;
 
 pub fn hash_password(password: &str) -> Result<String, bcrypt::BcryptError> {
     bcrypt::hash(password, PASSWORD_HASH_COST)
+}
+
+/// A bcrypt hash of `password` at the minimum work factor, 4, for seeding
+/// users in tests: a cost-12 hash takes 0.3-0.5 s on a loaded CI runner.
+/// Production code never calls it. [`verify_password`] reads the cost from
+/// the hash, so verifying one stays cheap.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hash_password_for_tests(password: &str) -> String {
+    bcrypt::hash(password, 4).expect("bcrypt hashes any password at cost 4")
 }
 
 pub fn verify_password(password: &str, hash: &str) -> Result<bool, bcrypt::BcryptError> {
@@ -52,10 +59,13 @@ fn password_verification_slots() -> usize {
 /// blocking task failed. Neither happens in normal operation.
 #[derive(Debug, thiserror::Error)]
 #[error("password verification could not run")]
-pub(crate) struct VerifierUnavailable;
+pub struct VerifierUnavailable;
 
-/// Wait for a password-verification slot; see [`PASSWORD_VERIFICATIONS`].
-pub(crate) async fn password_verification_slot()
+/// Wait for a password-verification slot. At most half the available cores,
+/// rounded up, can verify passwords concurrently. Acquire a slot before
+/// opening a database transaction, so waiting for one holds no connection or
+/// row lock.
+pub async fn password_verification_slot()
 -> Result<tokio::sync::SemaphorePermit<'static>, VerifierUnavailable> {
     PASSWORD_VERIFICATIONS
         .acquire()
@@ -66,7 +76,7 @@ pub(crate) async fn password_verification_slot()
 /// [`verify_password`] on the blocking pool, off the async workers. The slot
 /// moves into the blocking task and is released only when the verification
 /// ends, so a cancelled login cannot free it while bcrypt still runs.
-pub(crate) async fn verify_password_blocking(
+pub async fn verify_password_blocking(
     password: String,
     hash: String,
     slot: tokio::sync::SemaphorePermit<'static>,
@@ -116,24 +126,28 @@ pub enum AuthLookupError {
     MissingOrganization,
 }
 
-/// Classified as the database error it wraps; a missing organization is
-/// never contention.
-impl crate::controllers::DbErrorLike for AuthLookupError {
-    fn is_lock_contention(&self) -> bool {
+impl AuthLookupError {
+    /// Whether the database failure is lock contention, as
+    /// [`DbError::is_lock_contention`] classifies it.
+    pub fn is_lock_contention(&self) -> bool {
         match self {
-            Self::Db(error) => crate::controllers::DbErrorLike::is_lock_contention(error),
+            Self::Db(error) => error.is_lock_contention(),
             Self::MissingOrganization => false,
         }
     }
 
-    fn is_lock_not_available(&self) -> bool {
+    /// Whether the database failure is a lock that was not available.
+    pub fn is_lock_not_available(&self) -> bool {
         match self {
-            Self::Db(error) => crate::controllers::DbErrorLike::is_lock_not_available(error),
+            Self::Db(error) => error.kind() == DbErrorKind::LockNotAvailable,
             Self::MissingOrganization => false,
         }
     }
 }
 
+/// Does not apply `ExternalConsoleSettings::allows_password_session`; with an
+/// external console installed the caller must, as pplx-space-api's
+/// `AppState::session_user` does.
 pub async fn get_session_user(
     db: &Db,
     raw_token: &str,
@@ -256,3 +270,7 @@ mod api_key_use_tests;
 #[cfg(test)]
 #[path = "auth/password_verification_tests.rs"]
 mod password_verification_tests;
+
+#[cfg(test)]
+#[path = "auth/password_hash_tests.rs"]
+mod password_hash_tests;

@@ -1,5 +1,5 @@
 pub mod admin;
-pub(crate) mod authz;
+pub(crate) use pplx_space_accounts_auth::authz;
 mod debug;
 pub mod e2b;
 mod ecw_credential_epoch;
@@ -124,6 +124,27 @@ pub enum AppStateError {
     DrainV2MaxEvacuatingNodes(String),
 }
 
+/// A failed [`AppState::session_user`] lookup, for this crate's database
+/// error classification. It displays as the [`AuthLookupError`] it wraps.
+///
+/// [`AuthLookupError`]: crate::auth::AuthLookupError
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct AuthLookupFailure(#[from] pub(crate) crate::auth::AuthLookupError);
+
+/// Classified by the [`AuthLookupError`]'s own methods.
+///
+/// [`AuthLookupError`]: crate::auth::AuthLookupError
+impl crate::controllers::DbErrorLike for AuthLookupFailure {
+    fn is_lock_contention(&self) -> bool {
+        self.0.is_lock_contention()
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        self.0.is_lock_not_available()
+    }
+}
+
 impl AppState {
     /// Whether any password session can authenticate a request without the
     /// console request header: always in password mode, and in external
@@ -157,10 +178,7 @@ impl AppState {
     pub(crate) async fn session_user(
         &self,
         raw_token: &str,
-    ) -> Result<
-        Option<(crate::models::User, crate::models::Organization)>,
-        crate::auth::AuthLookupError,
-    > {
+    ) -> Result<Option<(crate::models::User, crate::models::Organization)>, AuthLookupFailure> {
         let Some((user, organization)) =
             crate::auth::get_session_user(&self.pool, raw_token).await?
         else {

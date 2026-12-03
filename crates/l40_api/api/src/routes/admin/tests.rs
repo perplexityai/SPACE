@@ -447,12 +447,12 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         "a unique violation in the gate is a real failure"
     );
 
-    // The gate classifies `session_user`'s `AuthLookupError` as it comes, so
-    // a lock wait it wraps is still the retryable 503, and a missing
+    // The gate classifies the `AuthLookupFailure` `session_user` returns as
+    // it comes, so a lock wait it wraps is still the retryable 503, and a missing
     // organization, which no retry creates, is a real failure.
-    let wrapped_lock_wait = crate::auth::AuthLookupError::Db(
+    let wrapped_lock_wait = crate::routes::AuthLookupFailure(crate::auth::AuthLookupError::Db(
         pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await),
-    );
+    ));
     let response = super::read_contention_response(&wrapped_lock_wait)
         .expect("a lock timeout in the session lookup is contention");
     assert_eq!(
@@ -467,8 +467,10 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         "the session lookup's 503 tells the caller when to come back"
     );
     assert!(
-        super::read_contention_response(&crate::auth::AuthLookupError::MissingOrganization)
-            .is_none(),
+        super::read_contention_response(&crate::routes::AuthLookupFailure(
+            crate::auth::AuthLookupError::MissingOrganization
+        ))
+        .is_none(),
         "a user without an organization is a real failure"
     );
 

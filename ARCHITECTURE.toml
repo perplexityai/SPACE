@@ -447,6 +447,7 @@ mode = "advisory"
 # crate needs no entry for a crate in `[rules.layers] storage_handles`.
 [rules.layers.store_users]
 pplx-space-accounts-store = [
+  "pplx-space-accounts-auth",
   "pplx-space-api",
   "pplx-space-credmgr",
   "pplx-space-db-migrate",
@@ -535,6 +536,7 @@ pplx-space-node-template-inventory-store = [
   "pplx-space-substrate-placement",
 ]
 pplx-space-postgres-pool = [
+  "pplx-space-accounts-auth",
   "pplx-space-api",
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",

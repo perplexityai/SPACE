@@ -415,11 +415,7 @@ async fn native_build_session_ownership(
         insert_template_owned_by(&fixture.db.pool, &TemplateName::parse(template)?, owner).await?;
     }
     let password = Uuid::now_v7().to_string();
-    let password_hash = tokio::task::spawn_blocking({
-        let password = password.clone();
-        move || crate::auth::hash_password(&password)
-    })
-    .await??;
+    let password_hash = crate::auth::hash_password_for_tests(&password);
     let user = pplx_space_accounts_store::users::create_user(
         &fixture.db.pool,
         pplx_space_accounts_store::NewUser {
@@ -956,11 +952,7 @@ async fn a_failed_system_build_frees_its_key_only_if_the_builder_did_not_take_it
 /// A session token for a new administrator of the fixture's managing org.
 async fn build_admin_token(fixture: &NativeBuildFixture) -> TestResult<String> {
     let password = Uuid::now_v7().to_string();
-    let password_hash = tokio::task::spawn_blocking({
-        let password = password.clone();
-        move || crate::auth::hash_password(&password)
-    })
-    .await??;
+    let password_hash = crate::auth::hash_password_for_tests(&password);
     let email = format!("replay-builder-{}@example.com", Uuid::now_v7());
     pplx_space_accounts_store::users::create_user(
         &fixture.db.pool,

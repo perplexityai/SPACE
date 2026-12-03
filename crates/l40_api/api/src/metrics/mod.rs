@@ -1,7 +1,9 @@
 //! The metrics the API server records.
 
 pub mod admin;
-pub mod auth;
+/// Re-exported from `pplx-space-accounts-auth` so these paths keep resolving
+/// for this crate's modules and for mains that link it.
+pub use pplx_space_accounts_auth::metrics as auth;
 pub mod egress_profile;
 pub mod environment_placement;
 pub mod internal_api;

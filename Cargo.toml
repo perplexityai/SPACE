@@ -138,6 +138,7 @@ members = [
     "crates/l40_api/native/files",
     "crates/l40_api/public/api/http",
     "crates/l40_api/public/operation/engine",
+    "crates/l40_api/accounts/auth",
     "crates/l40_api/api",
     "crates/l40_api/federated/identity/resolver",
     "crates/l40_api/substrate/core",
@@ -473,6 +474,7 @@ zeroize = "1"
 zstd = { version = "0.14.3", features = ["zstdmt"] }
 
 # internal
+pplx-space-accounts-auth = { path = "crates/l40_api/accounts/auth" }
 pplx-space-api = { path = "crates/l40_api/api" }
 pplx-space-api-route = { path = "crates/l20_domain/api/route" }
 pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
