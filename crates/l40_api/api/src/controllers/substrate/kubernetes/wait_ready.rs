@@ -177,7 +177,7 @@ impl KubernetesSubstrate {
         let mut channel_closed = self.pod_events.is_closed();
         let mut rx = self.pod_events.subscribe();
         let started_at = Instant::now();
-        let unseen_fallback_at = started_at + self.budgets.readiness_unseen_pod_fallback;
+        let mut unseen_fallback_at = started_at + self.budgets.readiness_unseen_pod_fallback;
         let mut seen_in_store = false;
         let mut verified_terminal_or_absent = false;
         let mut checked_terminal = handoff.and_then(PreIpHandoff::checked_term);
@@ -369,7 +369,9 @@ impl KubernetesSubstrate {
                     )
                     .await
                     .map_err(|(e, _)| e),
-                Ok(None) => Ok(ReadinessFallback::TimedOut),
+                Ok(None) => Ok(ReadinessFallback::TimedOut {
+                    dispatched_get: false,
+                }),
                 Err(()) => Ok(ReadinessFallback::DeferredInGrace),
             };
             if !seen_in_store && unseen_dispatched {
@@ -384,6 +386,7 @@ impl KubernetesSubstrate {
                 continue;
             }
             fallback_polled = true;
+            let mut backoff = deadline.min(Instant::now() + start_wait_poll_interval(started_at));
             match outcome {
                 ReadinessFallback::DeferredInGrace => {}
                 ReadinessFallback::Ip(resolved, rv) => {
@@ -403,6 +406,9 @@ impl KubernetesSubstrate {
                             missing_checked_alive = true;
                         }
                     }
+                    if !seen_in_store && !unseen_done {
+                        unseen_fallback_at = unseen_fallback_at.max(backoff);
+                    }
                     verified_terminal_or_absent = false;
                     terminal_retry_at = None;
                 }
@@ -410,19 +416,22 @@ impl KubernetesSubstrate {
                     verified_terminal_or_absent = true;
                     terminal_retry_at = None;
                 }
-                ReadinessFallback::TimedOut => {
+                ReadinessFallback::TimedOut { dispatched_get } => {
+                    if !dispatched_get {
+                        backoff = deadline;
+                    }
+                    if !seen_in_store && !unseen_done {
+                        unseen_fallback_at = unseen_fallback_at.max(backoff);
+                    }
                     if is_term {
-                        terminal_retry_at = Some(
-                            deadline.min(Instant::now() + start_wait_poll_interval(started_at)),
-                        );
+                        terminal_retry_at = Some(backoff);
                     }
                 }
             }
             if let Some(pod) = observed.borrow().as_ref() {
                 placed_node = assigned_pod_node_name(pod).map(str::to_owned);
             }
-            next_fallback_at =
-                Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
+            next_fallback_at = Some(backoff);
         }
 
         Ok(None)

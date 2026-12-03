@@ -14,7 +14,7 @@ pub(in crate::controllers::substrate::kubernetes) enum ReadinessFallback {
     PendingAlive,
     TerminalOrAbsent,
     DeferredInGrace,
-    TimedOut,
+    TimedOut { dispatched_get: bool },
 }
 
 #[derive(Default)]
@@ -1011,7 +1011,9 @@ impl KubernetesSubstrate {
         Ok(if obs.deferred_in_grace {
             ReadinessFallback::DeferredInGrace
         } else if obs.timed_out {
-            ReadinessFallback::TimedOut
+            ReadinessFallback::TimedOut {
+                dispatched_get: obs.dispatched_get,
+            }
         } else if let Some(ip) = resolved {
             ReadinessFallback::Ip(ip, obs.resource_version)
         } else if obs.alive_observed {
@@ -1106,6 +1108,9 @@ impl KubernetesSubstrate {
         let pod = if execution_pod_lookup_in_flight(row.state) && !observe_in_flight_readiness_only
         {
             if !stale_restore_execution_create(&row.lifecycle, row.state, row.create_age_expired) {
+                if let Some(o) = obs.as_deref_mut() {
+                    o.alive_observed = true;
+                }
                 return Ok(None);
             }
             self.get_pod_for_mode(

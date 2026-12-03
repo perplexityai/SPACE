@@ -151,13 +151,25 @@ impl KubernetesSubstrate {
         }
         let settled = self.pod_reflector_watch_healthy();
         let node = assigned_pod_node_name(pod);
+        let mut metadata_unpersisted = false;
         if (settled || state.placed_node.is_none()) && state.placed_node.as_deref() != node {
+            let mut can_persist_placement = false;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
                     if row.generation == target.generation
                         && target.pod_uid.is_none_or(|uid| {
                             row.pod_uid.as_ref().map(PodUid::as_str) == Some(uid)
-                        }) => {}
+                        }) =>
+                {
+                    can_persist_placement = true;
+                }
+                Ok(Ok(Some(row)))
+                    if row.generation == target.generation
+                        && row.pod_uid.is_none()
+                        && row.state == ActiveExecutionState::Creating =>
+                {
+                    metadata_unpersisted = true;
+                }
                 Ok(Ok(_)) => {
                     state.execution_retired = true;
                     state.verified_terminal_or_absent = true;
@@ -167,20 +179,24 @@ impl KubernetesSubstrate {
                 Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
                 Ok(Err(_)) | Err(_) => return Ok(()),
             }
-            let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
-            let fut = self.remember_pod_node_placement(sandbox_id, pod, disp);
-            match timeout_at(deadline, fut).await {
-                Ok(Ok(_)) => state.placed_node = node.map(str::to_owned),
-                Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
-                Ok(Err(_)) => {}
-                Err(_) => return Ok(()),
+            if can_persist_placement {
+                let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
+                let fut = self.remember_pod_node_placement(sandbox_id, pod, disp);
+                match timeout_at(deadline, fut).await {
+                    Ok(Ok(_)) => state.placed_node = node.map(str::to_owned),
+                    Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
+                    Ok(Err(_)) => {}
+                    Err(_) => return Ok(()),
+                }
             }
         }
         let Some(pub_ip) = pub_ip else {
             return Ok(());
         };
         let next = (pub_ip, PodIpSource::Published);
-        if !self.pod_reflector_watch_healthy() || state.candidate == Some(next) {
+        if !self.pod_reflector_watch_healthy()
+            || (state.candidate == Some(next) && !metadata_unpersisted)
+        {
             return Ok(());
         }
         let (ip_str, cid) = (pub_ip.to_string(), pod.client_id());
@@ -370,7 +386,7 @@ impl KubernetesSubstrate {
                     state.candidate = None;
                 }
                 Err((e, clean)) if clean || !is_transient_reresolve_error(&e) => return Err(e),
-                Ok(ReadinessFallback::TimedOut) | Err(_) => {
+                Ok(ReadinessFallback::TimedOut { .. }) | Err(_) => {
                     state.terminal_retry_at = unverified_term.then(retry_at);
                 }
             }

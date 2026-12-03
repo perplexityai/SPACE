@@ -582,3 +582,157 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     assert_eq!(state.candidate, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retirement()
+-> Result<(), BoxError> {
+    use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
+
+    let db = pg_test_db().await?;
+    let [(n1, u1), (n2, u2), (n3, u3), (n4, u4)] = [
+        ("space-sbx-cj1-g1", "cj1-uid"),
+        ("space-sbx-cj2-g1", "cj2-uid"),
+        ("space-sbx-cj3-g1", "cj3-uid"),
+        ("space-sbx-cj4-g1", "cj4-uid"),
+    ];
+    let [id1, id2, id3, id4] = [
+        SandboxId::new(),
+        SandboxId::new(),
+        SandboxId::new(),
+        SandboxId::new(),
+    ];
+    for (id, name) in [(id1, n1), (id2, n2), (id3, n3)] {
+        insert_test_sandbox_row(&db.pool, id, "creating").await?;
+        insert_execution_state(&db.pool, id, name, None, "creating").await?;
+    }
+    insert_test_sandbox_row(&db.pool, id4, "creating").await?;
+    insert_k8s_execution(&db.pool, id4, 1, n4, u4, None, true).await?;
+
+    let (client, log) = scripted_kube_client_async(move |req| async move {
+        for (name, uid, id) in [(n1, u1, id1), (n2, u2, id2), (n4, u4, id4)] {
+            if req.method == Method::GET && req.path == pod_path(name) {
+                return pod_reply(&sandbox_pod(name, uid, id, 1, "Running", Some("10.0.4.9")));
+            }
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let acquires = Arc::new(AtomicUsize::new(0));
+    let counted_pool = {
+        let acquires = Arc::clone(&acquires);
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .before_acquire(move |_, _| {
+                acquires.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .connect_lazy_with((*db.pool.connect_options()).clone())
+    };
+    let (mut sub, writer, tx) = build_reflector_substrate(counted_pool.clone(), client, None);
+    sub.budgets.readiness_quiet_reflector = Duration::from_millis(20);
+    sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
+    sub.budgets.readiness_pod_get = Duration::from_millis(40);
+    let sub = Arc::new(sub);
+    let ip9 = PodIp::parse("10.0.4.9").unwrap();
+    let join_tgt = |pod_name| PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: None,
+    };
+
+    // 1. Degraded-watch Creating joiner stays PendingAlive and resolves via fallback GET once materialized.
+    writer.lock().unwrap().mark_watch_error();
+    let _ = tx.send(PodEventSignal::CacheDegraded);
+    let deg_join = {
+        let sub = Arc::clone(&sub);
+        tokio::spawn(async move {
+            wait_create_ip(&sub, id1, &join_tgt(n1), Duration::from_secs(2)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(record_pod_metadata(&db.pool, id1, 1, Some(u1), None).await?);
+    assert_eq!(deg_join.await??, Some((ip9, PodIpSource::Published)));
+
+    // 2. Healthy-watch Creating joiner backs off past unseen threshold and preserves its single unseen GET.
+    writer.lock().unwrap().apply_watcher_event(&Event::Init);
+    writer.lock().unwrap().apply_watcher_event(&Event::InitDone);
+    let q0 = acquires.load(Ordering::SeqCst);
+    let healthy_join = {
+        let sub = Arc::clone(&sub);
+        tokio::spawn(async move {
+            wait_create_ip(&sub, id2, &join_tgt(n2), Duration::from_secs(2)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(85)).await;
+    let delta_creating = acquires.load(Ordering::SeqCst) - q0;
+    assert!(
+        (2..=10).contains(&delta_creating),
+        "Creating joiner must poll with backoff, got {delta_creating} DB acquires in 85ms"
+    );
+    assert!(record_pod_metadata(&db.pool, id2, 1, Some(u2), None).await?);
+    assert_eq!(healthy_join.await??, Some((ip9, PodIpSource::Published)));
+    assert_eq!(
+        requests_matching(&log, &Method::GET)
+            .iter()
+            .filter(|r| r.path == pod_path(n2))
+            .count(),
+        1
+    );
+
+    // 3. Non-dispatched pacing timeout before deadline parks at deadline instead of spinning.
+    let mut paced_sub = build_reflector_substrate(counted_pool, sub.k8s.client.clone(), None).0;
+    paced_sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(15);
+    paced_sub.readiness_fallback_gate = ReadinessFallbackGate::new(4, Duration::from_millis(250));
+    let far = Instant::now() + Duration::from_secs(5);
+    assert!(
+        paced_sub
+            .readiness_fallback_gate
+            .pace_until(far, |_| true)
+            .await
+            .is_some()
+    );
+    let q1 = acquires.load(Ordering::SeqCst);
+    let (obs_tx, _) = tokio::sync::watch::channel(None);
+    let timed_out = paced_sub
+        .reflect_until_pod_ip_assigned(
+            id4,
+            &tgt(n4, u4),
+            Instant::now() + Duration::from_millis(90),
+            &obs_tx,
+            None,
+        )
+        .await?;
+    let delta_paced = acquires.load(Ordering::SeqCst) - q1;
+    assert_eq!((timed_out, delta_paced), (None, 1));
+
+    // 4. Post-IP Creating row with pod_uid == None skips unfenced placement without retiring, backfills metadata, then records placement.
+    let t3 = tgt(n3, u3);
+    let mut post = PostIpProxyState::new(
+        &sub,
+        &t3,
+        (ip9, PodIpSource::Published),
+        &PreIpHandoff::default(),
+    );
+    apply_pod(
+        &writer,
+        &tx,
+        n3,
+        sandbox_pod(n3, u3, id3, 1, "Running", Some("10.0.4.9")),
+    );
+    sub.reresolve_post_ip_proxy_candidate(id3, &t3, far, Instant::now(), &mut post)
+        .await?;
+    assert_eq!(post.candidate, Some((ip9, PodIpSource::Published)));
+    let row_after_first = sub.store.active_execution_status(id3).await?.unwrap();
+    assert_eq!(
+        (
+            row_after_first.pod_uid.as_ref().map(PodUid::as_str),
+            row_after_first.pod_ip.as_deref(),
+            row_after_first.k8s_node_name.as_deref(),
+        ),
+        (Some(u3), Some("10.0.4.9"), None)
+    );
+    sub.reresolve_post_ip_proxy_candidate(id3, &t3, far, Instant::now(), &mut post)
+        .await?;
+    let row_after_second = sub.store.active_execution_status(id3).await?.unwrap();
+    assert_eq!(row_after_second.k8s_node_name.as_deref(), Some(WORKER_NODE));
+    Ok(())
+}
