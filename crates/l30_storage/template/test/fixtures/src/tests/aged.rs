@@ -141,9 +141,11 @@ async fn releases_registered_in_order_register_each_in_turn() -> TestResult {
             bound_execution()["environment"].as_str()
         );
     }
-    // Each row's own clock time, in the order given.
-    assert!(rows[0].created_at < rows[1].created_at);
-    assert!(rows[1].created_at < rows[2].created_at);
+    // Each row's own clock time, in the order given. One statement can stamp
+    // two rows in the same microsecond, so equal stamps are allowed; the ids
+    // above carry the registration order.
+    assert!(rows[0].created_at <= rows[1].created_at);
+    assert!(rows[1].created_at <= rows[2].created_at);
     Ok(())
 }
 

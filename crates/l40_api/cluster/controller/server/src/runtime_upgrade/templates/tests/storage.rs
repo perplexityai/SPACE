@@ -59,16 +59,29 @@ async fn an_encrypted_release_fails_its_item() -> TestResult {
             ))?),
         )
         .await?;
-    let location = fixture.publish("seed", &hash, None)?;
+    let connection_string = fixture.publish("seed", &hash, None)?;
     let location = pplx_space_template_release_store::registration::insert_storage_location(
         fixture.pool(),
         release,
         None,
-        &location,
+        &connection_string,
     )
     .await?
     .ok_or("the release exists")?
     .id;
+    // Registering the same location again, now naming the owner, returns the
+    // existing location and keeps its owner, which the sidecar below must
+    // share.
+    let again = pplx_space_template_release_store::registration::insert_storage_location(
+        fixture.pool(),
+        release,
+        Some(pplx_space_accounts::OrgId::from_uuid(org)),
+        &connection_string,
+    )
+    .await?
+    .ok_or("the release exists")?
+    .id;
+    assert_eq!(again, location);
     other_release::storage_location_encrypted_fields(
         fixture.pool(),
         location,
