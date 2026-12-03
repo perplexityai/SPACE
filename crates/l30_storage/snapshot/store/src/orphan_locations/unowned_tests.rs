@@ -241,6 +241,24 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
     let stage_rb = stage(p, restaged, &uri_b).await?.unwrap();
     assert_eq!(orphaned_uris(p).await?, vec![uri_a.as_wire()]);
 
+    let nested = SnapshotId::new();
+    let parent_u = parse_uri(format!(
+        "s3://org-custom-bucket/{sbx}/copies/{nested}?region=us-east-1"
+    ))?;
+    let child_u = parse_uri(format!(
+        "s3://org-custom-bucket/{sbx}/copies/{nested}/retry/{nested}?region=us-east-1"
+    ))?;
+    let tok_parent = stage(p, nested, &parent_u).await?.unwrap();
+    assert!(stage(p, nested, &child_u).await?.is_none());
+    assert_eq!(orphaned_uris(p).await?, vec![uri_a.as_wire()]);
+    assert!(orphan_staged_unowned_location(p, nested, tok_parent).await?);
+    assert!(delete_if_orphan(p, nested.as_uuid()).await?);
+    let tok_child = stage(p, nested, &child_u).await?.unwrap();
+    assert!(stage(p, nested, &parent_u).await?.is_none());
+    assert_eq!(orphaned_uris(p).await?, vec![uri_a.as_wire()]);
+    assert!(orphan_staged_unowned_location(p, nested, tok_child).await?);
+    assert!(delete_if_orphan(p, nested.as_uuid()).await?);
+
     let custom = SnapshotId::new();
     let cb = format!("s3://org-custom-bucket/{sbx}/{custom}");
     let c_old = parse_uri(format!("{cb}-old?region=us-east-1"))?;
@@ -356,6 +374,18 @@ async fn staging_archives_displaced_uri_scopes_expiry_to_bucket_and_blocks_inser
     assert!(has_staged_unowned_location(p, restaged).await? && unattached(p, restaged).await?);
     let fresh = disk_snap(restaged, sbx, uri_b.clone()).with_staged_location(stage_rb2);
     assert_eq!(insert_tx(p, &fresh).await?, InsertOutcome::Created);
+    assert_eq!(
+        insert_tx(p, &fresh).await?,
+        InsertOutcome::AlreadyRegistered
+    );
+    assert_eq!(
+        insert_tx(p, &disk_snap(restaged, sbx, uri_b.clone())).await?,
+        InsertOutcome::AlreadyRegistered
+    );
+    let replay_stale = insert_tx(p, &rejected).await;
+    assert!(
+        matches!(replay_stale, Err(InsertErr::LocationOrphaned { snapshot_id: s }) if s == restaged)
+    );
     Ok(())
 }
 

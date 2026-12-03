@@ -173,6 +173,25 @@ fn same_storage_route(existing_wire: &str, target: &ExactStorageUri) -> bool {
     )
 }
 
+fn prefixes_overlap(a: &str, b: &str) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn overlapping_storage_route(existing_wire: &str, target: &ExactStorageUri) -> bool {
+    let Ok(existing) = ExactStorageUri::parse(existing_wire) else {
+        return false;
+    };
+    let (old, new) = (existing.parsed(), target.parsed());
+    old.bucket == new.bucket
+        && old.region == new.region
+        && old.endpoint == new.endpoint
+        && prefixes_overlap(&old.key_prefix, &new.key_prefix)
+}
+
 pub(crate) fn same_route_sql(column: &str, wire_param: &str, p0: u8) -> String {
     let (p_pfx, p_reg, p_ep, p_ps) = (p0, p0 + 1, p0 + 2, p0 + 3);
     let q = format!(
@@ -322,6 +341,9 @@ async fn stage_unowned_in_tx(
         Some((_, _, true)) => Ok(None),
         Some((old_uri, old_org_id, false)) => {
             if !same_storage_route(&old_uri, storage_uri) {
+                if overlapping_storage_route(&old_uri, storage_uri) {
+                    return Ok(None);
+                }
                 let ins_old = sql!(
                     "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id, orphaned_at)
                      VALUES ($1, NULL, $2, $3, clock_timestamp())"

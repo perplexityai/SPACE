@@ -1387,6 +1387,14 @@ where
                     snapshot_id: snapshot.id,
                 });
             }
+            if let Some(stage) = snapshot.staged_location
+                && (location.id() != snapshot.id.as_uuid()
+                    || location.created_at().as_nanosecond() != stage.0.unix_timestamp_nanos())
+            {
+                return Err(InsertSnapshotError::LocationOrphaned {
+                    snapshot_id: snapshot.id,
+                });
+            }
             return Ok((persisted, InsertOutcome::AlreadyRegistered));
         }
     }
