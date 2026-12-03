@@ -138,6 +138,9 @@ fn insert_route_lock(locks: &mut BTreeMap<String, bool>, key: String, exclusive:
         .or_insert(exclusive);
 }
 
+/// Record shared advisory locks for strict bucket/prefix ancestors and an
+/// exclusive lock for `uri`'s normalized prefix in deterministic `BTreeMap`
+/// key order so overlapping parent/child routes serialize without deadlocking.
 fn collect_uri_locks(locks: &mut BTreeMap<String, bool>, uri: &ExactStorageUri) {
     let p = uri.parsed();
     let base = match p.endpoint.as_deref() {
