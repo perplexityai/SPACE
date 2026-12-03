@@ -6,6 +6,32 @@ use pplx_space_node_model::NodeGroupId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
+/// Domain key hashed by `hashtextextended` to serialize admin mutations that
+/// change the cluster's `(generic_count, dedicated_count)` balance.
+const GENERIC_GROUP_INVARIANT_LOCK_KEY: &str = "admin/node_groups/generic_group_invariant";
+
+/// Take the transaction-scoped advisory lock that serializes node-group scope
+/// transitions (`create_node_group`, `apply_assign_org`, `delete_node_group`)
+/// before any row lock on `node_groups` is taken.
+///
+/// Taking this advisory lock ahead of `groups::lock_node_group` keeps a strict
+/// lock order across the scope-mutating routes without taking a table-level
+/// lock on `node_groups` that would conflict with concurrent `:set-default` or
+/// `/template-policy` updates. The lock lasts until the caller's transaction
+/// ends; the caller must pass its open transaction.
+pub async fn lock_generic_group_invariant<C>(tx: &mut C) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+    ))
+    .bind(GENERIC_GROUP_INVARIANT_LOCK_KEY)
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Lock the default group's row `FOR UPDATE`, if there is one, and return
 /// its id. The lock lasts until the caller's transaction ends, so a move of
 /// the default that takes it first serializes behind any other. The caller

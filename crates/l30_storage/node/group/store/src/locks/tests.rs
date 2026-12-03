@@ -125,3 +125,31 @@ async fn the_table_lock_holds_off_writers_until_the_transaction_ends() -> TestDb
     assert!(table_lock_acquirable(pool).await?);
     Ok(())
 }
+
+/// The generic-group invariant advisory lock holds off a second caller until
+/// the transaction ends, without blocking plain reads or unrelated row locks.
+#[tokio::test(flavor = "current_thread")]
+async fn the_generic_group_invariant_lock_holds_until_the_transaction_ends() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+
+    let mut tx = pool.begin().await?;
+    lock_generic_group_invariant(&mut *tx).await?;
+
+    let mut contender = pool.begin().await?;
+    sqlx::query(sql!("SELECT set_config('lock_timeout', '50ms', TRUE)"))
+        .execute(&mut *contender)
+        .await?;
+    let contended = lock_generic_group_invariant(&mut *contender)
+        .await
+        .map_err(sqlx::Error::from);
+    contender.rollback().await?;
+    assert!(!not_lock_unavailable(contended)?);
+
+    tx.commit().await?;
+
+    let mut after = pool.begin().await?;
+    lock_generic_group_invariant(&mut *after).await?;
+    after.commit().await?;
+    Ok(())
+}
