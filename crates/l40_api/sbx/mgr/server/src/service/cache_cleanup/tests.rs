@@ -283,11 +283,7 @@ fn inventory_preserves_malformed_rows_without_blocking_healthy_progress() {
     for id in [malformed, stale] {
         insert_test_sandbox(&conn, &id.to_string(), SandboxState::Stopped);
     }
-    conn.execute(
-        "UPDATE sandboxes SET process_env_json = 'invalid' WHERE id = ?1",
-        [malformed.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::process_env_not_json(&conn, &malformed.to_string());
     let report =
         reconcile_sandbox_inventory_in(&conn, cache.path(), run.path(), ReconcileSource::Test)
             .unwrap();

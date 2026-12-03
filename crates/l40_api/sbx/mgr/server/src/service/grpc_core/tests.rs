@@ -1433,11 +1433,7 @@ async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
         );
     }
     // Due by its retry time and still not offered: recovery stopped.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        crate::db::fixture::params![id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_retry_due(&conn, sandbox_id);
     assert!(
         crate::db::scan_quarantine_recovery_candidates(&conn)
             .unwrap()

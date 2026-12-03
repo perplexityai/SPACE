@@ -742,14 +742,9 @@ async fn an_orphan_restore_runs_outside_the_inventory_pass_under_the_node_wide_b
     );
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandbox_quarantine_state
-                SET claim_expires_at = 0,
-                    next_action_after = 0
-              WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed_at_epoch(
+            &db, sandbox_id,
+        );
     }
     let second_pass_lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let lookup_count = std::sync::Arc::clone(&second_pass_lookups);
@@ -911,11 +906,7 @@ async fn the_dispatch_path_supervises_the_task_it_spawns() {
             crate::db::QuarantineRecoveryNoProgressReason::PlanIneligible,
         );
     }
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_retry_due(&conn, sandbox_id);
     let service = bound_test_service(conn);
     let cache = tempfile::tempdir().unwrap();
     // The panic this test injects fires at the probe, after the restore returns,
@@ -1000,17 +991,10 @@ async fn the_dispatch_path_supervises_the_task_it_spawns() {
 
     // Nothing recorded the outcome, so the lease is what lapses. The claim
     // already ended the run, so the next rejection starts a new one.
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandbox_quarantine_state
-                SET claim_expires_at = '1', next_action_after = NULL
-              WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
+    crate::db::test_fixtures::aged::quarantine_claim_lapsed_and_retry_due(
+        &service.db.lock().unwrap(),
+        sandbox_id,
+    );
     service
         .adopt_quarantine_recovery_episodes_with(
             cache.path(),
@@ -2188,14 +2172,8 @@ fn claim_after_lease_lapses(
     sandbox_id: SandboxId,
 ) -> crate::db::ClaimedQuarantineRecoveryCandidate {
     // Time passing: the lease and the backoff are both behind us.
-    let lapsed = conn
-        .execute(
-            "UPDATE sandbox_quarantine_state
-                SET claim_expires_at = '1', next_action_after = '1'
-              WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
+    let lapsed =
+        crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed(conn, sandbox_id);
     assert_eq!(lapsed, 1, "the episode must still be recorded");
     let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
         .unwrap()
@@ -3170,11 +3148,7 @@ fn cross_node_restore_leaves_failed_synthetic_orphan_untouched() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_quarantined_orphan(&conn, &sandbox_id);
-    conn.execute(
-        "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
-        [&sandbox_id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::failed_lifecycle(&conn, &sandbox_id);
     let before = crate::db::get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
     let meta = restore_meta_with_process_env(std::collections::BTreeMap::new());
     assert!(
@@ -3263,10 +3237,7 @@ fn startup_retires_an_armed_cleanup_whose_row_left_the_activation_state() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
-    // Create inserts the row `creating` with an armed `delete_row` episode,
-    // commits `created`, and only then retires the episode (`complete_create`).
-    // A crash between those last two writes leaves this row.
-    crate::db::insert_sandbox_with_cleanup_episode_and_route_evidence(
+    crate::db::test_fixtures::crashed::created_with_armed_create_cleanup(
         &conn,
         crate::db::InsertSandboxParams {
             guest_image: Default::default(),
@@ -3289,21 +3260,7 @@ fn startup_retires_an_armed_cleanup_whose_row_left_the_activation_state() {
             network_policy_authority: crate::db::PolicyAuthority::Cluster,
             auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
         },
-        crate::db::CleanupEpisodeSpec {
-            id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
-            completion: CleanupCompletion::DeleteRow,
-            keep_filesystem: false,
-            entered_from_state: None,
-            activation_state: SandboxState::Creating,
-            execution_generation: None,
-            activation_attempt_id: None,
-        },
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    super::super::create_support::write_create_completed(&conn, &id).unwrap();
+    );
     let db = crate::db::SharedConnection::new(conn);
 
     assert!(discover_cleanup_targets(&db, CleanupRecoveryAuthority::Startup).is_empty());
@@ -3411,11 +3368,7 @@ fn startup_cleanup_discovery_skips_rows_with_malformed_ids() {
     );
     // Discovery lists rows by `created_at`; the legacy row was created long
     // before the current one, so it is listed first regardless of the wall clock.
-    conn.execute(
-        "UPDATE sandboxes SET created_at = '1785456000' WHERE id = 'legacy-row'",
-        [],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::sandbox_created_at(&conn, "legacy-row", "1785456000");
     let db = crate::db::SharedConnection::new(conn);
 
     let [target] = discover_cleanup_targets(&db, CleanupRecoveryAuthority::Startup)
@@ -3524,15 +3477,7 @@ async fn pass_with_every_episode_due(
     cache_dir: &Path,
     resolve_plan: impl Fn(String) -> PlanLookup,
 ) {
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandbox_quarantine_state SET next_action_after = NULL",
-            [],
-        )
-        .unwrap();
+    crate::db::test_fixtures::aged::every_quarantine_retry_due(&service.db.lock().unwrap());
     service
         .adopt_quarantine_recovery_episodes_with(cache_dir, resolve_plan)
         .await;

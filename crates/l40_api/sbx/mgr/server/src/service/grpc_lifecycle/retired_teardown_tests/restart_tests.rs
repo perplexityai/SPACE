@@ -154,11 +154,9 @@ fn startup_recovery_finishes_a_suspending_row_whose_teardown_job_does_not_decode
             )
             .unwrap();
         } else {
-            conn.execute(
-                "UPDATE jobs SET payload = 'not json' WHERE kind = ?1 AND subject_id = ?2",
-                crate::db::fixture::params![crate::db::TEARDOWN_SUSPEND_JOB_KIND, id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::unreadable_teardown_suspend_payload(
+                &conn, &id,
+            );
         }
 
         let records = crate::db::recover_interrupted_startup_states(&conn)
@@ -253,14 +251,10 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     // Two active jobs, the first of them unreadable, are still two.
     let doubled_unreadable = SandboxId::new();
     insert_stranded_teardown_suspend_sandbox(&conn, doubled_unreadable, generation(GENERATION));
-    conn.execute(
-        "UPDATE jobs SET payload = 'not json' WHERE kind = ?1 AND subject_id = ?2",
-        crate::db::fixture::params![
-            crate::db::TEARDOWN_SUSPEND_JOB_KIND,
-            doubled_unreadable.to_string()
-        ],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::unreadable_teardown_suspend_payload(
+        &conn,
+        &doubled_unreadable.to_string(),
+    );
     pplx_space_common_jobs::db::insert_job(
         conn.raw(),
         pplx_space_common_jobs::db::InsertJob {
@@ -277,11 +271,10 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     .unwrap();
     let unreadable = SandboxId::new();
     insert_stranded_teardown_suspend_sandbox(&conn, unreadable, generation(GENERATION));
-    conn.execute(
-        "UPDATE jobs SET payload = 'not json' WHERE kind = ?1 AND subject_id = ?2",
-        crate::db::fixture::params![crate::db::TEARDOWN_SUSPEND_JOB_KIND, unreadable.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::unreadable_teardown_suspend_payload(
+        &conn,
+        &unreadable.to_string(),
+    );
 
     // Not the job a poll would resume: still pending, or for a generation the
     // row's runtime doesn't belong to.

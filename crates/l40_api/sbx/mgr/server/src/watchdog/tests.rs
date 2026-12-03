@@ -1473,14 +1473,11 @@ async fn successful_health_probes_leave_failed_lifecycle_unchanged() {
     let sandbox_id = SandboxId::new().to_string();
     let conn = crate::db::test_conn();
     insert_test_sandbox(&conn, &sandbox_id, crate::state::SandboxState::Failed);
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            "guest bridge health probe failed after 3 consecutive failures: timeout",
-            &sandbox_id
-        ],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::failure_reason(
+        &conn,
+        &sandbox_id,
+        "guest bridge health probe failed after 3 consecutive failures: timeout",
+    );
     let db = crate::db::SharedConnection::new(conn);
     let state = Arc::new(Mutex::new(HashMap::from([(
         sandbox_id.clone(),

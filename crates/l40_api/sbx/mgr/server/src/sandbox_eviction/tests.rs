@@ -1,5 +1,4 @@
 use crate::db::eviction_scan::{count_malformed_suspended_updated_at, count_resident_rows};
-use crate::db::fixture::params;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::*;
@@ -182,49 +181,7 @@ fn insert_sandbox(conn: &Connection, id: &str, state: &str, updated_at_secs: u64
             .unwrap()
             .into(),
     };
-    let (lifecycle, cleanup_state) =
-        crate::db::test_fixtures::state_write_fixtures::stored_columns(status);
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, cleanup_state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json
-         ) VALUES (?1, ?2, ?3, ?5, 'seed', 'u', 'fc', '0', ?4, '{}', '{}', '{}')",
-        params![
-            id,
-            id.get(..8.min(id.len())).unwrap_or(id),
-            lifecycle,
-            updated_at_secs.to_string(),
-            cleanup_state
-        ],
-    )
-    .unwrap();
-}
-
-/// `updated_at` as releases before whole epoch seconds stored it, SQLite UTC
-/// text (`db/timestamps.rs` still reads it): not digits, so the eviction scans
-/// treat the row as malformed.
-const HISTORICAL_UPDATED_AT: &str = "2026-09-30 12:00:00";
-
-fn insert_upload_job(
-    conn: &Connection,
-    job_id: &str,
-    sandbox_id: &str,
-    status: &str,
-    snapshot_id: SnapshotId,
-    created_at: &str,
-) {
-    conn.execute(
-        "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
-         VALUES (?1, 'snapshot_upload', ?2, ?3, ?4, ?5)",
-        params![
-            job_id,
-            status,
-            format!(r#"{{"snapshot_id":"{snapshot_id}","meta":{{}}}}"#),
-            sandbox_id,
-            created_at,
-        ],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::insert_sandbox_updated_at(conn, id, status, updated_at_secs);
 }
 
 fn candidate_ids(candidates: Vec<EvictionCandidate>) -> Vec<String> {
@@ -516,11 +473,11 @@ fn set_activity_clocks(
     if let Some(secs) = last_command_at {
         state.insert("last_command_at".into(), secs.into());
     }
-    conn.execute(
-        "UPDATE sandboxes SET auto_lifecycle_state_json = ?1 WHERE id = ?2",
-        params![serde_json::Value::Object(state).to_string(), id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::auto_lifecycle_activity(
+        conn,
+        id,
+        &serde_json::Value::Object(state).to_string(),
+    );
 }
 
 #[test]
@@ -616,13 +573,7 @@ fn malformed_lifecycle_state_json_falls_back_instead_of_poisoning_the_scan() {
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-corrupt", "suspended", 1_000);
     insert_pinned_artifact(&conn, "sbx-corrupt", &v7(1_000).to_string(), false);
-    // No release writes a non-JSON document; the corrupt row is seeded raw.
-    conn.execute(
-        "UPDATE sandboxes SET auto_lifecycle_state_json = 'not json' \
-         WHERE id = 'sbx-corrupt'",
-        [],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::sbx_corrupt_auto_lifecycle_state_not_json(&conn);
     insert_sandbox(&conn, "sbx-valid", "suspended", 2_000);
     insert_pinned_artifact(&conn, "sbx-valid", &v7(2_000).to_string(), false);
 
@@ -670,7 +621,7 @@ fn candidates_filter_state_idle_and_inflight_uploads() {
     insert_sandbox(&conn, "sbx-running", "started", 1_000);
     // Cold suspended with an in-flight upload — excluded.
     insert_sandbox(&conn, "sbx-uploading", "suspended", 1_000);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-up",
         "sbx-uploading",
@@ -680,7 +631,7 @@ fn candidates_filter_state_idle_and_inflight_uploads() {
     );
     // Cold suspended with only a terminal upload — candidate.
     insert_sandbox(&conn, "sbx-done", "suspended", 2_000);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-done",
         "sbx-done",
@@ -698,7 +649,7 @@ fn candidates_filter_state_idle_and_inflight_uploads() {
     // row — excluded.
     insert_sandbox(&conn, "sbx-cancelling", "suspended", 3_000);
     insert_pinned_artifact(&conn, "sbx-cancelling", &v7(3_001).to_string(), false);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-cancelling",
         "sbx-cancelling",
@@ -779,7 +730,7 @@ fn candidates_do_not_starve_on_legacy_rows_without_upload_generation() {
     insert_sandbox(&conn, "sbx-unknown-a", "suspended", 1_000);
     insert_sandbox(&conn, "sbx-unknown-b", "suspended", 1_100);
     insert_sandbox(&conn, "sbx-done", "suspended", 1_200);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-done",
         "sbx-done",
@@ -802,11 +753,7 @@ fn candidates_exclude_malformed_updated_at() {
     insert_pinned_artifact(&conn, "sbx-valid", &v7(1_000).to_string(), true);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_100);
     insert_pinned_artifact(&conn, "sbx-malformed", &v7(1_100).to_string(), true);
-    conn.execute(
-        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
-        [HISTORICAL_UPDATED_AT],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::sqlite_utc_updated_at(&conn, "sbx-malformed");
 
     let got = candidate_ids(list_candidates(&conn, 5_000, None, 10).unwrap());
 
@@ -839,14 +786,10 @@ fn legacy_reupload_candidates_are_unprovable_no_job_rows_only() {
     insert_sandbox(&conn, "sbx-legacy-b", "suspended", 1_100);
     insert_sandbox(&conn, "sbx-warm", "suspended", 9_000);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_150);
-    conn.execute(
-        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
-        [HISTORICAL_UPDATED_AT],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::sqlite_utc_updated_at(&conn, "sbx-malformed");
     insert_sandbox(&conn, "sbx-running", "started", 1_000);
     insert_sandbox(&conn, "sbx-uploading", "suspended", 1_000);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-up",
         "sbx-uploading",
@@ -855,7 +798,7 @@ fn legacy_reupload_candidates_are_unprovable_no_job_rows_only() {
         "2026-01-01 00:00:00",
     );
     insert_sandbox(&conn, "sbx-done", "suspended", 1_200);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-done",
         "sbx-done",
@@ -887,11 +830,7 @@ async fn evict_tick_below_engage_returns_before_candidate_scan() {
     let conn = open_test_db();
     insert_sandbox(&conn, "sbx-cold", "suspended", 1_000);
     insert_sandbox(&conn, "sbx-malformed", "suspended", 1_100);
-    conn.execute(
-        "UPDATE sandboxes SET updated_at = ?1 WHERE id = 'sbx-malformed'",
-        [HISTORICAL_UPDATED_AT],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::sqlite_utc_updated_at(&conn, "sbx-malformed");
     let service = SandboxManagerService::for_test(conn);
     let cfg = EvictionConfig {
         enabled: true,
@@ -1033,7 +972,7 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
     insert_sandbox(&conn, "sbx-pin", "suspended", 1_000);
     let art = "01939e3e-aaaa-7000-8000-000000000001";
     insert_pinned_artifact(&conn, "sbx-pin", art, true);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-decoy",
         "sbx-pin",
@@ -1054,11 +993,7 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
     // Pin whose artifact row is gone.
     insert_sandbox(&conn, "sbx-dangling", "suspended", 1_000);
     insert_pinned_artifact(&conn, "sbx-dangling", &v7(9_100).to_string(), false);
-    conn.execute(
-        "DELETE FROM local_artifacts WHERE sandbox_id = 'sbx-dangling'",
-        [],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_rows_of_sandbox_gone(&conn, "sbx-dangling");
     let (evidence, _) = gather_local_evidence(&conn, "sbx-dangling")
         .unwrap()
         .unwrap();
@@ -1068,7 +1003,7 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
     insert_sandbox(&conn, "sbx-legacy", "suspended", 1_000);
     let older = v7(1_000);
     let newest_failed = v7(2_000);
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-1",
         "sbx-legacy",
@@ -1076,7 +1011,7 @@ fn gather_evidence_distinguishes_pinned_and_unpinned() {
         SnapshotId::from_uuid(older),
         "2026-01-01 00:00:00",
     );
-    insert_upload_job(
+    crate::db::test_fixtures::aged::snapshot_upload_job(
         &conn,
         "j-2",
         "sbx-legacy",

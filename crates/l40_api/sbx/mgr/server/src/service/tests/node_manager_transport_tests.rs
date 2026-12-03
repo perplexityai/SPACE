@@ -144,14 +144,11 @@ fn record_encrypted_capture(
         .expect("the paused row begins its suspend");
     if !age.is_zero() {
         // The attempt was admitted `age` ago.
-        conn.execute(
-            "UPDATE sandboxes SET suspend_attempt_started_at = ?1 WHERE id = ?2",
-            crate::db::fixture::params![
-                jiff::Timestamp::now().as_second() - age.as_secs() as i64,
-                id
-            ],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::suspend_attempt_started_at(
+            conn,
+            id,
+            jiff::Timestamp::now().as_second() - age.as_secs() as i64,
+        );
     }
     result
 }

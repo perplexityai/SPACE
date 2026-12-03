@@ -195,15 +195,9 @@ fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
         }
         // A row an older release left `failed`; no current writer stores it.
         Some(SandboxState::Failed) => {
-            conn.execute(
-                "UPDATE sandboxes
-                    SET state = ?1,
-                        restore_origin = CASE WHEN ?1 = 'restoring' THEN 'local' END,
-                        restore_phase = CASE WHEN ?1 = 'restoring' THEN 'activation' END
-                  WHERE id = ?2",
-                crate::db::fixture::params![SandboxState::Failed.as_str(), id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::failed_lifecycle_clearing_restore_columns(
+                conn, id,
+            );
         }
         // The store's state writer, from the paused row.
         Some(state) => {

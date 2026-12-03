@@ -4811,11 +4811,7 @@ async fn a_preview_reports_when_each_row_entered_its_state() {
         SandboxState::Started,
     );
     let long_ago = crate::db::now_epoch_i64().unwrap() - 3600;
-    conn.execute(
-        "UPDATE sandboxes SET state_changed_at = ?1",
-        [long_ago.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::every_sandbox_state_changed_at(&conn, &long_ago.to_string());
     crate::db::set_pool_template(&conn, &pool_member, Some("seed")).unwrap();
     let service = SandboxManagerService::for_test(conn);
     let since = Some(prost_types::Timestamp {
@@ -4959,14 +4955,7 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
     let id = started_sandbox(&conn);
     let orphan = pplx_space_sandbox_model::SandboxId::new().to_string();
     let gone = pplx_space_sandbox_model::SandboxId::new().to_string();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at, state
-         ) VALUES (?1, ?2, 'disk', 'stop', NULL, '/tmp/artifact', '0', NULL, 'ready')",
-        crate::db::fixture::params![NAMED_ARTIFACT, gone],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_row_without_sandbox(&conn, &gone, NAMED_ARTIFACT);
     let owned = id.clone();
     let orphan_dir = format!("/space/cache/sandboxes/{orphan}");
     // Another spelling of the owned row's id is another directory.
@@ -5344,12 +5333,11 @@ async fn full_preview_rejects_failed_final_pages_and_unstable_or_unreadable_rows
     );
     assert_eq!(inventory.calls().len(), 2);
     let first = service.read_plan_reads().unwrap();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute("UPDATE sandboxes SET state = 'paused' WHERE id = ?1", [&id])
-        .unwrap();
+    crate::db::test_fixtures::crashed::lifecycle_moved_under_caller(
+        &service.db.lock().unwrap(),
+        &id,
+        crate::state::SandboxState::Paused,
+    );
     assert_eq!(
         service
             .finish_full_preview(
