@@ -31,10 +31,9 @@ pub fn ready_worker_node_uid(node_id: NodeId) -> String {
 ///
 /// Same signature as `pplx_space_db_test_fixtures::insert_ready_worker_node`,
 /// whose bare `managed_by = 'k8s'` row has no `node_k8s` row, a shape no
-/// writer produces. Store crates' tests still call that one: a store this
-/// crate depends on, such as the node-registration store itself or the
-/// node-status store it builds on, can't call this one without a dependency
-/// cycle.
+/// writer produces. The tests of a store this crate depends on, such as the
+/// node-registration store itself or the node-status store it builds on,
+/// still call that one: they can't call this one without a dependency cycle.
 pub async fn insert_ready_worker_node(pool: &PgPool, node_id: NodeId) -> TestDbResult<()> {
     let mut tx = pool.begin().await?;
     register_k8s_node(

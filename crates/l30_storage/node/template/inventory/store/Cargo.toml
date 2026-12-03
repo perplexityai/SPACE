@@ -29,6 +29,7 @@ pplx-space-template-model = { workspace = true }
 
 [dev-dependencies]
 pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-node-test-fixtures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid = { workspace = true, features = ["v7"] }

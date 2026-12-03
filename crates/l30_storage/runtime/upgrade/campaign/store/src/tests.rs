@@ -2,11 +2,10 @@ use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_content_digest::Digest;
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node, try_pg_test_db,
-};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db};
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sql_locator::sql;

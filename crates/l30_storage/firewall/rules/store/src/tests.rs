@@ -1,10 +1,9 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::{
-    TestDb, insert_ready_worker_node, try_pg_test_db, try_pg_test_db_with_max_connections,
-};
+use pplx_space_db_test_fixtures::{TestDb, try_pg_test_db, try_pg_test_db_with_max_connections};
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_rollout_queue::LEASE_EXPIRED;
 use pplx_space_sql_locator::sql;

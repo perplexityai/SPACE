@@ -15,6 +15,7 @@ use pplx_space_cluster_pool::{
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateId, TemplateTag, TemplateVisibility,
@@ -71,32 +72,6 @@ async fn insert_actor(pool: &PgPool) -> TestResult<User> {
         },
     )
     .await?)
-}
-
-/// Register `node_id` as a `ready` Kubernetes worker at `127.0.0.1`, as the
-/// node inventory does, with its `node_k8s` mapping.
-async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    let name = format!("node-{node_id}");
-    let uid = format!("uid-{node_id}");
-    if !pplx_space_node_registration_store::register_k8s_node(
-        &mut *pool.acquire().await?,
-        pplx_space_node_registration_store::K8sNodeRegistration {
-            node_id,
-            name: &name,
-            uid: &uid,
-            role: pplx_space_node_model::NodeRole::Worker,
-            address: Some("127.0.0.1"),
-            state: "ready",
-            manage_state: false,
-            instance_id: None,
-        },
-        |_| {},
-    )
-    .await?
-    {
-        return Err(format!("node {node_id} registers").into());
-    }
-    Ok(())
 }
 
 /// Insert a Kubernetes-managed restore-shaped create, still `restoring` and
@@ -300,7 +275,7 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
     ];
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
 
     let mut mismatches = Vec::new();
     for (stored, cells) in stored_lifecycle_matrix(["unplaced", "on_node", "leased"], EXPECTED) {
@@ -359,7 +334,7 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     insert_receipt_converged_create(&db.pool, &actor, sandbox_id, node_id).await?;
 
     let finalized = finalize_created_sandbox(
@@ -394,7 +369,7 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let restore_lease_token = OperationId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token.as_uuid()).await?;
 
     let wrong_owner_finalized = finalize_created_sandbox(
@@ -495,11 +470,11 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     insert_started_without_placement_clock(&db.pool, &actor, sandbox_id, node_id).await?;
 
     let other_node_id = NodeId::new();
-    insert_node(&db.pool, other_node_id).await?;
+    insert_ready_worker_node(&db.pool, other_node_id).await?;
     let mismatched = finalize_created_sandbox(
         &Db::from(db.pool.clone()),
         sandbox_id,
@@ -2885,7 +2860,7 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
 
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let mut substrate = RetryingPoolSubstrate::new(
@@ -2968,7 +2943,7 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
     );
     input.template_release_id = release_id;
 
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
@@ -3041,7 +3016,7 @@ async fn postgres_byok_org_bypasses_warm_pool_and_cold_creates() -> TestResult {
     // that would otherwise claim the pool slot set up below.
     input.volume_encryption = true;
 
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     // A ready claim with a successful prepare is available, so a non-BYOK
@@ -3112,7 +3087,7 @@ async fn postgres_pinned_sandbox_id_bypasses_warm_pool_and_cold_creates() -> Tes
     input.sandbox_id_pinned = true;
     assert_ne!(input.planned_sandbox_id, slot_sandbox_id);
 
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
@@ -3169,7 +3144,7 @@ impl AdmittedCreateFixture {
         let actor = insert_actor(&db.pool).await?;
         let node_id = NodeId::new();
         let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-        insert_node(&db.pool, node_id).await?;
+        insert_ready_worker_node(&db.pool, node_id).await?;
         let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
         let mut req = pooled_create_request("admitted-create", None);
         req.boot_mode = None;
@@ -3530,7 +3505,7 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
 
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
@@ -3772,7 +3747,7 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
 
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let req = pooled_create_request("pooled-sandbox-policy", Some(NetworkPolicyV1::default()));
@@ -4055,8 +4030,8 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
     let fixture = AdmissionPoolFixture::new(1).await?;
     let slot = &fixture.slots[0];
     let node_id = NodeId::new();
-    insert_node(&fixture.db.pool, node_id).await?;
-    let node_uid = format!("uid-{node_id}");
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    let node_uid = pplx_space_node_test_fixtures::ready_worker_node_uid(node_id);
     let mapped = {
         let mut conn = fixture.db.pool.acquire().await?;
         pplx_space_node_registration_store::register_k8s_node(
@@ -4251,7 +4226,7 @@ async fn pooled_create_with_label(
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
     input.client_id = Some(&adopter);
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
     let mut substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),

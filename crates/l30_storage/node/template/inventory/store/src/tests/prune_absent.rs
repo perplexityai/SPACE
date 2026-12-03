@@ -2,7 +2,8 @@
 //! rows, each with one component, and observed-status rows, each with one
 //! condition, runs the prune, and checks what is left of all four tables.
 
-use pplx_space_db_test_fixtures::{TestDbResult, insert_ready_worker_node, pg_test_db};
+use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_state_reconciliation::FACET_NETWORK_POLICY;
 use sqlx::PgPool;
 

@@ -6,6 +6,7 @@ use pplx_space_db_test_fixtures::{TestDbResult, insert_pool_slot_receipt, pg_tes
 use pplx_space_direct_store::route_identities;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeManagedBy, SubstrateKind};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxRouteIdentity,
 };
@@ -138,32 +139,6 @@ pub(crate) async fn seed_observation(
     .bind(seed.spaced_version)
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-/// Register `node_id` as a `ready` Kubernetes worker at `127.0.0.1`, as the
-/// node inventory does, with its `node_k8s` mapping.
-async fn register_worker_node(pool: &PgPool, node_id: NodeId) -> TestDbResult<()> {
-    let name = format!("node-{node_id}");
-    let uid = format!("uid-{node_id}");
-    if !pplx_space_node_registration_store::register_k8s_node(
-        &mut *pool.acquire().await?,
-        pplx_space_node_registration_store::K8sNodeRegistration {
-            node_id,
-            name: &name,
-            uid: &uid,
-            role: pplx_space_node_model::NodeRole::Worker,
-            address: Some("127.0.0.1"),
-            state: "ready",
-            manage_state: false,
-            instance_id: None,
-        },
-        |_| {},
-    )
-    .await?
-    {
-        return Err(format!("node {node_id} registers").into());
-    }
     Ok(())
 }
 
@@ -1200,7 +1175,7 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     let owner = seed_owner(&db.pool).await?;
     let other = seed_owner(&db.pool).await?;
     let node_id = NodeId::new();
-    register_worker_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
     templates::insert_if_absent(
         &db.pool,
         NewTemplate {
