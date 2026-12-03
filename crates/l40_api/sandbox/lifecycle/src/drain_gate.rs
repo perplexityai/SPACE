@@ -23,7 +23,7 @@ pub(super) struct NodeDrainGate {
     pub(super) stopped: bool,
 }
 
-/// The drain state of [`fetch_node_drain_gate`]'s read alone.
+/// The drain state of `fetch_node_drain_gate`'s read alone.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn fetch_active_node_drain_state(
     db: &Db,
@@ -260,7 +260,7 @@ pub(super) fn drain_block_conflict(action: SandboxAction, drain: NodeDrain) -> C
 }
 
 /// The refusal of a call a drain refuses: v1's 409
-/// ([`drain_block_conflict`]), and, under a v2 drain or one this build
+/// (`drain_block_conflict`), and, under a v2 drain or one this build
 /// doesn't know, a 503 with `Retry-After`, a client that gives up on a 409
 /// retries. Its text says what the call waits for: a v2 drain's node makes a
 /// sandbox that isn't `stopped` durable while it is sealed, and once it has,
@@ -326,7 +326,7 @@ pub fn drain_refusal(
 ///
 /// It refuses nothing for a sandbox whose current state is durable: a
 /// `suspended` or `restoring` row whose current snapshot is durable gets no
-/// drain state from [`fetch_node_drain_gate`], whatever its node,
+/// drain state from `fetch_node_drain_gate`, whatever its node,
 /// and its activation lands elsewhere. A stopped row gets main's answer: a
 /// v2 drain doesn't move a stopped sandbox.
 ///
@@ -337,7 +337,7 @@ pub fn drain_refusal(
 /// keeps running sandboxes running. But the node is sealed and would refuse
 /// a VM activation itself ([`NodeDrain::refuses_activations`]), so it
 /// refuses every action on a sandbox that isn't `started` except the ones
-/// that activate no VM ([`activates_no_vm`]). That covers an access path's call
+/// that activate no VM (`activates_no_vm`). That covers an access path's call
 /// as well (an exec, a `spaced` call, a port open, an update), whose runtime
 /// client wakes a sandbox it finds dormant. Under it a `started` sandbox's
 /// calls go through, and so does every suspend, stop, kill, pause,
@@ -396,7 +396,7 @@ async fn refuse_under_drain(
 /// stopped: it refuses what [`ensure_resolved_node_not_draining`] refuses, as
 /// every rollback's gate does, then the rollback itself while a node the
 /// sandbox names, active or target, has a v2 drain or an unknown engine
-/// recorded, or its drain state is one ([`refuse_stop_under_v2_drain`]), from
+/// recorded, or its drain state is one (`refuse_stop_under_v2_drain`), from
 /// one read.
 pub async fn ensure_stop_admitted_by_drain(
     db: &Db,
@@ -413,9 +413,9 @@ pub async fn ensure_stop_admitted_by_drain(
 
 /// The stop gate of a stop or kill (`:stop`, `:kill`, and the admin
 /// `:force-stop` and `:force-kill`, which all run [`SandboxAction::Stop`] or
-/// [`SandboxAction::Kill`]): [`refuse_stop_under_v2_drain`] from the drain
+/// [`SandboxAction::Kill`]): `refuse_stop_under_v2_drain` from the drain
 /// gate's read, which a v1 drain's stop never had refused. The drain state
-/// the read returns ([`fetch_node_drain_gate`]'s) is the caller's,
+/// the read returns (`fetch_node_drain_gate`'s) is the caller's,
 /// to pick its runtime client, so the stop reads the gate once.
 pub async fn ensure_stop_admitted_by_v2_drain(
     db: &Db,
