@@ -798,15 +798,12 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
     tx.rollback().await?;
 
     let mut tx = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_encrypted_fields (
-             template_name, org_id, master_key_id, wrapped_dek, network_policy_json
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
-    ))
-    .bind(&template_name)
-    .bind(org_id)
-    .bind(master_key_id)
-    .execute(tx.as_mut())
+    pplx_space_template_test_fixtures::other_release::template_encrypted_fields(
+        tx.as_mut(),
+        &template_name,
+        org_id,
+        master_key_id,
+    )
     .await?;
     let error = sqlx::query(delete_master_key)
         .bind(master_key_id)
@@ -853,16 +850,12 @@ async fn org_delete_blockers_classify_the_database_constraint() -> pplx_space_te
     .await?
     .ok_or("the release is gone")?
     .id;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_storage_location_encrypted_fields (
-             template_release_storage_location_id, org_id, master_key_id, wrapped_dek,
-             storage_connection_string
-         ) VALUES ($1, $2, $3, '\\x00', '\\x00')"
-    ))
-    .bind(location_id)
-    .bind(org_id)
-    .bind(master_key_id)
-    .execute(tx.as_mut())
+    pplx_space_template_test_fixtures::other_release::storage_location_encrypted_fields(
+        tx.as_mut(),
+        location_id,
+        org_id,
+        master_key_id,
+    )
     .await?;
     let error = sqlx::query(delete_master_key)
         .bind(master_key_id)

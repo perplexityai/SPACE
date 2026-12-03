@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::TestDbResult;
 use pplx_space_net_common::NetworkPolicyV1;
-use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
 use pplx_space_template_store::templates::NewTemplate;
+use pplx_space_template_test_fixtures::{DbTime, aged};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -58,6 +60,11 @@ pub(super) const RESOLVER_OWNER_ORG: Uuid = pplx_space_db_test_fixtures::SEED_OR
 /// A caller that owns nothing; it needs no `organizations` row.
 pub(super) const RESOLVER_OTHER_ORG: Uuid = Uuid::from_u128(0x5e50_1e00);
 
+const SECOND: Duration = Duration::from_secs(1);
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// 64 copies of `c`: a synthetic digest body.
 pub(super) fn hex(c: char) -> String {
     c.to_string().repeat(64)
@@ -108,20 +115,18 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
         pool: &PgPool,
         template: &str,
         hash: String,
-        age: &str,
+        age: Duration,
         org: Option<Uuid>,
     ) -> TestDbResult<Uuid> {
         let id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id, created_at)
-             VALUES ($1, $2, 'fc', $3, $4, NOW() - $5::INTERVAL)"
-        ))
-        .bind(id)
-        .bind(template)
-        .bind(hash)
-        .bind(org)
-        .bind(age)
-        .execute(pool)
+        aged::release_registered_with_id(
+            pool,
+            id,
+            template,
+            &hash,
+            org.map(OrgId::from_uuid),
+            DbTime::Ago(age),
+        )
         .await?;
         Ok(id)
     }
@@ -130,19 +135,9 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
         template: &str,
         release: Uuid,
         tag: &str,
-        age: &str,
+        age: Duration,
     ) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE template_release_tags
-             SET template_release_id = $1, modified_at = NOW() - $4::INTERVAL
-             WHERE template_name = $2 AND tag = $3"
-        ))
-        .bind(release)
-        .bind(template)
-        .bind(tag)
-        .bind(age)
-        .execute(pool)
-        .await?;
+        aged::tag_moved(pool, template, tag, release, DbTime::Ago(age)).await?;
         Ok(())
     }
 
@@ -167,29 +162,29 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
     .await?;
 
     let t = RESOLVER_TEMPLATE;
-    let newest_created = release(pool, t, format!("sha256:{}", hex('e')), "1 hour", None).await?;
-    let dual_prefixed = release(pool, t, format!("sha256:{}", hex('9')), "8 days", None).await?;
-    let early_bare = release(pool, t, hex('8'), "9 days", None).await?;
+    let newest_created = release(pool, t, format!("sha256:{}", hex('e')), HOUR, None).await?;
+    let dual_prefixed = release(pool, t, format!("sha256:{}", hex('9')), 8 * DAY, None).await?;
+    let early_bare = release(pool, t, hex('8'), 9 * DAY, None).await?;
     let untagged_older = release(
         pool,
         RESOLVER_UNTAGGED_TEMPLATE,
         format!("sha256:{}", hex('1')),
-        "2 days",
+        2 * DAY,
         None,
     )
     .await?;
     let world = ResolverWorld {
-        bare: release(pool, t, hex('a'), "5 days", None).await?,
-        prefixed: release(pool, t, format!("sha256:{}", hex('b')), "4 days", None).await?,
-        blake3: release(pool, t, format!("blake3:{}", hex('c')), "3 days", None).await?,
-        latest_holder: release(pool, t, format!("sha256:{}", hex('d')), "6 days", None).await?,
+        bare: release(pool, t, hex('a'), 5 * DAY, None).await?,
+        prefixed: release(pool, t, format!("sha256:{}", hex('b')), 4 * DAY, None).await?,
+        blake3: release(pool, t, format!("blake3:{}", hex('c')), 3 * DAY, None).await?,
+        latest_holder: release(pool, t, format!("sha256:{}", hex('d')), 6 * DAY, None).await?,
         dual_prefixed,
         early_bare,
         private: release(
             pool,
             RESOLVER_PRIVATE_TEMPLATE,
             format!("sha256:{}", hex('f')),
-            "1 day",
+            DAY,
             Some(RESOLVER_OWNER_ORG),
         )
         .await?,
@@ -197,7 +192,7 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
             pool,
             RESOLVER_UNTAGGED_TEMPLATE,
             format!("sha256:{}", hex('2')),
-            "1 day",
+            DAY,
             None,
         )
         .await?,
@@ -206,26 +201,26 @@ pub(super) async fn seed_resolver_world(pool: &PgPool) -> TestDbResult<ResolverW
             pool,
             RESOLVER_DELETING_TEMPLATE,
             format!("sha256:{}", hex('7')),
-            "1 day",
+            DAY,
             None,
         )
         .await?,
     };
     // The other spelling of each both-forms digest, inserted after the first.
-    release(pool, t, hex('9'), "7 days", None).await?;
-    release(pool, t, format!("sha256:{}", hex('8')), "2 days", None).await?;
+    release(pool, t, hex('9'), 7 * DAY, None).await?;
+    release(pool, t, format!("sha256:{}", hex('8')), 2 * DAY, None).await?;
     release(
         pool,
         RESOLVER_UNTAGGED_TEMPLATE,
         format!("sha256:{}", hex('3')),
-        "3 days",
+        3 * DAY,
         None,
     )
     .await?;
     crate::test_support::insert_tag(pool, t, world.bare, "legacy").await?;
-    retag(pool, t, world.bare, "legacy", "30 seconds").await?;
+    retag(pool, t, world.bare, "legacy", 30 * SECOND).await?;
     crate::test_support::insert_tag(pool, t, newest_created, "latest").await?;
-    retag(pool, t, world.latest_holder, "latest", "1 minute").await?;
+    retag(pool, t, world.latest_holder, "latest", MINUTE).await?;
     crate::test_support::insert_tag(pool, RESOLVER_PRIVATE_TEMPLATE, world.private, "latest")
         .await?;
     crate::test_support::insert_tag(pool, RESOLVER_DELETING_TEMPLATE, world.deleting, "latest")

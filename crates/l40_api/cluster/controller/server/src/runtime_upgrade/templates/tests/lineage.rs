@@ -2,6 +2,7 @@
 //! and a base that can't move or goes away.
 
 use super::*;
+use pplx_space_template_test_fixtures::aged;
 
 /// A derived template's twin is made after its base's, even when the derived
 /// release is leased first: its item makes the base's twin, and the base's own
@@ -240,10 +241,7 @@ async fn a_base_that_cant_move_fails_its_derived_item() -> TestResult {
     // the target can't run.
     let (base, made) = fixture.release("base", 1, None).await?;
     assert_eq!(made, base_hash);
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(base)
-        .execute(fixture.pool())
-        .await?;
+    aged::release_without_execution_metadata(fixture.pool(), base).await?;
     let prefix = format!("space/templates/base/{base_hash}");
     fixture.objects.put(
         BUCKET,
@@ -342,10 +340,7 @@ async fn a_derived_build_the_target_cant_run_leaves_its_base_alone() -> TestResu
     let (child, child_hash) = fixture
         .release("child", 2, Some(("base", &base_hash)))
         .await?;
-    sqlx::query("UPDATE template_releases SET execution_metadata = NULL WHERE id = $1")
-        .bind(child)
-        .execute(fixture.pool())
-        .await?;
+    aged::release_without_execution_metadata(fixture.pool(), child).await?;
     let prefix = format!("space/templates/child/{child_hash}");
     let document = TemplateMetadata {
         id: "child".to_owned(),

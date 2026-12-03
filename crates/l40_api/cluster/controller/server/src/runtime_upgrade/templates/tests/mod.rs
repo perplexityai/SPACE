@@ -15,6 +15,7 @@ use pplx_space_runtime_upgrade_campaign_store::{
 };
 use pplx_space_template_manifest::TemplateMetadata;
 use pplx_space_template_release_store::test_support::MemoryReleaseObjects;
+use pplx_space_template_test_fixtures::aged;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -195,7 +196,7 @@ impl Fixture {
         self.release_at(name, release_hash(byte), base).await
     }
 
-    /// [`Self::release`] of each of `builds`, in one statement per table,
+    /// [`Self::release`] of each of `builds`, the releases in one statement,
     /// with ids ascending in `builds`' order.
     async fn releases(&self, builds: &[Build<'_>]) -> TestResult<Vec<(Uuid, String)>> {
         let ids: Vec<Uuid> = builds.iter().map(|_| Uuid::now_v7()).collect();
@@ -205,30 +206,18 @@ impl Fixture {
             .map(|(_, byte, _)| release_hash(*byte))
             .collect();
         let execution = requirements(&self.catalog, self.e0);
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, execution_metadata, created_at)
-             SELECT id, template_name, 'fc', hash, $4, clock_timestamp()
-             FROM unnest($1::uuid[], $2::text[], $3::text[]) AS build (id, template_name, hash)",
+        aged::releases_registered_in_order(
+            self.pool(),
+            &ids,
+            &names,
+            &hashes,
+            &serde_json::to_value(&execution)?,
         )
-        .bind(&ids)
-        .bind(&names)
-        .bind(&hashes)
-        .bind(serde_json::to_value(&execution)?)
-        .execute(self.pool())
         .await?;
-        let mut locations = Vec::new();
-        for ((name, _, base), hash) in builds.iter().zip(&hashes) {
-            locations.push(self.publish(name, hash, *base)?);
+        for ((id, (name, _, base)), hash) in ids.iter().zip(builds).zip(&hashes) {
+            let location = self.publish(name, hash, *base)?;
+            self.storage_location(*id, &location).await?;
         }
-        sqlx::query(
-            "INSERT INTO template_release_storage_locations
-                 (template_release_id, storage_connection_string)
-             SELECT * FROM unnest($1::uuid[], $2::text[])",
-        )
-        .bind(&ids)
-        .bind(&locations)
-        .execute(self.pool())
-        .await?;
         Ok(ids.into_iter().zip(hashes).collect())
     }
 
@@ -241,19 +230,40 @@ impl Fixture {
     ) -> TestResult<(Uuid, String)> {
         let execution = requirements(&self.catalog, self.e0);
         let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, execution_metadata, created_at)
-             VALUES ($1, $2, 'fc', $3, $4, clock_timestamp())",
+        aged::release_registered_in_order(
+            self.pool(),
+            id,
+            name,
+            &hash,
+            &serde_json::to_value(&execution)?,
         )
-        .bind(id)
-        .bind(name)
-        .bind(&hash)
-        .bind(serde_json::to_value(&execution)?)
-        .execute(self.pool())
         .await?;
         let location = self.publish(name, &hash, base)?;
         self.storage_location(id, &location).await?;
         Ok((id, hash))
+    }
+
+    /// Register a release of `name` at `hash` as a build's registration
+    /// does (`registration::insert_release`), recording `execution` as its
+    /// execution metadata, and return its id. It has no storage location or
+    /// documents yet. Its id is the column default's, so unlike
+    /// [`Self::release`]'s it doesn't order the release among others made in
+    /// the same millisecond.
+    async fn register(
+        &self,
+        name: &str,
+        hash: &str,
+        execution: Option<&serde_json::Value>,
+    ) -> TestResult<Uuid> {
+        let mut tx = self.pool().begin().await?;
+        let release = pplx_space_template_release_store::registration::insert_release(
+            &mut *tx, name, "fc", hash, None, execution,
+        )
+        .await?
+        .ok_or("the template exists and has no release at the hash")?
+        .id;
+        tx.commit().await?;
+        Ok(release)
     }
 
     /// Record `location` as a storage location of `release`, owned as the

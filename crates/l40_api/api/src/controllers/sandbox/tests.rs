@@ -1114,11 +1114,9 @@ mod template_release_resolution_postgres_tests {
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
         .await?;
-        sqlx::query(
-            "UPDATE template_releases SET created_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+        pplx_space_template_test_fixtures::aged::release_registered_an_hour_ago(
+            &db.pool, release_id,
         )
-        .bind(release_id)
-        .execute(&db.pool)
         .await?;
 
         let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
