@@ -652,20 +652,30 @@ impl KubernetesSubstrate {
                 return false;
             };
             let nr = matches!(mode, ReadinessLookupMode::CachedPrecheck { .. })
-                && expected_uid.is_some()
-                && self.pod_reflector_watch_healthy();
+                && expected_uid.is_some();
             settled = mode
                 .held_permit()
                 .is_none()
-                .then(|| self.lookup_sandbox_pod(pod_name))
+                .then(|| {
+                    self.lookup_cached_pod(pod_name, None, CacheTrustPolicy::SettledOnly)
+                        .or_else(|| {
+                            nr.then(|| {
+                                self.lookup_cached_pod(
+                                    pod_name,
+                                    expected_uid,
+                                    CacheTrustPolicy::SettledOrHealthyWatch,
+                                )
+                            })
+                            .flatten()
+                        })
+                })
                 .flatten()
-                .filter(|p| target.is_some_and(|t| t.names(p)))
-                .filter(|p| pod_status_is_settled(p) || (nr && p.uid() == expected_uid));
+                .filter(|p| target.is_some_and(|t| t.names(p)));
             settled.is_some()
         };
+        let (mut rx, mut closed) = (self.pod_events.subscribe(), self.pod_events.is_closed());
         let _owned_permit;
         if mode.held_permit().is_none() {
-            let (mut rx, mut closed) = (self.pod_events.subscribe(), self.pod_events.is_closed());
             if check_unheld() {
                 return Ok(PodGet::Observed(settled));
             }
@@ -681,48 +691,56 @@ impl KubernetesSubstrate {
             }
         }
         let Some(now) = self
-            .readiness_fallback_gate
-            .pace_until(deadline, |now| {
-                if check_unheld() {
-                    return false;
-                }
-                if let Some(target) = target
-                    && let Some(o) = obs.as_deref_mut().filter(|o| !o.dispatched_get)
-                {
-                    let cached = self
-                        .lookup_sandbox_pod(pod_name)
-                        .filter(|p| target.names(p));
-                    let (bypass, for_term) = match mode {
-                        ReadinessLookupMode::ImmediateGetFallback {
-                            bypass_settled_cache,
-                            for_terminal_or_absent,
-                            ..
-                        } => (Some(bypass_settled_cache), for_terminal_or_absent),
-                        _ => (None, false),
-                    };
-                    let is_term = for_term
-                        || kind == ResolutionGetKind::FreshConfirmation
-                        || cached.as_deref().and_then(terminal_pod_phase).is_some();
-                    let closed = self.pod_events.is_closed();
-                    let deg_at = self.pod_reflector_degrade_at(now, closed, &mut o.fallback_since);
-                    if let Some(bypass_settled) = bypass
-                        && !is_term
-                        && (deg_at.is_some_and(|due| now < due)
-                            || cached.as_deref().is_some_and(|p| {
-                                if bypass_settled {
-                                    deg_at.is_none()
-                                } else {
-                                    cached_settles_pre_ip(p, deg_at.is_none())
-                                }
-                            }))
-                    {
-                        o.deferred_in_grace = true;
-                        return false;
+            .pace_readiness_fallback_until(
+                pod_name,
+                deadline,
+                &mut rx,
+                &mut closed,
+                |now, is_closed, on_commit| {
+                    if check_unheld() {
+                        return true;
                     }
-                    o.dispatched_healthy_unseen = !is_term && deg_at.is_none() && cached.is_none();
-                }
-                true
-            })
+                    if let Some(target) = target
+                        && let Some(o) = obs.as_deref_mut().filter(|o| !o.dispatched_get)
+                    {
+                        let cached = self
+                            .lookup_sandbox_pod(pod_name)
+                            .filter(|p| target.names(p));
+                        let (bypass, for_term) = match mode {
+                            ReadinessLookupMode::ImmediateGetFallback {
+                                bypass_settled_cache,
+                                for_terminal_or_absent,
+                                ..
+                            } => (Some(bypass_settled_cache), for_terminal_or_absent),
+                            _ => (None, false),
+                        };
+                        let is_term = for_term
+                            || kind == ResolutionGetKind::FreshConfirmation
+                            || cached.as_deref().and_then(terminal_pod_phase).is_some();
+                        let deg_at =
+                            self.pod_reflector_degrade_at(now, is_closed, &mut o.fallback_since);
+                        if let Some(bypass_settled) = bypass
+                            && !is_term
+                            && (deg_at.is_some_and(|due| now < due)
+                                || cached.as_deref().is_some_and(|p| {
+                                    if bypass_settled {
+                                        deg_at.is_none()
+                                    } else {
+                                        cached_settles_pre_ip(p, deg_at.is_none())
+                                    }
+                                }))
+                        {
+                            o.deferred_in_grace = true;
+                            return true;
+                        }
+                        if on_commit {
+                            o.dispatched_healthy_unseen =
+                                !is_term && deg_at.is_none() && cached.is_none();
+                        }
+                    }
+                    false
+                },
+            )
             .await
         else {
             return Ok(settled.map_or(PodGet::TimedOut, |p| PodGet::Observed(Some(p))));

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use pplx_space_db_test_fixtures::pg_test_db;
@@ -42,7 +43,7 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
         let (gate, active, peak, starts) = (gate.clone(), &active, &peak, &starts);
         async move {
             let _permit = gate.acquire_until(dl).await.unwrap();
-            let now = gate.pace_until(dl, |_| true).await.unwrap();
+            let now = gate.pace_until(dl).await.unwrap().commit();
             starts.lock().unwrap().push(now - t0);
             peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -63,8 +64,8 @@ async fn fallback_gate_caps_in_flight_concurrency_spaces_admissions_and_times_ou
         Instant::now() + Duration::from_secs(1),
     );
     let _held = one.acquire_until(sec).await.unwrap();
-    let p1 = one.pace_until(sec, |_| true).await.unwrap();
-    let p2 = one.pace_until(sec, |_| true).await.unwrap();
+    let p1 = one.pace_until(sec).await.unwrap().commit();
+    let p2 = one.pace_until(sec).await.unwrap().commit();
     assert!(p2 - p1 >= Duration::from_millis(100));
     let short = Instant::now() + Duration::from_millis(40);
     assert!(one.acquire_until(short).await.is_none());
@@ -159,8 +160,8 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
             } else if mode == 6 {
                 must!(gate.wait_pacing(true), "waiter did not enter pacing");
                 apply_pod(&writer, &tx, name, ready);
-                drop(pace_hold.take());
                 must!(gate.wait_pacing(false), "waiter did not leave pacing");
+                must!(until gate.available_permits() > 0, "permit was not released");
                 return;
             } else if gated {
                 must!(gate.wait_queued(true), "waiter did not enter admission");
@@ -212,6 +213,7 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
     } else {
         driver.await?;
     }
+    drop(pace_hold.take());
     let res = res?;
     let expected = Some((PodIp::parse("10.0.4.9")?, PodIpSource::Published));
     assert_eq!(
@@ -251,9 +253,16 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
         node_w.sim.insert_new(mk_rec(true)).await?;
     }
 
-    let probe_notify = Arc::new(Notify::new());
+    let ready = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
+    let ready_obs = ready.clone();
+    let first_probe = Arc::new(AtomicBool::new(false));
+    let shared_dl: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
     let shared_writer: Arc<OnceLock<Arc<Mutex<SandboxPodWriter>>>> = Arc::new(OnceLock::new());
-    let (obs_p, obs_w) = (Arc::clone(&probe_notify), Arc::clone(&shared_writer));
+    let (obs_fp, obs_dl, obs_w) = (
+        Arc::clone(&first_probe),
+        Arc::clone(&shared_dl),
+        Arc::clone(&shared_writer),
+    );
     let obs: CallObserver = Arc::new(move || {
         if mode == 2
             && let Some(w) = obs_w.get()
@@ -261,8 +270,25 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
             let mut guard = w.lock().unwrap();
             guard.apply_watcher_event(&Event::Init);
             guard.apply_watcher_event(&Event::InitDone);
+        } else if mode == 0
+            && !obs_fp.swap(true, Ordering::SeqCst)
+            && let (Some(w), Some(&dl)) = (obs_w.get(), obs_dl.get())
+        {
+            let w = Arc::clone(w);
+            let ready = ready_obs.clone();
+            return Box::pin(async move {
+                if let Some(d) =
+                    dl.checked_duration_since(Instant::now() + Duration::from_millis(180))
+                {
+                    tokio::time::pause();
+                    tokio::time::advance(d).await;
+                    tokio::time::resume();
+                }
+                w.lock()
+                    .unwrap()
+                    .apply_watcher_event(&Event::Apply(ready.into()));
+            });
         }
-        obs_p.notify_one();
         Box::pin(async {})
     });
     let state_msg = StateResponse {
@@ -286,7 +312,6 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
         proxy_w.sim.insert_new(mk_rec(false)).await?;
     }
 
-    let ready = sandbox_pod(name, uid, id, 1, "Running", Some("127.0.0.1"));
     let ready_get = ready.clone();
     let get_w = Arc::clone(&shared_writer);
     let (client, log) = scripted_kube_client(move |req| {
@@ -311,28 +336,26 @@ async fn post_ip_proxy_reresolve_prefers_reflector_and_tolerates_transient_apise
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(30);
 
     if mode == 1 {
-        apply_pod(&writer, &tx, name, ready.clone());
+        apply_pod(&writer, &tx, name, ready);
         writer.lock().unwrap().mark_watch_error();
         tokio::time::sleep(Duration::from_millis(30)).await;
     } else if mode == 0 {
         let pending = sandbox_pod(name, uid, id, 1, "Pending", None);
         apply_pod(&writer, &tx, name, pending);
     }
-    let tx_work = tx.clone();
-    let driver = tokio::spawn(async move {
-        if mode == 0 {
-            probe_notify.notified().await;
-            apply_pod(&writer, &tx_work, name, ready);
-        }
-    });
 
     let mid = SandboxApiMetricIdentity::native("create");
-    let dl = Instant::now() + Duration::from_secs(4);
+    let dl = Instant::now()
+        + if mode == 0 {
+            Duration::from_millis(550)
+        } else {
+            Duration::from_secs(4)
+        };
+    let _ = shared_dl.set(dl);
     let fut = sub.wait_for_pod_proxy_reachable(mid, id, tgt(name, uid), "create", dl);
     assert!(std::mem::size_of_val(&fut) <= 64);
     let (ip, binding) = fut.await?;
     drop(tx);
-    driver.await?;
     assert_eq!(
         (ip, &*binding.execution_object_id),
         (PodIp::parse("127.0.0.1")?, uid)
@@ -433,6 +456,21 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
         let mut pfut =
             Box::pin(sub.resolve_cached_pod_ip_for_readiness(id, &target, far, Some(&handoff)));
         tokio::select! { r = &mut pfut => panic!("early: {r:?}"), () = gate.wait_queued(true) => {} }
+        {
+            let mut g = writer.lock().unwrap();
+            g.apply_watcher_event(&Event::Apply(
+                pod_with_rv(Some("10.0.4.1"), "150", false).into(),
+            ));
+            g.mark_watch_error();
+        }
+        let _ = tx.send(PodEventSignal::Pod(name.into()));
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut pfut)
+                .await
+                .is_err(),
+            "queued precheck must not cancel on an unhealthy reflector"
+        );
         apply!(Some("10.0.4.3"), "200", false);
         let got = tokio::time::timeout(Duration::from_millis(200), &mut pfut).await??;
         assert_eq!((got, gets()), (Some((ip3, PodIpSource::Published)), 0));
@@ -575,9 +613,70 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     apply!(Some("10.0.4.3"), "22", false);
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
+
+    // Terminal pod A resolved as live pod B via GET keeps A's key, while terminal B triggers confirmation;
+    // pacing cancellation releases the GET permit before post-IP reflector Postgres persistence.
+    let term_pod = |rv: &str| {
+        let mut p = sandbox_pod(name, uid, id, 1, "Failed", Some("10.0.4.2"));
+        p.metadata.resource_version = Some(rv.to_string());
+        p
+    };
+    mode.store(2, Ordering::SeqCst);
+    apply_pod(&writer, &tx, name, term_pod("30"));
+    let g_before = gets();
+    step!(far, Instant::now(), state);
+    assert_eq!(
+        (state.candidate, gets()),
+        (Some((ip2, PodIpSource::Published)), g_before + 1)
+    );
+    step!(far, Instant::now(), state);
+    assert_eq!(gets(), g_before + 1);
+    mode.store(5, Ordering::SeqCst);
+    apply_pod(&writer, &tx, name, term_pod("31"));
+    let term_b = sub
+        .reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut state)
+        .await;
+    assert!(matches!(term_b, Err(SubstrateError::Unavailable { .. })) && gets() > g_before + 1);
+
+    apply!(None, "215", false);
+    let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
+    writer.lock().unwrap().mark_watch_error();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        use sqlx::Connection as _;
+        let pace_guard = gate.hold_pacing().await;
+        let mut rfut =
+            sub.reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut state);
+        tokio::select! { r = &mut rfut => panic!("early: {r:?}"), () = gate.wait_pacing(true) => {} }
+        assert_eq!(gate.available_permits(), 3);
+        let mut c = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
+        let mut ltx = c.begin().await?;
+        let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(lock_q).execute(&mut *ltx).await?;
+        apply!(Some("10.0.4.3"), "220", false);
+        let wait_q = sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+        );
+        let blocked = async {
+            while !sqlx::query_scalar::<_, bool>(wait_q)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! { r = &mut rfut => panic!("early: {r:?}"), () = blocked => {} }
+        assert_eq!(gate.available_permits(), 4);
+        ltx.rollback().await?;
+        rfut.await?;
+        drop(pace_guard);
+    }
+    assert_eq!(state.candidate, Some((ip3, PodIpSource::Published)));
+
     use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
     assert!(finish_active(&db.pool, id, "forgotten").await?);
-    apply!(Some("10.0.4.4"), "23", false);
+    apply!(Some("10.0.4.4"), "230", false);
     step!(far, Instant::now(), state);
     assert_eq!(state.candidate, None);
     Ok(())
@@ -617,12 +716,23 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
         kube_status(StatusCode::BAD_REQUEST, "BadRequest")
     });
     let acquires = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicUsize::new(0));
+    let rel_notify = Arc::new(Notify::new());
     let counted_pool = {
-        let acquires = Arc::clone(&acquires);
+        let (acquires, released, rel_notify) = (
+            Arc::clone(&acquires),
+            Arc::clone(&released),
+            Arc::clone(&rel_notify),
+        );
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .before_acquire(move |_, _| {
                 acquires.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .after_release(move |_, _| {
+                released.fetch_add(1, Ordering::SeqCst);
+                rel_notify.notify_waiters();
                 Box::pin(async { Ok(true) })
             })
             .connect_lazy_with((*db.pool.connect_options()).clone())
@@ -655,20 +765,56 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     // 2. Healthy-watch Creating joiner backs off past unseen threshold and preserves its single unseen GET.
     writer.lock().unwrap().apply_watcher_event(&Event::Init);
     writer.lock().unwrap().apply_watcher_event(&Event::InitDone);
-    let q0 = acquires.load(Ordering::SeqCst);
+    let wait_released = |want: usize| {
+        let (released, rel_notify) = (Arc::clone(&released), Arc::clone(&rel_notify));
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = rel_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if released.load(Ordering::SeqCst) >= want {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("Creating joiner did not complete expected execution-row query");
+        }
+    };
+    let jump = |d: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(d).await;
+        tokio::time::resume();
+    };
+    let mut hsub = build_reflector_substrate(counted_pool.clone(), sub.k8s.client.clone(), None).0;
+    hsub.budgets.readiness_unseen_pod_fallback = Duration::from_secs(2);
+    hsub.budgets.readiness_pod_get = Duration::from_millis(200);
+    let hsub = Arc::new(hsub);
+    let (q0, r0) = (
+        acquires.load(Ordering::SeqCst),
+        released.load(Ordering::SeqCst),
+    );
     let healthy_join = {
-        let sub = Arc::clone(&sub);
+        let hsub = Arc::clone(&hsub);
         tokio::spawn(async move {
-            wait_create_ip(&sub, id2, &join_tgt(n2), Duration::from_secs(2)).await
+            wait_create_ip(&hsub, id2, &join_tgt(n2), Duration::from_secs(30)).await
         })
     };
-    tokio::time::sleep(Duration::from_millis(85)).await;
-    let delta_creating = acquires.load(Ordering::SeqCst) - q0;
-    assert!(
-        (2..=10).contains(&delta_creating),
-        "Creating joiner must poll with backoff, got {delta_creating} DB acquires in 85ms"
-    );
+    wait_released(r0 + 1).await;
+    jump(Duration::from_millis(1500)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(acquires.load(Ordering::SeqCst) - q0, 1);
+    jump(Duration::from_millis(600)).await;
+    wait_released(r0 + 2).await;
+    jump(Duration::from_millis(180)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(acquires.load(Ordering::SeqCst) - q0, 2);
+    jump(Duration::from_millis(80)).await;
+    wait_released(r0 + 3).await;
     assert!(record_pod_metadata(&db.pool, id2, 1, Some(u2), None).await?);
+    jump(Duration::from_millis(260)).await;
     assert_eq!(healthy_join.await??, Some((ip9, PodIpSource::Published)));
     assert_eq!(
         requests_matching(&log, &Method::GET)
@@ -686,8 +832,9 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     assert!(
         paced_sub
             .readiness_fallback_gate
-            .pace_until(far, |_| true)
+            .pace_until(far)
             .await
+            .map(|s| s.commit())
             .is_some()
     );
     let q1 = acquires.load(Ordering::SeqCst);

@@ -153,6 +153,39 @@ impl KubernetesSubstrate {
         Ok(permit)
     }
 
+    pub(super) async fn pace_readiness_fallback_until(
+        &self,
+        pod_name: &str,
+        deadline: Instant,
+        rx: &mut tokio::sync::broadcast::Receiver<pod_reflector::PodEventSignal>,
+        closed: &mut bool,
+        mut should_cancel: impl FnMut(Instant, bool, bool) -> bool,
+    ) -> Option<Instant> {
+        if should_cancel(Instant::now(), *closed, false) {
+            return None;
+        }
+        let pace = self.readiness_fallback_gate.pace_until(deadline);
+        tokio::pin!(pace);
+        let slot = loop {
+            if *closed {
+                break pace.await;
+            }
+            tokio::select! {
+                biased;
+                wake = Self::recv_relevant_pod_event(rx, pod_name, deadline) => match wake {
+                    PodEventWake::Signal if should_cancel(Instant::now(), *closed, false) => {
+                        return None;
+                    }
+                    PodEventWake::Signal => {}
+                    PodEventWake::TimedOut => break None,
+                    PodEventWake::Closed => *closed = true,
+                },
+                slot = &mut pace => break slot,
+            }
+        }?;
+        (!should_cancel(slot.now(), *closed, true)).then(|| slot.commit())
+    }
+
     /// Wait on the shared pod reflector until Kubernetes publishes `target`'s
     /// IP, sending scheduled views of `target` to `observed` once placement is
     /// recorded so [`Self::node_reported_pod_ip`] can race ahead of kubelet.
@@ -776,6 +809,7 @@ impl KubernetesSubstrate {
                 ));
             }
 
+            let prev = (pod_ip, source);
             while Instant::now() < deadline {
                 if let Err(err) = self
                     .reresolve_post_ip_proxy_candidate(
@@ -785,6 +819,12 @@ impl KubernetesSubstrate {
                     && Instant::now() < deadline
                 {
                     return Err(err);
+                }
+                if let Some(current) = state.candidate
+                    && current != prev
+                {
+                    (pod_ip, source) = current;
+                    break;
                 }
                 tokio::time::sleep_until(
                     deadline.min(Instant::now() + start_wait_poll_interval(started_at)),

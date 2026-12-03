@@ -26,6 +26,22 @@ pub(in crate::controllers::substrate::kubernetes) struct ReadinessFallbackPermit
     _permit: OwnedSemaphorePermit,
 }
 
+pub(in crate::controllers::substrate::kubernetes) struct PacedSlot<'a> {
+    last: tokio::sync::MutexGuard<'a, Option<Instant>>,
+    now: Instant,
+}
+
+impl PacedSlot<'_> {
+    pub(in crate::controllers::substrate::kubernetes) fn now(&self) -> Instant {
+        self.now
+    }
+
+    pub(in crate::controllers::substrate::kubernetes) fn commit(mut self) -> Instant {
+        *self.last = Some(self.now);
+        self.now
+    }
+}
+
 #[cfg(test)]
 struct QueuedGuard<'a>(&'a tokio::sync::watch::Sender<usize>);
 
@@ -94,14 +110,13 @@ impl ReadinessFallbackGate {
     pub(in crate::controllers::substrate::kubernetes) async fn pace_until(
         &self,
         deadline: Instant,
-        allow: impl FnOnce(Instant) -> bool,
-    ) -> Option<Instant> {
+    ) -> Option<PacedSlot<'_>> {
         #[cfg(test)]
         let _pacing = {
             self.pacing.send_modify(|n| *n += 1);
             QueuedGuard(&self.pacing)
         };
-        let mut last = tokio::time::timeout_at(deadline, self.last_dispatched_at.lock())
+        let last = tokio::time::timeout_at(deadline, self.last_dispatched_at.lock())
             .await
             .ok()?;
         if let Some(prev) = *last {
@@ -112,10 +127,7 @@ impl ReadinessFallbackGate {
             tokio::time::sleep_until(earliest).await;
         }
         let now = Instant::now();
-        (now < deadline && allow(now)).then(|| {
-            *last = Some(now);
-            now
-        })
+        (now < deadline).then_some(PacedSlot { last, now })
     }
 }
 

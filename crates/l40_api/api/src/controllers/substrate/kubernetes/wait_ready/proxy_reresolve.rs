@@ -75,6 +75,7 @@ pub(super) struct PostIpProxyState {
     seen_in_store: bool,
     execution_retired: bool,
     verified_terminal_or_absent: bool,
+    checked_terminal: Option<TermKey>,
     missing_checked_alive: bool,
     terminal_retry_at: Option<Instant>,
     healthy_unseen_get_done: bool,
@@ -110,6 +111,7 @@ impl PostIpProxyState {
                 .and_then(assigned_pod_node_name)
                 .map(str::to_owned),
             seen_in_store: cached.is_some(),
+            checked_terminal: handoff.checked_term(),
             healthy_unseen_get_done: handoff.unseen_get_done(),
             had_unhealthy_watch: !healthy,
             ..Default::default()
@@ -136,6 +138,7 @@ impl KubernetesSubstrate {
         state: &mut PostIpProxyState,
     ) -> Result<(), SubstrateError> {
         state.verified_terminal_or_absent = false;
+        state.checked_terminal = None;
         state.missing_checked_alive = false;
         state.terminal_retry_at = None;
         let pub_ip = assigned_pod_ip(pod)?;
@@ -233,7 +236,14 @@ impl KubernetesSubstrate {
         ),
         state: &'a mut PostIpProxyState,
         mut held_permit: Option<ReadinessFallbackPermit>,
-    ) -> Result<Option<(bool, bool, Option<ReadinessFallbackPermit>)>, SubstrateError> {
+    ) -> Result<
+        Option<(
+            bool,
+            Option<Option<TermKey>>,
+            Option<ReadinessFallbackPermit>,
+        )>,
+        SubstrateError,
+    > {
         let now = Instant::now();
         if now >= deadline || state.execution_retired {
             return Ok(None);
@@ -242,15 +252,17 @@ impl KubernetesSubstrate {
         let deg_at = self.pod_reflector_degrade_at(now, false, &mut state.fallback_since);
         state.had_unhealthy_watch = deg_at.is_some();
         if was_unhealthy && !state.had_unhealthy_watch {
+            state.checked_terminal = None;
             state.missing_checked_alive = false;
             state.terminal_retry_at = None;
         }
         let degraded = deg_at.is_some_and(|due| now >= due);
-        let mut unverified_term = false;
+        let mut unverified_term = None;
 
         match self.lookup_sandbox_pod(target.pod_name) {
             Some(pod) if target.names(&pod) => {
                 state.seen_in_store = true;
+                state.missing_checked_alive = false;
                 let fresh = state
                     .live_published
                     .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
@@ -264,7 +276,10 @@ impl KubernetesSubstrate {
                     });
                 }
                 if terminal_pod_phase(&pod).is_some() {
-                    unverified_term = !state.missing_checked_alive;
+                    let key = pod_term_key(&pod);
+                    if state.checked_terminal.as_ref() != Some(&key) {
+                        unverified_term = Some(Some(key));
+                    }
                 } else {
                     if !degraded {
                         drop(held_permit.take());
@@ -279,11 +294,17 @@ impl KubernetesSubstrate {
                     }
                 }
             }
-            _ if state.seen_in_store => unverified_term = !state.missing_checked_alive,
+            _ if state.seen_in_store
+                && !state.verified_terminal_or_absent
+                && !state.missing_checked_alive =>
+            {
+                unverified_term = Some(None);
+            }
             _ => {}
         }
 
-        let term_due = unverified_term && state.terminal_retry_at.is_none_or(|due| now >= due);
+        let term_due =
+            unverified_term.is_some() && state.terminal_retry_at.is_none_or(|due| now >= due);
         let unseen_due = deg_at.is_none()
             && !state.seen_in_store
             && !state.healthy_unseen_get_done
@@ -331,7 +352,7 @@ impl KubernetesSubstrate {
                                     && (terminal_pod_phase(&p).is_none()
                                         || unbound_unschedulable_message(&p).is_some())
                             });
-                        alive_cached || (!pre_term && deg_at.is_some_and(|due| now < due))
+                        alive_cached || (pre_term.is_none() && deg_at.is_some_and(|due| now < due))
                     },
                 )
                 .await
@@ -355,12 +376,13 @@ impl KubernetesSubstrate {
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    (get_dl, true, unverified_term),
+                    (get_dl, true, unverified_term.is_some()),
                     &permit,
                     &observed,
                     (&mut state.fallback_since, &mut unseen_dispatched),
                 )
                 .await;
+            drop(permit);
             if !state.seen_in_store && unseen_dispatched {
                 state.healthy_unseen_get_done = true;
             }
@@ -370,7 +392,11 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
                 Ok(fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive)) => {
-                    state.missing_checked_alive |= unverified_term;
+                    match unverified_term {
+                        Some(Some(key)) => state.checked_terminal = Some(key),
+                        Some(None) => state.missing_checked_alive = true,
+                        None => {}
+                    }
                     state.verified_terminal_or_absent = false;
                     state.terminal_retry_at = None;
                     if let ReadinessFallback::Ip(resolved, rv) = fb {
@@ -380,6 +406,9 @@ impl KubernetesSubstrate {
                     }
                 }
                 Ok(ReadinessFallback::TerminalOrAbsent) => {
+                    if let Some(Some(key)) = unverified_term {
+                        state.checked_terminal = Some(key);
+                    }
                     state.missing_checked_alive = true;
                     state.verified_terminal_or_absent = true;
                     state.terminal_retry_at = None;
@@ -387,7 +416,7 @@ impl KubernetesSubstrate {
                 }
                 Err((e, clean)) if clean || !is_transient_reresolve_error(&e) => return Err(e),
                 Ok(ReadinessFallback::TimedOut { .. }) | Err(_) => {
-                    state.terminal_retry_at = unverified_term.then(retry_at);
+                    state.terminal_retry_at = unverified_term.is_some().then(retry_at);
                 }
             }
             if let Some(pod) = observed.borrow().as_ref() {
