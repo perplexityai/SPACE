@@ -4963,6 +4963,7 @@ dependencies = [
  "pplx-space-credential-injection-store",
  "pplx-space-credential-references",
  "pplx-space-data-plane-session-store",
+ "pplx-space-data-plane-sessions",
  "pplx-space-db-test-fixtures",
  "pplx-space-direct-coordinator",
  "pplx-space-direct-store",
@@ -6148,6 +6149,44 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+]
+
+[[package]]
+name = "pplx-space-data-plane-sessions"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-data-plane-session-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-node-model",
+ "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-api-http",
+ "pplx-space-public-operation-engine",
+ "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

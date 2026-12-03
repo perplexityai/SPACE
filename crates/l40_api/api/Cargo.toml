@@ -123,7 +123,7 @@ pplx-space-node-api-client = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
 pplx-space-node-registration-store = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true }
-pplx-space-data-plane-session-store = { workspace = true }
+pplx-space-data-plane-sessions = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }

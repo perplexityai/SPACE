@@ -1,34 +1,12 @@
 //! The Native error contract lives in `pplx-space-public-api-http`; this
-//! module adds the conversions from this crate's own store and database
-//! errors. `pplx-space-public-operation-engine` converts its own.
+//! module answers api's own store and database errors.
+//! `pplx-space-public-operation-engine` and `pplx-space-data-plane-sessions`
+//! convert their own store errors.
 
 pub use pplx_space_public_api_http::{
     PublicApiError, error_contract, normalize_public_error_response, public_route_not_found,
     with_retry_after_hint,
 };
-
-impl From<crate::public_sessions::PublicSessionStoreError> for PublicApiError {
-    fn from(error: crate::public_sessions::PublicSessionStoreError) -> Self {
-        match error {
-            crate::public_sessions::PublicSessionStoreError::IdempotencyConflict => {
-                Self::idempotency_conflict(
-                    "idempotency key was already used with a different request",
-                )
-            }
-            crate::public_sessions::PublicSessionStoreError::SessionEnded => {
-                Self::conflict_with_reason(
-                    "session was revoked or has ended; create a new session with a new idempotency key",
-                    pplx_space_public_api::CONFLICT_REASON_SESSION_ENDED,
-                )
-            }
-            crate::public_sessions::PublicSessionStoreError::Sql(error) => database_error(error),
-            other => {
-                tracing::error!(error = %other, "public session store error");
-                Self::internal()
-            }
-        }
-    }
-}
 
 /// A retryable-contention response for `error`, or `None` if it is a real
 /// failure. Logged here so a bounded lock wait lands at `warn` rather than the

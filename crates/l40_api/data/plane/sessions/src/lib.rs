@@ -1,3 +1,8 @@
+//! The data-plane sessions the public API creates, lists and revokes: the
+//! session store over the data-plane session rows, the idempotent create
+//! with its completed operation, and the attach tokens. `pplx-space-api`
+//! re-exports this crate at its old path, `public_sessions`.
+
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_data_plane_session_store::{
     self as data_plane_session_store, Session as PublicSessionRow,
@@ -19,10 +24,11 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::auth::hash_token;
-use crate::public_operations::{
+use pplx_space_public_operation_engine::public_operations::{
     ApiProduct, HttpOperationMethod, InvalidStoredEnum, OperationPathTemplate, parse_stored_enum,
 };
+
+mod public_api_error;
 
 const API_PRODUCT_NATIVE: ApiProduct = ApiProduct::Native;
 /// How long a session create's idempotency record replays it.
@@ -35,7 +41,7 @@ const DATA_PLANE_TOKEN_PREFIX: &str = "dpt_";
 const DEFAULT_DATA_PLANE_BASE_URL: &str = "";
 const DATA_PLANE_BASE_URL_ENV: &str = "SPACE_DATA_PLANE_PUBLIC_URL";
 
-pub(crate) fn data_plane_base_url_from_env() -> String {
+pub fn data_plane_base_url_from_env() -> String {
     std::env::var(DATA_PLANE_BASE_URL_ENV)
         .unwrap_or_else(|_| DEFAULT_DATA_PLANE_BASE_URL.to_string())
 }
@@ -200,12 +206,12 @@ impl PublicSessionStore {
         .await?;
         tx.commit().await?;
 
-        crate::metrics::operations::created(
+        pplx_space_public_operation_engine::metrics::operations::created(
             API_PRODUCT_NATIVE.as_str(),
             OperationKind::CreateSession.as_str(),
             OperationTargetType::Session.as_str(),
         );
-        crate::metrics::operations::completed(
+        pplx_space_public_operation_engine::metrics::operations::completed(
             API_PRODUCT_NATIVE.as_str(),
             OperationKind::CreateSession.as_str(),
             OperationState::Succeeded.as_str(),
@@ -418,6 +424,17 @@ impl DataPlaneToken {
         let hash = hash_token(&raw);
         Self { raw, hash }
     }
+}
+
+/// The hex SHA-256 of `raw_token`, stored as the session row's `token_hash`.
+/// It must stay the same function as the data plane's `token_sha256`
+/// (`pplx-space-data-plane-server`, `src/native/auth.rs`), which hashes a
+/// presented token for the internal API to compare with this one.
+/// `hash_token_is_the_hex_sha256_of_the_token` pins this side.
+fn hash_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone)]

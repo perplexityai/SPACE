@@ -414,4 +414,6 @@ fn positive_u32(value: Option<i32>) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod command_session_tests;
+#[cfg(test)]
 mod tests;

@@ -42,7 +42,9 @@ pub use pplx_space_substrate_placement::node_group_placement;
 pub mod public_sandbox_memory_operations;
 pub mod public_sandbox_operations;
 mod public_sandbox_projection;
-pub mod public_sessions;
+// The public session store moved to `pplx-space-data-plane-sessions`; this
+// path keeps resolving for api's own modules and for mains that link the api.
+pub use pplx_space_data_plane_sessions as public_sessions;
 pub mod public_template_operations;
 pub mod reconcile_queue {
     pub use pplx_space_sandbox_lifecycle::reconcile_queue::*;
