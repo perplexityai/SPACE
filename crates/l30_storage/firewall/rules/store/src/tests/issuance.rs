@@ -137,6 +137,26 @@ impl Wakeup for Queue {
     }
 }
 
+/// An abort's wakeups, queued as the API queues them: [`Queue::Reports`]
+/// answers its count instead.
+impl AbortWakeup for Queue {
+    async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        let queued = enqueue_triggers_tx(
+            tx,
+            nodes.iter().copied(),
+            ReconcileReason::FirewallRulesChanged,
+        )
+        .await?;
+        Ok(match *self {
+            Self::Reports(count) => count,
+            _ => queued,
+        })
+    }
+}
+
 async fn issue_with(
     pool: &PgPool,
     target: &LeasedTarget,
@@ -494,12 +514,15 @@ async fn a_node_that_goes_offline_while_issuance_waits_issues_nothing() -> TestR
 /// Catches issuance that doesn't lock the header first or reads it before
 /// the lock: a pause that took the header first would still issue; one that
 /// waited behind issuance could undo it; and a finished rollout's live lease
-/// would still issue.
+/// would still issue. Also an abort that judges what to move off the
+/// candidate on a snapshot from before its wait, which would leave the
+/// assignment committed ahead of it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_first_to_lock_the_header_wins_pause_or_abort_against_issuance() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
         return Ok(());
     };
+    let default = adopt(&db.pool, 1, "[]").await?.0;
     let rollout = rollout(&db.pool, "rolling").await?;
     let nodes = online_nodes(&db.pool, 2).await?;
     let (a, b) = (nodes[0], nodes[1]);
@@ -520,7 +543,16 @@ async fn the_first_to_lock_the_header_wins_pause_or_abort_against_issuance() -> 
     let issuing = spawn_issue(&db.pool, &leased[0]);
     wait_for_lock_waiters(&db.pool, 1).await?;
     let pool = db.pool.clone();
-    let aborting = tokio::spawn(async move { set_phase(&pool, rollout, "aborted").await });
+    let change = PhaseChange {
+        actor: None,
+        expected_generation: read_rollout(&db.pool, rollout)
+            .await?
+            .expect("the rollout")
+            .generation,
+    };
+    let aborting = tokio::spawn(async move {
+        abort_rollout(&Db::from(pool), rollout, &change, &mut Queue::Wake).await
+    });
     wait_for_lock_waiters(&db.pool, 2).await?;
     locker.commit().await?;
     let Issuance::Issued(stamp) = issuing.await?? else {
@@ -528,7 +560,7 @@ async fn the_first_to_lock_the_header_wins_pause_or_abort_against_issuance() -> 
     };
     aborting.await??;
     let issued = effects(&db.pool, rollout, a).await?;
-    assert_eq!(issued.assignment.map(|assignment| assignment.0), Some(1));
+    assert_eq!(issued.assignment, Some((2, default)));
     assert_eq!(
         issued.stamp.and_then(|stamp| stamp.1),
         Some(stamp.issued_at)

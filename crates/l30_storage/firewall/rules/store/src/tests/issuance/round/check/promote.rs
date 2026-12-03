@@ -4,6 +4,7 @@
 use pplx_space_accounts::UserId;
 
 use super::*;
+use crate::test_support::supersede;
 
 const PROOF: [SlotOutcome; 1] = [SlotOutcome::Verified];
 
@@ -77,7 +78,22 @@ async fn promote(pool: &PgPool, rollout: RolloutId, generation: u64) -> PhaseRes
 }
 
 async fn abort(pool: &PgPool, rollout: RolloutId, generation: u64) -> PhaseResult {
-    abort_rollout(&Db::from(pool.clone()), rollout, &at(generation)).await
+    abort_with(pool, rollout, generation, Queue::Wake).await
+}
+
+async fn abort_with(
+    pool: &PgPool,
+    rollout: RolloutId,
+    generation: u64,
+    mut queue: Queue,
+) -> PhaseResult {
+    abort_rollout(
+        &Db::from(pool.clone()),
+        rollout,
+        &at(generation),
+        &mut queue,
+    )
+    .await
 }
 
 type PhaseResult = Result<PhaseChanged, ChangePhaseError>;
@@ -326,11 +342,13 @@ async fn refuses_undone(pool: &PgPool, rollout: RolloutId) -> TestResult {
 
 /// Catches an abort refused from an unfinished phase, as pause refuses a
 /// paused one, so a stuck rollout would hold the slot every push needs; one
-/// that answers or writes another phase, generation or actor; and one that
-/// rolls anything back or releases anything: the adopted default, the node's
-/// assignment or wakeup, its pending round, or the item and its live lease.
+/// that answers or writes another phase, generation or actor; and one that,
+/// with no adopted default to move its node to, errors or changes anything
+/// else: the default, the node's assignment or wakeup, its pending round, or
+/// the item and its live lease.
 #[tokio::test(flavor = "current_thread")]
-async fn an_abort_ends_an_unfinished_rollout_and_leaves_its_work_alone() -> TestResult {
+async fn with_no_default_an_abort_ends_an_unfinished_rollout_and_leaves_its_work_alone()
+-> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -364,6 +382,116 @@ async fn an_abort_ends_an_unfinished_rollout_and_leaves_its_work_alone() -> Test
             before,
             "{phase}"
         );
+    }
+    Ok(())
+}
+
+/// `node`'s assignment as Fetch serves it.
+async fn fetched(pool: &PgPool, node: NodeId) -> TestResult<Option<(u64, Uuid)>> {
+    let mut conn = pool.acquire().await?;
+    Ok(fetch_instructions(&mut *conn, node)
+        .await?
+        .assignment
+        .map(|assignment| (assignment.generation, assignment.revision_id.0)))
+}
+
+/// Catches an abort that leaves a worker on the candidate it issued, fetched
+/// or not, or moves it at the same generation, which node-manager refuses;
+/// one that doesn't wake each moved worker, or wakes a node that isn't one,
+/// which the trigger queue refuses; one that moves a node a later write
+/// superseded, or one it never issued to, even one an earlier rollout of the
+/// same revision, as a rollback's is, left on what it issued; one that moves
+/// it anywhere but the adopted default; one that commits when its wakeup
+/// didn't queue every node; and one that writes an item.
+#[tokio::test(flavor = "current_thread")]
+async fn an_abort_moves_each_node_still_on_its_candidate_to_the_default() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let default = adopt(pool, 1, "[]").await?.0;
+    let rollout = super::rollout(pool, "rolling").await?;
+    let nodes = online_nodes(pool, 4).await?;
+    save_targets(pool, rollout, &nodes).await?;
+    let leased = lease(pool, rollout, 4).await?;
+    // Fetched and reported, superseded, issued only by an earlier rollout,
+    // and no longer a worker.
+    let [reported, superseded, unissued, other] = &leased[..] else {
+        panic!("{leased:?}");
+    };
+    for target in [reported, superseded, other] {
+        issued(pool, target).await?;
+    }
+    let question = opened(pool, reported).await?;
+    let proof = report(pool, rollout, question, Census::Complete, &PROOF).await?;
+    accepted(pool, reported.node_id, &proof).await?;
+    supersede(pool, superseded.node_id).await?;
+    sqlx::query(sql!(
+        "WITH earlier AS (
+             INSERT INTO firewall_rules_rollouts (id, to_revision_id, phase, reason, finished_at)
+             SELECT gen_random_uuid(), to_revision_id, 'completed', 'earlier', now()
+             FROM firewall_rules_rollouts WHERE id = $1
+             RETURNING id, to_revision_id),
+         item AS (
+             INSERT INTO firewall_rules_rollout_items (
+                 rollout_id, node_id, phase, issued_assignment_generation, issued_at
+             )
+             SELECT id, $2, 'done', 1, now() FROM earlier)
+         INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         SELECT $2, 1, to_revision_id FROM earlier"
+    ))
+    .bind(rollout)
+    .bind(unissued.node_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!("UPDATE nodes SET role = 'cluster' WHERE id = $1"))
+        .bind(other.node_id)
+        .execute(pool)
+        .await?;
+    let mut before = Vec::new();
+    for &node in &nodes {
+        before.push(state(pool, rollout, node).await?);
+    }
+    let g = generation(pool, rollout).await?;
+
+    let header = header_row(pool, rollout).await?;
+    let failed = abort_with(pool, rollout, g, Queue::Reports(0)).await;
+    assert!(
+        matches!(failed, Err(ChangePhaseError::Database(_))),
+        "{failed:?}"
+    );
+    assert_eq!(header_row(pool, rollout).await?, header);
+    for (&node, before) in nodes.iter().zip(&before) {
+        assert_eq!(&state(pool, rollout, node).await?, before);
+    }
+
+    assert_eq!(
+        abort(pool, rollout, g).await?,
+        changed(HeaderPhase::Aborted, g + 1)
+    );
+    for ((&node, (before, item)), moved) in
+        nodes.iter().zip(&before).zip([true, false, false, true])
+    {
+        let (after, item_after) = state(pool, rollout, node).await?;
+        assert_eq!(&item_after, item, "an abort wrote {node}'s item");
+        let woken = moved && node != other.node_id;
+        assert_eq!(
+            after.trigger.as_ref().map(|trigger| trigger.1),
+            before
+                .trigger
+                .as_ref()
+                .map(|trigger| trigger.1 + i64::from(woken)),
+            "{node}"
+        );
+        let expected = if moved {
+            let (generation, _) = before.assignment.expect("an issued assignment");
+            Some((generation.cast_unsigned() + 1, default))
+        } else {
+            before
+                .assignment
+                .map(|(generation, revision)| (generation.cast_unsigned(), revision))
+        };
+        assert_eq!(fetched(pool, node).await?, expected, "{node}");
     }
     Ok(())
 }

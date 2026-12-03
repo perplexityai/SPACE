@@ -38,6 +38,24 @@ pub(crate) async fn online_nodes(pool: &PgPool, count: usize) -> TestResult<Vec<
     Ok(nodes)
 }
 
+/// Store a revision of `rules` in `version` and adopt it.
+pub(crate) async fn adopt(pool: &PgPool, version: i64, rules: &str) -> TestResult<RevisionId> {
+    let id = RevisionId(Uuid::now_v7());
+    sqlx::query(sql!(
+        "WITH revision AS (
+             INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
+             VALUES ($1, $2, $3::jsonb) RETURNING id)
+         UPDATE firewall_rules_control
+         SET enrollment_default_revision_id = (SELECT id FROM revision)"
+    ))
+    .bind(id)
+    .bind(version)
+    .bind(rules)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
 /// Rewrite `node`'s snapshot: `reachable`, going stale `stale_in_secs` from
 /// now (negative is already stale).
 async fn set_status(

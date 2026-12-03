@@ -19,21 +19,29 @@
 //! if issued then: a pause stops its checks but not the clock its attempt
 //! deadline and proof run on. Only rounds asked after the resume prove it.
 //!
-//! Abort is final and rolls nothing back: items, assignments and rounds stay
-//! as they are. A lease still live on the rollout can no longer issue, check
-//! or renew, and holds its node until it is requeued, failed or lapses.
+//! Abort is final. It moves each node still assigned what the rollout issued
+//! to the adopted default, one generation up, and wakes those that are
+//! workers; with no default there's nothing to move them to, and they keep
+//! the candidate. Items and rounds stay as they are: a moved node's report
+//! about the candidate no longer matches its assignment, so it's refused. A
+//! lease still live on the rollout can no longer issue, check or renew, and
+//! holds its node until it is requeued, failed or lapses.
 //!
 //! Locks, in order: the rollout row, for update, which checks, issuance,
 //! claims and renewals take before any other row, so they serialize with
-//! these changes; an abort takes only that lock. Then resume's restarted
-//! items, for update in node order, or promotion's issued items and the
-//! canary node's assignment row, each shared, in the order the check takes
-//! them. Report acceptance shares only the assignment lock. Requeues,
-//! failures and redrives write items without the rollout row; a redrive's
-//! rows aren't locked in node order, so one that deadlocks with a resume
-//! fails one of the two, to be retried.
+//! these changes. Then resume's restarted items, for update in node order;
+//! promotion's issued items and the canary node's assignment row, each
+//! shared, in the order the check takes them; or abort's moved assignment
+//! rows, then its woken nodes' `nodes` rows (key share) and their wakeups in
+//! node order. Abort reads the control row unlocked: only completion writes
+//! the default, and it locks this rollout row after the control row. Report
+//! acceptance shares only the assignment lock. Requeues, failures and
+//! redrives write items without the rollout row; a redrive's rows aren't
+//! locked in node order, so one that deadlocks with a resume fails one of
+//! the two, to be retried.
 
 use pplx_space_accounts::{NodeId, UserId};
+use pplx_space_node_model::NodeRole;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_rollout_queue::{HeaderPhase, Locked, OperatorStore, Refusal};
 use pplx_space_sql_locator::sql;
@@ -269,16 +277,33 @@ async fn check_canary(
     })
 }
 
+/// The wakeups an abort queues for the workers it moved off its candidate,
+/// on its transaction.
+pub trait AbortWakeup {
+    /// Queue each of `nodes`' wakeups on `tx`, the abort's open transaction,
+    /// returning how many it queued; any other number than all is an error.
+    fn wake_all<C>(
+        &mut self,
+        tx: &mut C,
+        nodes: &[NodeId],
+    ) -> impl Future<Output = Result<u64, DbError>> + Send
+    where
+        for<'a> &'a mut C: Executor<'a>;
+}
+
 /// Abort a canary, rolling or paused rollout: finished, with its slot free
-/// for the next push. Not the shared queue's abort, whose in-flight count
-/// nothing would read: an abort answers as the other changes do.
+/// for the next push, and each node still assigned what it issued moved to
+/// the adopted default and woken through `wakeup`. Not the shared queue's
+/// abort, whose in-flight count nothing would read: an abort answers as the
+/// other changes do.
 pub async fn abort_rollout(
     db: &Db,
     rollout_id: RolloutId,
     change: &PhaseChange,
+    wakeup: &mut impl AbortWakeup,
 ) -> Result<PhaseChanged, ChangePhaseError> {
     let mut tx = begin(db).await?;
-    let aborted = abort(&mut tx, rollout_id, change).await;
+    let aborted = abort(&mut tx, rollout_id, change, wakeup).await;
     end_db_transaction(tx, aborted).await
 }
 
@@ -286,6 +311,7 @@ async fn abort(
     tx: &mut Tx<'_>,
     rollout_id: RolloutId,
     change: &PhaseChange,
+    wakeup: &mut impl AbortWakeup,
 ) -> Result<PhaseChanged, ChangePhaseError> {
     let mut operating = Operating::new(tx, rollout_id, change.actor);
     let header = operating.lock_header().await?;
@@ -294,10 +320,67 @@ async fn abort(
     }
     header.check_generation(change.expected_generation)?;
     let generation = operating.write(HeaderPhase::Aborted).await?;
+    revert(operating.tx, rollout_id, header.revision, wakeup).await?;
     Ok(PhaseChanged {
         phase: HeaderPhase::Aborted,
         generation,
     })
+}
+
+/// Move each node still assigned what `rollout_id` issued to the adopted
+/// default, one generation up, so node-manager takes it, and wake the workers
+/// among them. A node that isn't a worker now fetches the default if it
+/// returns as one.
+async fn revert(
+    tx: &mut Tx<'_>,
+    rollout_id: RolloutId,
+    revision: uuid::Uuid,
+    wakeup: &mut impl AbortWakeup,
+) -> Result<(), DbError> {
+    // Unlocked items are safe: only issuance stamps one, under the rollout
+    // row this abort holds. No other writer locks more than one of these
+    // assignment rows, so their order doesn't matter.
+    let moved = sqlx::query_scalar::<_, NodeId>(sql!(
+        "UPDATE firewall_rules_node_assignments a
+         SET assignment_generation = a.assignment_generation + 1,
+             revision_id = c.enrollment_default_revision_id
+         FROM firewall_rules_rollout_items i, firewall_rules_control c
+         WHERE i.rollout_id = $1
+           AND a.node_id = i.node_id
+           AND a.assignment_generation = i.issued_assignment_generation
+           AND a.revision_id = $2
+           AND c.singleton
+           AND c.enrollment_default_revision_id IS NOT NULL
+         RETURNING a.node_id"
+    ))
+    .bind(rollout_id)
+    .bind(revision)
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+    // Key share: a woken node can't be deleted before this commits.
+    let workers = sqlx::query_scalar::<_, NodeId>(sql!(
+        "SELECT id
+         FROM nodes
+         WHERE id = ANY($1)
+           AND role = $2
+         ORDER BY id
+         FOR KEY SHARE"
+    ))
+    .bind(&moved)
+    .bind(NodeRole::Worker.as_str())
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+    let woken = wakeup.wake_all(&mut *tx, &workers).await?;
+    if woken != workers.len() as u64 {
+        return Err(DbError::from(sqlx::Error::Protocol(format!(
+            "firewall rules abort woke {woken} nodes, not {}",
+            workers.len()
+        ))));
+    }
+    Ok(())
 }
 
 /// Lock waits must read what the lock's holder committed, whatever the

@@ -31,13 +31,16 @@
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
 //! every saved target is done, [`complete_rollout`] finishes it and adopts its
-//! revision.
+//! revision. An abort moves each target still on the rollout's revision to
+//! the adopted one, if there is one, and queues the workers' wakeups itself,
+//! reviving held ones, since no check follows to ask them.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before
 //! anything enables it, every reader and rollback target of the queue must
-//! decode the reason ([`ReconcileReason::FirewallRulesChanged`]), and the
-//! control plane must be disposable.
+//! decode the reason ([`ReconcileReason::FirewallRulesChanged`]), which the
+//! API's abort queues as well, for nodes this loop issued to, and the control
+//! plane must be disposable.
 
 use std::time::Duration;
 

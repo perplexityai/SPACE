@@ -6568,6 +6568,7 @@ dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-firewall-rules-model",
  "pplx-space-firewall-rules-protocol",
+ "pplx-space-node-model",
  "pplx-space-node-status-store",
  "pplx-space-node-test-fixtures",
  "pplx-space-postgres-pool",
