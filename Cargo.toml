@@ -740,6 +740,9 @@ opt-level = 1
 [profile.test.package.pplx-space-sbx-mgr]
 opt-level = 1
 
+[profile.test.package.pplx-space-substrate-kubernetes]
+opt-level = 1
+
 # Dependencies whose test cost is the compiled work itself, not the Rust
 # around it, so the debug profile's opt-level 0 lands directly on wall time.
 #

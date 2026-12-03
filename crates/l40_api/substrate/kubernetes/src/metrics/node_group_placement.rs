@@ -59,9 +59,8 @@ pub enum PoolClaimAdmission {
     /// about what the client saw — a momentary catalog failure and a reaped
     /// `templates` row both land here, and only the first is retryable. What
     /// separates them is the refusal the claim also reports, which carries the
-    /// answer's class; this crate cannot name that type, since it sits above
-    /// this one in the dependency graph, so see `PooledClaimRefusal` in
-    /// `pplx-space-api`. Every cause:
+    /// answer's class: [`pplx_space_substrate::PooledClaimRefusal`], from the
+    /// substrate core this crate depends on. Every cause:
     ///
     /// * The sandbox's own resolution hit a **catalog failure** — momentary, no
     ///   refusal reported, and the cold create is retried against the same

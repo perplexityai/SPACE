@@ -1517,7 +1517,8 @@ pub fn failed_repair_revert_eligibility(sandbox_alias: &str) -> SuspendRevertEli
 /// **Faithfulness to the restore selector.** After the marker is cleared, the
 /// markerless suspend-restore selector picks the newest `type='full'
 /// state='ready'` snapshot **with no `artifact_origin` filter** (`ORDER BY
-/// sn.timestamp DESC LIMIT 1` in `kubernetes/store/restore_source.rs`). So
+/// sn.timestamp DESC LIMIT 1` in
+/// `crates/l40_api/substrate/kubernetes/src/store/restore_source.rs`). So
 /// this predicate must vouch for *that* snapshot, not merely for the existence
 /// of some current suspend snapshot: it requires a current suspend/null-origin
 /// snapshot that no concretely-non-suspend full-ready snapshot ties or beats by
@@ -1868,7 +1869,8 @@ fn inflight_snapshot_matches_current_suspend(sandbox_alias: &str) -> String {
 /// `managed_by` to the Space substrate, so neither reaches those rows.
 ///
 /// Every current Postgres writer of a non-NULL marker is a suspend path, and
-/// four write `'suspend'` whenever they write an origin at all: `kubernetes/store/suspend.rs`'s
+/// four write `'suspend'` whenever they write an origin at all:
+/// `crates/l40_api/substrate/kubernetes/src/store/suspend.rs`'s
 /// suspend-commit `UPDATE` and the cluster controller's quarantine recovery to
 /// `suspended`
 /// (`pplx_space_sandbox_store::repair::recover_quarantined_publication_to_suspended`,

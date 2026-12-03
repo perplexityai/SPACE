@@ -1,5 +1,4 @@
-//! The metric recorders only the Kubernetes adapter calls. Their metric names
-//! and tags are the ones the adapter recorded inside `pplx-space-api`.
+//! The metric recorders only the Kubernetes adapter calls.
 
 pub mod node_drain;
 pub mod node_group_placement;

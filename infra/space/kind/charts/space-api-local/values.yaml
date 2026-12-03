@@ -67,8 +67,9 @@ terminationGracePeriodSeconds: 180
 # crates/l40_api/substrate/kubernetes/src/pod_reflector.rs): a
 # replica whose reflector never completes its initial LIST stays NotReady
 # until restarted. Startup blocks up to 30 s on the node caches before serving
-# (STORE_READY_TIMEOUT, kubernetes/caches.rs), then the LIST runs; 18 x 5 s
-# gives that three times over before the kubelet restarts the container.
+# (STORE_READY_TIMEOUT, crates/l40_api/substrate/kubernetes/src/caches.rs),
+# then the LIST runs; 18 x 5 s gives that three times over before the kubelet
+# restarts the container.
 startupProbe:
   periodSeconds: 5
   failureThreshold: 18

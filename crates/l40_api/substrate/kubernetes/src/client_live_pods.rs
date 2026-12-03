@@ -31,8 +31,8 @@
 //! missed events from the last resource version, or as an error or re-list.
 //!
 //! A stale count is never used to refuse: the cap then checks the pending set
-//! alone (see `pplx_space_substrate::client_live_cap`), so a frozen index can't keep a client
-//! refused for sandboxes it has already deleted.
+//! alone (see `pplx_space_sandbox_admission::client_live_cap`), so a frozen
+//! index can't keep a client refused for sandboxes it has already deleted.
 
 use std::{
     collections::{HashMap, HashSet},

@@ -22,12 +22,19 @@ itself, under `crates/l40_api/substrate/direct/src/`, use the fixtures in
 `crates/l40_api/substrate/kubernetes/src/` use the apiserver double in its
 `test_fixtures.rs` and the node-api double in
 `pplx_space_node_api_sim::scripted_worker`, as
-`adapter_characterization_tests/` does. Kubernetes tests that reach code only
-`pplx-space-api` has (cluster admission, `SandboxController`, Direct, the
-`Substrate` wrapper) sit in `controllers/substrate/kubernetes_tests/` beside
-the wrapper. The Kubernetes helpers compile only with `--features kubernetes`:
-CI's `--workspace --all-features` run includes them, but
-`cargo test -p pplx-space-api` silently skips them.
+`adapter_characterization_tests/` does; they run with
+`cargo test -p pplx-space-substrate-kubernetes`. Kubernetes tests that reach
+code only `pplx-space-api` has (cluster admission, `SandboxController`,
+Direct, the `Substrate` wrapper) sit in api's
+`controllers/substrate/kubernetes_tests/` beside the wrapper, and compile only
+with api's `kubernetes` feature: CI's `--workspace --all-features` run
+includes them, but `cargo test -p pplx-space-api` silently skips them.
+
+api's dev-dependency on the adapter means every api test build compiles the
+adapter and turns on the substrate core's and placement's `kubernetes`
+features, even without api's own. Only a lib build without `kubernetes`, such
+as `cargo check -p pplx-space-api --lib --no-default-features`, shows api's
+Direct-only build.
 
 ## Testing Kubernetes pod rendering
 

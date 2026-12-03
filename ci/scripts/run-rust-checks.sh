@@ -1011,6 +1011,7 @@ if [ "${needs_nextest}" = true ]; then
         TEST_PROFILE_ARGS=(
             --config 'profile.test.package.pplx-space-api.opt-level=0'
             --config 'profile.test.package.pplx-space-sbx-mgr.opt-level=0'
+            --config 'profile.test.package.pplx-space-substrate-kubernetes.opt-level=0'
         )
     fi
 fi

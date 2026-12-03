@@ -1,16 +1,17 @@
-//! Fixtures the Kubernetes adapter's tests share with this crate's other
-//! tests: substrate constructors, Kubernetes client fakes, pod and node
-//! builders, the row helpers they seed with, and the scripted Kubernetes
-//! apiserver double, which answers each request from a test-supplied closure
-//! and records it. The scripted node-api double is
+//! Fixtures the Kubernetes adapter's tests share with other crates' tests
+//! through `test-support`: substrate constructors, Kubernetes client fakes,
+//! pod and node builders, the row helpers they seed with, and the scripted
+//! Kubernetes apiserver double, which answers each request from a
+//! test-supplied closure and records it. The scripted node-api double is
 //! `pplx_space_node_api_sim::scripted_worker`, and the simulated worker is
 //! `pplx_space_node_api_sim::start_sim_worker`.
 //!
 //! Each submodule holds the fixtures of the adapter test module it is named
-//! after that `controllers::substrate::kubernetes_tests` also uses. The
-//! exception is `unscheduled_backlog`, named after the test module under
-//! `kubernetes_tests::cluster_admission`: its helpers serve only those tests
-//! and sit here because they write private `KubernetesSubstrate` fields.
+//! after that `pplx-space-api`'s `controllers::substrate::kubernetes_tests`
+//! also uses. The exception is `unscheduled_backlog`, named after the test
+//! module under `kubernetes_tests::cluster_admission`: its helpers serve only
+//! those tests and sit here because they write private `KubernetesSubstrate`
+//! fields.
 //!
 //! The module builds behind `test-support` too, so it names no database driver
 //! and no test-support crate, which a normal build can't depend on: the row

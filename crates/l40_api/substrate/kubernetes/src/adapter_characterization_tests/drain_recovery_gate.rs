@@ -6,6 +6,7 @@
 //! retryable 503 and claim no execution: while the node suspends the
 //! sandbox its row still reads `started`, and a cold boot elsewhere would
 //! run a second copy of it. The `spaced` fallback's own entry is covered in
+//! `pplx-space-api`'s
 //! `controllers::sandbox::lifecycle::drain_guard_postgres_tests`.
 //!
 //! The gate reads the drain through the row's `active_node_id`, so it also
