@@ -2141,7 +2141,12 @@ fn evacuated_receipt(
 #[cfg(feature = "kubernetes")]
 fn pins(count: usize) -> Vec<(pplx_space_sandbox_model::SandboxId, uuid::Uuid)> {
     (0..count)
-        .map(|_| (pplx_space_sandbox_model::SandboxId::new(), uuid::Uuid::now_v7()))
+        .map(|_| {
+            (
+                pplx_space_sandbox_model::SandboxId::new(),
+                uuid::Uuid::now_v7(),
+            )
+        })
         .collect()
 }
 

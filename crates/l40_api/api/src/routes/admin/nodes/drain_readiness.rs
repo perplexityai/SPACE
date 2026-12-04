@@ -643,14 +643,29 @@ fn over_limit(evidence: &DrainPreviewEvidence, report: &DrainReport) -> Option<S
             report.evacuated.len() - evacuated.len(),
             ("evidence", EVIDENCE_LIMIT),
         ),
-        ("pending entries", report.pending.len(), ("evidence", EVIDENCE_LIMIT)),
-        ("blocked entries", report.blocked.len(), ("evidence", EVIDENCE_LIMIT)),
-        ("findings", evidence.findings.len(), ("evidence", EVIDENCE_LIMIT)),
+        (
+            "pending entries",
+            report.pending.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "blocked entries",
+            report.blocked.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "findings",
+            evidence.findings.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
     ]
     .into_iter()
     .filter(|&(_, count, (_, limit))| count > limit)
     .map(|(what, count, (name, limit))| {
-        format!("{count} {what}, {} over the {name} limit of {limit}", count - limit)
+        format!(
+            "{count} {what}, {} over the {name} limit of {limit}",
+            count - limit
+        )
     })
     .reduce(|all, next| format!("{all}; {next}"))
 }
