@@ -1426,6 +1426,16 @@ class ClusterDeletedEvictionAnswer:
     disabled_marker: bool
 
 
+@dataclass(frozen=True)
+class LocalEvictionEvent:
+    """One `local_eviction_completed` sandbox event a worker's sandbox-manager emitted."""
+
+    node_name: str
+    reason: str
+    from_state: str
+    local_path: str
+
+
 class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
     """Kind-only operations for evicting local sandboxes the cluster reports absent.
 
@@ -1474,6 +1484,27 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
     def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool: ...
 
     def node_sandbox_delete(self, node_name: str, sandbox_id: str, *, discard_reason: str | None) -> Any: ...
+
+    def other_sandbox_worker_node(self, excluding_node: str) -> str: ...
+
+    def create_unplaced_local_sandbox(self, like_sandbox_id: str, sandbox_id: str) -> str:
+        """`create_cluster_absent_sandbox`, unstarted, of `sandbox_id`, which the cluster has started
+        on another node; refused otherwise. Returns the worker."""
+        ...
+
+    def kube_node_id(self, node_name: str) -> str:
+        """The node's SPACE id, as `sandboxes.active_node_id` and `target_node_id` name it."""
+        ...
+
+    def sandbox_row_states(self, sandbox_ids: Sequence[str]) -> list[SandboxRowState]: ...
+
+    def point_sandbox_target_node(self, sandbox_id: str, node_id: str | None, *, expected: str | None) -> bool:
+        """Set a started row's `target_node_id` (None clears it) if it still reads `expected`."""
+        ...
+
+    def local_eviction_events(self, node_name: str, sandbox_id: str, *, since_time: str) -> list[LocalEvictionEvent]:
+        """The sandbox's `local_eviction_completed` events in the worker's current sandbox-manager log."""
+        ...
 
     def sandbox_manager_log(
         self, sandbox_id: str, *, node_names: Collection[str] | None = None, since_time: str

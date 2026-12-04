@@ -74,6 +74,11 @@ Postgres rows:
 - Two synthetic `nodes` and `node_k8s` rows, with `node_reconcile_queue` rows
   dated 25 hours and 1 hour back (`seed_reconcile_queue_gc_nodes`): no API
   ages a queue row.
+- A started scenario sandbox's `sandboxes.target_node_id` pointed at the
+  other worker, compare-and-set, and put back
+  (`point_sandbox_target_node`): the in-flight placement that excludes a
+  local `created` row there from `NOT_PLACED_HERE_NEVER_RAN` eviction. No API
+  leaves a started row's target on a node it is not active on.
 - `node_k8s.instance_id` set to an instance the Node does not name
   (`set_node_recorded_instance`): only an older registration writer leaves
   one.
@@ -93,6 +98,11 @@ Node database files:
   delete` (`node_sandbox_delete`): a local sandbox the cluster has no record
   of. `space-sbxmgr create` refuses platform owners, and no API leaves such a
   row.
+- A sandbox-manager `created` row, made the same way, for a scenario
+  sandbox the cluster has started on the other worker
+  (`create_unplaced_local_sandbox`), and deleted the same way: the leftover
+  of a placement that moved elsewhere before the row ever ran. No API leaves
+  one.
 
 Kubernetes objects:
 

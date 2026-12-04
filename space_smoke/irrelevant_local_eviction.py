@@ -13,10 +13,20 @@ Kind's 10 s quiescence.
 Each DaemonSet's literal is captured under its own mutation Lease,
 overridden, and put back in a scenario phase, or as the body unwinds on a
 failure. The rows come from sandbox-manager's own `Create` as root, for a
-fresh platform-user owner and id; nothing is written to Postgres or to
-sandbox-manager's database. The observables are `space-sbxmgr list`, the
+fresh platform-user owner and id; for them nothing is written to Postgres
+or to sandbox-manager's database. The observables are `space-sbxmgr list`, the
 sandbox's cache directory and its Firecracker by pid and start time; logs
 are failure evidence only.
+
+A `created` row for a sandbox the cluster still has, started on the other
+worker, is the `NOT_PLACED_HERE_NEVER_RAN` case: node-ctl reports it among
+its local facts while its copy is on, ClusterApi names it irrelevant unless
+the row's placement, lifecycle, restore lease or an active execution still
+points here, and sandbox-manager evicts it through `EvictIrrelevantSandbox`
+after the same 601 s. The row comes from the same `Create`, for the cluster
+sandbox's id; the exclusion is the one Postgres write, the cluster row's
+`target_node_id` pointed at this worker, compare-and-set and put back. That
+eviction is also judged by its `local_eviction_completed` sandbox event.
 """
 
 from __future__ import annotations
@@ -29,7 +39,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from space_smoke.capabilities import IrrelevantLocalEvictionControl
+from space_smoke.capabilities import IrrelevantLocalEvictionControl, LocalEvictionEvent
 from space_smoke.node_ctl_facets import sync_node_ctl_facet
 from space_smoke.runtime import Compensation, ResourceScope, ScenarioTimedOut, SmokeConfigurationError
 
@@ -51,6 +61,8 @@ CREATED_ELIGIBLE_SECONDS = 601 + 15
 TEARDOWN_SECONDS = 60
 POLL_SECONDS = 5
 NUDGE_SECONDS = 30
+# sandbox-manager's `EvictReason::NotPlacedHereNeverRan`, as its eviction event names it.
+NOT_PLACED_HERE_REASON = "not_placed_here_never_ran"
 
 
 def _reads_on(value: str | None) -> bool:
@@ -206,6 +218,96 @@ class IrrelevantLocalEvictionAssertions:
         self.expect_kept((sandbox,), f"sandbox-manager's create did not leave a {sandbox.state} sandbox")
         return sandbox
 
+    def create_unplaced(self, worker: str, control_id: str, placed_id: str) -> AbsentSandbox:
+        """A `created` row on `worker` of the control's build for `placed_id`, which the cluster has
+        started on another worker; cleanup armed before the create, as `create_absent`'s."""
+
+        self._scope.defer(
+            f"delete unplaced local sandbox {placed_id} on {worker}",
+            lambda: self._delete_if_present(worker, placed_id),
+            critical=True,
+        )
+        node_name = self._control.create_unplaced_local_sandbox(control_id, placed_id)
+        if node_name != worker:
+            raise RuntimeError(f"local sandbox {placed_id} was made on {node_name}, not {worker}")
+        sandbox = AbsentSandbox(worker, placed_id, "created", time.monotonic(), None)
+        self._fixture.record("unplaced_created", {"sandbox_id": placed_id, "worker": worker})
+        self.expect_kept((sandbox,), "sandbox-manager's create did not leave a created sandbox")
+        return sandbox
+
+    def placement_of(self, sandbox_id: str) -> tuple[str | None, str | None]:
+        """The cluster row's `(active_node_id, target_node_id)`; fails without a started row."""
+
+        rows = self._control.sandbox_row_states([sandbox_id])
+        self._fixture.verify(
+            len(rows) == 1 and rows[0].lifecycle == "started",
+            "the placed sandbox's cluster row is not started",
+            rows=[asdict(row) for row in rows],
+        )
+        return rows[0].active_node_id, rows[0].target_node_id
+
+    def expect_placed(self, sandbox_id: str, *, active: str, target: str | None) -> None:
+        seen = self.placement_of(sandbox_id)
+        self._fixture.verify(
+            seen == (active, target),
+            "the placed sandbox's cluster row does not name the expected nodes",
+            expected={"active_node_id": active, "target_node_id": target},
+            seen={"active_node_id": seen[0], "target_node_id": seen[1]},
+        )
+
+    @contextmanager
+    def target_pointed_at(self, sandbox_id: str, node_id: str) -> Iterator[None]:
+        """The started row's `target_node_id` on `node_id` for the body, then the captured value back.
+
+        The put-back is armed before the write and is compare-and-set on
+        `node_id`, so it never overwrites a target the system moved since.
+        """
+
+        _, standing = self.placement_of(sandbox_id)
+        self._fixture.record("placed_target_before", standing)
+
+        def put_back() -> None:
+            if not self._control.point_sandbox_target_node(sandbox_id, standing, expected=node_id):
+                _, now = self.placement_of(sandbox_id)
+                if now != standing:
+                    raise RuntimeError(f"sandbox {sandbox_id}'s target_node_id is {now}, not the standing {standing}")
+
+        restore = self._scope.defer(f"put back sandbox {sandbox_id}'s target node", put_back, critical=True)
+        self._fixture.verify(
+            self._control.point_sandbox_target_node(sandbox_id, node_id, expected=standing),
+            "the placed sandbox's target node changed before the exclusion was written",
+            standing=standing,
+        )
+        yield
+        put_back()
+        restore.disarm()
+
+    def expect_evicted_as_not_placed(self, sandbox: AbsentSandbox) -> LocalEvictionEvent:
+        """`expect_gone`, then the worker's `local_eviction_completed` for it naming the reason."""
+
+        self.expect_gone(
+            (sandbox,),
+            "a created sandbox the cluster places on another worker was not evicted with both opt-ins on "
+            "and no exclusion",
+        )
+        deadline = time.monotonic() + TEARDOWN_SECONDS
+        while True:
+            events = self._control.local_eviction_events(
+                sandbox.node_name, sandbox.sandbox_id, since_time=self._since_time
+            )
+            matching = [e for e in events if e.reason == NOT_PLACED_HERE_REASON and e.from_state == "created"]
+            if matching:
+                self._fixture.record("local_eviction_completed", asdict(matching[-1]))
+                return matching[-1]
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                f"no local_eviction_completed event with reason {NOT_PLACED_HERE_REASON} from created",
+                sandbox=asdict(sandbox),
+                events=[asdict(e) for e in events],
+                failure_evidence=lambda: self._evidence(sandbox.node_name, sandbox.sandbox_id),
+            )
+            self._fixture.wait(POLL_SECONDS)
+
     def _delete_if_present(self, node_name: str, sandbox_id: str) -> None:
         if self._control.node_sandbox_state(node_name, sandbox_id) is None:
             return
@@ -235,7 +337,11 @@ class IrrelevantLocalEvictionAssertions:
                 failure_evidence=lambda: self._evidence(sandbox.node_name, sandbox.sandbox_id),
             )
 
-    def expect_gone(self, sandboxes: tuple[AbsentSandbox, ...]) -> None:
+    def expect_gone(
+        self,
+        sandboxes: tuple[AbsentSandbox, ...],
+        message: str = "a sandbox the cluster reports absent was not evicted with both copies of the opt-in on",
+    ) -> None:
         """Within two node-ctl syncs and the teardown: no row, directory or old Firecracker.
 
         A full run is also asked for every `NUDGE_SECONDS`; one node-ctl does
@@ -252,7 +358,7 @@ class IrrelevantLocalEvictionAssertions:
                 return
             self._fixture.verify(
                 time.monotonic() < deadline,
-                "a sandbox the cluster reports absent was not evicted with both copies of the opt-in on",
+                message,
                 sandboxes=[asdict(s) for s in sandboxes],
                 seen=seen,
                 failure_evidence=lambda: self._evidence(node_name, *(s.sandbox_id for s in sandboxes)),
@@ -278,11 +384,17 @@ class IrrelevantLocalEvictionAssertions:
                 return
             self._fixture.wait(min(POLL_SECONDS, remaining))
 
+    def other_worker(self, worker: str) -> str:
+        return self._control.other_sandbox_worker_node(worker)
+
+    def node_id(self, worker: str) -> str:
+        return self._control.kube_node_id(worker)
+
     def expect_control_resident(self, worker: str, control_id: str) -> None:
         state = self._control.node_sandbox_state(worker, control_id)
         self._fixture.verify(
             state == "started",
-            "the worker no longer runs the scenario's sandbox, which the cluster still holds",
+            f"{worker} no longer runs sandbox {control_id}, which the cluster still holds",
             state=state,
             failure_evidence=lambda: self._evidence(worker, control_id),
         )

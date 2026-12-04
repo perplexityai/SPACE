@@ -38,6 +38,7 @@ from space_smoke.capabilities import (
     CallAnswer,
     ClusterDeletedEvictionAnswer,
     DrainPreviewRefused,
+    LocalEvictionEvent,
     DrainV2Status,
     NodeCliOutcome,
     ControllerLease,
@@ -889,6 +890,10 @@ def _sql_identifier_ish(value: str) -> str:
     return value
 
 
+def _sql_uuid_or_null(value: str | None) -> str:
+    return "NULL" if value is None else f"'{_sql_uuid(value)}'::uuid"
+
+
 def _sql_uuid_list(values: Sequence[str]) -> str:
     if not values:
         raise ValueError("refusing an empty id list")
@@ -1206,6 +1211,15 @@ SELECT id, lifecycle, placement, coalesce(active_node_id::text, ''),
        coalesce(target_node_id::text, ''), updated_at
   FROM sandboxes WHERE id = ANY('{{{sandbox_ids}}}'::uuid[]) ORDER BY id;
 """
+KUBE_NODE_ID_SQL = "SELECT node_id FROM node_k8s WHERE k8s_node_name = '{node_name}';"
+# Compare-and-set on the target the caller last read, and only on a started
+# row: the irrelevant-local eviction scenario's in-flight placement stand-in.
+POINT_SANDBOX_TARGET_NODE_SQL = """\
+UPDATE sandboxes SET target_node_id = {target}
+ WHERE id = '{sandbox_id}' AND lifecycle = 'started'
+   AND target_node_id IS NOT DISTINCT FROM {expected}
+ RETURNING id;
+"""
 STOPPED_RESIDENCY_SQL = """\
 SELECT lifecycle, coalesce(active_node_id::text, ''), placement, coalesce(evacuation_restore_target, '')
 FROM sandboxes WHERE id = '{sandbox_id}'::uuid;
@@ -1462,6 +1476,7 @@ SUSPEND_ROOTFS_OBJECTS = {BTRFS_SEND_V1: ROOTFS_SEND_FILE, "full": "rootfs"}
 # The AWS CLI's refusal when nothing listens on the endpoint.
 _OBJECT_STORE_UNREACHABLE = "Could not connect to the endpoint URL"
 RESTORE_FAILED_EVENT = "snapshot_restore_failed"
+LOCAL_EVICTION_COMPLETED_EVENT = "local_eviction_completed"
 # `space-volmgr jobs` prints a comfy-table: `│ <id> ┆ <status> ┆ ...`.
 _TRANSFER_JOB_ROW = re.compile(r"│\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*┆")
 # A storage URI's query can carry endpoint credentials; log evidence keeps the
@@ -9466,6 +9481,29 @@ class KindHarness:
         )
 
     def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
+        return self._create_platform_local_sandbox(like_sandbox_id, sandbox_id, start=start)
+
+    def create_unplaced_local_sandbox(self, like_sandbox_id: str, sandbox_id: str) -> str:
+        """A `created` row for `sandbox_id` on `like_sandbox_id`'s worker, which the cluster places elsewhere."""
+
+        self._require_isolated_kind("on-node operations")
+        pod = self._sandbox_pod_json(like_sandbox_id) or {}
+        worker = _kube_node_name(str(pod.get("spec", {}).get("nodeName") or ""))
+        rows = self.sandbox_row_states([sandbox_id])
+        here = self.kube_node_id(worker)
+        if (
+            len(rows) != 1
+            or rows[0].lifecycle != "started"
+            or rows[0].active_node_id in (None, here)
+            or rows[0].target_node_id == here
+        ):
+            raise SmokeConfigurationError(
+                f"refusing a local row for {sandbox_id} on {worker}: the cluster does not have it "
+                f"started on another node ({rows!r})"
+            )
+        return self._create_platform_local_sandbox(like_sandbox_id, sandbox_id, start=False)
+
+    def _create_platform_local_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
         self._require_isolated_kind("on-node operations")
         pod = self._sandbox_pod_json(like_sandbox_id) or {}
         node_name = str(pod.get("spec", {}).get("nodeName") or "")
@@ -9524,6 +9562,43 @@ class KindHarness:
 
     def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool:
         return self._firecracker_process(node_name, pid=process[0]) == process
+
+    def kube_node_id(self, node_name: str) -> str:
+        node_id = self._psql(
+            KUBE_NODE_ID_SQL.format(node_name=_kube_node_name(node_name)),
+            action=f"read {node_name}'s node id",
+        ).strip()
+        if not node_id:
+            raise RuntimeError(f"kube node {node_name} has no node_k8s row")
+        return _sql_uuid(node_id)
+
+    def point_sandbox_target_node(self, sandbox_id: str, node_id: str | None, *, expected: str | None) -> bool:
+        self._require_isolated_kind("sandbox row writes")
+        updated = self._psql(
+            POINT_SANDBOX_TARGET_NODE_SQL.format(
+                sandbox_id=_sql_uuid(sandbox_id),
+                target=_sql_uuid_or_null(node_id),
+                expected=_sql_uuid_or_null(expected),
+            ),
+            action="point the sandbox's target node",
+        )
+        return bool(self._returned_value(updated))
+
+    def local_eviction_events(self, node_name: str, sandbox_id: str, *, since_time: str) -> list[LocalEvictionEvent]:
+        return [
+            LocalEvictionEvent(
+                node_name=node,
+                reason=str(event.get("reason", "")),
+                from_state=str(event.get("from_state", "")),
+                local_path=str(event.get("local_path", "")),
+            )
+            for node, event in self._sandbox_events(
+                _sql_uuid(sandbox_id),
+                LOCAL_EVICTION_COMPLETED_EVENT,
+                node_names=[_kube_node_name(node_name)],
+                since_time=since_time,
+            )
+        ]
 
     # --- node-manager's execution allowlist ----------------------------------
     #
