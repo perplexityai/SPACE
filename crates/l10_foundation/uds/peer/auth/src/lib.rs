@@ -607,7 +607,7 @@ impl UdsPeerAuthorizer {
         }
 
         // Record on the gRPC server span (declared in
-        // `pplx-space-grpc-server`'s `GrpcMakeSpan`) so every handler that
+        // `pplx-space-request-spans`'s `GrpcServerSpan`) so every handler that
         // delegates UDS authorization here surfaces `rpc.client.peer_principal`
         // without each service having to record it locally.
         tracing::Span::current().record("rpc.client.peer_principal", principal.as_str());
