@@ -296,6 +296,12 @@ class ReportReads(unittest.TestCase):
         with self.assertRaises(InvariantViolation):
             drain.expect_evacuated(report, [paused], timeout=0)
 
+    def test_pinned_as_before_refuses_a_before_with_no_execution_row(self) -> None:
+        drain, _ = _assertions()
+        row = types.SimpleNamespace(lifecycle="suspended", placement="placed", active_node_id=NODE_ID)
+        with self.assertRaises(InvariantViolation):
+            drain.expect_pinned_as_before(object(), (row, []))  # type: ignore[arg-type]
+
     def test_a_released_one_counts_through_evacuated_total_alone(self) -> None:
         sandbox = "00000000-0000-4000-8000-00000000000c"
         drain, _ = _assertions()

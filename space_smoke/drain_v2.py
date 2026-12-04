@@ -98,6 +98,7 @@ from space_smoke.capabilities import (
     DrainV2Control,
     DrainV2Status,
     DurableLifecycleSandbox,
+    ExecutionRow,
     KindWarmPoolConfig,
     KindWorkerControl,
     RawCallSandbox,
@@ -138,6 +139,25 @@ ORPHANED_SANDBOXES_DRY_RUN_ENV = "SPACE_API_RECONCILER_DRY_RUN"
 # The only public API env a drain v2 scenario may touch: the API counts the
 # evacuating drains when it answers `:drain`.
 DRAIN_V2_API_ENV_KEYS: tuple[str, ...] = (DRAIN_V2_MAX_EVACUATING_ENV,)
+# The restore-source hard pin, off by default: with it on, a restore that
+# names its source node requires that node or a schedulable fallback, one
+# required `matchFields: metadata.name In` term per node
+# (`crates/l40_api/sandbox/pod`); off, the source is a preferred term only. A
+# released sandbox's wake still names the drained node as its source. Every
+# process that renders a restore pod reads it once, at start: the public
+# API's and the dedicated admin API's, and the cluster-controller's, whose
+# operation dispatcher runs a wake the API queues (Kind runs no inline
+# operations). By role.
+RESTORE_SOURCE_PIN_ENV = "SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN"
+RESTORE_SOURCE_PIN_ROLES: tuple[str, ...] = ("api", "admin-api", "controller")
+# The binary each role's pods run as PID 1, the process that reads it.
+RESTORE_SOURCE_PIN_PROCESSES: dict[str, str] = {
+    "api": "/space/bin/space-api-svc",
+    "admin-api": "/space/bin/space-api-svc",
+    "controller": "/space/bin/space-cluster-controller",
+}
+# The `matchFields` key and operator of a required node-name term.
+NODE_NAME_FIELD = "metadata.name"
 # The gone-node loops on, writing: what a scenario that hands a dead node to
 # them scopes to itself.
 LEGACY_LOOPS_ENV = {
@@ -483,6 +503,17 @@ def validate_drain_v2_api_overrides(overrides: Mapping[str, str]) -> None:
     for key, value in overrides.items():
         if _COUNT_VALUE.fullmatch(value) is None:
             raise ValueError(f"refusing {key}={value!r}")
+
+
+def validate_restore_source_pin(values: Mapping[str, str | None]) -> None:
+    """The pin by role: `true`, `false`, or None to unset."""
+
+    unknown = sorted(set(values) - set(RESTORE_SOURCE_PIN_ROLES))
+    if unknown:
+        raise ValueError(f"refusing restore-source pin roles {unknown}")
+    for role, value in values.items():
+        if value is not None and value not in _FLAG_VALUES:
+            raise ValueError(f"refusing {RESTORE_SOURCE_PIN_ENV}={value!r} on {role}")
 
 
 # --- The drain contract, as built ------------------------------------------
@@ -1154,6 +1185,119 @@ class DrainV2Assertions:
                 restore.release()
                 lease.release()
 
+    @contextmanager
+    def restore_source_pin(self, on: bool | None) -> Iterator[None]:
+        """Run the body with the restore-source hard pin on or off on every
+        process that renders a restore pod, the controller's included; None
+        leaves the bench's standing value. Either way the value each running
+        process started with is recorded, with its pod's uid and image id,
+        and once set it is checked there, not only on the Deployments. Under
+        the public-API mutation Lease and the controller-mutation Lease (held
+        for the rest of the run unless `v2_controller` holds it); the
+        standing value goes back when the body ends, the raw string each
+        Deployment held, unchecked, or unset where it was unset, and is
+        checked to be back on both."""
+
+        if on is None:
+            self._fixture.record("restore_source_pin_standing", self._control.restore_source_pin_env())
+            self._fixture.record(
+                "restore_source_pin_processes", self._control.restore_source_pin_in_processes()
+            )
+            yield
+            return
+        self._hold_controller_lease()
+        release = self._control.acquire_public_api_mutation()
+        lease = self._scope.defer("release the public API mutation lease", release)
+        standing = self._control.restore_source_pin_env()
+        self._fixture.record("restore_source_pin_standing", standing)
+
+        def running_pins() -> dict[str, dict[str, str | None]]:
+            running = self._control.restore_source_pin_in_processes()
+            return {role: {pod: read["pin"] for pod, read in pods.items()} for role, pods in running.items()}
+
+        def put_back() -> None:
+            self._control.put_back_restore_source_pin_env(standing)
+            running = running_pins()
+            if any(value != standing[role] for role, pods in running.items() for value in pods.values()):
+                raise RuntimeError(
+                    f"the processes run the restore-source pin {running}, not the standing {standing}"
+                )
+
+        restore = self._scope.defer("put the standing restore-source pin back", put_back, critical=True)
+        try:
+            value = "true" if on else "false"
+            self._control.set_restore_source_pin_env({role: value for role in standing})
+            running = self._control.restore_source_pin_in_processes()
+            self._fixture.record("restore_source_pin_processes", running)
+            self._fixture.verify(
+                set(running) == set(standing)
+                and all(
+                    pods and all(read["pin"] == value for read in pods.values())
+                    for pods in running.values()
+                ),
+                "a process that renders restore pods does not run the restore-source pin set",
+                expected=value,
+                running=running,
+            )
+            yield
+        finally:
+            with self._fixture.phase("put the standing restore-source pin back"):
+                restore.release()
+                lease.release()
+
+    def expect_restore_pod_affinity(self, sandbox_id: str, *, pinned: bool | None) -> dict[str, Any]:
+        """The node affinity of the pod the sandbox's wake runs in, the one
+        bound to the node it runs on, recorded with every pod of it and that
+        placement. With `pinned`, the restore-source hard pin shows in it:
+        every required term names one node by `metadata.name In`, the pod's
+        node among them. With `pinned` False, no required term names a node
+        by name. None records it only. The pod."""
+
+        bare = self.bare_id(sandbox_id)
+        pods = self._control.sandbox_pod_node_affinity(bare)
+        placement = self._control.sandbox_pod_placement(bare)
+        node = None if placement is None else placement.node_name
+        current = [pod for pod in pods if not pod["deleting"] and node and pod["node_name"] == node]
+
+        def named(term: Mapping[str, Any]) -> list[str]:
+            return [
+                str(value)
+                for field in term.get("matchFields") or []
+                if field.get("key") == NODE_NAME_FIELD and field.get("operator") == "In"
+                for value in field.get("values") or []
+            ]
+
+        pod = current[0] if len(current) == 1 else None
+        terms = [] if pod is None else list(pod["required_terms"])
+        names = [named(term) for term in terms]
+        evidence = {
+            "pods": pods,
+            "placement_node": node,
+            "running_pod": None if pod is None else pod["pod_name"],
+            "required_node_names": names,
+            "source_node_named": any(self.node_name in each for each in names),
+            "source_node": self.node_name,
+        }
+        self._fixture.record(f"restore_pod_affinity_{bare}", evidence)
+        self._fixture.verify(
+            pod is not None, "the woken sandbox has no one pod bound to the node it runs on", **evidence
+        )
+        assert pod is not None
+        if pinned is True:
+            self._fixture.verify(
+                bool(terms) and all(names) and any(node in each for each in names),
+                "with the restore-source hard pin on, the restore pod carries no required "
+                "metadata.name term for every node it may run on",
+                **evidence,
+            )
+        elif pinned is False:
+            self._fixture.verify(
+                not any(names),
+                "with the restore-source hard pin off, the restore pod requires a node by name",
+                **evidence,
+            )
+        return pod
+
     def create_resident(
         self,
         *,
@@ -1423,6 +1567,84 @@ class DrainV2Assertions:
         next user call wakes it wherever the scheduler places it."""
 
         self.expect_all_evacuated([sandbox_id], timeout=timeout)
+
+    def pins(self, sandbox: CommandSandbox) -> tuple[SandboxRowState, list[ExecutionRow]]:
+        """The sandbox's row and its execution rows, for
+        [`expect_pinned_as_before`] to compare with."""
+
+        bare = self.bare_id(sandbox.sandbox_id)
+        return self.row_states([sandbox])[bare], self._control.sandbox_executions(bare)
+
+    def expect_pinned_as_before(
+        self, sandbox: CommandSandbox, before: tuple[SandboxRowState, list[ExecutionRow]]
+    ) -> SandboxRowState:
+        """A drain alone released nothing of the sandbox: its row is still
+        `suspended` with the lifecycle, placement and both node columns it had
+        in `before` ([`pins`]), naming the drained node, and its execution rows
+        are the same rows, in the same states. A `before` with no execution row
+        fails before anything is read: an empty list compares equal to an empty
+        list and shows nothing. Reads only the control plane."""
+
+        row_before, executions_before = before
+        self._fixture.verify(
+            bool(executions_before),
+            "the suspended sandbox had no execution row before the drain: an empty list "
+            "compares equal to an empty list and shows nothing",
+            before=row_before.__dict__,
+        )
+        row, executions = self.pins(sandbox)
+
+        def placement(each: SandboxRowState) -> tuple[str, str, str | None, str | None]:
+            return each.lifecycle, each.placement, each.active_node_id, each.target_node_id
+
+        self._fixture.verify(
+            placement(row) == placement(row_before)
+            and row.lifecycle == "suspended"
+            and self.node_id.lower()
+            in {(node or "").lower() for node in (row.active_node_id, row.target_node_id)}
+            and executions == executions_before,
+            "a drain alone changed a suspended sandbox's pin or its execution rows",
+            before=row_before.__dict__,
+            now=row.__dict__,
+            executions_before=[asdict(each) for each in executions_before],
+            executions_now=[asdict(each) for each in executions],
+            drained_node_id=self.node_id,
+        )
+        return row
+
+    def expect_released(self, sandbox_id: str) -> SandboxRowState:
+        """`:terminate`'s pin repair released the sandbox's pin: its row is
+        `suspended` and
+        `unplaced` and names no node, neither active nor target, and its
+        newest ready full snapshot is stored. A target on any node fails: a
+        suspend leaves the row's target on its worker, and only a release
+        clears it. The row is read whole (the row-state projection carries
+        both node columns, a NULL as None), and a read that doesn't return
+        exactly this sandbox's row fails. Reads only the control plane, so it
+        holds with the node gone, and after an undrain; the row."""
+
+        bare = self.bare_id(sandbox_id)
+        rows = self._control.sandbox_row_states([bare])
+        row = rows[0] if len(rows) == 1 and rows[0].sandbox_id == bare else None
+        snapshots = self.ready_snapshots(sandbox_id)
+        newest = snapshots[-1] if snapshots else None
+        durable = newest is not None and newest.storage_location_count > 0
+        self._fixture.verify(
+            row is not None
+            and row.lifecycle == "suspended"
+            and row.placement == "unplaced"
+            and row.active_node_id is None
+            and row.target_node_id is None
+            and durable,
+            "a sandbox the drain should have released is not suspended and unplaced, naming no "
+            "node active or target, with a stored full snapshot",
+            sandbox_id=bare,
+            rows=[each.__dict__ for each in rows],
+            newest_snapshot=None if newest is None else asdict(newest),
+            drained_node_id=self.node_id,
+        )
+        assert row is not None
+        return row
 
     def expect_back_at_home(self, sandbox_id: str, lifecycle: str, *, timeout: float = WAKE_SECONDS) -> None:
         """The sandbox is `lifecycle` again on the worker the drain was on."""
@@ -2029,6 +2251,37 @@ class DrainV2Assertions:
 
         return self._control.ready_full_snapshots(self.bare_id(sandbox_id))
 
+    def expect_new_capture(
+        self, sandbox_id: str, *, besides: Iterable[str] = (), timeout: float = NODE_SUSPEND_SECONDS
+    ) -> SnapshotRecord:
+        """The capture the sandbox's last suspend made: once it is
+        `suspended`, its newest ready full snapshot, stored, and none of
+        `besides` (artifact ids)."""
+
+        known = {artifact.lower() for artifact in besides}
+        deadline = time.monotonic() + timeout
+        while True:
+            lifecycle, _ = self.residency(sandbox_id)
+            snapshots = self.ready_snapshots(sandbox_id)
+            newest = snapshots[-1] if snapshots else None
+            if (
+                lifecycle == "suspended"
+                and newest is not None
+                and newest.storage_location_count > 0
+                and newest.artifact_id.lower() not in known
+            ):
+                self._fixture.record(f"capture_{self.bare_id(sandbox_id)}_{len(snapshots)}", asdict(newest))
+                return newest
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the sandbox's suspend never left a new stored full capture",
+                sandbox_id=self.bare_id(sandbox_id),
+                lifecycle=lifecycle,
+                newest=None if newest is None else asdict(newest),
+                besides=sorted(known),
+            )
+            self._fixture.wait(3)
+
     def expect_lifecycle(self, sandbox_id: str, lifecycle: str, *, timeout: float = WAKE_SECONDS) -> None:
         """The sandbox reaches `lifecycle` on some node."""
 
@@ -2159,6 +2412,62 @@ class DrainV2Assertions:
             for entry in report.get("pending", [])
             if isinstance(entry, dict)
         }
+
+    def expect_listed_evacuated(
+        self, sandbox_id: str, artifact_id: str, *, timeout: float = DRAINED_SECONDS
+    ) -> dict[str, Any]:
+        """A report the controller stored under the drain's generation lists
+        the sandbox evacuated as a full snapshot of exactly `artifact_id`:
+        the node's own copy. Read from the stored report, the only one that
+        names the artifact. One naming another artifact fails; a drain that
+        reaches `drained` with no report listing the sandbox leaves the run
+        inconclusive, since the node no longer held a copy to list. The
+        stored report."""
+
+        bare = self.bare_id(sandbox_id)
+        deadline = time.monotonic() + timeout
+        while True:
+            drained = self.drain_phase() == "drained"
+            status = self._control.drain_v2_status(self.node_id)
+            record = None if status is None else status.status
+            report = None if record is None else record.get("report")
+            if (
+                isinstance(report, dict)
+                and record is not None
+                and record.get(STATUS_GENERATION_FIELD) == self.generation
+            ):
+                listed = [
+                    entry
+                    for entry in report.get("evacuated", [])
+                    if isinstance(entry, dict) and str(entry.get("sandbox_id")) == bare
+                ]
+                if listed:
+                    self._fixture.record(f"listed_evacuated_{bare}", listed)
+                    self._fixture.verify(
+                        all(
+                            str(entry.get("artifact_id")).lower() == artifact_id.lower()
+                            and artifact_kind(entry.get(EVACUATED_KIND_FIELD)) == EVACUATED_FULL
+                            for entry in listed
+                        ),
+                        "the node listed the sandbox evacuated with another artifact than its own copy",
+                        sandbox_id=bare,
+                        listed=listed,
+                        expected=artifact_id,
+                    )
+                    return report
+            if drained:
+                self._fixture.record(f"unlisted_at_drained_{bare}", report)
+                raise InconclusiveSmoke(
+                    f"the drain reached drained with no stored report listing {bare}: the node no "
+                    "longer held its copy, so the case this run sets up did not arise"
+                )
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "no stored report under the drain's generation listed the sandbox",
+                sandbox_id=bare,
+                report=report,
+            )
+            self._fixture.wait(REPORT_POLL_SECONDS)
 
     def evacuated_residents(self, report: dict[str, Any], residents: Iterable[str]) -> set[str]:
         """The residents (sandbox ids, either form) the report lists
@@ -3339,6 +3648,19 @@ class DrainV2Assertions:
         )
         return not exists
 
+    def expect_node_gone(self) -> None:
+        """The drained worker's node row and its Kubernetes Node are both gone."""
+
+        row = self._control.node_row_exists(self.node_id)
+        uid = self._control.kube_node_uid(self.node_name)
+        self._fixture.record("node_gone", {"node_row": row, "kube_node_uid": uid})
+        self._fixture.verify(
+            not row and uid is None,
+            "the terminated worker's node row or Kubernetes Node is still there",
+            node_row=row,
+            kube_node_uid=uid,
+        )
+
     def expect_node_row_deleted_without_tombstone(self, *, timeout: float) -> None:
         """Wait until the node's row is gone, deleted by whoever owns it
         then, and verify nothing tombstoned it."""
@@ -3390,7 +3712,11 @@ class DrainV2Assertions:
         self._fixture.record("come_back_seconds", steps)
 
     def terminate(
-        self, *, timeout: float = 600, after_dispatch: Callable[[], None] | None = None
+        self,
+        *,
+        timeout: float = 600,
+        after_dispatch: Callable[[], None] | None = None,
+        after_row_deleted: Callable[[], None] | None = None,
     ) -> None:
         """`:terminate` reaches the worker's instance through the `aws`
         terminator and Kind's fake EC2. Once the controller records the
@@ -3404,6 +3730,10 @@ class DrainV2Assertions:
         running, it reads what the fake saw and marks the instance
         terminated, judging nothing. The worker stops, and its start is
         armed, even when `after_dispatch` raises.
+
+        `after_row_deleted` runs once the row is gone, while the worker is
+        still stopped with its Node deleted, before it comes back; should it
+        raise, cleanup starts the worker.
 
         Runs inside `v2_controller` after `give_fake_instance`.
         """
@@ -3419,6 +3749,9 @@ class DrainV2Assertions:
         steps["worker_stopped"] = round(time.monotonic() - started, 1)
         self._expect_row_deleted_without_tombstone(timeout=timeout)
         steps["row_deleted"] = round(time.monotonic() - started, 1)
+        if after_row_deleted is not None:
+            after_row_deleted()
+            steps["after_row_deleted"] = round(time.monotonic() - started, 1)
         self._fixture.record("terminate_seconds", steps)
         self._come_back(restart, replacement, timeout=timeout)
         self._fixture.record(

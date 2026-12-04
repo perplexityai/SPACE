@@ -134,12 +134,15 @@ from space_smoke.drain_v2 import (
     PREVIEW_BUSY_REASON,
     PREVIEW_BUSY_RETRY_SECONDS,
     PREVIEW_BUSY_STATUS,
+    RESTORE_SOURCE_PIN_ENV,
+    RESTORE_SOURCE_PIN_PROCESSES,
     validate_drain_v2_api_keys,
     validate_drain_v2_api_overrides,
     validate_drain_v2_keys,
     validate_drain_v2_overrides,
     validate_fake_instance_id,
     validate_fake_provider_id,
+    validate_restore_source_pin,
 )
 from space_smoke.environment_placement_gate import (
     GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
@@ -6748,7 +6751,11 @@ class KindHarness:
         return sorted(_kube_node_name(line.split("/", 1)[-1]) for line in result.stdout.split() if line)
 
     def public_api_pod_names(self) -> list[str]:
-        name = self._public_api_deployment()
+        return self._ready_deployment_pod_names(self._public_api_deployment())
+
+    def _ready_deployment_pod_names(self, name: str) -> list[str]:
+        """The Deployment's Running, Ready, not-terminating pods, sorted."""
+
         deployment = json.loads(
             _require_ok(
                 self.kubectl("get", "deploy", name, "-o", "json", timeout=15),
@@ -8633,6 +8640,137 @@ class KindHarness:
             )
             self.wait_public_api_rollout(timeout=240)
         self.wait_public_api_ready(timeout=120)
+
+    # --- the restore-source pin ---------------------------------------------
+    #
+    # Read once, at start, by every process that renders a restore pod: the
+    # public API's and the dedicated admin API's, the same binary, and the
+    # cluster-controller's, whose operation dispatcher runs queued wakes.
+
+    def _restore_source_pin_deployments(self) -> dict[str, str]:
+        deployments = {"api": self._public_api_deployment()}
+        admin = self._admin_api_deployment()
+        if admin is not None:
+            deployments["admin-api"] = admin
+        deployments["controller"] = self._controller_deployment()
+        return deployments
+
+    def restore_source_pin_env(self) -> dict[str, str | None]:
+        return {
+            role: self._deployment_env_literals(name, (RESTORE_SOURCE_PIN_ENV,))[RESTORE_SOURCE_PIN_ENV]
+            for role, name in self._restore_source_pin_deployments().items()
+        }
+
+    def set_restore_source_pin_env(self, values: Mapping[str, str | None]) -> None:
+        validate_restore_source_pin(values)
+        self._write_restore_source_pin_env(values)
+
+    def put_back_restore_source_pin_env(self, standing: Mapping[str, str | None]) -> None:
+        # The standing strings as read, unchecked: a value the scenario never set.
+        self._write_restore_source_pin_env(standing)
+
+    def _write_restore_source_pin_env(self, values: Mapping[str, str | None]) -> None:
+        action = "set the restore-source pin"
+        self._require_isolated_kind(action)
+        deployments = self._restore_source_pin_deployments()
+        missing = sorted(set(values) - set(deployments))
+        if missing:
+            raise SmokeConfigurationError(f"refusing the restore-source pin on absent Deployments {missing}")
+        apis = {role: value for role, value in values.items() if role != "controller"}
+        if apis:
+            ownership = self._held_public_api_lease(action)
+            self._renew_lease(ownership, action)
+            rolling: list[str] = []
+            with contextlib.ExitStack() as paces:
+                for role, value in apis.items():
+                    name = deployments[role]
+                    paces.enter_context(self._fast_rollout(name, ownership))
+                    if self._set_deployment_env_only(name, {RESTORE_SOURCE_PIN_ENV: value}):
+                        rolling.append(name)
+                for name in rolling:
+                    self._await_deployment_rollout(name, timeout=300)
+            self.wait_public_api_ready(timeout=120)
+        if "controller" in values:
+            # Under the caller's controller-mutation Lease, at the chart's pace.
+            self._set_controller_env({RESTORE_SOURCE_PIN_ENV: values["controller"]}, action)
+        written = {role: value for role, value in self.restore_source_pin_env().items() if role in values}
+        if written != dict(values):
+            raise RuntimeError(f"the restore-source pin reads {written}, not the {dict(values)} written")
+
+    def restore_source_pin_in_processes(self) -> dict[str, dict[str, dict[str, str | None]]]:
+        # Filtered in the pod: no other variable of the process leaves it. The
+        # environment is read as its own step, so a read that fails fails the
+        # call; only a read that succeeds with no entry means the pin is unset.
+        script = (
+            "tr '\\0' '\\n' < /proc/1/cmdline | head -n 1; "
+            "environ=$(tr '\\0' '\\n' < /proc/1/environ) "
+            "|| { echo 'cannot read /proc/1/environ' >&2; exit 3; }; "
+            f"printf '%s\\n' \"$environ\" | grep -E '^{RESTORE_SOURCE_PIN_ENV}=' || [ $? -eq 1 ]"
+        )
+        running: dict[str, dict[str, dict[str, str | None]]] = {}
+        for role, name in self._restore_source_pin_deployments().items():
+            container = self._public_api_container(name)
+            process = RESTORE_SOURCE_PIN_PROCESSES[role]
+            pods: dict[str, dict[str, str | None]] = {}
+            for pod in self._ready_deployment_pod_names(name):
+                result = self.kubectl("exec", pod, "-c", container, "--", "sh", "-c", script, timeout=30)
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"read the restore-source pin of {pod}'s process failed ({result.returncode}): "
+                        f"{result.stderr.strip()[:300]}"
+                    )
+                lines = result.stdout.splitlines()
+                if not lines or lines[0] != process:
+                    raise SmokeConfigurationError(
+                        f"PID 1 of {pod} is {lines[0] if lines else 'unreadable'!r}, not {process}"
+                    )
+                pinned = [line.split("=", 1)[1] for line in lines[1:]]
+                if len(pinned) > 1:
+                    raise SmokeConfigurationError(f"{pod}'s process holds {RESTORE_SOURCE_PIN_ENV} twice")
+                described = json.loads(
+                    _require_ok(self.kubectl("get", "pod", pod, "-o", "json", timeout=15), f"read {pod}")
+                    or "{}"
+                )
+                statuses = [
+                    status
+                    for status in (described.get("status") or {}).get("containerStatuses") or []
+                    if status.get("name") == container
+                ]
+                pods[pod] = {
+                    "pin": pinned[0] if pinned else None,
+                    "uid": (described.get("metadata") or {}).get("uid"),
+                    "node": (described.get("spec") or {}).get("nodeName"),
+                    "image": statuses[0].get("image") if statuses else None,
+                    "image_id": statuses[0].get("imageID") if statuses else None,
+                }
+            if not pods:
+                raise SmokeConfigurationError(f"{name} has no ready pod whose process could be read")
+            running[role] = pods
+        return running
+
+    def sandbox_pod_node_affinity(self, sandbox_id: str) -> list[dict[str, Any]]:
+        result = self.kubectl(
+            "get", "pods", "-l", f"{SANDBOX_ID_LABEL}={_sql_uuid(sandbox_id)}",
+            "-o", "json", timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "list sandbox pods")
+        pods = []
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            spec = pod.get("spec") or {}
+            node_affinity = (spec.get("affinity") or {}).get("nodeAffinity") or {}
+            required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+            pods.append({
+                "pod_name": metadata.get("name"),
+                "uid": metadata.get("uid"),
+                "deleting": bool(metadata.get("deletionTimestamp")),
+                "phase": (pod.get("status") or {}).get("phase"),
+                "node_name": spec.get("nodeName"),
+                "required_terms": required.get("nodeSelectorTerms") or [],
+                "preferred_terms": node_affinity.get("preferredDuringSchedulingIgnoredDuringExecution") or [],
+            })
+        return sorted(pods, key=lambda pod: str(pod["pod_name"]))
 
     def kind_node_provider_id(self, node_name: str) -> str:
         node = _kube_node_name(node_name)
