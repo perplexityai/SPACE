@@ -25,6 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -40,6 +41,7 @@ from space_smoke.capabilities import (
     DrainPreviewRefused,
     DrainV2Status,
     NodeCliOutcome,
+    CatalogRowSnapshot,
     ControllerLease,
     ControllerPod,
     NodeContainer,
@@ -74,6 +76,8 @@ from space_smoke.capabilities import (
     AdminNodeView,
     SandboxResidency,
     SandboxRowState,
+    PublishedExecution,
+    RuntimeEnvironmentSnapshot,
     StoppedResidency,
     EncryptedSnapshotObservation,
     ExecutionRow,
@@ -781,6 +785,13 @@ def _is_warm_pool_readiness_controller_lease(document: Mapping[str, object]) -> 
     return _has_lease_holder_marker(document, CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION)
 
 
+def _is_runtime_upgrade_controller_lease(document: Mapping[str, object]) -> bool:
+    marker = _lease_annotations(document).get(RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION)
+    spec = document.get("spec")
+    holder = spec.get("holderIdentity") if isinstance(spec, dict) else None
+    return isinstance(marker, str) and bool(marker) and marker == holder
+
+
 def _append_lease_annotation_ops(
     patch: list[dict[str, object]],
     metadata: Mapping[str, object],
@@ -928,6 +939,150 @@ def _sql_identifier_ish(value: str) -> str:
     if not value or not all(ch.isalnum() or ch == "_" for ch in value):
         raise ValueError(f"unexpected artifact kind: {value!r}")
     return value
+
+
+_ENVIRONMENT_REF = re.compile(r"^(sha256|blake3):[0-9a-f]{64}$")
+_ENVIRONMENT_STATES = frozenset({"allowed", "deprecated", "blocked"})
+# How long the stopped runtime upgrade trigger may take, from the server's
+# budgets. It bounds the boot by `NODE_RPC_BLOCKING_BUDGET`, `NODE_RPC_TIMEOUT`
+# (150 s) less `BLOCKING_WAIT_MARGIN_SECS` (15 s): 135 s. Then it retires the
+# execution: the backup enqueue dials the disk node's node-api by name within
+# `POD_WORKER_CONNECT_TIMEOUT` (3 s) and its call is bounded only by
+# `NODE_RPC_TIMEOUT` (150 s), around a pod read and a pod delete. That's
+# 288 s, plus 30 s for the Kubernetes and database calls. (The enqueue's
+# retries of a transient refusal end at the boot's phase deadline.)
+_UPGRADE_STOPPED_RUNTIME_TIMEOUT_SECONDS = 135 + 3 + 150 + 30
+
+
+def _require_restorable_states(snapshot: RuntimeEnvironmentSnapshot) -> None:
+    """Refuse a captured policy whose states or reasons the restore couldn't write back."""
+
+    unknown = sorted({state for _, state, _ in snapshot.states if state not in _ENVIRONMENT_STATES})
+    if unknown:
+        raise SmokeConfigurationError(
+            f"the runtime environment policy holds states {unknown} the scenario can't restore; "
+            f"it handles only {sorted(_ENVIRONMENT_STATES)}"
+        )
+    if snapshot.policy_reason is not None and not (1 <= len(snapshot.policy_reason) <= 1024):
+        raise SmokeConfigurationError("the runtime environment policy reason has an unrestorable length")
+    for _, _, reason in snapshot.states:
+        if not (1 <= len(reason) <= 1024):
+            raise SmokeConfigurationError("a runtime environment state reason has an unrestorable length")
+
+
+def _sql_reason_expr(reason: str | None) -> str:
+    if reason is None:
+        return "NULL"
+    if not (1 <= len(reason) <= 1024):
+        raise ValueError(f"unexpected policy reason length: {len(reason)}")
+    return f"convert_from(decode('{reason.encode('utf-8').hex()}', 'hex'), 'UTF8')"
+
+
+def _recorded_runtime_upgrade_env(
+    recorded: str,
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    from space_smoke.runtime_upgrade import API_ENV_KEYS, CONTROLLER_ENV_KEYS, validate_runtime_upgrade_env
+
+    try:
+        payload = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded runtime-upgrade env is not JSON") from error
+    api = payload.get("api") if isinstance(payload, dict) else None
+    controller = payload.get("controller") if isinstance(payload, dict) else None
+    if (
+        not isinstance(api, dict)
+        or not isinstance(controller, dict)
+        or set(api) != set(API_ENV_KEYS)
+        or set(controller) != set(CONTROLLER_ENV_KEYS)
+        or not all(v is None or isinstance(v, str) for v in (*api.values(), *controller.values()))
+    ):
+        raise SmokeConfigurationError("the recorded runtime-upgrade env holds unrestorable entries")
+    validate_runtime_upgrade_env(api, controller)
+    return dict(api), dict(controller)
+
+
+def _recorded_runtime_upgrade_policy(
+    recorded: str,
+) -> tuple[RuntimeEnvironmentSnapshot, tuple[str, ...]]:
+    try:
+        payload = json.loads(recorded)
+        raw = payload["snapshot"]
+        snapshot = RuntimeEnvironmentSnapshot(
+            catalog=tuple(
+                CatalogRowSnapshot(
+                    _sql_environment_ref(row["environment_ref"]),
+                    tuple(_sql_environment_ref(e) for e in row["upgrade_edges"]),
+                    tuple(_sql_environment_ref(e) for e in row["memory_edges"]),
+                    _sql_epoch(row["retired_at_epoch"]) if row["retired_at_epoch"] is not None else None,
+                )
+                for row in raw["catalog"]
+            ),
+            default_environment_ref=(
+                _sql_environment_ref(raw["default_environment_ref"])
+                if raw["default_environment_ref"] is not None
+                else None
+            ),
+            legacy_unbound_allowed=raw["legacy_unbound_allowed"],
+            states=tuple((_sql_environment_ref(r), str(s), str(rsn)) for r, s, rsn in raw["states"]),
+            policy_reason=raw.get("policy_reason"),
+        )
+        seeded = tuple(_sql_environment_ref(ref) for ref in payload.get("seeded_refs") or ())
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise SmokeConfigurationError("the recorded runtime-upgrade policy cannot be restored") from error
+    if snapshot.legacy_unbound_allowed not in (True, False, None) or (
+        snapshot.policy_reason is not None and not isinstance(snapshot.policy_reason, str)
+    ):
+        raise SmokeConfigurationError("the recorded runtime-upgrade policy holds invalid fields")
+    _require_restorable_states(snapshot)
+    return snapshot, seeded
+
+
+def _sql_environment_ref(value: str) -> str:
+    if not _ENVIRONMENT_REF.fullmatch(value):
+        raise ValueError(f"unexpected environment reference: {value!r}")
+    return value
+
+
+def _sql_epoch(value: str) -> str:
+    if not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", value):
+        raise ValueError(f"unexpected epoch: {value!r}")
+    return value
+
+
+def _sql_edges(text: str, column: str) -> tuple[str, ...]:
+    """A `TEXT[]` of environment references in its text form, `{a,b}`."""
+
+    if not (text.startswith("{") and text.endswith("}")):
+        raise ValueError(f"unexpected {column}: {text!r}")
+    inner = text[1:-1]
+    return tuple(_sql_environment_ref(edge) for edge in inner.split(",")) if inner else ()
+
+
+def _catalog_row(reference: str, columns: str) -> CatalogRowSnapshot:
+    """A `RUNTIME_ENVIRONMENT_SNAPSHOT_SQL` catalog row: `{upgrade}|{memory}|epoch`."""
+
+    parts = columns.split("|")
+    if len(parts) != 3:
+        raise ValueError(f"unexpected catalog columns: {columns!r}")
+    upgrade_text, memory_text, retired_text = parts
+    return CatalogRowSnapshot(
+        environment_ref=_sql_environment_ref(reference),
+        upgrade_edges=_sql_edges(upgrade_text, "upgrade edges"),
+        memory_edges=_sql_edges(memory_text, "memory edges"),
+        retired_at_epoch=_sql_epoch(retired_text) if retired_text else None,
+    )
+
+
+def _sql_version(value: str) -> str:
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", value):
+        raise ValueError(f"unexpected version: {value!r}")
+    return value
+
+
+def _sql_environment_refs(values: Sequence[str]) -> str:
+    """A SQL list of references; one that can match nothing when empty."""
+
+    return ", ".join(f"'{_sql_environment_ref(value)}'" for value in values) or "''"
 
 
 def _sql_uuid_list(values: Sequence[str]) -> str:
@@ -1179,6 +1334,9 @@ ACTIVATION_UPGRADE_POLICY_SOURCE_ANNOTATION = "space.pplx.net/smoke-activation-u
 # The template campaign's controller settings a run recorded before writing
 # them, put back by the next holder's repair as the gate's are.
 TEMPLATE_CAMPAIGN_ENV_ANNOTATION = "space.pplx.net/smoke-template-campaign-env"
+RUNTIME_UPGRADE_ENV_ANNOTATION = "space.pplx.net/smoke-runtime-upgrade-env"
+RUNTIME_UPGRADE_POLICY_ANNOTATION = "space.pplx.net/smoke-runtime-upgrade-policy"
+RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION = "space.pplx.net/smoke-runtime-upgrade-controller-holder"
 NETWORK_POOL_MAX_SLOTS_ANNOTATION = "space.pplx.net/smoke-network-pool-max-slots"
 NETWORK_POOL_MAX_SLOTS_ENV = "SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS"
 # Mirrors `DEFAULT_MAX_SLOTS` in `crates/l40_api/node/mgr/server/src/net.rs` for
@@ -1326,10 +1484,132 @@ STOPPED_RESIDENCY_SQL = """\
 SELECT lifecycle, coalesce(active_node_id::text, ''), placement, coalesce(evacuation_restore_target, '')
 FROM sandboxes WHERE id = '{sandbox_id}'::uuid;
 """
+# The pod runtime-upgrade scenario (`space_smoke.runtime_upgrade`). Every
+# value is validated by `_sql_environment_ref` and friends before formatting.
+PUBLISHED_EXECUTION_SQL = """\
+SELECT COALESCE(LOWER(TRIM(status)), ''), COALESCE(execution_metadata->>'environment', '')
+  FROM sandbox_observed_states WHERE sandbox_id = '{sandbox_id}'::uuid;
+"""
+# A catalog row carries the three columns the seed's upsert overwrites, so the
+# restore can put them back: `upgrade_edges` and `memory_edges` in their text
+# form and `retired_at` as epoch seconds ('' for NULL), joined by '|'.
+RUNTIME_ENVIRONMENT_SNAPSHOT_SQL = """\
+SELECT 'catalog', environment_ref,
+       upgrade_edges::text || '|' || memory_edges::text || '|'
+           || COALESCE(EXTRACT(EPOCH FROM retired_at)::text, '')
+  FROM runtime_environments
+UNION ALL
+SELECT 'policy', COALESCE(default_environment_ref, ''),
+       COALESCE(legacy_unbound_allowed::text, '') || '|'
+           || COALESCE(encode(convert_to(reason, 'UTF8'), 'hex'), '')
+  FROM runtime_environment_policy
+UNION ALL
+SELECT 'state', environment_ref,
+       state || '|' || encode(convert_to(reason, 'UTF8'), 'hex')
+  FROM runtime_environment_states;
+"""
+# Synchronize with `crates/l30_storage/runtime/environment/catalog/store/src/certifications.rs`
+# (`CATALOG_AGGREGATE_LOCK_KEY` / `CATALOG_AGGREGATE_LOCK_SEED`), and keep only
+# memory edges the seeded upgrade edges still hold (`runtime_environments_memory_edges_check`).
+CATALOG_AGGREGATE_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('runtime_environments edges'::text, 412667309::bigint));"
+)
+SEED_RUNTIME_ENVIRONMENT_ROW_SQL = (
+    "INSERT INTO runtime_environments "
+    "(environment_ref, runtime, runtime_version, kernel_version, state_format_name, state_format_version, upgrade_edges) "
+    "VALUES ('{ref}', 'firecracker', '{version}', '{kernel}', 'firecracker-snapshot', '{format}', ARRAY[{edges}]::text[]) "
+    "ON CONFLICT (environment_ref) DO UPDATE SET upgrade_edges = EXCLUDED.upgrade_edges, "
+    "memory_edges = ARRAY(SELECT edge FROM unnest(runtime_environments.memory_edges) AS edge "
+    "WHERE edge = ANY(EXCLUDED.upgrade_edges)), retired_at = NULL, updated_at = NOW();"
+)
+# Clear `default_environment_ref` before changing `runtime_environment_states`
+# (`runtime_environment_policy_default_fkey` isn't deferrable), restore uncertified
+# standing catalog rows verbatim, and recompute certified rows from `node_environment_certifications`.
+RESTORE_RUNTIME_ENVIRONMENTS_SQL = """\
+BEGIN;
+{advisory_lock}
+UPDATE runtime_environment_policy
+   SET default_environment_ref = NULL, legacy_unbound_allowed = {legacy},
+       generation = generation + 1, reason = {policy_reason},
+       updated_by_user_id = NULL, updated_at = NOW();
+DELETE FROM runtime_environment_states WHERE environment_ref IN ({delete_state_refs});
+{state_upserts}
+UPDATE runtime_environment_policy SET default_environment_ref = {default};
+DELETE FROM runtime_environments
+ WHERE environment_ref IN ({delete_catalog_refs})
+   AND NOT EXISTS (
+       SELECT 1 FROM node_environment_certifications c
+        WHERE c.environment_ref = runtime_environments.environment_ref
+   );
+{catalog_updates}
+WITH source AS (
+    SELECT DISTINCT environment_ref FROM node_environment_certifications
+     WHERE environment_ref IN ({recompute_refs})
+),
+candidate AS (
+    SELECT DISTINCT c.environment_ref AS source, edge.target
+      FROM node_environment_certifications c
+      CROSS JOIN LATERAL unnest(c.upgrade_edges) AS edge(target)
+     WHERE c.environment_ref IN ({recompute_refs})
+),
+verdict AS (
+    SELECT candidate.source, candidate.target,
+           NOT EXISTS (
+               SELECT 1 FROM node_environment_certifications v
+               JOIN node_environment_certifications k
+                 ON k.node_id = v.node_id AND k.environment_ref = candidate.target
+              WHERE v.environment_ref = candidate.source AND NOT (v.upgrade_edges @> ARRAY[candidate.target])
+           ) AS upgrade,
+           NOT EXISTS (
+               SELECT 1 FROM node_environment_certifications v
+               JOIN node_environment_certifications k
+                 ON k.node_id = v.node_id AND k.environment_ref = candidate.target
+              WHERE v.environment_ref = candidate.source AND NOT (v.memory_edges @> ARRAY[candidate.target])
+           ) AS memory
+      FROM candidate
+),
+aggregate AS (
+    SELECT source.environment_ref,
+           COALESCE(array_agg(verdict.target ORDER BY verdict.target COLLATE "C") FILTER (WHERE verdict.upgrade), '{{}}') AS upgrade_edges,
+           COALESCE(array_agg(verdict.target ORDER BY verdict.target COLLATE "C") FILTER (WHERE verdict.upgrade AND verdict.memory), '{{}}') AS memory_edges
+      FROM source LEFT JOIN verdict ON verdict.source = source.environment_ref
+     GROUP BY source.environment_ref
+)
+UPDATE runtime_environments re
+   SET upgrade_edges = aggregate.upgrade_edges, memory_edges = aggregate.memory_edges
+  FROM aggregate
+ WHERE re.environment_ref = aggregate.environment_ref
+   AND (re.upgrade_edges, re.memory_edges) IS DISTINCT FROM (aggregate.upgrade_edges, aggregate.memory_edges);
+COMMIT;
+"""
+RESTORE_CATALOG_ROW_SQL = (
+    "UPDATE runtime_environments SET "
+    "upgrade_edges = CASE WHEN EXISTS (SELECT 1 FROM node_environment_certifications c WHERE c.environment_ref = '{ref}') "
+    "THEN upgrade_edges ELSE '{edges}'::text[] END, "
+    "memory_edges = CASE WHEN EXISTS (SELECT 1 FROM node_environment_certifications c WHERE c.environment_ref = '{ref}') "
+    "THEN memory_edges ELSE '{memory_edges}'::text[] END, "
+    "retired_at = {retired_at} WHERE environment_ref = '{ref}' AND (retired_at IS DISTINCT FROM {retired_at} "
+    "OR (NOT EXISTS (SELECT 1 FROM node_environment_certifications c WHERE c.environment_ref = '{ref}') "
+    "AND (upgrade_edges, memory_edges) IS DISTINCT FROM ('{edges}'::text[], '{memory_edges}'::text[])));"
+)
 DISK_SNAPSHOT_IDS_SQL = """\
 SELECT id FROM snapshots
  WHERE sandbox_id = '{sandbox_id}'::uuid AND type = 'disk'
  ORDER BY id;
+"""
+READY_DISK_SNAPSHOT_IDS_SQL = """\
+SELECT DISTINCT sn.id
+  FROM sandboxes s
+  JOIN snapshots sn ON sn.sandbox_id = s.id
+  JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+ WHERE s.id = '{sandbox_id}'::uuid
+   AND ssl.orphaned_at IS NULL
+   AND sn.type = 'disk'
+   AND sn.state = 'ready'
+   AND s.current_local_artifact_id IS NOT NULL
+   AND sn.local_artifact_id = s.current_local_artifact_id
+   AND sn.artifact_kind = s.current_local_artifact_kind
+ ORDER BY sn.id;
 """
 POD_CAP_QUOTA_NAME = "space-smoke-pod-cap"
 # The sandbox-isolation smoke's pod that no allow rule selects: the sandbox
@@ -1444,7 +1724,8 @@ STOPPED_MATERIALIZATION_CHECKPOINT = "stopped-materialization"
 RESTORE_SOURCE_NODE_ANNOTATION = "space.pplx.net/suspend-restore-source-node"
 RESTORE_STORAGE_URI_ANNOTATION = "space.pplx.net/suspend-restore-storage-uri"
 SANDBOX_EXECUTIONS_SQL = """\
-SELECT generation, state, active, pod_name
+SELECT generation, state, active, pod_name,
+       (pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(pod_uid), '') IS NOT NULL)
   FROM sandbox_k8s_executions
  WHERE sandbox_id = '{sandbox_id}'
  ORDER BY generation ASC;
@@ -2702,31 +2983,64 @@ class KindHarness:
 
     # ----- Retention: thin wrappers over the generic Lease -----------------------
 
+    def _retention_lease_name(self) -> str:
+        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        return f"space-smoke-retention-{context_hash}"
+
+    def _ensure_no_recorded_runtime_upgrade_before_retention_takeover(
+        self, previous: Mapping[str, object], ownership: _LeaseOwnership
+    ) -> None:
+        observed = self.kubectl("get", "lease", self._public_api_lease_name(), "-o", "json", timeout=15)
+        if observed.returncode != 0:
+            if "notfound" not in observed.detail().lower():
+                raise SmokeConfigurationError(
+                    "could not inspect the public API mutation Lease while taking over retention Lease: "
+                    f"{observed.detail() or '<no output>'}"
+                )
+        else:
+            annos = _lease_annotations(_lease_document(observed.stdout))
+            if annos.get(RUNTIME_UPGRADE_ENV_ANNOTATION) or annos.get(RUNTIME_UPGRADE_POLICY_ANNOTATION):
+                raise SmokeConfigurationError(
+                    "refusing retention Lease takeover while the public API mutation Lease still "
+                    "records an un-repaired runtime-upgrade override"
+                )
+        if _lease_annotations(previous).get(RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION) is not None:
+            self._renew_lease(
+                ownership,
+                "clearing the runtime-upgrade controller holder marker",
+                {RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION: None},
+            )
+
     def _acquire_controller_mutation_lease(
         self,
         *,
         holder_annotations: Sequence[str] = (),
         clear_on_release: Sequence[str] = (),
     ) -> Callable[[], None]:
-        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
-
         def repair_orphaned_controller_mutations(
             previous: Mapping[str, object], ownership: _LeaseOwnership
         ) -> None:
             prev_ann = _lease_annotations(previous)
             self._undo_recorded_warm_pool_readiness_writes(ownership, prev_ann)
-            if not holder_annotations and prev_ann.get(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION) is not None:
+            if (
+                CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION not in holder_annotations
+                and prev_ann.get(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION) is not None
+            ):
                 self._renew_lease(
                     ownership,
                     "clearing the warm-pool readiness holder marker",
                     {CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION: None},
                 )
+            if RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION not in holder_annotations:
+                self._ensure_no_recorded_runtime_upgrade_before_retention_takeover(previous, ownership)
 
         ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-retention-{context_hash}",
+            self._retention_lease_name(),
             "retention controller mutation",
             repair=repair_orphaned_controller_mutations,
-            reclaim_dead_holder=_is_warm_pool_readiness_controller_lease,
+            reclaim_dead_holder=lambda doc: (
+                _is_warm_pool_readiness_controller_lease(doc) or _is_runtime_upgrade_controller_lease(doc)
+            ),
             holder_annotations=holder_annotations,
             clear_on_release=clear_on_release,
         )
@@ -2744,6 +3058,12 @@ class KindHarness:
                     self._recorded_readiness_pool_id = None
 
         return release
+
+    def acquire_runtime_upgrade_controller_mutation(self) -> Callable[[], None]:
+        return self._acquire_controller_mutation_lease(
+            holder_annotations=(RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION,),
+            clear_on_release=(RUNTIME_UPGRADE_CONTROLLER_HOLDER_ANNOTATION,),
+        )
 
     def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
         return self._acquire_controller_mutation_lease()
@@ -6864,6 +7184,35 @@ class KindHarness:
                 {ACTIVATION_UPGRADE_POLICY_SOURCE_ANNOTATION: None},
             )
             time.sleep(POLICY_CACHE_SETTLE_SECONDS)
+        recorded_upgrade_policy = annotations.get(RUNTIME_UPGRADE_POLICY_ANNOTATION)
+        recorded_upgrade_env = annotations.get(RUNTIME_UPGRADE_ENV_ANNOTATION)
+        if (isinstance(recorded_upgrade_policy, str) and recorded_upgrade_policy) or (
+            isinstance(recorded_upgrade_env, str) and recorded_upgrade_env
+        ):
+            self._require_isolated_kind("orphaned runtime-upgrade repairs")
+            release_ctrl = (
+                self.acquire_runtime_upgrade_controller_mutation()
+                if self._retention_lease_ownership is None
+                else lambda: None
+            )
+            try:
+                repaired_policy: RuntimeEnvironmentSnapshot | None = None
+                if isinstance(recorded_upgrade_policy, str) and recorded_upgrade_policy:
+                    repaired_policy, seeded_refs = _recorded_runtime_upgrade_policy(recorded_upgrade_policy)
+                    self._renew_lease(ownership, "an orphaned runtime-upgrade policy repair")
+                    self._restore_runtime_environments_sql(repaired_policy, seeded_refs=seeded_refs)
+                if isinstance(recorded_upgrade_env, str) and recorded_upgrade_env:
+                    standing_api, standing_ctrl = _recorded_runtime_upgrade_env(recorded_upgrade_env)
+                    self._renew_lease(ownership, "an orphaned runtime-upgrade env repair")
+                    self._write_runtime_upgrade_env(standing_api, standing_ctrl, api_lease=ownership)
+                    if self.runtime_upgrade_env() != (standing_api, standing_ctrl):
+                        raise SmokeConfigurationError("runtime-upgrade env repair did not match recorded standing env")
+                    self._renew_lease(ownership, "clearing the runtime-upgrade env record", {RUNTIME_UPGRADE_ENV_ANNOTATION: None})
+                if repaired_policy is not None:
+                    self.wait_public_api_ready(timeout=180)
+                    self._await_restored_runtime_policy_workers(repaired_policy, api_lease=ownership, timeout=300.0)
+            finally:
+                release_ctrl()
         recorded_gate = annotations.get(ENVIRONMENT_PLACEMENT_GATE_ANNOTATION)
         if isinstance(recorded_gate, str) and recorded_gate:
             standing_gate = _recorded_environment_placement_gate(recorded_gate)
@@ -7006,6 +7355,8 @@ class KindHarness:
             ENVIRONMENT_PLACEMENT_GATE_ANNOTATION,
             ACTIVATION_UPGRADE_POLICY_SOURCE_ANNOTATION,
             TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
+            RUNTIME_UPGRADE_ENV_ANNOTATION,
+            RUNTIME_UPGRADE_POLICY_ANNOTATION,
             NETWORK_POOL_MAX_SLOTS_ANNOTATION,
             FIREWALL_RULES_ENV_ANNOTATION,
         )
@@ -7018,7 +7369,7 @@ class KindHarness:
             raise SmokeConfigurationError(
                 "refusing to run while the public API mutation Lease records a limiter fault, "
                 "worker network-slot setting, environment placement gate, activation-upgrade runtime policy, "
-                "template campaign or firewall rules settings "
+                "template campaign, firewall rules settings, or runtime-upgrade override "
                 f"(holder {spec.get('holderIdentity') or '<none>'}): {error}"
             ) from error
         release()
@@ -8692,13 +9043,14 @@ class KindHarness:
         for line in rows.splitlines():
             if not line.strip():
                 continue
-            generation, state, active, pod_name = line.split("|", 3)
+            generation, state, active, pod_name, materialized = line.split("|", 4)
             executions.append(
                 ExecutionRow(
                     generation=int(generation),
                     state=state,
                     active=active.strip() == "t",
                     pod_name=pod_name,
+                    materialized=materialized.strip() == "t",
                 )
             )
         return executions
@@ -8728,10 +9080,16 @@ class KindHarness:
             raise RuntimeError("the sandbox pod list carried no resourceVersion to watch from")
         return KubectlPodWatch(
             [
-                "kubectl", "--context", self.config.context, "get", "--raw",
-                f"{path}&watch=true&resourceVersion={resource_version}&timeoutSeconds=3600",
+                "kubectl",
+                "get",
+                "--raw",
+                f"{path}&watch=true&allowWatchBookmarks=true&resourceVersion={resource_version}&timeoutSeconds=3600",
+                "--context",
+                self.config.context,
             ],
             initial=[pod for pod in listed.get("items") or [] if isinstance(pod, dict)],
+            initial_resource_version=resource_version,
+            env=self._subprocess_env(),
         )
 
     def delete_sandbox_pod(self, pod_name: str) -> None:
@@ -10737,6 +11095,293 @@ class KindHarness:
             action="list disk snapshots",
         )
         return [line.strip() for line in rows.splitlines() if line.strip()]
+
+    def ready_disk_snapshot_ids(self, sandbox_id: str) -> list[str]:
+        rows = self._psql(
+            READY_DISK_SNAPSHOT_IDS_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="list ready disk snapshots for current artifact",
+        )
+        return [line.strip() for line in rows.splitlines() if line.strip()]
+
+    # --- pod runtime upgrade --------------------------------------------------
+    #
+    # The key lists and verdicts live in `space_smoke.runtime_upgrade`. The
+    # API Deployment is written under the public-API mutation Lease and the
+    # controller's under the controller-mutation Lease.
+
+    def runtime_upgrade_env(self) -> tuple[dict[str, str | None], dict[str, str | None]]:
+        from space_smoke.runtime_upgrade import API_ENV_KEYS, CONTROLLER_ENV_KEYS
+
+        return (
+            self._deployment_env_literals(self._public_api_deployment(), API_ENV_KEYS),
+            self._deployment_env_literals(self._controller_deployment(), CONTROLLER_ENV_KEYS),
+        )
+
+    def set_runtime_upgrade_env(
+        self,
+        api: Mapping[str, str],
+        controller: Mapping[str, str],
+        *,
+        record: tuple[Mapping[str, str | None], Mapping[str, str | None]] | None = None,
+    ) -> None:
+        for value in (*api.values(), *controller.values()):
+            if value not in ("true", "false"):
+                raise ValueError(f"refusing runtime-upgrade env value {value!r}")
+        payload = {"api": dict(record[0]), "controller": dict(record[1])} if record is not None else None
+        annotations = {RUNTIME_UPGRADE_ENV_ANNOTATION: json.dumps(payload, sort_keys=True)} if payload else None
+        self._apply_runtime_upgrade_env(api, controller, annotations=annotations)
+
+    def restore_runtime_upgrade_env(
+        self, api: Mapping[str, str | None], controller: Mapping[str, str | None]
+    ) -> None:
+        api_lease = self._apply_runtime_upgrade_env(api, controller)
+        after = self.runtime_upgrade_env()
+        if after != (dict(api), dict(controller)):
+            raise SmokeConfigurationError(f"runtime-upgrade env reads {after} after restore, not {(dict(api), dict(controller))}")
+        self._renew_lease(api_lease, "clearing the runtime-upgrade env record", {RUNTIME_UPGRADE_ENV_ANNOTATION: None})
+
+    def _renew_runtime_upgrade_leases(
+        self, api_action: str, controller_action: str | None = None, *, annotations: Mapping[str, str | None] | None = None
+    ) -> _LeaseOwnership:
+        api_lease = self._held_public_api_lease(api_action)
+        controller_lease = self._retention_lease_ownership
+        if controller_lease is None:
+            raise SmokeConfigurationError(f"refusing {controller_action or api_action} without the caller's live mutation Lease")
+        self._renew_lease(api_lease, api_action, annotations)
+        self._renew_lease(controller_lease, controller_action or api_action)
+        return api_lease
+
+    def _apply_runtime_upgrade_env(
+        self, api: Mapping[str, str | None], controller: Mapping[str, str | None], *, annotations: Mapping[str, str | None] | None = None
+    ) -> _LeaseOwnership:
+        from space_smoke.runtime_upgrade import validate_runtime_upgrade_env
+
+        validate_runtime_upgrade_env(api, controller)
+        self._require_isolated_kind("runtime-upgrade env override")
+        api_lease = self._renew_runtime_upgrade_leases("a runtime-upgrade API env write", "a runtime-upgrade controller env write", annotations=annotations)
+        self._write_runtime_upgrade_env(api, controller, api_lease=api_lease)
+        return api_lease
+
+    def _write_runtime_upgrade_env(
+        self, api: Mapping[str, str | None], controller: Mapping[str, str | None], *, api_lease: _LeaseOwnership
+    ) -> None:
+        name = self._public_api_deployment()
+        with self._fast_rollout(name, api_lease):
+            self._set_deployment_env(name, api, timeout=240)
+        self._set_deployment_env(self._controller_deployment(), controller, timeout=180)
+        self.wait_public_api_ready(timeout=240)
+
+    def runtime_environment_snapshot(self) -> RuntimeEnvironmentSnapshot:
+        rows = self._psql(RUNTIME_ENVIRONMENT_SNAPSHOT_SQL, action="read the runtime environment catalog and policy")
+        catalog: list[CatalogRowSnapshot] = []
+        states: list[tuple[str, str, str]] = []
+        default: str | None = None
+        legacy: bool | None = None
+        policy_reason: str | None = None
+        for line in rows.splitlines():
+            if not line.strip():
+                continue
+            kind, first, second = (part.strip() for part in line.split("|", 2))
+            if kind == "catalog":
+                catalog.append(_catalog_row(first, second))
+            elif kind == "state":
+                state_value, reason_hex = second.split("|", 1)
+                states.append((_sql_environment_ref(first), state_value, bytes.fromhex(reason_hex).decode("utf-8")))
+            elif kind == "policy":
+                default = _sql_environment_ref(first) if first else None
+                legacy_text, reason_hex = second.split("|", 1)
+                legacy = {"true": True, "false": False}.get(legacy_text)
+                policy_reason = bytes.fromhex(reason_hex).decode("utf-8") if reason_hex else None
+        snapshot = RuntimeEnvironmentSnapshot(
+            catalog=tuple(catalog),
+            default_environment_ref=default,
+            legacy_unbound_allowed=legacy,
+            states=tuple(states),
+            policy_reason=policy_reason,
+        )
+        _require_restorable_states(snapshot)
+        return snapshot
+
+    def seed_runtime_environments(
+        self,
+        rows: Sequence[tuple[str, str, str, str]],
+        *,
+        upgrade_edges: Mapping[str, Sequence[str]],
+        record: RuntimeEnvironmentSnapshot | None = None,
+    ) -> None:
+        from space_smoke.runtime_upgrade import E0, E1, E2
+
+        self._require_isolated_kind("runtime environment catalog seed")
+        payload = (
+            {"snapshot": asdict(record), "seeded_refs": sorted({*(row[0] for row in rows), E0, E1, E2})}
+            if record is not None
+            else None
+        )
+        annotations = {RUNTIME_UPGRADE_POLICY_ANNOTATION: json.dumps(payload, sort_keys=True)} if payload else None
+        self._renew_runtime_upgrade_leases("a runtime environment catalog seed", annotations=annotations)
+        statements = "\n".join(
+            SEED_RUNTIME_ENVIRONMENT_ROW_SQL.format(
+                ref=_sql_environment_ref(reference),
+                version=_sql_version(version),
+                kernel=_sql_version(kernel),
+                format=_sql_version(state_format),
+                edges=", ".join(f"'{_sql_environment_ref(edge)}'" for edge in upgrade_edges.get(reference, ())),
+            )
+            for reference, version, kernel, state_format in rows
+        )
+        if statements:
+            self._psql(f"BEGIN;\n{CATALOG_AGGREGATE_LOCK_SQL}\n{statements}\nCOMMIT;", action="seed runtime environments")
+
+    def restore_runtime_environments(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, seeded_refs: Sequence[str] = ()
+    ) -> None:
+        self._require_isolated_kind("runtime environment catalog restore")
+        _require_restorable_states(snapshot)
+        self._renew_runtime_upgrade_leases("a runtime environment catalog restore")
+        self._restore_runtime_environments_sql(snapshot, seeded_refs=seeded_refs)
+
+    def await_restored_runtime_environment_workers(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, timeout: float = 300.0
+    ) -> None:
+        self._require_isolated_kind("runtime environment worker convergence")
+        api_lease = self._renew_runtime_upgrade_leases("awaiting restored runtime policy on workers")
+        self._await_restored_runtime_policy_workers(snapshot, api_lease=api_lease, timeout=timeout)
+
+    def _await_restored_runtime_policy_workers(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, api_lease: _LeaseOwnership, timeout: float = 300.0
+    ) -> None:
+        from space_smoke.runtime_upgrade import poll, worker_enforces
+
+        last_renew = time.monotonic()
+
+        def read_lagging() -> list[str]:
+            nonlocal last_renew
+            if time.monotonic() - last_renew >= 20.0:
+                self._renew_lease(api_lease, "awaiting restored runtime policy on workers")
+                if self._retention_lease_ownership is not None:
+                    self._renew_lease(self._retention_lease_ownership, "awaiting restored runtime policy on workers")
+                last_renew = time.monotonic()
+            try:
+                nodes = self.runtime_policy_nodes()
+            except SmokeConfigurationError:
+                raise
+            except Exception as error:  # noqa: BLE001 - retry transient admin read glitches
+                return [f"<runtime-environments/nodes error: {error}>"]
+            return worker_enforces(nodes, snapshot.default_environment_ref, allow_startup_only=True)
+
+        lagging = poll(read_lagging, lambda items: not items, timeout=timeout, interval=5)
+        if lagging:
+            raise SmokeConfigurationError(
+                f"workers {lagging} did not acknowledge restored runtime policy "
+                f"(default={snapshot.default_environment_ref!r})"
+            )
+        self._renew_lease(api_lease, "clearing the runtime-upgrade policy record", {RUNTIME_UPGRADE_POLICY_ANNOTATION: None})
+
+    def _restore_runtime_environments_sql(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, seeded_refs: Sequence[str] = ()
+    ) -> None:
+        from space_smoke.runtime_upgrade import E0, E1, E2
+
+        _require_restorable_states(snapshot)
+        target_refs = tuple(dict.fromkeys(_sql_environment_ref(ref) for ref in (seeded_refs or (E0, E1, E2))))
+        default_ref = _sql_environment_ref(snapshot.default_environment_ref) if snapshot.default_environment_ref else None
+        touched_state_refs = set(target_refs) | ({default_ref} if default_ref else set())
+        standing_state_refs = {ref for ref, _, _ in snapshot.states}
+        standing_catalog_refs = {row.environment_ref for row in snapshot.catalog}
+        upserts = "\n".join(
+            "INSERT INTO runtime_environment_states (environment_ref, state, reason) "
+            f"VALUES ('{_sql_environment_ref(reference)}', '{state}', {_sql_reason_expr(reason)}) "
+            "ON CONFLICT (environment_ref) DO UPDATE SET state = EXCLUDED.state, reason = EXCLUDED.reason "
+            "WHERE (runtime_environment_states.state, runtime_environment_states.reason) "
+            "IS DISTINCT FROM (EXCLUDED.state, EXCLUDED.reason);"
+            for reference, state, reason in snapshot.states
+            if reference in touched_state_refs
+        )
+        catalog_updates = "\n".join(
+            RESTORE_CATALOG_ROW_SQL.format(
+                ref=_sql_environment_ref(row.environment_ref),
+                edges="{" + ",".join(_sql_environment_ref(edge) for edge in row.upgrade_edges) + "}",
+                memory_edges="{" + ",".join(_sql_environment_ref(edge) for edge in row.memory_edges) + "}",
+                retired_at=f"to_timestamp({_sql_epoch(row.retired_at_epoch)})" if row.retired_at_epoch is not None else "NULL",
+            )
+            for row in snapshot.catalog
+            if row.environment_ref in target_refs
+        )
+        self._psql(
+            RESTORE_RUNTIME_ENVIRONMENTS_SQL.format(
+                advisory_lock=CATALOG_AGGREGATE_LOCK_SQL,
+                default=f"'{default_ref}'" if default_ref else "NULL",
+                legacy={True: "TRUE", False: "FALSE", None: "NULL"}[snapshot.legacy_unbound_allowed],
+                policy_reason=_sql_reason_expr(snapshot.policy_reason),
+                delete_state_refs=_sql_environment_refs(sorted(touched_state_refs - standing_state_refs)),
+                state_upserts=upserts,
+                delete_catalog_refs=_sql_environment_refs([r for r in target_refs if r not in standing_catalog_refs]),
+                catalog_updates=catalog_updates,
+                recompute_refs=_sql_environment_refs(target_refs),
+            ),
+            action="restore the runtime environment catalog and policy",
+        )
+
+    def set_runtime_environment_policy(self, *, default: str, states: Mapping[str, str]) -> None:
+        self._require_isolated_kind("runtime environment policy write")
+        for state in states.values():
+            if state not in _ENVIRONMENT_STATES:
+                raise ValueError(f"refusing environment state {state!r}")
+        self._renew_runtime_upgrade_leases("a runtime environment policy write")
+        reason = "space-smoke runtime upgrade scenario"
+        self._admin(
+            "PUT",
+            "runtime-environments/default",
+            expect=(200,),
+            body={"environment_ref": _sql_environment_ref(default), "reason": reason, "strand": True},
+        )
+        for reference, state in states.items():
+            self._admin(
+                "PUT",
+                f"runtime-environments/{quote(_sql_environment_ref(reference), safe='')}/state",
+                expect=(200,),
+                # The API accepts `strand` only on a block.
+                body={"state": state, "reason": reason, **({"strand": True} if state == "blocked" else {})},
+            )
+
+    def runtime_policy_nodes(self) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = []
+        after: str | None = None
+        while True:
+            page = self._admin(
+                "GET",
+                "runtime-environments/nodes" + (f"?after={quote(after, safe='')}" if after else ""),
+                expect=(200,),
+            )
+            nodes.extend(node for node in (page or {}).get("nodes") or [] if isinstance(node, dict))
+            after = (page or {}).get("next_after")
+            if not after:
+                return nodes
+
+    def published_execution(self, sandbox_id: str) -> PublishedExecution:
+        row = self._psql(
+            PUBLISHED_EXECUTION_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's published execution",
+        )
+        if not row:
+            return PublishedExecution(status=None, environment=None)
+        status, environment = (part.strip() for part in row.split("|", 1))
+        return PublishedExecution(status=status or None, environment=environment or None)
+
+    def upgrade_stopped_runtime(self, sandbox_id: str) -> tuple[int, dict[str, Any]]:
+        """The admin test trigger; a refusal is an answer, not an error."""
+
+        self._require_isolated_kind("stopped runtime upgrade trigger")
+        status, _, raw = self._admin_request(
+            "POST",
+            f"debug/sandbox/{_sql_uuid(sandbox_id)}/upgrade-stopped-runtime",
+            timeout=_UPGRADE_STOPPED_RUNTIME_TIMEOUT_SECONDS,
+        )
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {"raw": raw[:500].decode(errors="replace")}
+        return status, body if isinstance(body, dict) else {"body": body}
 
     def sandbox_manager_lifecycle(self, node_name: str, sandbox_id: str) -> str:
         canonical = _sql_uuid(sandbox_id)

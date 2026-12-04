@@ -2705,6 +2705,96 @@ class ExecutionRow:
     state: str
     active: bool
     pod_name: str
+    materialized: bool = True
+
+
+@dataclass(frozen=True)
+class PublishedExecution:
+    """What the node last published for a sandbox (`sandbox_observed_states`):
+    its status and the execution environment its execution records."""
+
+    status: str | None
+    environment: str | None
+
+
+@dataclass(frozen=True)
+class CatalogRowSnapshot:
+    """A catalog row's reference and the columns a seed's upsert overwrites:
+    its upgrade edges, its memory edges (a subset of the upgrade edges) and
+    its retirement time (epoch seconds, None when it isn't retired)."""
+
+    environment_ref: str
+    upgrade_edges: tuple[str, ...]
+    memory_edges: tuple[str, ...]
+    retired_at_epoch: str | None
+
+
+@dataclass(frozen=True)
+class RuntimeEnvironmentSnapshot:
+    """The execution environment catalog and cluster policy as captured before a
+    scenario changed them: the catalog rows that already existed, the policy
+    row's default, legacy permission and reason, and every environment state
+    with its reason."""
+
+    catalog: tuple[CatalogRowSnapshot, ...]
+    default_environment_ref: str | None
+    legacy_unbound_allowed: bool | None
+    states: tuple[tuple[str, str, str], ...]
+    policy_reason: str | None = None
+
+
+class RuntimeUpgradeControl(StoppedReplacementControl, Protocol):
+    """Kind-only operations for the pod runtime-upgrade scenario.
+
+    The stopped-resident reads and pod watch from [`StoppedReplacementControl`],
+    plus: a scoped override of the runtime-upgrade settings on the API and
+    controller Deployments (closed key lists, under the public-API and
+    controller mutation Leases); the execution environment catalog and policy,
+    seeded and restored; what each node reports enforcing; what a node
+    published for a sandbox; and the admin test trigger of a stopped
+    sandbox's runtime upgrade.
+    """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+    def acquire_runtime_upgrade_controller_mutation(self) -> Callable[[], None]: ...
+    def environment_placement_env(self) -> dict[str, str | None]: ...
+    def runtime_upgrade_env(self) -> tuple[dict[str, str | None], dict[str, str | None]]: ...
+    def set_runtime_upgrade_env(
+        self,
+        api: Mapping[str, str],
+        controller: Mapping[str, str],
+        *,
+        record: tuple[Mapping[str, str | None], Mapping[str, str | None]] | None = None,
+    ) -> None: ...
+    def restore_runtime_upgrade_env(
+        self, api: Mapping[str, str | None], controller: Mapping[str, str | None]
+    ) -> None: ...
+    def runtime_environment_snapshot(self) -> RuntimeEnvironmentSnapshot: ...
+    def seed_runtime_environments(
+        self,
+        rows: Sequence[tuple[str, str, str, str]],
+        *,
+        upgrade_edges: Mapping[str, Sequence[str]],
+        record: RuntimeEnvironmentSnapshot | None = None,
+    ) -> None: ...
+    def restore_runtime_environments(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, seeded_refs: Sequence[str] = ()
+    ) -> None: ...
+    def await_restored_runtime_environment_workers(
+        self, snapshot: RuntimeEnvironmentSnapshot, *, timeout: float = 300.0
+    ) -> None: ...
+    def set_runtime_environment_policy(self, *, default: str, states: Mapping[str, str]) -> None: ...
+    def runtime_policy_nodes(self) -> list[dict[str, Any]]: ...
+    def published_execution(self, sandbox_id: str) -> PublishedExecution: ...
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]: ...
+    def stopped_residency(self, sandbox_id: str) -> StoppedResidency: ...
+    def disk_snapshot_ids(self, sandbox_id: str) -> list[str]: ...
+    def ready_disk_snapshot_ids(self, sandbox_id: str) -> list[str]: ...
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+    def watch_managed_sandbox_pods(self) -> SandboxPodWatch: ...
+    def live_sandbox_pods(self) -> tuple[str, ...]: ...
+    def fence_managed_sandbox_pod_watch(self, pod_name: str) -> int: ...
+    def upgrade_stopped_runtime(self, sandbox_id: str) -> tuple[int, dict[str, Any]]: ...
 
 
 @dataclass(frozen=True)
