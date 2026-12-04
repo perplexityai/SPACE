@@ -526,7 +526,7 @@ pub(super) async fn dispatch_rollout_action(
 /// a held one: nothing asks an aborted rollout's nodes again once it clears.
 struct RevivingWakeup;
 
-impl store::AbortWakeup for RevivingWakeup {
+impl store::MoveWakeup for RevivingWakeup {
     async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
     where
         for<'a> &'a mut C: Executor<'a>,
