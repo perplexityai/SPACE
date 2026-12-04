@@ -172,3 +172,108 @@ async fn claim_never_overwrites_other_operation_and_stale_retry_does_not_restore
     assert_eq!(s.recorded_upgrade().await?, None);
     Ok(())
 }
+
+/// Before a drain checks the node for a fresh stopped evacuation, it settles
+/// a stay-stopped upgrade whose lease ended: a boot the upgrade verified but
+/// never stopped would leave the node reporting the sandbox running, and the
+/// node check would defer on it forever. The settle reserves the expired
+/// claim, deletes the pod (deferring until it's gone) and abandons the
+/// operation on the node, which stops a verified boot; then it ends the
+/// reservation's lease again, leaving the execution and its record for the
+/// evacuation to take over. A claim whose lease still runs is left alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let mut s = subject().await?;
+    s.node().report(Report::InProgress);
+    let _ = s.upgrade_unsettled().await;
+    let operation = s.recorded_upgrade().await?.expect("the recorded upgrade");
+
+    assert!(
+        s.substrate
+            .settle_expired_stopped_upgrade(s.sandbox_id)
+            .await?,
+        "a live lease isn't the drain's to settle"
+    );
+    assert!(s.node().abandons().is_empty());
+
+    async fn assert_stale_cleanup_skips(
+        id: pplx_space_sandbox_model::SandboxId,
+        sub: &crate::KubernetesSubstrate,
+    ) -> Result<(), BoxError> {
+        use pplx_space_sandbox_model::SandboxActivationAttemptId as AttemptId;
+        let cur = sub.store.leftover_stopped_upgrade(id).await?.unwrap();
+        let takeover = AttemptId::new();
+        let stale = crate::stopped_evacuation::LeftoverStoppedUpgrade {
+            activation_attempt_id: AttemptId::new(),
+            lease_live: true,
+            ..cur.clone()
+        };
+        let reserved = sub
+            .store
+            .reserve_expired_stopped_upgrade(
+                id,
+                cur.generation,
+                cur.activation_attempt_id,
+                takeover,
+            )
+            .await?;
+        assert!(reserved && !sub.remove_leftover_upgrade_pod(id, &stale).await?);
+        sub.store
+            .expire_activation_attempt_best_effort(id, cur.generation, takeover)
+            .await;
+        Ok(())
+    }
+    s.end_the_lease().await?;
+    assert_stale_cleanup_skips(s.sandbox_id, &s.substrate).await?;
+    assert!(s.pods().exists(), "stale cleanup deleted the pod");
+
+    assert!(
+        !s.substrate
+            .settle_expired_stopped_upgrade(s.sandbox_id)
+            .await?,
+        "the drain went on while the upgrade's pod was still there"
+    );
+    assert!(!s.pods().exists(), "the upgrade's pod wasn't deleted");
+    assert!(
+        s.node().abandons().is_empty(),
+        "abandoned before the pod was gone"
+    );
+    s.cache_the_pod();
+    assert_stale_cleanup_skips(s.sandbox_id, &s.substrate).await?;
+    assert!(s.node().abandons().is_empty(), "stale cleanup abandoned");
+
+    assert!(
+        s.substrate
+            .settle_expired_stopped_upgrade(s.sandbox_id)
+            .await?
+    );
+    assert_eq!(s.node().abandons(), [(operation.to_string(), true)]);
+    let (_, target, live) = s
+        .active_execution()
+        .await?
+        .expect("the upgrade's execution");
+    assert_eq!(target.as_deref(), Some("stopped"));
+    assert!(!live, "the settle kept its reservation");
+    assert_eq!(s.recorded_upgrade().await?, Some(operation));
+
+    // An unresolved post-dispatch abandon keeps its refreshed 300 s reservation
+    // so an upgrade retry can't take over while the node request is in flight.
+    s.node().refuse_abandons(tonic::Code::DeadlineExceeded);
+    s.substrate
+        .settle_expired_stopped_upgrade(s.sandbox_id)
+        .await
+        .unwrap_err();
+    let (_, _, live) = s
+        .active_execution()
+        .await?
+        .expect("the upgrade's execution");
+    assert!(live, "an unresolved abandon dropped its reservation");
+    assert!(
+        s.upgrade().await.is_err(),
+        "retry took over in-flight abandon"
+    );
+    Ok(())
+}

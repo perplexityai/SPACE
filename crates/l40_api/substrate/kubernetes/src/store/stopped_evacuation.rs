@@ -4,6 +4,9 @@
 
 use super::*;
 use pplx_space_sandbox_store::drain::{StoppedEvacuationClaim, claim_stopped_evacuation};
+use pplx_space_sandbox_store::k8s_executions::stopped_evacuation::{
+    StoppedEvacuationUpgradeGuard, UpgradeReservationRefresh, refresh_upgrade_reservation,
+};
 use pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade;
 
 /// The active execution a stopped sandbox's runtime upgrade claimed and
@@ -91,6 +94,49 @@ impl K8sStore {
             .await
             .db_context("failed to commit expired stopped runtime upgrade reservation")?;
         Ok(reserved)
+    }
+
+    pub(crate) async fn refresh_stopped_upgrade_reservation_in(
+        pool: &Db,
+        sandbox_id: SandboxId,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+        leftover: &LeftoverStoppedUpgrade,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = pool
+            .begin()
+            .await
+            .db_context("failed to start stopped runtime upgrade reservation refresh")?;
+        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
+            return Ok(false);
+        }
+        let held = refresh_upgrade_reservation(
+            &mut tx,
+            UpgradeReservationRefresh {
+                sandbox_id,
+                drain_guard,
+                generation: leftover.generation,
+                reserved: leftover.activation_attempt_id,
+                operation_id: leftover.operation_id,
+                lease_ttl:
+                    pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL,
+            },
+        )
+        .await
+        .db_context("failed to refresh stopped runtime upgrade reservation")?;
+        tx.commit()
+            .await
+            .db_context("failed to commit stopped runtime upgrade reservation refresh")?;
+        Ok(held)
+    }
+
+    pub(crate) async fn refresh_stopped_upgrade_reservation(
+        &self,
+        sandbox_id: SandboxId,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+        leftover: &LeftoverStoppedUpgrade,
+    ) -> Result<bool, SubstrateError> {
+        Self::refresh_stopped_upgrade_reservation_in(&self.pool, sandbox_id, drain_guard, leftover)
+            .await
     }
 
     /// [`Self::leftover_stopped_upgrade_in`] on a connection of its own.
