@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use super::{
     GetSnapshotError, InsertOutcome, InsertSnapshotError, NewSnapshot, RecordArtifactDigestsError,
     SnapshotArtifact, SnapshotArtifactDigest, artifact_captured_after, artifact_digests,
     artifact_registered_by_another_attempt, delete_snapshot_catalog, get, insert,
-    record_artifact_digests,
+    is_latest_ready_suspend, quarantine_recovery, record_artifact_digests, retention,
 };
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, OrgId};
@@ -11,6 +13,7 @@ use pplx_space_content_digest::Digest;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, try_pg_test_db,
+    try_pg_test_db_with_max_connections,
 };
 use pplx_space_execution_spec::{ExecutionMetadata, HostCpu, SnapshotExecutionMetadata};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
@@ -861,4 +864,361 @@ async fn insert_snapshot(
         .await?;
     }
     Ok(snapshot_id)
+}
+
+fn new_suspend_attempt(
+    (sb, art, g): (SandboxId, LocalArtifactId, Option<i64>),
+) -> TestResult<(SnapshotId, NewSnapshot)> {
+    let id = SnapshotId::new();
+    let uri = ExactStorageUri::parse(&format!("s3://test-bucket/sn/{sb}/{id}?region=us-east-1"))?;
+    let a = SnapshotArtifact::new(Some(art), ArtifactKind::Full, ArtifactOrigin::Suspend, None)?;
+    let org = OrgId::from_uuid(SEEDED_ORG_ID);
+    let snap = NewSnapshot::new(
+        id,
+        sb,
+        SnapshotKind::Full,
+        SnapshotState::Creating,
+        org,
+        uri,
+    )
+    .with_artifact(a)
+    .with_generation(g.map(|v| ExecutionGeneration::new(v).expect("gen")));
+    Ok((id, snap))
+}
+
+async fn new_placed_sb(pool: &sqlx::PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_placed_sandbox(pool, id, lifecycle, None, None, None).await?;
+    Ok(id)
+}
+
+async fn insert_gen_ready(
+    pool: &sqlx::PgPool,
+    (sb, art, g, mins): (SandboxId, LocalArtifactId, Option<i64>, usize),
+) -> TestResult<SnapshotId> {
+    let id = insert_snapshot(pool, sb, "ready", art, None, Some(false), mins).await?;
+    sqlx::query(sql!("UPDATE snapshots SET generation = $2 WHERE id = $1"))
+        .bind(id)
+        .bind(g)
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn backup_attempts_inherit_generation_and_preserve_lock_and_clock_invariants() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sb = new_placed_sb(pool, "suspended").await?;
+    let eg = |v| ExecutionGeneration::new(v).expect("gen");
+    let [stamped, unstamped] = [LocalArtifactId::new(), LocalArtifactId::new()];
+    for (art, given, want) in [
+        (stamped, Some(4), Some(eg(4))),
+        (stamped, None, Some(eg(4))),
+        (stamped, Some(9), Some(eg(4))),
+        (unstamped, None, None),
+        (unstamped, Some(6), Some(eg(6))),
+        (LocalArtifactId::new(), None, None),
+    ] {
+        let (_, snap) = new_suspend_attempt((sb, art, given))?;
+        let mut tx = pool.begin().await?;
+        let (ins, out) = insert(&mut *tx, &snap).await?;
+        tx.commit().await?;
+        assert_eq!((out, ins.generation()), (InsertOutcome::Created, want));
+    }
+
+    let sb1 = new_placed_sb(pool, "suspended").await?;
+    let mut pre_tx = pool.begin().await?;
+    sqlx::query(sql!("SELECT 1")).execute(&mut *pre_tx).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
+    ))
+    .bind(sb1)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle_changed_at = clock_timestamp() + INTERVAL '1 hour' WHERE id = $1"))
+        .bind(sb1)
+        .execute(pool)
+        .await?;
+    let (id1, snap1) = new_suspend_attempt((sb1, LocalArtifactId::new(), None))?;
+    insert(&mut *pre_tx, &snap1).await?;
+    pre_tx.commit().await?;
+
+    let sb2 = new_placed_sb(pool, "suspended").await?;
+    let mut w_tx = pool.begin().await?;
+    let w_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *w_tx)
+        .await?;
+    let mut c_tx = pool.begin().await?;
+    let c_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *c_tx)
+        .await?;
+    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(sb2)
+        .execute(&mut *c_tx)
+        .await?;
+    let (id2, snap2) = new_suspend_attempt((sb2, LocalArtifactId::new(), None))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (ins_res, claim_res) = tokio::join!(
+        async {
+            let (_, out) = insert(&mut *w_tx, &snap2).await?;
+            w_tx.commit().await?;
+            TestResult::Ok(out)
+        },
+        async {
+            while !sqlx::query_scalar::<_, bool>(sql!("SELECT $1 = ANY(pg_blocking_pids($2))"))
+                .bind(c_pid)
+                .bind(w_pid)
+                .fetch_one(pool)
+                .await?
+            {
+                assert!(std::time::Instant::now() < deadline, "insert never blocked");
+                tokio::task::yield_now().await;
+            }
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
+            ))
+            .bind(sb2)
+            .execute(&mut *c_tx)
+            .await?;
+            sqlx::query(sql!("UPDATE sandboxes SET lifecycle_changed_at = clock_timestamp() + INTERVAL '1 hour' WHERE id = $1"))
+                .bind(sb2)
+                .execute(&mut *c_tx)
+                .await?;
+            c_tx.commit().await?;
+            TestResult::Ok(())
+        }
+    );
+    claim_res?;
+    assert_eq!(ins_res?, InsertOutcome::Created);
+    for id in [id1, id2] {
+        assert!(sqlx::query_scalar::<_, bool>(sql!("SELECT sn.timestamp = s.lifecycle_changed_at FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id WHERE sn.id = $1")).bind(id).fetch_one(pool).await?);
+    }
+
+    let sb3 = new_placed_sb(pool, "started").await?;
+    let (_, snap3) = new_suspend_attempt((sb3, LocalArtifactId::new(), None))?;
+    for (lock_sql, want) in [
+        (
+            sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE"),
+            InsertOutcome::Created,
+        ),
+        (
+            sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"),
+            InsertOutcome::AlreadyRegistered,
+        ),
+    ] {
+        let mut l_tx = pool.begin().await?;
+        sqlx::query(lock_sql).bind(sb3).execute(&mut *l_tx).await?;
+        let mut i_tx = pool.begin().await?;
+        let (_, out) =
+            tokio::time::timeout(Duration::from_secs(5), insert(&mut *i_tx, &snap3)).await??;
+        i_tx.commit().await?;
+        l_tx.rollback().await?;
+        assert_eq!(out, want);
+    }
+
+    let mut same_tx = pool.begin().await?;
+    let (_, tx_a) = new_suspend_attempt((sb, LocalArtifactId::new(), None))?;
+    let (_, tx_b) = new_suspend_attempt((sb, LocalArtifactId::new(), None))?;
+    assert_eq!(
+        insert(&mut *same_tx, &tx_a).await?.0.timestamp(),
+        insert(&mut *same_tx, &tx_b).await?.0.timestamp()
+    );
+    same_tx.commit().await?;
+
+    let jump_art = LocalArtifactId::new();
+    let prior_ts: time::OffsetDateTime = sqlx::query_scalar(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, \"timestamp\", local_artifact_id, artifact_kind, artifact_origin, org_id)
+         VALUES ($1, $2, 'full', 'failed', clock_timestamp() + INTERVAL '1 hour', $3, 'full', 'suspend', $4) RETURNING \"timestamp\""
+    ))
+    .bind(SnapshotId::new())
+    .bind(sb)
+    .bind(jump_art)
+    .bind(SEEDED_ORG_ID)
+    .fetch_one(pool)
+    .await?;
+    let (later_id, later_snap) = new_suspend_attempt((sb, jump_art, None))?;
+    let mut j_tx = pool.begin().await?;
+    insert(&mut *j_tx, &later_snap).await?;
+    j_tx.commit().await?;
+    let later_ts: time::OffsetDateTime =
+        sqlx::query_scalar(sql!("SELECT \"timestamp\" FROM snapshots WHERE id = $1"))
+            .bind(later_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(later_ts, prior_ts + time::Duration::microseconds(1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn eviction_proof_retention_and_quarantine_recovery_follow_capture_order() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for (newest_gen, newest_state, pin_s5, pin_newest, check_s5, proven) in [
+        (None, "ready", false, false, false, false),
+        (Some(6_i64), "ready", false, false, false, true),
+        (None, "ready", false, true, false, true),
+        (Some(6), "failed", false, false, true, false),
+        (Some(6), "failed", true, false, true, true),
+        (Some(5), "failed", false, true, true, false),
+        (Some(6), "ready", true, false, true, false),
+        (Some(6), "ready", true, false, false, false),
+    ] {
+        let sb = SandboxId::new();
+        let [s5_art, n_art] = [LocalArtifactId::new(), LocalArtifactId::new()];
+        let pin = pin_s5.then_some(s5_art).or(pin_newest.then_some(n_art));
+        insert_placed_sandbox(pool, sb, "suspended", None, None, pin).await?;
+        let s5 = insert_gen_ready(pool, (sb, s5_art, Some(5), 20)).await?;
+        let newest = insert_snapshot(pool, sb, newest_state, n_art, None, Some(false), 10).await?;
+        sqlx::query(sql!("UPDATE snapshots SET generation = $2 WHERE id = $1"))
+            .bind(newest)
+            .bind(newest_gen)
+            .execute(pool)
+            .await?;
+        let target = if check_s5 { s5 } else { newest };
+        assert_eq!(is_latest_ready_suspend(pool, sb, target).await?, proven);
+    }
+
+    let rest_sb = SandboxId::new();
+    let [pre_art, post_art] = [LocalArtifactId::new(), LocalArtifactId::new()];
+    insert_placed_sandbox(pool, rest_sb, "restoring", None, None, Some(post_art)).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '20 minutes' WHERE id = $1"
+    ))
+    .bind(rest_sb)
+    .execute(pool)
+    .await?;
+    let pre_s5 = insert_gen_ready(pool, (rest_sb, pre_art, Some(5), 40)).await?;
+    insert_snapshot(
+        pool,
+        rest_sb,
+        "creating",
+        LocalArtifactId::new(),
+        None,
+        Some(false),
+        30,
+    )
+    .await?;
+    let post_s6 =
+        insert_snapshot(pool, rest_sb, "creating", post_art, None, Some(false), 10).await?;
+    sqlx::query(sql!("UPDATE snapshots SET generation = 6 WHERE id = $1"))
+        .bind(post_s6)
+        .execute(pool)
+        .await?;
+    assert!(!is_latest_ready_suspend(pool, rest_sb, post_s6).await?);
+    assert!(!is_latest_ready_suspend(pool, rest_sb, pre_s5).await?);
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET current_local_artifact_id = $2 WHERE id = $1"
+    ))
+    .bind(rest_sb)
+    .bind(pre_art)
+    .execute(pool)
+    .await?;
+    assert!(is_latest_ready_suspend(pool, rest_sb, pre_s5).await?);
+    assert!(!is_latest_ready_suspend(pool, rest_sb, post_s6).await?);
+    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
+        .bind(post_s6)
+        .execute(pool)
+        .await?;
+    assert!(!is_latest_ready_suspend(pool, rest_sb, pre_s5).await?);
+    assert!(!is_latest_ready_suspend(pool, rest_sb, post_s6).await?);
+
+    let node = NodeId::new();
+    pplx_space_node_test_fixtures::insert_ready_worker_node(pool, node).await?;
+    let sb = SandboxId::new();
+    insert_placed_sandbox(pool, sb, "suspended", Some(node), None, None).await?;
+    let [a5, a6] = [LocalArtifactId::new(), LocalArtifactId::new()];
+    let [s5_old, s6, s5_reup] = [
+        insert_gen_ready(pool, (sb, a5, Some(5), 40)).await?,
+        insert_gen_ready(pool, (sb, a6, Some(6), 30)).await?,
+        insert_gen_ready(pool, (sb, a5, Some(5), 10)).await?,
+    ];
+    assert_eq!(
+        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
+            .await?
+            .map(|r| r.snapshot_id),
+        Some(s5_reup)
+    );
+    assert_eq!(
+        (
+            is_latest_ready_suspend(pool, sb, s6).await?,
+            is_latest_ready_suspend(pool, sb, s5_reup).await?,
+        ),
+        (false, false)
+    );
+    let mut ids = [s5_old, s6, s5_reup];
+    ids.sort();
+    let prunable: Vec<_> = retention::candidates(pool, &ids, 1, 10, None)
+        .await?
+        .into_iter()
+        .map(|c| c.snapshot_id)
+        .collect();
+    assert!(!prunable.contains(&s6) && prunable.contains(&s5_old));
+    let mut tx = pool.begin().await?;
+    let safety = retention::claim_safety(&mut *tx, s6, 1, None).await?;
+    assert!(!safety.expect("s6").restore_source_ok);
+    tx.rollback().await?;
+    use quarantine_recovery::{exact_artifact_snapshot as exact, pre_quarantine_snapshot as pre_q};
+    assert_eq!(exact(pool, sb, a6).await?.map(|r| r.snapshot_id), Some(s6));
+    assert_eq!(exact(pool, sb, a5).await?, None);
+    let now: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT NOW()"))
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(pre_q(pool, sb, now).await?.map(|r| r.snapshot_id), Some(s6));
+    let s6_reup = insert_gen_ready(pool, (sb, a6, Some(6), 5)).await?;
+    assert_eq!(
+        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
+            .await?
+            .map(|r| r.snapshot_id),
+        Some(s6_reup)
+    );
+    assert_eq!(
+        (
+            is_latest_ready_suspend(pool, sb, s6_reup).await?,
+            is_latest_ready_suspend(pool, sb, s6).await?,
+            is_latest_ready_suspend(pool, sb, s5_reup).await?,
+        ),
+        (true, false, false)
+    );
+    let s7_tie = insert_gen_ready(pool, (sb, LocalArtifactId::new(), Some(7), 20)).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET \"timestamp\" = (SELECT \"timestamp\" FROM snapshots WHERE id = $2)
+          WHERE id = $1"
+    ))
+    .bind(s7_tie)
+    .bind(s6_reup)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        (
+            is_latest_ready_suspend(pool, sb, s6_reup).await?,
+            is_latest_ready_suspend(pool, sb, s7_tie).await?,
+        ),
+        (false, false)
+    );
+    sqlx::query(sql!(
+        "UPDATE snapshots SET \"timestamp\" = \"timestamp\" + INTERVAL '1 microsecond' WHERE id = $1"
+    ))
+    .bind(s7_tie)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
+            .await?
+            .map(|r| r.snapshot_id),
+        Some(s7_tie)
+    );
+    assert_eq!(
+        (
+            is_latest_ready_suspend(pool, sb, s7_tie).await?,
+            is_latest_ready_suspend(pool, sb, s6_reup).await?,
+        ),
+        (true, false)
+    );
+    Ok(())
 }

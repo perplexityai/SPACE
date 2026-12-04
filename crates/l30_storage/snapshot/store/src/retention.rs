@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_portability::snapshot_is_live_restore_source;
+use pplx_space_sandbox_portability::snapshot_is_live_capture_restore_source;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -37,8 +37,11 @@ pub struct Candidate {
 /// row with at least `keep_n` newer ready full siblings that have a usable
 /// location. `ids` must be ascending; their first and last bound the scan.
 ///
-/// The `OFFSET 0` fences keep each keyed probe on its own index rather than a
-/// fleet-wide join.
+/// The `OFFSET 0` fences keep `state`, `min_age`, and the `keep_n` sibling
+/// floor ahead of the per-survivor sandbox, restore-source, and location
+/// probes; keep `$3` behind an `InitPlan` so custom plans stay on the snapshot
+/// id index and below `jit_above_cost`; and evaluate `{restore_source}` as a
+/// scalar target list rather than pulling its subqueries into joins.
 pub async fn candidates(
     executor: impl Executor<'_>,
     ids: &[SnapshotId],
@@ -46,68 +49,6 @@ pub async fn candidates(
     limit: i64,
     min_age: Option<Duration>,
 ) -> Result<Vec<Candidate>, DbError> {
-    static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
-        let restore_source = snapshot_is_live_restore_source("sb", "s");
-        sql!(format!(
-            "SELECT
-                 s.id AS snapshot_id,
-                 s.sandbox_id,
-                 ssl.id AS storage_location_id,
-                 ssl.storage_connection_string,
-                 EXISTS (
-                     SELECT 1
-                       FROM snapshot_storage_location_encrypted_fields ef
-                      WHERE ef.snapshot_storage_location_id = ssl.id
-                 ) AS has_encrypted_fields,
-                 EXTRACT(EPOCH FROM (NOW() - s.timestamp))::BIGINT AS age_secs
-             FROM (
-                 SELECT id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
-                        artifact_origin
-                   FROM snapshots
-                  WHERE id >= $5::UUID AND id <= $6::UUID
-                    AND id = ANY($3::UUID[])
-                  OFFSET 0
-             ) s
-             JOIN LATERAL (
-                 SELECT id, lifecycle, lifecycle_changed_at, placement_changed_at,
-                        current_local_artifact_id, current_local_artifact_kind
-                   FROM sandboxes
-                  WHERE id = s.sandbox_id
-                  OFFSET 0
-             ) sb ON TRUE
-             LEFT JOIN LATERAL (
-                 SELECT id, storage_connection_string
-                   FROM snapshot_storage_locations
-                  WHERE snapshot_id = s.id AND orphaned_at IS NULL
-                  OFFSET 0
-             ) ssl ON TRUE
-             WHERE s.state = 'ready'
-               AND ($4::BIGINT IS NULL
-                    OR s.timestamp < NOW() - make_interval(secs => $4::BIGINT))
-               AND NOT {restore_source}
-               AND ((s.type = 'disk' AND s.artifact_origin = 'stop')
-                    OR (s.type = 'full'
-                        AND EXISTS (
-                            SELECT 1
-                              FROM snapshots newer
-                             WHERE newer.sandbox_id = s.sandbox_id
-                               AND newer.state = 'ready'
-                               AND newer.type = 'full'
-                               AND EXISTS (
-                                   SELECT 1 FROM snapshot_storage_locations newer_ssl
-                                    WHERE newer_ssl.snapshot_id = newer.id
-                                      AND newer_ssl.orphaned_at IS NULL
-                                    OFFSET 0
-                               )
-                               AND (newer.timestamp, newer.id) > (s.timestamp, s.id)
-                            ORDER BY newer.timestamp DESC
-                            OFFSET ($1 - 1)
-                            LIMIT 1
-                        )))
-             ORDER BY s.id ASC
-             LIMIT $2",
-        ))
-    });
     let min_age_secs = min_age.map(|d| d.as_secs().cast_signed());
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATES.as_str()))
         .bind(keep_n)
@@ -119,6 +60,77 @@ pub async fn candidates(
         .fetch_all(executor.into_sqlx())
         .await?)
 }
+
+pub(super) static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
+    let restore_source = snapshot_is_live_capture_restore_source("sb", "s");
+    sql!(format!(
+        "SELECT
+             cand.id AS snapshot_id,
+             cand.sandbox_id,
+             ssl.id AS storage_location_id,
+             ssl.storage_connection_string,
+             EXISTS (
+                 SELECT 1
+                   FROM snapshot_storage_location_encrypted_fields ef
+                  WHERE ef.snapshot_storage_location_id = ssl.id
+             ) AS has_encrypted_fields,
+             cand.age_secs
+         FROM (
+             SELECT
+                 s.id,
+                 s.sandbox_id,
+                 EXTRACT(EPOCH FROM (NOW() - s.timestamp))::BIGINT AS age_secs
+             FROM (
+                 SELECT id, sandbox_id, type, state, timestamp, local_artifact_id,
+                        artifact_kind, artifact_origin, generation
+                   FROM snapshots
+                  WHERE id >= $5::UUID AND id <= $6::UUID
+                    AND id = ANY(((SELECT $3::UUID[] OFFSET 0))::UUID[])
+                    AND state = 'ready'
+                    AND ($4::BIGINT IS NULL
+                         OR timestamp < NOW() - make_interval(secs => $4::BIGINT))
+                    AND ((type = 'disk' AND artifact_origin = 'stop')
+                         OR (type = 'full'
+                             AND EXISTS (
+                                 SELECT 1
+                                   FROM snapshots newer
+                                  WHERE newer.sandbox_id = snapshots.sandbox_id
+                                    AND newer.state = 'ready'
+                                    AND newer.type = 'full'
+                                    AND EXISTS (
+                                        SELECT 1 FROM snapshot_storage_locations newer_ssl
+                                         WHERE newer_ssl.snapshot_id = newer.id
+                                           AND newer_ssl.orphaned_at IS NULL
+                                         OFFSET 0
+                                    )
+                                    AND (newer.timestamp, newer.id) > (snapshots.timestamp, snapshots.id)
+                                 ORDER BY newer.timestamp DESC
+                                 OFFSET ($1 - 1)
+                                 LIMIT 1
+                             )))
+                  ORDER BY id ASC
+                  OFFSET 0
+             ) s
+             JOIN LATERAL (
+                 SELECT id, lifecycle, lifecycle_changed_at, placement_changed_at,
+                        current_local_artifact_id, current_local_artifact_kind
+                   FROM sandboxes
+                  WHERE id = s.sandbox_id
+                  OFFSET 0
+             ) sb ON TRUE
+             WHERE NOT (SELECT {restore_source} OFFSET 0)
+             ORDER BY s.id ASC
+             LIMIT $2
+         ) cand
+         LEFT JOIN LATERAL (
+             SELECT id, storage_connection_string
+               FROM snapshot_storage_locations
+              WHERE snapshot_id = cand.id AND orphaned_at IS NULL
+              OFFSET 0
+         ) ssl ON TRUE
+         ORDER BY cand.id ASC",
+    ))
+});
 
 /// Lock snapshot `snapshot_id` of `sandbox_id` `FOR UPDATE` and return its
 /// stored state, unparsed; `None` when the sandbox has no such snapshot. The
@@ -245,7 +257,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     static CLAIM_SAFETY: LazyLock<String> = LazyLock::new(|| {
-        let restore_source = snapshot_is_live_restore_source("sb", "cur");
+        let restore_source = snapshot_is_live_capture_restore_source("sb", "cur");
         sql!(format!(
             "SELECT ((cur.type = 'disk' AND cur.artifact_origin IS NOT DISTINCT FROM 'stop')
                      OR (cur.type = 'full'

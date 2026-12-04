@@ -36,8 +36,9 @@
 //!   wake-completion CAS, the restore claims) are correctness mechanisms, not
 //!   row updates, and no plain `update` verb here may absorb one. Each moves
 //!   here as its own module, named for its transition or for the path that
-//!   issues it, as [`lost`], [`delete`], [`ingest`], [`repair`] and
-//!   [`sweeper`] have; the ratchet above counts the ones still elsewhere. The
+//!   issues it, as [`lost`], [`delete`], [`ingest`], [`repair`],
+//!   [`restore_pin`] and [`sweeper`] have; the ratchet above counts the ones
+//!   still elsewhere. The
 //!   caller keeps its locks and its transaction: each function runs on the
 //!   transaction or executor its caller passes, and none begins or commits a
 //!   transaction. [`delete::delete_with_dependents`] reaches past the row:
@@ -285,6 +286,7 @@ pub mod ready_suspend_projection;
 pub mod repair;
 pub mod restore_dispatch_fence;
 pub mod restore_lease;
+pub mod restore_pin;
 pub mod restore_pod_owners;
 pub mod restore_source;
 pub mod row_locks;
