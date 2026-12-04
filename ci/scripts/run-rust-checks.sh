@@ -163,6 +163,18 @@ version_line_commit() {
     sed -nE 's/^.*\(([0-9a-f]{7,40}) ([0-9]{4}-[0-9]{2}-[0-9]{2})\)[[:space:]]*$/\1 \2/p' <<<"$1"
 }
 
+# Succeeds when the `--version` line $1 of clippy, rustfmt or rustdoc names the
+# release whose rustc identity ("<hash> <date>", as version_line_commit prints
+# it) is $2: the line carries a hash and date, the date equals rustc's, and one
+# hash is a prefix of the other, since the tools abbreviate to different lengths.
+same_release_as_rustc() {
+    local id
+    id="$(version_line_commit "$1")"
+    [ -n "${id}" ] \
+        && [ "${id#* }" = "${2#* }" ] \
+        && { [[ "${2%% *}" == "${id%% *}"* ]] || [[ "${id%% *}" == "${2%% *}"* ]]; }
+}
+
 # Succeeds when the Rust toolchain on PATH is exactly the release
 # rust-toolchain.toml pins, and says why not otherwise. A release is identified
 # by what each tool's `--version` line carries:
@@ -170,17 +182,25 @@ version_line_commit() {
 #            identify the release.
 #   cargo    `cargo X.Y.Z (...)`: X.Y.Z is the pin. Its parenthesised hash and
 #            date are cargo's own commit, not rustc's, so they are not compared.
-#   clippy   `clippy 0.1.N (<hash> <date>)` and
-#   rustfmt  `rustfmt A.B.C-stable (<hash> <date>)`: their own version numbers
-#            do not track rustc's, but hash and date are rustc's. The date must
-#            equal rustc's and one hash must be a prefix of the other (the
-#            tools abbreviate to different lengths).
+#   clippy   `clippy 0.1.N (<hash> <date>)`,
+#   rustfmt  `rustfmt A.B.C-stable (<hash> <date>)` and
+#   rustdoc  `rustdoc X.Y.Z (<hash> <date>)`: clippy's and rustfmt's own version
+#            numbers do not track rustc's, but hash and date are rustc's in all
+#            three; same_release_as_rustc compares them.
+# Cargo finds the cargo-clippy and cargo-fmt subcommands in $CARGO_HOME/bin
+# even when it is not on PATH, and they run the clippy-driver and rustfmt
+# beside them, so `cargo clippy` and `cargo fmt` passing says nothing about
+# PATH. Two steps use PATH itself: run_fmt_check runs `rustfmt` and the doctest
+# step has cargo run `rustdoc`. Each must therefore also be the pinned release
+# on PATH, or the step fails with "command not found" where the rustup path,
+# which put ~/.cargo/bin on PATH, would have worked. rustc, which
+# generate-env-contract.sh runs from PATH, is the tool already checked first.
 # The pin is read from the quoted value on the `channel =` line, so a trailing
 # comment cannot change it; a line of any other shape reads as no pin. A named
 # channel such as `stable` never matches. The pin's targets are not checked: no
 # step here builds for a target other than the host.
 system_rust_matches_pin() {
-    local pinned rustc_line active rustc_id cargo_line component line id
+    local pinned rustc_line active rustc_id cargo_line component tool line
     pinned="$(grep -m1 -E '^[[:space:]]*channel[[:space:]]*=' \
         "${REPO_ROOT}/rust-toolchain.toml" \
         | sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p')"
@@ -213,11 +233,18 @@ system_rust_matches_pin() {
             echo "Not using the system Rust toolchain ${active}: cargo ${component} is missing."
             return 1
         fi
-        id="$(version_line_commit "${line}")"
-        if [ -z "${id}" ] \
-            || [ "${id#* }" != "${rustc_id#* }" ] \
-            || { [[ "${id%% *}" != "${rustc_id%% *}"* ]] && [[ "${rustc_id%% *}" != "${id%% *}"* ]]; }; then
+        if ! same_release_as_rustc "${line}" "${rustc_id}"; then
             echo "Not using the system Rust toolchain: cargo ${component} is '${line}', rustc is '${rustc_line}'."
+            return 1
+        fi
+    done
+    for tool in rustfmt rustdoc; do
+        if ! line="$("${tool}" --version 2>&1)"; then
+            echo "Not using the system Rust toolchain ${active}: ${tool} is missing from PATH."
+            return 1
+        fi
+        if ! same_release_as_rustc "${line}" "${rustc_id}"; then
+            echo "Not using the system Rust toolchain: ${tool} on PATH is '${line}', rustc is '${rustc_line}'."
             return 1
         fi
     done
