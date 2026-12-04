@@ -1540,16 +1540,11 @@ mod tests {
         let (evidence, report) = receipt(0, EVIDENCE_LIMIT + 1, "");
         assert_eq!(
             evidence_limits(&evidence, &report),
-            [
-                format!(
-                    "{} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}",
-                    EVIDENCE_LIMIT + 1
-                ),
-                format!(
-                    "{} pending entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
-                    EVIDENCE_LIMIT + 1
-                ),
-            ]
+            [format!(
+                "{over} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}; \
+                 {over} pending entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                over = EVIDENCE_LIMIT + 1
+            )]
         );
 
         // A suspended row whose sandbox is listed only on a stopped disk, or
@@ -1569,16 +1564,11 @@ mod tests {
         evidence.rows.push(evidence.rows[0].clone());
         assert_eq!(
             evidence_limits(&evidence, &report),
-            [
-                format!(
-                    "{} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}",
-                    EVIDENCE_LIMIT + 1
-                ),
-                format!(
-                    "{} other evacuated entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
-                    EVIDENCE_LIMIT + 1
-                ),
-            ]
+            [format!(
+                "{over} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}; \
+                 {over} other evacuated entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                over = EVIDENCE_LIMIT + 1
+            )]
         );
     }
 

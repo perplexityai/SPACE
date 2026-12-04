@@ -2061,9 +2061,10 @@ async fn releasable_pins(
     let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
     sqlx::query(sql!(
         "INSERT INTO sandboxes
-         SELECT (jsonb_populate_record(NULL::sandboxes, to_jsonb(s) || jsonb_build_object(
-                    'id', copy.id, 'current_local_artifact_id', copy.artifact))).*
-           FROM sandboxes s, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact)
+         SELECT copied.*
+           FROM sandboxes s, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact),
+                LATERAL jsonb_populate_record(NULL::sandboxes, to_jsonb(s) || jsonb_build_object(
+                    'id', copy.id, 'current_local_artifact_id', copy.artifact)) AS copied
           WHERE s.id = $1"
     ))
     .bind(first)
@@ -2073,10 +2074,11 @@ async fn releasable_pins(
     .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshots
-         SELECT (jsonb_populate_record(NULL::snapshots, to_jsonb(sn) || jsonb_build_object(
+         SELECT copied.*
+           FROM snapshots sn, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact),
+                LATERAL jsonb_populate_record(NULL::snapshots, to_jsonb(sn) || jsonb_build_object(
                     'id', space_uuid_v7(), 'sandbox_id', copy.id,
-                    'local_artifact_id', copy.artifact))).*
-           FROM snapshots sn, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact)
+                    'local_artifact_id', copy.artifact)) AS copied
           WHERE sn.sandbox_id = $1"
     ))
     .bind(first)
@@ -2093,6 +2095,27 @@ async fn releasable_pins(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The harness's state on a pool whose sessions run with JIT off, as the
+/// services' own pools do (`service_session_options` in
+/// `pplx-space-postgres-pool`). At these densities the evacuation reads'
+/// plans are estimated past `jit_optimize_above_cost`, and compiling them
+/// took over a second a read; the services never compile them.
+#[cfg(feature = "kubernetes")]
+async fn without_jit(
+    harness: &crate::routes::admin::test_fixtures::AdminRouterHarness,
+) -> TestResult<crate::routes::AppState> {
+    let mut state = harness.state.clone();
+    state.pool = bounded_pool(
+        harness,
+        &[("jit", "off")],
+        4,
+        std::time::Duration::from_secs(10),
+    )
+    .await?
+    .into();
+    Ok(state)
 }
 
 /// A full receipt listing each of `pins` evacuated on its capture, with its
@@ -2182,10 +2205,9 @@ async fn a_node_holding_mostly_evacuated_sandboxes_gets_a_verdict() -> TestResul
         releasable_pins(pool, node, pins).await?;
         nodes.push(node);
     }
-    let harness = &harness;
+    let state = &without_jit(&harness).await?;
     let preview = |node: NodeId| async move {
-        answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
-            .await
+        answer_of(preview_within(state, node, std::time::Duration::from_secs(30)).await).await
     };
 
     let (status, body) = preview(nodes[0]).await;
@@ -2227,9 +2249,9 @@ async fn too_many_references_no_evacuation_accounts_for_trip_the_limit() -> Test
     let node = insert_node(pool, "worker", "k8s", "referenced").await?;
     heartbeat(pool, node).await?;
     releasable_pins(pool, node, &unlisted).await?;
+    let state = without_jit(&harness).await?;
     let (status, body) =
-        answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
-            .await;
+        answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "unknown", "{body}");
     assert_eq!(reasons(&body), [("evidence_limit", "postgres")], "{body}");
