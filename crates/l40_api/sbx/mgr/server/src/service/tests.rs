@@ -9840,6 +9840,144 @@ pub(crate) mod service_tests {
         assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
     }
 
+    fn root_irrelevant_evict_request(
+        sandbox_id: &str,
+        reason: crate::proto::IrrelevantSandboxEvictionReason,
+        execution_generation: Option<i64>,
+    ) -> tonic::Request<crate::proto::EvictIrrelevantSandboxRequest> {
+        let mut request = tonic::Request::new(crate::proto::EvictIrrelevantSandboxRequest {
+            sandbox_id: sandbox_id.to_string(),
+            reason: reason as i32,
+            execution_generation,
+        });
+        request.extensions_mut().insert(tonic::transport::server::UdsConnectInfo {
+            peer_addr: None,
+            peer_cred: Some(tokio::net::unix::UCred::from_parts(0, 0, None)),
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_refuses_with_disabled_metadata_when_switch_off() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
+        let service = service_with_runtime_probe(conn, false);
+        assert!(!service.irrelevant_local_sandbox_eviction_enabled);
+
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+            ))
+            .await
+            .expect_err("switch off must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.metadata().contains_key(
+            pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA
+        ));
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_not_placed_here_checks_age_and_evicts_when_enabled() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
+        // Fresh state_changed_at -> refused with retry-after.
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+            ))
+            .await
+            .expect_err("fresh created row must be refused inside quiescence window");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Age the row past the floor, then evict cleanly.
+        {
+            let db = service.db.lock().unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&db, &sandbox_id);
+        }
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&dispatched);
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, kill| {
+            observed.lock().unwrap().push((id, kill));
+            Box::pin(async { Ok(()) })
+        }));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+            ))
+            .await
+            .expect("aged created row should evict");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![(sandbox_id.clone(), false)]
+        );
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_superseded_requires_exact_generation_and_evicts_started() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Started, None);
+        conn.execute(
+            "UPDATE sandboxes SET space_api_execution_generation = 2, state_changed_at = '100' WHERE id = ?1",
+            rusqlite::params![sandbox_id],
+        )
+        .unwrap();
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        // Wrong generation refuses.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(1),
+            ))
+            .await
+            .expect_err("wrong generation must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Exact generation evicts with force_kill=true.
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&dispatched);
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, kill| {
+            observed.lock().unwrap().push((id, kill));
+            Box::pin(async { Ok(()) })
+        }));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+            ))
+            .await
+            .expect("exact superseded generation should evict");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![(sandbox_id.clone(), true)]
+        );
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
+    }
+
     pub(crate) fn runtime_fields(
         generation: ExecutionGeneration,
         slot: u32,

@@ -113,6 +113,12 @@ service SandboxManager {
   // sandbox row no longer exists.
   rpc EvictClusterDeletedSandbox(EvictClusterDeletedSandboxRequest) returns (EvictClusterDeletedSandboxResponse);
 
+  // Remove the entire local presence of a sandbox whose cluster row still
+  // exists, when the control plane proved the local record irrelevant on this
+  // node (`NOT_PLACED_HERE_NEVER_RAN` or `EXECUTION_SUPERSEDED`). Gated by
+  // `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` (default off).
+  rpc EvictIrrelevantSandbox(EvictIrrelevantSandboxRequest) returns (EvictIrrelevantSandboxResponse);
+
   // Internal-only: move a stopped or suspended sandbox with a local disk to
   // another execution environment by cold boot. Fences every other activation,
   // keeps the old disk/checkpoint pair until the boot is verified, then retires
@@ -1325,6 +1331,30 @@ message EvictClusterDeletedSandboxRequest {
 }
 
 message EvictClusterDeletedSandboxResponse {}
+
+// Why the control plane proved a local sandbox record irrelevant on this node.
+enum IrrelevantSandboxEvictionReason {
+  IRRELEVANT_SANDBOX_EVICTION_REASON_UNSPECIFIED = 0;
+  // The local `started` or `paused` runtime's execution generation was
+  // recorded on this node, is retired, and is superseded under
+  // `BeginArtifactBackup`'s generation fence.
+  IRRELEVANT_SANDBOX_EVICTION_REASON_EXECUTION_SUPERSEDED = 1;
+  // The local `created` or unmarked `restoring` record belongs to a sandbox
+  // that is not placed on this node and has no active placement transition,
+  // restore lease, warm-pool reservation, or active execution on/unresolved
+  // for this node.
+  IRRELEVANT_SANDBOX_EVICTION_REASON_NOT_PLACED_HERE_NEVER_RAN = 2;
+}
+
+message EvictIrrelevantSandboxRequest {
+  string sandbox_id = 1;
+  IrrelevantSandboxEvictionReason reason = 2;
+  // Required (positive) when `reason == EXECUTION_SUPERSEDED`: the exact
+  // retired execution generation proved superseded by the control plane.
+  optional int64 execution_generation = 3;
+}
+
+message EvictIrrelevantSandboxResponse {}
 
 // The audited operator action an upgrade runs under: an environment block or
 // an upgrade campaign. Every upgrade records it.

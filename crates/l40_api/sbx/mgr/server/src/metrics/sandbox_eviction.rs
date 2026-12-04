@@ -42,6 +42,12 @@ pub fn tick(result: &str, started_at: Instant, candidates: u64) {
 /// - `stale_upgrade_copy` — a runtime upgrade decided from another
 ///   checkpoint found this suspended copy, proven backed for its exact
 ///   pinned artifact, and evicted it to stage the decided checkpoint.
+/// - `not_placed_here_never_ran` — the cluster proved a local `created` or
+///   unmarked `restoring` row is not placed on this node and has no live
+///   placement transition, restore lease, or active execution here.
+/// - `execution_superseded` — the cluster proved a local `started` or `paused`
+///   runtime's execution generation was recorded on this node, is retired, and
+///   is superseded under `BeginArtifactBackup`'s generation fence.
 ///
 /// `local_shape` is the observed sandbox lifecycle immediately before removal.
 /// For cluster-deleted eviction, `suspending` comes only from the existing

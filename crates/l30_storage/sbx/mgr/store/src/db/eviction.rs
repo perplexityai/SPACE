@@ -518,6 +518,158 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     })
 }
 
+/// Local row identity for an opt-in `NOT_PLACED_HERE_NEVER_RAN` eviction of a
+/// `created` or unmarked `restoring` row whose cluster row still exists.
+#[derive(Clone, Debug)]
+pub struct NotPlacedHereNeverRanWitness {
+    pub state: SandboxState,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    pub updated_at: String,
+    pub owner: SandboxOwner,
+}
+
+/// Atomically claim a `created` or unmarked `restoring` row proved not placed
+/// on this node (`NOT_PLACED_HERE_NEVER_RAN`). Re-asserts exact state,
+/// `state_changed_at`, `requested_id_reuse_at`, `updated_at`, platform owner,
+/// non-pool, unpinned, and blank/absent `failure_reason` on `restoring`.
+pub fn claim_not_placed_here_never_ran_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &NotPlacedHereNeverRanWitness,
+) -> Result<bool> {
+    if !witness.owner.is_platform_user()
+        || !matches!(witness.state, SandboxState::Created | SandboxState::Restoring)
+    {
+        return Ok(false);
+    }
+    let tx = immediate_transaction(conn)?;
+    let changed = tx.execute(
+        sql!(
+            "UPDATE sandboxes
+             SET state = 'deleting',
+                 state_changed_at = ?1,
+                 updated_at = ?1,
+                 restore_origin = NULL,
+                 restore_phase = NULL,
+                 restore_storage_uri = NULL
+             WHERE id = ?2
+               AND unowned_state = ?3
+               AND unowned_state IN ('created', 'restoring')
+               AND state_changed_at = ?4
+               AND requested_id_reuse_at IS ?5
+               AND updated_at = ?6
+               AND user = ?7
+               AND pool_template IS NULL
+               AND current_local_artifact_id IS NULL
+               AND (
+                   unowned_state != 'restoring'
+                   OR failure_reason IS NULL
+                   OR trim(failure_reason, char(9) || char(10) || char(13) || ' ') = ''
+               )"
+        ),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.updated_at,
+            witness.owner.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Local runtime identity for an opt-in `EXECUTION_SUPERSEDED` eviction of a
+/// `started` or `paused` row whose execution generation was proved retired and
+/// superseded on the control plane.
+#[derive(Clone, Debug)]
+pub struct SupersededExecutionWitness {
+    pub state: SandboxState,
+    pub execution_generation: ExecutionGeneration,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    pub node_execution_id: Option<SandboxActivationAttemptId>,
+    pub pid: Option<u32>,
+    pub owner: SandboxOwner,
+}
+
+/// Atomically claim a `started` or `paused` runtime at `witness.execution_generation`
+/// proved superseded by the control plane. Re-asserts exact runtime identity
+/// (never `updated_at`, which live resident loops refresh) and refuses while
+/// any runtime upgrade, upload job, or un-backed-up local artifact is present.
+pub fn claim_superseded_execution_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &SupersededExecutionWitness,
+) -> Result<bool> {
+    if !witness.owner.is_platform_user()
+        || !matches!(witness.state, SandboxState::Started | SandboxState::Paused)
+    {
+        return Ok(false);
+    }
+    let tx = immediate_transaction(conn)?;
+    let changed = tx.execute(
+        &format!(
+            "UPDATE sandboxes
+             SET state = 'deleting',
+                 state_changed_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2
+               AND unowned_state = ?3
+               AND unowned_state IN ('started', 'paused')
+               AND space_api_route_execution_generation = ?4
+               AND state_changed_at = ?5
+               AND requested_id_reuse_at IS ?6
+               AND node_execution_id IS ?7
+               AND pid IS ?8
+               AND user = ?9
+               AND pool_template IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM sandbox_runtime_upgrades
+                 WHERE sandbox_id = ?2
+                   AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE kind = 'snapshot_upload' AND subject_id = ?2
+                   AND status IN ('pending', 'running')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE kind = 'snapshot_upload' AND status = 'cancelling'
+                   AND subject_id = ?2
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM local_artifacts a
+                 WHERE a.sandbox_id = ?2
+                   AND a.backup_completed_at IS NULL
+               )"
+        ),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            i64::from(witness.execution_generation),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.node_execution_id.map(|id| id.to_string()),
+            witness.pid,
+            witness.owner.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
 /// Claim a `suspending` row whose teardown suspend is terminally stuck, for
 /// the cluster-deleted eviction.
 ///

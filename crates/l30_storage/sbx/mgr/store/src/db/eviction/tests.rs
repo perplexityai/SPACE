@@ -321,3 +321,138 @@ fn a_suspended_eviction_claim_waits_for_the_sandboxes_other_artifacts() {
         }
     }
 }
+
+#[test]
+fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
+    let platform_owner = SandboxOwner::parse("platform:tenant-1").unwrap();
+    for state in [SandboxState::Created, SandboxState::Restoring] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, state);
+        conn.execute(
+            "UPDATE sandboxes SET user = ?1, state_changed_at = '100', updated_at = '100' WHERE id = ?2",
+            params![platform_owner.as_str(), id],
+        )
+        .unwrap();
+        let witness = NotPlacedHereNeverRanWitness {
+            state,
+            state_changed_at: "100".to_string(),
+            requested_id_reuse_at: None,
+            updated_at: "100".to_string(),
+            owner: platform_owner.clone(),
+        };
+        assert!(
+            claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+            "clean {state} row should claim"
+        );
+        let after = get_sandbox(&conn, &id).unwrap().unwrap();
+        assert_eq!(after.state, SandboxStatus::Unowned(SandboxState::Deleting));
+    }
+
+    // Mutating state_changed_at, updated_at, requested_id_reuse_at, or adding a
+    // failure marker / artifact pin / pool_template refuses the claim.
+    for mutation in [
+        "UPDATE sandboxes SET state_changed_at = '200' WHERE id = ?1",
+        "UPDATE sandboxes SET updated_at = '200' WHERE id = ?1",
+        "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
+        "UPDATE sandboxes SET failure_reason = 'failed restore' WHERE id = ?1",
+        "UPDATE sandboxes SET current_local_artifact_id = 'art-1' WHERE id = ?1",
+        "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
+        "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
+    ] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Restoring);
+        conn.execute(
+            "UPDATE sandboxes SET user = ?1, state_changed_at = '100', updated_at = '100' WHERE id = ?2",
+            params![platform_owner.as_str(), id],
+        )
+        .unwrap();
+        conn.execute(mutation, params![id]).unwrap();
+        let witness = NotPlacedHereNeverRanWitness {
+            state: SandboxState::Restoring,
+            state_changed_at: "100".to_string(),
+            requested_id_reuse_at: None,
+            updated_at: "100".to_string(),
+            owner: platform_owner.clone(),
+        };
+        assert!(
+            !claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+            "mutation should block claim: {mutation}"
+        );
+    }
+}
+
+#[test]
+fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
+    let platform_owner = SandboxOwner::parse("platform:tenant-1").unwrap();
+    let gen1 = ExecutionGeneration::new(1).unwrap();
+    let gen2 = ExecutionGeneration::new(2).unwrap();
+
+    for state in [SandboxState::Started, SandboxState::Paused] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, state);
+        let node_execution_id = NodeExecutionId::new();
+        conn.execute(
+            "UPDATE sandboxes
+                SET user = ?1,
+                    state_changed_at = '100',
+                    space_api_execution_generation = 1,
+                    node_execution_id = ?2,
+                    pid = 4242
+              WHERE id = ?3",
+            params![platform_owner.as_str(), node_execution_id.to_string(), id],
+        )
+        .unwrap();
+
+        // Wrong generation refuses.
+        let wrong_gen = SupersededExecutionWitness {
+            state,
+            execution_generation: gen2,
+            state_changed_at: "100".to_string(),
+            requested_id_reuse_at: None,
+            node_execution_id: Some(node_execution_id),
+            pid: Some(4242),
+            owner: platform_owner.clone(),
+        };
+        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_gen).unwrap());
+
+        // Exact witness claims.
+        let exact = SupersededExecutionWitness {
+            execution_generation: gen1,
+            ..wrong_gen
+        };
+        assert!(
+            claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
+            "exact {state} witness should claim"
+        );
+        let after = get_sandbox(&conn, &id).unwrap().unwrap();
+        assert_eq!(after.state, SandboxStatus::Unowned(SandboxState::Deleting));
+    }
+
+    // Suspended is never claimable by SupersededExecution.
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+    conn.execute(
+        "UPDATE sandboxes
+            SET user = ?1,
+                state_changed_at = '100',
+                space_api_execution_generation = 1
+          WHERE id = ?2",
+        params![platform_owner.as_str(), id],
+    )
+    .unwrap();
+    let witness = SupersededExecutionWitness {
+        state: SandboxState::Started,
+        execution_generation: gen1,
+        state_changed_at: "100".to_string(),
+        requested_id_reuse_at: None,
+        node_execution_id: None,
+        pid: None,
+        owner: platform_owner,
+    };
+    assert!(!claim_superseded_execution_for_eviction(&conn, &id, &witness).unwrap());
+}
+

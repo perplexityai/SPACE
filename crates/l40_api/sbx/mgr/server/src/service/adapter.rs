@@ -244,6 +244,13 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::evict_cluster_deleted_sandbox(self, request).await
     }
 
+    async fn evict_irrelevant_sandbox(
+        &self,
+        request: Request<crate::proto::EvictIrrelevantSandboxRequest>,
+    ) -> Result<Response<crate::proto::EvictIrrelevantSandboxResponse>, Status> {
+        SandboxManagerService::evict_irrelevant_sandbox(self, request).await
+    }
+
     async fn upgrade_runtime(
         &self,
         request: Request<crate::proto::UpgradeRuntimeRequest>,
