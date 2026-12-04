@@ -38,13 +38,12 @@ use std::time::Duration;
 
 use pplx_space_execution_spec::{
     ArtifactComponentKind, EnvironmentReference, INITIAL_FIRECRACKER_RUNTIME_VERSION,
-    INITIAL_FIRECRACKER_STATE_FORMAT_VERSION,
+    INITIAL_FIRECRACKER_STATE_FORMAT_VERSION, RuntimeKind,
 };
 use pplx_space_runtime_environment_policy_store::{
     RuntimeEnvironmentPolicy, RuntimeEnvironmentState,
 };
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::LocalArtifactId;
 
 #[cfg(test)]
 mod tests;
@@ -103,12 +102,25 @@ impl UpgradeActivation {
     }
 }
 
+/// The one spelling a runtime name has inside the decision: its
+/// [`RuntimeKind`] identifier (`firecracker`), which execution metadata and
+/// the catalog use. The legacy identity columns a node publishes
+/// (`sandbox_observed_states.runtime`, `snapshots.runtime`) hold the kind's
+/// alias (`fc`) instead, so comparing them as written never matches. Every
+/// runtime name read into a [`RecordedExecution`] or a [`CatalogEnvironment`]
+/// passes through here. A name no [`RuntimeKind`] knows is kept as written,
+/// so it matches only the same spelling.
+pub fn canonical_runtime(name: String) -> String {
+    RuntimeKind::parse(&name).map_or(name, |kind| kind.as_str().to_owned())
+}
+
 /// An execution as the control plane recorded it: the binding, when the
 /// record has one, and the legacy identity columns otherwise.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecordedExecution {
     /// `execution_metadata.environment`, unparsed.
     pub environment: Option<String>,
+    /// In its [`canonical_runtime`] spelling.
     pub runtime: Option<String>,
     pub runtime_version: Option<String>,
     /// The version of the record's kernel component.
@@ -147,7 +159,9 @@ impl RecordedExecution {
             .map(str::to_owned);
         Self {
             environment,
-            runtime,
+            // The node publishes the legacy column under the runtime's alias
+            // (`fc`), the catalog under its identifier.
+            runtime: runtime.map(canonical_runtime),
             runtime_version,
             kernel_version,
             state_format_name,
@@ -160,6 +174,7 @@ impl RecordedExecution {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogEnvironment {
     pub reference: EnvironmentReference,
+    /// In its [`canonical_runtime`] spelling.
     pub runtime: String,
     pub runtime_version: String,
     pub kernel_version: String,
@@ -185,7 +200,7 @@ impl CatalogEnvironment {
         };
         Ok(Self {
             reference: parse(row.environment_ref)?,
-            runtime: row.runtime,
+            runtime: canonical_runtime(row.runtime),
             runtime_version: row.runtime_version,
             kernel_version: row.kernel_version,
             state_format_name: row.state_format_name,
@@ -440,46 +455,28 @@ impl EnvironmentMove {
 
     /// The operation id for upgrading `sandbox_id` at `activation`, where
     /// `subject` identifies what is booted: the checkpoint for a restore,
-    /// the recorded execution for a start.
+    /// the recorded execution for a start. The upgrade leaves the sandbox
+    /// started; one that leaves it stopped names a fresh operation per
+    /// decision (`DecidedUpgrade::pod_upgrade`).
     pub fn operation_id(
         &self,
         sandbox_id: SandboxId,
         activation: UpgradeActivation,
         subject: &str,
     ) -> uuid::Uuid {
+        self.named_operation(sandbox_id, activation.as_str(), subject)
+    }
+
+    fn named_operation(&self, sandbox_id: SandboxId, label: &str, subject: &str) -> uuid::Uuid {
         uuid::Uuid::new_v5(
             &OPERATION_NAMESPACE,
             // The cause names the authorization, which a retry must repeat.
             format!(
-                "{sandbox_id}/{}/{}/{}/{}/{subject}",
-                activation.as_str(),
-                self.cause,
-                self.from,
-                self.to
+                "{sandbox_id}/{label}/{}/{}/{}/{subject}",
+                self.cause, self.from, self.to
             )
             .as_bytes(),
         )
-    }
-
-    /// The `WakeRequest.runtime_upgrade` that asks the node for this move.
-    /// `checkpoint` is the local artifact of the checkpoint a restore was
-    /// decided from, which the node must find pinned to boot it; a restore
-    /// always names one.
-    pub fn wake_upgrade(
-        &self,
-        sandbox_id: SandboxId,
-        activation: UpgradeActivation,
-        subject: &str,
-        checkpoint: Option<LocalArtifactId>,
-    ) -> pplx_space_sbx_mgr_client::proto::WakeRuntimeUpgrade {
-        pplx_space_sbx_mgr_client::proto::WakeRuntimeUpgrade {
-            operation_id: self
-                .operation_id(sandbox_id, activation, subject)
-                .to_string(),
-            target_environment: self.to.to_string(),
-            authorization: Some(self.authorization(activation)),
-            checkpoint_local_artifact_id: checkpoint.map(|checkpoint| checkpoint.to_string()),
-        }
     }
 }
 

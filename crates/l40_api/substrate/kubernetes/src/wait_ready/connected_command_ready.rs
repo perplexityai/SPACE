@@ -592,9 +592,10 @@ impl KubernetesSubstrate {
             }
             Err(_) => return Err(first_error),
         };
-        if current.sandbox_restoring {
-            // A replacement mid-restore isn't dialed for a user request (see
-            // `join_restore_before_dial`); the caller's recovery joins it.
+        if current.sandbox_restoring || current.unsettled_stopped_upgrade {
+            // A replacement mid-restore or an unsettled stopped upgrade pod
+            // isn't dialed for a user request (see `join_restore_before_dial`);
+            // the caller's recovery joins it.
             return Err(first_error);
         }
         if !current.same_instance(pod) {

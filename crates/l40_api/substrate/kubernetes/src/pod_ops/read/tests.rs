@@ -572,6 +572,18 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
             );
         }
     }
+
+    // A bounded uncached read fails fast on the same budget.
+    if matches!(reply, FaultReply::Hang) {
+        let fallback = tokio::time::timeout(
+            Duration::from_secs(60),
+            substrate.read_sandbox_pod_uncached_bounded("pod-fault"),
+        )
+        .await
+        .expect("the bounded uncached pod GET outlived its budget");
+        let err = fallback.expect_err("a hung pod GET answers");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
 }
 
 #[tokio::test]

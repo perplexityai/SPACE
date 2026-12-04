@@ -215,6 +215,27 @@ impl KubernetesSubstrate {
     }
 
     /// Read a sandbox pod directly from the apiserver, bypassing the
+    /// reflector cache, bounded by `readiness_pod_get` so an API server that
+    /// doesn't answer fails the caller retryably instead of holding it.
+    pub(crate) async fn read_sandbox_pod_uncached_bounded(
+        &self,
+        pod_name: &str,
+    ) -> Result<Option<Arc<SandboxPodView>>, KubeError> {
+        let budget = self.budgets.readiness_pod_get;
+        match timeout(budget, fetch_sandbox_pod_uncached(&self.k8s, pod_name)).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    pod_name,
+                    timeout_ms = budget.as_millis(),
+                    "bounded Kubernetes pod GET timed out; failing fast"
+                );
+                Err(pod_get_timeout_kube_error(budget))
+            }
+        }
+    }
+
+    /// Read a sandbox pod directly from the apiserver, bypassing the
     /// reflector cache. Use on paths that must verify cached terminal state
     /// before deleting a carrier pod.
     pub async fn read_sandbox_pod_uncached(
@@ -886,6 +907,8 @@ impl KubernetesSubstrate {
             || terminal_pod_phase(&pod).is_some()
             || unbound_unschedulable_message(&pod).is_some()
             || expected_uid != pod.uid()
+            || (normalize_lifecycle(&row.lifecycle) == "stopped"
+                && pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
         {
             return Ok(None);
         }
@@ -1423,6 +1446,31 @@ impl KubernetesSubstrate {
                     );
                     return Err(SubstrateError::suspend_in_flight(sandbox_id));
                 }
+                // A stopped or restoring sandbox's runtime-upgrade carrier pod
+                // belongs to the start or restore settling its upgrade
+                // (`settle_pod_runtime_upgrade`): the next start replaces a
+                // terminal stopped carrier in `ensure_pod_exists`, and a restore
+                // keeps and settles its restoring carrier. Deleting it and
+                // retiring its execution here would hide the container's exit
+                // and recorded pod UID from the settling activation and any
+                // joined caller.
+                if (normalize_lifecycle(&row.lifecycle) == "stopped"
+                    || is_restoring_lifecycle(&row.lifecycle))
+                    && authoritative_pod
+                        .as_deref()
+                        .unwrap_or(&pod)
+                        .has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+                {
+                    tracing::info!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %row.pod_name,
+                        generation = row.generation,
+                        cached_phase = %cached_phase,
+                        phase = %phase,
+                        "deferring terminal pod cleanup on stopped or restoring sandbox while its runtime upgrade may still settle"
+                    );
+                    return Ok(None);
+                }
                 tracing::info!(
                     sandbox_id = %sandbox_id,
                     pod_name = %row.pod_name,
@@ -1557,12 +1605,15 @@ impl KubernetesSubstrate {
             }
         }
 
+        let unsettled_stopped_upgrade = normalize_lifecycle(&row.lifecycle) == "stopped"
+            && pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId);
         Ok(resolved.map(|(ip, source)| ResolvedPodInstance {
             ip,
             source,
             pod_uid: pod_uid.as_deref().and_then(|uid| PodUid::parse(uid).ok()),
             generation: row.generation,
             sandbox_restoring: is_restoring_lifecycle(&row.lifecycle),
+            unsettled_stopped_upgrade,
         }))
     }
 }

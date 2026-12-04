@@ -419,6 +419,11 @@ struct ResolvedPodInstance {
     /// serves a user request must not dial such a pod (see
     /// `KubernetesSubstrate::join_restore_before_dial`).
     sandbox_restoring: bool,
+    /// The sandbox row read with the execution was `stopped` and the pod
+    /// carries a runtime upgrade: its start hasn't settled the upgrade or
+    /// woken the sandbox yet, so a request path must not dial the pod
+    /// directly.
+    unsettled_stopped_upgrade: bool,
 }
 
 impl ResolvedPodInstance {
@@ -885,6 +890,14 @@ async fn fetch_sandbox_pod_uncached_in(
 
 fn is_not_found_error(err: &KubeError) -> bool {
     matches!(err, kube::Error::Api(resp) if resp.code == 404)
+}
+
+/// Whether the API server answered a create with a refusal, so the create
+/// can't commit later: a 4xx status (quota, admission, validation,
+/// throttling) other than 408, a request timeout whose create may still be
+/// processing. A transport error, a 5xx or a 408 leaves the outcome unknown.
+fn create_rejected_by_api_server(err: &KubeError) -> bool {
+    matches!(err, kube::Error::Api(resp) if (400..500).contains(&resp.code) && resp.code != 408)
 }
 
 fn parse_positive_seconds_timeout(value: Option<&str>, default: Duration) -> Duration {
@@ -1500,6 +1513,7 @@ mod metrics;
 mod node_sync;
 mod per_sandbox_setup;
 mod pod_ops;
+mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;

@@ -73,7 +73,8 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
 
     substrate
         .ensure_pod_exists(&sandbox, None, None, None, Default::default())
-        .await?;
+        .await
+        .map_err(|error| error.into_error())?;
 
     let row = pplx_space_sandbox_store::get(&pool, sandbox_id)
         .await?
@@ -103,7 +104,8 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
 
     substrate
         .ensure_pod_exists(&sandbox, None, None, None, Default::default())
-        .await?;
+        .await
+        .map_err(|error| error.into_error())?;
 
     let creates = captured_pod_creates
         .lock()
