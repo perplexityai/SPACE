@@ -242,6 +242,15 @@ async fn settled_answers_take_their_outcome() -> TestResult {
         install_refused(3).to_string(),
         "round 3: slot 1 refused the install: nft said no"
     );
+    assert_eq!(
+        Unproven::InstallRefused {
+            round: 3,
+            slot_id: 1,
+            error: String::new(),
+        }
+        .to_string(),
+        "round 3: slot 1 refused the install"
+    );
     let cases = [
         Settled {
             answer: Some((
