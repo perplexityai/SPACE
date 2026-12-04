@@ -1426,14 +1426,56 @@ class ClusterDeletedEvictionAnswer:
     disabled_marker: bool
 
 
+@dataclass(frozen=True)
+class LocalEviction:
+    """One `local_eviction_completed` sandbox event, from a worker sandbox-manager's log."""
+
+    node_name: str
+    reason: str
+    from_state: str
+    execution_generation: str
+    local_path_present: bool
+
+
 class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
-    """Kind-only operations for evicting local sandboxes the cluster reports absent.
+    """Kind-only operations for evicting local sandboxes the cluster reports absent or superseded.
 
     `component` is `node-ctl` or `sandbox-manager`: each reads
     `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` once at start from its
-    worker DaemonSet, written only under that DaemonSet's mutation Lease. A
-    runtime process is `(pid, start ticks)` of a live Firecracker.
+    worker DaemonSet, written only under that DaemonSet's mutation Lease.
+    internal-api reads `SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED` the
+    same way, written only under the public-API mutation Lease. A runtime
+    process is `(pid, start ticks)` of a live Firecracker.
     """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def deleted_partition_env(self) -> str | None:
+        """The internal-api Deployment's literal, None if unset (which reads as on)."""
+        ...
+
+    def set_deleted_partition_env(self, value: str | None, *, restore: bool = False) -> None:
+        """Set `true` or `false` (None unsets), or restore a captured literal verbatim, and await rollout."""
+        ...
+
+    def running_deleted_partition_envs(self) -> list[str | None]:
+        """Each running internal-api pod's literal."""
+        ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
+        """The sandbox's `sandbox_k8s_executions` rows, oldest generation first."""
+        ...
+
+    def set_retired_execution_node(self, sandbox_id: str, generation: int, node_name: str) -> str | None:
+        """Point a retired generation's `k8s_node_name` at `node_name`, only while a newer one is
+        active; returns the name it held, None when no such row was written."""
+        ...
+
+    def local_evictions(self, sandbox_id: str, node_name: str, *, since_time: str) -> list[LocalEviction]:
+        """`local_eviction_completed` events for the sandbox on `node_name` since `since_time`."""
+        ...
+
+    def other_sandbox_worker_node(self, excluding_node: str) -> str: ...
 
     def acquire_node_ctl_mutation(self) -> Callable[[], None]: ...
 
@@ -1453,7 +1495,8 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
 
     def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
         """sandbox-manager's own `Create`, as root on `like_sandbox_id`'s worker and of its pod's build,
-        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off. Returns the worker."""
+        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off; a start runs it
+        at route and execution generation 2. Returns the worker."""
         ...
 
     def evict_cluster_deleted_while_disabled(
@@ -1474,6 +1517,21 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
     def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool: ...
 
     def node_sandbox_delete(self, node_name: str, sandbox_id: str, *, discard_reason: str | None) -> Any: ...
+
+    def create_unplaced_local_sandbox(self, like_sandbox_id: str, sandbox_id: str) -> str:
+        """`create_cluster_absent_sandbox`, unstarted, of `sandbox_id`, which the cluster has started
+        on another node; refused otherwise. Returns the worker."""
+        ...
+
+    def kube_node_id(self, node_name: str) -> str:
+        """The node's SPACE id, as `sandboxes.active_node_id` and `target_node_id` name it."""
+        ...
+
+    def sandbox_row_states(self, sandbox_ids: Sequence[str]) -> list[SandboxRowState]: ...
+
+    def point_sandbox_target_node(self, sandbox_id: str, node_id: str | None, *, expected: str | None) -> bool:
+        """Set a started row's `target_node_id` (None clears it) if it still reads `expected`."""
+        ...
 
     def sandbox_manager_log(
         self, sandbox_id: str, *, node_names: Collection[str] | None = None, since_time: str

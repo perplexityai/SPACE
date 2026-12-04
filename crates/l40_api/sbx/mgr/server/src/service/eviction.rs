@@ -68,6 +68,13 @@ pub(super) fn cluster_deleted_eviction_quiescence(value: Option<&str>) -> Durati
 pub(crate) enum EvictionClaim {
     /// Opt-in cleanup of a local lifecycle episode whose cluster row is absent.
     ClusterAbsent(crate::db::ClusterAbsentEvictionWitness),
+    /// Opt-in cleanup of a local `created` or unmarked `restoring` row whose
+    /// cluster row still exists but is proved not placed on this node.
+    NotPlacedHereNeverRan(crate::db::NotPlacedHereNeverRanWitness),
+    /// Opt-in cleanup of a local `started` or `paused` runtime whose execution
+    /// generation was proved retired on this node and superseded under
+    /// `BeginArtifactBackup`'s generation fence.
+    SupersededExecution(crate::db::SupersededExecutionWitness),
     /// Retained stopped rootfs after authoritative cluster deletion. Requires
     /// the observed row version and the same cleanup/staging locks as recovery.
     Stopped,
@@ -370,6 +377,72 @@ fn suspended_eviction_hold(
         return Ok(Some("an upload of its artifacts".to_string()));
     }
     Ok(None)
+}
+
+/// Shared quiescence-clock check used by both `EvictClusterDeletedSandbox` and
+/// `EvictIrrelevantSandbox`. Folds `primary_ts`, optional `state_changed_at`,
+/// and optional `requested_id_reuse_at` (taking the latest move/handoff) and
+/// refuses with a `retry_after` `FailedPrecondition` inside `min_age`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared quiescence clock helper for both eviction RPCs"
+)]
+fn check_eviction_quiescence(
+    sandbox_id: &str,
+    quiescence_column: &str,
+    primary_ts: &str,
+    state_changed_at: Option<&str>,
+    requested_id_reuse_at: Option<&str>,
+    require_nonzero: bool,
+    min_age: Duration,
+    now_secs: u64,
+) -> Result<u64, Status> {
+    let parse_clock = |column: &str, value: &str| {
+        crate::db::timestamps::EpochSeconds::parse(value).map_err(|_| {
+            Status::failed_precondition(format!(
+                "sandbox {sandbox_id} has malformed {column} {value:?}; operator repair required"
+            ))
+        })
+    };
+    let mut last_change = parse_clock(quiescence_column, primary_ts)?.unsigned();
+    if require_nonzero && last_change == 0 {
+        return Err(Status::failed_precondition(
+            "sandbox has no quiescence timestamp",
+        ));
+    }
+    if let Some(entered_str) = state_changed_at {
+        let entered = parse_clock("state_changed_at", entered_str)?.unsigned();
+        if require_nonzero && entered == 0 {
+            return Err(Status::failed_precondition(
+                "sandbox has no quiescence timestamp",
+            ));
+        }
+        last_change = last_change.max(entered);
+    }
+    if let Some(reused_at) = requested_id_reuse_at {
+        let handoff_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
+        if require_nonzero && handoff_secs == 0 {
+            return Err(Status::failed_precondition(
+                "sandbox has an invalid handoff timestamp",
+            ));
+        }
+        last_change = last_change.max(handoff_secs);
+    }
+    let quiescence_secs = min_age.as_secs();
+    let idle_secs = now_secs.saturating_sub(last_change);
+    if idle_secs < quiescence_secs {
+        let remaining = Duration::from_secs(quiescence_secs.saturating_sub(idle_secs));
+        return Err(pplx_space_common_grpc::with_retry_after(
+            Status::failed_precondition(format!(
+                "sandbox {sandbox_id} last moved {idle_secs}s ago by {quiescence_column}; \
+                 refusing eviction inside the {quiescence_secs}s quiescence window \
+                 (retry_after_ms={})",
+                remaining.as_millis()
+            )),
+            remaining,
+        ));
+    }
+    Ok(idle_secs)
 }
 
 impl SandboxManagerService {
@@ -713,6 +786,8 @@ impl SandboxManagerService {
         };
         let wake_guard = match &claim {
             EvictionClaim::ClusterAbsent(_)
+            | EvictionClaim::NotPlacedHereNeverRan(_)
+            | EvictionClaim::SupersededExecution(_)
             | EvictionClaim::Stopped
             | EvictionClaim::DeletedSuspended(_) => Some(
                 self.auto_lifecycle
@@ -752,7 +827,8 @@ impl SandboxManagerService {
                 witness.state,
                 SandboxState::Created | SandboxState::Restoring
             ),
-            EvictionClaim::Stopped
+            EvictionClaim::NotPlacedHereNeverRan(_)
+            | EvictionClaim::Stopped
             | EvictionClaim::FailedRestoring
             | EvictionClaim::Quarantined => true,
             _ => false,
@@ -783,7 +859,9 @@ impl SandboxManagerService {
         // the lock order free of cycles, and the guard is dropped before the
         // cleanup, whose finalization takes the same lock.
         let artifact_guard = match claim {
-            EvictionClaim::ClusterAbsent(_) => Some(
+            EvictionClaim::ClusterAbsent(_)
+            | EvictionClaim::NotPlacedHereNeverRan(_)
+            | EvictionClaim::SupersededExecution(_) => Some(
                 self.write_gate
                     .try_lock(sandbox_id, DrainCompatible::Eviction)
                     .ok_or_else(|| {
@@ -811,9 +889,42 @@ impl SandboxManagerService {
         // that eviction doesn't look.
         if matches!(
             claim,
-            EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
+            EvictionClaim::SuspendedPinned(_)
+                | EvictionClaim::StaleUpgradeCopy { .. }
+                | EvictionClaim::NotPlacedHereNeverRan(_)
+                | EvictionClaim::SupersededExecution(_)
         ) {
             self.refuse_unrecorded_snapshots(sandbox_id)?;
+        }
+        // A running VM whose last activation was restored from a remote backup
+        // keeps an unstamped `local_artifacts` row (`publish_restored_suspended_artifact`
+        // leaves `backup_completed_at` NULL and `mark_start_succeeded` unpins
+        // without stamping). Under the artifact lock and after all cheap local
+        // checks have passed, ask the control plane to prove each unstamped
+        // artifact backed and stamp what it proves before the transactional
+        // claim rechecks `has_unbacked_local_artifact`.
+        if matches!(claim, EvictionClaim::SupersededExecution(_)) {
+            let awaiting_backup = {
+                let db = self.db_conn()?;
+                crate::db::read::sandbox_view(&db, sandbox_id)
+                    .artifacts()
+                    .awaiting_backup_besides(None)
+                    .map_err(|error| Status::internal(format!("local artifact lookup: {error}")))?
+            };
+            if !awaiting_backup.is_empty()
+                && let Err(reason) = crate::sandbox_eviction::prove_local_artifact_backups(
+                    self,
+                    sandbox_id,
+                    &awaiting_backup,
+                )
+                .await
+            {
+                tracing::warn!(
+                    sandbox_id,
+                    reason = reason.as_str(),
+                    "superseded eviction: local artifact backup proof failed; leaving unstamped for claim check",
+                );
+            }
         }
         #[cfg(test)]
         if artifact_guard.is_some() {
@@ -825,12 +936,30 @@ impl SandboxManagerService {
         let claimed = {
             let db = self.db_conn()?;
             match &claim {
-                EvictionClaim::ClusterAbsent(witness) => {
-                    use crate::db::ClusterAbsentEvictionClaim as Outcome;
+                EvictionClaim::ClusterAbsent(_)
+                | EvictionClaim::NotPlacedHereNeverRan(_)
+                | EvictionClaim::SupersededExecution(_) => {
+                    use crate::db::LocalEvictionClaim as Outcome;
 
-                    match crate::db::claim_cluster_absent_sandbox_for_eviction(
-                        &db, sandbox_id, witness,
-                    ) {
+                    let outcome = match &claim {
+                        EvictionClaim::ClusterAbsent(witness) => {
+                            crate::db::claim_cluster_absent_sandbox_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        EvictionClaim::NotPlacedHereNeverRan(witness) => {
+                            crate::db::claim_not_placed_here_never_ran_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        EvictionClaim::SupersededExecution(witness) => {
+                            crate::db::claim_superseded_execution_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    match outcome {
                         Ok(Outcome::Claimed) => Ok(true),
                         Ok(Outcome::Moved) => Ok(false),
                         Ok(Outcome::RetainedFilesystemOnlyCopy) => {
@@ -847,6 +976,13 @@ impl SandboxManagerService {
                                 sandbox_id,
                                 "an upload of its artifacts",
                             )));
+                        }
+                        Ok(Outcome::UnbackedLocalArtifact) => {
+                            return Err(Status::failed_precondition(format!(
+                                "sandbox {sandbox_id} has a local artifact not backed up yet; \
+                                 refusing eviction"
+                            ))
+                            .into());
                         }
                         Err(error) => Err(error),
                     }
@@ -945,6 +1081,18 @@ impl SandboxManagerService {
                     format!(
                         "sandbox {sandbox_id} changed after its cluster-absent eviction was decided \
                          or an unretired runtime upgrade still holds it"
+                    )
+                }
+                EvictionClaim::NotPlacedHereNeverRan(_) => {
+                    format!(
+                        "sandbox {sandbox_id} changed after its not-placed-here eviction was decided"
+                    )
+                }
+                EvictionClaim::SupersededExecution(witness) => {
+                    format!(
+                        "sandbox {sandbox_id} is no longer running or paused at superseded \
+                         execution generation {}, or an upgrade/upload/unbacked artifact holds it",
+                        witness.execution_generation
                     )
                 }
                 EvictionClaim::Stopped => {
@@ -1262,71 +1410,43 @@ impl SandboxManagerService {
             | EvictionClaim::FailedRestoring
             | EvictionClaim::Quarantined => ("updated_at", row.updated_at.as_str()),
             EvictionClaim::TeardownExecutionRetired { .. }
-            | EvictionClaim::StaleUpgradeCopy { .. } => {
+            | EvictionClaim::StaleUpgradeCopy { .. }
+            | EvictionClaim::NotPlacedHereNeverRan(_)
+            | EvictionClaim::SupersededExecution(_) => {
                 return Err(Status::internal(
-                    "a cluster-deleted eviction never claims a retired teardown execution or a \
-                     runtime upgrade's stale copy",
+                    "a cluster-deleted eviction never claims a retired teardown execution, a \
+                     runtime upgrade's stale copy, or an irrelevant-sandbox proof",
                 ));
             }
         };
-        let parse_clock = |column: &str, value: &str| {
-            crate::db::timestamps::EpochSeconds::parse(value).map_err(|_| {
-                Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} has malformed {column} {value:?}; operator repair required"
-                ))
-            })
-        };
-        let mut last_change = parse_clock(quiescence_column, quiescence_since)?.unsigned();
-        let shape_min_age = match &claim {
+        let (extra_state_changed, extra_handoff, require_nonzero, shape_min_age) = match &claim {
             EvictionClaim::ClusterAbsent(witness) => {
-                let entered =
-                    parse_clock("state_changed_at", &witness.state_changed_at)?.unsigned();
-                if last_change == 0 || entered == 0 {
-                    return Err(Status::failed_precondition(
-                        "sandbox has no quiescence timestamp",
-                    ));
-                }
-                last_change = last_change.max(entered);
-                if let Some(reused_at) = witness.requested_id_reuse_at.as_deref() {
-                    let handoff_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
-                    if handoff_secs == 0 {
-                        return Err(Status::failed_precondition(
-                            "sandbox has an invalid handoff timestamp",
-                        ));
-                    }
-                    last_change = last_change.max(handoff_secs);
-                }
-                match witness.state {
+                let shape_min_age = match witness.state {
                     SandboxState::Created => CREATED_EVICTION_MIN_AGE,
                     SandboxState::Restoring => {
                         super::recovery_cross_node::QUARANTINE_RECOVERY_OPERATION_TIMEOUT
                     }
                     _ => Duration::ZERO,
-                }
+                };
+                (
+                    Some(witness.state_changed_at.as_str()),
+                    witness.requested_id_reuse_at.as_deref(),
+                    true,
+                    shape_min_age,
+                )
             }
-            _ => Duration::ZERO,
+            _ => (None, None, false, Duration::ZERO),
         };
-        let quiescence_secs = self
-            .cluster_deleted_eviction_quiescence
-            .max(shape_min_age)
-            .as_secs();
-        let idle_secs = now_secs().saturating_sub(last_change);
-        if idle_secs < quiescence_secs {
-            // Still `FailedPrecondition` — the row is fine, only too fresh —
-            // but the refusal says WHEN it stops being too fresh, so node-ctl
-            // can retry at quiescence end instead of applying the flat
-            // per-id back-off it keeps for refusals with no such horizon.
-            let remaining = Duration::from_secs(quiescence_secs.saturating_sub(idle_secs));
-            return Err(pplx_space_common_grpc::with_retry_after(
-                Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} last moved {idle_secs}s ago by {quiescence_column}; \
-                     refusing eviction inside the {quiescence_secs}s quiescence window \
-                     (retry_after_ms={})",
-                    remaining.as_millis()
-                )),
-                remaining,
-            ));
-        }
+        let idle_secs = check_eviction_quiescence(
+            &sandbox_id,
+            quiescence_column,
+            quiescence_since,
+            extra_state_changed,
+            extra_handoff,
+            require_nonzero,
+            self.cluster_deleted_eviction_quiescence.max(shape_min_age),
+            now_secs(),
+        )?;
 
         // Detached (and tracked) so a dropped RPC future cannot abandon
         // the teardown between the CAS claim and cleanup completion;
@@ -1478,6 +1598,316 @@ impl SandboxManagerService {
 
         Ok(Response::new(
             crate::proto::EvictClusterDeletedSandboxResponse {},
+        ))
+    }
+
+    /// Evict a local sandbox record whose cluster row still exists, after the
+    /// control plane proved it irrelevant on this node
+    /// (`NOT_PLACED_HERE_NEVER_RAN` or `EXECUTION_SUPERSEDED`).
+    ///
+    /// Gated by `irrelevant_local_sandbox_eviction_enabled` (default off).
+    /// When disabled, returns `FailedPrecondition` with
+    /// [`pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA`]
+    /// so `node-ctl` stops calling for the remainder of the sync.
+    pub(crate) async fn evict_irrelevant_sandbox(
+        &self,
+        request: Request<crate::proto::EvictIrrelevantSandboxRequest>,
+    ) -> Result<Response<crate::proto::EvictIrrelevantSandboxResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "EvictIrrelevantSandbox",
+            ALLOW_SANDBOX_CLUSTER_DELETED_EVICT,
+        )?;
+        if !self.irrelevant_local_sandbox_eviction_enabled {
+            let mut status =
+                Status::failed_precondition("irrelevant local sandbox eviction is disabled");
+            status.metadata_mut().insert(
+                pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+                tonic::metadata::MetadataValue::from_static("true"),
+            );
+            return Err(status);
+        }
+        let inner = request.into_inner();
+        let sandbox_id = inner
+            .sandbox_id
+            .parse::<SandboxId>()
+            .map_err(|error| {
+                Status::invalid_argument(format!("sandbox_id is not a valid sandbox id: {error}"))
+            })?
+            .to_string();
+        let proto_reason = crate::proto::IrrelevantSandboxEvictionReason::try_from(inner.reason)
+            .map_err(|_| Status::invalid_argument("unknown irrelevant sandbox eviction reason"))?;
+        let requested_generation = match proto_reason {
+            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan => None,
+            crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded => {
+                let raw = inner.execution_generation.ok_or_else(|| {
+                    Status::invalid_argument(
+                        "execution_generation is required for EXECUTION_SUPERSEDED",
+                    )
+                })?;
+                let generation =
+                    pplx_space_sandbox_model::ExecutionGeneration::new(raw).map_err(|_| {
+                        Status::invalid_argument(
+                            "execution_generation must be positive for EXECUTION_SUPERSEDED",
+                        )
+                    })?;
+                Some(generation)
+            }
+            crate::proto::IrrelevantSandboxEvictionReason::Unspecified => {
+                return Err(Status::invalid_argument(
+                    "irrelevant sandbox eviction reason must be specified",
+                ));
+            }
+        };
+
+        let (row, state_changed_at, requested_id_reuse_at) = {
+            let db = self.db_conn()?;
+            let row = crate::db::read::sandbox(&db, &sandbox_id)
+                .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
+                .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?;
+            let state_changed_at = crate::db::read::state_changed_at_witness(&db, &sandbox_id)
+                .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
+                .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?;
+            let requested_id_reuse_at = crate::db::read::requested_id_reuse_at(&db, &sandbox_id)
+                .map_err(|error| {
+                    Status::internal(format!("db requested-id reuse lookup: {error}"))
+                })?;
+            (row, state_changed_at, requested_id_reuse_at)
+        };
+        let Some(observed_lifecycle) = inner.observed_lifecycle else {
+            return Err(Status::aborted(
+                "irrelevant-sandbox eviction requires the observed sandbox lifecycle",
+            ));
+        };
+        if Some(observed_lifecycle)
+            != row
+                .state
+                .unowned()
+                .map(|state| crate::proto::SandboxLifecycleState::from(state) as i32)
+        {
+            return Err(Status::aborted(
+                "sandbox lifecycle changed; refresh and retry eviction",
+            ));
+        }
+        if !row.user.is_platform_user() {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {sandbox_id} is owned by {owner}, not a platform user; refusing \
+                 irrelevant-sandbox eviction",
+                owner = row.user
+            )));
+        }
+        if row.pool_template.is_some() {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {sandbox_id} is an unclaimed pool slot; refusing irrelevant-sandbox \
+                 eviction"
+            )));
+        }
+
+        let (claim, reason, expected_generation_detail, idle_secs) = match proto_reason {
+            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan => {
+                let state = match row.state.unowned() {
+                    Some(state @ (SandboxState::Created | SandboxState::Restoring)) => state,
+                    _ => {
+                        return Err(Status::failed_precondition(format!(
+                            "sandbox {sandbox_id} is {}, not created or unmarked restoring; \
+                             refusing NOT_PLACED_HERE_NEVER_RAN eviction",
+                            row.state
+                        )));
+                    }
+                };
+                if row.current_local_artifact_id.is_some() {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} pins a local artifact; refusing \
+                         NOT_PLACED_HERE_NEVER_RAN eviction"
+                    )));
+                }
+                if state == SandboxState::Restoring
+                    && matches!(
+                        row.restore_operation,
+                        Some(crate::restore_operation::RestoreOperation::LocalActivation)
+                    )
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} is restoring from a local suspended record; \
+                         refusing NOT_PLACED_HERE_NEVER_RAN eviction"
+                    )));
+                }
+                if state == SandboxState::Restoring
+                    && row
+                        .failure_reason
+                        .as_deref()
+                        .is_some_and(|reason| !reason.trim().is_empty())
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} carries a restore failure marker; refusing \
+                         NOT_PLACED_HERE_NEVER_RAN eviction"
+                    )));
+                }
+                let shape_min_age = match state {
+                    SandboxState::Created => CREATED_EVICTION_MIN_AGE,
+                    SandboxState::Restoring => {
+                        super::recovery_cross_node::QUARANTINE_RECOVERY_OPERATION_TIMEOUT
+                    }
+                    _ => Duration::ZERO,
+                };
+                let idle_secs = check_eviction_quiescence(
+                    &sandbox_id,
+                    "updated_at",
+                    row.updated_at.as_str(),
+                    Some(state_changed_at.as_str()),
+                    requested_id_reuse_at.as_deref(),
+                    true,
+                    self.cluster_deleted_eviction_quiescence.max(shape_min_age),
+                    crate::sandbox_eviction::now_secs(),
+                )?;
+                (
+                    EvictionClaim::NotPlacedHereNeverRan(crate::db::NotPlacedHereNeverRanWitness {
+                        state,
+                        state_changed_at: state_changed_at.clone(),
+                        requested_id_reuse_at,
+                        updated_at: row.updated_at.clone(),
+                        owner: row.user.clone(),
+                    }),
+                    crate::sandbox_eviction::EvictReason::NotPlacedHereNeverRan,
+                    None,
+                    idle_secs,
+                )
+            }
+            crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded => {
+                let Some(expected_generation) = requested_generation else {
+                    return Err(Status::invalid_argument(
+                        "execution_generation is required for EXECUTION_SUPERSEDED",
+                    ));
+                };
+                let state = match row.state.unowned() {
+                    Some(state @ (SandboxState::Started | SandboxState::Paused)) => state,
+                    _ => {
+                        return Err(Status::failed_precondition(format!(
+                            "sandbox {sandbox_id} is {}, not started or paused; refusing \
+                             EXECUTION_SUPERSEDED eviction",
+                            row.state
+                        )));
+                    }
+                };
+                if row.space_api_route_identity.execution_generation != Some(expected_generation) {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} local execution generation {:?} does not match \
+                         superseded generation {expected_generation}; refusing eviction",
+                        row.space_api_route_identity.execution_generation
+                    )));
+                }
+                let Some(node_execution_id) = row.node_execution_id else {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} has no node_execution_id; refusing \
+                         EXECUTION_SUPERSEDED eviction because node-manager fences resident \
+                         deletes on node_execution_id"
+                    )));
+                };
+                let idle_secs = check_eviction_quiescence(
+                    &sandbox_id,
+                    "state_changed_at",
+                    state_changed_at.as_str(),
+                    None,
+                    requested_id_reuse_at.as_deref(),
+                    true,
+                    self.cluster_deleted_eviction_quiescence,
+                    crate::sandbox_eviction::now_secs(),
+                )?;
+                (
+                    EvictionClaim::SupersededExecution(crate::db::SupersededExecutionWitness {
+                        state,
+                        execution_generation: expected_generation,
+                        state_changed_at: state_changed_at.clone(),
+                        requested_id_reuse_at,
+                        node_execution_id,
+                        pid: row.pid,
+                        owner: row.user.clone(),
+                    }),
+                    crate::sandbox_eviction::EvictReason::ExecutionSuperseded,
+                    Some(expected_generation),
+                    idle_secs,
+                )
+            }
+            crate::proto::IrrelevantSandboxEvictionReason::Unspecified => unreachable!(),
+        };
+
+        let cache_dir = crate::sandbox_eviction::sandbox_cache_dir(&sandbox_id);
+        let service = self.clone();
+        let shutdown = self.shutdown_token.clone();
+        let state_before = row.state;
+        let span = if pplx_space_observability::trace_propagation::traceparent_for_span(
+            &tracing::Span::current(),
+        )
+        .is_some()
+        {
+            super::drain::detached_trace_span("EvictIrrelevantSandbox", &sandbox_id)
+        } else {
+            tracing::Span::none()
+        };
+        let teardown = async move {
+            let dir_for_size = cache_dir.clone();
+            let size_walk = tokio::task::spawn_blocking(move || {
+                crate::snapshot_gc::dir_size_bytes(std::path::Path::new(&dir_for_size))
+            });
+            let bytes = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    return Err(Status::unavailable(
+                        "sandbox manager is shutting down; retry on successor",
+                    ));
+                }
+                joined = size_walk => joined.unwrap_or(0),
+            };
+            let result = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    return Err(Status::unavailable(
+                        "sandbox manager is shutting down; retry on successor",
+                    ));
+                }
+                result = service.evict_local_sandbox_classified(&sandbox_id, claim, None) => result,
+            };
+            if result.is_ok() {
+                crate::metrics::sandbox_eviction::logical_bytes_freed(reason.as_str(), bytes);
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    reason = reason.as_str(),
+                    state_before = %state_before,
+                    execution_generation = expected_generation_detail.map(i64::from),
+                    bytes,
+                    idle_secs,
+                    "irrelevant local sandbox: local presence evicted",
+                );
+            }
+            let mut details = pplx_space_events::SandboxEventDetails::default()
+                .with_from_status(state_before)
+                .local_path(cache_dir);
+            if let Some(generation) = expected_generation_detail {
+                details = details.execution_generation(generation.to_string());
+            }
+            crate::sandbox_eviction::report_eviction_outcome(
+                &sandbox_id,
+                reason,
+                state_before.lifecycle(),
+                details,
+                match &result {
+                    Ok(()) => EvictionReport::Completed,
+                    Err(EvictionFailure::BusyBeforeClaim(_)) => EvictionReport::Unchanged,
+                    Err(EvictionFailure::BeforeClaim(status)) => {
+                        EvictionReport::from_unclaimed(status)
+                    }
+                    Err(EvictionFailure::Claimed(status)) => EvictionReport::Failed(status),
+                },
+                "irrelevant-sandbox eviction: local delete failed; row left in deleting for \
+                 cleanup retry",
+            );
+            result.map_err(EvictionFailure::into_status)
+        };
+        let teardown = self.task_tracker.spawn(teardown.instrument(span));
+        teardown.await.map_err(|join_error| {
+            Status::internal(format!("eviction task failed: {join_error}"))
+        })??;
+
+        Ok(Response::new(
+            crate::proto::EvictIrrelevantSandboxResponse {},
         ))
     }
 

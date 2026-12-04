@@ -508,6 +508,23 @@ fn a_retained_only_copy_does_not_disable_or_count_against_widened_eviction() {
 }
 
 #[test]
+fn unbacked_local_artifact_refusal_defers_for_flat_backoff() {
+    let status = tonic::Status::failed_precondition(
+        "sandbox sbx-1 has a local artifact not backed up yet; refusing eviction",
+    );
+    assert_eq!(
+        cluster_deleted_evict_refusal_disposition(&status, DEFAULT_SYNC_INTERVAL),
+        ClusterDeletedEvictDisposition::Deferred(CLUSTER_DELETED_EVICT_BACKOFF)
+    );
+    // Refusal does not disable eviction or count as a completed eviction;
+    // `admit_request` still accounts for the attempted RPC against the per-sync cap.
+    let mut budget = ClusterDeletedEvictBudget::default();
+    assert!(budget.admit_request(true, true));
+    assert!(!budget.record_refusal(&status));
+    assert_eq!(budget.evicted(), 0);
+}
+
+#[test]
 fn cluster_deleted_evict_horizon_is_capped_at_the_flat_backoff() {
     // A server that quotes a horizon longer than the flat back-off must
     // not be able to park an id for longer than the loop ever would.
@@ -2064,5 +2081,246 @@ fn template_publication_prefers_each_name_s_legacy_build() {
                 (Digest::blake3([4; 32]).to_string(), None)
             ),
         ]
+    );
+}
+
+#[test]
+fn build_local_sandbox_facts_emits_only_supported_platform_shapes() {
+    use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+    let info = |id: &str,
+                lifecycle: SandboxLifecycleState,
+                owner: &str,
+                pool: Option<&str>,
+                generation: Option<i64>,
+                failure_reason: Option<&str>,
+                artifact: Option<&str>| {
+        (
+            id.to_string(),
+            SandboxInfo {
+                sandbox_id: id.to_string(),
+                lifecycle: Some(lifecycle as i32),
+                owner: Some(owner.to_string()),
+                pool_template: pool.map(str::to_string),
+                execution_generation: generation,
+                failure_reason: failure_reason.map(str::to_string),
+                current_local_artifact_id: artifact.map(str::to_string),
+                ..Default::default()
+            },
+        )
+    };
+    let states = BTreeMap::from([
+        info(
+            "sbx-created",
+            SandboxLifecycleState::Created,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            None,
+            None,
+            None,
+        ),
+        info(
+            "sbx-restoring-ok",
+            SandboxLifecycleState::Restoring,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            None,
+            None,
+            None,
+        ),
+        info(
+            "sbx-restoring-failed",
+            SandboxLifecycleState::Restoring,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            None,
+            Some("boom"),
+            None,
+        ),
+        info(
+            "sbx-restoring-pinned",
+            SandboxLifecycleState::Restoring,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            None,
+            None,
+            Some("art-1"),
+        ),
+        info(
+            "sbx-started-gen3",
+            SandboxLifecycleState::Started,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            Some(3),
+            None,
+            None,
+        ),
+        info(
+            "sbx-paused-gen2",
+            SandboxLifecycleState::Paused,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            Some(2),
+            None,
+            None,
+        ),
+        info(
+            "sbx-started-nogen",
+            SandboxLifecycleState::Started,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            None,
+            None,
+            None,
+        ),
+        info(
+            "sbx-suspended",
+            SandboxLifecycleState::Suspended,
+            "user:00000000-0000-0000-0000-000000000001",
+            None,
+            Some(4),
+            None,
+            None,
+        ),
+        info(
+            "sbx-local",
+            SandboxLifecycleState::Created,
+            "local",
+            None,
+            None,
+            None,
+            None,
+        ),
+        info(
+            "sbx-pool",
+            SandboxLifecycleState::Created,
+            "user:00000000-0000-0000-0000-000000000001",
+            Some("base"),
+            None,
+            None,
+            None,
+        ),
+    ]);
+
+    let facts = build_local_sandbox_facts(&states);
+    let summary = facts
+        .into_iter()
+        .map(|f| (f.sandbox_id, f.lifecycle, f.execution_generation))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "sbx-created".to_string(),
+                NodeLocalSandboxLifecycle::Created as i32,
+                None
+            ),
+            (
+                "sbx-paused-gen2".to_string(),
+                NodeLocalSandboxLifecycle::Paused as i32,
+                Some(2)
+            ),
+            (
+                "sbx-restoring-ok".to_string(),
+                NodeLocalSandboxLifecycle::Restoring as i32,
+                None
+            ),
+            (
+                "sbx-started-gen3".to_string(),
+                NodeLocalSandboxLifecycle::Started as i32,
+                Some(3)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn resident_eviction_suppression_combines_absent_and_superseded_lists() {
+    use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+    let mut local_states = BTreeMap::new();
+    let mut deleted = Vec::new();
+    let mut irrelevant = Vec::new();
+    for i in 0..5 {
+        let id = format!("absent-{i}");
+        local_states.insert(
+            id.clone(),
+            SandboxInfo {
+                sandbox_id: id.clone(),
+                lifecycle: Some(SandboxLifecycleState::Started as i32),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
+                execution_generation: Some(1),
+                ..Default::default()
+            },
+        );
+        deleted.push(id);
+    }
+    for i in 0..5 {
+        let id = format!("superseded-{i}");
+        local_states.insert(
+            id.clone(),
+            SandboxInfo {
+                sandbox_id: id.clone(),
+                lifecycle: Some(SandboxLifecycleState::Paused as i32),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
+                execution_generation: Some(1),
+                ..Default::default()
+            },
+        );
+        irrelevant.push(IrrelevantSandbox {
+            sandbox_id: id,
+            reason: IrrelevantSandboxReason::ExecutionSuperseded as i32,
+            execution_generation: Some(1),
+        });
+    }
+    // Adding 100 warm-pool donor VMs must not weaken the ceiling: resident_total
+    // counts only non-pool platform-user residents, so threshold stays 10.
+    for i in 0..100 {
+        let id = format!("pool-donor-{i}");
+        local_states.insert(
+            id.clone(),
+            SandboxInfo {
+                sandbox_id: id,
+                lifecycle: Some(SandboxLifecycleState::Started as i32),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
+                pool_template: Some("base".to_string()),
+                execution_generation: Some(1),
+                ..Default::default()
+            },
+        );
+    }
+    // 5 absent + 5 superseded = 10 residents >= max(10, 10/2) -> suppressed!
+    let suppressed = resident_eviction_suppression(&deleted, &irrelevant, &local_states, true)
+        .expect("combined 10 resident candidates must trigger suppression even with pool donors");
+    assert_eq!(suppressed.resident_candidates, 10);
+    assert_eq!(suppressed.resident_total, 10);
+    assert_eq!(suppressed.threshold, 10);
+
+    // When suppressed, only NOT_PLACED_HERE_NEVER_RAN non-resident entries remain.
+    local_states.insert(
+        "never-ran-1".to_string(),
+        SandboxInfo {
+            sandbox_id: "never-ran-1".to_string(),
+            lifecycle: Some(SandboxLifecycleState::Created as i32),
+            owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
+            ..Default::default()
+        },
+    );
+    irrelevant.push(IrrelevantSandbox {
+        sandbox_id: "never-ran-1".to_string(),
+        reason: IrrelevantSandboxReason::NotPlacedHereNeverRan as i32,
+        execution_generation: None,
+    });
+    let candidates = select_irrelevant_sandbox_evict_candidates(
+        &irrelevant,
+        &local_states,
+        IRRELEVANT_SANDBOX_CANDIDATE_WINDOW,
+        true,
+        |_| false,
+    );
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|c| c.sandbox_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["never-ran-1"]
     );
 }

@@ -10,11 +10,13 @@ use pplx_space_net_common::proto::{
 use pplx_space_node_api_client::proto::{
     AutoLifecycleDeleteCompletion, GetNodeNetworkPolicyStateRequest,
     GetNodeNetworkPolicyStateResponse, GetNodeSandboxDesiredStateRequest,
-    GetNodeTemplateBaseSnapshotPolicyStateRequest, GetNodeTemplateDesiredStateRequest, NodeRole,
-    PendingLocalBackupReport, PublishNodeStateRequest, PublishSandboxPortExposureStatesRequest,
-    PublishedNodeStatus, PublishedSandboxState, PublishedTemplateState, SandboxNetworkPolicyState,
-    SandboxPortApplyStateKind, SandboxPortDesiredStateKind, SandboxPortExposureApplyState,
-    SandboxPortExposureDesiredState, SandboxPortProtocol,
+    GetNodeTemplateBaseSnapshotPolicyStateRequest, GetNodeTemplateDesiredStateRequest,
+    IrrelevantSandbox, IrrelevantSandboxReason, NodeLocalSandboxFact, NodeLocalSandboxLifecycle,
+    NodeRole, PendingLocalBackupReport, PublishNodeStateRequest,
+    PublishSandboxPortExposureStatesRequest, PublishedNodeStatus, PublishedSandboxState,
+    PublishedTemplateState, SandboxNetworkPolicyState, SandboxPortApplyStateKind,
+    SandboxPortDesiredStateKind, SandboxPortExposureApplyState, SandboxPortExposureDesiredState,
+    SandboxPortProtocol,
 };
 use pplx_space_node_mgr_client::proto::{
     AllowPortRequest, DenyPortRequest, ExposePortRequest, ListNetworkLeasesRequest,
@@ -27,11 +29,12 @@ use pplx_space_rpc_contracts::port_exposure_signals::{
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{
     AcknowledgeAutoLifecycleDeleteReceiptsRequest, DisableSnapshotsRequest, EnableSnapshotsRequest,
-    EvictClusterDeletedSandboxRequest, GetDiskUsageRequest as SbxGetDiskUsageRequest,
-    GetNetworkPolicyRequest as SbxGetNetworkPolicyRequest, ListAutoLifecycleDeleteReceiptsRequest,
-    ListPendingLocalBackupsRequest, ListSnapshotsRequest, NetworkPolicyDetail, SandboxInfo,
-    SetAutoLifecyclePolicyRequest, SetNetworkPolicyRequest, SnapshotDetail,
-    StateRequest as SbxStateRequest, StateResponse as SbxStateResponse,
+    EvictClusterDeletedSandboxRequest, EvictIrrelevantSandboxRequest,
+    GetDiskUsageRequest as SbxGetDiskUsageRequest,
+    GetNetworkPolicyRequest as SbxGetNetworkPolicyRequest, IrrelevantSandboxEvictionReason,
+    ListAutoLifecycleDeleteReceiptsRequest, ListPendingLocalBackupsRequest, ListSnapshotsRequest,
+    NetworkPolicyDetail, SandboxInfo, SetAutoLifecyclePolicyRequest, SetNetworkPolicyRequest,
+    SnapshotDetail, StateRequest as SbxStateRequest, StateResponse as SbxStateResponse,
 };
 use pplx_space_semver::SemVer;
 use pplx_space_state_reconciliation::NetworkPolicyTarget;

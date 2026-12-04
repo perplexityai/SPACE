@@ -9840,6 +9840,1203 @@ pub(crate) mod service_tests {
         assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
     }
 
+    fn root_irrelevant_evict_request(
+        sandbox_id: &str,
+        reason: crate::proto::IrrelevantSandboxEvictionReason,
+        execution_generation: Option<i64>,
+        observed_lifecycle: Option<SandboxState>,
+    ) -> tonic::Request<crate::proto::EvictIrrelevantSandboxRequest> {
+        let mut request = tonic::Request::new(crate::proto::EvictIrrelevantSandboxRequest {
+            sandbox_id: sandbox_id.to_string(),
+            reason: reason as i32,
+            execution_generation,
+            observed_lifecycle: observed_lifecycle
+                .map(|state| crate::proto::SandboxLifecycleState::from(state) as i32),
+        });
+        request
+            .extensions_mut()
+            .insert(PeerIdentity::new(0, 0, None));
+        request
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_refuses_with_disabled_metadata_when_switch_off() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = false;
+        assert!(!service.irrelevant_local_sandbox_eviction_enabled);
+
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect_err("switch off must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.metadata().contains_key(
+                pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_not_placed_here_checks_age_and_evicts_when_enabled() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
+        // Fresh state_changed_at -> refused with retry-after.
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect_err("fresh created row must be refused inside quiescence window");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Age the row past the floor, then evict cleanly.
+        {
+            let db = service.db.lock().unwrap();
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&db, &sandbox_id);
+            db.execute(
+                "UPDATE sandboxes SET updated_at = '100', state_changed_at = '100' WHERE id = ?1",
+                [&sandbox_id],
+            )
+            .unwrap();
+        }
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&dispatched);
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, kill| {
+            observed.lock().unwrap().push((id, kill));
+            Box::pin(async { Ok(()) })
+        }));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect("aged created row should evict");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![(sandbox_id.clone(), false)]
+        );
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_superseded_requires_exact_generation_and_evicts_started() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Started, None);
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_execution_generation = 2, state_changed_at = '100', pid = 4242, node_execution_id = NULL WHERE id = ?1",
+            [&sandbox_id],
+        )
+        .unwrap();
+        let mut service = service_with_runtime_probe(conn, true);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        // Missing node_execution_id refuses even with exact generation.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+                Some(SandboxState::Started),
+            ))
+            .await
+            .expect_err("missing node_execution_id must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Set node_execution_id so the delete fence can authorize teardown.
+        {
+            let db = service.db.lock().unwrap();
+            let node_execution_id = SandboxActivationAttemptId::new().to_string();
+            db.execute(
+                "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                [&sandbox_id, &node_execution_id],
+            )
+            .unwrap();
+        }
+
+        // Wrong generation refuses.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(1),
+                Some(SandboxState::Started),
+            ))
+            .await
+            .expect_err("wrong generation must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Exact generation evicts via the durable DeleteRow cleanup path.
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&dispatched);
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, kill| {
+            observed.lock().unwrap().push((id, kill));
+            Box::pin(async { Ok(()) })
+        }));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+                Some(SandboxState::Started),
+            ))
+            .await
+            .expect("exact superseded generation should evict");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![(sandbox_id.clone(), false)]
+        );
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_respects_handoff_quiescence_after_pool_adoption() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_pool_donor(&conn, sandbox_id);
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &id);
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &id, "1000000000");
+        crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        let mut service = service_for_teardown_test(conn);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        // Adopting an old pool donor stamps requested_id_reuse_at in the handoff transaction.
+        let adopted = service
+            .adopt_pool_sandbox(internal_request(pool_adoption_request(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(adopted.sandbox_id, id);
+
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                "UPDATE sandboxes SET space_api_route_execution_generation = 2 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        }
+
+        // ExecutionSuperseded must refuse until the handoff quiescence window passes.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+                Some(SandboxState::Paused),
+            ))
+            .await
+            .expect_err("freshly adopted pool VM must not be evicted as superseded");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("quiescence window"), "{err}");
+
+        // NotPlacedHereNeverRan also refuses when a Created row has a fresh handoff timestamp.
+        let created_id = SandboxId::new().to_string();
+        {
+            let db = service.db.lock().unwrap();
+            insert_platform_owned_sandbox(&db, &created_id, SandboxState::Created, None);
+            crate::db::test_fixtures::aged::sandbox_updated_at(&db, &created_id, "1000000000");
+            crate::db::test_fixtures::aged::sandbox_state_changed_at(
+                &db,
+                &created_id,
+                "1000000000",
+            );
+            assert!(
+                crate::db::record_requested_id_reuse(&db, &created_id, SandboxState::Created)
+                    .unwrap()
+            );
+        }
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &created_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect_err("freshly handed-off created row must not be evicted");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("quiescence window"), "{err}");
+
+        // Once the handoff timestamp ages past quiescence, both proofs are accepted.
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                "UPDATE sandboxes SET requested_id_reuse_at = '1000000000' WHERE id IN (?1, ?2)",
+                [&id, &created_id],
+            )
+            .unwrap();
+        }
+        *service.cleanup_executor.dispatch.lock().unwrap() =
+            Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+                Some(SandboxState::Paused),
+            ))
+            .await
+            .expect("aged adopted pool VM should evict when superseded");
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &created_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect("aged handed-off created row should evict when not placed here");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &id).unwrap().is_none());
+        assert!(crate::db::get_sandbox(&db, &created_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_requires_peer_auth_and_matching_observed_lifecycle() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
+        crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id, "1000000000");
+        crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &sandbox_id, "1000000000");
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        // Non-root peer is rejected before inspecting the row.
+        let mut unauth = tonic::Request::new(crate::proto::EvictIrrelevantSandboxRequest {
+            sandbox_id: sandbox_id.clone(),
+            reason: crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan as i32,
+            execution_generation: None,
+            observed_lifecycle: Some(crate::proto::SandboxLifecycleState::from(
+                SandboxState::Created,
+            ) as i32),
+        });
+        unauth
+            .extensions_mut()
+            .insert(PeerIdentity::new(1000, 1000, None));
+        let err = service
+            .evict_irrelevant_sandbox(unauth)
+            .await
+            .expect_err("non-root peer must be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+
+        // Omitted observed_lifecycle (older node-ctl) -> Aborted, row kept.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                None,
+            ))
+            .await
+            .expect_err("omitted observed_lifecycle must refuse");
+        assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+
+        // Mismatched observed_lifecycle -> Aborted, row kept.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Started),
+            ))
+            .await
+            .expect_err("mismatched observed_lifecycle must refuse");
+        assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+
+        // Zero updated_at -> FailedPrecondition via shared quiescence clock.
+        {
+            let db = service.db.lock().unwrap();
+            crate::db::test_fixtures::aged::sandbox_updated_at(&db, &sandbox_id, "0");
+        }
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+                Some(SandboxState::Created),
+            ))
+            .await
+            .expect_err("zero updated_at must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+
+        let db = service.db.lock().unwrap();
+        let row = crate::db::read::sandbox(&db, &sandbox_id).unwrap().unwrap();
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_classifies_aborted_at_claim_boundary_and_holds_all_locks() {
+        use crate::db::cleanup_jobs::{self, CleanupOutcome};
+        use crate::db::test_fixtures::aged;
+        use tracing_subscriber::prelude::*;
+
+        // Pre-claim contention on each of wake lock, staging lock, and write gate
+        // (for both SupersededExecution and NotPlacedHereNeverRan) must return
+        // Aborted, keep the row untouched, and emit no failure counter/event.
+        for lock_kind in [
+            "wake_lock",
+            "staging_lock",
+            "write_gate_superseded",
+            "write_gate_not_placed",
+        ] {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let is_superseded = lock_kind == "write_gate_superseded";
+            let initial_state = if is_superseded {
+                SandboxState::Started
+            } else {
+                SandboxState::Created
+            };
+            insert_platform_owned_sandbox(&conn, &id, initial_state, None);
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            if is_superseded {
+                let exec_id = SandboxActivationAttemptId::new().to_string();
+                conn.execute(
+                    "UPDATE sandboxes
+                        SET space_api_route_execution_generation = 1,
+                            node_execution_id = ?1,
+                            pid = 4242
+                      WHERE id = ?2",
+                    [&exec_id, &id],
+                )
+                .unwrap();
+            }
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let capture = SandboxEventCapture::default();
+            let _subscriber = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
+            let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+
+            let err = match lock_kind {
+                "wake_lock" => {
+                    let _guard = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+                    service
+                        .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                            &id,
+                            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                            None,
+                            Some(SandboxState::Created),
+                        ))
+                        .await
+                        .expect_err("wake lock must refuse eviction")
+                }
+                "staging_lock" => {
+                    let _guard = service.auto_lifecycle.staging_lock(&id).lock_owned().await;
+                    service
+                        .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                            &id,
+                            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                            None,
+                            Some(SandboxState::Created),
+                        ))
+                        .await
+                        .expect_err("staging lock must refuse eviction")
+                }
+                "write_gate_superseded" => {
+                    let _guard = service
+                        .write_gate
+                        .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+                        .expect("test write_gate read lock");
+                    service
+                        .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                            &id,
+                            crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                            Some(1),
+                            Some(SandboxState::Started),
+                        ))
+                        .await
+                        .expect_err("write gate must refuse superseded eviction")
+                }
+                "write_gate_not_placed" => {
+                    let _guard = service
+                        .write_gate
+                        .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+                        .expect("test write_gate read lock");
+                    service
+                        .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                            &id,
+                            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                            None,
+                            Some(SandboxState::Created),
+                        ))
+                        .await
+                        .expect_err("write gate must refuse not-placed-here eviction")
+                }
+                _ => unreachable!(),
+            };
+
+            assert_eq!(err.code(), tonic::Code::Aborted, "{lock_kind}: {err}");
+            let counters = metrics.finish();
+            assert_eq!(
+                counters
+                    .iter()
+                    .filter(|counter| counter.name == "sandbox.evict.failed")
+                    .count(),
+                0,
+                "{lock_kind} must not increment sandbox.evict.failed"
+            );
+            assert_eq!(
+                capture
+                    .types
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.as_str() == "local_eviction_failed")
+                    .count(),
+                0,
+                "{lock_kind} must not emit local_eviction_failed"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(initial_state));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // Post-claim Aborted (cleanup job superseded after row moved to `deleting`)
+        // MUST report failed: increment sandbox.evict.failed and emit local_eviction_failed.
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+        aged::sandbox_updated_at(&conn, &id, "1000000000");
+        aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        let capture = SandboxEventCapture::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finish_dispatch = Arc::new(tokio::sync::Notify::new());
+        let dispatched = entered.clone();
+        let finish_clone = finish_dispatch.clone();
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
+            dispatched.notify_one();
+            let finish_clone = finish_clone.clone();
+            Box::pin(async move {
+                finish_clone.notified().await;
+                Err(Status::unavailable("test cleanup interrupted"))
+            })
+        }));
+        let cancel = async {
+            entered.notified().await;
+            let db = service.db.lock().unwrap();
+            let job =
+                pplx_space_common_jobs::db::find_active_job(db.raw(), cleanup_jobs::KIND, &id)
+                    .unwrap()
+                    .expect("eviction persisted a cleanup job");
+            assert!(cleanup_jobs::finish(&db, &job, &CleanupOutcome::Superseded).unwrap());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                service.evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Created),
+                )),
+                cancel
+            )
+        })
+        .await
+        .expect("cancelled cleanup must answer");
+        let err = result.expect_err("post-claim superseded cleanup must return Aborted");
+        assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+        let counters = metrics.finish();
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|counter| counter.name == "sandbox.evict.failed")
+                .count(),
+            1,
+            "post-claim Aborted must increment sandbox.evict.failed"
+        );
+        assert_eq!(
+            capture
+                .types
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.as_str() == "local_eviction_failed")
+                .count(),
+            1,
+            "post-claim Aborted must emit local_eviction_failed"
+        );
+        let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Deleting));
+        service.shutdown_token.cancel();
+        finish_dispatch.notify_one();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
+            .await
+            .expect("eviction and cleanup tasks drain");
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_refuses_unbacked_artifacts_unrecorded_snapshots_and_local_restore()
+     {
+        use crate::db::test_fixtures::aged;
+
+        // 1. NotPlacedHereNeverRan with an unbacked local artifact -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            conn.execute(
+                "INSERT INTO local_artifacts (
+                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                     snapshot_name, local_path, created_at, last_touched_at,
+                     capture_time_comparable
+                 ) VALUES (?1, ?2, 'full', 'snapshot', 'd-named-unbacked', '/space/cache/test/unbacked', '1000000000', '1000000000', 1)",
+                [LocalArtifactId::new().to_string(), id.clone()],
+            )
+            .unwrap();
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Created),
+                ))
+                .await
+                .expect_err("unbacked artifact must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message().contains("local artifact not backed up yet"),
+                "{err}"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 2. NotPlacedHereNeverRan with an unrecorded snapshot dir on disk -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let snap_dir = service
+                .cache_root()
+                .join(&id)
+                .join("snapshots")
+                .join("d-unrecorded-nph");
+            std::fs::create_dir_all(&snap_dir).unwrap();
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Created),
+                ))
+                .await
+                .expect_err("unrecorded snapshot dir must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("holds snapshots no local artifact records"),
+                "{err}"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 3. NotPlacedHereNeverRan on a restoring row with restore_origin = 'local' -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Restoring, None);
+            conn.execute(
+                "UPDATE sandboxes SET restore_origin = 'local', restore_phase = 'activation' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Restoring),
+                ))
+                .await
+                .expect_err("local restore must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("restoring from a local suspended record"),
+                "{err}"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 4. SupersededExecution with an unbacked local artifact -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let exec_id = SandboxActivationAttemptId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Started, None);
+            conn.execute(
+                "UPDATE sandboxes
+                    SET space_api_route_execution_generation = 1,
+                        node_execution_id = ?1,
+                        pid = 4242
+                  WHERE id = ?2",
+                [&exec_id, &id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            conn.execute(
+                "INSERT INTO local_artifacts (
+                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                     snapshot_name, local_path, created_at, last_touched_at,
+                     capture_time_comparable
+                 ) VALUES (?1, ?2, 'full', 'suspend', NULL, '/space/cache/test/unbacked-sup', '1000000000', '1000000000', 1)",
+                [LocalArtifactId::new().to_string(), id.clone()],
+            )
+            .unwrap();
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(1),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("unbacked artifact must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message().contains("local artifact not backed up yet"),
+                "{err}"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 5. SupersededExecution with an unrecorded snapshot dir on disk -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let exec_id = SandboxActivationAttemptId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Started, None);
+            conn.execute(
+                "UPDATE sandboxes
+                    SET space_api_route_execution_generation = 1,
+                        node_execution_id = ?1,
+                        pid = 4242
+                  WHERE id = ?2",
+                [&exec_id, &id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let snap_dir = service
+                .cache_root()
+                .join(&id)
+                .join("snapshots")
+                .join("d-unrecorded-sup");
+            std::fs::create_dir_all(&snap_dir).unwrap();
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(1),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("unrecorded snapshot dir must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("holds snapshots no local artifact records"),
+                "{err}"
+            );
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+    }
+
+    #[derive(Clone)]
+    struct SupersededReadinessStub {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        ready_ids: Arc<Vec<String>>,
+        unavailable: bool,
+    }
+
+    impl tonic::server::NamedService for SupersededReadinessStub {
+        const NAME: &'static str = "space.node.api.v1.ClusterApi";
+    }
+
+    impl<B> tower::Service<http::Request<B>> for SupersededReadinessStub
+    where
+        B: http_body::Body + Send + 'static,
+        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<B>) -> Self::Future {
+            let stub = self.clone();
+            Box::pin(async move {
+                Ok(
+                    if request.uri().path().ends_with("/GetArtifactBackupLocation") {
+                        crate::service::grpc_lifecycle::answer(
+                            request,
+                            move |req: pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest| {
+                                stub.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if stub.unavailable {
+                                    return Err(tonic::Status::unavailable(
+                                        "cluster-api unavailable",
+                                    ));
+                                }
+                                let ready = matches!(
+                                    req.readiness.as_ref().and_then(|q| q.artifact.as_ref()),
+                                    Some(
+                                        pplx_space_node_api_client::proto::backup_readiness_query::Artifact::LocalArtifact(
+                                            identity,
+                                        )
+                                    ) if stub.ready_ids.iter().any(|id| id == &identity.local_artifact_id)
+                                );
+                                Ok(
+                                    pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse {
+                                        ready: Some(ready),
+                                        ..Default::default()
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    } else {
+                        tonic::Status::unimplemented(request.uri().path()).into_http()
+                    },
+                )
+            })
+        }
+    }
+
+    fn insert_unstamped_restored_artifact(
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+        artifact_id: &str,
+        local_path: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO local_artifacts (
+                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                 snapshot_name, local_path, created_at, last_touched_at,
+                 capture_time_comparable
+             ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, '1000000000', '1000000000', 1)",
+            [artifact_id, sandbox_id, local_path],
+        )
+        .unwrap();
+    }
+
+    fn artifact_backup_completed_at(
+        conn: &crate::db::Connection,
+        artifact_id: &str,
+    ) -> Option<String> {
+        conn.query_row(
+            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
+            [artifact_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn setup_superseded_started_sandbox(
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+        generation: i64,
+    ) {
+        insert_platform_owned_sandbox(conn, sandbox_id, SandboxState::Started, None);
+        let node_execution_id = SandboxActivationAttemptId::new().to_string();
+        conn.execute(
+            "UPDATE sandboxes
+                SET space_api_route_execution_generation = CAST(?2 AS INTEGER),
+                    state_changed_at = '100',
+                    pid = 4242,
+                    node_execution_id = ?3
+              WHERE id = ?1",
+            [sandbox_id, &generation.to_string(), &node_execution_id],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_proves_and_stamps_restored_artifact_before_eviction()
+     {
+        const RESTORED_ART: &str = "0192f0c0-0000-7000-8000-00000000b001";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![RESTORED_ART.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, RESTORED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let stamped_before_cleanup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stamped_flag = Arc::clone(&stamped_before_cleanup);
+            let db_for_check = service.db.clone();
+            *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
+                let db = db_for_check.lock().unwrap();
+                let stamped = artifact_backup_completed_at(&db, RESTORED_ART).is_some();
+                stamped_flag.store(stamped, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }));
+
+            service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect("restored superseded VM with ready remote backup should evict");
+            assert!(
+                stamped_before_cleanup.load(std::sync::atomic::Ordering::SeqCst),
+                "backup_completed_at stamp must be written before the claim/cleanup runs"
+            );
+            assert!(
+                crate::db::get_sandbox(&service.db.lock().unwrap(), &id)
+                    .unwrap()
+                    .is_none()
+            );
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_refuses_when_readiness_not_ready() {
+        const UNBACKED_ART: &str = "0192f0c0-0000-7000-8000-00000000b002";
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(Vec::new()),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, UNBACKED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("not-ready backup must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(artifact_backup_completed_at(&db, UNBACKED_ART).is_none());
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_refuses_when_readiness_errors() {
+        const UNBACKED_ART: &str = "0192f0c0-0000-7000-8000-00000000b003";
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(Vec::new()),
+            unavailable: true,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, UNBACKED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("readiness RPC error must fail closed and refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(artifact_backup_completed_at(&db, UNBACKED_ART).is_none());
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_two_unstamped_artifacts_one_ready_one_not_refuses()
+    {
+        const ART_READY: &str = "0192f0c0-0000-7000-8000-00000000b010";
+        const ART_UNREADY: &str = "0192f0c0-0000-7000-8000-00000000b011";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![ART_READY.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, ART_READY, "/space/cache/test/snap-a");
+            insert_unstamped_restored_artifact(&conn, &id, ART_UNREADY, "/space/cache/test/snap-b");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("second unready artifact must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(
+                artifact_backup_completed_at(&db, ART_READY).is_some(),
+                "proven artifact may be stamped"
+            );
+            assert!(
+                artifact_backup_completed_at(&db, ART_UNREADY).is_none(),
+                "unready artifact must stay unstamped"
+            );
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_skips_readiness_proof_for_not_placed_here_and_when_switch_off()
+     {
+        const ART_ID: &str = "0192f0c0-0000-7000-8000-00000000b020";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![ART_ID.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 1. NotPlacedHereNeverRan must not query readiness even with an unstamped artifact.
+            {
+                let conn = crate::db::test_conn();
+                let id = SandboxId::new().to_string();
+                insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+                crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &id, "1000000000");
+                crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+                insert_unstamped_restored_artifact(&conn, &id, ART_ID, "/space/cache/test/snap");
+                let mut service = service_with_runtime_probe(conn, false);
+                service.irrelevant_local_sandbox_eviction_enabled = true;
+
+                let err = service
+                    .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                        &id,
+                        crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                        None,
+                        Some(SandboxState::Created),
+                    ))
+                    .await
+                    .expect_err("not-placed-here with unstamped artifact must refuse");
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+                assert!(err.message().contains("not backed up yet"), "{err}");
+                service.shutdown_token.cancel();
+                service.task_tracker.close();
+                service.task_tracker.wait().await;
+            }
+
+            // 2. ExecutionSuperseded with switch off must not query readiness.
+            {
+                let conn = crate::db::test_conn();
+                let id = SandboxId::new().to_string();
+                setup_superseded_started_sandbox(&conn, &id, 2);
+                insert_unstamped_restored_artifact(&conn, &id, ART_ID, "/space/cache/test/snap");
+                let mut service = service_with_runtime_probe(conn, true);
+                service.irrelevant_local_sandbox_eviction_enabled = false;
+
+                let err = service
+                    .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                        &id,
+                        crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                        Some(2),
+                        Some(SandboxState::Started),
+                    ))
+                    .await
+                    .expect_err("switch off must refuse without querying readiness");
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+                service.shutdown_token.cancel();
+                service.task_tracker.close();
+                service.task_tracker.wait().await;
+            }
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
     pub(crate) fn runtime_fields(
         generation: ExecutionGeneration,
         slot: u32,

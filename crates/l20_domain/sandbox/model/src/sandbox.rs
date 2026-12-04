@@ -2008,6 +2008,54 @@ impl SandboxLifecycle {
     pub const fn is_crash_recovery_target(self) -> bool {
         matches!(self, Self::Started | Self::Paused | Self::Suspended)
     }
+
+    /// Whether a cluster sandbox in this lifecycle is settled enough for
+    /// another node to evict an unplaced, never-ran local `created` or
+    /// unmarked `restoring` record (`NOT_PLACED_HERE_NEVER_RAN`).
+    ///
+    /// Allow-list rather than deny-list so newly added or in-flight
+    /// placement/transition lifecycles default to keep:
+    /// - Settled (`true`): `Started`, `Paused`, `Suspended`, `Stopped`,
+    ///   `Quarantined`, `Failed` — the sandbox is not mid-placement or
+    ///   mid-transition, so when `active_node_id`, `target_node_id`, restore
+    ///   leases, and active executions all exclude a worker, a never-ran
+    ///   local record on that worker is provably leftover.
+    /// - Not settled (`false`): `Created` (may not be placed yet), and all
+    ///   in-flight transitions (`Creating`, `Starting`, `Restoring`,
+    ///   `Pausing`, `Resuming`, `Suspending`, `Stopping`, `Deleting`,
+    ///   `Checkpointing`), where placement or execution rows may still be
+    ///   in motion.
+    pub const fn is_settled_for_unplaced_local_eviction(self) -> bool {
+        match self {
+            Self::Started
+            | Self::Paused
+            | Self::Suspended
+            | Self::Stopped
+            | Self::Quarantined
+            | Self::Failed => true,
+            Self::Created
+            | Self::Creating
+            | Self::Starting
+            | Self::Restoring
+            | Self::Pausing
+            | Self::Resuming
+            | Self::Suspending
+            | Self::Stopping
+            | Self::Deleting
+            | Self::Checkpointing => false,
+        }
+    }
+
+    /// Stable SQL string forms of the lifecycles where
+    /// [`Self::is_settled_for_unplaced_local_eviction`] is `true`.
+    pub const SETTLED_FOR_UNPLACED_LOCAL_EVICTION_SQL: &'static [&'static str] = &[
+        Self::Started.as_str(),
+        Self::Paused.as_str(),
+        Self::Suspended.as_str(),
+        Self::Stopped.as_str(),
+        Self::Quarantined.as_str(),
+        Self::Failed.as_str(),
+    ];
 }
 
 impl SandboxLifecycle {

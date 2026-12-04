@@ -2537,6 +2537,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             pool_reserved_sandbox_id.to_string(),
         ],
         role: Some(ProtoNodeRole::Worker as i32),
+        local_sandbox_facts: Vec::new(),
     });
     request.extensions_mut().insert(TcpConnectInfo {
         local_addr: None,
@@ -2577,6 +2578,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             pool_reserved_sandbox_id.to_string(),
         ],
         role: Some(ProtoNodeRole::Worker as i32),
+        local_sandbox_facts: Vec::new(),
     });
     request.extensions_mut().insert(TcpConnectInfo {
         local_addr: None,
@@ -2599,6 +2601,386 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         response.deleted_sandbox_ids,
         vec![missing_sandbox_id.to_string()],
     );
+    assert!(
+        response.irrelevant_sandboxes.is_empty(),
+        "requests omitting local_sandbox_facts (old node-ctl) must receive empty irrelevant_sandboxes"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_local_facts()
+-> TestResult {
+    use std::net::SocketAddr;
+    use tonic::transport::server::TcpConnectInfo;
+
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let other_node_id = NodeId::new();
+    let node_addr = IpAddr::from([10, 0, 2, 11]);
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.2.11").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, other_node_id, "10.0.2.12").await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_name = $2 WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .bind("k8s-desired-this")
+    .execute(&fixture.db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_name = $2 WHERE node_id = $1"
+    ))
+    .bind(other_node_id)
+    .bind("k8s-desired-other")
+    .execute(&fixture.db.pool)
+    .await?;
+
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+
+    // 1. Not placed here: sandbox is started on other_node_id; this node reports CREATED.
+    let placed_elsewhere_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        placed_elsewhere_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, placed_elsewhere_id, other_node_id, false).await?;
+
+    // 2. Superseded execution: gen 1 retired on this node, gen 2 active on other node.
+    let superseded_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        superseded_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, superseded_id, other_node_id, false).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (id, sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name,
+             state, active, terminated_at)
+         VALUES
+            ($1, $2, 1, $3, 'space-sandboxes', 'uid-old', 'k8s-desired-this',
+             'suspended', FALSE, NOW() - INTERVAL '1 minute'),
+            ($4, $2, 2, $5, 'space-sandboxes', 'uid-new', 'k8s-desired-other',
+             'running', TRUE, NULL)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(superseded_id)
+    .bind(format!("sbx-old-{superseded_id}"))
+    .bind(Uuid::now_v7())
+    .bind(format!("sbx-new-{superseded_id}"))
+    .execute(&fixture.db.pool)
+    .await?;
+
+    // 3. Active on this node: must remain in `sandboxes`, never in `irrelevant_sandboxes`.
+    let active_here_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        active_here_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, active_here_id, node_id, false).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (id, sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name,
+             state, active)
+         VALUES
+            ($1, $2, 1, $3, 'space-sandboxes', 'uid-live', 'k8s-desired-this',
+             'running', TRUE)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(active_here_id)
+    .bind(format!("sbx-live-{active_here_id}"))
+    .execute(&fixture.db.pool)
+    .await?;
+
+    // 4. Warm-pool-reserved sandbox: even if a settled row exists elsewhere,
+    // an active warm-pool reservation must exclude it from `irrelevant_sandboxes`.
+    let pool_reserved_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        pool_reserved_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, pool_reserved_id, other_node_id, false).await?;
+    let template_name = format!("pool-irrel-{}", Uuid::now_v7());
+    seed_template(
+        &fixture.db.pool,
+        &template_name,
+        None,
+        pplx_space_template_model::TemplateVisibility::Generic,
+        pplx_space_template_model::TemplateDesiredState::Present,
+    )
+    .await?;
+    let content_hash = format!("sha256:{}", "e".repeat(64));
+    let template_release_id = seed_release(&fixture.db.pool, &template_name, &content_hash).await?;
+    let pool_config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+        &mut *fixture.db.pool.acquire().await?,
+        template_release_id,
+        &pplx_space_cluster_pool::ManualPoolConfigSpec {
+            vcpu: 1,
+            memory_mib: 512,
+            disk_mib: None,
+            reset_disk_to_template_default: false,
+            target_ready_slots: 1,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            namespace: "sandboxes",
+            enabled: false,
+            encryptable: false,
+        },
+    )
+    .await?;
+    let warm_pool = pplx_space_cluster_pool::WarmPoolStore::new(Db::from(fixture.db.pool.clone()));
+    let pool_pod_name = format!("pool-irrel-pod-{pool_reserved_id}");
+    let slot = warm_pool
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id: pool_config_id,
+            template_release_id,
+            reserved_sandbox_id: pool_reserved_id,
+            template_name: &pplx_space_template_model::TemplateName::parse(&template_name)?,
+            content_hash: content_hash.parse()?,
+            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(1)?,
+            memory: pplx_space_byte_size::MemorySize::mib(512)?,
+            pod_name: &pool_pod_name,
+            pod_namespace: "sandboxes",
+        })
+        .await?;
+    warm_pool
+        .mark_slot_ready(slot.id, "pool-irrel-uid", "10.0.0.19", "pool-node")
+        .await?;
+
+    let build_request = || {
+        let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
+            node_id: node_id.to_string(),
+            sandbox_ids: vec![
+                placed_elsewhere_id.to_string(),
+                superseded_id.to_string(),
+                active_here_id.to_string(),
+                pool_reserved_id.to_string(),
+            ],
+            role: Some(ProtoNodeRole::Worker as i32),
+            local_sandbox_facts: vec![
+                crate::proto::NodeLocalSandboxFact {
+                    sandbox_id: placed_elsewhere_id.to_string(),
+                    lifecycle: NodeLocalSandboxLifecycle::Created as i32,
+                    execution_generation: None,
+                },
+                crate::proto::NodeLocalSandboxFact {
+                    sandbox_id: superseded_id.to_string(),
+                    lifecycle: NodeLocalSandboxLifecycle::Started as i32,
+                    execution_generation: Some(1),
+                },
+                crate::proto::NodeLocalSandboxFact {
+                    sandbox_id: active_here_id.to_string(),
+                    lifecycle: NodeLocalSandboxLifecycle::Started as i32,
+                    execution_generation: Some(1),
+                },
+                crate::proto::NodeLocalSandboxFact {
+                    sandbox_id: pool_reserved_id.to_string(),
+                    lifecycle: NodeLocalSandboxLifecycle::Created as i32,
+                    execution_generation: None,
+                },
+            ],
+        });
+        request.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some(SocketAddr::from((node_addr, 49000))),
+        });
+        request
+    };
+
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(500));
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(build_request())
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert_eq!(response.sandboxes[0].sandbox_id, active_here_id.to_string());
+        assert!(response.deleted_sandbox_ids.is_empty());
+        assert_eq!(
+            response.irrelevant_sandboxes.len(),
+            2,
+            "pool-reserved and active-here sandboxes must be excluded from irrelevant_sandboxes"
+        );
+        assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+            entry.sandbox_id == placed_elsewhere_id.to_string()
+                && entry.reason == IrrelevantSandboxReason::NotPlacedHereNeverRan as i32
+                && entry.execution_generation.is_none()
+        }));
+        assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+            entry.sandbox_id == superseded_id.to_string()
+                && entry.reason == IrrelevantSandboxReason::ExecutionSuperseded as i32
+                && entry.execution_generation == Some(1)
+        }));
+    }
+
+    // Kill switch off (`SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED=false`)
+    // suppresses `irrelevant_sandboxes` too.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(false), None);
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(build_request())
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert!(
+            response.irrelevant_sandboxes.is_empty(),
+            "partition kill switch off must suppress irrelevant_sandboxes"
+        );
+    }
+
+    // Plausibility suppression (threshold = 2, irrelevant = 2 of 4 requested)
+    // suppresses the entire `irrelevant_sandboxes` list.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(build_request())
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert!(
+            response.irrelevant_sandboxes.is_empty(),
+            "plausibility suppression must suppress irrelevant_sandboxes at or above the ceiling"
+        );
+    }
+
+    // Combined plausibility suppression: 1 missing + 1 irrelevant at threshold 2
+    // (neither list alone reaches 2, combined = 2 >= 2) suppresses BOTH lists.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let mut req = build_request();
+        let missing_id = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_here_id.to_string(),
+            placed_elsewhere_id.to_string(),
+            missing_id,
+        ];
+        req.get_mut()
+            .local_sandbox_facts
+            .retain(|f| f.sandbox_id != superseded_id.to_string());
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert!(
+            response.deleted_sandbox_ids.is_empty(),
+            "combined plausibility suppression must suppress deleted_sandbox_ids"
+        );
+        assert!(
+            response.irrelevant_sandboxes.is_empty(),
+            "combined plausibility suppression must suppress irrelevant_sandboxes"
+        );
+    }
+
+    // Opted-out node (empty local_sandbox_facts) gets byte-for-byte the
+    // absent-list behavior of main:
+    // 1. Discriminating case: 1 absent + 1 placed elsewhere with threshold 2
+    //    (combined count = 2 >= 2 would suppress if opted in, but absent-only
+    //    count = 1 < 2 MUST return the absent list and emit neither suppression metric).
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let mut req = build_request();
+        let missing_a = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_here_id.to_string(),
+            missing_a.clone(),
+            placed_elsewhere_id.to_string(),
+        ];
+        req.get_mut().local_sandbox_facts.clear();
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        let counters = metrics.finish();
+        assert_eq!(
+            response.deleted_sandbox_ids,
+            vec![missing_a],
+            "opted-out node must NOT suppress deleted_sandbox_ids when absent count alone is below threshold"
+        );
+        assert!(response.irrelevant_sandboxes.is_empty());
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.deleted_suppressed")
+                .count(),
+            0
+        );
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.irrelevant_suppressed")
+                .count(),
+            0
+        );
+    }
+
+    // 2. At threshold on absent count alone (2 absent >= 2): suppresses
+    //    deleted_sandbox_ids, emits deleted_suppressed once and never irrelevant_suppressed.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let mut req = build_request();
+        let missing_a = SandboxId::new().to_string();
+        let missing_b = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_here_id.to_string(),
+            missing_a,
+            missing_b,
+            placed_elsewhere_id.to_string(),
+        ];
+        req.get_mut().local_sandbox_facts.clear();
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        let counters = metrics.finish();
+        assert!(response.deleted_sandbox_ids.is_empty());
+        assert!(response.irrelevant_sandboxes.is_empty());
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.deleted_suppressed")
+                .count(),
+            1,
+            "opted-out node must emit deleted_suppressed at threshold"
+        );
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.irrelevant_suppressed")
+                .count(),
+            0,
+            "opted-out node must never emit irrelevant_suppressed"
+        );
+    }
     Ok(())
 }
 

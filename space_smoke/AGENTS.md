@@ -74,9 +74,20 @@ Postgres rows:
 - Two synthetic `nodes` and `node_k8s` rows, with `node_reconcile_queue` rows
   dated 25 hours and 1 hour back (`seed_reconcile_queue_gc_nodes`): no API
   ages a queue row.
+- A started scenario sandbox's `sandboxes.target_node_id` pointed at the
+  other worker, compare-and-set, and put back
+  (`point_sandbox_target_node`): the in-flight placement that excludes a
+  local `created` row there from `NOT_PLACED_HERE_NEVER_RAN` eviction. No API
+  leaves a started row's target on a node it is not active on.
 - `node_k8s.instance_id` set to an instance the Node does not name
   (`set_node_recorded_instance`): only an older registration writer leaves
   one.
+- `sandbox_k8s_executions.k8s_node_name` of a retired generation pointed at
+  the other sandbox worker while a newer generation is active, and put back
+  (`set_retired_execution_node`): the record of a worker that kept running a
+  generation after the cluster moved on. The API records a generation only
+  on the worker that ran it, and that worker's sandbox-manager refuses to
+  start a generation it tore down.
 - `node_k8s_tombstones` rows deleted for nodes Kubernetes still lists (the
   tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
   restarted Kind worker's Node returns under a tombstoned row, and no API
@@ -93,6 +104,14 @@ Node database files:
   delete` (`node_sandbox_delete`): a local sandbox the cluster has no record
   of. `space-sbxmgr create` refuses platform owners, and no API leaves such a
   row.
+- A sandbox-manager `created` row, made the same way, for a scenario
+  sandbox the cluster has started on the other worker
+  (`create_unplaced_local_sandbox`), and deleted the same way: the leftover
+  of a placement that moved elsewhere before the row ever ran. No API leaves
+  one.
+- A started row for a sandbox the cluster runs on the other worker, made the
+  same way (`create_cluster_absent_sandbox`) and deleted the same way: a
+  runtime the cluster has superseded. No API runs a sandbox on two workers.
 
 Kubernetes objects:
 

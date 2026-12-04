@@ -245,6 +245,16 @@ pub(crate) enum EvictReason {
     /// id, so it makes way for the decided checkpoint's staging. Driven by the
     /// upgrade, not by this loop.
     StaleUpgradeCopy,
+    /// The cluster proved a local `created` or unmarked `restoring` record is
+    /// not placed on this node and has no active placement transition, restore
+    /// lease, warm-pool reservation, or active execution on/unresolved for
+    /// this node. Driven by node-ctl's desired-state facet sync.
+    NotPlacedHereNeverRan,
+    /// The cluster proved a local `started` or `paused` runtime's execution
+    /// generation was recorded on this node, is retired, and is superseded
+    /// under `BeginArtifactBackup`'s generation fence. Driven by node-ctl's
+    /// desired-state facet sync.
+    ExecutionSuperseded,
 }
 
 impl EvictReason {
@@ -254,6 +264,8 @@ impl EvictReason {
             EvictReason::ClusterRowAbsent => "cluster_row_absent",
             EvictReason::ExecutionRetired => "execution_retired",
             EvictReason::StaleUpgradeCopy => "stale_upgrade_copy",
+            EvictReason::NotPlacedHereNeverRan => "not_placed_here_never_ran",
+            EvictReason::ExecutionSuperseded => "execution_superseded",
         }
     }
 }

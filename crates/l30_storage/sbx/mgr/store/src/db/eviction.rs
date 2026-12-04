@@ -419,14 +419,81 @@ pub struct ClusterAbsentEvictionWitness {
     pub owner: SandboxOwner,
 }
 
-/// What the transaction found when claiming an absent sandbox.
+/// What the transaction found when claiming a local sandbox for eviction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClusterAbsentEvictionClaim {
+pub enum LocalEvictionClaim {
     Claimed,
     Moved,
     RetainedFilesystemOnlyCopy,
     SuspendPublicationPending,
     SnapshotUploadInFlight,
+    /// Control-plane row still exists and at least one local artifact row has
+    /// `backup_completed_at IS NULL`.
+    UnbackedLocalArtifact,
+}
+
+/// Whether the eviction proof asserts the control-plane sandbox row is absent
+/// or still exists elsewhere.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvictionProofScope {
+    /// Control-plane row is absent (cluster-deleted).
+    ClusterRowAbsent,
+    /// Control-plane row still exists (placed elsewhere or superseded); any
+    /// local artifact without confirmed backup must be preserved.
+    ClusterRowExists,
+}
+
+fn has_unbacked_local_artifact(tx: &Connection, id: &str) -> Result<bool> {
+    let exists: i64 = tx.query_row(
+        sql!(
+            "SELECT EXISTS (
+                SELECT 1 FROM local_artifacts
+                WHERE sandbox_id = ?1
+                  AND backup_completed_at IS NULL
+            )"
+        ),
+        params![id],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Shared transactional pre-check for local eviction claims: verifies the row
+/// still exists in `expected_state`, passes [`SandboxRow::erase_safety`], has
+/// no persisted `snapshot_upload` job in flight, and — when the control-plane
+/// row still exists — has no local artifact awaiting backup. Callers hold the
+/// artifact lock to exclude new backup admission while this transaction runs.
+fn check_local_eviction_preconditions(
+    tx: &Connection,
+    id: &str,
+    expected_state: SandboxState,
+    scope: EvictionProofScope,
+) -> Result<Option<LocalEvictionClaim>> {
+    use LocalEvictionClaim as Outcome;
+    Ok(match get_sandbox(tx, id)? {
+        None => Some(Outcome::Moved),
+        Some(row) => match row.erase_safety() {
+            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                Some(Outcome::RetainedFilesystemOnlyCopy)
+            }
+            SandboxEraseSafety::SuspendPublicationPending => {
+                Some(Outcome::SuspendPublicationPending)
+            }
+            SandboxEraseSafety::Safe if !row.state.is_unowned(expected_state) => {
+                Some(Outcome::Moved)
+            }
+            SandboxEraseSafety::Safe if snapshot_upload_in_flight(tx, id)? => {
+                Some(Outcome::SnapshotUploadInFlight)
+            }
+            SandboxEraseSafety::Safe
+                if scope == EvictionProofScope::ClusterRowExists
+                    && has_unbacked_local_artifact(tx, id)? =>
+            {
+                Some(Outcome::UnbackedLocalArtifact)
+            }
+            SandboxEraseSafety::Safe => None,
+        },
+    })
 }
 
 /// Claim precisely the observed local episode. No clock that a live resident
@@ -437,8 +504,8 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     conn: &Connection,
     id: &str,
     witness: &ClusterAbsentEvictionWitness,
-) -> Result<ClusterAbsentEvictionClaim> {
-    use ClusterAbsentEvictionClaim as Outcome;
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
 
     if !witness.owner.is_platform_user() {
         return Ok(Outcome::Moved);
@@ -451,25 +518,12 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     // (ensure_suspend_backup_before_cleanup for MarkSuspended recovery).
     // Eviction holds both before opening this transaction, so no upload
     // can be persisted between the check below and the change to deleting.
-    let refusal = match get_sandbox(&tx, id)? {
-        None => Some(Outcome::Moved),
-        Some(row) => match row.erase_safety() {
-            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                Some(Outcome::RetainedFilesystemOnlyCopy)
-            }
-            SandboxEraseSafety::SuspendPublicationPending => {
-                Some(Outcome::SuspendPublicationPending)
-            }
-            SandboxEraseSafety::Safe if !row.state.is_unowned(witness.state) => {
-                Some(Outcome::Moved)
-            }
-            SandboxEraseSafety::Safe if snapshot_upload_in_flight(&tx, id)? => {
-                Some(Outcome::SnapshotUploadInFlight)
-            }
-            SandboxEraseSafety::Safe => None,
-        },
-    };
-    if let Some(refusal) = refusal {
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowAbsent,
+    )? {
         tx.commit()?;
         return Ok(refusal);
     }
@@ -505,6 +559,184 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
             witness.failure_reason,
             witness.owner.to_string(),
             witness.current_local_artifact_id.map(|id| id.to_string()),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
+}
+
+/// Local row identity for an opt-in `NOT_PLACED_HERE_NEVER_RAN` eviction of a
+/// `created` or unmarked `restoring` row whose cluster row still exists.
+#[derive(Clone, Debug)]
+pub struct NotPlacedHereNeverRanWitness {
+    pub state: SandboxState,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    pub updated_at: String,
+    pub owner: SandboxOwner,
+}
+
+/// Atomically claim a `created` or unmarked `restoring` row proved not placed
+/// on this node (`NOT_PLACED_HERE_NEVER_RAN`). Re-asserts exact state,
+/// `state_changed_at`, `requested_id_reuse_at`, `updated_at`, platform owner,
+/// non-pool, unpinned, and blank/absent `failure_reason` on `restoring`.
+pub fn claim_not_placed_here_never_ran_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &NotPlacedHereNeverRanWitness,
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
+
+    if !witness.owner.is_platform_user()
+        || !matches!(
+            witness.state,
+            SandboxState::Created | SandboxState::Restoring
+        )
+    {
+        return Ok(Outcome::Moved);
+    }
+    let tx = immediate_transaction(conn)?;
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowExists,
+    )? {
+        tx.commit()?;
+        return Ok(refusal);
+    }
+    let changed = tx.execute(
+        sql!(
+            "UPDATE sandboxes
+             SET state = 'deleting',
+                 state_changed_at = ?1,
+                 updated_at = ?1,
+                 restore_origin = NULL,
+                 restore_phase = NULL,
+                 restore_storage_uri = NULL
+             WHERE id = ?2
+               AND unowned_state = ?3
+               AND unowned_state IN ('created', 'restoring')
+               AND state_changed_at = ?4
+               AND requested_id_reuse_at IS ?5
+               AND updated_at = ?6
+               AND user = ?7
+               AND pool_template IS NULL
+               AND current_local_artifact_id IS NULL
+               AND (
+                   unowned_state != 'restoring'
+                   OR restore_origin IS NULL
+                   OR restore_origin != 'local'
+               )
+               AND (
+                   unowned_state != 'restoring'
+                   OR failure_reason IS NULL
+                   OR trim(failure_reason, char(9) || char(10) || char(13) || ' ') = ''
+               )"
+        ),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.updated_at,
+            witness.owner.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
+}
+
+/// Local runtime identity for an opt-in `EXECUTION_SUPERSEDED` eviction of a
+/// `started` or `paused` row whose execution generation was proved retired and
+/// superseded on the control plane.
+#[derive(Clone, Debug)]
+pub struct SupersededExecutionWitness {
+    pub state: SandboxState,
+    pub execution_generation: ExecutionGeneration,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    /// Required because node-manager's delete path fences on the node execution
+    /// (`node-mgr execution_fence.rs`); a row without `node_execution_id`
+    /// cannot authorize a resident teardown.
+    pub node_execution_id: SandboxActivationAttemptId,
+    pub pid: Option<u32>,
+    pub owner: SandboxOwner,
+}
+
+/// Atomically claim a `started` or `paused` runtime at `witness.execution_generation`
+/// proved superseded by the control plane. Re-asserts exact runtime identity
+/// (never `updated_at`, which live resident loops refresh) and refuses while
+/// any runtime upgrade, upload job, or un-backed-up local artifact is present.
+pub fn claim_superseded_execution_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &SupersededExecutionWitness,
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
+
+    if !witness.owner.is_platform_user()
+        || !matches!(witness.state, SandboxState::Started | SandboxState::Paused)
+    {
+        return Ok(Outcome::Moved);
+    }
+    let tx = immediate_transaction(conn)?;
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowExists,
+    )? {
+        tx.commit()?;
+        return Ok(refusal);
+    }
+    let changed = tx.execute(
+        &format!(
+            "UPDATE sandboxes
+             SET state = 'deleting',
+                 state_changed_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2
+               AND unowned_state = ?3
+               AND unowned_state IN ('started', 'paused')
+               AND space_api_route_execution_generation = ?4
+               AND state_changed_at = ?5
+               AND requested_id_reuse_at IS ?6
+               AND node_execution_id = ?7
+               AND pid IS ?8
+               AND user = ?9
+               AND pool_template IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM sandbox_runtime_upgrades
+                 WHERE sandbox_id = ?2
+                   AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
+               )"
+        ),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            i64::from(witness.execution_generation),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.node_execution_id.to_string(),
+            witness.pid,
+            witness.owner.to_string(),
         ],
     )?;
     if changed == 1 {
