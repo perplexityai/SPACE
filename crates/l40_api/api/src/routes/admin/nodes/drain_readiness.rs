@@ -36,17 +36,19 @@ use uuid::Uuid;
 /// and by the admin API, reading it from node-api (`connect_worker_internal`
 /// in `pplx-space-node-api-client`). Neither client raises the limit, and an
 /// answer over it fails the call (`node_preview_failed`) instead of giving a
-/// verdict. At both limits, with every field of every row and entry set and
-/// 480 bytes of text in each pending, finding and blocked entry, the answer
-/// encodes to under 4 MiB (`a_receipt_at_both_limits_fits_one_node_answer`).
+/// verdict. Sandbox-manager cuts the text of each pending, finding and blocked
+/// entry to `DRAIN_TEXT_LIMIT` (256) bytes. At both limits, with every field
+/// of every row and entry set and that much text in each, the answer encodes
+/// to 3,092,494 bytes, under 3 MiB, which keeps a quarter of the 4 MiB as
+/// headroom (`a_receipt_at_both_limits_fits_one_node_answer`).
 pub(super) const EVIDENCE_LIMIT: usize = 2048;
 
 /// The per-node bound on sandboxes the node's report lists evacuated on a
 /// full capture. Each is still proven on its own, on its exact capture, so
 /// this bounds the cost of the proof, not what it proves. On the wire each
 /// costs about 126 bytes (its row and its entry), about 1 MiB at the limit,
-/// which leaves the rest of the 4 MiB answer (see [`EVIDENCE_LIMIT`]) for the
-/// lists that carry text. In Postgres, each read takes the IDs as one array
+/// which leaves the rest of the answer's 3 MiB budget (see
+/// [`EVIDENCE_LIMIT`]) for the lists that carry text. In Postgres, each read takes the IDs as one array
 /// parameter in the preview's one read-only snapshot.
 pub(super) const EVACUATED_LIMIT: usize = 8192;
 
@@ -1092,6 +1094,7 @@ pub(super) fn cross_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pplx_space_sbx_mgr_client::DRAIN_TEXT_LIMIT;
     use pplx_space_sbx_mgr_client::proto::{
         DrainBlocked, DrainFinding, DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
         DrainWait, PreviewDrainNodeResponse,
@@ -1611,8 +1614,9 @@ mod tests {
     #[test]
     fn a_receipt_at_both_limits_fits_one_node_answer() {
         use prost::Message;
-        const TONIC_DEFAULT_DECODE_LIMIT: usize = 4 * 1024 * 1024;
-        let text = "x".repeat(480);
+        // A quarter of tonic's default 4 MiB decode limit is kept as headroom.
+        const BUDGET: usize = 3 * 1024 * 1024;
+        let text = "x".repeat(DRAIN_TEXT_LIMIT);
         let (mut evidence, mut report) = receipt(EVACUATED_LIMIT, EVIDENCE_LIMIT, &text);
         for row in &mut evidence.rows {
             row.pool_member = true;
@@ -1644,9 +1648,6 @@ mod tests {
             full_evidence: Some(evidence),
         };
         let size = answer.encoded_len();
-        assert!(
-            size < TONIC_DEFAULT_DECODE_LIMIT,
-            "{size} bytes at the limits, over {TONIC_DEFAULT_DECODE_LIMIT}"
-        );
+        assert!(size <= BUDGET, "{size} bytes at the limits, over {BUDGET}");
     }
 }
