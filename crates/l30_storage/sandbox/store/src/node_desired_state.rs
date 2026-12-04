@@ -156,8 +156,9 @@ struct SupersededCandidateExecutionRow {
 /// - both [`execution_generation_superseded`] and
 ///   [`execution_generation_superseded_by_newer`] hold for `generation`:
 ///   `BeginArtifactBackup`'s generation fence refuses this generation AND a
-///   strictly newer generation is active or has materialized a pod (a retired
-///   `replaced` row with nothing newer is kept).
+///   strictly newer generation is active and has materialized a pod (a failed,
+///   creating/unmaterialized, or replaced attempt without a newer active
+///   materialized generation keeps the old VM).
 pub async fn superseded_executions(
     executor: impl Executor<'_>,
     candidates: &[(SandboxId, ExecutionGeneration)],

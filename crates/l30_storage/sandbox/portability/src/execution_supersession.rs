@@ -64,22 +64,24 @@ impl ExecutionSupersessionRow {
     }
 }
 
-/// Whether a strictly newer execution generation (`> generation`) has
-/// materialized a pod.
+/// Whether a strictly newer execution generation (`> generation`) is currently
+/// active and has materialized a pod.
 ///
-/// Stricter than [`execution_generation_superseded`]: excludes both the
-/// `Ordering::Equal` (`!active && replaced` with no newer execution) arm and
-/// any newer generation that is merely `active` without having materialized a
-/// pod yet (a reversible verdict if that claim fails before materializing).
-/// Local runtime eviction uses this irreversible predicate before tearing down
-/// a retired execution.
+/// Stricter than [`execution_generation_superseded`]: excludes the
+/// `Ordering::Equal` (`!active && replaced` with no newer execution) arm, any
+/// newer generation that is `active` without having materialized a pod yet, and
+/// any retired/failed newer generation that materialized a pod before failing
+/// (`sandbox_k8s_executions` has no monotonic `reached_running_at` column, so
+/// active-and-materialized is the eviction-specific predicate). Local runtime
+/// eviction uses this predicate before tearing down a retired execution; the
+/// shared backup fence continues to use [`execution_generation_superseded`].
 pub fn execution_generation_superseded_by_newer<'a>(
     executions: impl IntoIterator<Item = &'a ExecutionSupersessionRow>,
     generation: i64,
 ) -> bool {
-    executions
-        .into_iter()
-        .any(|execution| execution.generation > generation && execution.materialized)
+    executions.into_iter().any(|execution| {
+        execution.generation > generation && execution.active && execution.materialized
+    })
 }
 
 /// Whether `generation` of a sandbox is superseded, given that sandbox's

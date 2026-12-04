@@ -429,17 +429,42 @@ pub enum LocalEvictionClaim {
     SnapshotUploadInFlight,
 }
 
-/// Alias kept for callers written specifically for cluster-absent eviction.
-pub type ClusterAbsentEvictionClaim = LocalEvictionClaim;
+/// Whether the eviction proof asserts the control-plane sandbox row is absent
+/// or still exists elsewhere.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvictionProofScope {
+    /// Control-plane row is absent (cluster-deleted).
+    ClusterRowAbsent,
+    /// Control-plane row still exists (placed elsewhere or superseded); any
+    /// local artifact without confirmed backup must be preserved.
+    ClusterRowExists,
+}
+
+fn has_unbacked_local_artifact(tx: &Connection, id: &str) -> Result<bool> {
+    let exists: i64 = tx.query_row(
+        sql!(
+            "SELECT EXISTS (
+                SELECT 1 FROM local_artifacts
+                WHERE sandbox_id = ?1
+                  AND backup_completed_at IS NULL
+            )"
+        ),
+        params![id],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
 
 /// Shared transactional pre-check for local eviction claims: verifies the row
-/// still exists in `expected_state`, passes [`SandboxRow::erase_safety`], and
-/// has no persisted `snapshot_upload` job in flight. Callers hold the artifact
-/// lock to exclude new backup admission while this transaction runs.
+/// still exists in `expected_state`, passes [`SandboxRow::erase_safety`], has
+/// no persisted `snapshot_upload` job in flight, and — when the control-plane
+/// row still exists — has no local artifact awaiting backup. Callers hold the
+/// artifact lock to exclude new backup admission while this transaction runs.
 fn check_local_eviction_preconditions(
     tx: &Connection,
     id: &str,
     expected_state: SandboxState,
+    scope: EvictionProofScope,
 ) -> Result<Option<LocalEvictionClaim>> {
     use LocalEvictionClaim as Outcome;
     Ok(match get_sandbox(tx, id)? {
@@ -456,6 +481,12 @@ fn check_local_eviction_preconditions(
             }
             SandboxEraseSafety::Safe if snapshot_upload_in_flight(tx, id)? => {
                 Some(Outcome::SnapshotUploadInFlight)
+            }
+            SandboxEraseSafety::Safe
+                if scope == EvictionProofScope::ClusterRowExists
+                    && has_unbacked_local_artifact(tx, id)? =>
+            {
+                Some(Outcome::Moved)
             }
             SandboxEraseSafety::Safe => None,
         },
@@ -484,7 +515,12 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     // (ensure_suspend_backup_before_cleanup for MarkSuspended recovery).
     // Eviction holds both before opening this transaction, so no upload
     // can be persisted between the check below and the change to deleting.
-    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowAbsent,
+    )? {
         tx.commit()?;
         return Ok(refusal);
     }
@@ -564,7 +600,12 @@ pub fn claim_not_placed_here_never_ran_for_eviction(
         return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
-    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowExists,
+    )? {
         tx.commit()?;
         return Ok(refusal);
     }
@@ -586,6 +627,11 @@ pub fn claim_not_placed_here_never_ran_for_eviction(
                AND user = ?7
                AND pool_template IS NULL
                AND current_local_artifact_id IS NULL
+               AND (
+                   unowned_state != 'restoring'
+                   OR restore_origin IS NULL
+                   OR restore_origin != 'local'
+               )
                AND (
                    unowned_state != 'restoring'
                    OR failure_reason IS NULL
@@ -647,7 +693,12 @@ pub fn claim_superseded_execution_for_eviction(
         return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
-    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
+    if let Some(refusal) = check_local_eviction_preconditions(
+        &tx,
+        id,
+        witness.state,
+        EvictionProofScope::ClusterRowExists,
+    )? {
         tx.commit()?;
         return Ok(refusal);
     }
@@ -671,11 +722,6 @@ pub fn claim_superseded_execution_for_eviction(
                  SELECT 1 FROM sandbox_runtime_upgrades
                  WHERE sandbox_id = ?2
                    AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM local_artifacts a
-                 WHERE a.sandbox_id = ?2
-                   AND a.backup_completed_at IS NULL
                )"
         ),
         params![

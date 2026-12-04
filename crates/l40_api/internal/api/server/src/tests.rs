@@ -2863,6 +2863,48 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
             "plausibility suppression must suppress irrelevant_sandboxes at or above the ceiling"
         );
     }
+
+    // Opted-out node (empty local_sandbox_facts) gets byte-for-byte the
+    // absent-list behavior: same threshold, deleted_suppressed metric only,
+    // and never triggers irrelevant_suppressed.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let mut req = build_request();
+        let missing_a = SandboxId::new().to_string();
+        let missing_b = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_on_this.to_string(),
+            missing_a,
+            missing_b,
+            placed_elsewhere.to_string(),
+        ];
+        req.get_mut().local_sandbox_facts.clear();
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        let counters = metrics.finish();
+        assert!(response.deleted_sandbox_ids.is_empty());
+        assert!(response.irrelevant_sandboxes.is_empty());
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.deleted_suppressed")
+                .count(),
+            1,
+            "opted-out node must emit deleted_suppressed at threshold"
+        );
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.irrelevant_suppressed")
+                .count(),
+            0,
+            "opted-out node must never emit irrelevant_suppressed"
+        );
+    }
     Ok(())
 }
 

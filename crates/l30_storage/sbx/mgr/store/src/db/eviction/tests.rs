@@ -33,7 +33,7 @@ fn absent_eviction_claim_refuses_an_only_copy_retained_by_a_historical_failure()
 
     assert_eq!(
         claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap(),
-        ClusterAbsentEvictionClaim::RetainedFilesystemOnlyCopy
+        LocalEvictionClaim::RetainedFilesystemOnlyCopy
     );
     assert_eq!(database_rows(&conn), before);
 }
@@ -125,7 +125,7 @@ fn absent_eviction_claim_cannot_end_an_unmarked_teardown_suspend() {
 
     assert_eq!(
         claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap(),
-        ClusterAbsentEvictionClaim::SuspendPublicationPending
+        LocalEvictionClaim::SuspendPublicationPending
     );
     assert_eq!(database_rows(&conn), before);
 }
@@ -357,6 +357,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
         "UPDATE sandboxes SET updated_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET failure_reason = 'failed restore' WHERE id = ?1",
+        "UPDATE sandboxes SET restore_origin = 'local' WHERE id = ?1",
         "UPDATE sandboxes SET current_local_artifact_id = 'art-1', current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = ?1",
         "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
         "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
@@ -412,6 +413,37 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
         LocalEvictionClaim::SnapshotUploadInFlight
     );
     assert_eq!(database_rows(&conn), before);
+
+    // Unbacked local artifact refuses via the shared ClusterRowExists pre-check;
+    // once backed up, the same witness claims.
+    conn.execute("DELETE FROM jobs WHERE job_id = 'job-nph-upload'", [])
+        .unwrap();
+    let artifact = LocalArtifactId::new();
+    insert_local_artifact(
+        &conn,
+        &id,
+        artifact,
+        ArtifactKind::Full,
+        ArtifactOrigin::NamedSnapshot,
+        None,
+        "/space/cache/test/named",
+    )
+    .unwrap();
+    let before = database_rows(&conn);
+    assert_eq!(
+        claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+        LocalEvictionClaim::Moved
+    );
+    assert_eq!(database_rows(&conn), before);
+    conn.execute(
+        "UPDATE local_artifacts SET backup_completed_at = '150' WHERE local_artifact_id = ?1",
+        params![artifact.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+        LocalEvictionClaim::Claimed
+    );
 }
 
 #[test]
@@ -493,7 +525,54 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         conn.execute("DELETE FROM jobs WHERE job_id = 'job-sup-upload'", [])
             .unwrap();
 
-        // Exact witness claims once no upload is in flight.
+        // Unbacked local artifact refuses via the shared ClusterRowExists pre-check.
+        let artifact = LocalArtifactId::new();
+        insert_local_artifact(
+            &conn,
+            &id,
+            artifact,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+            "/space/cache/test/unbacked",
+        )
+        .unwrap();
+        let before = database_rows(&conn);
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
+            LocalEvictionClaim::Moved
+        );
+        assert_eq!(database_rows(&conn), before);
+        conn.execute(
+            "UPDATE local_artifacts SET backup_completed_at = '150' WHERE local_artifact_id = ?1",
+            params![artifact.to_string()],
+        )
+        .unwrap();
+
+        // Active runtime upgrade refuses without mutating the row.
+        conn.execute(
+            "INSERT INTO sandbox_runtime_upgrades
+                (operation_id, sandbox_id, target_environment, target_state,
+                 authorization_id, authorization_reason, memory_loss_authorized,
+                 source_state, previous_execution_metadata_json, phase, created_at, updated_at)
+             VALUES ('op-sup-guard', ?1, 'env', 'started',
+                     'auth', 'reason', 0, 'started', '{}', 'fenced', '100', '100')",
+            params![id],
+        )
+        .unwrap();
+        let before = database_rows(&conn);
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
+            LocalEvictionClaim::Moved
+        );
+        assert_eq!(database_rows(&conn), before);
+        conn.execute(
+            "DELETE FROM sandbox_runtime_upgrades WHERE operation_id = 'op-sup-guard'",
+            [],
+        )
+        .unwrap();
+
+        // Exact witness claims once no upload, unbacked artifact, or upgrade is present.
         assert_eq!(
             claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
             LocalEvictionClaim::Claimed,
@@ -501,6 +580,46 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         );
         let after = get_sandbox(&conn, &id).unwrap().unwrap();
         assert_eq!(after.state, SandboxStatus::Unowned(SandboxState::Deleting));
+    }
+
+    // Mutating requested_id_reuse_at, pool_template, or user refuses SupersededExecution.
+    for mutation in [
+        "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
+        "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
+        "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
+    ] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        let node_execution_id = SandboxActivationAttemptId::new();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        conn.execute(
+            "UPDATE sandboxes
+                SET user = ?1,
+                    state_changed_at = '100',
+                    space_api_route_execution_generation = 1,
+                    node_execution_id = ?2,
+                    pid = 4242
+              WHERE id = ?3",
+            params![platform_owner.as_str(), node_execution_id.to_string(), id],
+        )
+        .unwrap();
+        conn.execute(mutation, params![id]).unwrap();
+        let before = database_rows(&conn);
+        let witness = SupersededExecutionWitness {
+            state: SandboxState::Started,
+            execution_generation: gen1,
+            state_changed_at: "100".to_string(),
+            requested_id_reuse_at: None,
+            node_execution_id,
+            pid: Some(4242),
+            owner: platform_owner.clone(),
+        };
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &witness).unwrap(),
+            LocalEvictionClaim::Moved,
+            "mutation must block SupersededExecution claim: {mutation}"
+        );
+        assert_eq!(database_rows(&conn), before);
     }
 
     // Suspended is never claimable by SupersededExecution; store matching

@@ -199,18 +199,19 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
 
     let gen1 = ExecutionGeneration::new(1)?;
 
-    // Accepted 1: g=1 retired on this_node, g=2 active.
+    // Accepted: g=1 retired on this_node, g=2 active AND materialized.
     let newer_active = insert_sandbox(pool, "started").await?;
     let e = insert_execution(pool, newer_active, 1, "suspended", false, Some("uid-a1")).await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
     let e2 = insert_execution(pool, newer_active, 2, "running", true, Some("uid-a2")).await?;
     set_execution_node(pool, e2.id, Some("k8s-sup-other")).await?;
 
-    // Accepted 2: g=1 retired on this_node, g=2 retired with pod_materialized_at set.
-    let newer_materialized_at = insert_sandbox(pool, "suspended").await?;
+    // Excluded (failed + materialized): g=1 retired on this_node, g=2 failed
+    // with pod_materialized_at set -> keep old VM.
+    let newer_failed_materialized = insert_sandbox(pool, "failed").await?;
     let e = insert_execution(
         pool,
-        newer_materialized_at,
+        newer_failed_materialized,
         1,
         "suspended",
         false,
@@ -218,7 +219,7 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     )
     .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
-    let e2 = insert_execution(pool, newer_materialized_at, 2, "suspended", false, None).await?;
+    let e2 = insert_execution(pool, newer_failed_materialized, 2, "failed", false, None).await?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET pod_materialized_at = NOW() WHERE id = $1"
     ))
@@ -226,11 +227,28 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     .execute(pool)
     .await?;
 
-    // Accepted 3: g=1 retired on this_node, g=2 retired with non-blank pod_uid.
-    let newer_pod_uid = insert_sandbox(pool, "suspended").await?;
-    let e = insert_execution(pool, newer_pod_uid, 1, "suspended", false, Some("uid-c1")).await?;
+    // Excluded (inactive + pod_uid): g=1 retired on this_node, g=2 retired with
+    // non-blank pod_uid (not active) -> keep old VM.
+    let newer_retired_pod_uid = insert_sandbox(pool, "suspended").await?;
+    let e = insert_execution(
+        pool,
+        newer_retired_pod_uid,
+        1,
+        "suspended",
+        false,
+        Some("uid-c1"),
+    )
+    .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
-    let _e2 = insert_execution(pool, newer_pod_uid, 2, "suspended", false, Some("uid-c2")).await?;
+    let _e2 = insert_execution(
+        pool,
+        newer_retired_pod_uid,
+        2,
+        "suspended",
+        false,
+        Some("uid-c2"),
+    )
+    .await?;
 
     // Excluded 0: g=1 retired as 'replaced' on this_node with NO newer
     // generation — backup fence refuses it, but eviction requires a newer
@@ -311,8 +329,8 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
 
     let candidates = vec![
         (newer_active, gen1),
-        (newer_materialized_at, gen1),
-        (newer_pod_uid, gen1),
+        (newer_failed_materialized, gen1),
+        (newer_retired_pod_uid, gen1),
         (replaced_self, gen1),
         (still_active, gen1),
         (retired_no_newer, gen1),
@@ -327,12 +345,8 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
             .collect();
     assert_eq!(
         matched,
-        BTreeSet::from([
-            (newer_active, gen1),
-            (newer_materialized_at, gen1),
-            (newer_pod_uid, gen1),
-        ]),
-        "superseded_executions must require g retired on this node AND a strictly newer materialized generation"
+        BTreeSet::from([(newer_active, gen1)]),
+        "superseded_executions must require g retired on this node AND a strictly newer active materialized generation"
     );
 
     // Re-registered node_id does NOT own k8s-sup-rereg-old, so it must NOT

@@ -897,7 +897,18 @@ its events carry the root's trace ID:
   `EvictIrrelevantSandbox`), linked to the originating RPC call: node-ctl gives
   each call a 10-second deadline and treats its expiry as an eviction still in
   progress, so the teardown can outlive it. A call from an untraced caller gets
-  no root;
+  no root. `sandbox-manager`'s switch (`SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED`)
+  is the service-side veto; `node-ctl`'s copy of the switch and per-sync caps
+  bound `node-ctl`'s own sync only. On opted-in nodes (those sending
+  `local_sandbox_facts` on `GetNodeSandboxDesiredState`), `internal-api`
+  compares `deleted_count + irrelevant_count` against
+  `max(500, requested_count / 2)` (default absolute floor configurable via
+  `SPACE_INTERNAL_API_DELETED_SUPPRESS_ABSOLUTE`); crossing the ceiling
+  suppresses both `deleted_sandbox_ids` and `irrelevant_sandboxes` for that
+  sync, increments `reconcile.sandbox_desired_state.irrelevant_suppressed`, and
+  logs `"implausibly many requested sandboxes classified as deleted/irrelevant;
+  suppressing both eviction lists — investigate database staleness or node
+  identity mapping before re-enabling local sandbox eviction"`;
 - a network-policy reconcile attempt that a traced request queued runs under
   `sbxmgr.detached` (`NetworkPolicyReconcile`), linked to the latest traced
   request that queued it since the previous attempt, except that an unsampled

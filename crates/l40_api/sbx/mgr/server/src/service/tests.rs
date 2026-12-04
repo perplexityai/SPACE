@@ -10202,12 +10202,18 @@ pub(crate) mod service_tests {
         use tracing_subscriber::prelude::*;
 
         // Pre-claim contention on each of wake lock, staging lock, and write gate
-        // must return Aborted, keep the row untouched, and emit no failure counter/event.
-        for lock_kind in ["wake_lock", "staging_lock", "write_gate"] {
+        // (for both SupersededExecution and NotPlacedHereNeverRan) must return
+        // Aborted, keep the row untouched, and emit no failure counter/event.
+        for lock_kind in [
+            "wake_lock",
+            "staging_lock",
+            "write_gate_superseded",
+            "write_gate_not_placed",
+        ] {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
-            let is_write_gate = lock_kind == "write_gate";
-            let initial_state = if is_write_gate {
+            let is_superseded = lock_kind == "write_gate_superseded";
+            let initial_state = if is_superseded {
                 SandboxState::Started
             } else {
                 SandboxState::Created
@@ -10215,7 +10221,7 @@ pub(crate) mod service_tests {
             insert_platform_owned_sandbox(&conn, &id, initial_state, None);
             aged::sandbox_updated_at(&conn, &id, "1000000000");
             aged::sandbox_state_changed_at(&conn, &id, "1000000000");
-            if is_write_gate {
+            if is_superseded {
                 let exec_id = SandboxActivationAttemptId::new().to_string();
                 conn.execute(
                     "UPDATE sandboxes
@@ -10261,7 +10267,7 @@ pub(crate) mod service_tests {
                         .await
                         .expect_err("staging lock must refuse eviction")
                 }
-                "write_gate" => {
+                "write_gate_superseded" => {
                     let _guard = service
                         .write_gate
                         .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
@@ -10274,7 +10280,22 @@ pub(crate) mod service_tests {
                             Some(SandboxState::Started),
                         ))
                         .await
-                        .expect_err("write gate must refuse eviction")
+                        .expect_err("write gate must refuse superseded eviction")
+                }
+                "write_gate_not_placed" => {
+                    let _guard = service
+                        .write_gate
+                        .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+                        .expect("test write_gate read lock");
+                    service
+                        .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                            &id,
+                            crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                            None,
+                            Some(SandboxState::Created),
+                        ))
+                        .await
+                        .expect_err("write gate must refuse not-placed-here eviction")
                 }
                 _ => unreachable!(),
             };
@@ -10389,6 +10410,209 @@ pub(crate) mod service_tests {
         tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
             .await
             .expect("eviction and cleanup tasks drain");
+    }
+
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_refuses_unbacked_artifacts_unrecorded_snapshots_and_local_restore()
+     {
+        use crate::db::test_fixtures::aged;
+
+        // 1. NotPlacedHereNeverRan with an unbacked local artifact -> Aborted, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            crate::db::insert_local_artifact(
+                &conn,
+                &id,
+                LocalArtifactId::new(),
+                crate::db::ArtifactKind::Full,
+                crate::db::ArtifactOrigin::NamedSnapshot,
+                None,
+                "/space/cache/test/unbacked",
+            )
+            .unwrap();
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Created),
+                ))
+                .await
+                .expect_err("unbacked artifact must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 2. NotPlacedHereNeverRan with an unrecorded snapshot dir on disk -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let snap_dir = service
+                .cache_root()
+                .join(&id)
+                .join("snapshots")
+                .join("unrecorded-nph");
+            std::fs::create_dir_all(&snap_dir).unwrap();
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Created),
+                ))
+                .await
+                .expect_err("unrecorded snapshot dir must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 3. NotPlacedHereNeverRan on a restoring row with restore_origin = 'local' -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Restoring, None);
+            conn.execute(
+                "UPDATE sandboxes SET restore_origin = 'local' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                    None,
+                    Some(SandboxState::Restoring),
+                ))
+                .await
+                .expect_err("local restore must refuse not-placed-here eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 4. SupersededExecution with an unbacked local artifact -> Aborted, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let exec_id = SandboxActivationAttemptId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Started, None);
+            conn.execute(
+                "UPDATE sandboxes
+                    SET space_api_route_execution_generation = 1,
+                        node_execution_id = ?1,
+                        pid = 4242
+                  WHERE id = ?2",
+                [&exec_id, &id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            crate::db::insert_local_artifact(
+                &conn,
+                &id,
+                LocalArtifactId::new(),
+                crate::db::ArtifactKind::Full,
+                crate::db::ArtifactOrigin::Suspend,
+                None,
+                "/space/cache/test/unbacked-sup",
+            )
+            .unwrap();
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(1),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("unbacked artifact must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
+
+        // 5. SupersededExecution with an unrecorded snapshot dir on disk -> FailedPrecondition, row kept.
+        {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let exec_id = SandboxActivationAttemptId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, SandboxState::Started, None);
+            conn.execute(
+                "UPDATE sandboxes
+                    SET space_api_route_execution_generation = 1,
+                        node_execution_id = ?1,
+                        pid = 4242
+                  WHERE id = ?2",
+                [&exec_id, &id],
+            )
+            .unwrap();
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            let snap_dir = service
+                .cache_root()
+                .join(&id)
+                .join("snapshots")
+                .join("unrecorded-sup");
+            std::fs::create_dir_all(&snap_dir).unwrap();
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(1),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("unrecorded snapshot dir must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        }
     }
 
     pub(crate) fn runtime_fields(

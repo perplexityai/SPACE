@@ -63,7 +63,7 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
 
     with (
         test.cross_node_restore.cordoned(worker),
-        test.phase("start a second sandbox on the other worker"),
+        test.phase("start two sandboxes on the other worker (victim and exclusion)"),
     ):
         placed = test.sandboxes.create()
         placed_id = placed.sandbox_id.removeprefix("sbx_")
@@ -71,15 +71,32 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
         landed = eviction.worker_of(placed_id)
         test.verify(
             landed == other,
-            "the second sandbox did not land on the other worker",
+            "the victim sandbox did not land on the other worker",
             landed=landed,
         )
         active, target = eviction.placement_of(placed_id)
         test.verify(
             active == elsewhere and target != here,
-            "the second sandbox's cluster row is not placed on the other worker alone",
+            "the victim sandbox's cluster row is not placed on the other worker alone",
             active_node_id=active,
             target_node_id=target,
+        )
+
+        excluded = test.sandboxes.create()
+        excluded_id = excluded.sandbox_id.removeprefix("sbx_")
+        test.expect_command(excluded.run(f"echo {MARKER}"), stdout=f"{MARKER}\n")
+        excluded_landed = eviction.worker_of(excluded_id)
+        test.verify(
+            excluded_landed == other,
+            "the exclusion sandbox did not land on the other worker",
+            landed=excluded_landed,
+        )
+        excluded_active, excluded_target = eviction.placement_of(excluded_id)
+        test.verify(
+            excluded_active == elsewhere and excluded_target != here,
+            "the exclusion sandbox's cluster row is not placed on the other worker alone",
+            active_node_id=excluded_active,
+            target_node_id=excluded_target,
         )
 
     def expect_sandboxes() -> None:
@@ -90,6 +107,9 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
         eviction.expect_control_resident(other, placed_id)
         test.expect_command(placed.run(f"echo {MARKER}"), stdout=f"{MARKER}\n")
         eviction.expect_placed(placed_id, active=elsewhere, target=target)
+        eviction.expect_control_resident(other, excluded_id)
+        test.expect_command(excluded.run(f"echo {MARKER}"), stdout=f"{MARKER}\n")
+        eviction.expect_placed(excluded_id, active=elsewhere, target=excluded_target)
 
     with eviction.scoped_switches():
         with test.phase("hold the worker opt-ins, standing off, and the partition, standing on"):
@@ -97,17 +117,18 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
             eviction.take_partition_switch()
 
         with test.phase(
-            "make a created row on this worker for the sandbox placed on the other"
+            "make two created rows on this worker for the sandboxes placed on the other"
         ):
             created = eviction.create_unplaced(worker, control_id, placed_id)
+            excluded_created = eviction.create_unplaced(worker, control_id, excluded_id)
 
-        with test.phase("wait until the created row is past its minimum age"):
-            eviction.wait_created_eligible(created)
+        with test.phase("wait until both created rows are past their minimum age"):
+            eviction.wait_created_eligible(excluded_created)
 
         with test.phase("node-ctl off, sandbox-manager on: kept across a completed sync"):
             eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
             eviction.expect_kept_after_full_sync(
-                (created,),
+                (created, excluded_created),
                 "node-ctl off with sandbox-manager on changed",
             )
             expect_sandboxes()
@@ -116,7 +137,7 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
             eviction.set_switch(SANDBOX_MANAGER, on=False, worker=worker)
             eviction.set_switch(NODE_CTL, on=True, worker=worker)
             eviction.expect_kept_after_full_sync(
-                (created,),
+                (created, excluded_created),
                 "sandbox-manager off with node-ctl on changed",
             )
             expect_sandboxes()
@@ -125,33 +146,37 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
             eviction.set_partition(on=False)
             eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
             eviction.expect_kept_after_full_sync(
-                (created,),
+                (created, excluded_created),
                 "partition off with both worker opt-ins on changed",
             )
             expect_sandboxes()
 
         with (
-            eviction.target_pointed_at(placed_id, here),
+            eviction.target_pointed_at(excluded_id, here),
             test.phase(
-                "all switches on while the target names this worker: kept across a completed sync"
+                "all switches on: untouched victim evicted while target-here exclusion is kept"
             ),
         ):
             eviction.restore_switch(INTERNAL_API)
+            eviction.expect_evicted_as_not_placed(created)
             eviction.expect_kept_after_full_sync(
-                (created,),
+                (excluded_created,),
                 "all switches on with the target here changed",
             )
-            eviction.expect_placed(placed_id, active=elsewhere, target=here)
+            eviction.expect_placed(excluded_id, active=elsewhere, target=here)
             eviction.expect_control_resident(worker, control_id)
             test.expect_command(
                 test.run_command_when_ready(f"echo {MARKER}"), stdout=f"{MARKER}\n"
             )
 
         with test.phase(
-            "target put back: the row and its directory go, with a not-placed-here eviction event"
+            "exclusion target put back: write-refreshed row is refused with a retry horizon and kept"
         ):
-            eviction.expect_placed(placed_id, active=elsewhere, target=target)
-            eviction.expect_evicted_as_not_placed(created)
+            eviction.expect_placed(excluded_id, active=elsewhere, target=excluded_target)
+            eviction.expect_kept_after_full_sync(
+                (excluded_created,),
+                "target put back after write-refreshed waiting period changed",
+            )
             expect_sandboxes()
 
         with test.phase("restore both DaemonSets' standing opt-in"):

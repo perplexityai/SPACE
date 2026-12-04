@@ -80,3 +80,36 @@ fn older_rows_are_ignored() {
         GENERATION
     ));
 }
+
+#[test]
+fn superseded_by_newer_requires_active_and_materialized_newer_generation() {
+    // Newer failed (inactive) + materialized -> keep.
+    assert!(!execution_generation_superseded_by_newer(
+        &[
+            row(GENERATION, false, false, true),
+            row(GENERATION + 1, false, false, true),
+        ],
+        GENERATION
+    ));
+    // Newer active + unmaterialized -> keep.
+    assert!(!execution_generation_superseded_by_newer(
+        &[
+            row(GENERATION, false, false, true),
+            row(GENERATION + 1, true, false, false),
+        ],
+        GENERATION
+    ));
+    // Equal generation active + materialized -> keep.
+    assert!(!execution_generation_superseded_by_newer(
+        &[row(GENERATION, true, false, true)],
+        GENERATION
+    ));
+    // Newer active + materialized -> evict.
+    assert!(execution_generation_superseded_by_newer(
+        &[
+            row(GENERATION, false, false, true),
+            row(GENERATION + 1, true, false, true),
+        ],
+        GENERATION
+    ));
+}

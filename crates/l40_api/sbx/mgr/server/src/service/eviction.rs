@@ -891,6 +891,7 @@ impl SandboxManagerService {
             claim,
             EvictionClaim::SuspendedPinned(_)
                 | EvictionClaim::StaleUpgradeCopy { .. }
+                | EvictionClaim::NotPlacedHereNeverRan(_)
                 | EvictionClaim::SupersededExecution(_)
         ) {
             self.refuse_unrecorded_snapshots(sandbox_id)?;
@@ -1681,6 +1682,17 @@ impl SandboxManagerService {
                     return Err(Status::failed_precondition(format!(
                         "sandbox {sandbox_id} pins a local artifact; refusing \
                          NOT_PLACED_HERE_NEVER_RAN eviction"
+                    )));
+                }
+                if state == SandboxState::Restoring
+                    && matches!(
+                        row.restore_operation,
+                        Some(crate::db::RestoreOperation::LocalActivation)
+                    )
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} is restoring from a local suspended record; \
+                         refusing NOT_PLACED_HERE_NEVER_RAN eviction"
                     )));
                 }
                 if state == SandboxState::Restoring
