@@ -41,8 +41,9 @@ use pplx_space_runtime_upgrade_campaign_store::{
     self as store, CampaignId, CampaignKind, CampaignRecord, ChangePhaseError, CreateCampaignError,
     ItemCounts, NewCampaign, PhaseChange, ReadCampaignError,
 };
-// Defined beside `CampaignKind` in the store, where the cluster controller's
-// driver registration reads it too; kept here so the admin paths resolve.
+// Defined beside `CampaignKind` in the store; a cluster-controller test holds
+// it equal to the kinds its driver registration drives. Kept here so the
+// admin paths resolve.
 pub use pplx_space_runtime_upgrade_campaign_store::RUNTIME_UPGRADE_DRIVEN_KINDS;
 use serde::{Deserialize, Serialize};
 

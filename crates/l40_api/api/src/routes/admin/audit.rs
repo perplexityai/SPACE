@@ -8,10 +8,11 @@ use axum::{
     extract::{Query, State},
 };
 use pplx_space_admin_audit_store::{AdminAuditEvent as AdminAuditEventRecord, NewAdminAuditEvent};
-// The system actor's constant, entry and emitter live beside the log-event
-// schema in `pplx-space-admin-protocol`, where the cluster controller reaches
-// them without the HTTP edge; kept here so `routes::admin::audit` paths resolve.
-pub use pplx_space_admin_protocol::audit::{
+// The system node-group entry and its emitter live in
+// `pplx-space-admin-audit`, where the cluster controller reaches them without
+// the HTTP edge; re-exported so `routes::admin::audit` paths resolve. The
+// operator emitters below stay here because they take api's `User`.
+pub use pplx_space_admin_audit::{
     SYSTEM_ACTOR_NODE_GROUP_LABELER, SystemNodeGroupAuditEntry, record_node_group_system,
 };
 use pplx_space_node_model::NodeDrainMode;

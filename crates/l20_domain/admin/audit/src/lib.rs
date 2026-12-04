@@ -1,13 +1,12 @@
-//! The `space.admin.audit` log-event schema and the emitter for entries
-//! written by a system actor.
+//! The system node-group entry on the `space.admin.audit` log stream, and the
+//! emitter that writes it.
 //!
-//! The operator emitters for the same stream stay with the admin routes
-//! (`crates/l40_api/api/src/routes/admin/audit.rs`) because they take api's
-//! `User`. This module holds the part a non-HTTP service also needs: the
-//! cluster controller's `node_group_labeler` reconciler writes one entry
-//! without any operator to attribute it to.
-
-#![cfg(feature = "serde")]
+//! Only that one entry and its emitter live here: the cluster controller's
+//! `node_group_labeler` reconciler writes it without any operator to attribute
+//! it to. The other emitters on the same stream, the operator entries for
+//! node groups, templates, drains and the rest, stay with the admin routes in
+//! `crates/l40_api/api/src/routes/admin/audit.rs` because they take api's
+//! `User`.
 
 use pplx_space_node_model::NodeGroupId;
 

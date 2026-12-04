@@ -82,7 +82,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use pplx_space_admin_protocol::audit::{
+use pplx_space_admin_audit::{
     SYSTEM_ACTOR_NODE_GROUP_LABELER, SystemNodeGroupAuditEntry, record_node_group_system,
 };
 use pplx_space_durations::PositiveDuration;
