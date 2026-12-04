@@ -49,6 +49,7 @@ const (
 	SandboxManager_PrepareTeardownSuspend_FullMethodName                 = "/space.sandbox.manager.v1.SandboxManager/PrepareTeardownSuspend"
 	SandboxManager_EnqueueArtifactBackup_FullMethodName                  = "/space.sandbox.manager.v1.SandboxManager/EnqueueArtifactBackup"
 	SandboxManager_EvictClusterDeletedSandbox_FullMethodName             = "/space.sandbox.manager.v1.SandboxManager/EvictClusterDeletedSandbox"
+	SandboxManager_EvictIrrelevantSandbox_FullMethodName                 = "/space.sandbox.manager.v1.SandboxManager/EvictIrrelevantSandbox"
 	SandboxManager_UpgradeRuntime_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/UpgradeRuntime"
 	SandboxManager_GetRuntimeUpgrade_FullMethodName                      = "/space.sandbox.manager.v1.SandboxManager/GetRuntimeUpgrade"
 	SandboxManager_AbandonRuntimeUpgrade_FullMethodName                  = "/space.sandbox.manager.v1.SandboxManager/AbandonRuntimeUpgrade"
@@ -187,6 +188,11 @@ type SandboxManagerClient interface {
 	// sandbox. Callers must have an authoritative signal that the cluster
 	// sandbox row no longer exists.
 	EvictClusterDeletedSandbox(ctx context.Context, in *EvictClusterDeletedSandboxRequest, opts ...grpc.CallOption) (*EvictClusterDeletedSandboxResponse, error)
+	// Remove the entire local presence of a sandbox whose cluster row still
+	// exists, when the control plane proved the local record irrelevant on this
+	// node (`NOT_PLACED_HERE_NEVER_RAN` or `EXECUTION_SUPERSEDED`). Gated by
+	// `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` (default off).
+	EvictIrrelevantSandbox(ctx context.Context, in *EvictIrrelevantSandboxRequest, opts ...grpc.CallOption) (*EvictIrrelevantSandboxResponse, error)
 	// Internal-only: move a stopped or suspended sandbox with a local disk to
 	// another execution environment by cold boot. Fences every other activation,
 	// keeps the old disk/checkpoint pair until the boot is verified, then retires
@@ -671,6 +677,16 @@ func (c *sandboxManagerClient) EvictClusterDeletedSandbox(ctx context.Context, i
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EvictClusterDeletedSandboxResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_EvictClusterDeletedSandbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) EvictIrrelevantSandbox(ctx context.Context, in *EvictIrrelevantSandboxRequest, opts ...grpc.CallOption) (*EvictIrrelevantSandboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EvictIrrelevantSandboxResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_EvictIrrelevantSandbox_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1350,6 +1366,11 @@ type SandboxManagerServer interface {
 	// sandbox. Callers must have an authoritative signal that the cluster
 	// sandbox row no longer exists.
 	EvictClusterDeletedSandbox(context.Context, *EvictClusterDeletedSandboxRequest) (*EvictClusterDeletedSandboxResponse, error)
+	// Remove the entire local presence of a sandbox whose cluster row still
+	// exists, when the control plane proved the local record irrelevant on this
+	// node (`NOT_PLACED_HERE_NEVER_RAN` or `EXECUTION_SUPERSEDED`). Gated by
+	// `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` (default off).
+	EvictIrrelevantSandbox(context.Context, *EvictIrrelevantSandboxRequest) (*EvictIrrelevantSandboxResponse, error)
 	// Internal-only: move a stopped or suspended sandbox with a local disk to
 	// another execution environment by cold boot. Fences every other activation,
 	// keeps the old disk/checkpoint pair until the boot is verified, then retires
@@ -1634,6 +1655,9 @@ func (UnimplementedSandboxManagerServer) EnqueueArtifactBackup(context.Context, 
 }
 func (UnimplementedSandboxManagerServer) EvictClusterDeletedSandbox(context.Context, *EvictClusterDeletedSandboxRequest) (*EvictClusterDeletedSandboxResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method EvictClusterDeletedSandbox not implemented")
+}
+func (UnimplementedSandboxManagerServer) EvictIrrelevantSandbox(context.Context, *EvictIrrelevantSandboxRequest) (*EvictIrrelevantSandboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EvictIrrelevantSandbox not implemented")
 }
 func (UnimplementedSandboxManagerServer) UpgradeRuntime(context.Context, *UpgradeRuntimeRequest) (*UpgradeRuntimeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpgradeRuntime not implemented")
@@ -2311,6 +2335,24 @@ func _SandboxManager_EvictClusterDeletedSandbox_Handler(srv interface{}, ctx con
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).EvictClusterDeletedSandbox(ctx, req.(*EvictClusterDeletedSandboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_EvictIrrelevantSandbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EvictIrrelevantSandboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).EvictIrrelevantSandbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_EvictIrrelevantSandbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).EvictIrrelevantSandbox(ctx, req.(*EvictIrrelevantSandboxRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3344,6 +3386,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "EvictClusterDeletedSandbox",
 			Handler:    _SandboxManager_EvictClusterDeletedSandbox_Handler,
+		},
+		{
+			MethodName: "EvictIrrelevantSandbox",
+			Handler:    _SandboxManager_EvictIrrelevantSandbox_Handler,
 		},
 		{
 			MethodName: "UpgradeRuntime",
