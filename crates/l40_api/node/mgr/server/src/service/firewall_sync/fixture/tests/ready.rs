@@ -1,0 +1,181 @@
+//! Pool slots created, reset and revalidated under a node-wide binding, with
+//! their host networking taken as built, against the fake nft.
+
+use crate::slot_pool::SlotOutcome;
+use crate::slot_pool::firewall_rules::observe::Failure;
+use crate::slot_pool::firewall_rules::tests::{
+    REFUSAL, adopt, busy, create, degraded, recoverable, reset, restarted, revalidate,
+};
+
+use super::start::pooled;
+use super::*;
+
+/// Two missing slots under a node-wide binding, with `accepted` in the
+/// record and its startup pass settled.
+async fn bind_missing(accepted: Option<u64>) -> Bound {
+    let missing = [SlotState::Missing; 2];
+    bind_slots(BoundSlots::All, None, accepted, WAIT, &missing).await
+}
+
+/// Each slot's outcome in `round`'s census of `generation`.
+async fn census(bound: &Bound, round: u64, generation: u64) -> Vec<SlotOutcome> {
+    let sync = bound.service.firewall_sync.clone().unwrap();
+    let observed = bounded(
+        sync.observe(&bound.service.pool, generation, round)
+            .unwrap(),
+    )
+    .await;
+    let slots = &observed.answer.as_ref().unwrap().slots;
+    slots.iter().map(|slot| slot.outcome.clone()).collect()
+}
+
+/// Leases slot 0 to a pooled sandbox and releases it, so it awaits a reset.
+async fn released(bound: &Bound) {
+    let lease = pooled(&bound.service).await;
+    assert_eq!(lease.slot, 0);
+    bound
+        .service
+        .pool
+        .release(&lease.sandbox_id)
+        .unwrap()
+        .unwrap();
+}
+
+fn state(bound: &Bound, slot_id: u32) -> SlotState {
+    let records = bound.service.pool.all_records().unwrap();
+    records[slot_id as usize].state
+}
+
+fn ineligible() -> SlotOutcome {
+    SlotOutcome::Unknown(crate::slot_pool::firewall_rules::observe::Unknown::Ineligible)
+}
+
+// Catches a create or pooled reset that goes Ready on the ruleset it installed
+// after a newer one was accepted and that one's pass listed without the slot.
+#[tokio::test]
+async fn a_slot_made_ready_as_a_newer_ruleset_is_accepted_ends_on_it() {
+    let bound = bind_missing(Some(12)).await;
+    // The create's install of 12, then the reset's of 13, is held while the
+    // next generation is accepted and passes.
+    for (held, next) in [(12, 13), (13, 14)] {
+        let (entered, release) = gate(&bound.host.installed);
+        let pool = bound.service.pool.clone();
+        let making = if held == 12 {
+            tokio::spawn(async move {
+                create(&pool).await;
+            })
+        } else {
+            released(&bound).await;
+            tokio::spawn(async move { reset(&pool, 0).await })
+        };
+        bounded(entered).await.unwrap();
+        sync_all(&bound.service, next).await;
+        assert_eq!(passed(&bound.service, next).await.unwrap(), []);
+        release.send(()).unwrap();
+        bounded(making).await.unwrap();
+        let verified = [SlotOutcome::Verified, ineligible()];
+        assert_eq!(census(&bound, next, next).await, verified, "{held}");
+    }
+}
+
+// Catches an install job that panics keeping its slot from going ready, so a
+// panic every time would stall every create and reset, or keep revalidation
+// retrying, which holds back the whole fill at startup.
+#[tokio::test]
+async fn a_panicked_install_still_makes_the_slot_ready() {
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    *bound.host.fault.lock().unwrap() = Some(Fault::Panics);
+    create(pool).await;
+    assert_eq!(state(&bound, 0), SlotState::Ready);
+    restarted(pool);
+    assert!(!adopt(pool).await, "revalidation retries");
+}
+
+// Catches a create that fails or runs nft with no ruleset accepted or the
+// store unreadable, or an ephemeral reset that installs one.
+#[tokio::test]
+async fn a_slot_with_no_ruleset_to_install_is_left_alone() {
+    for unavailable in [false, true] {
+        let bound = bind_missing(unavailable.then_some(12)).await;
+        if unavailable {
+            let sync = bound.service.firewall_sync.clone().unwrap();
+            crate::firewall::assignment::tests::make_unavailable(&sync.assignments);
+        }
+        create(&bound.service.pool).await;
+        assert_eq!(state(&bound, 0), SlotState::Ready, "{unavailable}");
+        assert_eq!(bound.host.calls(), [], "{unavailable}");
+    }
+    let bound = bind_missing(Some(12)).await;
+    set_slot(&bound.service.pool, 0, SlotState::Dirty, 1);
+    reset(&bound.service.pool, 0).await;
+    assert_eq!(state(&bound, 0), SlotState::Missing);
+    assert_eq!(bound.host.calls(), []);
+}
+
+// Catches a refused install at create that keeps the slot out of the pool or
+// goes unremembered, so a census reads a mismatch, or a reset whose install
+// then verifies that leaves the refusal remembered.
+#[tokio::test]
+async fn a_refused_install_is_remembered_until_a_reset_verifies() {
+    let bound = bind_missing(Some(12)).await;
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
+    create(&bound.service.pool).await;
+    let refused = SlotOutcome::Failed(Failure::InstallRefused {
+        error: REFUSAL.into(),
+    });
+    assert_eq!(census(&bound, 1, 12).await, [refused, ineligible()]);
+    *bound.host.fault.lock().unwrap() = None;
+    released(&bound).await;
+    reset(&bound.service.pool, 0).await;
+    // Older rules after the verified reset: a mismatch, not a refusal.
+    let older = installed(11);
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .insert(bound.namespaces[0], older);
+    let mismatched = SlotOutcome::Failed(Failure::RulesMismatch);
+    assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
+}
+
+// Catches a slot revalidated after a restart's pass listed that is written
+// healthy without the accepted ruleset, or on one superseded mid-install, or
+// an install into a slot other work holds, as a lease can a missing one.
+#[tokio::test]
+async fn a_revalidated_slot_goes_healthy_only_on_the_accepted_ruleset() {
+    let bound = bind_missing(Some(12)).await;
+    let pool = bound.service.pool.clone();
+    // As a restart leaves it after a reset that predates this binding.
+    set_slot(&pool, 0, SlotState::Ready, 1);
+    restarted(&pool);
+    let held = busy(&pool, 0);
+    assert!(adopt(&pool).await, "no retry for a held slot");
+    assert_eq!(bound.host.calls(), []);
+    drop(held);
+    let (entered, release) = gate(&bound.host.installed);
+    let adopting = tokio::spawn(async move { adopt(&pool).await });
+    bounded(entered).await.unwrap();
+    sync_all(&bound.service, 13).await;
+    assert_eq!(passed(&bound.service, 13).await.unwrap(), []);
+    release.send(()).unwrap();
+    assert!(bounded(adopting).await.unwrap(), "no retry after 13");
+    assert_eq!(census(&bound, 1, 13).await, [ineligible(), ineligible()]);
+    assert!(!adopt(&bound.service.pool).await);
+    let verified = [SlotOutcome::Verified, ineligible()];
+    assert_eq!(census(&bound, 2, 13).await, verified);
+}
+
+// Catches a revalidation installing into a slot an ephemeral lease took
+// after startup recovery read it, which could refuse that sandbox's launch.
+#[tokio::test]
+async fn a_slot_leased_after_recovery_read_it_is_left_alone() {
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    degraded(pool, 0);
+    let read = recoverable(pool);
+    set_slot(pool, 0, SlotState::Leased, 2);
+    revalidate(pool, read).await;
+    assert_eq!(bound.host.calls(), []);
+}

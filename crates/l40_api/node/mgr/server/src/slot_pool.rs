@@ -459,6 +459,12 @@ pub struct NetworkPool {
     transient_reset_failures: DashMap<ResetKey, u32>,
     validation_transient_failures: DashMap<ValidationRetryKey, u32>,
     node_status_dirty: std::sync::Arc<dyn NodeStatusDirtySink>,
+    /// Set once a node-wide firewall binding starts; unset, create, reset and
+    /// revalidation leave the fleet ruleset alone.
+    #[cfg(target_os = "linux")]
+    pub(crate) ready_rules: std::sync::OnceLock<firewall_rules::ReadyRules>,
+    #[cfg(test)]
+    test_host_networking_built: AtomicBool,
 }
 
 impl NetworkPool {
@@ -644,6 +650,10 @@ impl NetworkPool {
             transient_reset_failures: DashMap::new(),
             validation_transient_failures: DashMap::new(),
             node_status_dirty,
+            #[cfg(target_os = "linux")]
+            ready_rules: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_host_networking_built: AtomicBool::new(false),
         });
         pool.enqueue_pending_resets()?;
         spawn_worker(pool.clone(), job_rx);
@@ -699,6 +709,10 @@ impl NetworkPool {
             transient_reset_failures: DashMap::new(),
             validation_transient_failures: DashMap::new(),
             node_status_dirty,
+            #[cfg(target_os = "linux")]
+            ready_rules: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_host_networking_built: AtomicBool::new(false),
         })
     }
 
@@ -1799,6 +1813,29 @@ fn retire_stale_pod_namespace_lease(
         "retired stale network lease after previous pod namespace disappeared"
     );
     Ok(record.info.slot)
+}
+
+impl NetworkPool {
+    /// Whether a test took this pool's host networking as built, so a create,
+    /// reset or revalidation reaches what follows without root.
+    fn host_networking_built(&self) -> bool {
+        #[cfg(test)]
+        return self.test_host_networking_built.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
+    }
+}
+
+/// Without nft there is no fleet ruleset to install.
+#[cfg(not(target_os = "linux"))]
+impl NetworkPool {
+    fn install_ready_rules(&self, _slot_id: u32, _validated: Option<u64>) -> Option<u64> {
+        None
+    }
+
+    fn ready_rules_wanted(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]

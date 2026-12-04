@@ -204,7 +204,8 @@ where
     Fut: std::future::Future<Output = ValidationTaskOutcome<M, U>> + Send + 'static,
     Validate: Fn(SlotRecord, ValidationRetryKey) -> Fut,
     Exhaust: Fn(u32, &M, u32, String) -> U,
-    Apply: FnOnce(&NetworkPool, &[U]) -> Result<(), ()>,
+    // Whether a slot it left unwritten needs another try.
+    Apply: FnOnce(&NetworkPool, &[U]) -> Result<bool, ()>,
 {
     let current_keys = records
         .iter()
@@ -298,7 +299,7 @@ where
     }
 
     if !updates.is_empty() {
-        apply_updates(&pool, &updates)?;
+        retry |= apply_updates(&pool, &updates)?;
         pool.mark_node_status_dirty();
     }
     Ok(retry)
@@ -655,6 +656,9 @@ pub(super) async fn create_slot(
         .task_tracker
         .spawn_blocking(move || -> Result<(), SlotCreateError> {
             let _claim = blocking_claim;
+            if setup_pool.host_networking_built() {
+                return Ok(());
+            }
             let net = NetId::from_slot(slot_id);
             let ns = net.ns();
             let same_namespace = {
@@ -686,7 +690,11 @@ pub(super) async fn create_slot(
         .map_err(|e| SlotCreateError::TaskJoin(e.to_string()))
         .and_then(|result| result);
 
-    let Ok(conn) = pool.db.lock() else {
+    let conn = match result {
+        Ok(()) => lock_ready(&pool, &claim, slot_id).await,
+        Err(_) => pool.db.lock().ok(),
+    };
+    let Some(conn) = conn else {
         return false;
     };
     let (success, status_changed) = match result {
@@ -764,6 +772,10 @@ pub(super) async fn create_slot(
         claim.disarm();
         pool.mark_node_status_dirty();
     }
+    // Dropped while pool.db is held, so a pass that lists the slot Ready can
+    // own it.
+    drop(claim);
+    drop(conn);
     success
 }
 
@@ -1074,19 +1086,20 @@ pub(super) async fn validate_live_leased_slots(
                 .map_err(|error| {
                     tracing::error!(%error, "failed to persist live leased slot health validation");
                 })?;
-            Ok(())
+            Ok(false)
         },
     )
     .await
 }
 
-async fn validate_and_apply_recoverable_idle_records(
+pub(super) async fn validate_and_apply_recoverable_idle_records(
     pool: std::sync::Arc<NetworkPool>,
     config: NetworkPoolConfig,
     records: Vec<SlotRecord>,
     domain: ValidationRetryDomain,
 ) -> Result<bool, ()> {
     let apply_config = config.clone();
+    let installer = pool.clone();
     run_validation_pump(
         pool,
         records,
@@ -1097,16 +1110,17 @@ async fn validate_and_apply_recoverable_idle_records(
             transient_exhausted: "idle network slot validation retries exhausted; marking for rebuild",
         },
         move |record, key| {
-            let config = config.clone();
+            let (config, installer) = (config.clone(), installer.clone());
             async move {
                 let slot_id = record.info.slot;
                 let meta = RecoverableValidationMeta {
                     generation: record.info.generation,
                     previous_state: record.state,
                 };
-                let result = match validate_recoverable_idle_record(&config, record).await {
+                let validated = validate_recoverable_idle_record(&installer, &config, record).await;
+                let result = match validated {
                     RecoverableValidationResult::Update(update) => {
-                        ValidationTaskResult::Update(update)
+                        ValidationTaskResult::Update(install_validated(&installer, update).await)
                     }
                     RecoverableValidationResult::Transient(error) => {
                         ValidationTaskResult::Transient(error)
@@ -1130,8 +1144,10 @@ async fn validate_and_apply_recoverable_idle_records(
             let Ok(mut conn) = pool.db.lock() else {
                 return Err(());
             };
-            match apply_ready_validation_updates(&mut conn, &apply_config, updates) {
-                Ok(()) => Ok(()),
+            // Under pool.db, as at create and reset.
+            let wanted = pool.ready_rules_wanted();
+            match apply_ready_validation_updates(&mut conn, &apply_config, wanted, updates) {
+                Ok(skipped) => Ok(skipped),
                 Err(error) => {
                     tracing::error!(error = %error, "failed to persist network slot validation updates");
                     Err(())
@@ -1143,10 +1159,45 @@ async fn validate_and_apply_recoverable_idle_records(
 }
 
 pub(super) async fn validate_recoverable_idle_record(
+    pool: &NetworkPool,
     config: &NetworkPoolConfig,
     record: SlotRecord,
 ) -> RecoverableValidationResult {
+    if pool.host_networking_built() {
+        return validate_recoverable_idle_record_with(config, record, |_, _| Ok(())).await;
+    }
     validate_recoverable_idle_record_with(config, record, validate_slot_ready).await
+}
+
+/// Installs the accepted ruleset in a slot validated healthy, before it is
+/// written Ready.
+async fn install_validated(
+    pool: &std::sync::Arc<NetworkPool>,
+    mut update: ReadyValidationUpdate,
+) -> ReadyValidationUpdate {
+    // With nothing wanted, as with sync off, the write's check catches a
+    // ruleset accepted meanwhile; at shutdown, it skips the write if one is.
+    if pool.ready_rules_wanted().is_none() || pool.shutdown_token.is_cancelled() {
+        return update;
+    }
+    if let ReadyValidationUpdate::Healthy {
+        slot_id,
+        generation,
+        installed,
+        ..
+    } = &mut update
+    {
+        let (installer, slot_id, generation) = (pool.clone(), *slot_id, *generation);
+        // A missing slot can be taken for a lease meanwhile: held, the write
+        // is skipped; taken already, the install leaves it alone.
+        let install = move || {
+            let _guard = SlotGuard::try_acquire(&installer, slot_id)?;
+            installer.install_ready_rules(slot_id, Some(generation))
+        };
+        let job = pool.task_tracker.spawn_blocking(install).await;
+        *installed = tried(pool, slot_id, job);
+    }
+    update
 }
 
 pub(super) async fn validate_recoverable_idle_record_with<Validate>(
@@ -1199,6 +1250,7 @@ where
             slot_id,
             generation: record.info.generation,
             previous_state: record.state,
+            installed: None,
         }),
         Err(error) => {
             if error.is_transient() {
@@ -1225,6 +1277,8 @@ pub(super) enum ReadyValidationUpdate {
         slot_id: u32,
         generation: u64,
         previous_state: SlotState,
+        /// The fleet ruleset generation tried, if any.
+        installed: Option<u64>,
     },
     Degraded {
         slot_id: u32,
@@ -1234,19 +1288,28 @@ pub(super) enum ReadyValidationUpdate {
     },
 }
 
+/// Writes `updates`, except a healthy slot whose installed ruleset isn't the
+/// `wanted` one, which the next maintenance cycle revalidates; whether it
+/// skipped any.
 pub(super) fn apply_ready_validation_updates(
     conn: &mut Connection,
     config: &NetworkPoolConfig,
+    wanted: Option<u64>,
     updates: &[ReadyValidationUpdate],
-) -> pplx_space_node_mgr_store::Result<()> {
+) -> pplx_space_node_mgr_store::Result<bool> {
     let tx = Transaction::deferred(conn)?;
     let now = now_secs();
+    let mut skipped = false;
     for update in updates {
         match update {
+            ReadyValidationUpdate::Healthy { installed, .. } if *installed != wanted => {
+                skipped = true;
+            }
             ReadyValidationUpdate::Healthy {
                 slot_id,
                 generation,
                 previous_state,
+                ..
             } => {
                 slots::worker::mark_validated_ready(
                     &tx,
@@ -1274,7 +1337,8 @@ pub(super) fn apply_ready_validation_updates(
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(skipped)
 }
 
 pub(super) fn schedule_topup_retry(pool: std::sync::Arc<NetworkPool>) {

@@ -27,6 +27,7 @@ use crate::slot_pool::{
 mod delivery;
 mod linux;
 mod observe;
+mod ready;
 mod start;
 
 const SLOT: u32 = 1;
@@ -59,7 +60,7 @@ async fn bind(fault: Option<Fault>, accepted: Option<u64>, wait: Duration) -> Bo
 }
 
 /// A healthy slot in each of `states`, each with its own namespace, and
-/// `accepted`'s startup pass settled.
+/// `accepted`'s startup pass settled. A missing slot is left as a new pool's.
 async fn bind_slots(
     slots: BoundSlots,
     fault: Option<Fault>,
@@ -88,7 +89,9 @@ async fn bind_slots(
     let mut namespaces = Vec::new();
     for ((slot, state), kind) in (0..).zip(states).zip(kinds) {
         namespaces.push(host.name(slot, kind));
-        set_slot(&service.pool, slot, *state, 1);
+        if *state != SlotState::Missing {
+            set_slot(&service.pool, slot, *state, 1);
+        }
     }
     let service = rebind(service, slots, &path, &host, wait);
     if accepted.is_some() {
