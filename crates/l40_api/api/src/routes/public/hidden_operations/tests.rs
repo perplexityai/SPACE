@@ -1,16 +1,20 @@
 use super::*;
+use crate::routes::hidden_operations::{EnabledOrgs, HiddenOperationsGate};
 use axum::{
     Router,
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
 };
-use pplx_space_common_core::sql;
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
-use pplx_space_feature_flags::{AttributeValue, FeatureFlagProvider, ProviderState, Unresolved};
+use pplx_space_feature_flags::{
+    AttributeValue, Attributes, FeatureFlagClient, FeatureFlagProvider, ProviderState,
+    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, Unresolved,
+};
 use pplx_space_public_api::{PublicSandboxId, routes::NATIVE_V1_OPERATIONS};
+use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::env::VarError;
+use std::collections::{BTreeMap, BTreeSet};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -29,128 +33,6 @@ const ROOTS: [&str; 3] = [
     crate::routes::PUBLIC_API_SHARED_ROOT,
     "/elsewhere/v1",
 ];
-
-fn listing(orgs: EnabledOrgs) -> HiddenOperationsGate {
-    HiddenOperationsGate {
-        orgs,
-        ..HiddenOperationsGate::default()
-    }
-}
-
-#[test]
-fn the_env_override_names_every_org_or_a_list_of_them() {
-    let org = OrgId::from_uuid(SEED_ORG_ID);
-    let other = OrgId::from_uuid(Uuid::from_u128(2));
-    for (raw, expected) in [
-        (None, Ok(EnabledOrgs::None)),
-        (Some(""), Ok(EnabledOrgs::None)),
-        (Some(" "), Ok(EnabledOrgs::None)),
-        (Some("*"), Ok(EnabledOrgs::All)),
-        (
-            Some(&format!("{org}, {other}")),
-            Ok(EnabledOrgs::Listed(BTreeSet::from([org, other]))),
-        ),
-        (
-            Some(&format!("{org},*")),
-            Err("SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS: `*` must stand alone, not in a list of org ids".to_owned()),
-        ),
-        (
-            Some(&format!("{org},")),
-            Err(r#"SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS must be `*` or comma-separated org ids; "" is not an org id"#.to_owned()),
-        ),
-        (
-            Some("not-an-org"),
-            Err(r#"SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS must be `*` or comma-separated org ids; "not-an-org" is not an org id"#.to_owned()),
-        ),
-    ] {
-        let orgs = raw.map_or(Err(VarError::NotPresent), |raw| Ok(raw.to_owned()));
-        let parsed = HiddenOperationsGate::from_vars(orgs, Err(VarError::NotPresent))
-            .map(|gate| gate.orgs)
-            .map_err(|error| error.to_string());
-        assert_eq!(parsed, expected, "{raw:?}");
-    }
-}
-
-#[test]
-fn the_flag_master_is_on_unless_set_off_and_refuses_anything_else() {
-    for (raw, expected) in [
-        (None, Some(true)),
-        (Some(""), Some(true)),
-        (Some("true"), Some(true)),
-        (Some("1"), Some(true)),
-        (Some("on"), Some(true)),
-        (Some("enabled"), Some(true)),
-        (Some("FALSE"), Some(false)),
-        (Some(" 0 "), Some(false)),
-        (Some("off"), Some(false)),
-        (Some("Off"), Some(false)),
-        (Some("no"), Some(false)),
-        (Some("disabled"), Some(false)),
-        (Some("off-ish"), None),
-    ] {
-        let master = raw.map_or(Err(VarError::NotPresent), |raw| Ok(raw.to_owned()));
-        let parsed = HiddenOperationsGate::from_vars(Err(VarError::NotPresent), master)
-            .ok()
-            .map(|gate| gate.flag_enabled);
-        assert_eq!(parsed, expected, "{raw:?}");
-    }
-}
-
-#[test]
-fn a_value_that_is_not_unicode_fails_startup_rather_than_reading_as_unset() {
-    use std::os::unix::ffi::OsStringExt;
-    let not_unicode = || {
-        Err(VarError::NotUnicode(std::ffi::OsString::from_vec(vec![
-            0xff,
-        ])))
-    };
-    for (orgs, master, name) in [
-        (
-            not_unicode(),
-            Err(VarError::NotPresent),
-            HIDDEN_OPERATIONS_ORGS_ENV,
-        ),
-        (
-            Err(VarError::NotPresent),
-            not_unicode(),
-            HIDDEN_OPERATIONS_FLAG_ENV,
-        ),
-    ] {
-        assert!(
-            matches!(
-                HiddenOperationsGate::from_vars(orgs, master),
-                Err(HiddenOperationsConfigError::NotUnicode(failed)) if failed == name
-            ),
-            "{name}"
-        );
-    }
-}
-
-/// With its env master off the flag opens nothing, even for an org it
-/// targets; the env list still opens the orgs it names.
-#[test]
-fn the_flag_master_closes_every_org_the_flag_opened_and_none_the_list_did() {
-    let listed = OrgId::from_uuid(SEED_ORG_ID);
-    let flagged = OrgId::from_uuid(Uuid::from_u128(2));
-    let flags = FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]);
-    let gate = |flag_enabled| HiddenOperationsGate {
-        orgs: EnabledOrgs::Listed(BTreeSet::from([listed])),
-        flag_enabled,
-    };
-    for (flag_enabled, case, org, expected) in [
-        (true, "flagged org", flagged, true),
-        (false, "flagged org", flagged, false),
-        (true, "listed org", listed, true),
-        (false, "listed org", listed, true),
-    ] {
-        assert_eq!(
-            gate(flag_enabled).allows(&flags, org, native::LIST_SNAPSHOTS),
-            expected,
-            "master {flag_enabled}, {case}"
-        );
-        assert!(gate(flag_enabled).allows(&flags, org, native::LIST_PROCESSES));
-    }
-}
 
 /// Each hidden operation is enforced by exactly one of the two checks: it owns
 /// its mount and gets the route gate, or it is a sandbox action, which
@@ -342,12 +224,14 @@ impl Fixture {
             now.to_string().parse()?,
         );
         let federated_sandbox = Self::seed(&state, &grant).await?;
-        let federated_org =
-            sqlx::query_scalar::<_, Uuid>(sql!("SELECT org_id FROM sandboxes WHERE id = $1"))
-                .bind(federated_sandbox.parse::<PublicSandboxId>()?.as_uuid())
-                .fetch_one(&db.pool)
-                .await?;
-        let federated_org = OrgId::from_uuid(federated_org);
+        let federated_org = pplx_space_sandbox_store::debug_reads::record(
+            &db.pool,
+            federated_sandbox.parse::<PublicSandboxId>()?.into(),
+        )
+        .await?
+        .ok_or("the federated sandbox is recorded")?
+        .org_id
+        .ok_or("the federated sandbox has an org")?;
         assert_ne!(federated_org, OrgId::from_uuid(SEED_ORG_ID));
         state.native_hidden_operations = gate(federated_org);
         state.feature_flags = flags(federated_org);
@@ -374,19 +258,67 @@ impl Fixture {
         let sandbox_id: PublicSandboxId = created["sandbox_id"].as_str().unwrap().parse()?;
         let operation_id: pplx_space_public_api::OperationId =
             created["operation_id"].as_str().unwrap().parse()?;
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_override_json,
-                 network_policy_generation)
-             SELECT $1, actor_user_id, org_id, 'started', $3, 1
-             FROM public_operations WHERE operation_id = $2"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(operation_id.as_uuid())
-        .bind(sqlx::types::Json(
-            pplx_space_net_common::NetworkPolicyV1::default(),
-        ))
-        .execute(&state.pool)
+        // The create's insert, then its finalize on a Direct node.
+        let operation =
+            pplx_space_public_operation_store::operations::fetch_admin(&state.pool, operation_id)
+                .await?
+                .ok_or("the create is recorded")?
+                .operation;
+        let id = pplx_space_sandbox_model::SandboxId::from(sandbox_id);
+        pplx_space_sandbox_store::insert_unplaced(
+            &state.pool,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id,
+                name: None,
+                user_id: operation.actor_user_id.ok_or("the create has an actor")?,
+                org_id: operation.org_id,
+                managed_by: "space",
+                template: "seed",
+                content_hash: "hash-seed",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+                network_policy_override_json: Some(&serde_json::to_value(
+                    pplx_space_net_common::NetworkPolicyV1::default(),
+                )?),
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
         .await?;
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &state.pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        if !pplx_space_sandbox_store::create::finalize_created(
+            &state.pool,
+            id,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize was refused".into());
+        }
         Ok(sandbox_id.to_string())
     }
 }
@@ -449,26 +381,26 @@ type Enabled = fn(Caller, NativeOperation) -> bool;
 )]
 #[case::an_unrelated_org_listed(
     "an unrelated org listed",
-    Box::new(|_| listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(Uuid::from_u128(2))])))),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(Uuid::from_u128(2))])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |_, _| false
 )]
 // The key's own org owns only the key's local data, not its end users'.
 #[case::the_integration_keys_org_listed(
     "the integration key's org listed",
-    Box::new(|_| listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(SEED_ORG_ID)])))),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([OrgId::from_uuid(SEED_ORG_ID)])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |caller, _| caller == Caller::Local
 )]
 #[case::the_federated_owners_org_listed(
     "the federated owner's org listed",
-    Box::new(|federated: OrgId| listing(EnabledOrgs::Listed(BTreeSet::from([federated])))),
+    Box::new(|federated: OrgId| HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([federated])))),
     Box::new(|_| FeatureFlagClient::disabled()),
     |caller, _| caller == Caller::Federated
 )]
 #[case::every_org(
     "every org",
-    Box::new(|_| listing(EnabledOrgs::All)),
+    Box::new(|_| HiddenOperationsGate::listing(EnabledOrgs::All)),
     Box::new(|_| FeatureFlagClient::disabled()),
     |_, _| true
 )]
@@ -584,17 +516,42 @@ async fn hidden_operations_answer_as_nonexistent_unless_the_effective_org_is_ena
 async fn only_the_full_contract_requires_authentication() -> TestDbResult<()> {
     const ACTORLESS_KEY: &str = "hidden-operations-docs-actorless-key";
     let db = pg_test_db().await?;
-    // The second seeded org has no users, so its key resolves no actor.
+    // The second seeded org has no users, so its key resolves no actor. Each
+    // key's creator is gone, as `api_keys.created_by` is `ON DELETE SET NULL`.
     for (key, org) in [(KEY, SEED_ORG_ID), (ACTORLESS_KEY, Uuid::from_u128(2))] {
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'hidden-operations-docs-test', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(org)
-        .bind(crate::auth::hash_token(key))
-        .execute(&db.pool)
+        use pplx_space_accounts_store::{
+            ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users,
+        };
+        let org = OrgId::from_uuid(org);
+        let creator = pplx_space_accounts::UserId::new();
+        users::create_user(
+            &db.pool,
+            NewUser {
+                id: creator,
+                email: format!("docs-key-creator-{creator}@space.invalid"),
+                password_hash: "unused".to_string(),
+                display_name: "Key Creator".to_string(),
+                org_id: org,
+                role: UserRole::Member,
+            },
+        )
         .await?;
+        api_keys::create_api_key(
+            &db.pool,
+            CreateApiKey {
+                id: pplx_space_accounts::ApiKeyId::from_uuid(Uuid::now_v7()),
+                org_id: org,
+                name: "hidden-operations-docs-test",
+                key_hash: &crate::auth::hash_token(key),
+                created_by: creator,
+                allowed_surfaces: &[ApiSurface::Native],
+            },
+        )
+        .await?;
+        users::delete_user(&db.pool, creator)
+            .await?
+            .then_some(())
+            .ok_or("the key's creator is deleted")?;
     }
     let app = crate::routes::router(AppState::from_pool(db.pool.clone()).await?);
     let operations = |document: &Value| {

@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use pplx_space_accounts::SandboxOwner;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, ExecutionGeneration, LocalArtifactId, SandboxId,
-    SandboxRuntimeLabel, TemplateName,
-};
 use pplx_space_content_digest::ContentHash;
 use pplx_space_execution_spec::{ExecutionMetadata, RuntimeKind};
 use pplx_space_guest_process::DEFAULT_GUEST_USER;
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxRuntimeLabel};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+use pplx_space_template_model::TemplateName;
 
 use crate::retained_source::{
     RetainedSource, RetainedSourceCheck, RetainedSourceVerdicts, RootfsArtifact,
@@ -90,10 +89,28 @@ pub(super) fn prepare_encrypted_capture_record(
     Ok(())
 }
 
+/// Commit the record after the capture RPC answered `Ok`, when the producer
+/// predates capture receipts: a node-manager that claims an attempt leaves
+/// `CLAIMED` beside the intent and commits its own receipt before answering,
+/// while an older one leaves only the intent. Its `Ok` means the capture
+/// finished and the runtime stopped, the evidence sandbox-manager committed
+/// on before receipts, so a later failed seal stays recoverable during a
+/// rollout that upgrades sandbox-manager first. Returns whether it committed.
+pub(super) fn commit_capture_for_receiptless_producer(staging_dir: &Path) -> std::io::Result<bool> {
+    use pplx_space_node_mgr_client::capture_receipt::CLAIMED;
+    for owned in [CLAIMED, ENCRYPTED_CAPTURE_RECORD] {
+        match std::fs::symlink_metadata(staging_dir.join(owned)) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    commit_encrypted_capture_record(staging_dir).map(|()| true)
+}
+
 /// Mark the capture finished: a same-directory rename of the already
 /// durable record, then a directory sync. It writes no data, so it can fail
 /// only if the staging filesystem itself is failing.
-#[cfg(test)]
 pub(super) fn commit_encrypted_capture_record(staging_dir: &Path) -> std::io::Result<()> {
     std::fs::rename(
         staging_dir.join(ENCRYPTED_CAPTURE_INTENT),
@@ -665,7 +682,7 @@ pub(super) fn validate_suspend_snapshot_artifact_files(
     // mismatch on the stream is rechecked against the retained image below.
     let mut cached_stream: Option<(RetainedSource, u64)> = None;
     for artifact in artifacts {
-        if artifact.kind == pplx_space_common_core::types::SnapshotArtifact::RootfsBtrfsSend {
+        if artifact.kind == pplx_space_artifact_model::SnapshotArtifact::RootfsBtrfsSend {
             match RootfsArtifact::resolve_meta(metadata, snapshot_dir).map_err(|error| {
                 SuspendSnapshotValidationError::StatArtifact {
                     path: error.path,
@@ -710,7 +727,7 @@ pub(super) fn validate_suspend_snapshot_artifact_files(
         if !file.file_type().is_file() {
             return Err(SuspendSnapshotValidationError::ArtifactNotRegular { path });
         }
-        if artifact.kind == pplx_space_common_core::types::SnapshotArtifact::RootfsBtrfsSend
+        if artifact.kind == pplx_space_artifact_model::SnapshotArtifact::RootfsBtrfsSend
             && let Some((_, stream_len)) = cached_stream.as_mut()
         {
             *stream_len = file.len();

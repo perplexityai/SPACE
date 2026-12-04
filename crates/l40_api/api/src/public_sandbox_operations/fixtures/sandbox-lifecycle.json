@@ -1,0 +1,68 @@
+[
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "start"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "stop"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "pause"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "resume"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "suspend"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "restore"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "wake"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "wake",
+    "wake_activity": "command"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "wake",
+    "wake_activity": "access"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "kill"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "checkpoint"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "enable_snapshots"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "disable_snapshots"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "rollback",
+    "rollback": {
+      "snapshot_name": "before-upgrade",
+      "auto_restart": true
+    }
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "action": "delete"
+  }
+]

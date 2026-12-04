@@ -50,7 +50,7 @@ impl<'a> ImportTarget<'a> {
                 })
         };
         let partition =
-            pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
+            pplx_space_execution_catalog::catalog::template_cache_partition(environment);
         let requested = super::lookup::requested_cache_partition(
             header
                 .template
@@ -676,7 +676,7 @@ impl TemplateManagerService {
         let arch = template_arch(&metadata, &manifest);
 
         // Insert build into DB
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let n = template_id.to_string();
         let h = content_hash.to_string();
         tokio::task::spawn_blocking(move || {
@@ -818,7 +818,7 @@ impl TemplateManagerService {
         let _ = std::fs::write(format!("{snap_dir}/snapshot_hash"), &snap_hash);
         normalize_template_cache_tree(Path::new(snap_dir))?;
 
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let n = template_id.to_string();
         let h = content_hash.to_string();
         tokio::task::spawn_blocking(move || {
@@ -920,7 +920,7 @@ impl TemplateManagerService {
 
 /// Validate that a template name is safe (no path traversal).
 pub(super) fn validate_template_name(name: &str) -> Result<(), tonic::Status> {
-    name.parse::<pplx_space_common_core::types::TemplateName>()
+    name.parse::<pplx_space_template_model::TemplateName>()
         .map(|_| ())
         .map_err(|err| tonic::Status::invalid_argument(format!("invalid template name: {err}")))
 }
@@ -944,7 +944,7 @@ pub(super) fn normalize_arch(arch: &str) -> &str {
     }
 }
 
-pub(super) fn template_arch(
+pub(crate) fn template_arch(
     metadata: &pplx_space_template_manifest::TemplateMetadata,
     manifest: &pplx_space_template_manifest::TemplateManifest,
 ) -> String {

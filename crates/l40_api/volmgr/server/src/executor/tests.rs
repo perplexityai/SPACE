@@ -1921,25 +1921,75 @@ async fn legacy_pull_overwrite_invalidates_stale_verified_provenance() {
 async fn same_destination_pull_lock_serializes_legacy_and_verified_paths() {
     let dir = tempfile::tempdir().unwrap();
     let local_path = dir.path().join("snapshot.luks");
+    let payload = verified_payload(&local_path);
     let store = Arc::new(MockObjectStore::new([], b""));
     let executor = test_executor(store);
 
-    let first = executor.lock_pull_destination(&local_path).await;
+    let first_gate = executor.destination_pull_locks.gate(&local_path);
+    let first = first_gate.lock().await;
     let blocked = tokio::time::timeout(
         Duration::from_millis(10),
-        executor.lock_pull_destination(&local_path),
+        executor.execute_pull(
+            &test_job("pull"),
+            &payload,
+            &test_creds(),
+            test_target(),
+            None,
+            PullExistingPolicy::LegacySkipPresent,
+        ),
     )
     .await;
     assert!(blocked.is_err(), "second pull to same path must wait");
+    let blocked_cleanup = tokio::time::timeout(
+        Duration::from_millis(10),
+        executor.cleanup_cancelled_pull_path(&local_path),
+    )
+    .await;
+    assert!(
+        blocked_cleanup.is_err(),
+        "cancelled-pull cleanup of the same path must wait"
+    );
 
     drop(first);
+    drop(first_gate);
     let second = tokio::time::timeout(
         Duration::from_secs(1),
-        executor.lock_pull_destination(&local_path),
+        executor.cleanup_cancelled_pull_path(&local_path),
     )
     .await
-    .expect("second pull should acquire after first guard drops");
-    drop(second);
+    .expect("cancelled-pull cleanup should acquire after first guard drops");
+    second.unwrap();
+    assert!(executor.destination_pull_locks.is_empty());
+}
+
+#[tokio::test]
+async fn dropped_pull_waiter_leaves_no_destination_lock_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("snapshot.luks");
+    let payload = verified_payload(&local_path);
+    let store = Arc::new(MockObjectStore::new([], b""));
+    let executor = test_executor(store);
+    let job = test_job("pull");
+    let creds = test_creds();
+
+    let holder_gate = executor.destination_pull_locks.gate(&local_path);
+    let holder = holder_gate.lock().await;
+    let mut waiter = Box::pin(executor.execute_pull(
+        &job,
+        &payload,
+        &creds,
+        test_target(),
+        None,
+        PullExistingPolicy::LegacySkipPresent,
+    ));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+
+    // The holder leaves first, so only the waiter's own drop can retire it.
+    drop(holder);
+    drop(holder_gate);
+    assert_eq!(executor.destination_pull_locks.len(), 1);
+
+    drop(waiter);
     assert!(executor.destination_pull_locks.is_empty());
 }
 
@@ -2042,47 +2092,6 @@ fn codec_priority_executor(
         },
         Arc::new(MockObjectStore::default()),
     )
-}
-
-#[test]
-fn codec_concurrency_resolves_explicit_and_auto() {
-    assert_eq!(resolved_codec_concurrency(7), 7);
-    assert!(
-        resolved_codec_concurrency(0) >= 1,
-        "auto sizing must grant at least one permit"
-    );
-}
-
-#[test]
-fn cpu_request_cores_parse_rejects_junk_and_zero() {
-    assert_eq!(parse_cpu_request_cores("6"), Some(6));
-    assert_eq!(parse_cpu_request_cores(" 1 "), Some(1));
-    // Zero or malformed values must fall through to the next sizing source
-    // rather than granting zero codec permits.
-    assert_eq!(parse_cpu_request_cores("0"), None);
-    assert_eq!(parse_cpu_request_cores(""), None);
-    assert_eq!(parse_cpu_request_cores("100m"), None);
-    assert_eq!(parse_cpu_request_cores("-1"), None);
-}
-
-#[test]
-fn cores_from_cfs_quota_rounds_and_floors() {
-    assert_eq!(cores_from_cfs_quota(600_000, 100_000), Some(6));
-    assert_eq!(
-        cores_from_cfs_quota(50_000, 100_000),
-        Some(1),
-        "0.5 core floors to 1"
-    );
-    assert_eq!(
-        cores_from_cfs_quota(250_000, 100_000),
-        Some(3),
-        "2.5 rounds to 3"
-    );
-    assert_eq!(
-        cores_from_cfs_quota(100_000, 0),
-        None,
-        "zero period is unusable"
-    );
 }
 
 #[tokio::test]
@@ -2736,7 +2745,18 @@ fn first_pressure_activation_preserves_writeback_window_granularity() {
             Arc::clone(&timing),
         );
     }
-    wait_until(|| operations.start_count() > 0);
+    // The worker starts each window on a separate command, so wait for the
+    // whole span rather than the first start.
+    wait_until(|| {
+        operations
+            .starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, length)| length)
+            .sum::<u64>()
+            >= 64 * MIB
+    });
 
     // assert
     assert_eq!(
@@ -4520,77 +4540,6 @@ pub(super) fn zstd_compress(plaintext: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn maybe_zstd_writer_decompresses_when_magic_matches_and_requested() {
-    // Common case for an encrypted-and-compressed BYOK pull: the
-    // decrypt stage emits zstd-magic bytes followed by the rest
-    // of the compressed frame; the writer pipes everything
-    // through the decoder and the destination ends up holding
-    // the original plaintext.
-    let plaintext: Vec<u8> = (0u32..200_000).map(|i| (i % 251) as u8).collect();
-    let compressed = zstd_compress(&plaintext);
-    let mut buf: Vec<u8> = Vec::new();
-    let mut writer = MaybeZstdDecodingWriter::new(&mut buf, /* decompress_if_zstd */ true);
-    // Write in two odd-sized chunks straddling the magic boundary
-    // so the peek-then-decide branch exercises both "fewer than 4
-    // bytes pending" and "decision made mid-write".
-    let (first, second) = compressed.split_at(2);
-    writer.write_all(first).unwrap();
-    writer.write_all(second).unwrap();
-    let decompressed = writer.finish().unwrap();
-    assert!(
-        decompressed,
-        "magic matched + opt-in → must have decompressed"
-    );
-    assert_eq!(buf, plaintext);
-}
-
-#[test]
-fn maybe_zstd_writer_preserves_raw_bytes_when_opt_out() {
-    // Template-manager pulls set `raw = true` so its own
-    // SHA-validating decoder sees the same wire bytes vol-mgr
-    // fetched. The chained writer with `decompress_if_zstd =
-    // false` must therefore NOT decompress even when the bytes
-    // start with zstd magic.
-    let plaintext = b"any bytes here";
-    let compressed = zstd_compress(plaintext);
-    let mut buf: Vec<u8> = Vec::new();
-    let mut writer = MaybeZstdDecodingWriter::new(&mut buf, /* decompress_if_zstd */ false);
-    writer.write_all(&compressed).unwrap();
-    let decompressed = writer.finish().unwrap();
-    assert!(!decompressed, "raw mode must keep bytes compressed");
-    assert_eq!(buf, compressed);
-}
-
-#[test]
-fn maybe_zstd_writer_passes_non_magic_bytes_through() {
-    // Plaintext that doesn't start with the zstd magic — even
-    // when the caller asks for decompression — must land
-    // unchanged. Guards against a misfire where the writer
-    // would route arbitrary plaintext through the zstd decoder.
-    let plaintext = b"hello, plaintext stream";
-    let mut buf: Vec<u8> = Vec::new();
-    let mut writer = MaybeZstdDecodingWriter::new(&mut buf, true);
-    writer.write_all(plaintext).unwrap();
-    let decompressed = writer.finish().unwrap();
-    assert!(!decompressed, "non-magic input must not be decompressed");
-    assert_eq!(buf, plaintext);
-}
-
-#[test]
-fn maybe_zstd_writer_handles_sub_magic_input() {
-    // An adversarial edge case: plaintext shorter than the
-    // 4-byte magic. The writer must still flush whatever it
-    // saw on `finish()` rather than swallow the bytes.
-    let plaintext = b"hi";
-    let mut buf: Vec<u8> = Vec::new();
-    let mut writer = MaybeZstdDecodingWriter::new(&mut buf, true);
-    writer.write_all(plaintext).unwrap();
-    let decompressed = writer.finish().unwrap();
-    assert!(!decompressed);
-    assert_eq!(buf, plaintext);
-}
-
-#[test]
 fn encrypt_then_decrypt_via_maybe_zstd_writer_round_trips() {
     // End-to-end of the chained pull path against the chained push
     // path: compress (via zstd::stream::read::Encoder) + AEAD
@@ -4639,7 +4588,7 @@ fn encrypt_then_decrypt_via_maybe_zstd_writer_round_trips() {
 #[cfg(unix)]
 #[tokio::test]
 async fn encrypted_compressed_memory_restore_is_sparse() {
-    use crate::crypto::{encrypt_stream_blocking, encrypted_sibling};
+    use crate::crypto::{CHUNK_SIZE, encrypt_stream_blocking, encrypted_sibling};
 
     const MEMORY_BYTES: usize = 8 * 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
@@ -4778,9 +4727,17 @@ async fn encrypted_compressed_memory_restore_is_sparse() {
     );
 
     std::fs::remove_file(&plaintext_path).unwrap();
+    // Uncompressed ciphertext runs AES-GCM over every plaintext byte, which is
+    // slow in an unoptimized test build, so this case uses two full AEAD
+    // chunks and a partial last one instead of all of `expected`. The markers
+    // make a later chunk and the partial chunk distinguishable from zeros.
+    const UNCOMPRESSED_BYTES: usize = 2 * CHUNK_SIZE + 4096;
+    let mut uncompressed = expected[..UNCOMPRESSED_BYTES].to_vec();
+    uncompressed[CHUNK_SIZE + 17..CHUNK_SIZE + 21].copy_from_slice(b"live");
+    uncompressed[UNCOMPRESSED_BYTES - 4..].copy_from_slice(b"tail");
     let mut ciphertext = Vec::new();
     encrypt_stream_blocking(
-        &mut std::io::Cursor::new(&expected),
+        &mut std::io::Cursor::new(&uncompressed),
         &mut ciphertext,
         &key,
         &entry_aad,
@@ -4804,7 +4761,7 @@ async fn encrypted_compressed_memory_restore_is_sparse() {
     .expect_complete();
     assert!(!was_decompressed);
     assert_eq!(report, DecompressionReport::default());
-    assert_eq!(std::fs::read(&plaintext_path).unwrap(), expected);
+    assert_eq!(std::fs::read(&plaintext_path).unwrap(), uncompressed);
     let logical_bytes = std::fs::metadata(&plaintext_path).unwrap().len();
     let physical_bytes = allocated_bytes(&plaintext_path);
     assert!(

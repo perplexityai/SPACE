@@ -255,7 +255,6 @@ impl SandboxManagerService {
         }
         let response_sandbox = refreshed_sandbox.as_ref().unwrap_or(&sandbox);
 
-        #[allow(deprecated)]
         Ok(Response::new(SetNetworkPolicyResponse {
             effective_policy: Some(network_policy_to_proto(&effective_policy.policy)),
             inherited: effective_policy.inherited,
@@ -274,8 +273,6 @@ impl SandboxManagerService {
                 crate::db::NetworkPolicyOverrideUpdate::Conflict => ApplyDecisionKind::Conflict,
             }),
             authority: effective_policy.authority.as_proto_i32(),
-            // Only a confirmed live-gateway sync refreshes the sandbox row.
-            applied_synchronously: refreshed_sandbox.is_some(),
         }))
     }
 

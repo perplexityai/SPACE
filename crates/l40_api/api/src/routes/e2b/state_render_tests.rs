@@ -16,9 +16,10 @@ use std::sync::Arc;
 use axum::response::IntoResponse;
 use futures_util::StreamExt as _;
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db_with_max_connections};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::SandboxConditionType;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{StoredSandboxLifecycle, test_support::NON_CANONICAL_ROWS};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -33,6 +34,8 @@ use crate::{
     routes::public::sandboxes::read_public_sandbox,
 };
 use pplx_space_ecw_credential::EcwCredentialKeyring;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
 
 /// A padded terminal value, which the CHECK-less `sandboxes.lifecycle` column
 /// can hold alongside `NON_CANONICAL_ROWS`.
@@ -61,17 +64,12 @@ const NODE_STATUSES: &[&str] = &[
     "failed",
 ];
 
-/// Statuses no node publishes today: padded or mixed case, unknown, empty and
-/// whitespace-only.
-const ODD_STATUSES: &[&str] = &[
-    " Paused ",
-    "SUSPENDED",
-    "Stopped",
-    "FAILED",
-    "lost",
-    "",
-    "   ",
-];
+/// Statuses no node publishes today that the publication still stores as
+/// sent: upper or mixed case, which readers fold, and text that names no
+/// lifecycle, which the publication keeps as unrecognized. A padded or blank
+/// status never reaches the table: the publication trims it and stores a
+/// blank one as NULL.
+const ODD_STATUSES: &[&str] = &["SUSPENDED", "Stopped", "FAILED", "lost"];
 
 /// Statuses a node other than the row's route node still reports, such as
 /// the node a sandbox left or was lost on.
@@ -129,37 +127,30 @@ fn optional(value: Option<&str>) -> String {
 }
 
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')",
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
     )
-    .bind(node_id)
-    .execute(pool)
     .await?;
     Ok(())
 }
 
 async fn insert_row(
-    pool: &PgPool,
+    pool: &Db,
     sandbox_id: SandboxId,
     [node_id, other_node_id]: [NodeId; 2],
     stored: &str,
     observed: Observed,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, template_id, content_hash, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'space', $4, 'on_node', $5, 'seed', 'hash-seed', 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(stored)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::matrix::direct_row_on_node(pool, sandbox_id, node_id, stored)
+        .await?;
     let (observed_node_id, status) = match observed {
         Observed::Absent => return Ok(()),
         Observed::NullStatus => (node_id, None),
@@ -173,7 +164,7 @@ async fn insert_row(
     .bind(sandbox_id)
     .bind(observed_node_id)
     .bind(status)
-    .execute(pool)
+    .execute(pool.into_sqlx())
     .await?;
     Ok(())
 }
@@ -252,7 +243,7 @@ async fn render_row(
 }
 
 /// The tables [`each_surface_renders_stored_lifecycle_and_observed_status`]
-/// deals its rows into: one per `shard` value it runs. Each holds about 25
+/// deals its rows into: one per `shard` value it runs. Each holds about 23
 /// rows, under a second on a loaded CI runner.
 const SHARDS: usize = 24;
 

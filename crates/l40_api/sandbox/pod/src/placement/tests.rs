@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use uuid::Uuid;
 
 use super::*;
-use pplx_space_common_core::types::{
-    NodeGroupId, NodeGroupPolicy, NodeGroupTemplatePolicy, TemplateCompatSpec, TemplateName,
-    TemplateVisibility,
+use pplx_space_node_model::{
+    NodeGroupId, NodeGroupPolicy, NodeGroupTemplatePolicy, TemplateCompatSpec,
 };
+use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
 const TEST_ORG_ID: OrgId = OrgId::from_uuid(Uuid::from_u128(0x2));
 const OTHER_ORG_ID: OrgId = OrgId::from_uuid(Uuid::from_u128(0x3));
@@ -257,8 +258,8 @@ fn an_org_less_caller_gets_shared_capacity_and_nothing_else() {
     // Note what this does *not* pin. The constructor also matches the dedicated
     // subset through `Some(caller_org)` rather than comparing two `Option`s, so
     // a generic group's `None` owner is not read as "the org-less caller's own".
-    // Collapsing that to `group.org_id() == caller_org` leaves all twelve tests
-    // here green, because `dedicated` is built by `caller_org.filter(..)` and is
+    // Collapsing that to `group.org_id() == caller_org` leaves every test here
+    // green, because `dedicated` is built by `caller_org.filter(..)` and is
     // therefore `None` for an org-less caller whatever the subset holds. The
     // guard is redundant by construction and documented as such at its site;
     // this test asserts the observable, not the belt-and-braces.
@@ -353,4 +354,56 @@ fn admits_shared_capacity_is_false_exactly_when_every_candidate_is_the_callers_o
     )
     .unwrap();
     assert!(!duplicated.admits_shared_capacity());
+}
+
+fn node_with_labels(labels: &[(&str, &str)]) -> Node {
+    Node {
+        metadata: ObjectMeta {
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn node_group_label_and_admits_group_share_the_boundary_label_key() {
+    let placement = NodeGroupPlacement::for_caller(
+        Some(TEST_ORG_ID),
+        &generic_template(),
+        &[shared("workers"), dedicated("acme-dedicated", TEST_ORG_ID)],
+    )
+    .unwrap();
+    let expression = placement.required_match_expression();
+    assert_eq!(
+        expression.key,
+        "node-restriction.kubernetes.io/space-node-group"
+    );
+    assert_eq!(expression.key, crate::SANDBOX_NODE_GROUP_LABEL);
+
+    assert_eq!(node_group_label(&Node::default()), None);
+    assert_eq!(
+        node_group_label(&node_with_labels(&[("kubernetes.io/hostname", "node-1")])),
+        None
+    );
+
+    let shared_node = node_with_labels(&[(crate::SANDBOX_NODE_GROUP_LABEL, "workers")]);
+    assert_eq!(node_group_label(&shared_node), Some("workers"));
+    assert!(node_group_label(&shared_node).is_some_and(|group| placement.admits_group(group)));
+
+    let dedicated_node = node_with_labels(&[(crate::SANDBOX_NODE_GROUP_LABEL, "acme-dedicated")]);
+    assert_eq!(node_group_label(&dedicated_node), Some("acme-dedicated"));
+    assert!(node_group_label(&dedicated_node).is_some_and(|group| placement.admits_group(group)));
+
+    let foreign_node = node_with_labels(&[(
+        "node-restriction.kubernetes.io/space-node-group",
+        "other-dedicated",
+    )]);
+    assert_eq!(node_group_label(&foreign_node), Some("other-dedicated"));
+    assert!(!node_group_label(&foreign_node).is_some_and(|group| placement.admits_group(group)));
 }

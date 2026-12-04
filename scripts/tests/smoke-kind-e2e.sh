@@ -19,7 +19,7 @@
 #   ADMIN_EMAIL / ADMIN_PASSWORD   root@local / SPACE_CONSOLE_PASSWORD (or password)
 #   TEMPLATE             seed:latest
 #   PAYLOAD              hello, sandbox
-#   KIND_CLUSTER         space-local
+#   SPACE_KIND_CLUSTER   cluster name (default: space-local; legacy KIND_CLUSTER accepted)
 #   SKIP_BOOTSTRAP=1     skip the kind-create + tilt-up bring-up entirely
 #                        (use when you've already brought the stack up out of band)
 #   BOOTSTRAP_TIMEOUT    seconds to wait for api-server readiness (default 360)
@@ -27,13 +27,15 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../../infra/space/kind/lib/cluster-name.sh
+source "$REPO_ROOT/infra/space/kind/lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 
 API_URL="${API_URL:-http://localhost:8080}"
 EMAIL="${ADMIN_EMAIL:-root@local}"
 PASSWORD="${ADMIN_PASSWORD:-${SPACE_CONSOLE_PASSWORD:-password}}"
 TEMPLATE="${TEMPLATE:-seed:latest}"
 PAYLOAD="${PAYLOAD:-hello, sandbox}"
-KIND_CLUSTER="${KIND_CLUSTER:-space-local}"
 SKIP_BOOTSTRAP="${SKIP_BOOTSTRAP:-0}"
 # First-run cargo-chef cook on this workspace can take 10–20 minutes; the
 # default has to accommodate that. Subsequent runs are seconds.

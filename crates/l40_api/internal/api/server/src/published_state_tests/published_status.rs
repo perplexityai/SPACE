@@ -11,9 +11,10 @@
 //! whatever the database collation would lower-case it to.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{SandboxId, SandboxQuarantineReasonCode};
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db};
+use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_LOCAL_SUSPEND_KEY,
 };
@@ -25,6 +26,7 @@ use super::support::{
     insert_active_sandbox, insert_k8s_execution, insert_ready_suspend_snapshot,
     published_sandbox_state,
 };
+use super::{finalize_cold_create_started, insert_cold_create_placed, set_activation_attempt};
 use crate::proto::PublishedSandboxState;
 use crate::publish_sandbox_states;
 
@@ -62,28 +64,23 @@ async fn insert_running(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> Test
 
 /// Publish `state` from `node_id` in one transaction and commit it.
 async fn publish(pool: &PgPool, node_id: NodeId, state: PublishedSandboxState) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     Box::pin(publish_sandbox_states(&mut tx, node_id, &[state])).await?;
     tx.commit().await?;
     Ok(())
 }
 
 async fn lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    super::stored_lifecycle(pool, sandbox_id).await
 }
 
 async fn observed_status(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT status FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        pplx_space_sandbox_teardown::observed_states::get_with_node(pool, sandbox_id)
+            .await?
+            .ok_or("no observed state row")?
+            .status,
+    )
 }
 
 /// Whether the node's desired-state facet observation of `sandbox_id`
@@ -94,50 +91,28 @@ async fn facet_has(
     sandbox_id: SandboxId,
     key: &str,
 ) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM node_facet_observed_status
-              WHERE node_id = $1 AND facet = $2 AND element = $3
-                AND observed_payload ? $4
-         )"
-    ))
-    .bind(node_id)
-    .bind(FACET_SANDBOX_DESIRED_STATE)
-    .bind(sandbox_id.to_string())
-    .bind(key)
-    .fetch_one(pool)
-    .await?)
+    Ok(pplx_space_sandbox_teardown::test_support::facet_status(
+        pool,
+        node_id,
+        FACET_SANDBOX_DESIRED_STATE,
+        &sandbox_id.to_string(),
+    )
+    .await?
+    .and_then(|status| status.observed_payload)
+    .is_some_and(|payload| payload.get(key).is_some()))
 }
 
+/// The attempt the sandbox's execution holds. The execution stays active
+/// through these tests, so a missing active execution is an error rather
+/// than `None`.
 async fn activation_attempt(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
-}
-
-async fn set_activation_attempt(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    attempt: Uuid,
-    target_state: &str,
-) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                route_activation_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = $3
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(attempt)
-    .bind(target_state)
-    .execute(pool)
-    .await?;
-    Ok(())
+    Ok(
+        pplx_space_sandbox_store::k8s_executions::active_execution(pool, sandbox_id, 0)
+            .await?
+            .ok_or("no active execution")?
+            .activation_attempt_id
+            .map(|attempt| attempt.as_uuid()),
+    )
 }
 
 fn with_receipt(
@@ -444,19 +419,7 @@ async fn pause_failed_recovery_reads_every_ascii_spelling_of_a_healthy_state() -
     for target in ["started", "paused"] {
         for (status, accepted) in ascii_spellings(target) {
             let sandbox_id = insert_running(pool, node_id, "quarantined").await?;
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_quarantine_state (
-                     sandbox_id, quarantine_id, entered_from_lifecycle, source,
-                     reason_code, next_action, last_observed_node_id
-                 )
-                 VALUES ($1, $2, 'started', 'sbx_manager', 'pause_failed',
-                         'requires_operator_attention', $3)"
-            ))
-            .bind(sandbox_id)
-            .bind(Uuid::now_v7())
-            .bind(node_id)
-            .execute(pool)
-            .await?;
+            super::insert_pause_failed_quarantine(pool, sandbox_id, node_id).await?;
             publish(pool, node_id, published_sandbox_state(sandbox_id, &status)).await?;
             let actual = lifecycle(pool, sandbox_id).await?;
             if actual != if accepted { target } else { "quarantined" } {
@@ -479,13 +442,11 @@ async fn suspended_projection_reads_every_ascii_spelling_of_suspended() -> TestR
 
     let mut mismatches = Vec::new();
     for (status, accepted) in ascii_spellings("suspended") {
-        let sandbox_id = insert_running(pool, node_id, "started").await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
+        // A cold create's `started` row, which records no target node.
+        let sandbox_id = SandboxId::new();
+        insert_cold_create_placed(pool, sandbox_id, node_id).await?;
+        insert_k8s_execution(pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+        finalize_cold_create_started(pool, sandbox_id, node_id, true).await?;
         insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
         publish(pool, node_id, published_sandbox_state(sandbox_id, &status)).await?;
         let actual = lifecycle(pool, sandbox_id).await?;

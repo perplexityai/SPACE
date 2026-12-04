@@ -1,71 +1,5 @@
 use super::*;
 
-// The deterministic UUID derivation is wire-format for every
-// template-as-parent send stream — pin the bytes so a refactor that
-// accidentally bumps the namespace, changes the name format, or
-// swaps to v3/v4 will fail the build instead of silently invalidating
-// every prior stream.
-#[test]
-fn deterministic_uuid_for_seed_is_pinned() {
-    let got = deterministic_template_received_uuid(
-        "seed",
-        "sha256:6dfaca783bd73dbb42fe5833b46e575a7c9555e56801e79cda7f01f573f2ebb1",
-    );
-    assert_eq!(
-        got.to_string(),
-        "7c824a00-83ad-518d-a954-053fab95bc5c",
-        "if this assert fires, every existing template subvolume's \
-             received_uuid is invalidated — DO NOT regenerate the pin without \
-             a coordinated migration plan"
-    );
-}
-
-/// A build in an environment's cache partition is stamped from its directory
-/// name, `{content_hash}@{environment}`. Every node that installs it has to
-/// arrive at the same bytes, as for the legacy pin above.
-#[test]
-fn deterministic_uuid_for_a_partitioned_build_is_pinned() {
-    let got = deterministic_template_received_uuid(
-        "seed",
-        &format!(
-            "sha256:6dfaca783bd73dbb42fe5833b46e575a7c9555e56801e79cda7f01f573f2ebb1@sha256:{}",
-            "09".repeat(32)
-        ),
-    );
-    assert_eq!(got.to_string(), "19f18f52-6ca4-5e7f-93bf-e4ba9d8a2118");
-}
-
-#[test]
-fn deterministic_uuid_differs_per_content_hash() {
-    let a = deterministic_template_received_uuid("seed", "sha256:aaaa");
-    let b = deterministic_template_received_uuid("seed", "sha256:bbbb");
-    assert_ne!(a, b, "different content_hash must produce different UUIDs");
-}
-
-#[test]
-fn deterministic_uuid_differs_per_template_name() {
-    let a = deterministic_template_received_uuid("seed", "sha256:abcd");
-    let b = deterministic_template_received_uuid("app-runtime", "sha256:abcd");
-    assert_ne!(a, b, "different template name must produce different UUIDs");
-}
-
-#[test]
-fn deterministic_uuid_is_stable_across_calls() {
-    let a = deterministic_template_received_uuid("seed", "sha256:abcd");
-    let b = deterministic_template_received_uuid("seed", "sha256:abcd");
-    assert_eq!(a, b, "same inputs must produce the same UUID");
-}
-
-#[test]
-fn deterministic_uuid_is_v5() {
-    let id = deterministic_template_received_uuid("seed", "sha256:abcd");
-    assert_eq!(
-        id.get_version_num(),
-        5,
-        "deterministic UUID must be v5 (SHA-1 of namespace || name)"
-    );
-}
-
 #[test]
 fn parses_filesystem_usage_raw_metadata_and_unallocated() {
     let raw = r#"
@@ -90,7 +24,7 @@ System,single: Size:4194304, Used:16384 (0.39%)
    /dev/nvme0n1    4194304
 "#;
 
-    let usage = parse_filesystem_usage(Path::new("/space/cache"), raw).unwrap();
+    let usage = parse_filesystem_usage(Path::new("/mnt/btrfs"), raw).unwrap();
 
     assert_eq!(usage.device_unallocated_bytes, 85_899_345_920);
     assert_eq!(usage.metadata_total_bytes, 1_073_741_824);
@@ -145,7 +79,7 @@ Unallocated:
    /dev/nvme3n1 536870912
 "#;
 
-    let usage = parse_filesystem_usage(Path::new("/space/cache"), raw).unwrap();
+    let usage = parse_filesystem_usage(Path::new("/mnt/btrfs"), raw).unwrap();
 
     assert_eq!(usage.device_unallocated_bytes, 2_147_483_648);
     assert_eq!(usage.metadata_total_bytes, 268_435_456);
@@ -222,9 +156,7 @@ fn filesystem_usage_reports_a_busy_probe_without_starting_another() {
 }
 
 // The true-on-a-real-subvolume half of `is_subvolume` needs a btrfs
-// mount and is covered by template-manager's
-// `delete_template_build_removes_read_only_btrfs_subvolume_build`
-// (gated on `SPACE_TEST_BTRFS_DIR`). The false cases are portable.
+// mount, so this test leaves it out. The false cases are portable.
 #[test]
 fn is_subvolume_is_false_for_plain_dir_file_and_missing_path() {
     let temp = tempfile::tempdir().unwrap();

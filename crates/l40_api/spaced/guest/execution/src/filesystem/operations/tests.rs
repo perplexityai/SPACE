@@ -267,3 +267,25 @@ fn relayed_refusals_keep_their_marker_and_retry_hint() {
     assert!(!pplx_space_common_grpc::is_refused_before_start(&invalid));
     assert!(pplx_space_common_grpc::retry_after(&invalid).is_none());
 }
+
+// A full disk or quota keeps its storage-full reason through the hop from a
+// filesystem worker to the router.
+#[test]
+fn a_storage_full_reason_survives_the_worker_hop() {
+    use pplx_space_guest_process::status::{ERROR_REASON_METADATA_KEY, GUEST_STORAGE_FULL};
+    let reason = |status: &tonic::Status| {
+        status
+            .metadata()
+            .get(ERROR_REASON_METADATA_KEY)
+            .map(|reason| reason.to_str().unwrap().to_owned())
+    };
+    for errno in [libc::ENOSPC, libc::EDQUOT] {
+        let status = crate::filesystem::map_io_error(std::io::Error::from_raw_os_error(errno));
+        let relayed = checked_outcome(outcome(Err(status))).unwrap_err();
+        assert_eq!(
+            reason(&relayed).as_deref(),
+            Some(GUEST_STORAGE_FULL),
+            "errno {errno}"
+        );
+    }
+}

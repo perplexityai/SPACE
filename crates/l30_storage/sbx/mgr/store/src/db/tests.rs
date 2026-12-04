@@ -142,7 +142,6 @@ use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecycleStage,
 };
-use pplx_space_common_core::types::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_content_digest::Digest;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{
@@ -150,6 +149,7 @@ use pplx_space_execution_spec::{
 };
 use pplx_space_execution_spec::{ArtifactFormat, ArtifactVersion};
 use pplx_space_linux_ids::{LinuxPid, LinuxUid, VsockCid};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use uuid::Uuid;
 
 #[test]
@@ -732,8 +732,8 @@ fn a_type_mismatched_column_makes_one_row_malformed_not_the_whole_scan() {
 fn quarantine_recovery_candidate_scan_propagates_statement_failures() {
     let directory = tempfile::tempdir().unwrap();
     let database_path = directory.path().join("sandbox-manager.db");
-    let mut conn = Connection::open_at(&database_path).unwrap();
-    create_test_schema(&mut conn);
+    create_test_schema_on_disk(&database_path);
+    let conn = Connection::open_at(&database_path).unwrap();
     setup_quarantine_recovery_episode(
         &conn,
         SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
@@ -1060,56 +1060,7 @@ fn access_idle_policy() -> AutoLifecyclePolicy {
 }
 
 #[test]
-fn sandbox_lifecycle_counts_groups_durable_rows() {
-    let conn = test_conn();
-    for (id, uuid8, state) in [
-        (
-            "started-1",
-            "abc00001",
-            SandboxStatus::from(SandboxState::Started),
-        ),
-        (
-            "started-2",
-            "abc00002",
-            SandboxStatus::from(SandboxState::Started),
-        ),
-        ("cleanup-suspend", "abc00003", SandboxStatus::CLEANUP_FAILED),
-        ("cleanup-delete", "abc00004", SandboxStatus::CLEANUP_FAILED),
-    ] {
-        insert_test_sandbox(&conn, TestSandboxInsert::new(id, uuid8, state));
-    }
-    set_cleanup_intent(
-        &conn,
-        "cleanup-suspend",
-        true,
-        CleanupCompletion::MarkSuspended,
-    )
-    .unwrap();
-    set_cleanup_intent(&conn, "cleanup-delete", false, CleanupCompletion::DeleteRow).unwrap();
-
-    let counts = sandbox_lifecycle_counts(&conn).unwrap();
-
-    assert_eq!(
-        counts,
-        vec![
-            SandboxLifecycleCount {
-                state: SandboxStatus::CLEANUP_FAILED,
-                runtime: Some(RuntimeKind::Firecracker),
-                runtime_version: None,
-                count: 2,
-            },
-            SandboxLifecycleCount {
-                state: SandboxStatus::from(SandboxState::Started),
-                runtime: Some(RuntimeKind::Firecracker),
-                runtime_version: None,
-                count: 2,
-            },
-        ]
-    );
-}
-
-#[test]
-fn sandbox_lifecycle_counts_preserve_rows_across_runtime_versions_and_legacy_metadata() {
+fn sandbox_status_counts_preserve_rows_across_runtime_versions_and_legacy_metadata() {
     let conn = test_conn();
     let versions = [
         ("old-a", "abc00101", SandboxState::Started, "fc", "1.15.1"),
@@ -1210,13 +1161,14 @@ fn sandbox_lifecycle_counts_preserve_rows_across_runtime_versions_and_legacy_met
         );
     }
 
-    let counts = sandbox_lifecycle_counts(&conn).unwrap();
+    let counts = sandbox_status_counts(&conn).unwrap();
     assert_eq!(counts.iter().map(|count| count.count).sum::<u64>(), 11);
     let actual: Vec<_> = counts
         .iter()
         .map(|count| {
             (
                 count.state,
+                count.cleanup_state,
                 count.runtime,
                 count
                     .runtime_version
@@ -1229,33 +1181,38 @@ fn sandbox_lifecycle_counts_preserve_rows_across_runtime_versions_and_legacy_met
     assert_eq!(
         actual,
         vec![
-            (SandboxStatus::from(SandboxState::Started), None, None, 1),
+            (SandboxState::Started, None, None, None, 1),
             (
-                SandboxStatus::from(SandboxState::Started),
+                SandboxState::Started,
+                None,
                 Some(RuntimeKind::Firecracker),
                 None,
                 5
             ),
             (
-                SandboxStatus::from(SandboxState::Started),
+                SandboxState::Started,
+                None,
                 Some(RuntimeKind::Firecracker),
                 Some("1.15.1"),
                 2
             ),
             (
-                SandboxStatus::from(SandboxState::Started),
+                SandboxState::Started,
+                None,
                 Some(RuntimeKind::Firecracker),
                 Some("1.17.0"),
                 1
             ),
             (
-                SandboxStatus::from(SandboxState::Started),
+                SandboxState::Started,
+                None,
                 Some(RuntimeKind::CloudHypervisor),
                 Some("49.0"),
                 1
             ),
             (
-                SandboxStatus::from(SandboxState::Suspended),
+                SandboxState::Suspended,
+                None,
                 Some(RuntimeKind::Firecracker),
                 Some("1.17.0"),
                 1
@@ -1265,10 +1222,10 @@ fn sandbox_lifecycle_counts_preserve_rows_across_runtime_versions_and_legacy_met
 
     conn.execute(sql!("DELETE FROM sandboxes WHERE id = ?1"), ["new"])
         .unwrap();
-    let counts = sandbox_lifecycle_counts(&conn).unwrap();
+    let counts = sandbox_status_counts(&conn).unwrap();
     assert_eq!(counts.iter().map(|count| count.count).sum::<u64>(), 10);
     assert!(!counts.iter().any(|count| {
-        count.state.is_unowned(SandboxState::Started)
+        count.state == SandboxState::Started
             && count
                 .runtime_version
                 .as_ref()
@@ -1309,6 +1266,8 @@ fn sandbox_status_counts_keep_each_lifecycle_and_cleanup_pair_apart() {
     let status = |state, cleanup_state| SandboxStatusCount {
         state,
         cleanup_state,
+        runtime: Some(RuntimeKind::Firecracker),
+        runtime_version: None,
         count: 1,
     };
     assert_eq!(
@@ -1320,23 +1279,6 @@ fn sandbox_status_counts_keep_each_lifecycle_and_cleanup_pair_apart() {
             status(SandboxState::Stopping, None),
             status(SandboxState::Stopping, Some("failed")),
             status(SandboxState::Stopping, Some("required")),
-        ]
-    );
-
-    // The legacy count folds each cleanup into its combined status.
-    let legacy: Vec<_> = sandbox_lifecycle_counts(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|count| (count.state, count.count))
-        .collect();
-    assert_eq!(
-        legacy,
-        vec![
-            (SandboxStatus::CLEANUP_FAILED, 2),
-            (SandboxStatus::CLEANUP_REQUIRED, 1),
-            (SandboxStatus::from(SandboxState::Deleting), 1),
-            (SandboxStatus::from(SandboxState::Started), 1),
-            (SandboxStatus::from(SandboxState::Stopping), 1),
         ]
     );
 }
@@ -1743,7 +1685,7 @@ fn restore_adopt_insert_binds_volume_encryption() {
     let user = SandboxOwner::parse("user".to_string()).unwrap();
     let env = BTreeMap::new();
     let lifecycle = AutoLifecyclePolicy::disabled();
-    let restore_source: pplx_space_common_core::types::ExactStorageUri =
+    let restore_source: pplx_space_artifact_model::ExactStorageUri =
         "s3://snapshots/suspend/restore?region=us-east-1"
             .parse()
             .unwrap();
@@ -1863,7 +1805,7 @@ fn restore_adoption_clears_obsolete_auto_lifecycle_delete_block() {
     )
     .unwrap();
 
-    let restore_source: pplx_space_common_core::types::ExactStorageUri =
+    let restore_source: pplx_space_artifact_model::ExactStorageUri =
         "s3://snapshots/suspend/restore?region=us-east-1"
             .parse()
             .unwrap();
@@ -2590,7 +2532,7 @@ fn materializing_a_stopped_sandbox_keeps_the_artifact_pin_it_was_evacuated_with(
         insert_restore_transfer_scope(
             &conn,
             "sandbox-1",
-            pplx_space_common_core::types::TransferScopeId::new(),
+            pplx_space_snapshot_model::TransferScopeId::new(),
             None,
             None,
             "/space/cache/restore-staging/evacuated-stopped",
@@ -3049,7 +2991,7 @@ fn restored_disk_as_new_becomes_a_stopped_sandbox_without_donor_runtime_identity
         insert_restore_transfer_scope(
             &conn,
             "sandbox-1",
-            pplx_space_common_core::types::TransferScopeId::new(),
+            pplx_space_snapshot_model::TransferScopeId::new(),
             None,
             None,
             "/space/cache/restore-staging/artifact-as-new",
@@ -3754,7 +3696,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         },
     );
     let donor_identity_update = SpaceApiRouteIdentity {
-        route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(7).unwrap()),
+        route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(7).unwrap()),
         ..Default::default()
     };
     update_space_api_route_identity(
@@ -3782,7 +3724,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
     .unwrap()
     .unwrap();
     let adopted_identity = SpaceApiRouteIdentity {
-        route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(8).unwrap()),
+        route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(8).unwrap()),
         ..Default::default()
     };
     update_space_api_route_identity(
@@ -6153,7 +6095,7 @@ fn orphan_quarantine_recovery_clears_staging_failure() {
         is_orphan_quarantine_recovery_state(&conn, &sandbox_id_string, SandboxState::Restoring,)
             .unwrap()
     );
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6237,7 +6179,7 @@ fn canonical_restore_reclaim_requires_the_exact_attempt_and_no_runtime() {
     .unwrap();
     let generation = ExecutionGeneration::new(7).unwrap();
     let activation_attempt_id = SandboxActivationAttemptId::new();
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6323,7 +6265,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
     let attempt_c = SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019c0000-0000-7000-8000-000000000003").unwrap(),
     );
-    let scope_a = pplx_space_common_core::types::TransferScopeId::new();
+    let scope_a = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6451,7 +6393,7 @@ fn authoritative_restore_attempt_claims_legacy_unowned_retryable_scope() {
     )
     .unwrap();
 
-    let legacy_scope = pplx_space_common_core::types::TransferScopeId::new();
+    let legacy_scope = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6537,7 +6479,7 @@ fn exchanged_restore_cleanup_owner_advances_without_moving_the_scope() {
     let attempt_c = SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019c0000-0000-7000-8000-000000000003").unwrap(),
     );
-    let exchanged_scope = pplx_space_common_core::types::TransferScopeId::new();
+    let exchanged_scope = pplx_space_snapshot_model::TransferScopeId::new();
     let staging_dir = "/space/cache/restore-staging/exchanged";
     assert!(
         insert_restore_transfer_scope(
@@ -6910,8 +6852,8 @@ fn start_arms_access_idle_only_after_guest_readiness() {
 fn legacy_equal_route_and_operation_receipt_survives_restart_without_split_field() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manager.sqlite");
-    let mut conn = Connection::open_at(&path).unwrap();
-    create_test_schema(&mut conn);
+    create_test_schema_on_disk(&path);
+    let conn = Connection::open_at(&path).unwrap();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(
         &conn,
@@ -10354,6 +10296,7 @@ fn teardown_suspend_reconciliation_skips_healthy_and_retained_jobs_and_bounds_cl
 mod accepted_shapes_cleanup_episodes;
 mod accepted_shapes_quarantine;
 mod accepted_shapes_single_statement;
+mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
 mod cleanup_state_split;
 mod local_network_policy_clear;
@@ -10362,6 +10305,7 @@ mod pinned_artifact_capture;
 mod pool_donors;
 mod state_write_table;
 mod stopped_artifact_pin;
+mod test_fixture_reads;
 mod thin_writer_coverage;
 mod update_state_from;
 mod update_state_matrix;

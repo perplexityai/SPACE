@@ -149,6 +149,7 @@ async fn delete_of_rowless_disk_sandbox_is_not_reported_deleted() {
                     sandbox_id: id.clone(),
                     template_filter: None,
                     blocking,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(root_peer()),
             ))
@@ -428,6 +429,7 @@ impl CleanupRpc {
                             sandbox_id: sandbox_id.to_owned(),
                             template_filter,
                             blocking,
+                            discard_retained_filesystem_reason: None,
                         },
                         peer,
                     ))
@@ -695,6 +697,7 @@ async fn nonblocking_cleanup_returns_once_admitted_and_honors_skip_node_publish(
                                     sandbox_id: id.clone(),
                                     template_filter: None,
                                     blocking: false,
+                                    discard_retained_filesystem_reason: None,
                                 },
                             ))
                             .await
@@ -899,14 +902,12 @@ async fn auto_lifecycle_delete_requires_one_canonical_id_and_the_expected_policy
         crate::db::update_space_api_route_identity(
             &conn,
             sandbox_id,
-            &pplx_space_common_core::types::SpaceApiRouteIdentity {
-                route_generation: Some(
-                    pplx_space_common_core::types::RouteGeneration::new(7).unwrap(),
-                ),
+            &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(7).unwrap()),
                 current_node_id: Some(pplx_space_accounts::NodeId::new()),
                 execution_generation: Some(ExecutionGeneration::new(7).unwrap()),
                 activation_attempt_id: Some(
-                    pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+                    pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
                 ),
                 substrate_kind: Some(NodeManagedBy::Kubernetes),
                 pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-7").unwrap()),
@@ -929,6 +930,7 @@ async fn auto_lifecycle_delete_requires_one_canonical_id_and_the_expected_policy
                     sandbox_id: selector,
                     template_filter: case.template_filter.map(str::to_owned),
                     blocking: true,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(root_peer()),
             ),
@@ -1124,10 +1126,10 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
                     &conn,
                     &id,
                     SandboxState::Creating,
-                    pplx_space_common_core::types::SandboxQuarantineSource::SbxManager,
+                    pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
                     SandboxQuarantineReasonCode::CreateInterrupted,
                     "operator hold during publication",
-                    pplx_space_common_core::types::SandboxQuarantineNextAction::RequiresOperatorAttention,
+                    pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
                 )
                 .unwrap()
             );
@@ -1159,6 +1161,7 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
                     sandbox_id: id.clone(),
                     template_filter: None,
                     blocking: case.blocking,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(peer),
             ),
@@ -1235,9 +1238,9 @@ fn template_catalog_preserves_owner_identity_with_corrupt_supplemental_metadata(
 /// cache partition's dir.
 #[test]
 fn template_catalog_reads_a_twin_s_metadata_from_its_partition() {
-    use pplx_space_common_core::types::TemplateCachePartition;
     use pplx_space_content_digest::Digest;
     use pplx_space_execution_spec::EnvironmentReference;
+    use pplx_space_template_model::TemplateCachePartition;
     let cache = tempfile::tempdir().unwrap();
     let hash = format!("sha256:{}", "a".repeat(64));
     let twin = EnvironmentReference::new(Digest::sha256([2; 32]));
@@ -1430,11 +1433,7 @@ async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
         );
     }
     // Due by its retry time and still not offered: recovery stopped.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        crate::db::fixture::params![id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_retry_due(&conn, sandbox_id);
     assert!(
         crate::db::scan_quarantine_recovery_candidates(&conn)
             .unwrap()

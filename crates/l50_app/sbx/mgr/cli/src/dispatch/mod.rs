@@ -41,9 +41,8 @@ pub(super) async fn dispatch(
         | Commands::EnableSnapshots { .. }
         | Commands::DisableSnapshots { .. }
         | Commands::Snapshots { .. } => lifecycle::handle(command, client).await,
-        Commands::Doctor { .. }
-        | Commands::Rollback { .. }
-        | Commands::Snapshot { .. }
-        | Commands::Wait { .. } => diagnostics::handle(command, client).await,
+        Commands::Doctor { .. } | Commands::Rollback { .. } | Commands::Snapshot { .. } => {
+            diagnostics::handle(command, client).await
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::test_support::rebindable_loopback;
 use std::path::Path;
 use std::time::Duration;
 
@@ -120,6 +121,159 @@ async fn lazy_uds_channel_reconnects_after_socket_replacement() {
     successor_task.await.expect("join successor");
 }
 
+// A kept Unix-socket channel whose server restarts waits for the successor on
+// the next call: the redial retries while the stale socket refuses it, as a
+// restarting node-local server's does, instead of failing the call.
+#[tokio::test]
+async fn a_kept_uds_channel_waits_for_its_server_to_come_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("backend.sock");
+    let (stop, server) = serve_health(&socket_path).await;
+    let endpoint =
+        tonic::transport::Endpoint::try_from("http://[::]:50051").expect("static test endpoint");
+    let channel = super::connect_uds_channel_with_retrying_redials(
+        "test-backend",
+        &socket_path,
+        endpoint,
+        crate::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
+    )
+    .await
+    .expect("first dial");
+    let mut client = HealthClient::new(channel);
+    client.check(health_request()).await.expect("served");
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    let mut waiting = client.clone();
+    let call = tokio::spawn(async move {
+        let mut request = health_request();
+        request.set_timeout(Duration::from_secs(10));
+        waiting.check(request).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !call.is_finished(),
+        "the call waits while the server is down"
+    );
+    std::fs::remove_file(&socket_path).expect("remove the stale socket");
+    let (stop, server) = serve_health(&socket_path).await;
+    call.await
+        .unwrap()
+        .expect("the redial reaches the successor");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+// A call whose caller gives up while the channel redials is never sent: the
+// successor that comes up afterwards sees only the next call.
+#[tokio::test]
+async fn a_call_dropped_during_a_uds_redial_never_reaches_the_successor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("backend.sock");
+    let (stop, server) = serve_health(&socket_path).await;
+    let endpoint =
+        tonic::transport::Endpoint::try_from("http://[::]:50051").expect("static test endpoint");
+    let channel = super::connect_uds_channel_with_retrying_redials(
+        "test-backend",
+        &socket_path,
+        endpoint,
+        crate::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
+    )
+    .await
+    .expect("first dial");
+    let mut client = HealthClient::new(channel);
+    client.check(health_request()).await.expect("served");
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    tokio::time::timeout(Duration::from_millis(300), client.check(health_request()))
+        .await
+        .expect_err("the caller gives up while the channel redials");
+    std::fs::remove_file(&socket_path).expect("remove the stale socket");
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop, server) = serve_uds(
+        &socket_path,
+        tonic::transport::Server::builder().add_service(
+            tonic_health::pb::health_server::HealthServer::new(CountingHealth(checks.clone())),
+        ),
+    );
+    client
+        .check(health_request())
+        .await
+        .expect("the next call reaches the successor");
+    assert_eq!(
+        checks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the dropped call was not sent"
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+struct CountingHealth(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[tonic::async_trait]
+impl tonic_health::pb::health_server::Health for CountingHealth {
+    async fn check(
+        &self,
+        _request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<tonic::Response<tonic_health::pb::HealthCheckResponse>, tonic::Status> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(tonic::Response::new(
+            tonic_health::pb::HealthCheckResponse {
+                status: tonic_health::pb::health_check_response::ServingStatus::Serving as i32,
+            },
+        ))
+    }
+
+    type WatchStream =
+        tokio_stream::Empty<Result<tonic_health::pb::HealthCheckResponse, tonic::Status>>;
+
+    async fn watch(
+        &self,
+        _request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("watch"))
+    }
+}
+
+// A redial that runs out of attempts fails its call as a refused dial, which
+// callers still read as proof that the call was never sent.
+#[tokio::test]
+async fn an_exhausted_uds_redial_is_a_client_connect_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("backend.sock");
+    let (stop, server) = serve_health(&socket_path).await;
+    let endpoint =
+        tonic::transport::Endpoint::try_from("http://[::]:50051").expect("static test endpoint");
+    let policy = crate::GrpcRetryPolicy {
+        max_elapsed: Duration::from_millis(200),
+        ..crate::DEFAULT_GRPC_CONNECT_RETRY_POLICY
+    };
+    let channel = super::connect_uds_channel_with_retrying_redials(
+        "test-backend",
+        &socket_path,
+        endpoint,
+        policy,
+    )
+    .await
+    .expect("first dial");
+    let mut client = HealthClient::new(channel);
+    client.check(health_request()).await.expect("served");
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    let status = client
+        .check(health_request())
+        .await
+        .expect_err("nothing listens");
+    assert_eq!(
+        crate::client_connect_failure_cause(&status),
+        Some(crate::ClientConnectFailureCause::Refused),
+        "{status:?}"
+    );
+}
+
 async fn serve_tcp_health(
     listener: tokio::net::TcpListener,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -147,7 +301,9 @@ async fn serve_tcp_health(
 // retries until the peer listens again, instead of failing the call.
 #[tokio::test]
 async fn a_kept_tcp_channel_waits_for_its_peer_to_come_back() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
@@ -222,7 +378,9 @@ async fn a_watched_channel_reports_when_its_peer_closes_the_connection() {
 // redial after the connection ended can be told from one that waited on it.
 #[tokio::test]
 async fn a_watch_counts_the_redials_its_channel_makes() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
@@ -298,7 +456,9 @@ async fn closing_a_watch_is_seen_by_every_clone() {
 // that keeps channels sees the same error it would without keeping them.
 #[tokio::test]
 async fn a_watched_dial_to_a_closed_port_fails() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Its redials to the freed port run for a few hundred milliseconds, so the
+    // address is one no parallel `127.0.0.1:0` bind can take.
+    let listener = std::net::TcpListener::bind(rebindable_loopback()).unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
@@ -796,6 +956,51 @@ async fn a_lazy_channels_timed_out_dial_is_a_client_connect_failure() {
     assert!(crate::is_client_connect_failure(&status), "{status:?}");
 }
 
+// Calls queued together on a lazy channel wait on one dial, which hands its
+// failure to only one of them; each of the others waits for a dial of its
+// own. Holding dials after one fails fails them all with it, at once, rather
+// than each one dial bound after the one before, and the first call once the
+// hold has passed dials again, reaching the peer that now answers at the
+// address. Under the paused clock the dial bound fires before the kernel's
+// own SYN retries could end the dial.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn calls_queued_on_a_failed_dial_fail_with_it_until_its_hold_passes() {
+    const DIAL: Duration = Duration::from_secs(1);
+    const HOLD: Duration = Duration::from_secs(1);
+    let blackhole = crate::test_support::Blackhole::bind(rebindable_loopback())
+        .await
+        .unwrap();
+    let address = blackhole.address();
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_timeout(DIAL);
+    let channel = super::lazy_tcp_channel_holding_failed_dials(endpoint, None, HOLD);
+
+    let started = tokio::time::Instant::now();
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let channel = channel.clone();
+        calls.spawn(async move { (health_check_status(channel).await, started.elapsed()) });
+    }
+    for (status, elapsed) in calls.join_all().await {
+        assert!(crate::is_client_connect_failure(&status), "{status:?}");
+        assert!(elapsed < 2 * DIAL, "failed after {elapsed:?}");
+    }
+
+    drop(blackhole);
+    let (stop, server) =
+        serve_tcp_health(tokio::net::TcpListener::bind(address).await.unwrap()).await;
+    tokio::time::advance(HOLD).await;
+    tokio::time::resume();
+    HealthClient::new(channel)
+        .check(health_request())
+        .await
+        .expect("the dial once the hold has passed reaches the peer");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
 // The same timed-out dial through tonic's own connector carries only the bare
 // `TimedOut`, which an established connection that gives up on a request it
 // already sent reports too, so it proves nothing.
@@ -916,7 +1121,9 @@ async fn a_unix_socket_dial_is_a_client_connect_failure_only_when_nothing_listen
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_kept_channels_redial_that_never_connects_is_a_client_connect_failure() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
@@ -956,7 +1163,9 @@ async fn a_kept_channels_redial_that_never_connects_is_a_client_connect_failure(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_watched_channels_connect_phase_timeout_is_a_client_connect_failure() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, server) = serve_tcp_health(listener).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))

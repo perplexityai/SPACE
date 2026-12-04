@@ -13,7 +13,7 @@ use nix::sys::stat::{Mode, fchmod, mkdirat};
 use nix::unistd::{Gid, fchown};
 
 use crate::proto::CloneDirectoryIdentity;
-use pplx_space_common_core::types::SandboxArtifactMetadata;
+use pplx_space_artifact_model::SandboxArtifactMetadata;
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -189,7 +189,7 @@ fn regular_file(parent: &File, name: &str) -> io::Result<File> {
 
 fn copy_file(source: &File, parent: &File, name: &str, gid: u32) -> io::Result<()> {
     let output = new_file(parent, name)?;
-    crate::contained_copy::copy_on_descriptors(source, &output, source.metadata()?.len())?;
+    pplx_space_reflink::copy_on_descriptors(source, &output, source.metadata()?.len())?;
     permissions(&output, gid, 0o660)?;
     output.sync_all()
 }

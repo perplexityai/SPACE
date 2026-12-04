@@ -46,7 +46,7 @@ impl SandboxManagerService {
             .await;
         // The deleted rows owned this staging, so nothing does now and its
         // delete waits for no lock. Under the artifact lock it would hold the
-        // sandbox's publication, rollback, export and backup enqueue behind
+        // sandbox's publication, rollback and backup enqueue behind
         // node-manager's deletion lane. A failure is the orphan sweep's.
         if let Some(client) = node_client.as_mut() {
             for (snapshot_name, staging) in &staged {
@@ -66,8 +66,10 @@ impl SandboxManagerService {
         staged: &mut Vec<(String, String)>,
     ) -> Result<Response<DeleteSnapshotsResponse>, Status> {
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
-        let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-        let _guard = artifact_lock.lock().await;
+        let _guard = self
+            .write_gate
+            .lock(&sandbox.id, DrainCompatible::SnapshotDelete)
+            .await;
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.require_snapshot_mutation_ownership(&sandbox.id)?;
         let protected_instance_path = sandbox.current_local_artifact_id.and_then(|artifact_id| {
@@ -76,8 +78,7 @@ impl SandboxManagerService {
                 .ok()
                 .flatten()
                 .filter(|artifact| {
-                    artifact.artifact_origin
-                        != pplx_space_common_core::types::ArtifactOrigin::Snapshot
+                    artifact.artifact_origin != pplx_space_snapshot_model::ArtifactOrigin::Snapshot
                 })
                 .map(|artifact| artifact.local_path)
         });

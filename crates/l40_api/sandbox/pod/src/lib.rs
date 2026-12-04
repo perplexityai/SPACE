@@ -18,9 +18,10 @@ use uuid::Uuid;
 
 use pplx_space_accounts::{ROOT_SANDBOX_OWNER, SandboxOwner};
 use pplx_space_byte_size::MemorySize;
-use pplx_space_common_core::types::{NodePoolName, TemplateReference};
 use pplx_space_execution_spec::VcpuCount;
+use pplx_space_node_model::NodePoolName;
 use pplx_space_policy_authority::PolicyAuthority;
+use pplx_space_template_model::TemplateReference;
 
 pub mod placement;
 pub use placement::{
@@ -37,8 +38,9 @@ pub use runtime_upgrade::*;
 
 pub mod environment_labels;
 pub use environment_labels::{
-    ENVIRONMENT_LABEL_KEY_PREFIX, ENVIRONMENT_USABLE_LABEL_VALUE, PodEnvironment,
-    SANDBOX_ENVIRONMENT_ANNOTATION, environment_label_key, is_environment_label_key,
+    ENVIRONMENT_LABEL_KEY_PREFIX, ENVIRONMENT_REQUIRED_ANNOTATION_VALUE,
+    ENVIRONMENT_USABLE_LABEL_VALUE, PodEnvironment, SANDBOX_ENVIRONMENT_ANNOTATION,
+    SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION, environment_label_key, is_environment_label_key,
     node_publishes_any_environment, node_publishes_environment,
 };
 
@@ -107,7 +109,7 @@ pub const SANDBOX_USER_ANNOTATION: &str = "space.pplx.net/sandbox-user";
 pub const SANDBOX_VOLUME_ENCRYPTION_ANNOTATION: &str = "space.pplx.net/volume-encryption";
 pub const SANDBOX_OWNER_ID_LABEL: &str = "space.pplx.net/user-id";
 pub const SANDBOX_ORG_ID_LABEL: &str = "space.pplx.net/org-id";
-/// The [`ClientId`](pplx_space_common_core::types::ClientId) whose activation created the pod. Set when
+/// The [`ClientId`](pplx_space_accounts::ClientId) whose activation created the pod. Set when
 /// the pod is created and never changed, except that a warm-pool pod, built
 /// before it has an adopter, is labeled when it's adopted. An activation
 /// with no client id to attribute (one inheriting an empty record) leaves the
@@ -196,30 +198,15 @@ pub const NODE_SERVICES_READY_VALUE: &str = "true";
 /// `NotIn` affinity term.
 pub const NODE_SERVICES_NOT_READY_VALUE: &str = "false";
 
-/// Node label binding a worker node to its SPACE node group. The value is the
-/// validated `node_groups.name` slug (`NodeGroupName`).
-///
-/// This label is the scheduling source of truth for node-group membership;
-/// the control plane mirrors it into `nodes.node_group_id` for reporting. It
-/// deliberately lives under the `node-restriction.kubernetes.io/` prefix: the
-/// NodeRestriction admission plugin forbids a kubelet from setting labels in
-/// that prefix on its own Node object, so a compromised worker cannot
-/// relabel itself into another org's dedicated group. Only the control plane
-/// (EKS managed-node-group labels or an admin-credentialed patch) may set it.
-///
-/// Of those two control-plane paths, **this repo uses only the patch.** An MNG
-/// label is one value for every node in its group, and membership is per-node
-/// state the control plane has to be able to revise. Deployment configuration
-/// must not assign this key. The default group's writer is
-/// the cluster-controller's `node_group_labeler`; a later group's is an
-/// admin-credentialed Node patch — an operator `kubectl label`, since no
-/// endpoint on the admin surface writes Node labels — because that reconciler
-/// stops writing labels once a second group exists.
-pub const NODE_GROUP_LABEL: &str = "node-restriction.kubernetes.io/space-node-group";
-
 const TEMPLATE_BUILD_LABEL_NAME_PREFIX: &str = "template-build";
 const TEMPLATE_BUILD_LABEL_KEY_PREFIX: &str = "space.pplx.net/template-build-";
 pub const TEMPLATE_WRITE_ANNOTATION_KEY: &str = "space.pplx.net/template-write";
+/// Node annotation key prefix requesting one exact template build in one
+/// environment's cache partition; see [`TemplateEnvironmentWrite`]. Outside the
+/// `template-write-*` prefix on purpose: a node-ctl that predates it ignores
+/// it rather than report every such request as a malformed template write.
+pub const TEMPLATE_ENVIRONMENT_WRITE_ANNOTATION_KEY: &str =
+    "space.pplx.net/template-environment-write";
 
 /// Environment variable used by Kubernetes DaemonSets to expose the node name
 /// via `spec.nodeName`.
@@ -345,9 +332,12 @@ pub struct SandboxPodConfig<'a> {
     /// legacy weight-100 preferred term. See
     /// [`DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN`].
     pub restore_source_node_hard_pin: bool,
-    /// When true, the pod carries the weighted preferred node-affinity term
-    /// that biases placement away from nodes whose node-local service pods are
-    /// not `Ready`. See [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
+    /// When true, on-demand and restore pods carry the weighted preferred
+    /// node-affinity term that biases placement away from nodes whose
+    /// node-local service pods aren't `Ready`, and warm-pool slot pods require
+    /// `space.pplx.net/node-services-ready NotIn ["false"]` so pre-warmed
+    /// capacity never schedules onto a worker with broken node daemons. See
+    /// [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
     pub node_services_ready_affinity: bool,
 }
 
@@ -507,9 +497,9 @@ pub struct SandboxPoolPodMetadata {
 
 pub struct SandboxPodCommon<'a> {
     pub pod_name: &'a str,
-    pub sandbox_id: pplx_space_common_core::types::SandboxId,
+    pub sandbox_id: pplx_space_sandbox_model::SandboxId,
     pub execution_generation: i64,
-    pub activation_attempt_id: Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+    pub activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub template: &'a str,
     pub content_hash: Option<&'a str>,
     pub env: &'a BTreeMap<String, String>,
@@ -526,7 +516,7 @@ pub struct SandboxRuntimePodMetadata<'a> {
     pub user_id: pplx_space_accounts::UserId,
     pub org_id: pplx_space_accounts::OrgId,
     /// Rendered as [`SANDBOX_CLIENT_ID_LABEL`] when `Some`.
-    pub client_id: Option<&'a pplx_space_common_core::types::ClientId>,
+    pub client_id: Option<&'a pplx_space_accounts::ClientId>,
     pub auto_lifecycle_json: &'a str,
     pub auto_lifecycle_authority: PolicyAuthority,
     pub network_policy_json: &'a str,
@@ -570,7 +560,7 @@ pub enum SandboxPodRequest<'a> {
         /// Disk restarts use retained rootfs; full restores resume VM memory.
         /// The shim translates the disk marker into a cold Start or a retry
         /// attachment after observing the local sandbox state.
-        artifact_kind: pplx_space_common_core::types::ArtifactKind,
+        artifact_kind: pplx_space_snapshot_model::ArtifactKind,
         common: SandboxPodCommon<'a>,
         runtime: SandboxRuntimePodMetadata<'a>,
         /// Node-group placement recomputed from the *current* template
@@ -748,7 +738,7 @@ impl EvacuationPlacement {
 }
 
 pub fn sandbox_pod_name(
-    sandbox_id: pplx_space_common_core::types::SandboxId,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
     execution_generation: i64,
 ) -> String {
     format!(
@@ -765,7 +755,7 @@ pub struct StoppedMaterialization<'a> {
     /// [`STOPPED_MATERIALIZATION_CHECKPOINT`] in place of the checkpoint the
     /// artifact kind would select, and names the artifact in
     /// [`SANDBOX_STOPPED_MATERIALIZATION_ARTIFACT_ID_ANNOTATION`].
-    pub artifact_id: pplx_space_common_core::types::LocalArtifactId,
+    pub artifact_id: pplx_space_snapshot_model::LocalArtifactId,
     /// Workers the pod must not be placed on, rendered as one required
     /// `matchFields: metadata.name NotIn` per node: the nodes the sandbox's
     /// retired executions record. A local `stopped` row for the sandbox can
@@ -778,6 +768,7 @@ pub struct StoppedMaterialization<'a> {
 
 pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodRequest<'_>) -> Pod {
     let cold_create = matches!(&request, SandboxPodRequest::OnDemand { .. });
+    let is_pooled = matches!(&request, SandboxPodRequest::Pooled { .. });
     let runtime_upgrade = match &request {
         SandboxPodRequest::Restore {
             runtime_upgrade, ..
@@ -858,8 +849,8 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                         STOPPED_MATERIALIZATION_CHECKPOINT
                     } else {
                         match artifact_kind {
-                            pplx_space_common_core::types::ArtifactKind::Full => "suspend",
-                            pplx_space_common_core::types::ArtifactKind::Disk => "stopped",
+                            pplx_space_snapshot_model::ArtifactKind::Full => "suspend",
+                            pplx_space_snapshot_model::ArtifactKind::Disk => "stopped",
                         }
                     })
             };
@@ -1129,6 +1120,12 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             SANDBOX_ENVIRONMENT_ANNOTATION.to_string(),
             environment.reference.to_string(),
         );
+        if environment.required {
+            annotations.insert(
+                SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION.to_string(),
+                ENVIRONMENT_REQUIRED_ANNOTATION_VALUE.to_string(),
+            );
+        }
     }
     if let Some(pool) = pool {
         let sandbox_owner = ROOT_SANDBOX_OWNER.as_str().to_string();
@@ -1388,8 +1385,21 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     // and this renderer has no cluster reads with which to tell the two cases
     // apart.
     let single_target_node = direct_node_name.is_some() || !required_source_node_names.is_empty();
+    // A pod that requires its environment prefers a node holding the build
+    // in that environment's partition: a release's twin shares its digest, so
+    // the partition-less label would also match a node holding only the
+    // original. Other pods take any partition's build, as before twins; a
+    // shadowed pod records its environment but places exactly as off.
     let preferred_template_label = if prefer_template_cache && !single_target_node {
-        content_hash.map(|content_hash| template_build_presence_label_key(template, content_hash))
+        content_hash.map(|content_hash| {
+            template_presence_label_key_for(
+                template,
+                content_hash,
+                environment
+                    .filter(|environment| environment.required)
+                    .map(|environment| environment.reference),
+            )
+        })
     } else {
         None
     };
@@ -1510,17 +1520,25 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 // scope. Worth revisiting with the disk-pressure owners.
                 ssd_placement_block: config.ssd_headroom_tier_affinity
                     && direct_node_name.is_none(),
+                // Warm-pool slots are background pre-warming with no waiting
+                // caller: placing one on a node whose local daemons are down
+                // burns warming capacity and wedges or breaks adoption. Require
+                // `NotIn ["false"]` on pooled pods (unlabeled nodes still pass)
+                // while keeping interactive on-demand/restore pods on the soft
+                // preference below.
+                node_services_ready_block: config.node_services_ready_affinity && is_pooled,
                 // Soft headroom scoring. Dead weight when a single node is already
                 // the only candidate (direct nodeName or a required source pin).
                 ssd_headroom_tier_bias: config.ssd_headroom_tier_affinity && !single_target_node,
-                // Soft node-local-service readiness bias, suppressed for the
-                // same reason as the headroom scoring: with the candidate set
-                // already pinned to one node (or to a required shortlist whose
-                // scoring must stay owned by the source preference) the term
-                // cannot change the outcome. The API drops not-ready nodes from
-                // the restore shortlist instead, so the signal still applies
-                // there — as a candidate filter rather than a score.
+                // Soft node-local-service readiness bias, suppressed when the
+                // requirement is already enforced as a hard exclusion on pooled
+                // pods or when the candidate set is pinned to one node (or to a
+                // required shortlist whose scoring must stay owned by the
+                // source preference). The API drops not-ready nodes from the
+                // restore shortlist instead, so the signal still applies there
+                // — as a candidate filter rather than a score.
                 node_services_ready_bias: config.node_services_ready_affinity
+                    && !is_pooled
                     && !single_target_node,
             }),
             tolerations,
@@ -1598,6 +1616,7 @@ struct SandboxNodeAffinityInput<'a> {
     required_environment: Option<NodeSelectorRequirement>,
     preferred_dedicated_term: Option<PreferredSchedulingTerm>,
     ssd_placement_block: bool,
+    node_services_ready_block: bool,
     ssd_headroom_tier_bias: bool,
     node_services_ready_bias: bool,
 }
@@ -1614,6 +1633,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         required_environment,
         preferred_dedicated_term,
         ssd_placement_block,
+        node_services_ready_block,
         ssd_headroom_tier_bias,
         node_services_ready_bias,
     } = input;
@@ -1639,6 +1659,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         && required_environment.is_none()
         && preferred_dedicated_term.is_none()
         && !ssd_placement_block
+        && !node_services_ready_block
         && !ssd_headroom_tier_bias
         && !node_services_ready_bias
     {
@@ -1672,6 +1693,9 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
             operator: "NotIn".to_string(),
             values: Some(vec![SSD_PLACEMENT_BLOCKED_VALUE.to_string()]),
         });
+    }
+    if node_services_ready_block {
+        match_expressions.push(node_services_ready_requirement());
     }
     // Required source-node pin / shortlist. Kubernetes validation restricts a
     // `matchFields: metadata.name` requirement to a single value, so a
@@ -1944,11 +1968,58 @@ fn slug(value: &str, max_len: usize) -> String {
 
 /// Node label key indicating one exact ready local template build exists.
 pub fn template_build_presence_label_key(template: &str, content_hash: &str) -> String {
+    presence_label_key(template, &format!("{template}\0{content_hash}"))
+}
+
+/// A presence label key: the shared prefix, the template's slug and a digest
+/// of `identity`. Every presence key has this shape, which
+/// [`is_template_presence_metadata_key`] relies on.
+fn presence_label_key(template: &str, identity: &str) -> String {
     format!(
         "{TEMPLATE_LABEL_DOMAIN}/{TEMPLATE_BUILD_LABEL_NAME_PREFIX}-{}-{}",
         slug(template, 18),
-        digest_prefix(&format!("{template}\0{content_hash}"))
+        digest_prefix(identity)
     )
+}
+
+/// Node label key indicating one exact ready local template build exists in
+/// one node cache `partition`. It's written next to
+/// [`template_build_presence_label_key`], which doesn't tell a release from
+/// its twins: a twin has the same template and content hash and is cached in
+/// the partition of its own environment. It has the same shape and prefix as
+/// that key, so [`is_template_presence_metadata_key`] covers it and a
+/// publisher that doesn't write it removes it as stale. The digest input adds
+/// the partition's key, so it never equals the partition-less key, the
+/// legacy partition included.
+pub fn template_partition_presence_label_key(
+    template: &str,
+    content_hash: &str,
+    partition: pplx_space_template_model::TemplateCachePartition,
+) -> String {
+    presence_label_key(
+        template,
+        &format!("{template}\0{content_hash}\0{}", partition.key()),
+    )
+}
+
+/// The presence label saying a node holds the build a pod boots: with
+/// `required_environment`, the one bound to that environment, in its cache
+/// partition ([`template_partition_presence_label_key`]); otherwise the
+/// digest in any partition ([`template_build_presence_label_key`]). Pods
+/// prefer it, and the warm pool asks nodes lacking it to write that build.
+pub fn template_presence_label_key_for(
+    template: &str,
+    content_hash: &str,
+    required_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> String {
+    match required_environment {
+        Some(environment) => template_partition_presence_label_key(
+            template,
+            content_hash,
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment)),
+        ),
+        None => template_build_presence_label_key(template, content_hash),
+    }
 }
 
 pub fn is_template_presence_metadata_key(key: &str) -> bool {
@@ -1979,10 +2050,64 @@ pub fn is_template_write_annotation_key(key: &str) -> bool {
     // The `template-write-*` prefix is reserved for per-reference pull
     // requests. Do not add unrelated annotation keys under it: node-local
     // controllers will parse every matching annotation as a template write.
-    key == TEMPLATE_WRITE_ANNOTATION_KEY
-        || key
-            .strip_prefix(TEMPLATE_WRITE_ANNOTATION_KEY)
-            .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1)
+    key == TEMPLATE_WRITE_ANNOTATION_KEY || has_keyed_suffix(key, TEMPLATE_WRITE_ANNOTATION_KEY)
+}
+
+/// A request that a node hold one exact template build bound to one
+/// environment, in that environment's cache partition: a twin of a release, or
+/// the release itself when it's bound there. Its annotation value is
+/// `<environment> <template>@<digest>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateEnvironmentWrite {
+    pub reference: TemplateReference,
+    pub environment: pplx_space_execution_spec::EnvironmentReference,
+}
+
+impl TemplateEnvironmentWrite {
+    /// `None` unless `reference` names an exact digest: the node asks
+    /// template-manager for that environment's build of the digest.
+    pub fn new(
+        reference: TemplateReference,
+        environment: pplx_space_execution_spec::EnvironmentReference,
+    ) -> Option<Self> {
+        reference.artifact_digest().is_some().then_some(Self {
+            reference,
+            environment,
+        })
+    }
+
+    pub fn annotation_key(&self) -> String {
+        format!(
+            "{TEMPLATE_ENVIRONMENT_WRITE_ANNOTATION_KEY}-{}",
+            digest_prefix(&self.annotation_value())
+        )
+    }
+
+    pub fn annotation_value(&self) -> String {
+        format!("{} {}", self.environment, self.reference)
+    }
+}
+
+pub fn is_template_environment_write_annotation_key(key: &str) -> bool {
+    has_keyed_suffix(key, TEMPLATE_ENVIRONMENT_WRITE_ANNOTATION_KEY)
+}
+
+/// Whether `key` is `<prefix>-<something>`.
+fn has_keyed_suffix(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1)
+}
+
+pub fn parse_template_environment_write_annotation(
+    key: &str,
+    value: &str,
+) -> Option<TemplateEnvironmentWrite> {
+    is_template_environment_write_annotation_key(key).then_some(())?;
+    let (environment, reference) = value.trim().split_once(' ')?;
+    TemplateEnvironmentWrite::new(
+        TemplateReference::from_str(reference.trim()).ok()?,
+        environment.parse().ok()?,
+    )
 }
 
 pub fn parse_template_write_annotation(key: &str, value: &str) -> Option<TemplateReference> {

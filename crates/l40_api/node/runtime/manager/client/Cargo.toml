@@ -11,14 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-hyper-util = { workspace = true, features = ["tokio"] }
 prost = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-tower = { workspace = true }
 
 # internal
 pplx-space-common-grpc = { workspace = true }

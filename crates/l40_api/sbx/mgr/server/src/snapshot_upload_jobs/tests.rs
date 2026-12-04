@@ -1,5 +1,5 @@
 use pplx_space_accounts::JobId;
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::*;
 
@@ -22,6 +22,26 @@ pub(crate) fn job_fixture(kind: &str, payload: String) -> Job {
         traceparent: None,
         lease_owner: None,
         priority: Default::default(),
+    }
+}
+
+/// The executor a service's worker runs over `db`, for a test that runs an
+/// attempt itself, as the worker would with a job it read earlier. Its
+/// retained sources are absent.
+pub(crate) fn executor_for_test(
+    db: crate::db::SharedConnection,
+    drain_state: std::sync::Arc<crate::service::drain::DrainState>,
+    node_manager: crate::node_manager_transport::NodeManagerConnector,
+    volume_manager_socket: std::path::PathBuf,
+) -> SnapshotUploadExecutor {
+    SnapshotUploadExecutor {
+        db,
+        drain_state,
+        retained_source_inspector: std::sync::Arc::new(crate::retained_source::FakeInspector::new(
+            crate::retained_source::RetainedSourceCheck::Absent,
+        )),
+        node_manager,
+        volume_manager_socket,
     }
 }
 
@@ -132,6 +152,93 @@ async fn stalled_transfer_probe_is_bounded_without_cancelling_remote_work() {
         !cancellation.is_cancelled(),
         "a failed observation must not cancel durable transfer work"
     );
+}
+
+fn completed_transfer(bytes: u64) -> pplx_space_volmgr_client::proto::GetTransferJobResponse {
+    pplx_space_volmgr_client::proto::GetTransferJobResponse {
+        job: Some(pplx_space_volmgr_client::proto::TransferJob {
+            status: TransferJobStatus::Completed as i32,
+            bytes_transferred: bytes,
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_poll_waits_through_a_volume_manager_restart() {
+    let started = tokio::time::Instant::now();
+    let restart = Duration::from_secs(120);
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let observation = poll_artifact_job_with(
+        "sandbox",
+        JobId::new(),
+        {
+            let probes = std::sync::Arc::clone(&probes);
+            move || {
+                probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let restarting = started.elapsed() < restart;
+                async move {
+                    if restarting {
+                        Err(tonic::Status::unavailable(
+                            "Connection refused (os error 111)",
+                        ))
+                    } else {
+                        Ok(completed_transfer(42))
+                    }
+                }
+            }
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("the transfer completes once volume-manager is back");
+
+    assert_eq!(observation.bytes, 42);
+    assert!(started.elapsed() >= restart);
+    assert!(probes.load(std::sync::atomic::Ordering::SeqCst) > 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_poll_retries_the_upload_once_volume_manager_stays_unreachable() {
+    let started = tokio::time::Instant::now();
+
+    let error = poll_artifact_job_with(
+        "sandbox",
+        JobId::new(),
+        || async {
+            Err(tonic::Status::unavailable(
+                "Connection refused (os error 111)",
+            ))
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, JobError::Retriable(_)), "{error:?}");
+    assert!(started.elapsed() >= pplx_space_volmgr_client::VOLUME_MANAGER_RESTART_BUDGET);
+    assert!(
+        started.elapsed()
+            < pplx_space_volmgr_client::VOLUME_MANAGER_RESTART_BUDGET + Duration::from_secs(5)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_poll_treats_a_missing_volume_manager_socket_as_a_restart() {
+    let started = tokio::time::Instant::now();
+
+    let error = wait_for_artifact_job(
+        &absent_volume_manager_socket(),
+        "sandbox",
+        &JobId::new(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, JobError::Retriable(_)), "{error:?}");
+    assert!(started.elapsed() >= pplx_space_volmgr_client::VOLUME_MANAGER_RESTART_BUDGET);
 }
 
 #[test]
@@ -342,7 +449,7 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
 
     let artifact = "01939e3e-aaaa-7000-8000-000000000003";
     let conn = open_backfill_test_db();
-    insert_artifact(&conn, artifact, None);
+    insert_artifact(&conn, artifact);
     let db = crate::db::SharedConnection::new(conn);
     let payload = reclaim_fixture_payload(artifact, "/unused".into());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -397,12 +504,8 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
             .unwrap();
         let evidence = {
             let conn = db.lock().unwrap();
-            let marker_missing = backup_marker(&conn, artifact).is_none();
-            conn.execute(
-                "UPDATE jobs SET completed_at = '2000-01-01 00:00:00' WHERE job_id = ?1",
-                [&id],
-            )
-            .unwrap();
+            let marker_missing = !backed_up(&conn, artifact, artifact);
+            crate::db::test_fixtures::aged::job_completed_in_2000(&conn, &id.to_string());
             let pruned = pplx_space_common_jobs::db::prune_terminal_jobs(
                 conn.raw(),
                 Duration::from_secs(1),
@@ -417,7 +520,7 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
         release.send(()).unwrap();
         blocker.await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while backup_marker(&db.lock().unwrap(), artifact).is_none() && Instant::now() < deadline {
+        while !backed_up(&db.lock().unwrap(), artifact, artifact) && Instant::now() < deadline {
             tokio::task::yield_now().await;
         }
         evidence
@@ -434,21 +537,16 @@ fn ready_backup_keeps_completed_evidence_when_bookkeeping_misses_execution_deadl
         retained,
         "completed job must protect missing-marker evidence"
     );
-    assert!(backup_marker(&db.lock().unwrap(), artifact).is_some());
+    assert!(backed_up(&db.lock().unwrap(), artifact, artifact));
 }
 
 #[tokio::test(start_paused = true)]
 async fn maintenance_retries_failed_pruning_on_the_next_tick() {
     let conn = open_backfill_test_db();
-    insert_job(
-        &conn,
-        "019d84bd-280d-7331-99c6-000000000002",
-        "completed",
-        &payload_for("absent"),
-    );
+    let job = insert_job(&conn, "completed", &payload_for("absent"));
+    crate::db::test_fixtures::aged::every_job_completed_in_2000(&conn);
     conn.execute_batch(
-        "UPDATE jobs SET completed_at = '2000-01-01 00:00:00';
-         CREATE TABLE prune_attempts (attempt INTEGER);
+        "CREATE TABLE prune_attempts (attempt INTEGER);
          CREATE TRIGGER fail_prune BEFORE DELETE ON jobs BEGIN
              INSERT INTO prune_attempts VALUES (1);
              SELECT RAISE(FAIL, 'injected pruning failure');
@@ -489,12 +587,9 @@ async fn maintenance_retries_failed_pruning_on_the_next_tick() {
     tokio::time::advance(Duration::from_secs(60)).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     let deleted = loop {
-        if pplx_space_common_jobs::db::get_job(
-            db.lock().unwrap().raw(),
-            &"019d84bd-280d-7331-99c6-000000000002".parse().unwrap(),
-        )
-        .unwrap()
-        .is_none()
+        if pplx_space_common_jobs::db::get_job(db.lock().unwrap().raw(), &job)
+            .unwrap()
+            .is_none()
         {
             break true;
         }
@@ -516,8 +611,8 @@ fn pruning_retains_failed_backup_marker_evidence_until_repaired() {
     let conn = open_backfill_test_db();
     let artifact = "01939e3e-aaaa-7000-8000-000000000001";
     let without_evidence = "01939e3e-aaaa-7000-8000-000000000002";
-    insert_artifact(&conn, artifact, None);
-    insert_artifact(&conn, without_evidence, None);
+    insert_artifact(&conn, artifact);
+    insert_artifact(&conn, without_evidence);
     let payload = reclaim_fixture_payload(artifact, "/unused".into());
     conn.execute_batch(
         "CREATE TRIGGER fail_backup_marker BEFORE UPDATE OF backup_completed_at
@@ -526,12 +621,11 @@ fn pruning_retains_failed_backup_marker_evidence_until_repaired() {
     .unwrap();
     // The remote finalize has succeeded, but its local bookkeeping fails.
     assert!(stamp_backup_completed_and_reclaim_stream(&conn, &payload, "attempt", None).is_err());
-    insert_job(&conn, "completed", "completed", &payload_for(artifact));
-    insert_job(&conn, "malformed", "completed", "not-json");
-    insert_job(&conn, "legacy", "completed", r#"{"meta":{}}"#);
-    insert_job(&conn, "gone", "completed", &payload_for("absent"));
-    conn.execute("UPDATE jobs SET completed_at = '2000-01-01 00:00:00'", [])
-        .unwrap();
+    insert_job(&conn, "completed", &payload_for(artifact));
+    insert_job(&conn, "completed", "not-json");
+    insert_job(&conn, "completed", r#"{"meta":{}}"#);
+    insert_job(&conn, "completed", &payload_for("absent"));
+    crate::db::test_fixtures::aged::every_job_completed_in_2000(&conn);
     let prune = || {
         pplx_space_common_jobs::db::prune_terminal_jobs(
             conn.raw(),
@@ -570,7 +664,7 @@ fn pruning_retains_failed_backup_marker_evidence_until_repaired() {
         "repair releases the completed job for ordinary retention"
     );
     assert!(
-        backup_marker(&conn, without_evidence).is_none(),
+        !backed_up(&conn, without_evidence, without_evidence),
         "missing historical evidence never proves remote durability"
     );
 }
@@ -580,32 +674,22 @@ fn backup_marker_repair_bounds_discovery_and_advances_past_retained_evidence() {
     let conn = open_backfill_test_db();
     let artifact = "01939e3e-aaaa-7000-8000-000000000001";
     let inserted_later = "01939e3e-aaaa-7000-8000-000000000002";
-    insert_artifact(&conn, artifact, None);
-    insert_artifact(&conn, inserted_later, None);
-    for index in 0..BACKUP_MARKER_BATCH {
-        insert_job(
-            &conn,
-            &format!("malformed-{index}"),
-            "completed",
-            "not-json",
-        );
+    insert_artifact(&conn, artifact);
+    insert_artifact(&conn, inserted_later);
+    for _ in 0..BACKUP_MARKER_BATCH {
+        insert_job(&conn, "completed", "not-json");
     }
-    insert_job(&conn, "repair", "completed", &payload_for(artifact));
+    insert_job(&conn, "completed", &payload_for(artifact));
     let mut scan = BackupMarkerScan::default();
     let first = backfill_backup_completed_markers(&conn, &mut scan).unwrap();
     assert_eq!(first.examined, BACKUP_MARKER_BATCH);
-    assert!(backup_marker(&conn, artifact).is_none());
-    insert_job(
-        &conn,
-        "inserted-later",
-        "completed",
-        &payload_for(inserted_later),
-    );
+    assert!(!backed_up(&conn, artifact, artifact));
+    insert_job(&conn, "completed", &payload_for(inserted_later));
     let second = backfill_backup_completed_markers(&conn, &mut scan).unwrap();
     assert_eq!(second.examined, 1);
     assert_eq!(second.stamped, 1);
     assert!(
-        backup_marker(&conn, inserted_later).is_none(),
+        !backed_up(&conn, inserted_later, inserted_later),
         "fresh inserts cannot extend the active sweep"
     );
     backfill_backup_completed_markers(&conn, &mut scan).unwrap();
@@ -615,27 +699,55 @@ fn backup_marker_repair_bounds_discovery_and_advances_past_retained_evidence() {
             .stamped,
         1
     );
-    assert!(backup_marker(&conn, inserted_later).is_some());
+    assert!(backed_up(&conn, inserted_later, inserted_later));
 }
 
-fn insert_artifact(conn: &crate::db::Connection, id: &str, backup_completed_at: Option<&str>) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, backup_completed_at
-         ) VALUES (?1, ?1, 'full', 'suspend', NULL, ?1, '0', ?2)",
-        crate::db::fixture::params![id, backup_completed_at],
+/// The artifact `id`, a named snapshot of its own sandbox `id` with no backup
+/// marker: a row an upload's bookkeeping stamps that no sandbox pins.
+fn insert_artifact(conn: &crate::db::Connection, id: &str) {
+    crate::db::publish_named_local_artifact(
+        conn,
+        id,
+        id.parse().unwrap(),
+        pplx_space_snapshot_model::ArtifactKind::Full,
+        &"f-backup".parse().unwrap(),
+        id,
     )
     .unwrap();
 }
 
-fn insert_job(conn: &crate::db::Connection, job_id: &str, status: &str, payload: &str) {
-    conn.execute(
-        "INSERT INTO jobs (job_id, kind, status, payload, subject_id)
-         VALUES (?1, ?2, ?3, ?4, 'some-sandbox-id')",
-        crate::db::fixture::params![job_id, SNAPSHOT_UPLOAD_JOB_KIND, status, payload],
+/// A snapshot-upload job carrying `payload`, submitted and, unless `pending`,
+/// claimed and for `completed` completed, as the worker does; its id.
+fn insert_job(conn: &crate::db::Connection, status: &str, payload: &str) -> JobId {
+    use pplx_space_common_jobs::db;
+    let job_id = JobId::new();
+    db::insert_job(
+        conn.raw(),
+        db::InsertJob {
+            job_id: &job_id,
+            kind: SNAPSHOT_UPLOAD_JOB_KIND,
+            payload,
+            subject_id: Some("some-sandbox-id"),
+            dedup_key: None,
+            max_attempts: 5,
+            traceparent: None,
+            priority: Default::default(),
+        },
     )
     .unwrap();
+    let claimed = match status {
+        "pending" => true,
+        "running" => db::mark_job_running(conn.raw(), &job_id).unwrap(),
+        "completed" => {
+            db::mark_job_running(conn.raw(), &job_id).unwrap()
+                && db::complete_job(conn.raw(), &job_id, 0).unwrap()
+        }
+        other => panic!("no worker leaves a job {other}"),
+    };
+    if !claimed {
+        panic!("job {job_id} did not reach {status}");
+    }
+    job_id
 }
 
 fn payload_for(artifact_id: &str) -> String {
@@ -644,8 +756,8 @@ fn payload_for(artifact_id: &str) -> String {
 
 fn reclaim_fixture_meta(
     rootfs_diff_format: Option<&str>,
-    artifact_kind: Option<pplx_space_common_core::types::ArtifactKind>,
-    artifact_origin: Option<pplx_space_common_core::types::ArtifactOrigin>,
+    artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
+    artifact_origin: Option<pplx_space_snapshot_model::ArtifactOrigin>,
     local_artifact_id: Option<LocalArtifactId>,
 ) -> SnapshotMeta {
     SnapshotMeta {
@@ -688,7 +800,7 @@ fn reclaim_fixture_meta(
 /// of scope.
 #[test]
 fn stream_reclaim_applies_only_to_pinned_btrfs_send_suspend_artifacts() {
-    use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
     let id = LocalArtifactId::new();
     let btrfs = Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1);
 
@@ -734,18 +846,23 @@ fn open_reclaim_test_db() -> crate::db::Connection {
     crate::db::test_conn()
 }
 
-fn insert_reclaim_sandbox(conn: &crate::db::Connection, id: &str, state: &str, pin: &str) {
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin
-         ) VALUES (?1, 'uuid8', ?2, 'seed', 'u', 'fc', '0', '0',
-                   '{}', '{}', '{}', ?3, 'full', 'suspend')",
-        crate::db::fixture::params![id, state, pin],
-    )
-    .unwrap();
+/// A `suspended` sandbox pinning the suspend artifact its suspend published,
+/// with no backup marker: its id and the artifact's.
+fn insert_reclaim_sandbox(conn: &crate::db::Connection) -> (String, String) {
+    let (id, artifact) =
+        crate::db::test_fixtures::state_write_fixtures::insert_suspended_with_artifact(conn);
+    (id, artifact.to_string())
+}
+
+/// [`reclaim_fixture_payload`] of `sandbox_id`'s upload of `artifact_id`.
+fn reclaim_payload(
+    sandbox_id: &str,
+    artifact_id: &str,
+    snapshot_dir: std::path::PathBuf,
+) -> SnapshotUploadJobs {
+    let mut payload = reclaim_fixture_payload(artifact_id, snapshot_dir);
+    payload.meta.sandbox_id = sandbox_id.to_owned();
+    payload
 }
 
 fn write_snapshot_dir_fixture(dir: &std::path::Path) {
@@ -763,8 +880,8 @@ pub(crate) fn reclaim_fixture_payload(
     SnapshotUploadJobs {
         meta: reclaim_fixture_meta(
             Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1),
-            Some(pplx_space_common_core::types::ArtifactKind::Full),
-            Some(pplx_space_common_core::types::ArtifactOrigin::Suspend),
+            Some(pplx_space_snapshot_model::ArtifactKind::Full),
+            Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend),
             Some(artifact_id.parse().unwrap()),
         ),
         snapshot_id: "01939e3e-ffff-7000-8000-000000000001".to_string(),
@@ -784,6 +901,7 @@ pub(crate) fn reclaim_fixture_payload(
         execution_generation: None,
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
+        superseded: false,
     }
 }
 
@@ -793,38 +911,20 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
     let artifact = "01939e3e-eeee-7000-8000-000000000020";
     let mut payload = reclaim_fixture_payload(artifact, "/space/cache/snapshot".into());
     let prepared_json = serde_json::to_string(&payload).unwrap();
-    insert_job(
-        &conn,
-        "019d84bd-280d-7331-99c6-000000000003",
-        "pending",
-        &prepared_json,
-    );
-    insert_job(
-        &conn,
-        "019d84bd-280d-7331-99c6-000000000004",
-        "running",
-        &prepared_json,
-    );
+    let pending = insert_job(&conn, "pending", &prepared_json);
+    let running = insert_job(&conn, "running", &prepared_json);
     payload.deferred_metadata = true;
     payload.meta.rootfs_send_source_id = Some(uuid::Uuid::now_v7());
     payload.job_ids = vec![JobId::new(), JobId::new(), JobId::new()];
     let db = crate::db::SharedConnection::new(conn);
 
-    for job_id in [
-        "019d84bd-280d-7331-99c6-000000000003",
-        "019d84bd-280d-7331-99c6-000000000004",
-    ] {
-        persist_submitted_transfer_ids(&db, &job_id.parse().unwrap(), &payload).unwrap();
+    for job_id in [pending, running] {
+        persist_submitted_transfer_ids(&db, &job_id, &payload).unwrap();
 
-        let persisted: String = db
-            .lock()
+        let persisted = crate::db::read::cleanup_job(&db.lock().unwrap(), &job_id)
             .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE job_id = ?1",
-                [job_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+            .unwrap()
+            .payload;
         let recovered: SnapshotUploadJobs = serde_json::from_str(&persisted).unwrap();
         assert_eq!(recovered.job_ids, payload.job_ids);
         assert!(recovered.deferred_metadata);
@@ -836,16 +936,11 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
         // poll this handle instead of recreating the sidecar after teardown.
         let mut finalized = recovered;
         finalized.job_ids.push(JobId::new());
-        persist_submitted_transfer_ids(&db, &job_id.parse().unwrap(), &finalized).unwrap();
-        let saved: String = db
-            .lock()
+        persist_submitted_transfer_ids(&db, &job_id, &finalized).unwrap();
+        let saved = crate::db::read::cleanup_job(&db.lock().unwrap(), &job_id)
             .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE job_id = ?1",
-                [job_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+            .unwrap()
+            .payload;
         let restarted: SnapshotUploadJobs = serde_json::from_str(&saved).unwrap();
         assert_eq!(restarted.job_ids, finalized.job_ids);
     }
@@ -872,13 +967,14 @@ fn only_exact_prepared_intents_begin_in_the_worker() {
     assert!(!prepared_upload_requires_begin(&legacy));
 }
 
-fn backup_marker(conn: &crate::db::Connection, artifact_id: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-        crate::db::fixture::params![artifact_id],
-        |r| r.get(0),
-    )
-    .unwrap()
+/// Whether `sandbox_id`'s artifact row `artifact_id`, which must exist, has
+/// its backup marker.
+fn backed_up(conn: &crate::db::Connection, artifact_id: &str, sandbox_id: &str) -> bool {
+    let (_, _, _, backed_up) =
+        crate::db::local_artifact_leases::gc_checkout_evidence(conn, artifact_id, sandbox_id)
+            .unwrap()
+            .expect("the artifact row");
+    backed_up
 }
 
 /// The combined bookkeeping step stamps the durability marker and
@@ -888,17 +984,15 @@ fn backup_marker(conn: &crate::db::Connection, artifact_id: &str) -> Option<Stri
 #[test]
 fn bookkeeping_stamps_marker_and_deletes_only_the_stream() {
     let conn = open_reclaim_test_db();
-    let artifact = "01939e3e-eeee-7000-8000-000000000001";
-    insert_artifact(&conn, artifact, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspended", artifact);
+    let (sandbox, artifact) = insert_reclaim_sandbox(&conn);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
-    let payload = reclaim_fixture_payload(artifact, snapshot_dir.clone());
+    let payload = reclaim_payload(&sandbox, &artifact, snapshot_dir.clone());
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "backup-1", None).unwrap();
 
-    assert!(backup_marker(&conn, artifact).is_some(), "marker stamped");
+    assert!(backed_up(&conn, &artifact, &sandbox), "marker stamped");
     assert!(!snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME).exists());
     assert!(snapshot_dir.join("memory").exists());
     assert!(snapshot_dir.join("vmstate").exists());
@@ -913,17 +1007,16 @@ fn bookkeeping_stamps_marker_and_deletes_only_the_stream() {
 fn bookkeeping_keeps_the_stream_when_pin_moved() {
     let conn = open_reclaim_test_db();
     let uploaded = "01939e3e-eeee-7000-8000-000000000001";
-    let newer = "01939e3e-eeee-7000-8000-000000000002";
-    insert_artifact(&conn, uploaded, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspended", newer);
+    insert_artifact(&conn, uploaded);
+    let (sandbox, _newer) = insert_reclaim_sandbox(&conn);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
-    let payload = reclaim_fixture_payload(uploaded, snapshot_dir.clone());
+    let payload = reclaim_payload(&sandbox, uploaded, snapshot_dir.clone());
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "backup-1", None).unwrap();
 
-    assert!(backup_marker(&conn, uploaded).is_some(), "marker stamped");
+    assert!(backed_up(&conn, uploaded, uploaded), "marker stamped");
     assert!(snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME).exists());
 }
 
@@ -931,16 +1024,16 @@ fn bookkeeping_keeps_the_stream_when_pin_moved() {
 fn disk_operation_backup_stamps_its_durability_marker() {
     let conn = open_reclaim_test_db();
     let artifact = "01939e3e-eeee-7000-8000-000000000010";
-    insert_artifact(&conn, artifact, None);
+    insert_artifact(&conn, artifact);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
     let mut payload = reclaim_fixture_payload(artifact, snapshot_dir.clone());
-    payload.meta.artifact_kind = Some(pplx_space_common_core::types::ArtifactKind::Disk);
+    payload.meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "fork-backup-1", None).unwrap();
 
-    assert!(backup_marker(&conn, artifact).is_some(), "marker stamped");
+    assert!(backed_up(&conn, artifact, artifact), "marker stamped");
     assert!(snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME).exists());
 }
 
@@ -951,13 +1044,18 @@ fn disk_operation_backup_stamps_its_durability_marker() {
 #[test]
 fn bookkeeping_keeps_the_stream_when_not_suspended() {
     let conn = open_reclaim_test_db();
-    let artifact = "01939e3e-eeee-7000-8000-000000000003";
-    insert_artifact(&conn, artifact, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspending", artifact);
+    // A teardown suspend that staged its capture pins it while `suspending`.
+    let sandbox = pplx_space_sandbox_model::SandboxId::new();
+    let artifact = crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox(
+        &conn,
+        sandbox,
+        pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
+    )
+    .to_string();
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
-    let payload = reclaim_fixture_payload(artifact, snapshot_dir.clone());
+    let payload = reclaim_payload(&sandbox.to_string(), &artifact, snapshot_dir.clone());
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "backup-1", None).unwrap();
 
@@ -970,17 +1068,15 @@ fn bookkeeping_keeps_the_stream_when_not_suspended() {
 #[test]
 fn bookkeeping_tolerates_an_absent_stream() {
     let conn = open_reclaim_test_db();
-    let artifact = "01939e3e-eeee-7000-8000-000000000004";
-    insert_artifact(&conn, artifact, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspended", artifact);
+    let (sandbox, artifact) = insert_reclaim_sandbox(&conn);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
-    let payload = reclaim_fixture_payload(artifact, snapshot_dir);
+    let payload = reclaim_payload(&sandbox, &artifact, snapshot_dir);
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "backup-1", None).unwrap();
 
-    assert!(backup_marker(&conn, artifact).is_some(), "marker stamped");
+    assert!(backed_up(&conn, &artifact, &sandbox), "marker stamped");
 }
 
 /// The backfill must repair the two known gaps — artifacts
@@ -995,16 +1091,20 @@ fn backfill_stamps_unmarked_artifacts_and_buckets_the_rest() {
     let marked = "01939e3e-aaaa-7000-8000-000000000002";
     let pending_only = "01939e3e-aaaa-7000-8000-000000000003";
     let row_gone = "01939e3e-aaaa-7000-8000-000000000004";
-    insert_artifact(&conn, unmarked, None);
-    insert_artifact(&conn, marked, Some("123"));
-    insert_artifact(&conn, pending_only, None);
+    insert_artifact(&conn, unmarked);
+    insert_artifact(&conn, marked);
+    // A marker the upload's bookkeeping already stamped. Production reads it
+    // only as set or unset, so the backfill's counts check that its stamp
+    // skipped this artifact, not the stored value.
+    crate::db::mark_local_artifact_backup_completed(&conn, marked).unwrap();
+    insert_artifact(&conn, pending_only);
 
-    insert_job(&conn, "j-unmarked", "completed", &payload_for(unmarked));
-    insert_job(&conn, "j-marked", "completed", &payload_for(marked));
-    insert_job(&conn, "j-row-gone", "completed", &payload_for(row_gone));
-    insert_job(&conn, "j-legacy", "completed", r#"{"meta":{}}"#);
-    insert_job(&conn, "j-bad", "completed", "not-json");
-    insert_job(&conn, "j-pending", "pending", &payload_for(pending_only));
+    insert_job(&conn, "completed", &payload_for(unmarked));
+    insert_job(&conn, "completed", &payload_for(marked));
+    insert_job(&conn, "completed", &payload_for(row_gone));
+    insert_job(&conn, "completed", r#"{"meta":{}}"#);
+    insert_job(&conn, "completed", "not-json");
+    insert_job(&conn, "pending", &payload_for(pending_only));
 
     let report =
         backfill_backup_completed_markers(&conn, &mut BackupMarkerScan::default()).unwrap();
@@ -1015,34 +1115,16 @@ fn backfill_stamps_unmarked_artifacts_and_buckets_the_rest() {
     assert_eq!(report.malformed_payload, 1);
     assert_eq!(report.total_scanned(), 5);
 
-    let stamped_at: Option<String> = conn
-        .query_row(
-            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![unmarked],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(stamped_at.is_some(), "completed upload must be stamped");
-
-    // The pre-existing marker is preserved, not overwritten.
-    let preserved: String = conn
-        .query_row(
-            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![marked],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(preserved, "123");
+    assert!(
+        backed_up(&conn, unmarked, unmarked),
+        "completed upload must be stamped"
+    );
 
     // Pending job's artifact stays unmarked.
-    let untouched: Option<String> = conn
-        .query_row(
-            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![pending_only],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(untouched.is_none(), "pending upload must not be stamped");
+    assert!(
+        !backed_up(&conn, pending_only, pending_only),
+        "pending upload must not be stamped"
+    );
 
     // Idempotent: a second run stamps nothing new.
     let second =
@@ -1057,16 +1139,14 @@ fn backfill_stamps_unmarked_artifacts_and_buckets_the_rest() {
 #[test]
 fn bookkeeping_switches_a_retained_sidecar_to_the_image_before_reclaiming() {
     let conn = open_reclaim_test_db();
-    let artifact = "01939e3e-eeee-7000-8000-000000000001";
-    insert_artifact(&conn, artifact, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspended", artifact);
+    let (sandbox, artifact) = insert_reclaim_sandbox(&conn);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
     let stream_len = std::fs::metadata(snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME))
         .unwrap()
         .len();
-    let mut payload = reclaim_fixture_payload(artifact, snapshot_dir.clone());
+    let mut payload = reclaim_payload(&sandbox, &artifact, snapshot_dir.clone());
     payload.meta.rootfs_send_source_id = Some(uuid::Uuid::now_v7());
     let vm = crate::snapshot_upload::vm_artifacts_for_format(SuspendSnapshotFormat::BtrfsSend);
     let local =
@@ -1084,7 +1164,7 @@ fn bookkeeping_switches_a_retained_sidecar_to_the_image_before_reclaiming() {
     };
 
     stamp_backup_completed_and_reclaim_stream(&conn, &payload, "backup-1", None).unwrap();
-    assert!(backup_marker(&conn, artifact).is_some(), "marker stamped");
+    assert!(backed_up(&conn, &artifact, &sandbox), "marker stamped");
     assert!(snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME).exists());
 
     // An earlier reclaim rewrote the sidecar and was interrupted before it
@@ -1131,14 +1211,12 @@ fn ready_backup_returns_before_the_retained_source_is_inspected() {
     }
 
     let conn = open_reclaim_test_db();
-    let artifact = "01939e3e-eeee-7000-8000-000000000002";
-    insert_artifact(&conn, artifact, None);
-    insert_reclaim_sandbox(&conn, "sbx-reclaim", "suspended", artifact);
+    let (sandbox, artifact) = insert_reclaim_sandbox(&conn);
     let tmp = tempfile::tempdir().unwrap();
     let snapshot_dir = tmp.path().join("snapshot");
     write_snapshot_dir_fixture(&snapshot_dir);
     let stream = snapshot_dir.join(ROOTFS_BTRFS_SEND_FILENAME);
-    let mut payload = reclaim_fixture_payload(artifact, snapshot_dir.clone());
+    let mut payload = reclaim_payload(&sandbox, &artifact, snapshot_dir.clone());
     payload.meta.rootfs_send_source_id = Some(uuid::Uuid::now_v7());
     let vm = crate::snapshot_upload::vm_artifacts_for_format(SuspendSnapshotFormat::BtrfsSend);
     crate::snapshot_upload::write_snapshot_metadata(&payload.meta, &snapshot_dir, &vm, None)
@@ -1165,11 +1243,11 @@ fn ready_backup_returns_before_the_retained_source_is_inspected() {
         // The marker is stamped by a blocking task that waits on nothing but
         // the database; the stream waits for the gated inspection.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while backup_marker(&db.lock().unwrap(), artifact).is_none() && Instant::now() < deadline {
+        while !backed_up(&db.lock().unwrap(), &artifact, &sandbox) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            backup_marker(&db.lock().unwrap(), artifact).is_some(),
+            backed_up(&db.lock().unwrap(), &artifact, &sandbox),
             "the durability marker never waits for the inspection"
         );
         assert!(stream.exists(), "an unanswered inspection keeps the stream");
@@ -1179,7 +1257,7 @@ fn ready_backup_returns_before_the_retained_source_is_inspected() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!stream.exists(), "the verified image lets reclaim proceed");
-        assert!(backup_marker(&db.lock().unwrap(), artifact).is_some());
+        assert!(backed_up(&db.lock().unwrap(), &artifact, &sandbox));
     });
     drop(runtime);
 }
@@ -1189,9 +1267,9 @@ fn ready_backup_returns_before_the_retained_source_is_inspected() {
 /// verbatim, and carry nothing when the capture host was unknown.
 #[test]
 fn begin_request_carries_the_recorded_capture_host_cpu() {
-    use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_spec::{ExecutionMetadata, HostCpu, SnapshotExecutionMetadata};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
     let execution = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
         Arch::X86_64,
@@ -1224,9 +1302,9 @@ fn begin_request_carries_the_recorded_capture_host_cpu() {
 /// for a marked capture.
 #[test]
 fn begin_request_carries_the_capture_generation_mark() {
-    use pplx_space_common_core::types::ExecutionGeneration;
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
+    use pplx_space_sandbox_model::ExecutionGeneration;
 
     let artifact_id = "01939e3e-eeee-7000-8000-000000000051";
     for names_capture in [false, true] {
@@ -1254,9 +1332,9 @@ fn begin_request_carries_the_capture_generation_mark() {
 /// verdict-only requests, left a row for the probe to close.
 #[test]
 fn verdict_only_begin_is_requested_and_its_echo_read() {
-    use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
     let execution = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
         Arch::X86_64,
@@ -1304,72 +1382,141 @@ fn absent_volume_manager_socket() -> std::path::PathBuf {
 #[test]
 fn suspend_uncommitted_follows_the_row_state_and_its_pin() {
     use crate::state::{SandboxState, SandboxStatus};
-    use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
-    let capture = LocalArtifactId::new();
-    let pinned = capture.to_string();
-    let other = LocalArtifactId::new().to_string();
+    use crate::db::test_fixtures::state_write_fixtures::{
+        apply_edge, insert_row, insert_suspended_with_artifact, snapshot_path,
+    };
+
+    /// How a case's row reaches its state, and whether its own capture is the
+    /// one it pins.
+    #[derive(Clone, Copy, Debug)]
+    enum Seed {
+        /// Rolled back to `paused`, which restores the previous pin.
+        PausedPinningAnother,
+        /// Resumed from that rollback with this capture pinned.
+        StartedPinningCapture,
+        Inserted(SandboxStatus),
+        /// A node-local suspend before its cleanup completes, or one begun
+        /// after a rollback: neither has pinned this capture.
+        NodeLocalSuspending,
+        /// A teardown suspend that staged another capture.
+        TeardownStagedAnother,
+        /// A teardown suspend that staged this capture.
+        TeardownStagedCapture,
+        SuspendedPinningCapture,
+        /// A later suspend committed another capture.
+        SuspendedPinningAnother,
+        /// A suspend whose cleanup pinned another capture.
+        CleanupPinningAnother,
+    }
+
+    /// Paused `id`, pinning `artifact` as a rolled-back published suspend does.
+    fn roll_back_to_paused(conn: &crate::db::Connection, artifact: LocalArtifactId) -> String {
+        let id = insert_row(conn, SandboxState::Paused);
+        if !crate::db::begin_suspend(conn, &id, artifact).unwrap() {
+            panic!("{id} did not begin suspending");
+        }
+        let expected = crate::db::get_sandbox(conn, &id).unwrap().unwrap();
+        if !crate::db::rollback_published_suspend_to_paused(
+            conn,
+            &expected,
+            artifact,
+            &snapshot_path(&id),
+        )
+        .unwrap()
+        {
+            panic!("{id} did not roll back to paused");
+        }
+        id
+    }
+
+    /// The case's sandbox and the capture its upload names.
+    fn seed(conn: &crate::db::Connection, seed: Seed) -> (String, LocalArtifactId) {
+        let capture = LocalArtifactId::new();
+        let teardown = |conn| {
+            let id = pplx_space_sandbox_model::SandboxId::new();
+            let staged =
+                crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox(
+                    conn,
+                    id,
+                    pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
+                );
+            (id.to_string(), staged)
+        };
+        match seed {
+            Seed::PausedPinningAnother => {
+                (roll_back_to_paused(conn, LocalArtifactId::new()), capture)
+            }
+            Seed::StartedPinningCapture => {
+                let id = roll_back_to_paused(conn, capture);
+                apply_edge(conn, &id, &crate::db::edges::RESUME_BEGIN);
+                apply_edge(conn, &id, &crate::db::edges::RESUME_COMPLETE);
+                (id, capture)
+            }
+            Seed::Inserted(status) => (insert_row(conn, status), capture),
+            Seed::NodeLocalSuspending => {
+                let id = insert_row(conn, SandboxState::Paused);
+                if !crate::db::begin_suspend(conn, &id, LocalArtifactId::new()).unwrap() {
+                    panic!("{id} did not begin suspending");
+                }
+                (id, capture)
+            }
+            Seed::TeardownStagedAnother => (teardown(conn).0, capture),
+            Seed::TeardownStagedCapture => teardown(conn),
+            Seed::SuspendedPinningCapture => insert_suspended_with_artifact(conn),
+            Seed::SuspendedPinningAnother => (insert_suspended_with_artifact(conn).0, capture),
+            Seed::CleanupPinningAnother => {
+                let id = insert_row(conn, SandboxState::Paused);
+                if !crate::db::begin_suspend(conn, &id, LocalArtifactId::new()).unwrap() {
+                    panic!("{id} did not begin suspending");
+                }
+                crate::db::pin_suspended_artifact_for_cleanup(
+                    conn,
+                    &id,
+                    LocalArtifactId::new(),
+                    &snapshot_path(&id),
+                )
+                .unwrap();
+                (id, capture)
+            }
+        }
+    }
+
     let cases = [
-        // Rolled back to `paused`, which restores the previous pin.
-        (SandboxState::Paused.into(), Some(other.as_str()), true),
-        (SandboxState::Started.into(), Some(pinned.as_str()), true),
-        (SandboxState::Restoring.into(), None, true),
-        // A node-local suspend before its cleanup completes, or one begun
-        // after a rollback: neither has pinned this capture.
-        (SandboxState::Suspending.into(), None, true),
-        (SandboxState::Suspending.into(), Some(other.as_str()), true),
-        // A teardown suspend that staged this capture.
-        (
-            SandboxState::Suspending.into(),
-            Some(pinned.as_str()),
-            false,
-        ),
-        (SandboxState::Suspended.into(), Some(pinned.as_str()), false),
-        // A later suspend committed another capture.
-        (SandboxState::Suspended.into(), Some(other.as_str()), true),
-        (SandboxStatus::CLEANUP_REQUIRED, Some(other.as_str()), false),
-        (SandboxStatus::CLEANUP_FAILED, None, false),
-        (SandboxState::Quarantined.into(), None, true),
-        (SandboxState::Stopped.into(), None, false),
+        (Seed::PausedPinningAnother, true),
+        (Seed::StartedPinningCapture, true),
+        (Seed::Inserted(SandboxState::Restoring.into()), true),
+        (Seed::NodeLocalSuspending, true),
+        (Seed::TeardownStagedAnother, true),
+        (Seed::TeardownStagedCapture, false),
+        (Seed::SuspendedPinningCapture, false),
+        (Seed::SuspendedPinningAnother, true),
+        (Seed::CleanupPinningAnother, false),
+        (Seed::Inserted(SandboxStatus::CLEANUP_FAILED), false),
+        (Seed::Inserted(SandboxState::Quarantined.into()), true),
+        (Seed::Inserted(SandboxState::Stopped.into()), false),
     ];
     let conn = crate::db::test_conn();
-    for (index, (state, pin, _)) in cases.iter().enumerate() {
-        let (lifecycle, cleanup_state) =
-            crate::db::test_fixtures::state_write_fixtures::stored_columns(*state);
-        conn.execute(
-            "INSERT INTO sandboxes (
-                 id, uuid8, state, cleanup_state, template, user, runtime, created_at,
-                 updated_at, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-                 current_local_artifact_id, current_local_artifact_kind,
-                 current_local_artifact_origin
-             ) VALUES (?1, 'uuid8', ?2, ?6, 'seed', 'u', 'fc', '0', '0',
-                       '{}', '{}', '{}', ?3, ?4, ?5)",
-            crate::db::fixture::params![
-                format!("sbx-{index}"),
-                lifecycle,
-                pin,
-                pin.map(|_| "full"),
-                pin.map(|_| "suspend"),
-                cleanup_state,
-            ],
-        )
-        .unwrap();
-    }
+    let seeded: Vec<_> = cases.iter().map(|(case, _)| seed(&conn, *case)).collect();
     let db = crate::db::SharedConnection::new(conn);
-    let meta = |sandbox_id: &str, origin: ArtifactOrigin| SnapshotMeta {
+    let meta = |sandbox_id: &str, capture, origin: ArtifactOrigin| SnapshotMeta {
         sandbox_id: sandbox_id.to_owned(),
         ..reclaim_fixture_meta(None, Some(ArtifactKind::Full), Some(origin), Some(capture))
     };
 
-    let answers: Vec<_> = (0..cases.len())
-        .map(|index| {
-            suspend_uncommitted(&db, &meta(&format!("sbx-{index}"), ArtifactOrigin::Suspend))
-                .unwrap()
+    let answers: Vec<_> = seeded
+        .iter()
+        .map(|(id, capture)| {
+            suspend_uncommitted(&db, &meta(id, *capture, ArtifactOrigin::Suspend)).unwrap()
         })
         .collect();
-    let expected: Vec<_> = cases.iter().map(|(_, _, expected)| *expected).collect();
+    let expected: Vec<_> = cases.iter().map(|(_, expected)| *expected).collect();
     assert_eq!(answers, expected, "{cases:?}");
 
-    assert!(!suspend_uncommitted(&db, &meta("sbx-absent", ArtifactOrigin::Suspend)).unwrap());
-    assert!(!suspend_uncommitted(&db, &meta("sbx-0", ArtifactOrigin::Stop)).unwrap());
+    let (first, capture) = &seeded[0];
+    assert!(
+        !suspend_uncommitted(&db, &meta("sbx-absent", *capture, ArtifactOrigin::Suspend)).unwrap()
+    );
+    assert!(!suspend_uncommitted(&db, &meta(first, *capture, ArtifactOrigin::Stop)).unwrap());
 }

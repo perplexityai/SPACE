@@ -379,7 +379,8 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
 
 #[test]
 fn separate_operation_requires_a_kubernetes_route_but_not_an_api_supplied_node() {
-    use pplx_space_common_core::types::{ExecutionGeneration, NodeManagedBy, RouteGeneration};
+    use pplx_space_node_model::NodeManagedBy;
+    use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
     let attempt = SandboxActivationAttemptId::new();
     let route = SpaceApiRouteIdentity {
         route_generation: Some(RouteGeneration::new(7).unwrap()),
@@ -1171,14 +1172,29 @@ async fn a_start_does_not_wake_a_waiter_on_another_transition() {
 /// A `Starting` sandbox with the runtime a readiness probe connects to: a
 /// pool donor's, which the trusted probe reaches without a route identity.
 fn insert_starting_sandbox_with_runtime(conn: &crate::db::Connection, id: &str) {
-    super::super::tests::service_tests::insert_test_sandbox_with_runtime(
-        conn,
+    crate::db::test_fixtures::state_write_fixtures::with_sandbox_params(
         id,
-        SandboxState::Started,
+        SandboxState::Starting,
+        |params| params.pool_template = Some("seed"),
+        |params| crate::db::insert_sandbox(conn, params).unwrap(),
     );
-    conn.execute(
-        "UPDATE sandboxes SET state = ?1, pool_template = 'seed' WHERE id = ?2",
-        [SandboxState::Starting.as_str(), id],
+    crate::db::update_runtime_fields(
+        conn,
+        id.parse().unwrap(),
+        crate::db::RuntimeFields {
+            uid: 10000,
+            slot: 7,
+            guest_cid: 37,
+            pid: std::process::id(),
+            spaced_host_pid: Some(10001),
+            netgtw_pid: 10002,
+            vsock_uds_path: "/space/run/firecracker/sandboxes/test/root/v.sock",
+            api_socket_path: "/space/run/firecracker/sandboxes/test/api.sock",
+            spaced_endpoint_proof: None,
+            space_api_route_identity: pplx_space_sandbox_model::SpaceApiRouteIdentity::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+        },
     )
     .unwrap();
 }

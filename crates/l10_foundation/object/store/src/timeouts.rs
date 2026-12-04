@@ -29,13 +29,14 @@
 //!   one upload share the link, 16 at a time by default. Check
 //!   `space.object_store.s3.attempt_failed` before tuning this bound.
 //! - Server-side: S3 holds a `CopyObject` or `UploadPartCopy` request open
-//!   while it copies the data, and answers `CompleteMultipartUpload` only
-//!   once it has assembled the parts, so these wait on work proportional to
-//!   the object's size rather than on a metadata lookup.
+//!   while it copies up to one part of data (capped at 4 GiB), and answers
+//!   `CompleteMultipartUpload` only once it has assembled the parts, so these
+//!   wait on work proportional to the part size (or part count) rather than on
+//!   a metadata lookup.
 //!
-//! The body-upload bound assumes the default 256 MiB multipart part: a
-//! larger `SPACE_OBJECT_STORE_MULTIPART_PART_SIZE_BYTES` needs a
-//! proportionally larger body-upload attempt timeout.
+//! The body-upload and server-side bounds assume the default 256 MiB multipart
+//! part: a larger `SPACE_OBJECT_STORE_MULTIPART_PART_SIZE_BYTES` needs
+//! proportionally larger body-upload and server-side attempt timeouts.
 
 use std::ops::RangeInclusive;
 use std::time::Duration;

@@ -14,7 +14,7 @@ use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{Region, RequestChecksumCalculation, StalledStreamProtectionConfig};
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
-use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::primitives::{ByteStream, ByteStreamError, Length};
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_sdk_s3::{Client, Config};
@@ -32,10 +32,17 @@ use tracing::{Instrument, debug, info, warn};
 use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, s3_http_client};
 
 mod attempts;
+mod cached_credentials;
+pub use cached_credentials::CachedDefaultChainCredentials;
 mod content_md5;
 mod copy;
+pub use copy::CopyStorageClass;
 mod download;
+#[cfg(test)]
+mod get_bytes_bounded_tests;
 pub mod metrics;
+#[cfg(test)]
+mod put_if_absent_tests;
 #[cfg(test)]
 mod test_support;
 mod timeouts;
@@ -87,7 +94,8 @@ impl ObjectCredentials {
     }
 }
 
-/// Why [`ObjectCredentials::from_default_chain`] could not produce credentials.
+/// Why [`ObjectCredentials::from_default_chain`] or
+/// [`CachedDefaultChainCredentials::resolve`] could not produce credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectCredentialsError {
     /// No provider at all is configured for this process. On EKS this means the
@@ -121,6 +129,16 @@ pub struct ObjectMeta {
     pub etag: Option<String>,
 }
 
+/// What [`ObjectStore::put_bytes_if_absent`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PutIfAbsent {
+    /// No object was at the key, and the body is now there.
+    Created,
+    /// An object was already at the key. It's unchanged and the body wasn't
+    /// written.
+    AlreadyExists,
+}
+
 /// Errors raised by [`ObjectStore`] implementations.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectStoreError {
@@ -134,15 +152,25 @@ pub enum ObjectStoreError {
     Multipart(String),
     #[error("S3 server-side copy failed: {0}")]
     Copy(String),
+    #[error("this object store cannot apply or verify the requested copy storage class")]
+    CopyStorageClassUnsupported,
+    #[error("copied object has backend storage class {actual}, not the requested {expected} class")]
+    CopyStorageClassMismatch {
+        expected: CopyStorageClass,
+        actual: String,
+    },
     #[error("S3 get_object failed: {0}")]
     Get(String),
-    /// Object does not exist at `key`. Surfaces from `get_bytes` and
-    /// `get_file` when S3 returns `NoSuchKey`. `head` already returns
-    /// `Ok(None)` for the same condition (Option-shaped existence
-    /// check), so this variant only appears on read paths that assume
+    /// Object does not exist at `key`. Surfaces from `get_bytes`,
+    /// `get_bytes_bounded`, and `get_file` when S3 returns `NoSuchKey`. `head`
+    /// already returns `Ok(None)` for the same condition (Option-shaped
+    /// existence check), so this variant only appears on read paths that assume
     /// the object exists.
     #[error("object not found at key: {key}")]
     NotFound { key: String },
+    /// Object at `key` exceeds `max_bytes` for a bounded in-memory read.
+    #[error("object at key {key} exceeds {max_bytes}-byte limit")]
+    ObjectTooLarge { key: String, max_bytes: u64 },
     /// Credentials are invalid or are not authorized for the requested object.
     #[error("object-store access denied: {message}")]
     PermissionDenied { message: String },
@@ -286,10 +314,30 @@ pub trait ObjectStore: Send + Sync {
         body: Bytes,
     ) -> Result<(), ObjectStoreError>;
 
+    /// Uploads `body` as a single object only if nothing is at `target` yet,
+    /// atomically: of two concurrent calls for one key, one creates the object
+    /// and the other reports [`PutIfAbsent::AlreadyExists`]. An existing
+    /// object is never replaced.
+    ///
+    /// Defaults to refusing, like [`Self::copy_object`]: a check-then-put
+    /// fallback would let a concurrent writer's object be replaced, which is
+    /// what a caller asking for this is guarding against.
+    async fn put_bytes_if_absent(
+        &self,
+        _creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        _body: Bytes,
+    ) -> Result<PutIfAbsent, ObjectStoreError> {
+        Err(ObjectStoreError::Put(format!(
+            "this object store can't create {}/{} conditionally",
+            target.bucket, target.key,
+        )))
+    }
+
     /// Copies one object to another location without the bytes passing through
     /// this process, which is what lets a caller move a multi-GiB artifact
-    /// between buckets. `source_size` is the size the caller already probed;
-    /// see the S3 implementation for why it is a parameter.
+    /// between buckets. `source_meta` is the metadata the caller already probed;
+    /// see the S3 implementation for how its size and ETag are used.
     ///
     /// Defaults to refusing rather than falling back to get-then-put: the
     /// fallback would silently stream tens of gigabytes through a caller that
@@ -300,7 +348,7 @@ pub trait ObjectStore: Send + Sync {
         _creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         _dest: ObjectTarget<'_>,
-        _source_size: u64,
+        _source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
         Err(ObjectStoreError::Copy(format!(
             "this object store cannot copy {}/{} server-side",
@@ -308,14 +356,53 @@ pub trait ObjectStore: Send + Sync {
         )))
     }
 
-    /// Reads the entire object body into memory. Use only for small
-    /// JSON-shaped artifacts (metadata, manifest); large blobs should go
-    /// through [`Self::get_file`].
+    /// Copies server-side and reads the destination metadata, succeeding
+    /// only if it matches the requested storage class. A destination that
+    /// reports no class is in the backend's default class, which is `Hot`;
+    /// only `Cold` is confirmed by an explicit answer.
+    async fn copy_object_with_storage_class(
+        &self,
+        _creds: &ObjectCredentials,
+        _source: ObjectTarget<'_>,
+        _dest: ObjectTarget<'_>,
+        _source_meta: &ObjectMeta,
+        _storage_class: CopyStorageClass,
+    ) -> Result<ObjectMeta, ObjectStoreError> {
+        Err(ObjectStoreError::CopyStorageClassUnsupported)
+    }
+
+    /// Reads the entire object body into memory. Prefer
+    /// [`Self::get_bytes_bounded`] so an unexpectedly large object cannot grow
+    /// the buffer without bound; large blobs belong on [`Self::get_file`].
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
     ) -> Result<Vec<u8>, ObjectStoreError>;
+
+    /// Reads an object body of at most `max_bytes` into memory, returning
+    /// [`ObjectStoreError::ObjectTooLarge`] if the stored object exceeds
+    /// `max_bytes`.
+    ///
+    /// The default implementation delegates to [`Self::get_bytes`] and checks
+    /// the returned length so in-memory test fakes need not override it;
+    /// [`S3ObjectStore`] enforces the cap while streaming the response body.
+    async fn get_bytes_bounded(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        let key = target.key;
+        let body = self.get_bytes(creds, target).await?;
+        if body.len() as u64 > max_bytes {
+            return Err(ObjectStoreError::ObjectTooLarge {
+                key: key.to_string(),
+                max_bytes,
+            });
+        }
+        Ok(body)
+    }
 
     /// Uploads the file at `src`. The implementation chooses single-shot or
     /// multipart based on size. Returns the number of bytes uploaded.
@@ -786,7 +873,8 @@ impl S3ObjectStore {
     ///
     /// - `SPACE_OBJECT_STORE_MULTIPART_PART_SIZE_BYTES`: 8 MiB ..= 5 GiB
     ///   (S3's hard limit is 5 MiB; SPACE uses an 8 MiB policy floor).
-    ///   Governs multipart uploads only.
+    ///   Governs multipart uploads and server-side copies (copies cap it at
+    ///   4 GiB).
     /// - `SPACE_OBJECT_STORE_MULTIPART_CONCURRENCY`: 1..=64 multipart upload
     ///   tasks (soft cap to bound transient memory; each in-flight part
     ///   buffers `part_size` bytes).
@@ -802,9 +890,9 @@ impl S3ObjectStore {
     /// - `SPACE_OBJECT_STORE_{REQUEST,BODY_UPLOAD,SERVER_SIDE}_ATTEMPT_TIMEOUT_SECS`:
     ///   5..=21600, defaults 10, 60, and 30. Bound each attempt of an
     ///   operation in that class; see `timeouts` for which operations each
-    ///   class holds and the reasoning behind the defaults. The
-    ///   body-upload default fits one 256 MiB part, so raise it with the part
-    ///   size.
+    ///   class holds and the reasoning behind the defaults. The body-upload
+    ///   and server-side defaults fit one 256 MiB part, so raise them with the
+    ///   part size.
     /// - `SPACE_OBJECT_STORE_{REQUEST,BODY_UPLOAD,SERVER_SIDE}_OPERATION_TIMEOUT_SECS`:
     ///   5..=86400, default three attempt timeouts plus 5 s of retry backoff
     ///   (35, 185, and 95). Bound an operation across all of its retries.
@@ -905,17 +993,12 @@ impl S3ObjectStore {
     }
 }
 
-#[async_trait]
-impl ObjectStore for S3ObjectStore {
-    fn streaming_upload(&self) -> Option<&dyn StreamingUpload> {
-        Some(self)
-    }
-
-    async fn head(
+impl S3ObjectStore {
+    async fn head_object(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
-    ) -> Result<Option<ObjectMeta>, ObjectStoreError> {
+    ) -> Result<Option<HeadObjectOutput>, ObjectStoreError> {
         match self
             .base
             .head_object()
@@ -926,10 +1009,7 @@ impl ObjectStore for S3ObjectStore {
             .send()
             .await
         {
-            Ok(resp) => Ok(Some(ObjectMeta {
-                size: resp.content_length().unwrap_or(0).max(0).cast_unsigned(),
-                etag: resp.e_tag().map(str::to_string),
-            })),
+            Ok(resp) => Ok(Some(resp)),
             Err(SdkError::ServiceError(svc))
                 if matches!(svc.err(), HeadObjectError::NotFound(_)) =>
             {
@@ -946,16 +1026,68 @@ impl ObjectStore for S3ObjectStore {
             }
         }
     }
+}
+
+impl From<HeadObjectOutput> for ObjectMeta {
+    fn from(resp: HeadObjectOutput) -> Self {
+        Self {
+            size: resp.content_length().unwrap_or(0).max(0).cast_unsigned(),
+            etag: resp.e_tag().map(str::to_string),
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for S3ObjectStore {
+    fn streaming_upload(&self) -> Option<&dyn StreamingUpload> {
+        Some(self)
+    }
+
+    async fn head(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+    ) -> Result<Option<ObjectMeta>, ObjectStoreError> {
+        Ok(self.head_object(creds, target).await?.map(ObjectMeta::from))
+    }
 
     async fn copy_object(
         &self,
         creds: &ObjectCredentials,
         source: ObjectTarget<'_>,
         dest: ObjectTarget<'_>,
-        source_size: u64,
+        source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
-        self.copy_object_server_side(creds, source, dest, source_size)
+        self.copy_object_server_side(creds, source, dest, source_meta, None)
             .await
+    }
+
+    async fn copy_object_with_storage_class(
+        &self,
+        creds: &ObjectCredentials,
+        source: ObjectTarget<'_>,
+        dest: ObjectTarget<'_>,
+        source_meta: &ObjectMeta,
+        storage_class: CopyStorageClass,
+    ) -> Result<ObjectMeta, ObjectStoreError> {
+        self.copy_object_server_side(creds, source, dest, source_meta, Some(storage_class))
+            .await?;
+        let head = self
+            .head_object(creds, dest)
+            .await?
+            .ok_or_else(|| ObjectStoreError::Copy("copied object is not visible".into()))?;
+        // S3 omits the header for STANDARD. A present, unfamiliar class
+        // must not be mistaken for the default.
+        let actual = head
+            .storage_class()
+            .map_or("STANDARD", |class| class.as_str());
+        if actual != storage_class.s3_storage_class() {
+            return Err(ObjectStoreError::CopyStorageClassMismatch {
+                expected: storage_class,
+                actual: actual.into(),
+            });
+        }
+        Ok(ObjectMeta::from(head))
     }
 
     async fn put_bytes(
@@ -985,6 +1117,46 @@ impl ObjectStore for S3ObjectStore {
         Ok(())
     }
 
+    async fn put_bytes_if_absent(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        body: Bytes,
+    ) -> Result<PutIfAbsent, ObjectStoreError> {
+        let digest_body = body.clone();
+        let content_md5 = tokio::task::spawn_blocking(move || content_md5::of_bytes(&digest_body))
+            .await
+            .map_err(|err| ObjectStoreError::Put(err.to_string()))?;
+        let sent = self
+            .base
+            .put_object()
+            .bucket(target.bucket)
+            .key(target.key)
+            .content_md5(content_md5)
+            // S3's conditional create: the store refuses the write with 412
+            // when any object is at the key, deciding atomically between
+            // concurrent writers.
+            .if_none_match("*")
+            .body(ByteStream::from(body))
+            .customize()
+            .config_override(self.op_config(creds, &target, S3Operation::PutObject))
+            .send()
+            .await;
+        match sent {
+            Ok(_) => Ok(PutIfAbsent::Created),
+            Err(err)
+                if err.as_service_error().and_then(ProvideErrorMetadata::code)
+                    == Some("PreconditionFailed") =>
+            {
+                Ok(PutIfAbsent::AlreadyExists)
+            }
+            Err(err) => {
+                observe_s3_error(S3Operation::PutObject, target.bucket, target.key, &err);
+                Err(ObjectStoreError::Put(DisplayErrorContext(&err).to_string()))
+            }
+        }
+    }
+
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
@@ -1009,6 +1181,80 @@ impl ObjectStore for S3ObjectStore {
                 ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
             })
             .map(|aggregated| aggregated.to_vec())
+    }
+
+    async fn get_bytes_bounded(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        let resp = self
+            .base
+            .get_object()
+            .bucket(target.bucket)
+            .key(target.key)
+            .customize()
+            .config_override(self.op_config(creds, &target, S3Operation::GetObject))
+            .send()
+            .await
+            .map_err(|err| classify_get_error(err, target.bucket, target.key))?;
+        let advertised = match resp.content_length() {
+            Some(length) => {
+                let size = u64::try_from(length).map_err(|_| {
+                    ObjectStoreError::Get(format!(
+                        "object {} returned negative content-length {length}",
+                        target.key
+                    ))
+                })?;
+                if size > max_bytes {
+                    return Err(ObjectStoreError::ObjectTooLarge {
+                        key: target.key.to_string(),
+                        max_bytes,
+                    });
+                }
+                Some(size)
+            }
+            None => None,
+        };
+        let initial_capacity = advertised.unwrap_or(0).min(64 * 1024).min(max_bytes);
+        let mut buf = Vec::with_capacity(usize::try_from(initial_capacity).unwrap_or(0));
+        let mut body = resp.body;
+        let read_started_at = Instant::now();
+        while let Some(part) = body.try_next().await.map_err(|err| {
+            self.single_get_body_failed(&target, read_started_at, &err);
+            ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+        })? {
+            let next_len = buf
+                .len()
+                .checked_add(part.len())
+                .and_then(|next| u64::try_from(next).ok());
+            if next_len.is_none_or(|next| next > max_bytes) {
+                return Err(ObjectStoreError::ObjectTooLarge {
+                    key: target.key.to_string(),
+                    max_bytes,
+                });
+            }
+            if let (Some(expected), Some(next)) = (advertised, next_len)
+                && next > expected
+            {
+                return Err(ObjectStoreError::Get(format!(
+                    "object {} returned more bytes than expected: at least {next}, expected {expected}",
+                    target.key
+                )));
+            }
+            buf.extend_from_slice(&part);
+        }
+        if let Some(expected) = advertised
+            && buf.len() as u64 != expected
+        {
+            return Err(ObjectStoreError::Get(format!(
+                "object {} returned {} bytes, expected {expected}",
+                target.key,
+                buf.len()
+            )));
+        }
+        Ok(buf)
     }
 
     async fn put_file(
@@ -2041,7 +2287,10 @@ fn byte_range_header(range: MultipartPartRange) -> String {
 ///
 /// Unlike [`multipart_part_ranges`] this never rebalances: fixed-size
 /// chunks keep range math trivial, and a short tail (down to one byte) is
-/// fine for a ranged GET — S3's minimum-part rule applies to uploads only.
+/// valid for both ranged GETs and `S3ObjectStore::multipart_copy`
+/// (`UploadPartCopy`): S3's 5 MiB minimum-part rule exempts the last part,
+/// every non-last range is a whole `chunk_size`, and `multipart_copy` passes a
+/// part size of at least 8 MiB.
 fn download_chunk_ranges(size: u64, chunk_size: usize) -> Vec<MultipartPartRange> {
     if size == 0 {
         return Vec::new();

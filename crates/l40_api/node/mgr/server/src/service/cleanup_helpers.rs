@@ -70,7 +70,11 @@ impl NodeManagerService {
             .blocking_probe_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("node diagnostic capacity exhausted; retry"))?;
+            .map_err(|_| {
+                Status::resource_exhausted(
+                    pplx_space_node_mgr_client::proto::NODE_DIAGNOSTIC_CAPACITY_REFUSAL,
+                )
+            })?;
         self.off_runtime(operation, move || {
             let _permit = permit;
             section()
@@ -91,14 +95,12 @@ impl NodeManagerService {
         let span = tracing::Span::current();
         self.device_op_tasks
             .spawn_blocking(move || {
+                // Cancellation stops work before a section, never discards the
+                // result of one that ran.
                 if let Some(owner) = &owner {
                     owner.check()?;
                 }
-                let result = span.in_scope(section);
-                if let Some(owner) = &owner {
-                    owner.check()?;
-                }
-                result
+                span.in_scope(section)
             })
             .await
             .map_err(|error| {
@@ -1277,8 +1279,9 @@ fn cleanup_device_backings_with(
     }
 }
 
-/// Resolve the device node, then use the volume owner's mountinfo parser.
-/// Keep strict stat errors and deepest-first ordering for destructive cleanup.
+/// Resolve the device node, then use the mountinfo parser the volume owner
+/// uses. Keep strict stat errors and deepest-first ordering for destructive
+/// cleanup.
 fn mountpoints_of_device(device: &str) -> std::io::Result<Vec<String>> {
     let rdev = std::fs::metadata(device)?.rdev();
     #[cfg(target_os = "linux")]
@@ -1715,10 +1718,10 @@ fn sandbox_backing_roots(
 }
 
 fn backing_belongs_to_sandbox(backing: &str, roots: &[std::path::PathBuf]) -> bool {
-    let path = Path::new(backing.strip_suffix(" (deleted)").unwrap_or(backing));
+    let path = Path::new(backing.trim_suffix(" (deleted)"));
     roots.iter().any(|root| {
         path.strip_prefix(root)
-            .is_ok_and(|relative| !relative.as_os_str().is_empty())
+            .is_ok_and(|relative| !relative.is_empty())
     })
 }
 
@@ -1746,7 +1749,7 @@ pub(super) async fn kill_launched_process_after_pid_persist_failure(
         );
     }
     if let Some(handle) = handle {
-        match handle.signal_if_owned(sandbox_id, libc::SIGKILL) {
+        match launch::signal_if_owned(&handle, sandbox_id, libc::SIGKILL) {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 sandbox_id,

@@ -1,45 +1,51 @@
 use pplx_space_accounts::{OrgId, UserId};
 
-use pplx_space_common_core::sql;
 use std::time::Duration;
 
-use crate::metrics::sandbox::api::{SandboxApiMetricIdentity, scope_request_client_id};
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{
-    NodePoolName, SandboxId, SandboxLifecycle, SandboxLifecycleParseError,
-};
+use pplx_space_accounts_store::User;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
+use pplx_space_federated_identity_resolver::MaterializeOwnerError;
+use pplx_space_node_model::NodePoolName;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{
-    OperationKind, OperationState, PublicErrorCode, PublicOperationResult, PublicSandboxId,
+    OperationKind, PublicErrorCode, PublicOperationResult, PublicSandboxId,
     PublicSandboxOperationResult, RollbackSandboxRequest, SandboxLifecycleAction,
     SandboxLifecycleState, SandboxNetworkPolicyPatch as PublicSandboxNetworkPolicyPatch,
     UpdateSandboxRequest as PublicUpdateSandboxRequest,
 };
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
+use pplx_space_sandbox_store::{
+    SandboxMetadata, SandboxMetadataValue as ControllerSandboxMetadataValue,
+};
+use pplx_space_substrate::controller_error::{
+    ControllerError, ControllerRetryAfterCause, SnapshotUploadCheck, SnapshotUploadInFlight,
+    TemplateReleaseMiss, db_contention_error,
+};
+use pplx_space_substrate::metrics::sandbox::api::{
+    SandboxApiMetricIdentity, scope_request_client_id,
+};
+use pplx_space_substrate::{ExecutionActivityKind, fetch_sandbox};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tracing::Instrument;
 
 use crate::client_concurrency::persisted_client_id_tag;
-use crate::controllers::TemplateReleaseMiss;
 use crate::controllers::sandbox::FederatedSandboxCreateContext;
+use crate::controllers::sandbox::SandboxController;
 use crate::controllers::sandbox::lifecycle::SandboxAction;
 use crate::controllers::sandbox::lifecycle::user_admission::{
     UserLifecycleRequest, admit_user_lifecycle,
 };
-use crate::controllers::sandbox::{SandboxController, fetch_sandbox};
-use crate::controllers::substrate::ExecutionActivityKind;
-use crate::controllers::{ControllerError, SnapshotUploadCheck, SnapshotUploadInFlight};
 use crate::models::{
-    CreateSandboxRequest as ControllerCreateSandboxRequest, SandboxMetadata,
-    SandboxMetadataValue as ControllerSandboxMetadataValue,
+    CreateSandboxRequest as ControllerCreateSandboxRequest,
     SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
-    UpdateSandboxRequest as ControllerUpdateSandboxRequest, User,
+    UpdateSandboxRequest as ControllerUpdateSandboxRequest,
 };
+use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ApiProduct, ClaimedPublicOperation, PublicOperationRequeueReason};
-use crate::public_sandbox_projection::public_lifecycle_state as project_public_lifecycle_state;
 
 const CREATE_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The floor of the spacing between checks by a native delete held off by a
@@ -123,7 +129,7 @@ pub struct CreateSandboxPoolClaim {
     pub pool_slot_id: uuid::Uuid,
 }
 
-impl From<CreateSandboxPoolClaim> for crate::controllers::substrate::AdmittedPoolClaim {
+impl From<CreateSandboxPoolClaim> for pplx_space_substrate::AdmittedPoolClaim {
     fn from(claim: CreateSandboxPoolClaim) -> Self {
         Self {
             claim_id: claim.claim_id,
@@ -132,8 +138,8 @@ impl From<CreateSandboxPoolClaim> for crate::controllers::substrate::AdmittedPoo
     }
 }
 
-impl From<crate::controllers::substrate::AdmittedPoolClaim> for CreateSandboxPoolClaim {
-    fn from(claim: crate::controllers::substrate::AdmittedPoolClaim) -> Self {
+impl From<pplx_space_substrate::AdmittedPoolClaim> for CreateSandboxPoolClaim {
+    fn from(claim: pplx_space_substrate::AdmittedPoolClaim) -> Self {
         Self {
             claim_id: claim.claim_id,
             pool_slot_id: claim.pool_slot_id,
@@ -288,94 +294,18 @@ impl UpdateSandboxOperationPayload {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PublicOperationExecutionResult {
-    pub state: OperationState,
-    pub progress_message: String,
-    pub result_json: Option<serde_json::Value>,
-    /// The error code of a failed result. A requeue may carry one too: the
-    /// error it stands for, recorded if the driver fails the operation instead
-    /// of requeueing it (its deadline, deferral window, or retry budget). The
-    /// carried code replaces the driver's own.
-    pub terminal_error_code: Option<PublicErrorCode>,
-    /// The error envelope of a failed result. A requeue's carried envelope is
-    /// merged under the driver's own evidence: the driver keeps its fields and
-    /// adds the carried ones it lacks.
-    pub terminal_error_json: Option<serde_json::Value>,
-    pub retry_after: Option<Duration>,
-    pub requeue_reason: PublicOperationRequeueReason,
-}
-
-impl PublicOperationExecutionResult {
-    fn succeeded(progress_message: impl Into<String>, result: PublicOperationResult) -> Self {
-        Self {
-            state: OperationState::Succeeded,
-            progress_message: progress_message.into(),
-            result_json: Some(
-                serde_json::to_value(result).expect("public operation result serializes"),
-            ),
-            terminal_error_code: None,
-            terminal_error_json: None,
-            retry_after: None,
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    fn failed(
-        progress_message: impl Into<String>,
-        code: PublicErrorCode,
-        error_json: serde_json::Value,
-    ) -> Self {
-        Self {
-            state: OperationState::Failed,
-            progress_message: progress_message.into(),
-            result_json: None,
-            terminal_error_code: Some(code),
-            terminal_error_json: Some(error_json),
-            retry_after: None,
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    fn retry(progress_message: impl Into<String>, retry_after: Duration) -> Self {
-        Self {
-            state: OperationState::Queued,
-            progress_message: progress_message.into(),
-            result_json: None,
-            terminal_error_code: None,
-            terminal_error_json: None,
-            retry_after: Some(retry_after),
-            requeue_reason: PublicOperationRequeueReason::TransientFailure,
-        }
-    }
-
-    pub(crate) fn workflow_progress(
-        progress_message: impl Into<String>,
-        retry_after: Duration,
-    ) -> Self {
-        Self {
-            requeue_reason: PublicOperationRequeueReason::WorkflowProgress,
-            ..Self::retry(progress_message, retry_after)
-        }
-    }
-
-    /// Mark a `retry` as backpressure so the dispatcher re-queues it without
-    /// consuming the transient-error retry budget.
-    fn with_backpressure(mut self) -> Self {
-        self.requeue_reason = PublicOperationRequeueReason::ActivationBackpressure;
-        self
-    }
-}
-
 #[derive(Clone)]
 pub struct UpdateSandboxOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl UpdateSandboxOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -462,13 +392,16 @@ fn operation_sandbox_id(operation: &ClaimedPublicOperation) -> Option<String> {
 
 #[derive(Clone)]
 pub struct CreateSandboxOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl CreateSandboxOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -572,9 +505,10 @@ impl CreateSandboxOperationExecutor {
             .transpose()
             .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
         if let Some((owner, _)) = &federated {
-            let effective = crate::federated_identity::materialize_owner(&self.pool, owner)
-                .await
-                .map_err(ControllerError::from)?;
+            let effective =
+                pplx_space_federated_identity_resolver::materialize_owner(&self.pool, owner)
+                    .await
+                    .map_err(materialize_owner_error)?;
             if effective.org_id != operation.org_id || effective.user_id != actor.id {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
             }
@@ -640,13 +574,16 @@ impl CreateSandboxOperationExecutor {
 
 #[derive(Clone)]
 pub struct SandboxLifecycleOperationExecutor {
-    pool: PgPool,
+    pool: Db,
     controller: SandboxController,
 }
 
 impl SandboxLifecycleOperationExecutor {
-    pub fn new(pool: PgPool, controller: SandboxController) -> Self {
-        Self { pool, controller }
+    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+        Self {
+            pool: pool.into(),
+            controller,
+        }
     }
 
     pub async fn execute(
@@ -896,17 +833,17 @@ impl SandboxLifecycleOperationExecutor {
         let (controller_action, activating_client) = if is_implicit_wake(operation, payload.action)
         {
             let activity = implicit_wake_activity(payload.wake_activity);
-            if !activity.allows_implicit_wake(&sandbox.auto_lifecycle.0) {
+            if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(SandboxLifecycleExecutionError::ImplicitWakeNotAllowed);
             }
             (
                 SandboxAction::ImplicitWake(activity),
-                crate::controllers::substrate::ActivationClient::Inherit,
+                pplx_space_substrate::ActivationClient::Inherit,
             )
         } else {
             (
                 sandbox_action(payload.action)?,
-                crate::controllers::substrate::ActivationClient::Native,
+                pplx_space_substrate::ActivationClient::Native,
             )
         };
         let body = self
@@ -1030,20 +967,18 @@ fn controller_metadata(metadata: pplx_space_public_api::PublicSandboxMetadata) -
 }
 
 async fn fetch_actor(
-    pool: &PgPool,
+    db: &Db,
     user_id: UserId,
     org_id: OrgId,
 ) -> Result<User, CreateSandboxExecutionError> {
-    let actor = sqlx::query_as::<_, User>(sql!(
-        "SELECT *
-         FROM users
-         WHERE id = $1 AND org_id = $2"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await?;
+    let actor = pplx_space_accounts_store::users::organization_user(db, org_id, user_id).await?;
     actor.ok_or(CreateSandboxExecutionError::ActorNotFound)
+}
+
+/// A private copy of `crate::controllers::materialize_owner_error`, so this
+/// module can leave the crate; change both together until one is deleted.
+fn materialize_owner_error(error: MaterializeOwnerError) -> ControllerError {
+    db_contention_error(error.context(), error.database_error())
 }
 
 pub(crate) fn create_success_result(
@@ -1055,7 +990,7 @@ pub(crate) fn create_success_result(
         progress_message,
         PublicOperationResult::Sandbox(PublicSandboxOperationResult {
             sandbox_id,
-            state: project_public_lifecycle_state(lifecycle),
+            state: SandboxLifecycleState::from(lifecycle),
             action: None,
             controller_response: None,
         }),
@@ -1205,7 +1140,7 @@ fn sandbox_action(
 fn public_lifecycle_state(
     lifecycle: &str,
 ) -> Result<SandboxLifecycleState, SandboxLifecycleParseError> {
-    Ok(project_public_lifecycle_state(
+    Ok(SandboxLifecycleState::from(
         lifecycle.parse::<SandboxLifecycle>()?,
     ))
 }
@@ -1232,7 +1167,7 @@ enum UpdateSandboxExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox update failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1311,7 +1246,7 @@ enum SandboxLifecycleExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox lifecycle action failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1432,7 +1367,7 @@ enum CreateSandboxExecutionError {
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] DbError),
     #[error("sandbox create failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1482,6 +1417,12 @@ impl CreateSandboxExecutionError {
     }
 }
 
+/// `terminal_error.cause` an operation carries while a v2 node drain refuses
+/// it, recorded if the driver fails it instead of requeueing it. A `cause`,
+/// not a `reason`: the driver's envelope keeps its own `reason`, naming the
+/// bound that ended the wait.
+pub(crate) const NODE_DRAINING_V2_CAUSE: &str = "node_draining_v2";
+
 /// `terminal_error.reason` of an operation that named a template the caller
 /// may use but that has no published release at all.
 pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release";
@@ -1496,12 +1437,40 @@ fn controller_error_result(
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
     if let Some(retry_after) = error.retry_after_header()
-        && error.retry_after_cause()
-            == Some(crate::controllers::ControllerRetryAfterCause::PoolSlotRelease)
+        && error.retry_after_cause() == Some(ControllerRetryAfterCause::PoolSlotRelease)
     {
         // Waiting for the pool to collect a slot holding this create's ID is
         // bounded by the pool's own sweep, so it is progress, not a failure.
         return PublicOperationExecutionResult::workflow_progress(error.to_string(), retry_after);
+    }
+    // A wait for the drain to make the sandbox durable routinely outlasts the
+    // attempt budget, so it is deferred: it spends no attempt and is bounded
+    // instead by the driver's deferral window, and by the kind's age deadline
+    // where it has one. A wait for the node's undrain spends the budget.
+    let node_drain_requeue = match error.retry_after_cause() {
+        Some(ControllerRetryAfterCause::NodeDrain) => {
+            Some(PublicOperationRequeueReason::RetryDeferred)
+        }
+        Some(ControllerRetryAfterCause::NodeDrainUntilUndrained) => {
+            Some(PublicOperationRequeueReason::TransientFailure)
+        }
+        _ => None,
+    };
+    if let Some(retry_after) = error.retry_after_header()
+        && let Some(requeue_reason) = node_drain_requeue
+    {
+        // Whichever bound ends the wait records the drain's error rather
+        // than `internal`.
+        let mut terminal_error = terminal_error_json(operation, error.to_string());
+        if let Some(fields) = terminal_error.as_object_mut() {
+            fields.insert("cause".into(), NODE_DRAINING_V2_CAUSE.into());
+        }
+        return PublicOperationExecutionResult {
+            terminal_error_code: Some(PublicErrorCode::ServiceUnavailable),
+            terminal_error_json: Some(terminal_error),
+            requeue_reason,
+            ..PublicOperationExecutionResult::retry(error.to_string(), retry_after)
+        };
     }
     if let Some(retry_after) = error.retry_after_header() {
         let result = PublicOperationExecutionResult::retry(error.to_string(), retry_after);
@@ -1511,7 +1480,7 @@ fn controller_error_result(
         // unrelated controller 429 (e.g. a downstream quota) can't get retried
         // forever without ever exhausting the transient-error budget.
         return if error.retry_after_cause()
-            == Some(crate::controllers::ControllerRetryAfterCause::ClusterActivationAdmission)
+            == Some(ControllerRetryAfterCause::ClusterActivationAdmission)
         {
             result.with_backpressure()
         } else {
@@ -1606,5 +1575,9 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
     })
 }
 
+pub(crate) mod inline;
+
+#[cfg(test)]
+mod golden_tests;
 #[cfg(test)]
 mod tests;

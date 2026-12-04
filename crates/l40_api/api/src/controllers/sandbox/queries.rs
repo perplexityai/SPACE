@@ -1,39 +1,66 @@
 use crate::client_live_cap::LiveReservation;
 use crate::controllers::substrate::{
-    ActivationAttribution, ActivationClient, AdoptionLabelOutcome, AdoptionLabelTransient,
-    CapPolicy, RecoveryCharge,
+    ActivationAttribution, ActivationClient, ActivationOptions, ActorRef, AdoptionLabelOutcome,
+    AdoptionLabelTransient, CapPolicy, CreateExecutionRequest, RecoveryCharge, SandboxResources,
+    SubstrateAdapter, TemplateRef,
 };
-use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_common_core::types::{ClientId, SandboxId};
+use pplx_space_accounts::{ClientId, Email, OrgId, UserId};
+use pplx_space_sandbox_model::SandboxId;
 
-use super::*;
+use super::lifecycle::requested_size_metrics::{self, stored_resource};
+use super::responses::{
+    fetch_observed_only_sandboxes, fetch_sandbox_observed_states, observed_only_sandbox_response,
+    sandbox_to_cached_response, sandbox_to_response, update_and_fetch_post_wake_sandbox,
+};
+use super::{
+    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, ReleaseMissReport, ResolvedCreateTemplate,
+    SandboxController, SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
+    load_create_template_defaults, resolve_create_release, sandbox_store_db_error,
+};
 use crate::controllers::substrate::{
     AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, CreateBootMode,
     PooledClaimRefusal, PooledExecutionClaim, PooledExecutionClaimRequest,
     PooledExecutionPoolShape, PooledPrepareFailureCleanup, SubstrateCapabilities,
 };
-use crate::controllers::{db_contention_error, internal_error, pool_store_error};
+#[cfg(test)]
+use crate::controllers::substrate::{
+    ExecutionActivityKind, NodeApiTarget, NodeInventoryEntry, RuntimeClient, SubstrateError,
+};
+use crate::controllers::{
+    ControllerError, ControllerRetryAfterCause, db_contention_error, internal_error,
+    pool_store_error,
+};
+use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::models::{CreateSandboxRequest, Sandbox, SandboxResponse, User};
+use crate::reconcile_queue::{ReconcileRef, enqueue_node_reconcile_refs_and_trigger_tx};
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
 use pplx_space_api_route::wait_ready_lifecycle_request;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_pool::WarmPoolStore;
-use pplx_space_common_core::sql;
 use pplx_space_events::{
     CreateShapeSource, SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger,
     SandboxEventType,
 };
-use pplx_space_execution_spec::DiskIoLimits;
-use pplx_space_net_common::TlsInterception;
+use pplx_space_execution_spec::{DiskIoLimits, RuntimeKind};
+use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
+use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::OperationId;
 use pplx_space_sandbox_store::{self as sandbox_store, delete::delete_with_dependents};
-use pplx_space_state_reconciliation::ReconcileReason;
+use pplx_space_sbx_mgr_client::operations as spaced_ops;
+use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWaitReadyRequest};
+use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileReason};
+use pplx_space_substrate::fetch_sandbox;
+use pplx_space_template_model::{TemplateName, TemplateReference};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::Instrument;
+use uuid::Uuid;
 
 const MAX_POOLED_PREPARE_RECLAIM_ATTEMPTS: usize = 3;
 const MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS: usize = 2;
@@ -54,16 +81,16 @@ const POOLED_PREPARE_RECLAIMABLE_ERROR_FRAGMENTS: &[&str] = &[
 ];
 
 async fn finalize_created_sandbox(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     lifecycle: &str,
     placement: &str,
     active_node_id: Option<NodeId>,
     command_ready: bool,
     restore_operation_id: Option<OperationId>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     sandbox_store::create::finalize_created(
-        pool,
+        db,
         sandbox_id,
         lifecycle,
         placement,
@@ -76,7 +103,7 @@ async fn finalize_created_sandbox(
 
 struct PooledCreateInput<'a> {
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
-    pool: &'a PgPool,
+    db: &'a Db,
     req: &'a CreateSandboxRequest,
     env: &'a BTreeMap<String, String>,
     metric_identity: SandboxApiMetricIdentity,
@@ -223,20 +250,6 @@ fn claim_duration_ms(accumulated_nanos: &AtomicU64) -> f64 {
     accumulated_nanos.load(Ordering::Relaxed) as f64 / 1_000_000.0
 }
 
-/// A resource request as the `integer` column stores it. A value past
-/// `i32::MAX` is rejected rather than wrapped to a negative.
-pub(super) fn stored_resource(
-    value: Option<u32>,
-    field: &'static str,
-) -> Result<Option<i32>, ControllerError> {
-    value
-        .map(|value| {
-            i32::try_from(value)
-                .map_err(|_| ControllerError::bad_request(format!("{field} is out of range")))
-        })
-        .transpose()
-}
-
 impl PoolCreateResult {
     fn warm(
         response: SandboxResponse,
@@ -368,6 +381,9 @@ pub struct RestoreForkDiskAsNewContext<'a> {
     pub operation_id: OperationId,
     pub restore_lease_seconds: u32,
     pub volume_encryption: bool,
+    /// Profiles the fork added beyond the source's selection; composed onto the
+    /// source's saved effective policy.
+    pub(crate) added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
     /// Whose fork this is, from the persisted operation.
     pub activating_client: ActivationClient,
 }
@@ -377,27 +393,11 @@ pub struct RestoreForkDiskAsNewContext<'a> {
 /// warm pool — see [`crate::controllers::substrate::pool_eligible_for_create`].
 /// A missing org row defaults to `false` (pool-eligible); the create's own
 /// owner resolution is the authority on whether the org exists.
-pub(crate) async fn org_byok_enabled(
-    pool: &PgPool,
-    org_id: OrgId,
-) -> Result<bool, ControllerError> {
-    let row: Option<(bool,)> =
-        sqlx::query_as(sql!("SELECT byok_enabled FROM organizations WHERE id = $1"))
-            .bind(org_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))?;
-    Ok(row.map(|(enabled,)| enabled).unwrap_or(false))
-}
-
-/// The owner org's encryption flag, or `None` when the org row is missing.
-/// For decisions that must fail closed on an unknown org, unlike
-/// [`org_byok_enabled`].
-async fn org_encryption_flag(pool: &PgPool, org_id: OrgId) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(sql!("SELECT byok_enabled FROM organizations WHERE id = $1"))
-        .bind(org_id)
-        .fetch_optional(pool)
+pub(crate) async fn org_byok_enabled(db: &Db, org_id: OrgId) -> Result<bool, ControllerError> {
+    let enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(db, org_id)
         .await
+        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))?;
+    Ok(enabled.unwrap_or(false))
 }
 
 /// Cluster-wide opt-in for stamping `volume_encryption` on new sandboxes.
@@ -417,9 +417,20 @@ enum PooledCreateRollbackError {
     #[error("failed to clean failed pooled execution claim: {0}")]
     ClaimCleanup(#[source] ControllerError),
     #[error("failed to begin pooled sandbox rollback cleanup transaction: {0}")]
-    BeginCleanup(#[source] sqlx::Error),
+    BeginCleanup(#[source] DbError),
     #[error("failed to clean pooled sandbox rollback database state: {0}")]
-    Cleanup(#[source] sqlx::Error),
+    Cleanup(#[source] DbError),
+}
+
+/// Why a read of the sandbox row a create just published failed.
+#[derive(Debug, thiserror::Error)]
+enum CreatedSandboxFetchError {
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// The row is gone. Displays as the driver's `RowNotFound` did when this
+    /// was one, so the internal error's message is unchanged.
+    #[error("no rows returned by a query that expected to return at least one row")]
+    Missing,
 }
 
 fn pooled_prepare_failure_disposition(
@@ -572,14 +583,15 @@ struct ColdCreateShapeInput<'a> {
 /// shape of the template's preferred enabled warm-pool policy when the release
 /// has no materialized pool config. Otherwise
 /// a Kubernetes create fills the vCPU and memory the request left unset from
-/// the template's build shape: the node shim boots a pod without those
-/// annotations at fixed defaults (2 vCPU, 1024 MiB), whatever the template
-/// was built for. The filled values do not make the request a custom shape;
-/// the boot mode was already chosen from the request alone. Forks and direct
+/// the template's build shape, so the row and the pod's annotations carry
+/// them; the shim leaves unset values to sandbox-manager, which takes them
+/// from the template's metadata on the node. The filled values do not make
+/// the request a custom shape; the boot mode was already chosen from the
+/// request alone. Forks and direct
 /// creates are unchanged: a snapshot fixes their shape on the node, and a
 /// direct cold boot already falls back to the template's metadata.
 async fn resolve_cold_create_resources(
-    pool: &PgPool,
+    db: &Db,
     input: ColdCreateShapeInput<'_>,
 ) -> Result<(SandboxResources, DiskIoLimits, Option<CreateShapeSource>), ControllerError> {
     let ColdCreateShapeInput {
@@ -592,16 +604,15 @@ async fn resolve_cold_create_resources(
         requested,
         restoring,
     } = input;
+    // Direct's lack of this shape resolution is its "Cold create shape" gap
+    // row (`crates/l40_api/substrate/direct/src/lib.rs`).
     if !capabilities.resolves_cold_create_shape || runtime != RuntimeKind::Firecracker {
         return Ok((requested, DiskIoLimits::default(), None));
     }
     if boot_mode == CreateBootMode::Fallthrough
-        && let Some(pool_assignment) = resolve_kubernetes_pool_configured_resources(
-            pool,
-            template.as_str(),
-            template_release_id,
-        )
-        .await?
+        && let Some(pool_assignment) =
+            resolve_kubernetes_pool_configured_resources(db, template.as_str(), template_release_id)
+                .await?
     {
         tracing::debug!(
             template = %template,
@@ -628,7 +639,7 @@ async fn resolve_cold_create_resources(
         ));
     }
     let shape =
-        crate::template_inventory_store::release_build_shape(pool, template, content_hash, runtime)
+        crate::template_inventory_store::release_build_shape(db, template, content_hash, runtime)
             .await
             .map_err(|err| db_contention_error("failed to load template build shape", &err))?;
     let Some(shape) = shape else {
@@ -661,7 +672,7 @@ async fn resolve_cold_create_resources(
 
 fn validate_inherited_pool_disk(disk_mib: Option<u32>) -> Result<(), ControllerError> {
     if let Some(disk_mib) = disk_mib {
-        pplx_space_common_core::sandbox_storage::validate_rootfs_mib(disk_mib).map_err(|error| {
+        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(disk_mib).map_err(|error| {
             ControllerError::conflict(format!(
                 "configured warm-pool disk_mib is unsupported: {error}; an administrator must update or disable the pool configuration"
             ))
@@ -674,36 +685,63 @@ fn validate_inherited_pool_disk(disk_mib: Option<u32>) -> Result<(), ControllerE
 // `pplx-space-cluster-pool`. `retain_releases` controls which releases receive
 // warm slots; it must not limit miss sizing. Any enabled template policy
 // supplies the shape for every cold fallthrough create so the persisted shape
-// counts as demand for that policy.
+// counts as demand for that policy. Without a policy, a twin with no config
+// takes its original's ([`original_pool_assignment`]).
 async fn resolve_kubernetes_pool_configured_resources(
-    pool: &PgPool,
+    db: &Db,
     template_name: &str,
     template_release_id: Uuid,
 ) -> Result<Option<KubernetesPoolAssignment>, ControllerError> {
-    if let Some(assignment) = enabled_pool_assignment(pool, template_release_id).await? {
+    if let Some(assignment) = enabled_pool_assignment(db, template_release_id).await? {
         return Ok(Some(assignment));
     }
 
-    let policy_assignment = WarmPoolStore::new(pool.clone())
+    let policy_assignment = WarmPoolStore::new(db.clone())
         .preferred_enabled_policy_assignment(template_name)
         .await
         .map_err(|err| pool_store_error("failed to load warm-pool policy resources", &err))?;
     let Some(policy_assignment) = policy_assignment else {
-        return Ok(None);
+        return original_pool_assignment(db, template_release_id).await;
     };
 
     // Prefer a config materialized while the policy lookups were in flight.
-    if let Some(assignment) = enabled_pool_assignment(pool, template_release_id).await? {
+    if let Some(assignment) = enabled_pool_assignment(db, template_release_id).await? {
         return Ok(Some(assignment));
     }
     parse_kubernetes_pool_assignment(policy_assignment, CreateShapeSource::Policy).map(Some)
 }
 
-async fn enabled_pool_assignment(
-    pool: &PgPool,
+/// For a template with no enabled warm-pool policy, the enabled plaintext
+/// config of `template_release_id`'s original when the release is a twin
+/// with none of its own: its shape, disk size and disk I/O limits. The pool config upsert writes a twin's config only
+/// when an operator upserts while that twin resolves, and without a policy
+/// the autoscaler gives it none, so a twin that won resolution later would
+/// otherwise drop the operator's shape for the request's or the build's.
+/// With a policy, the policy shapes the create instead, as for any release
+/// without a config, so its demand counts for the policy, and the twin gets a
+/// policy-shaped config when the autoscaler selects it as for any release.
+async fn original_pool_assignment(
+    db: &Db,
     template_release_id: Uuid,
 ) -> Result<Option<KubernetesPoolAssignment>, ControllerError> {
-    WarmPoolStore::new(pool.clone())
+    let original = pplx_space_template_release_store::twin_original(
+        db,
+        template_release_id,
+        pplx_space_execution_catalog::catalog::initial_environment_reference(),
+    )
+    .await
+    .map_err(|err| db_contention_error("failed to read the release's original", &err))?;
+    match original {
+        Some(original) => enabled_pool_assignment(db, original).await,
+        None => Ok(None),
+    }
+}
+
+async fn enabled_pool_assignment(
+    db: &Db,
+    template_release_id: Uuid,
+) -> Result<Option<KubernetesPoolAssignment>, ControllerError> {
+    WarmPoolStore::new(db.clone())
         .preferred_enabled_plaintext_assignment(template_release_id)
         .await
         .map_err(|err| pool_store_error("failed to load Kubernetes pool resources", &err))?
@@ -858,6 +896,7 @@ fn pool_slot_claimed_event_details(
 struct ForkDiskRestore<'a> {
     snapshot: crate::controllers::substrate::SnapshotRef<'a>,
     volume_encryption: bool,
+    added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
 }
 
 struct SandboxCreateExecutionMode<'a> {
@@ -886,20 +925,9 @@ fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> Sandb
 }
 
 impl SandboxController {
-    pub async fn from_env(pool: &PgPool) -> Result<Self, SandboxControllerInitError> {
-        let policy = crate::federated_identity::FederatedIdentityPolicy::from_env()?;
-        let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
-        let tls_interception_exemptions =
-            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_env()?;
-        Ok(Self::new(Substrate::from_env(pool).await?)
-            .with_federated_grant_audience(policy.grant_audience)
-            .with_egress_profiles(egress_profiles)
-            .with_tls_interception_exemptions(tls_interception_exemptions))
-    }
-
     pub async fn list_responses(
         &self,
-        pool: &PgPool,
+        db: &Db,
         db_sandboxes: &[Sandbox],
         include_observed_only: bool,
     ) -> Result<Vec<SandboxResponse>, ControllerError> {
@@ -907,27 +935,27 @@ impl SandboxController {
             .iter()
             .map(|sandbox| sandbox.id)
             .collect::<Vec<_>>();
-        let observed = fetch_sandbox_observed_states(pool, &ids).await?;
+        let observed = fetch_sandbox_observed_states(db, &ids).await?;
         let mut responses = db_sandboxes
             .iter()
             .map(|sandbox| sandbox_to_cached_response(sandbox, observed.get(&sandbox.id)))
             .collect::<Vec<_>>();
         if include_observed_only {
-            let observed_only = fetch_observed_only_sandboxes(pool, &ids).await?;
-            responses.extend(observed_only_responses(pool, &observed_only).await?);
+            let observed_only = fetch_observed_only_sandboxes(db, &ids).await?;
+            responses.extend(observed_only_responses(db, &observed_only).await?);
         }
         Ok(responses)
     }
 
     pub async fn upsert_federated_service_grant(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         owner: &crate::federated_identity::FederatedOwner,
         grant: &crate::federated_identity::FederatedServiceGrant,
     ) -> Result<(), ControllerError> {
         crate::federated_identity::upsert_sandbox_federated_service_grant(
-            pool,
+            db,
             sandbox_id,
             owner,
             grant,
@@ -940,7 +968,7 @@ impl SandboxController {
 
     pub async fn create(
         &self,
-        pool: &PgPool,
+        db: &Db,
         actor: &User,
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
@@ -953,7 +981,7 @@ impl SandboxController {
             super::lifecycle::user_admission::UserLifecycleRequest::Create,
         );
         self.create_with_sandbox_id_inner(
-            pool,
+            db,
             actor,
             req,
             metric_identity,
@@ -973,7 +1001,7 @@ impl SandboxController {
 
     pub async fn create_with_sandbox_id(
         &self,
-        pool: &PgPool,
+        db: &Db,
         actor: &User,
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
@@ -981,7 +1009,7 @@ impl SandboxController {
         federated: FederatedSandboxCreateContext<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
         self.create_with_sandbox_id_inner(
-            pool,
+            db,
             actor,
             req,
             metric_identity,
@@ -1010,7 +1038,7 @@ impl SandboxController {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_with_admitted_pool_claim(
         &self,
-        pool: &PgPool,
+        db: &Db,
         actor: &User,
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
@@ -1019,7 +1047,7 @@ impl SandboxController {
         federated: FederatedSandboxCreateContext<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
         self.create_with_sandbox_id_inner(
-            pool,
+            db,
             actor,
             req,
             metric_identity,
@@ -1044,7 +1072,8 @@ impl SandboxController {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<bool, ControllerError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .admitted_pool_cleanup_pending(sandbox_id)
             .await
     }
@@ -1063,7 +1092,7 @@ impl SandboxController {
     /// every warm-pool slot is plaintext.
     pub async fn plan_admission_pool_claim(
         &self,
-        pool: &PgPool,
+        db: &Db,
         org_id: OrgId,
         req: &CreateSandboxRequest,
     ) -> AdmissionPoolPlan {
@@ -1080,7 +1109,9 @@ impl SandboxController {
         let Ok(boot_mode) = CreateBootMode::from_api(req.boot_mode.as_deref(), false) else {
             return AdmissionPoolPlan::Ineligible;
         };
-        match org_encryption_flag(pool, org_id).await {
+        // Fails closed on an unknown org, unlike `org_byok_enabled`.
+        match pplx_space_accounts_store::organizations::organization_byok_enabled(db, org_id).await
+        {
             Ok(Some(false)) => {}
             Ok(Some(true) | None) => return AdmissionPoolPlan::Ineligible,
             Err(error) => {
@@ -1094,7 +1125,7 @@ impl SandboxController {
         let template_reference = create_template_reference(req);
         let Ok(resolved_template) = self
             .resolve_create_template(
-                pool,
+                db,
                 &template_reference,
                 runtime,
                 org_id,
@@ -1120,24 +1151,25 @@ impl SandboxController {
     /// [`SubstrateAdapter::claim_admission_pool_slot`].
     pub async fn claim_admission_pool_slot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
-        self.substrate
+        self.lifecycle
+            .substrate
             .claim_admission_pool_slot(tx, template_release_id)
             .await
     }
 
     pub async fn restore_fork_disk_as_new(
         &self,
-        pool: &PgPool,
+        db: &Db,
         actor: &User,
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
         restore: RestoreForkDiskAsNewContext<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
         self.create_with_sandbox_id_inner(
-            pool,
+            db,
             actor,
             req,
             metric_identity,
@@ -1149,6 +1181,7 @@ impl SandboxController {
                 restore_from: Some(ForkDiskRestore {
                     snapshot: restore.snapshot,
                     volume_encryption: restore.volume_encryption,
+                    added_egress_profiles: restore.added_egress_profiles,
                 }),
                 restore_operation_id: Some(restore.operation_id),
                 restore_lease_seconds: restore.restore_lease_seconds,
@@ -1160,14 +1193,25 @@ impl SandboxController {
 
     async fn create_with_sandbox_id_inner(
         &self,
-        pool: &PgPool,
+        db: &Db,
+        actor: &User,
+        req: &CreateSandboxRequest,
+        metric_identity: SandboxApiMetricIdentity,
+        mode: SandboxCreateExecutionMode<'_>,
+    ) -> Result<SandboxResponse, ControllerError> {
+        Box::pin(self.create_with_sandbox_id_unboxed(db, actor, req, metric_identity, mode)).await
+    }
+
+    async fn create_with_sandbox_id_unboxed(
+        &self,
+        db: &Db,
         actor: &User,
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
         mode: SandboxCreateExecutionMode<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
         if let Some(size_mib) = req.disk_mib {
-            pplx_space_common_core::sandbox_storage::validate_rootfs_mib(size_mib)
+            pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(size_mib)
                 .map_err(|error| ControllerError::bad_request(format!("disk_mib: {error}")))?;
         }
         let SandboxCreateExecutionMode {
@@ -1183,12 +1227,16 @@ impl SandboxController {
         // Off, the create records no client and its pod is unlabeled, cold or
         // adopted.
         let client_id = self
+            .lifecycle
             .substrate
             .activation_client_attribution()
             .gate(attribution.key().pod_label(None));
         let fork_volume_encryption = restore_from
             .as_ref()
             .map(|restore| restore.volume_encryption);
+        let fork_added_egress_profiles = restore_from
+            .as_ref()
+            .map(|restore| restore.added_egress_profiles);
         let restore_from = restore_from.map(|restore| restore.snapshot);
         let egress_profiles = if let Some(selected) = federated.egress_profiles {
             selected.clone()
@@ -1221,14 +1269,15 @@ impl SandboxController {
         let template = template_name.as_str();
         let sandbox_uuid = sandbox_id;
         let create_owner = match federated_owner {
-            Some(owner) => crate::federated_identity::materialize_owner(pool, owner)
-                .await?
+            Some(owner) => crate::federated_identity::materialize_owner(db, owner)
+                .await
+                .map_err(crate::controllers::materialize_owner_error)?
                 .into(),
             None => SandboxCreateOwner::local(actor),
         };
         let resolved_template = self
             .resolve_create_template(
-                pool,
+                db,
                 &template_reference,
                 runtime,
                 create_owner.org_id,
@@ -1251,13 +1300,24 @@ impl SandboxController {
         let auto_lifecycle = effective_create_auto_lifecycle(req, &resolved_template)?;
         let template_network_policy = resolved_template.default_network_policy;
         // Fork restoration reuses the source's saved effective policy. Re-resolving
-        // names here would add new destinations without removing old profile allows.
-        let network_policy_override = if restore_from.is_some() {
-            req.network_policy.clone()
+        // its names here would add new destinations without removing old profile
+        // allows, so only profiles the fork added are composed onto it.
+        let network_policy_override = if let Some(added) = fork_added_egress_profiles {
+            if added.is_empty() {
+                req.network_policy.clone()
+            } else {
+                crate::egress_profiles::compose_override(
+                    &self.egress_profiles.resolve(added)?,
+                    req.network_policy.clone(),
+                    Some(&template_network_policy),
+                )?
+            }
         } else {
-            self.egress_profiles
-                .resolve(&egress_profiles)?
-                .compose_override(req.network_policy.clone(), Some(&template_network_policy))?
+            crate::egress_profiles::compose_override(
+                &self.egress_profiles.resolve(&egress_profiles)?,
+                req.network_policy.clone(),
+                Some(&template_network_policy),
+            )?
         };
         let network_policy_override = crate::tls_interception_exemptions::compose(
             self.tls_interception_exemptions.as_ref(),
@@ -1289,7 +1349,7 @@ impl SandboxController {
         // Immutable per-sandbox encryption stamp: decided exactly once, here.
         // It gates the pool bypass below, lands on the control-plane row, and
         // rides the substrate create to the node row.
-        let org_byok = org_byok_enabled(pool, create_owner.org_id).await?;
+        let org_byok = org_byok_enabled(db, create_owner.org_id).await?;
         let encryption_required = org_byok && byok_volume_encryption_engaged();
         let volume_encryption = match fork_volume_encryption {
             Some(frozen) => {
@@ -1316,15 +1376,21 @@ impl SandboxController {
         // are capped too and a warm pod isn't claimed only to be refused. A
         // refusal comes before any cluster token is spent.
         let live = super::lifecycle::reserve_live_cap(
-            self.cluster_admission.as_ref(),
+            self.lifecycle.cluster_admission.as_ref(),
             sandbox_uuid,
             &attribution,
         )
         .await?
         .map(tokio::sync::Mutex::new);
+        // The warm-pool attempt can run under a different mode than the
+        // create: a shaped default create tries the pool (`Fallthrough`) but
+        // stays `Cold`, so a miss below boots cold at the requested shape
+        // rather than at the pool config's shape.
+        let pool_attempt_boot_mode =
+            boot_mode.for_pool_attempt(req.boot_mode.as_deref(), &requested_resources);
         let pooled_input = PooledCreateInput {
             federated_grant_audience: self.federated_grant_audience.clone(),
-            pool,
+            db,
             req,
             env: &env,
             metric_identity,
@@ -1341,7 +1407,7 @@ impl SandboxController {
             template_network_policy: &template_network_policy,
             template_network_policy_generation,
             network_policy_override: network_policy_override.as_ref(),
-            boot_mode,
+            boot_mode: pool_attempt_boot_mode,
             federated_owner,
             federated_service_grant,
             volume_encryption,
@@ -1358,7 +1424,7 @@ impl SandboxController {
                 response,
                 observation,
             } = Self::try_create_from_admitted_pool_claim_with_substrate(
-                &self.substrate,
+                &self.lifecycle.substrate,
                 pooled_input,
                 admitted,
                 adoption_eligible,
@@ -1414,9 +1480,9 @@ impl SandboxController {
             ));
         }
         let (resources, disk_io_limits, shape_source) = resolve_cold_create_resources(
-            pool,
+            db,
             ColdCreateShapeInput {
-                capabilities: self.substrate.capabilities(),
+                capabilities: self.lifecycle.substrate.capabilities(),
                 runtime,
                 boot_mode,
                 template: &template_name,
@@ -1452,7 +1518,7 @@ impl SandboxController {
             name: req.name.as_deref(),
             user_id: create_owner.user_id,
             org_id: create_owner.org_id,
-            managed_by: self.substrate.managed_by(),
+            managed_by: self.lifecycle.substrate.managed_by(),
             template,
             content_hash: &resolved_content_hash,
             vcpu: stored_resource(resources.vcpu, "vcpu")?,
@@ -1469,31 +1535,31 @@ impl SandboxController {
         match (federated_owner, federated_service_grant) {
             (None, None) => {
                 pplx_space_sandbox_store::insert_unplaced(
-                    pool,
+                    db,
                     &insert,
                     volume_encryption,
                     restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                     i64::from(restore_lease_seconds),
                 )
                 .await
-                .map_err(|err| sandbox_insert_error(err.into()))?;
+                .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
             }
             (Some(owner), Some(grant)) => {
-                let mut tx = pool.begin().await.map_err(|err| {
+                let mut tx = db.begin().await.map_err(|err| {
                     db_contention_error(
                         "failed to start federated sandbox create transaction",
                         &err,
                     )
                 })?;
                 pplx_space_sandbox_store::insert_unplaced(
-                    &mut *tx,
+                    &mut tx,
                     &insert,
                     volume_encryption,
                     restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                     i64::from(restore_lease_seconds),
                 )
                 .await
-                .map_err(|err| sandbox_insert_error(err.into()))?;
+                .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
                 crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
                     &mut tx,
                     sandbox_uuid,
@@ -1519,6 +1585,7 @@ impl SandboxController {
         };
         if skip_pool_reserved_generation
             && let Err(error) = self
+                .lifecycle
                 .substrate
                 .skip_admitted_pool_generation(sandbox_id)
                 .await
@@ -1526,7 +1593,7 @@ impl SandboxController {
             // Nothing has been created yet; remove the row so a retry starts
             // clean rather than allocating the slot pod's generation.
             if let Err(delete_err) =
-                sandbox_store::create::delete_failed_create(pool, sandbox_uuid).await
+                sandbox_store::create::delete_failed_create(db, sandbox_uuid).await
             {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
@@ -1576,6 +1643,7 @@ impl SandboxController {
             live.pod_may_exist();
         }
         let outcome = match self
+            .lifecycle
             .substrate
             .create_execution(CreateExecutionRequest {
                 metric_identity,
@@ -1612,7 +1680,7 @@ impl SandboxController {
                     create_event_details().error(err.to_string()),
                 );
                 let row_removal_confirmed =
-                    match sandbox_store::create::delete_failed_create(pool, sandbox_uuid).await {
+                    match sandbox_store::create::delete_failed_create(db, sandbox_uuid).await {
                         Ok(_) => true,
                         Err(delete_err) => {
                             tracing::warn!(
@@ -1654,7 +1722,7 @@ impl SandboxController {
             && let Some(active_node_id) = outcome.active_node_id
         {
             sandbox_store::create::record_created_placement(
-                pool,
+                db,
                 outcome_sandbox_uuid,
                 active_node_id,
             )
@@ -1693,8 +1761,7 @@ impl SandboxController {
                      could be enabled",
                 ),
             );
-            self.rollback_created_sandbox(pool, outcome.sandbox_id)
-                .await;
+            self.rollback_created_sandbox(db, outcome.sandbox_id).await;
             return Err(ControllerError::service_unavailable(
                 "sandbox create exceeded its readiness budget before file-change tracking \
                  could be enabled; retry",
@@ -1710,6 +1777,7 @@ impl SandboxController {
             // file-change tracking can be wired up.
             if outcome.binding.is_none() {
                 if let Err(err) = self
+                    .lifecycle
                     .substrate
                     .start_execution(
                         metric_identity,
@@ -1720,7 +1788,7 @@ impl SandboxController {
                         },
                         // Charged as this create's cold activation.
                         RecoveryCharge::paid(
-                            self.cluster_admission.as_ref(),
+                            self.lifecycle.cluster_admission.as_ref(),
                             CapPolicy::Skip,
                             attribution.clone(),
                         ),
@@ -1748,11 +1816,12 @@ impl SandboxController {
             }
 
             let mut client = match self
+                .lifecycle
                 .substrate
                 .runtime_client(
                     outcome.sandbox_id,
                     RecoveryCharge::paid(
-                        self.cluster_admission.as_ref(),
+                        self.lifecycle.cluster_admission.as_ref(),
                         CapPolicy::Skip,
                         attribution.clone(),
                     ),
@@ -1766,8 +1835,7 @@ impl SandboxController {
                         SandboxEventType::CreateFailed,
                         create_event_details().error(err.to_string()),
                     );
-                    self.rollback_created_sandbox(pool, outcome.sandbox_id)
-                        .await;
+                    self.rollback_created_sandbox(db, outcome.sandbox_id).await;
                     // Rolled back (sandbox deleted) — never hand the client a
                     // "retry the same sandbox" marker for a sandbox that's gone.
                     return Err(err.without_retry_after());
@@ -1785,8 +1853,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                self.rollback_created_sandbox(pool, outcome.sandbox_id)
-                    .await;
+                self.rollback_created_sandbox(db, outcome.sandbox_id).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not wait for readiness: {err}"
                 )));
@@ -1810,8 +1877,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                self.rollback_created_sandbox(pool, outcome.sandbox_id)
-                    .await;
+                self.rollback_created_sandbox(db, outcome.sandbox_id).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not be enabled: {err}"
                 )));
@@ -1826,11 +1892,13 @@ impl SandboxController {
         // sweep may flip the row to `failed`, which must not be resurrected.
         // `command_ready_pending` records "reported started before the guest
         // command API was confirmed ready" — set when the substrate preserved a
-        // slow create (`command_ready == false`). The access path confirms and
-        // clears it on first use; until then data-plane ops get the
-        // SDK-recoverable `sandbox_timeout`.
+        // slow create (`command_ready == false`). The node's activation-completion
+        // receipt for this create's attempt clears it once the guest passes its
+        // readiness gate, and the access path confirms and clears it on first
+        // use; until then data-plane ops get the SDK-recoverable
+        // `sandbox_timeout`.
         let finalized = finalize_created_sandbox(
-            pool,
+            db,
             outcome.sandbox_id,
             lifecycle,
             placement,
@@ -1856,8 +1924,7 @@ impl SandboxController {
                     .error("lifecycle CAS lost during create")
                     .logged_by_caller(),
             );
-            self.rollback_created_sandbox(pool, outcome.sandbox_id)
-                .await;
+            self.rollback_created_sandbox(db, outcome.sandbox_id).await;
             return Err(ControllerError::service_unavailable(
                 "sandbox create was abandoned while in flight (node likely draining); retry",
             ));
@@ -1866,13 +1933,15 @@ impl SandboxController {
         // The substrate's readiness return precedes lifecycle publication.
         // Release only this request's completed lease now; otherwise an
         // immediate STOP/START can join CREATE's lease and reuse its dead pod.
-        self.substrate
+        self.lifecycle
+            .substrate
             .complete_activation_lease(outcome.sandbox_id, outcome.lease_completion)
             .await;
 
-        let sandbox = fetch_sandbox(pool, outcome_sandbox_uuid)
+        let sandbox = fetch_sandbox(db, outcome_sandbox_uuid)
             .await
-            .and_then(|opt| opt.ok_or(sqlx::Error::RowNotFound))
+            .map_err(CreatedSandboxFetchError::from)
+            .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
             // Not classified: post-side-effect, as above.
             .map_err(|err| internal_error("Sandbox started but DB fetch failed", err))?;
 
@@ -1903,8 +1972,12 @@ impl SandboxController {
         input: PooledCreateInput<'_>,
         claim_duration_nanos: Arc<AtomicU64>,
     ) -> Result<PoolCreateResult, ControllerError> {
-        Self::try_create_from_pool_with_substrate(&self.substrate, input, claim_duration_nanos)
-            .await
+        Self::try_create_from_pool_with_substrate(
+            &self.lifecycle.substrate,
+            input,
+            claim_duration_nanos,
+        )
+        .await
     }
 
     async fn try_create_from_pool_with_substrate<A: SubstrateAdapter + ?Sized>(
@@ -2199,7 +2272,7 @@ impl SandboxController {
             }
 
             let sandbox_uuid = match commit_pooled_sandbox_claim(
-                input.pool,
+                input.db,
                 substrate,
                 &input,
                 input.create_owner,
@@ -2262,7 +2335,7 @@ impl SandboxController {
                 input.metric_identity,
                 &claim_request,
                 &claim,
-                input.pool,
+                input.db,
                 input.req.wait_until_ready,
                 prepare_attempt,
             )
@@ -2300,7 +2373,7 @@ impl SandboxController {
                             .logged_by_caller(),
                     );
                     let rollback_result = Self::rollback_failed_pooled_create_with_substrate(
-                        substrate, input.pool, &claim,
+                        substrate, input.db, &claim,
                     )
                     .await;
                     match (
@@ -2424,12 +2497,13 @@ impl SandboxController {
             }
 
             let sandbox = if input.req.wait_until_ready {
-                update_and_fetch_post_wake_sandbox(input.pool, sandbox_uuid, claim.active_node_id)
+                update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
                     .await?
             } else {
-                fetch_sandbox(input.pool, sandbox_uuid)
+                fetch_sandbox(input.db, sandbox_uuid)
                     .await
-                    .and_then(|opt| opt.ok_or(sqlx::Error::RowNotFound))
+                    .map_err(CreatedSandboxFetchError::from)
+                    .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
                     .map_err(|err| {
                         // Not classified: the pooled sandbox is already
                         // claimed and bound, so a retry takes another slot.
@@ -2511,7 +2585,7 @@ impl SandboxController {
         let implicit_wake_enabled =
             auto_lifecycle.wake_on_access() || auto_lifecycle.wake_on_command();
         crate::controllers::substrate::pool_eligible_with_env(
-            self.substrate.pool_eligible_for_request(
+            self.lifecycle.substrate.pool_eligible_for_request(
                 boot_mode,
                 backend,
                 true,
@@ -2519,7 +2593,7 @@ impl SandboxController {
                 file_changes_enabled,
                 implicit_wake_enabled,
             ),
-            self.substrate.pool_supports_request_env(),
+            self.lifecycle.substrate.pool_supports_request_env(),
             !req.env.is_empty(),
         )
     }
@@ -2626,7 +2700,7 @@ impl SandboxController {
         }
 
         let sandbox_uuid = match commit_pooled_sandbox_claim(
-            input.pool,
+            input.db,
             substrate,
             &input,
             input.create_owner,
@@ -2687,7 +2761,7 @@ impl SandboxController {
             input.metric_identity,
             &claim_request,
             &claim,
-            input.pool,
+            input.db,
             true,
             1,
         )
@@ -2712,10 +2786,9 @@ impl SandboxController {
                         .error(error.to_string())
                         .logged_by_caller(),
                 );
-                let rollback = Self::rollback_failed_pooled_create_with_substrate(
-                    substrate, input.pool, &claim,
-                )
-                .await;
+                let rollback =
+                    Self::rollback_failed_pooled_create_with_substrate(substrate, input.db, &claim)
+                        .await;
                 tracing::warn!(
                     sandbox_id = %claim.sandbox_id,
                     claim_id = %claim.claim_id,
@@ -2736,7 +2809,7 @@ impl SandboxController {
         };
 
         let sandbox =
-            update_and_fetch_post_wake_sandbox(input.pool, sandbox_uuid, claim.active_node_id)
+            update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
                 .await?;
         emit_create_sandbox_event(
             sandbox.id,
@@ -2776,7 +2849,7 @@ impl SandboxController {
         metric_identity: SandboxApiMetricIdentity,
         claim_request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-        pool: &PgPool,
+        db: &Db,
         wait_until_ready: bool,
         reclaim_attempt: usize,
     ) -> Result<usize, PooledPrepareAttemptError> {
@@ -2786,16 +2859,15 @@ impl SandboxController {
                 // The claim publishes execution ownership before preparation.
                 // A policy accepted before that boundary must not be replaced
                 // by the create request's earlier snapshot, including on retry.
-                let policy =
-                    pplx_space_sandbox_store::auto_lifecycle_policy(pool, claim.sandbox_id)
-                        .await
-                        .map_err(|error| {
-                            db_contention_error(
-                                "failed to reload pooled lifecycle policy",
-                                &error.into(),
-                            )
-                        })?
-                        .ok_or_else(|| ControllerError::not_found("sandbox"))?;
+                let policy = pplx_space_sandbox_store::auto_lifecycle_policy(db, claim.sandbox_id)
+                    .await
+                    .map_err(|error| {
+                        db_contention_error(
+                            "failed to reload pooled lifecycle policy",
+                            &sandbox_store_db_error(error),
+                        )
+                    })?
+                    .ok_or_else(|| ControllerError::not_found("sandbox"))?;
                 substrate
                     .prepare_pooled_execution(
                         metric_identity,
@@ -2849,7 +2921,7 @@ impl SandboxController {
     /// the former is a release.
     async fn rollback_failed_pooled_create_with_substrate<A: SubstrateAdapter + ?Sized>(
         substrate: &A,
-        pool: &PgPool,
+        db: &Db,
         claim: &PooledExecutionClaim,
     ) -> Result<PooledPrepareFailureCleanup, PooledCreateRollbackError> {
         let sandbox_id = claim.sandbox_id;
@@ -2866,7 +2938,7 @@ impl SandboxController {
             return Ok(cleanup);
         }
 
-        let mut tx = pool
+        let mut tx = db
             .begin()
             .await
             .map_err(PooledCreateRollbackError::BeginCleanup)?;
@@ -2881,26 +2953,32 @@ impl SandboxController {
 
     async fn resolve_create_template(
         &self,
-        pool: &PgPool,
+        db: &Db,
         template: &TemplateReference,
         runtime: RuntimeKind,
         caller_org: OrgId,
         miss_report: ReleaseMissReport,
     ) -> Result<ResolvedCreateTemplate, ControllerError> {
         let runtime_alias = runtime.alias();
-        let (template_release_id, content_hash) =
-            resolve_template_release(pool, template, runtime, caller_org, miss_report).await?;
+        let (template_release_id, content_hash) = resolve_create_release(
+            db,
+            template,
+            runtime,
+            caller_org,
+            miss_report,
+            self.boots_template_twins(),
+        )
+        .await?;
         let defaults = load_create_template_defaults(
-            pool,
+            db,
             template.name().as_str(),
             &content_hash,
             runtime_alias,
         )
         .await?;
-        let policy =
-            create_auto_lifecycle_policy(defaults.default_auto_lifecycle.map(|policy| policy.0))?;
+        let policy = create_auto_lifecycle_policy(defaults.default_auto_lifecycle)?;
 
-        let default_network_policy = defaults.network_policy.0;
+        let default_network_policy = defaults.network_policy;
 
         Ok(ResolvedCreateTemplate {
             template_release_id,
@@ -2914,7 +2992,7 @@ impl SandboxController {
 
     pub(super) async fn template_default_auto_lifecycle(
         &self,
-        pool: &PgPool,
+        db: &Db,
         template: &str,
         content_hash: Option<&str>,
         runtime: RuntimeKind,
@@ -2938,7 +3016,7 @@ impl SandboxController {
         // sandbox's real runtime, so a miss here stays the plain not-found.
         Ok(self
             .resolve_create_template(
-                pool,
+                db,
                 &template,
                 runtime,
                 caller_org,
@@ -2950,15 +3028,15 @@ impl SandboxController {
 
     pub async fn tracked_response(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: Sandbox,
     ) -> Result<SandboxResponse, ControllerError> {
-        let sandbox = fetch_sandbox(pool, sandbox.id)
+        let sandbox = fetch_sandbox(db, sandbox.id)
             .await
             .ok()
             .flatten()
             .unwrap_or(sandbox);
-        let observed = fetch_sandbox_observed_states(pool, &[sandbox.id]).await?;
+        let observed = fetch_sandbox_observed_states(db, &[sandbox.id]).await?;
         Ok(sandbox_to_cached_response(
             &sandbox,
             observed.get(&sandbox.id),
@@ -2967,19 +3045,19 @@ impl SandboxController {
 
     pub async fn untracked_response(
         &self,
-        pool: &PgPool,
+        db: &Db,
         id: SandboxId,
     ) -> Result<Option<SandboxResponse>, ControllerError> {
-        let observed = fetch_sandbox_observed_states(pool, &[id]).await?;
+        let observed = fetch_sandbox_observed_states(db, &[id]).await?;
         let observed = observed.into_values().collect::<Vec<_>>();
-        Ok(observed_only_responses(pool, &observed).await?.pop())
+        Ok(observed_only_responses(db, &observed).await?.pop())
     }
 }
 
 /// The responses of sandboxes nodes report with no sandbox row, each with the
 /// warm pool whose slot reserves its ID, read for all of them at once.
 async fn observed_only_responses(
-    pool: &PgPool,
+    db: &Db,
     observed: &[SandboxObservedState],
 ) -> Result<Vec<SandboxResponse>, ControllerError> {
     if observed.is_empty() {
@@ -2989,7 +3067,7 @@ async fn observed_only_responses(
         .iter()
         .map(|observed| observed.sandbox_id)
         .collect::<Vec<_>>();
-    let pool_ids = WarmPoolStore::new(pool.clone())
+    let pool_ids = WarmPoolStore::new(db.clone())
         .pool_reservations(&ids)
         .await
         .map_err(|error| {
@@ -3027,14 +3105,9 @@ fn warn_env_sanitization_issues(context: &'static str, issues: &[EnvSanitization
     );
 }
 
-fn sandbox_insert_error(error: sqlx::Error) -> ControllerError {
-    let sandbox_id_conflict = match &error {
-        sqlx::Error::Database(database_error) => {
-            database_error.code().as_deref() == Some("23505")
-                && database_error.constraint() == Some("sandboxes_pkey")
-        }
-        _ => false,
-    };
+fn sandbox_insert_error(error: DbError) -> ControllerError {
+    let sandbox_id_conflict =
+        error.sqlstate() == Some("23505") && error.constraint() == Some("sandboxes_pkey");
     if sandbox_id_conflict {
         ControllerError::sandbox_already_exists()
     } else {
@@ -3043,7 +3116,7 @@ fn sandbox_insert_error(error: sqlx::Error) -> ControllerError {
 }
 
 async fn insert_pooled_sandbox(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     input: &PooledCreateInput<'_>,
     create_owner: &SandboxCreateOwner,
     claim: &PooledExecutionClaim,
@@ -3075,7 +3148,7 @@ async fn insert_pooled_sandbox(
         })?;
 
     pplx_space_sandbox_store::insert_pooled(
-        &mut **tx,
+        &mut *tx,
         &pplx_space_sandbox_store::SandboxCreate {
             id: claim.sandbox_id,
             name: input.req.name.as_deref(),
@@ -3101,7 +3174,12 @@ async fn insert_pooled_sandbox(
     // Classified like its five siblings in this transaction. The
     // post-side-effect hazard is handled once by the caller, which applies
     // `demoted_after_side_effect` — see `try_create_from_pool`.
-    .map_err(|err| db_contention_error("failed to insert pooled sandbox", &err.into()))?;
+    .map_err(|err| {
+        db_contention_error(
+            "failed to insert pooled sandbox",
+            &sandbox_store_db_error(err),
+        )
+    })?;
 
     Ok(claim.sandbox_id)
 }
@@ -3168,7 +3246,7 @@ fn admitted_pool_slot_release_pending() -> ControllerError {
 }
 
 async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
-    pool: &PgPool,
+    db: &Db,
     substrate: &A,
     input: &PooledCreateInput<'_>,
     create_owner: &SandboxCreateOwner,
@@ -3176,7 +3254,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     claim: &PooledExecutionClaim,
     managed_by: &str,
 ) -> Result<SandboxId, ControllerError> {
-    let mut tx = pool
+    let mut tx = db
         .begin()
         .await
         .map_err(|err| db_contention_error("failed to start pooled sandbox commit", &err))?;
@@ -3203,14 +3281,14 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
 }
 
 async fn upsert_pooled_federated_service_grant(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     sandbox_uuid: SandboxId,
     input: &PooledCreateInput<'_>,
 ) -> Result<(), ControllerError> {
     match (input.federated_owner, input.federated_service_grant) {
         (Some(owner), Some(grant)) => {
             crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
-                tx,
+                &mut *tx,
                 sandbox_uuid,
                 owner,
                 grant,
@@ -3228,11 +3306,11 @@ async fn upsert_pooled_federated_service_grant(
 }
 
 async fn enqueue_pooled_network_policy_reconcile_if_needed(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     network_policy: Option<&NetworkPolicyV1>,
     sandbox_id: SandboxId,
     active_node_id: Option<NodeId>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if network_policy.is_none() {
         return Ok(());
     }
@@ -3245,7 +3323,7 @@ async fn enqueue_pooled_network_policy_reconcile_if_needed(
         sandbox_id,
     ))];
     enqueue_node_reconcile_refs_and_trigger_tx(
-        tx,
+        &mut *tx,
         active_node_id,
         &refs,
         ReconcileReason::SandboxNetworkPolicyUpdated,

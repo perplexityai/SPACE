@@ -75,18 +75,27 @@ fn fixture_meta(rootfs_diff_format: Option<&str>) -> SnapshotMeta {
 }
 
 /// A deferred artifact as sandbox-manager sees it: VM state and a retained
-/// bundle it cannot traverse. Access is restored on drop for cleanup.
+/// bundle it cannot traverse, in its sandbox's directory of a cache. Access
+/// is restored on drop for cleanup.
 struct DeferredArtifact {
-    _temp: tempfile::TempDir,
+    cache: std::path::PathBuf,
     dir: std::path::PathBuf,
     source_id: uuid::Uuid,
+    _temp: Option<tempfile::TempDir>,
 }
 
 impl DeferredArtifact {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("snapshot");
+        let mut artifact = Self::in_cache(temp.path());
+        artifact._temp = Some(temp);
+        artifact
+    }
+
+    /// In `cache`, which the caller owns.
+    fn in_cache(cache: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = cache.join(fixture_meta(None).sandbox_id).join("snapshot");
         let bundle = dir.join(crate::retained_source::BUNDLE_DIRECTORY);
         std::fs::create_dir_all(bundle.join("source")).unwrap();
         std::fs::write(bundle.join("source/rootfs.ext4"), b"jail-owned rootfs").unwrap();
@@ -94,10 +103,15 @@ impl DeferredArtifact {
         std::fs::write(dir.join("memory"), b"memory").unwrap();
         std::fs::write(dir.join("vmstate"), b"state").unwrap();
         Self {
-            _temp: temp,
+            cache: cache.to_owned(),
             dir,
             source_id: uuid::Uuid::now_v7(),
+            _temp: None,
         }
+    }
+
+    fn sandbox_dir(&self) -> &Path {
+        self.dir.parent().unwrap()
     }
 
     fn meta(&self) -> SnapshotMeta {
@@ -149,9 +163,9 @@ impl DeferredArtifact {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn remove_artifact_dir(&self) {
+    fn remove_sandbox_dir(&self) {
         self.restore_access();
-        std::fs::remove_dir_all(&self.dir).unwrap();
+        std::fs::remove_dir_all(self.sandbox_dir()).unwrap();
     }
 
     fn restore_access(&self) {
@@ -190,15 +204,273 @@ fn deferred_send_prepares_from_the_inspected_size_and_keeps_metadata_outside_the
     );
     assert!(prepared.job_ids.is_empty());
     let metadata = prepared.metadata_staging_dir.as_ref().unwrap();
-    assert!(!metadata.starts_with(&artifact.dir));
-    assert!(metadata.join(SNAPSHOT_METADATA_FILENAME).is_file());
+    assert!(!metadata.starts_with(artifact.sandbox_dir()));
     assert!(!artifact.dir.join(ROOTFS_BTRFS_SEND_FILENAME).exists());
-    // Teardown can remove the artifact after VM staging. The metadata
-    // worker must have a surviving, separately owned directory.
-    artifact.remove_artifact_dir();
-    assert!(metadata.is_dir());
+}
+
+#[test]
+fn deferred_metadata_staging_names_the_sandbox_it_was_built_for() {
+    let sandbox = SandboxId::new();
+    let staging = deferred_metadata_staging_dir(
+        &Path::new("/cache")
+            .join(sandbox.to_string())
+            .join("snapshot"),
+        &sandbox.to_string(),
+        &uuid::Uuid::now_v7().to_string(),
+    )
+    .unwrap();
+    assert_eq!(staging.parent(), Some(Path::new("/cache")));
+    assert_eq!(
+        deferred_metadata_staging_sandbox_id(staging.file_name().unwrap()),
+        Some(sandbox)
+    );
+}
+
+#[test]
+fn deferred_metadata_staging_refuses_a_name_its_parser_would_not_recognize() {
+    let sandbox = SandboxId::new().to_string();
+    let snapshot_dir = Path::new("/cache").join(&sandbox).join("snapshot");
+    let attempt = uuid::Uuid::now_v7().to_string();
+    assert!(matches!(
+        deferred_metadata_staging_dir(&snapshot_dir, "not-a-sandbox", &attempt),
+        Err(DeferredMetadataStagingDirError::SandboxId(_))
+    ));
+    assert!(matches!(
+        deferred_metadata_staging_dir(Path::new("/cache/other/snapshot"), &sandbox, &attempt),
+        Err(DeferredMetadataStagingDirError::OutsideSandboxDirectory { .. })
+    ));
+    assert!(matches!(
+        deferred_metadata_staging_dir(&snapshot_dir, &sandbox, "attempt"),
+        Err(DeferredMetadataStagingDirError::AttemptId(_))
+    ));
+}
+
+#[tokio::test]
+async fn teardown_before_deferred_metadata_does_not_recreate_the_sandbox_directory() {
+    let artifact = DeferredArtifact::new();
+    let prepared = artifact
+        .prepare(Some(artifact.retained(1000, true)))
+        .unwrap();
+    assert!(prepared.deferred_metadata);
+    // Teardown removes the sandbox's cache directory while volume-manager
+    // still uploads the VM artifacts from its own staged copies.
+    artifact.remove_sandbox_dir();
+    let metadata = stage_streamed_metadata(&prepared, 2000, 1000, nix::unistd::getegid())
+        .await
+        .unwrap();
+    assert!(metadata.is_file());
+    assert!(
+        !artifact.sandbox_dir().exists(),
+        "writing the deferred metadata recreated the sandbox's cache directory"
+    );
     cleanup_metadata_staging_dir(&prepared);
-    assert!(!metadata.exists());
+    let left: Vec<_> = std::fs::read_dir(&artifact.cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the finished upload left {left:?} in the cache"
+    );
+}
+
+/// The staging directory volume-manager reads deferred metadata through:
+/// `group`'s, passed on to what is created in it, with a `snapshot.json` it
+/// can read.
+fn assert_group_readable_staging(staging: &Path, group: nix::unistd::Gid) {
+    use std::os::unix::fs::MetadataExt;
+    let directory = std::fs::metadata(staging).unwrap();
+    assert_eq!(directory.gid(), group.as_raw());
+    assert_eq!(
+        directory.mode() & 0o2050,
+        0o2050,
+        "staging mode {:o} lacks setgid or group traversal",
+        directory.mode()
+    );
+    let file = std::fs::metadata(staging.join(SNAPSHOT_METADATA_FILENAME)).unwrap();
+    assert_eq!(file.gid(), group.as_raw());
+    assert_ne!(
+        file.mode() & 0o040,
+        0,
+        "snapshot.json mode {:o} is not group-readable",
+        file.mode()
+    );
+}
+
+#[tokio::test]
+async fn only_the_worker_creates_deferred_metadata_staging_under_a_restrictive_umask() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    // Unprivileged, the group is this process's own: this checks modes only.
+    let group = nix::unistd::getegid();
+    let artifact = DeferredArtifact::new();
+    // A cache that passes no group on to what is created in it.
+    std::fs::set_permissions(&artifact.cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        std::fs::metadata(&artifact.cache).unwrap().mode() & 0o2000,
+        0
+    );
+    let prepared = artifact
+        .prepare(Some(artifact.retained(1000, true)))
+        .unwrap();
+    let staging = prepared.metadata_staging_dir.clone().unwrap();
+    // Periodic inventory reclaims a staging directory while its sandbox has no
+    // upload job in flight, and the caller inserts this one only after prepare.
+    assert!(
+        !staging.exists(),
+        "prepare created {} before its upload job existed",
+        staging.display()
+    );
+    artifact.remove_sandbox_dir();
+    stage_streamed_metadata(&prepared, 2000, 1000, group)
+        .await
+        .unwrap();
+    assert_group_readable_staging(&staging, group);
+    cleanup_metadata_staging_dir(&prepared);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn volume_manager_reads_deferred_metadata_through_the_shared_cache_group() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use nix::unistd::{Gid, chown, geteuid};
+    use pplx_space_host_layout::identities::{groups, users};
+
+    const STAGE: &str = "SPACE_TEST_DEFERRED_METADATA_STAGE";
+    const CACHE: &str = "SPACE_TEST_DEFERRED_METADATA_CACHE";
+    const STAGING: &str = "SPACE_TEST_DEFERRED_METADATA_STAGING";
+    if let Ok(stage) = std::env::var(STAGE) {
+        match stage.as_str() {
+            "stage" => {
+                assert_eq!(geteuid().as_raw(), users::SPACE_SBXMGR.uid);
+                nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+                let group = crate::transfer_directory::shared_cache_group();
+                let cache = std::path::PathBuf::from(std::env::var_os(CACHE).unwrap());
+                let artifact = DeferredArtifact::in_cache(&cache);
+                let prepared = artifact
+                    .prepare(Some(artifact.retained(1000, true)))
+                    .unwrap();
+                let staging = prepared.metadata_staging_dir.clone().unwrap();
+                assert!(!staging.exists());
+                artifact.remove_sandbox_dir();
+                stage_streamed_metadata(&prepared, 2000, 1000, group)
+                    .await
+                    .unwrap();
+                assert_group_readable_staging(&staging, group);
+            }
+            "read" => {
+                assert_eq!(geteuid().as_raw(), users::SPACE_VOLMGR.uid);
+                let staging = std::path::PathBuf::from(std::env::var_os(STAGING).unwrap());
+                let staged: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(staging.join(SNAPSHOT_METADATA_FILENAME)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(staged["size_bytes"], 2000);
+            }
+            _ => panic!("unexpected test stage"),
+        }
+        println!("verified deferred metadata stage {stage}");
+        return;
+    }
+    if !pplx_space_test_env::root_or_skip("switch between two real service UIDs") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Group-shared but not setgid: nothing created in it inherits the group.
+    let cache = root.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    chown(
+        &cache,
+        None,
+        Some(Gid::from_raw(groups::SPACE_CACHE_RW.gid)),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let mut staging = None;
+    for (stage, uid, primary_gid, supplementary) in [
+        (
+            "stage",
+            users::SPACE_SBXMGR.uid,
+            groups::SPACE_SBXMGR.gid,
+            format!(
+                "{},{}",
+                groups::SPACE_SBXCLIENTS.gid,
+                groups::SPACE_CACHE_RW.gid
+            ),
+        ),
+        (
+            "read",
+            users::SPACE_VOLMGR.uid,
+            groups::SPACE_VOLMGR.gid,
+            format!(
+                "{},{},{}",
+                groups::SPACE_SBXCLIENTS.gid,
+                groups::SPACE_CACHE_RW.gid,
+                groups::SPACE_VOLCREDCLIENTS.gid
+            ),
+        ),
+    ] {
+        let mut command = Command::new("setpriv");
+        command
+            .arg(format!("--reuid={uid}"))
+            .arg(format!("--regid={primary_gid}"))
+            .arg(format!("--groups={supplementary}"))
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group",
+                "--nocapture",
+            ])
+            .env(STAGE, stage)
+            .env(CACHE, &cache);
+        if let Some(staging) = &staging {
+            command.env(STAGING, staging);
+        }
+        let (_, output) =
+            pplx_space_test_env::run_command(&mut command, Duration::from_secs(30)).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains(&format!("verified deferred metadata stage {stage}")),
+            "{stage}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        staging = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| deferred_metadata_staging_sandbox_id(&entry.file_name()).is_some())
+            .map(|entry| entry.path());
+    }
+}
+
+#[tokio::test]
+async fn deferred_metadata_persisted_inside_the_sandbox_directory_keeps_its_location() {
+    let artifact = DeferredArtifact::new();
+    let mut prepared = artifact
+        .prepare(Some(artifact.retained(1000, true)))
+        .unwrap();
+    // As an older version persisted it, after teardown removed the sandbox's
+    // directory.
+    let legacy = artifact
+        .sandbox_dir()
+        .join(format!(".artifact-metadata-{}", prepared.snapshot_id));
+    prepared.metadata_staging_dir = Some(legacy.clone());
+    artifact.remove_sandbox_dir();
+    let metadata = stage_streamed_metadata(&prepared, 2000, 1000, nix::unistd::getegid())
+        .await
+        .unwrap();
+    assert_eq!(metadata, legacy.join(SNAPSHOT_METADATA_FILENAME));
+    let staged: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
+    assert_eq!(staged["size_bytes"], 2000);
 }
 
 #[test]
@@ -554,6 +826,7 @@ fn new_payload_round_trips_metadata_job_flag() {
         execution_generation: None,
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
+        superseded: false,
     };
     let round: SnapshotUploadJobs =
         serde_json::from_str(&serde_json::to_string(&jobs).unwrap()).unwrap();
@@ -565,7 +838,7 @@ fn new_payload_round_trips_metadata_job_flag() {
 /// persisted before the field existed reads back unfenced.
 #[test]
 fn payload_round_trips_execution_generation() {
-    let generation = pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap();
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let jobs = SnapshotUploadJobs {
         meta: fixture_meta(None),
         snapshot_id: "snap-1".to_string(),
@@ -579,6 +852,7 @@ fn payload_round_trips_execution_generation() {
         execution_generation: Some(generation),
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
+        superseded: false,
     };
     let encoded = serde_json::to_value(&jobs).unwrap();
     let round: SnapshotUploadJobs = serde_json::from_value(encoded.clone()).unwrap();
@@ -615,6 +889,7 @@ fn cleanup_metadata_staging_dir_removes_only_owned_staging_dir() {
         execution_generation: None,
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
+        superseded: false,
     };
 
     cleanup_metadata_staging_dir(&jobs);
@@ -705,4 +980,271 @@ fn storage_uri_honours_key_prefix() {
             "s3://test-bucket/clusters/abc/suspend_snapshots/{shard:02x}/sbx-1/snap-1?region=us-east-1"
         ),
     );
+}
+
+/// What an upload's artifact directory's sidecar holds.
+#[derive(Clone, Copy, Debug)]
+enum Sidecar {
+    /// The payload's artifact.
+    Same,
+    /// Another artifact, as a later publication leaves it.
+    OtherArtifact,
+    /// A sidecar that names no artifact.
+    NoIdentity,
+    Missing,
+    Unparseable,
+}
+
+/// What [`check_prepared_artifact_identity`] decided.
+#[derive(Debug, PartialEq, Eq)]
+enum Identity {
+    Holds,
+    Unknown,
+    Superseded,
+}
+
+/// Write `sidecar` into `dir` for an upload of `artifact`.
+fn write_sidecar(dir: &Path, sidecar: Sidecar, artifact: LocalArtifactId) {
+    let path = dir.join(SNAPSHOT_METADATA_FILENAME);
+    let json = match sidecar {
+        Sidecar::Same => serde_json::json!({ "local_artifact_id": artifact }),
+        Sidecar::OtherArtifact => {
+            serde_json::json!({ "local_artifact_id": LocalArtifactId::new() })
+        }
+        Sidecar::NoIdentity => serde_json::json!({ "sandbox_id": "sbx" }),
+        Sidecar::Missing => {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        Sidecar::Unparseable => {
+            std::fs::write(&path, b"{").unwrap();
+            return;
+        }
+    };
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+/// An upload's directory shows it superseded only when its sidecar names
+/// another artifact. A payload that names no artifact, and a sidecar that is
+/// missing, can't be read or names none, say nothing either way.
+#[test]
+fn an_upload_is_superseded_only_by_a_sidecar_naming_another_artifact() {
+    // (payload names its artifact, sidecar, decision)
+    let cases = [
+        (true, Sidecar::Same, Identity::Holds),
+        (true, Sidecar::OtherArtifact, Identity::Superseded),
+        (true, Sidecar::NoIdentity, Identity::Unknown),
+        (true, Sidecar::Missing, Identity::Unknown),
+        (true, Sidecar::Unparseable, Identity::Unknown),
+        (false, Sidecar::Same, Identity::Unknown),
+        (false, Sidecar::OtherArtifact, Identity::Unknown),
+    ];
+    for (names_artifact, sidecar, expected) in cases {
+        let case = format!("{names_artifact} {sidecar:?}");
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = LocalArtifactId::new();
+        let mut payload = crate::snapshot_upload_jobs::tests::reclaim_fixture_payload(
+            &artifact.to_string(),
+            temp.path().to_path_buf(),
+        );
+        if !names_artifact {
+            payload.meta.local_artifact_id = None;
+        }
+        write_sidecar(temp.path(), sidecar, artifact);
+
+        let decided = match check_prepared_artifact_identity(&payload) {
+            Ok(ArtifactDirectory::Holds) => Identity::Holds,
+            Ok(ArtifactDirectory::Unknown) => Identity::Unknown,
+            Err(SupersededArtifact { .. }) => Identity::Superseded,
+        };
+
+        assert_eq!(decided, expected, "{case}");
+    }
+}
+
+/// What a [`RecordingVolumeManager`] does to its artifact directory on the
+/// first push it accepts.
+type OnFirstPush = Box<dyn FnOnce() + Send>;
+
+/// A volume-manager on a test-owned socket that records every push submitted
+/// to it, by the artifact file it names, and refuses a btrfs-send push when
+/// told to, as one for a replaced source is refused. It runs `on_first_push`
+/// as it accepts its first push, before answering.
+struct RecordingVolumeManager {
+    socket: std::path::PathBuf,
+    submitted: std::sync::Arc<std::sync::Mutex<Vec<(String, JobId)>>>,
+    stop: tokio_util::sync::CancellationToken,
+    _dir: tempfile::TempDir,
+}
+
+impl RecordingVolumeManager {
+    fn serve(refuse_send: bool, on_first_push: Option<OnFirstPush>) -> Self {
+        use pplx_space_volmgr_client::proto as vol;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("volume-manager.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let submitted = std::sync::Arc::<std::sync::Mutex<Vec<(String, JobId)>>>::default();
+        let recorded = std::sync::Arc::clone(&submitted);
+        let on_first_push = std::sync::Arc::new(std::sync::Mutex::new(on_first_push));
+        let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+            let method = request
+                .uri()
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let recorded = std::sync::Arc::clone(&recorded);
+            let on_first_push = std::sync::Arc::clone(&on_first_push);
+            async move {
+                let record = move |name: String| {
+                    if let Some(hook) = on_first_push.lock().unwrap().take() {
+                        hook();
+                    }
+                    let job_id = JobId::new();
+                    recorded.lock().unwrap().push((name, job_id));
+                    Ok(vol::SubmitTransferResponse {
+                        job_id: job_id.to_string(),
+                    })
+                };
+                Ok::<_, std::convert::Infallible>(match method.as_str() {
+                    "SubmitPushFile" => {
+                        crate::service::answer(request, move |push: vol::PushFileRequest| {
+                            let name = Path::new(&push.local_path).file_name().unwrap();
+                            record(name.to_string_lossy().into_owned())
+                        })
+                        .await
+                    }
+                    "SubmitPushBtrfsSend" => {
+                        crate::service::answer(request, move |_: vol::PushBtrfsSendRequest| {
+                            if refuse_send {
+                                return Err(tonic::Status::failed_precondition(
+                                    "send source identity changed",
+                                ));
+                            }
+                            record(ROOTFS_BTRFS_SEND_FILENAME.to_owned())
+                        })
+                        .await
+                    }
+                    _ => tonic::Status::unimplemented(method).into_http(),
+                })
+            }
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(
+            tonic::transport::Server::builder().serve_with_incoming_shutdown(
+                rpc,
+                tokio_stream::wrappers::UnixListenerStream::new(listener),
+                stop.clone().cancelled_owned(),
+            ),
+        );
+        Self {
+            socket,
+            submitted,
+            stop,
+            _dir: dir,
+        }
+    }
+
+    fn submitted(&self) -> Vec<(String, JobId)> {
+        self.submitted.lock().unwrap().clone()
+    }
+}
+
+impl Drop for RecordingVolumeManager {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// A deferred upload of `artifact`, its sidecar naming it.
+fn prepared_deferred_upload(
+    deferred: &DeferredArtifact,
+    artifact: LocalArtifactId,
+) -> SnapshotUploadJobs {
+    let mut prepared = deferred
+        .prepare(Some(deferred.retained(1000, true)))
+        .unwrap();
+    assert!(prepared.deferred_metadata);
+    prepared.meta.local_artifact_id = Some(artifact);
+    write_sidecar(&deferred.dir, Sidecar::Same, artifact);
+    prepared
+}
+
+/// A deferred upload submits its btrfs-send last, after the files: node-manager
+/// leases the retained source as the send is submitted and refuses a source the
+/// directory no longer retains, so a publication before it can't leave the
+/// attempt's files beside another capture's rootfs. A refused send fails the
+/// attempt. The transfer IDs are in the artifact order the worker reads them in.
+#[tokio::test]
+async fn a_deferred_upload_submits_its_send_last_and_fails_once_it_is_refused() {
+    for refuse_send in [false, true] {
+        let deferred = DeferredArtifact::new();
+        let prepared = prepared_deferred_upload(&deferred, LocalArtifactId::new());
+        let volume_manager = RecordingVolumeManager::serve(refuse_send, None);
+
+        let submitted = submit_prepared_snapshot(
+            &prepared,
+            &crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            &volume_manager.socket,
+        )
+        .await;
+
+        let pushes = volume_manager.submitted();
+        let names: Vec<&str> = pushes.iter().map(|(name, _)| name.as_str()).collect();
+        if refuse_send {
+            assert!(
+                matches!(submitted, Err(SubmitPreparedSnapshotError::Failed(_))),
+                "{submitted:?}"
+            );
+            assert_eq!(names, ["vmstate", "memory"]);
+        } else {
+            assert_eq!(names, ["vmstate", "memory", ROOTFS_BTRFS_SEND_FILENAME]);
+            assert_eq!(
+                submitted.unwrap().job_ids,
+                pushes.iter().map(|(_, job_id)| *job_id).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// The sidecar is read again after the last push. A publication of another
+/// artifact while the pushes were submitted supersedes the upload; a sidecar
+/// gone by then fails only the attempt; one that still names the artifact
+/// returns every transfer.
+#[tokio::test]
+async fn a_publication_while_an_upload_submits_supersedes_it() {
+    // (what happens to the sidecar at the first push, outcome)
+    let cases = [
+        (None, "submitted"),
+        (Some(Sidecar::OtherArtifact), "superseded"),
+        (Some(Sidecar::Missing), "failed"),
+    ];
+    for (at_first_push, expected) in cases {
+        let deferred = DeferredArtifact::new();
+        let artifact = LocalArtifactId::new();
+        let prepared = prepared_deferred_upload(&deferred, artifact);
+        let dir = deferred.dir.clone();
+        let volume_manager = RecordingVolumeManager::serve(
+            false,
+            at_first_push.map(|sidecar| -> OnFirstPush {
+                Box::new(move || write_sidecar(&dir, sidecar, artifact))
+            }),
+        );
+
+        let submitted = submit_prepared_snapshot(
+            &prepared,
+            &crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            &volume_manager.socket,
+        )
+        .await;
+
+        let outcome = match &submitted {
+            Ok(_) => "submitted",
+            Err(SubmitPreparedSnapshotError::Superseded(_)) => "superseded",
+            Err(SubmitPreparedSnapshotError::Failed(_)) => "failed",
+        };
+        assert_eq!(outcome, expected, "{at_first_push:?}: {submitted:?}");
+        assert_eq!(volume_manager.submitted().len(), 3, "{at_first_push:?}");
+    }
 }

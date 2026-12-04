@@ -325,6 +325,8 @@ fn audited_service(base: &std::path::Path) -> RuntimeManagerService {
         service_uid: metadata.uid(),
         service_gid: metadata.gid(),
         audit_from: base.to_path_buf(),
+        service: AUDITED_SERVICE,
+        install_store: AUDITED_INSTALL_STORE,
     };
     service
 }

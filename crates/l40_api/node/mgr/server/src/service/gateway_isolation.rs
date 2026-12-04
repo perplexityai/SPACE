@@ -66,8 +66,7 @@ pub(super) fn resolve_sidecar_launch_uid(
             }
             Some(true) => {}
         }
-        match handle
-            .sandbox_ownership(sandbox_id)
+        match launch::sandbox_ownership(&handle, sandbox_id)
             .map_err(|error| Status::unavailable(format!("inspect sidecar ownership: {error}")))?
         {
             launch::ProcessOwnership::Gone => continue,

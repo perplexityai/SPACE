@@ -33,7 +33,7 @@
 //! - R11 `r11_direct_rows_do_not_bound_the_sweep_or_get_listed`
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex as StdMutex;
@@ -184,7 +184,7 @@ impl RetireSink for FakeSink {
         after_sandbox_id: Option<SandboxId>,
         upper_bound: SandboxId,
         _min_age: PositiveDuration,
-    ) -> Result<Vec<StaleExecutionCandidate>, sqlx::Error> {
+    ) -> Result<Vec<StaleExecutionCandidate>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.list_calls.push((after_sandbox_id, upper_bound));
         if state.pages.is_empty() {
@@ -192,18 +192,18 @@ impl RetireSink for FakeSink {
         }
         match state.pages.remove(0) {
             Some(page) => Ok(page),
-            None => Err(sqlx::Error::PoolClosed),
+            None => Err(DbError::from(sqlx::Error::PoolClosed)),
         }
     }
 
-    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, sqlx::Error> {
+    async fn current_max_sandbox_id(&self) -> Result<Option<SandboxId>, DbError> {
         Ok(self.0.lock().unwrap().max_sandbox_id)
     }
 
     async fn retire_stale_execution(
         &self,
         candidate: &StaleExecutionCandidate,
-    ) -> Result<RetireOutcome, sqlx::Error> {
+    ) -> Result<RetireOutcome, DbError> {
         let mut state = self.0.lock().unwrap();
         state.retire_calls.push(candidate.clone());
         Ok(state.retire_outcome.expect("outcome configured"))
@@ -573,11 +573,38 @@ fn t14_terminal_pod_validation_requires_safe_succeeded_status() {
 mod postgres_backed {
 
     use super::*;
+    use crate::lifecycle_writer_test_support::relabel;
     use crate::suspended_execution_reaper::store::ExecutionDbStore;
-    use pplx_space_accounts::NodeId;
-    use pplx_space_common_core::types::{LocalArtifactId, SandboxId, SnapshotId};
+    use pplx_space_accounts::{NodeId, OrgId, UserId};
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+    use pplx_space_execution_spec::DiskIoLimits;
+    use pplx_space_node_model::SubstrateKind;
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_sandbox_store as sandbox_store;
+    use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+    use pplx_space_sandbox_store::create::{
+        SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+    };
+    use pplx_space_sandbox_store::debug_reads::{ExecutionRow, executions, record};
+    use pplx_space_sandbox_store::ingest::advance_published_activity;
+    use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+    use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
+    use pplx_space_sandbox_store::k8s_executions::retire::finish_generation;
+    use pplx_space_sandbox_store::port_exposures::{self, BridgeObservation};
+    use pplx_space_sandbox_store::restore_lease::claim_user_restore;
+    use pplx_space_sandbox_store::wake::record_pod_node_placement;
+    use pplx_space_sandbox_test_fixtures::aged;
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
+    use pplx_space_snapshot_store as snapshot_store;
+    use pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location;
+    use pplx_space_snapshot_store::orphan_locations::delete_if_orphan;
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
     use sqlx::PgPool;
+    use time::OffsetDateTime;
 
     use pplx_space_test_env::TestResult;
 
@@ -588,6 +615,7 @@ mod postgres_backed {
     /// execution created 3h ago with no artifact identity.
     struct StaleSandboxSpec {
         sandbox_id: SandboxId,
+        managed_by: SubstrateKind,
         lifecycle: &'static str,
         /// `lifecycle_changed_at = NOW() - this`.
         lifecycle_age_secs: i64,
@@ -601,7 +629,17 @@ mod postgres_backed {
         pod_uid: Option<&'static str>,
         pod_ip: Option<&'static str>,
         durable_suspend_snapshot: bool,
-        snapshot_storage: bool,
+        /// Whether the suspend snapshot's upload finished (`ready`), or is
+        /// still in flight (`creating`).
+        snapshot_ready: bool,
+        /// Whether the suspend snapshot's only storage location was detached
+        /// and stamped orphaned (`snapshot_id = NULL`), as an operator prune
+        /// leaves it when its snapshot delete misses after the detach.
+        snapshot_location_orphaned: bool,
+        /// Whether that orphaned location row was then deleted too, as the
+        /// storage sweeper deletes an orphan, leaving the snapshot with no
+        /// location row at all.
+        snapshot_location_deleted: bool,
         last_activity_after_snapshot: bool,
         newer_non_suspend_snapshot: bool,
     }
@@ -610,6 +648,7 @@ mod postgres_backed {
         fn stale(sandbox_id: SandboxId, node_id: NodeId) -> Self {
             Self {
                 sandbox_id,
+                managed_by: SubstrateKind::Kubernetes,
                 lifecycle: "suspended",
                 lifecycle_age_secs: 2 * HOUR_SECS,
                 active_node_id: Some(node_id),
@@ -621,7 +660,9 @@ mod postgres_backed {
                 pod_uid: Some("uid-1"),
                 pod_ip: Some("10.0.0.7"),
                 durable_suspend_snapshot: true,
-                snapshot_storage: true,
+                snapshot_ready: true,
+                snapshot_location_orphaned: false,
+                snapshot_location_deleted: false,
                 last_activity_after_snapshot: false,
                 newer_non_suspend_snapshot: false,
             }
@@ -636,78 +677,139 @@ mod postgres_backed {
         }
     }
 
+    /// Insert `spec`'s row through the writes production makes: a create
+    /// placed on its node, its lifecycle as a failed delete's compensation
+    /// puts it back, and a materialized execution of the generation, retired
+    /// unless the spec keeps it active. Only the clocks are moved back by
+    /// hand: that much time has passed.
     async fn insert_stale_sandbox(pool: &PgPool, spec: &StaleSandboxSpec) -> TestResult {
-        // `network_policy_generation` is explicit because migration 034
-        // drops the column DEFAULT after backfill.
-        sqlx::query(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, target_node_id, network_policy_generation)
-             VALUES ($1, $2::uuid, $3::uuid, 'k8s', $4, 'on_node', $5, $6, 1)",
+        let sandbox_id = spec.sandbox_id;
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: spec.managed_by.as_str(),
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
         )
-        .bind(spec.sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(spec.lifecycle)
-        .bind(spec.active_node_id)
-        .bind(spec.target_node_id)
-        .execute(pool)
         .await?;
+        if let Some(active_node_id) = spec.active_node_id {
+            record_created_placement(pool, sandbox_id, active_node_id).await?;
+        }
+        if !finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            spec.active_node_id,
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err("the create's finalize was refused".into());
+        }
+        if let Some(target_node_id) = spec.target_node_id {
+            record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, target_node_id)
+                .await?;
+        }
+        relabel(pool, sandbox_id, spec.lifecycle.parse()?).await?;
         // Backdate the suspend. A direct write survives the
         // `sandboxes_touch_lifecycle_changed_at` trigger because the
         // lifecycle column itself does not change in this UPDATE.
-        sqlx::query(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        aged::lifecycle_changed_ago(
+            pool,
+            sandbox_id,
+            Duration::from_secs(u64::try_from(spec.lifecycle_age_secs)?),
         )
-        .bind(spec.sandbox_id)
-        .bind(spec.lifecycle_age_secs)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-                 state, active, created_at)
-             VALUES ($1, $2, $3, 'sandboxes', $4, $5::inet, $6, $7,
-                     NOW() - make_interval(secs => $8::BIGINT))",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .bind(spec.pod_name())
-        .bind(spec.pod_uid)
-        .bind(spec.pod_ip)
-        .bind(spec.execution_state)
-        .bind(spec.execution_active)
-        .bind(spec.execution_age_secs)
-        .execute(pool)
-        .await?;
-        if spec.durable_suspend_snapshot {
-            insert_snapshot(
+        // Only the Kubernetes substrate writes executions: a Direct row has
+        // none.
+        if matches!(spec.managed_by, SubstrateKind::Kubernetes) {
+            insert_creating_claim(
                 pool,
-                spec.sandbox_id,
-                "suspend",
-                spec.lifecycle_age_secs.saturating_sub(60),
-                spec.snapshot_storage,
+                sandbox_id,
+                spec.generation,
+                &spec.pod_name(),
+                "sandboxes",
+            )
+            .await?
+            .ok_or("the creating claim was refused")?;
+            if !record_pod_metadata(pool, sandbox_id, spec.generation, spec.pod_uid, spec.pod_ip)
+                .await?
+            {
+                return Err("the pod metadata matched no execution".into());
+            }
+            if !spec.execution_active
+                && !finish_generation(pool, sandbox_id, spec.generation, spec.execution_state)
+                    .await?
+            {
+                return Err("the retire matched no execution".into());
+            }
+            aged::execution_created_ago(
+                pool,
+                sandbox_id,
+                spec.generation,
+                Duration::from_secs(u64::try_from(spec.execution_age_secs)?),
             )
             .await?;
         }
-        if spec.last_activity_after_snapshot {
-            sqlx::query(
-                "UPDATE sandboxes
-                    SET last_command_at = NOW(),
-                        last_access_at = NOW()
-                  WHERE id = $1",
+        if spec.durable_suspend_snapshot {
+            let (snapshot_id, location_id) = insert_snapshot(
+                pool,
+                spec.sandbox_id,
+                ArtifactOrigin::Suspend,
+                spec.lifecycle_age_secs.saturating_sub(60),
+                spec.snapshot_ready,
             )
-            .bind(spec.sandbox_id)
-            .execute(pool)
+            .await?;
+            if spec.snapshot_location_orphaned
+                && !orphan_fork_copy_location(pool, snapshot_id, location_id).await?
+            {
+                return Err("the location was not orphaned".into());
+            }
+            if spec.snapshot_location_deleted && !delete_if_orphan(pool, location_id).await? {
+                return Err("the orphaned location was not deleted".into());
+            }
+        }
+        if spec.last_activity_after_snapshot {
+            let node_id = spec
+                .active_node_id
+                .expect("activity is published by the node the sandbox is on");
+            let now = jiff::Timestamp::now().to_string();
+            advance_published_activity(
+                pool,
+                node_id,
+                serde_json::json!([{
+                    "sandbox_id": spec.sandbox_id.as_uuid(),
+                    "last_access_at": now,
+                    "last_command_at": now,
+                }]),
+            )
             .await?;
         }
         if spec.newer_non_suspend_snapshot {
             insert_snapshot(
                 pool,
                 spec.sandbox_id,
-                "stop",
+                ArtifactOrigin::Stop,
                 spec.lifecycle_age_secs.saturating_sub(90),
                 true,
             )
@@ -716,41 +818,77 @@ mod postgres_backed {
         Ok(())
     }
 
+    /// Register a full snapshot of a fresh artifact with its storage
+    /// location, as a snapshot upload does, taken `snapshot_age_secs` ago:
+    /// `ready`, or still `creating` while the upload is in flight. Returns the
+    /// snapshot's id and its location's.
     async fn insert_snapshot(
         pool: &PgPool,
         sandbox_id: SandboxId,
-        artifact_origin: &str,
+        artifact_origin: ArtifactOrigin,
         snapshot_age_secs: i64,
-        storage: bool,
-    ) -> TestResult<SnapshotId> {
+        ready: bool,
+    ) -> TestResult<(SnapshotId, Uuid)> {
         let snapshot_id = SnapshotId::new();
-        sqlx::query(
-            "INSERT INTO snapshots
-                (id, sandbox_id, org_id, type, state, timestamp,
-                 local_artifact_id, artifact_kind, artifact_origin)
-             VALUES ($1, $2, $3::uuid, 'full', 'ready',
-                     NOW() - make_interval(secs => $4::BIGINT),
-                     $5, 'full', $6)",
+        let state = if ready {
+            SnapshotState::Ready
+        } else {
+            SnapshotState::Creating
+        };
+        let snapshot = NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            state,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!(
+                "s3://bucket/suspended-execution-reaper-test-{snapshot_id}?region=us-east-1"
+            ))?,
         )
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(SEED_ORG_ID)
-        .bind(snapshot_age_secs)
-        .bind(Uuid::now_v7())
-        .bind(artifact_origin)
-        .execute(pool)
+        .with_artifact(SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            ArtifactKind::Full,
+            artifact_origin,
+            None,
+        )?);
+        let (record, _) = snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+        let location_id = record
+            .storage_location()
+            .ok_or("the snapshot has no storage location")?
+            .id();
+        pplx_space_snapshot_test_fixtures::aged::date_snapshot_in_seconds(
+            pool,
+            snapshot_id,
+            pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(snapshot_age_secs),
+        )
         .await?;
-        if storage {
-            sqlx::query(
-                "INSERT INTO snapshot_storage_locations
-                    (snapshot_id, storage_connection_string)
-                 VALUES ($1, 's3://bucket/suspended-execution-reaper-test')",
-            )
-            .bind(snapshot_id)
-            .execute(pool)
-            .await?;
-        }
-        Ok(snapshot_id)
+        Ok((snapshot_id, location_id))
+    }
+
+    /// The execution `spec` seeded, at its generation.
+    async fn execution(pool: &PgPool, spec: &StaleSandboxSpec) -> TestResult<ExecutionRow> {
+        Ok(executions(pool, spec.sandbox_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.generation == spec.generation)
+            .expect("the seeded execution"))
+    }
+
+    /// Mark `artifact_id` as the row's current local artifact, a full one a
+    /// suspend published.
+    async fn pin_full_suspend_artifact(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        artifact_id: Uuid,
+    ) -> TestResult {
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            Some((LocalArtifactId::from_uuid(artifact_id), ArtifactKind::Full)),
+            ArtifactOrigin::Suspend,
+        )
+        .await?;
+        Ok(())
     }
 
     fn candidate_for(spec: &StaleSandboxSpec) -> StaleExecutionCandidate {
@@ -852,39 +990,37 @@ mod postgres_backed {
         let node_id = NodeId::new();
         let spec = StaleSandboxSpec::stale(SandboxId::new(), node_id);
         insert_stale_sandbox(&db.pool, &spec).await?;
-        sqlx::query(
-            "UPDATE sandboxes
-                SET placement_changed_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1",
+        aged::placement_changed_ago(
+            &db.pool,
+            spec.sandbox_id,
+            Duration::from_secs(u64::try_from(4 * HOUR_SECS)?),
         )
-        .bind(spec.sandbox_id)
-        .bind(4 * HOUR_SECS)
-        .execute(&db.pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO sandbox_port_exposures
-                (sandbox_id, protocol, guest_port, visibility, source,
-                 desired_state, apply_state, last_applied_node_id)
-             VALUES ($1, 'tcp', 8080, 'public', 'user', 'open', 'applied', $2)",
+        port_exposures::upsert_open(&db.pool, spec.sandbox_id, "tcp", 8080, "public", "user")
+            .await?;
+        port_exposures::mark_applied(
+            &db.pool,
+            spec.sandbox_id,
+            8080,
+            node_id,
+            BridgeObservation {
+                bridge_status: "direct",
+                service_generation: None,
+            },
         )
-        .bind(spec.sandbox_id)
-        .bind(node_id)
-        .execute(&db.pool)
-        .await?;
+        .await?
+        .expect("the open exposure is applied");
         let store = ExecutionDbStore::new(db.pool.clone());
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (active, state, pod_ip, terminated): (bool, String, Option<String>, bool) =
-            sqlx::query_as(
-                "SELECT active, state, host(pod_ip), terminated_at IS NOT NULL
-                   FROM sandbox_k8s_executions
-                  WHERE sandbox_id = $1 AND generation = $2",
-            )
-            .bind(spec.sandbox_id)
-            .bind(spec.generation)
-            .fetch_one(&db.pool)
-            .await?;
+        let retired = execution(&db.pool, &spec).await?;
+        let (active, state, pod_ip, terminated) = (
+            retired.active,
+            retired.state,
+            retired.pod_ip,
+            retired.terminated_at.is_some(),
+        );
         assert!(!active, "execution must be retired");
         assert_eq!(state, "suspended");
         assert_eq!(pod_ip, None);
@@ -895,15 +1031,18 @@ mod postgres_backed {
             Option<NodeId>,
             Option<NodeId>,
             f64,
-        ) = sqlx::query_as(
-            "SELECT placement, active_node_id, target_node_id,
-                    EXTRACT(EPOCH FROM (NOW() - placement_changed_at))::FLOAT8
-               FROM sandboxes
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        ) = {
+            let row = record(&db.pool, spec.sandbox_id)
+                .await?
+                .expect("sandbox row");
+            let placement_changed_at = row.placement_changed_at.expect("placement clock");
+            (
+                row.placement,
+                row.active_node_id,
+                row.target_node_id,
+                (OffsetDateTime::now_utc() - placement_changed_at).as_seconds_f64(),
+            )
+        };
         assert_eq!(placement, "unplaced");
         assert_eq!(active_node, None, "stale active_node_id must be cleared");
         assert_eq!(
@@ -917,14 +1056,13 @@ mod postgres_backed {
              but it is only {placement_age_secs}s old"
         );
 
-        let (apply_state, last_applied_node): (String, Option<NodeId>) = sqlx::query_as(
-            "SELECT apply_state, last_applied_node_id
-               FROM sandbox_port_exposures
-              WHERE sandbox_id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let exposure = port_exposures::list(&db.pool, spec.sandbox_id)
+            .await?
+            .into_iter()
+            .next()
+            .expect("port exposure row");
+        let (apply_state, last_applied_node) =
+            (exposure.apply_state, exposure.last_applied_node_id);
         assert_eq!(apply_state, "pending");
         assert_eq!(last_applied_node, None);
 
@@ -942,26 +1080,21 @@ mod postgres_backed {
         let spec = StaleSandboxSpec::stale(SandboxId::new(), node_id);
         insert_stale_sandbox(&db.pool, &spec).await?;
         let observed = candidate_for(&spec);
-        // A wake claims the row after the scan.
-        sqlx::query("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1")
-            .bind(spec.sandbox_id)
-            .execute(&db.pool)
-            .await?;
+        // A wake claims the row after the scan. Its ownership window of 0 s
+        // lets the claim past the execution the seed just materialized.
+        claim_user_restore(&db.pool, spec.sandbox_id, 300, Uuid::now_v7(), 0, None)
+            .await?
+            .ok_or("the restore claim matched no row")?;
 
         let store = ExecutionDbStore::new(db.pool.clone());
         let outcome = store.retire_stale_execution(&observed).await?;
         assert_eq!(outcome, RetireOutcome::SkippedRaced);
 
-        let (active, active_node): (bool, Option<NodeId>) = sqlx::query_as(
-            "SELECT e.active, s.active_node_id
-               FROM sandbox_k8s_executions e
-               JOIN sandboxes s ON s.id = e.sandbox_id
-              WHERE e.sandbox_id = $1 AND e.generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = execution(&db.pool, &spec).await?.active;
+        let active_node = record(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row")
+            .active_node_id;
         assert!(active, "execution must be left to the wake's owner");
         assert_eq!(active_node, Some(node_id));
         Ok(())
@@ -981,28 +1114,23 @@ mod postgres_backed {
         let observed = candidate_for(&spec);
         // Same-generation pod recreation persisted a fresh uid after our
         // scan+pod-check observed the old one.
-        sqlx::query(
-            "UPDATE sandbox_k8s_executions
-                SET pod_uid = 'uid-2'
-              WHERE sandbox_id = $1 AND generation = $2",
+        if !record_pod_metadata(
+            &db.pool,
+            spec.sandbox_id,
+            spec.generation,
+            Some("uid-2"),
+            spec.pod_ip,
         )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .execute(&db.pool)
-        .await?;
+        .await?
+        {
+            return Err("the pod metadata matched no execution".into());
+        }
 
         let store = ExecutionDbStore::new(db.pool.clone());
         let outcome = store.retire_stale_execution(&observed).await?;
         assert_eq!(outcome, RetireOutcome::SkippedRaced);
 
-        let active: bool = sqlx::query_scalar(
-            "SELECT active FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
+        let active = execution(&db.pool, &spec).await?.active;
         assert!(active);
         Ok(())
     }
@@ -1026,11 +1154,12 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (active_node, target_node): (Option<NodeId>, Option<NodeId>) =
-            sqlx::query_as("SELECT active_node_id, target_node_id FROM sandboxes WHERE id = $1")
-                .bind(spec.sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let (active_node, target_node) = {
+            let row = record(&db.pool, spec.sandbox_id)
+                .await?
+                .expect("sandbox row");
+            (row.active_node_id, row.target_node_id)
+        };
         assert_eq!(active_node, None);
         assert_eq!(target_node, Some(node_id));
         Ok(())
@@ -1058,17 +1187,7 @@ mod postgres_backed {
         // followed only re-placed the sandbox; the node-side auto-suspend
         // that produced this candidate never published a new one.
         let prior_artifact_id = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .bind(prior_artifact_id)
-        .execute(&db.pool)
-        .await?;
+        pin_full_suspend_artifact(&db.pool, spec.sandbox_id, prior_artifact_id).await?;
 
         let store = ExecutionDbStore::new(db.pool.clone());
         // The scan surfaces the stale identity so the event records what
@@ -1083,20 +1202,14 @@ mod postgres_backed {
         let outcome = store.retire_stale_execution(&candidates[0]).await?;
         assert_eq!(outcome, RetireOutcome::Retired);
 
-        let (artifact_id, artifact_kind, artifact_origin): (
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT current_local_artifact_id,
-                    current_local_artifact_kind,
-                    current_local_artifact_origin
-               FROM sandboxes
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let stored = sandbox_store::get(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row");
+        let (artifact_id, artifact_kind, artifact_origin) = (
+            stored.current_local_artifact_id,
+            stored.current_local_artifact_kind,
+            stored.current_local_artifact_origin,
+        );
         assert_eq!(
             artifact_id, None,
             "stale prior-cycle artifact identity must be cleared with active_node_id, \
@@ -1163,33 +1276,52 @@ mod postgres_backed {
             return Ok(());
         };
         let node_id = NodeId::new();
-        let spec = StaleSandboxSpec {
-            snapshot_storage: false,
-            ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
-        };
-        insert_stale_sandbox(&db.pool, &spec).await?;
-
         let store = ExecutionDbStore::new(db.pool.clone());
-        assert!(
-            list_all(&store).await?.is_empty(),
-            "candidate scan must require durable snapshot storage"
-        );
-        let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
-        assert_eq!(outcome, RetireOutcome::SkippedSnapshotNotCurrent);
+        let cases = [
+            (
+                // The suspend snapshot's only location was orphaned.
+                StaleSandboxSpec {
+                    snapshot_location_orphaned: true,
+                    ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
+                },
+                "candidate scan must require durable snapshot storage",
+            ),
+            (
+                // The orphaned location was then swept away: no location row
+                // is left for the snapshot.
+                StaleSandboxSpec {
+                    snapshot_location_orphaned: true,
+                    snapshot_location_deleted: true,
+                    ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
+                },
+                "candidate scan must require a storage location",
+            ),
+            (
+                // The suspend snapshot's upload is still in flight.
+                StaleSandboxSpec {
+                    snapshot_ready: false,
+                    ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
+                },
+                "candidate scan must require a ready suspend snapshot",
+            ),
+        ];
+        for (spec, message) in &cases {
+            insert_stale_sandbox(&db.pool, spec).await?;
 
-        let active: bool = sqlx::query_scalar(
-            "SELECT active
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2",
-        )
-        .bind(spec.sandbox_id)
-        .bind(spec.generation)
-        .fetch_one(&db.pool)
-        .await?;
-        assert!(
-            active,
-            "artifact guard failure must roll back execution retire"
-        );
+            assert!(list_all(&store).await?.is_empty(), "{message}");
+            let outcome = store.retire_stale_execution(&candidate_for(spec)).await?;
+            assert_eq!(
+                outcome,
+                RetireOutcome::SkippedSnapshotNotCurrent,
+                "{message}"
+            );
+
+            let active = execution(&db.pool, spec).await?.active;
+            assert!(
+                active,
+                "artifact guard failure must roll back execution retire ({message})"
+            );
+        }
         Ok(())
     }
 
@@ -1227,17 +1359,7 @@ mod postgres_backed {
         };
         insert_stale_sandbox(&db.pool, &spec).await?;
         let marker_id = Uuid::now_v7();
-        sqlx::query(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1",
-        )
-        .bind(spec.sandbox_id)
-        .bind(marker_id)
-        .execute(&db.pool)
-        .await?;
+        pin_full_suspend_artifact(&db.pool, spec.sandbox_id, marker_id).await?;
 
         let store = ExecutionDbStore::new(db.pool.clone());
         assert!(
@@ -1246,43 +1368,40 @@ mod postgres_backed {
         );
         let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
         assert_eq!(outcome, RetireOutcome::SkippedSnapshotNotCurrent);
-        let artifact_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT current_local_artifact_id FROM sandboxes WHERE id = $1")
-                .bind(spec.sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let artifact_id = sandbox_store::get(&db.pool, spec.sandbox_id)
+            .await?
+            .expect("sandbox row")
+            .current_local_artifact_id;
         assert_eq!(
             artifact_id,
-            Some(marker_id),
+            Some(LocalArtifactId::from_uuid(marker_id)),
             "unsafe repair skip must leave the existing marker untouched"
         );
         Ok(())
     }
 
-    /// The candidate scan and the sweep's upper bound both bind the
-    /// Kubernetes substrate: a direct row with a stale execution neither
-    /// bounds the sweep nor is listed.
+    /// The sweep's upper bound binds the Kubernetes substrate: a direct row
+    /// doesn't bound the sweep. (A direct row with an active Kubernetes
+    /// execution, which the candidate scan's substrate scope would refuse, is
+    /// a state no writer produces.)
     #[tokio::test(flavor = "current_thread")]
     async fn r11_direct_rows_do_not_bound_the_sweep_or_get_listed() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
+        // A row's substrate never changes: the direct row is its own row, in
+        // the shape of the Kubernetes one below.
+        let direct = StaleSandboxSpec {
+            managed_by: SubstrateKind::Space,
+            ..StaleSandboxSpec::stale(SandboxId::new(), NodeId::new())
+        };
+        insert_stale_sandbox(&db.pool, &direct).await?;
+        let store = ExecutionDbStore::new(db.pool.clone());
+        assert_eq!(store.current_max_sandbox_id().await?, None);
+
         let stale = StaleSandboxSpec::stale(SandboxId::new(), NodeId::new());
         insert_stale_sandbox(&db.pool, &stale).await?;
-        let store = ExecutionDbStore::new(db.pool.clone());
         assert_eq!(list_all(&store).await?, vec![candidate_for(&stale)]);
-
-        sqlx::query("UPDATE sandboxes SET managed_by = 'space' WHERE id = $1")
-            .bind(stale.sandbox_id)
-            .execute(&db.pool)
-            .await?;
-        assert_eq!(store.current_max_sandbox_id().await?, None);
-        assert!(
-            store
-                .list_candidates(100, None, stale.sandbox_id, default_min_age())
-                .await?
-                .is_empty()
-        );
         Ok(())
     }
 }

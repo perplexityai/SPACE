@@ -1,5 +1,6 @@
 use super::*;
-use pplx_space_common_core::types::SandboxActivationAttemptId;
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sandbox_model::SandboxId;
 
 #[tokio::test]
 async fn completed_restart_receipt_survives_later_lifecycle_changes() {
@@ -263,8 +264,7 @@ fn lifecycle_shortening_compares_against_the_fixed_activation_deadline() {
 
 #[tokio::test]
 async fn lifecycle_waiter_cancels_staging_without_waiting_for_transfer_deadline() {
-    let coordinator = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
-    let artifact = coordinator.artifact_lock("test-capture");
+    let artifact = crate::auto_lifecycle::LifecycleLocks::default().get("test-capture");
     let mut priority = artifact.subscribe_capture_requests();
     let owner = artifact.try_lock().unwrap();
     let mut waiting = Box::pin(artifact.lock_for_capture());
@@ -306,9 +306,8 @@ async fn capture_excludes_new_admission_and_invalid_execution_never_probes() {
         configuration_revision: 1,
     };
     let capture = service
-        .auto_lifecycle
-        .artifact_lock(&id)
-        .lock_for_capture()
+        .write_gate
+        .lock_for_capture(&id, crate::service::write_gate::DrainCompatible::Suspend)
         .await;
     assert_eq!(
         service
@@ -346,7 +345,10 @@ async fn capture_excludes_new_admission_and_invalid_execution_never_probes() {
     );
     // A brief read must wait, then admit, without granting a capture race.
     service.shutdown_token.cancel();
-    let reader = service.auto_lifecycle.artifact_lock(&id).lock().await;
+    let reader = service
+        .write_gate
+        .lock_for_read(&id, crate::service::write_gate::Reader::Test)
+        .await;
     // If another maintenance operation owns the permit, recovery must retain
     // the manual request's semantics rather than imposing automatic quiet time.
     let busy = service
@@ -592,3 +594,156 @@ fn installed_authority_must_match_the_current_promotion_and_authorization() {
     policy.promotion.maximum_guest = "0.8.3".parse().unwrap();
     assert!(!policy::authorizes(&policy, &action));
 }
+
+/// Counts endpoint-proof captures while one observer runs against a sandbox
+/// whose node-manager answers every capture with `refusal`.
+struct ObservedCaptures {
+    service: SandboxManagerService,
+    id: String,
+    captures: tokio::sync::watch::Sender<usize>,
+    observer: tokio::task::JoinHandle<()>,
+}
+
+impl ObservedCaptures {
+    fn start(refusal: fn() -> Status) -> Self {
+        use crate::service::tests::service_tests::{
+            complete_runtime_endpoint_identity, insert_test_sandbox_with_runtime,
+        };
+        use pplx_space_node_mgr_client::proto::{
+            CaptureSandboxEndpointProofRequest, SandboxEndpointProof,
+        };
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+        complete_runtime_endpoint_identity(&conn, &id);
+        let execution = crate::db::read::sandbox(&conn, &id)
+            .unwrap()
+            .unwrap()
+            .node_execution_id
+            .unwrap();
+        let (captures, _) = tokio::sync::watch::channel(0);
+        let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary("CaptureSandboxEndpointProof", {
+                let captures = captures.clone();
+                move |_: CaptureSandboxEndpointProofRequest| {
+                    captures.send_modify(|count| *count += 1);
+                    Err::<SandboxEndpointProof, _>(refusal())
+                }
+            })
+            .serve();
+        let service =
+            crate::service::tests::node_manager_transport_tests::service_with_node_manager(
+                conn,
+                node_manager.connector(),
+            );
+        let observer = tokio::spawn({
+            let (service, id) = (service.clone(), id.clone());
+            async move {
+                let _node_manager = node_manager;
+                service.observe_guest_configuration(&id, execution).await
+            }
+        });
+        Self {
+            service,
+            id,
+            captures,
+            observer,
+        }
+    }
+
+    async fn after(&self, wait: Duration) -> usize {
+        tokio::time::sleep(wait).await;
+        *self.captures.borrow()
+    }
+
+    /// Returns once the observer has requested `count` endpoint proofs.
+    async fn until(&self, count: usize) {
+        self.captures
+            .subscribe()
+            .wait_for(|captures| *captures >= count)
+            .await
+            .expect("ObservedCaptures holds a sender");
+    }
+}
+
+impl Drop for ObservedCaptures {
+    fn drop(&mut self) {
+        self.observer.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_endpoint_attestation_waits_for_a_spaced_host_relaunch() {
+    let observed =
+        ObservedCaptures::start(|| Status::failed_precondition("scripted endpoint proof refusal"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observed.after(Duration::from_millis(10)).await == 0 {}
+    })
+    .await
+    .expect("the observer requests a first endpoint proof");
+    assert_eq!(
+        observed
+            .after(3 * super::observation::SPACED_HOST_RELAUNCH_POLL)
+            .await,
+        1,
+        "an unchanged launch is not re-attested"
+    );
+    crate::db::update_spaced_host_pid(
+        &observed.service.db_conn().unwrap(),
+        &observed.id,
+        10000,
+        Some(10001),
+        10003,
+    )
+    .unwrap();
+    assert_eq!(
+        observed
+            .after(super::observation::SPACED_HOST_RELAUNCH_POLL + Duration::from_secs(1))
+            .await,
+        2,
+        "a relaunch is attested again"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_endpoint_proof_keeps_reconnecting() {
+    let observed = ObservedCaptures::start(|| Status::unavailable("node-manager restarting"));
+    tokio::time::timeout(Duration::from_secs(3), observed.until(4))
+        .await
+        .expect("transient failures retry within a second");
+}
+
+#[tokio::test]
+async fn apply_checks_its_promotion_before_it_looks_up_the_sandbox() {
+    use crate::service::activation_support::internal_request;
+    let service = SandboxManagerService::for_test(crate::db::test_conn());
+    let unknown = SandboxId::new().to_string();
+    let operation = Uuid::now_v7().to_string();
+    let execution = SandboxActivationAttemptId::new().to_string();
+    let apply = service
+        .apply_guest_update_rpc(internal_request(crate::proto::ApplyGuestUpdateRequest {
+            sandbox_id: unknown.clone(),
+            operation_id: operation.clone(),
+            expected_execution_id: execution.clone(),
+            force: false,
+            promotion: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(apply.code(), tonic::Code::InvalidArgument, "{apply}");
+    let restart = service
+        .restart_guest_rpc(internal_request(crate::proto::RestartGuestRequest {
+            sandbox_id: unknown,
+            operation_id: operation,
+            expected_execution_id: execution,
+            force: false,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(restart.code(), tonic::Code::NotFound, "{restart}");
+}
+
+#[cfg(target_os = "linux")]
+mod driver;
+#[cfg(target_os = "linux")]
+mod fake_guest;

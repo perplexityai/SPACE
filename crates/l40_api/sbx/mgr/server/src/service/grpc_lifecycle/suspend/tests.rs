@@ -173,14 +173,13 @@ async fn check_suspend(exit: Exit, state: SandboxStatus) {
     let scratch = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Started);
     // An encrypted volume skips suspend's plaintext-COW probe of the host
     // cache directory.
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
+    crate::service::reconcile::tests::insert_encrypted_test_sandbox(
+        &conn,
+        &id,
+        SandboxState::Started,
+    );
     let node_manager = FakeNodeManager::default()
         .unary("PauseSandbox", |_: PauseSandboxRequest| {
             Ok(PauseSandboxResponse {})
@@ -347,16 +346,11 @@ async fn cancelled_suspend_keeps_preparation_owned_but_never_detaches_lock_waite
         let scratch = tempfile::tempdir().unwrap();
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        crate::service::tests::service_tests::insert_test_sandbox(
+        crate::service::reconcile::tests::insert_encrypted_test_sandbox(
             &conn,
             &id,
             SandboxState::Started,
         );
-        conn.execute(
-            "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-            [&id],
-        )
-        .unwrap();
         let node = FakeNodeManager::default().serve();
         let gate = Arc::new(GatedConnect {
             entered: tokio::sync::Notify::new(),
@@ -419,11 +413,12 @@ async fn cancelled_suspend_keeps_preparation_owned_but_never_detaches_lock_waite
             .wake_lock(&id)
             .try_lock_owned()
             .unwrap_err();
-        service
-            .auto_lifecycle
-            .artifact_lock(&id)
-            .try_lock_owned()
-            .unwrap_err();
+        assert!(
+            service
+                .write_gate
+                .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+                .is_none()
+        );
         gate.release.add_permits(1);
         // Preparation still completes its rollback after the response is gone.
         let _settled =

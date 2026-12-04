@@ -13,19 +13,34 @@
 //! capture instead of starting a new attempt, tagged by `reason`. A teardown
 //! that keeps replaying keeps its pod terminating, and wakes of its sandbox
 //! wait on that pod; the drive's log line names the sandbox.
+//!
+//! `sandbox.worker.earlier_release_state.count` is how many entries of each
+//! kind of node state that only earlier releases wrote the node holds under the
+//! sandbox cache root, tagged by `kind` (`EarlierReleaseState`), so the code
+//! that tolerates a kind can be removed once no node holds any. Every node
+//! counts the whole cache root at most every five minutes and emits all kinds,
+//! zeros included, when the sweep ends. A kind the sweep could not count gets
+//! no point; `sandbox.worker.earlier_release_state.count_failed`, emitted for
+//! every kind on every sweep, is then 1 for it and otherwise 0. A node shows no
+//! `count` series for a kind over a window longer than its sweep (five minutes
+//! plus ten seconds per pass) when it runs a binary that does not count,
+//! exports no metrics, has not finished a sweep since it started, or failed
+//! that kind (then `count_failed` is 1). Read the count per node over such a
+//! window, not as a sum at a finer rollup.
 
 use std::{fmt, str::FromStr, time::Instant};
 
 use pplx_space_auto_lifecycle::AutoLifecycleIdleAction;
-use pplx_space_common_core::types::{
-    ExecutionReleaseDetachReason, ExecutionReleaseIntent, QuarantineRecoveryNoProgressReason,
-};
+use pplx_space_sandbox_model::QuarantineRecoveryNoProgressReason;
 
-use pplx_space_metrics_emit::{counter, distribution, elapsed_ms, gauge, tag, timing_ms};
+use pplx_space_metrics_emit::{
+    counter, distribution, elapsed_ms, gauge, metric_vocabulary, tag, timing_ms,
+};
 use pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason;
 
 mod auto_lifecycle;
 mod cleanup;
+mod earlier_release_state;
 mod guest_bridge;
 mod health;
 mod ingress;
@@ -37,6 +52,7 @@ mod teardown_suspend;
 
 pub use auto_lifecycle::*;
 pub use cleanup::*;
+pub use earlier_release_state::*;
 pub use guest_bridge::*;
 pub use health::*;
 pub use ingress::*;
@@ -45,51 +61,3 @@ pub use net_gateway::*;
 pub use quarantine_recovery::*;
 pub use route_authorization::*;
 pub use teardown_suspend::*;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutionReleaseDecision {
-    Accepted,
-    Detached(ExecutionReleaseDetachReason),
-}
-
-impl ExecutionReleaseDecision {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Detached(_) => "detached",
-        }
-    }
-
-    const fn reason_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "not_applicable",
-            Self::Detached(reason) => reason.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for ExecutionReleaseDecision {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// A generation-fenced runtime execution release reached an ownership
-/// decision. Errors before a decision are excluded from this counter.
-pub fn execution_release_decision(
-    intent: ExecutionReleaseIntent,
-    decision: ExecutionReleaseDecision,
-) {
-    counter(
-        "sandbox.worker.execution_release.decision",
-        1,
-        &[
-            tag("intent", intent.as_str()),
-            tag("disposition", decision.as_str()),
-            tag("reason", decision.reason_str()),
-        ],
-    );
-}
-
-#[cfg(test)]
-mod tests;

@@ -1,6 +1,7 @@
 //! Route tests for `GET /runtime-environments/nodes`: conformance and paging.
 
 use super::*;
+use crate::routes::admin::test_fixtures::seed_k8s_node;
 
 #[tokio::test(flavor = "current_thread")]
 async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestResult {
@@ -14,51 +15,47 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
         .await;
 
     let node = |n: u128| NodeId::from_uuid(Uuid::from_u128(n));
-    let (conforming, lagging, silent, unreadable, stale, deleted) =
-        (node(1), node(2), node(3), node(4), node(5), node(6));
-    for id in [conforming, lagging, silent, unreadable, stale, deleted] {
-        insert_ready_worker_node(&h.db.pool, id).await?;
+    let (conforming, lagging, silent, unreadable, stale) =
+        (node(1), node(2), node(3), node(4), node(5));
+    for id in [conforming, lagging, silent, unreadable, stale] {
+        seed_k8s_node(&h.db.pool, id, "127.0.0.1", NodeRole::Worker).await?;
     }
     publish_policy(
         &h.db.pool,
         conforming,
         false,
-        Some(published(&applied_observation(&[e1], Some(e1), 3))),
+        Some(&applied_observation(&[e1], Some(e1), 3)),
     )
     .await?;
     publish_policy(
         &h.db.pool,
         lagging,
         false,
-        Some(published(&applied_observation(&[e0, e1], Some(e0), 2))),
+        Some(&applied_observation(&[e0, e1], Some(e0), 2)),
     )
     .await?;
     publish_policy(&h.db.pool, silent, false, None).await?;
-    publish_policy(
-        &h.db.pool,
-        unreadable,
-        false,
-        Some(json!({"schema_version": 99})),
-    )
+    // A stored execution policy in a schema this build can't read, as a newer
+    // build's publication leaves it.
+    sqlx::query(sql!(
+        "INSERT INTO node_status_snapshots (
+             node_id, observed_at, stale_after, reachable, services, updated_at,
+             execution_policy, execution_policy_received_at
+         )
+         VALUES (
+             $1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::jsonb, NOW(),
+             '{\"schema_version\": 99, \"allowed_environment_references\": []}'::jsonb, NOW()
+         )"
+    ))
+    .bind(unreadable)
+    .execute(&h.db.pool)
     .await?;
     publish_policy(
         &h.db.pool,
         stale,
         true,
-        Some(published(&observation(&[e1], Some(e1), false))),
+        Some(&observation(&[e1], Some(e1), false)),
     )
-    .await?;
-    // Soft deletion is a direct-substrate concept.
-    sqlx::query(sql!("UPDATE nodes SET managed_by = 'space' WHERE id = $1"))
-        .bind(deleted)
-        .execute(&h.db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint, deleted_at)
-         VALUES ($1, 'gone', 'http://127.0.0.1:1', NOW())"
-    ))
-    .bind(deleted)
-    .execute(&h.db.pool)
     .await?;
 
     let (status, body) = h.get("/admin/api/v1/runtime-environments/nodes").await;
@@ -73,8 +70,7 @@ async fn node_status_compares_each_published_policy_a_page_at_a_time() -> TestRe
         .collect();
     assert_eq!(
         ids,
-        [conforming, lagging, silent, unreadable, stale].map(|id| id.to_string()),
-        "soft-deleted nodes are left out"
+        [conforming, lagging, silent, unreadable, stale].map(|id| id.to_string())
     );
     // Nodes on the applied schema report the generation they applied; one
     // on its startup policy (the stale node's schema 1) reports none.
@@ -111,14 +107,12 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
         return Ok(());
     };
     let total = NODE_PAGE_SIZE + 1;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         SELECT space_uuid_v7(), '127.0.0.1', 'worker', 'k8s', 'ready'
-         FROM generate_series(1, $1)"
-    ))
-    .bind(i32::try_from(total)?)
-    .execute(&h.db.pool)
-    .await?;
+    let mut uids = std::collections::HashMap::new();
+    for _ in 0..total {
+        let node_id = NodeId::new();
+        let uid = seed_k8s_node(&h.db.pool, node_id, "127.0.0.1", NodeRole::Worker).await?;
+        uids.insert(node_id, uid);
+    }
 
     let (status, first) = h.get("/admin/api/v1/runtime-environments/nodes").await;
     assert_eq!(status, StatusCode::OK, "{first}");
@@ -139,12 +133,18 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
     assert!(second_nodes[0]["node_id"].as_str().unwrap() > cursor);
 
     // Exactly one full page is the last page.
-    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-        .bind(Uuid::parse_str(
-            second_nodes[0]["node_id"].as_str().unwrap(),
-        )?)
-        .execute(&h.db.pool)
-        .await?;
+    let extra = NodeId::from_uuid(Uuid::parse_str(
+        second_nodes[0]["node_id"].as_str().unwrap(),
+    )?);
+    if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
+        &h.db.pool,
+        extra,
+        uids.get(&extra).map(String::as_str),
+    )
+    .await?
+    {
+        return Err("the extra node was not deleted".into());
+    }
     let (status, only) = h.get("/admin/api/v1/runtime-environments/nodes").await;
     assert_eq!(status, StatusCode::OK, "{only}");
     assert_eq!(only["nodes"].as_array().unwrap().len(), NODE_PAGE_SIZE);

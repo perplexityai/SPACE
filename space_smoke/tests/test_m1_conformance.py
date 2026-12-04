@@ -504,8 +504,11 @@ class GenerationTest(unittest.TestCase):
 
 
 def _running(pid: int) -> bool:
+    # A process reaped after its /proc entry was looked up makes the open
+    # or the read fail with ESRCH (ProcessLookupError); like a missing
+    # entry, it has ended.
     try:
         with open(f"/proc/{pid}/stat") as stat:
             return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False

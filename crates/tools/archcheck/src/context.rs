@@ -33,6 +33,10 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 /// Cargo target kinds that build a library crate, whose name code imports.
 const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
 
+/// Cargo target kinds that build something a program outside Cargo's tests
+/// runs or loads: a binary, or a library built to be loaded or linked as is.
+const ARTIFACT_KINDS: &[&str] = &["bin", "cdylib", "staticlib", "dylib"];
+
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("could not read {path}: {source}")]
@@ -155,6 +159,10 @@ pub struct Crate {
     /// The name of its library target, which Cargo derives from the package
     /// name unless `[lib] name` sets it; `None` without a library.
     pub lib: Option<String>,
+    /// Its library target's root source file, repository-relative and
+    /// `/`-separated, such as `crates/x/src/lib.rs`; `None` without a
+    /// library.
+    pub lib_path: Option<String>,
     /// The member's directory relative to the workspace root, `/`-separated;
     /// empty for a root package.
     pub member: String,
@@ -162,6 +170,10 @@ pub struct Crate {
     pub name_line: usize,
     /// The 1-based line of `[lib] name`, when the manifest sets it.
     pub lib_name_line: Option<usize>,
+    /// Its targets of a kind in [`ARTIFACT_KINDS`], each once per such kind:
+    /// a `[[bin]]` or `src/main.rs` binary, or a library whose `crate-type`
+    /// includes `cdylib`, `staticlib` or `dylib`.
+    pub artifacts: Vec<Artifact>,
     /// Every dependency its manifest declares, of any kind and target.
     pub dependencies: Vec<Dependency>,
     /// Its manifest's `[features]`: each feature to what it enables, such
@@ -171,6 +183,16 @@ pub struct Crate {
     pub features: BTreeMap<String, Vec<(String, usize)>>,
     /// Its `[package.metadata.space.state]`, if the manifest has one.
     pub state: Option<StateDeclarations>,
+}
+
+/// A target that builds a binary or a loadable library, as `cargo metadata`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// `bin`, `cdylib`, `staticlib` or `dylib`.
+    pub kind: String,
+    /// The target's name: a binary's, or the library's.
+    pub name: String,
 }
 
 /// A dependency a member's manifest declares, as `cargo metadata` reports
@@ -389,7 +411,7 @@ pub fn is_test_directory(name: &OsStr) -> bool {
 /// so a CR-only file is one line. A leading byte order mark is not part of the
 /// first line.
 pub fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.trim_prefix('\u{feff}');
     text.lines()
         .enumerate()
         .map(|(index, line)| (index + 1, line))
@@ -464,6 +486,7 @@ fn enabled() -> bool {
 struct MetadataTarget {
     name: String,
     kind: Vec<String>,
+    src_path: PathBuf,
 }
 
 /// Every workspace member as Cargo sees it: the root manifest's `members`,
@@ -561,16 +584,31 @@ fn load_crate(workspace_root: &Path, package: MetadataPackage) -> Result<Crate, 
     let (name, metadata) = parsed
         .package
         .map_or((None, None), |package| (package.name, package.metadata));
-    let lib = package
+    let artifacts = package
         .targets
-        .into_iter()
-        .find(|target| {
+        .iter()
+        .flat_map(|target| {
             target
                 .kind
                 .iter()
-                .any(|kind| LIB_KINDS.contains(&kind.as_str()))
+                .filter(|kind| ARTIFACT_KINDS.contains(&kind.as_str()))
+                .map(|kind| Artifact {
+                    kind: kind.clone(),
+                    name: target.name.clone(),
+                })
         })
-        .map(|target| target.name);
+        .collect();
+    let lib_target = package.targets.into_iter().find(|target| {
+        target
+            .kind
+            .iter()
+            .any(|kind| LIB_KINDS.contains(&kind.as_str()))
+    });
+    let lib_path = match &lib_target {
+        Some(target) => Some(relative_path(workspace_root, &target.src_path)?),
+        None => None,
+    };
+    let lib = lib_target.map(|target| target.name);
     let dependencies = package
         .dependencies
         .into_iter()
@@ -591,9 +629,11 @@ fn load_crate(workspace_root: &Path, package: MetadataPackage) -> Result<Crate, 
     Ok(Crate {
         name: package.name,
         lib,
+        lib_path,
         member,
         name_line: line(name).unwrap_or(1),
         lib_name_line: line(parsed.lib.and_then(|lib| lib.name)),
+        artifacts,
         dependencies,
         features,
         state: match metadata {
@@ -700,7 +740,7 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), LoadErro
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<String, LoadError> {
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = path.trim_prefix(root);
     let parts: Option<Vec<&str>> = relative
         .components()
         .map(|component| component.as_os_str().to_str())

@@ -110,11 +110,12 @@ Cancelled waiters release their queue places. This bounds copy admission,
 not running VM capacity: target activations retain the shared activation
 limiter, scheduler resource requests, and existing disk admission checks.
 
-The existing `snapshot.fork_copy.transfer_duration_ms` metric distinguishes
-`operation:copy` from `operation:pull|push`; its `outcome` values stay
-`success|error|timeout`. The copy duration includes queueing and completion
-verification. Published artifact bytes remain logical disk plus metadata
-bytes, not compressed S3 bytes or worker traffic.
+The `snapshot.fork_copy.transfer_duration_ms` metric distinguishes
+`operation:copy` from `operation:pull|push` and records `outcome:success|error|timeout`.
+The `storage_class` tag records the requested destination tier (`hot` or `cold`),
+or `default` for ordinary copies, pulls, and pushes. The copy duration includes
+queueing and completion verification. Published artifact bytes remain logical
+disk plus metadata bytes, not compressed S3 bytes or worker traffic.
 
 ## Memory and scheduling
 
@@ -217,15 +218,14 @@ for each new btrfs suspend capture instead of writing `rootfs.btrfs-send`;
 `SPACE_SNAPSHOT_STREAM_BTRFS_SEND=false` opts out. A capture defers the send
 file only when volume-manager advertises streaming support (compression
 enabled, a positive upload buffer budget, and an authorized node-manager
-capability probe) and node-manager advertises source inspection. Both answers
-are reused for thirty seconds (five after a negative or failed probe), so
-captures and backups do not pay a round trip each. Without both, the capture
-writes the send file as before. Streamed uploads from a retained source also
-need volume-manager to run its own identity: node-manager grants send-source
-leases to that principal only. Named operation snapshots always materialize:
-they have no local sidecar to hold a source identity. LUKS artifacts keep their
-existing upload path; this option changes the btrfs-send codec, not encryption
-policy.
+capability probe). The answer is reused for thirty seconds (five after a
+negative or failed probe), so captures and backups do not pay a round trip
+each. Without it, the capture writes the send file as before. Streamed uploads
+from a retained source also need volume-manager to run its own identity:
+node-manager grants send-source leases to that principal only. Named operation
+snapshots always materialize: they have no local sidecar to hold a source
+identity. LUKS artifacts keep their existing upload path; this option changes
+the btrfs-send codec, not encryption policy.
 
 Each bundle contains private copy-on-write snapshots of the frozen rootfs and
 its template parent, plus a manifest binding their read-only subvolume UUIDs to
@@ -328,7 +328,7 @@ the actual logical upload total and omits that node-local identity.
 | Reader disconnect, timeout, or daemon shutdown | Close the pipe read end, join the kernel writer, then release its lease lock and reader slot. A retry generates a fresh stream. |
 | Job commits completed, failed, or cancelled | The one-minute orphan sweep can release its lease. It cannot race an active kernel reader because deletion takes the same lease lock. |
 | Census incomplete or malformed payload | Delete nothing; log and retry next minute. Each sweep is bounded to 30 seconds. |
-| Snapshot superseded or source identity changed | Reject reuse of the replacement source; existing job retry/failure convergence owns the outcome. |
+| Snapshot superseded or source identity changed | Node-manager rejects reuse of the replacement source. Sandbox-manager reads the artifact directory's sidecar before it registers an upload, before its first push and after its last: a sidecar naming a later artifact fails the job permanently, and the registered row is marked failed, best effort. Pushes already queued when the last read finds it leave objects under that failed row for retention. A sidecar that named the artifact before the pushes and is gone after them fails only the attempt. A suspend's handoff may register and submit the same upload while a worker attempt does: the worker ends the job only while its payload has no transfer IDs, in one statement, so it polls the transfers a handoff persisted first, and a handoff that persists after finds the job ended and fails. The statement also records in the job's payload that the job ended superseded, so a handoff that registered the row after the worker ended the job, too late for the worker's mark to find it, marks the row failed itself. An upload that finished submitting keeps its staged copies and leased source, and its retries carry on. |
 | Upload budget becomes zero | Existing source jobs compress into a temporary file and use the supported file uploader. New captures materialize their send file. |
 | Metadata submission or finalization interrupted | Recover persisted VM/metadata job IDs and retry the immutable backup attempt; do not publish Ready early. |
 

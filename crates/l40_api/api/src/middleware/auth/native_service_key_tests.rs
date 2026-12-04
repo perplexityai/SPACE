@@ -1,7 +1,8 @@
 //! Native accepts a bearer service credential scoped to the native surface,
 //! and does so without inventing a user for it.
 
-use pplx_space_accounts::UserId;
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{NewSession, NewUser, UserRole, sessions, users};
 
 use axum::{
     Extension, Router,
@@ -10,8 +11,8 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use pplx_space_common_core::sql;
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -60,23 +61,28 @@ async fn seed_session(fixture: &Fixture) -> TestResult<String> {
     // The seeded accounts carry `password_hash = '!'`, which `get_session_user`
     // treats as login-disabled, so this needs a user of its own.
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'not-disabled', 'Session User', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("session-{user_id}@test"))
-    .bind(Uuid::parse_str(SEED_ORG_ID)?)
-    .execute(&fixture.state.pool)
+    users::create_user(
+        &fixture.state.pool,
+        NewUser {
+            id: user_id,
+            email: format!("session-{user_id}@test"),
+            password_hash: "not-disabled".to_owned(),
+            display_name: "Session User".to_owned(),
+            org_id: OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?),
+            role: UserRole::Member,
+        },
+    )
     .await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO sessions (user_id, token_hash, expires_at)
-         VALUES ($1, $2, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(user_id)
-    .bind(crate::auth::hash_token(SESSION_TOKEN))
-    .execute(&fixture.state.pool)
+    sessions::create_session(
+        &fixture.state.pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id,
+            token_hash: &crate::auth::hash_token(SESSION_TOKEN),
+            ttl_seconds: 3600,
+        },
+    )
     .await?;
     Ok(SESSION_TOKEN.to_string())
 }
@@ -303,14 +309,17 @@ async fn every_allowlisted_operation_reaches_its_real_handler() -> TestResult {
 /// case a dedicated single-tenant key is in.
 async fn seed_key_with_actor(pool: &PgPool, raw_key: &str) -> TestResult<UserId> {
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'service-actor', 'Service Actor', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("actor-{user_id}@test"))
-    .bind(Uuid::parse_str(SEED_ORG_ID)?)
-    .execute(pool)
+    users::create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("actor-{user_id}@test"),
+            password_hash: "service-actor".to_owned(),
+            display_name: "Service Actor".to_owned(),
+            org_id: OrgId::from_uuid(Uuid::parse_str(SEED_ORG_ID)?),
+            role: UserRole::Member,
+        },
+    )
     .await?;
     seed_key(pool, raw_key, &["native"]).await?;
     Ok(user_id)

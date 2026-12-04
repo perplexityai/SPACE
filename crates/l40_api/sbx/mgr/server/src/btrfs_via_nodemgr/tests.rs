@@ -89,17 +89,15 @@ fn deferred_capture_is_on_unless_a_deployment_opts_out() {
 }
 
 /// A restore that writes its own rootfs asks node-manager for an empty
-/// `instance/` subvolume, and reads back what is there: a subvolume, a plain
-/// directory node-manager kept, or nothing on a node-manager that predates the
-/// RPC, where the caller may fall back to the plain directory it always made. Any other refusal is an error the restore fails on, not a silent
-/// fallback to a directory nothing can snapshot later.
+/// `instance/` subvolume, and reads back what is there: a subvolume or a plain
+/// directory node-manager kept. A refusal is an error the restore fails on,
+/// not a silent fallback to a directory nothing can snapshot later.
 #[tokio::test(flavor = "current_thread")]
-async fn a_sandbox_instance_is_created_as_a_subvolume_or_reported_unsupported() {
+async fn a_sandbox_instance_is_created_as_a_subvolume_or_a_kept_directory() {
     use pplx_space_node_mgr_client::proto::{
         BtrfsCreateSandboxInstanceRequest, BtrfsCreateSandboxInstanceResponse,
     };
-    let target =
-        || InstanceTarget::RestoreScope(pplx_space_common_core::types::TransferScopeId::new());
+    let target = || InstanceTarget::RestoreScope(pplx_space_snapshot_model::TransferScopeId::new());
 
     let created = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary(
@@ -136,15 +134,6 @@ async fn a_sandbox_instance_is_created_as_a_subvolume_or_reported_unsupported() 
             .unwrap(),
         PreparedInstance::PlainDirectory,
         "a kept plain directory must not read as a subvolume"
-    );
-
-    let old = crate::node_manager_transport::fake::FakeNodeManager::default().serve();
-    assert_eq!(
-        create_sandbox_instance("sbx", target(), &old.connector())
-            .await
-            .unwrap(),
-        PreparedInstance::Unsupported,
-        "a node-manager without the RPC must read as unsupported"
     );
 
     let refusing = crate::node_manager_transport::fake::FakeNodeManager::default()

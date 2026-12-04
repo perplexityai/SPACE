@@ -16,7 +16,7 @@ use pplx_space_node_mgr_client::execution_fence::{ExecutionFence, InstanceTarget
 use pplx_space_node_mgr_client::proto::{
     BtrfsCreateSandboxInstanceRequest, BtrfsDeleteSandboxInstanceRequest,
     BtrfsEncodeRootfsSendRequest, BtrfsEncodeSnapshotRootfsSendRequest,
-    BtrfsInspectSendSourceRequest, BtrfsReceiveInstanceRequest, GetBtrfsSendCapabilitiesRequest,
+    BtrfsInspectSendSourceRequest, BtrfsReceiveInstanceRequest,
 };
 use thiserror::Error;
 use tonic::Status;
@@ -138,7 +138,7 @@ pub(crate) fn codec_environment_build(
 ) -> Option<pplx_space_node_mgr_client::proto::EnvironmentTemplateBuild> {
     let environment = environment?;
     (pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
-        != pplx_space_common_core::types::TemplateCachePartition::Legacy)
+        != pplx_space_template_model::TemplateCachePartition::Legacy)
         .then(
             || pplx_space_node_mgr_client::proto::EnvironmentTemplateBuild {
                 content_hash: content_hash.to_string(),
@@ -164,7 +164,7 @@ pub(crate) async fn encode_rootfs_send(
         .connect()
         .await
         .map_err(|e| BtrfsViaNodemgrError::Connect(e.to_string()))?;
-    let defer = defer_send(node_manager).await;
+    let defer = defer_send().await;
     let response = client
         .btrfs_encode_rootfs_send(BtrfsEncodeRootfsSendRequest {
             sandbox_id: sandbox_id.to_string(),
@@ -269,8 +269,6 @@ pub(crate) enum PreparedInstance {
     /// A plain directory: one already there, or one made on a filesystem that
     /// isn't btrfs. It boots, but nothing can snapshot it.
     PlainDirectory,
-    /// Nothing: the node-manager predates the RPC.
-    Unsupported,
 }
 
 /// Create a sandbox's empty `instance/` as a btrfs subvolume, for a restore
@@ -293,9 +291,6 @@ pub(crate) async fn create_sandbox_instance(
     {
         Ok(response) if response.get_ref().subvolume => Ok(PreparedInstance::Subvolume),
         Ok(_) => Ok(PreparedInstance::PlainDirectory),
-        Err(status) if status.code() == tonic::Code::Unimplemented => {
-            Ok(PreparedInstance::Unsupported)
-        }
         Err(status) => Err(BtrfsViaNodemgrError::Rpc {
             rpc: "BtrfsCreateSandboxInstance",
             status,
@@ -342,8 +337,7 @@ fn retain_send_sources() -> bool {
 }
 
 /// Deferred capture is the default; a deployment opts out with a falsy value.
-/// Capture still defers only when volume-manager and node-manager advertise
-/// the capabilities it needs.
+/// Capture still defers only when volume-manager advertises streaming.
 fn retain_send_sources_from(raw: Option<&str>) -> bool {
     pplx_space_env_vars::env_flag(raw, true)
 }
@@ -486,47 +480,15 @@ async fn probe_volume_manager_streams_btrfs_send() -> bool {
     }
 }
 
-/// Whether node-manager can inspect retained sources and report their size.
-/// A deferred artifact is unverifiable without both.
-async fn node_manager_inspects_send_sources(node_manager: &NodeManagerConnector) -> bool {
-    node_manager
-        .inspects_send_sources_cache()
-        .get(probe_node_manager_inspects_send_sources(node_manager))
-        .await
+/// Node-manager isn't asked. This relies on volume-manager advertising
+/// streaming only when node-manager's own `GetBtrfsSendCapabilities` answers
+/// `supported`, so a node-manager that is down or can't send still gets a
+/// materialized capture, and on every node-manager that answers `supported`
+/// also returning a deferred capture's `rootfs_bytes`: without it
+/// [`CapturedRootfs::from_response`] fails the capture.
+async fn defer_send() -> bool {
+    retain_send_sources() && volume_manager_streams_btrfs_send().await
 }
 
-async fn probe_node_manager_inspects_send_sources(node_manager: &NodeManagerConnector) -> bool {
-    let probe = async {
-        let mut client = node_manager.lazy();
-        client
-            .get_btrfs_send_capabilities(GetBtrfsSendCapabilitiesRequest {})
-            .await
-            .map(|response| response.into_inner().inspect_send_source)
-    };
-    match tokio::time::timeout(CAPABILITY_PROBE_TIMEOUT, probe).await {
-        Ok(Ok(supported)) => supported,
-        result => {
-            tracing::debug!(
-                ?result,
-                "using materialized send without retained-source inspection"
-            );
-            false
-        }
-    }
-}
-
-async fn defer_send(node_manager: &NodeManagerConnector) -> bool {
-    if !retain_send_sources() {
-        return false;
-    }
-    let (streams, inspects) = tokio::join!(
-        volume_manager_streams_btrfs_send(),
-        node_manager_inspects_send_sources(node_manager)
-    );
-    streams && inspects
-}
-
-#[cfg(test)]
-mod capability_cache_tests;
 #[cfg(test)]
 mod tests;

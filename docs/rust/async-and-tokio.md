@@ -203,6 +203,10 @@ Avoid `tokio::spawn` without retaining a handle for any task whose failure or co
   stream: a handler that stops consuming one stream's frames until a buffer
   or slot frees eventually stalls every other stream on that connection.
   Fall back to a path that needs no wait, or reject.
+- **Give unary and streamed calls to one peer separate connections when the
+  unary calls must stay fast.** Each connection has its own flow-control
+  window. node-api sends unary calls to sandbox-manager on one connection
+  and streamed calls on another.
 - **Queue bursts briefly instead of rejecting them at once.** An admission
   limit that fails a request whenever every slot is busy turns a short burst
   into errors the caller can only retry. Let a request take a free slot or

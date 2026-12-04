@@ -126,7 +126,8 @@
 //!   backoff: no attempt state written, and the sweep bypasses stale windows
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::store::PodLessHold;
 use super::*;
@@ -266,10 +267,10 @@ struct FakeSink {
     // KubeNodeGone bulk give-up fired with the uid the EC2 cross-check
     // observed.
     failed_on_gone_node_calls: StdMutex<Vec<(NodeId, Option<String>)>>,
-    // Per-node queue of counts the next
-    // `fail_resident_sandboxes_on_gone_node` call reports flipped.
-    // Empty queue = 0 rows (nothing resident matched).
-    fail_on_gone_node_returns: StdMutex<HashMap<NodeId, Vec<u64>>>,
+    // Per-node queue of outcomes the next
+    // `fail_resident_sandboxes_on_gone_node` call reports.
+    fail_on_gone_node_returns:
+        StdMutex<HashMap<NodeId, Vec<Result<GoneNodeResidentGiveup, &'static str>>>>,
     // Recorded `(sandbox_id, source_node_id, expected_uid)` per
     // `mark_sandbox_lost_on_gone_node` call.
     marked_lost_on_gone_node: StdMutex<Vec<(SandboxId, NodeId, Option<String>)>>,
@@ -692,12 +693,20 @@ impl FakeSink {
     /// Enqueue the flipped-row count the next
     /// `fail_resident_sandboxes_on_gone_node` call reports for `node`.
     fn enqueue_fail_on_gone_node(&self, node: NodeId, count: u64) {
+        self.enqueue_fail_on_gone_node_outcome(node, Ok(GoneNodeResidentGiveup::complete(count)));
+    }
+
+    fn enqueue_fail_on_gone_node_outcome(
+        &self,
+        node: NodeId,
+        outcome: Result<GoneNodeResidentGiveup, &'static str>,
+    ) {
         self.fail_on_gone_node_returns
             .lock()
             .unwrap()
             .entry(node)
             .or_default()
-            .push(count);
+            .push(outcome);
     }
 
     /// `(sandbox_id, source_node_id, expected_uid)` recorded for every
@@ -1428,7 +1437,7 @@ impl NodeDrainSink for FakeSink {
         &self,
         node_id: NodeId,
         expected_uid: Option<&str>,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<GoneNodeResidentGiveup, sqlx::Error> {
         self.failed_on_gone_node_calls
             .lock()
             .unwrap()
@@ -1437,11 +1446,18 @@ impl NodeDrainSink for FakeSink {
         // has drifted out of `drain_phase = 'draining'`.
         let current_phase = self.node_state.lock().unwrap().get(&node_id).cloned();
         if current_phase.as_deref() != Some(PHASE_DRAINING) {
-            return Ok(0);
+            return Ok(GoneNodeResidentGiveup {
+                failed: 0,
+                complete: false,
+            });
         }
         let mut guard = self.fail_on_gone_node_returns.lock().unwrap();
         let entry = guard.entry(node_id).or_default();
-        Ok(if entry.is_empty() { 0 } else { entry.remove(0) })
+        if entry.is_empty() {
+            Ok(GoneNodeResidentGiveup::complete(0))
+        } else {
+            entry.remove(0).map_err(|m| sqlx::Error::Protocol(m.into()))
+        }
     }
 
     async fn mark_sandbox_lost_on_gone_node(
@@ -1545,6 +1561,7 @@ struct FakeInstanceLookup {
 
 impl FakeInstanceLookup {
     fn set_gone(&self, node: NodeId, expected_uid: Option<&str>) {
+        self.errors.lock().unwrap().remove(&node);
         self.states.lock().unwrap().insert(
             node,
             NodeInstanceState {
@@ -1634,6 +1651,7 @@ fn config_enabled(max_per_node: usize, max_per_cluster: usize) -> ReconcilerConf
         // Not read by `Reconciler` either: the sink holds its own copy, and
         // `store::stopped_evacuation_tests` owns the gate.
         replace_stopped_evacuations: true,
+        fail_gone_node_stopped_residents: false,
         tick: Duration::from_millis(1),
         max_per_node,
         max_per_cluster,
@@ -1784,6 +1802,7 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
     const EVACUATE: &str = "SPACE_NODE_DRAIN_EVACUATE_STOPPED_RESIDENTS";
     const GATE: &str = "SPACE_NODE_DRAIN_TERMINATION_BLOCKING_GATE";
     const REPLACE: &str = "SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS";
+    const FAIL_GONE: &str = "SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS";
     let config_with = |flags: &[&str]| {
         let mut env = pplx_space_test_env::TestEnv::default();
         for flag in flags {
@@ -1795,11 +1814,13 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
     let unset = config_with(&[]);
     assert!(!unset.evacuate_stopped_residents);
     assert!(!unset.replace_stopped_evacuations);
+    assert!(!unset.fail_gone_node_stopped_residents);
     assert!(!unset.evacuates_stopped_residents());
 
     let all = config_with(&[EVACUATE, GATE, REPLACE]);
     assert!(all.replace_stopped_evacuations);
     assert!(all.evacuates_stopped_residents());
+    assert!(!all.fail_gone_node_stopped_residents);
 
     for missing in [EVACUATE, GATE, REPLACE] {
         let flags: Vec<&str> = [EVACUATE, GATE, REPLACE]
@@ -1812,9 +1833,9 @@ fn c6_stopped_evacuation_flag_is_read_from_the_config_environment() {
         );
     }
 
-    // Re-placement reads only its own flag: it finishes evacuations opened
-    // while the others were on.
+    // Re-placement and gone-node stopped fail each read only their own flag.
     assert!(config_with(&[REPLACE]).replace_stopped_evacuations);
+    assert!(config_with(&[FAIL_GONE]).fail_gone_node_stopped_residents);
 }
 
 #[test]
@@ -2064,7 +2085,7 @@ impl NodeDrainSink for ArcSink {
         &self,
         n: NodeId,
         expected_uid: Option<&str>,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<GoneNodeResidentGiveup, sqlx::Error> {
         self.0
             .fail_resident_sandboxes_on_gone_node(n, expected_uid)
             .await
@@ -4287,7 +4308,7 @@ async fn t9_db_error_on_set_state_during_advance_to_deleted() {
 //
 // The admin :drain endpoint commits drain_phase='draining' before
 // patching spec.unschedulable. If the patch fails, the API returns
-// 502 and relies on this reconciler to converge. These cells lock
+// 503 and relies on this reconciler to converge. These cells lock
 // in the contract: cordon is ensured on every draining/terminating
 // tick, and cordon failure short-circuits subsequent work for the
 // node (no list_resident scan, no ASG call) so we never advance a
@@ -4769,10 +4790,10 @@ fn non_evacuatable_set_is_the_stale_abandon_sweep_set() {
 #[test]
 fn is_evacuable_lifecycle_accepts_only_started_paused_and_stopped() {
     // Every variant of SandboxLifecycle is tested explicitly so a new
-    // variant added to common-core forces an explicit "evacuable or
+    // variant added to pplx-space-sandbox-model forces an explicit "evacuable or
     // not" decision (the match below becomes non-exhaustive at
     // compile time).
-    use pplx_space_common_core::types::SandboxLifecycle as L;
+    use pplx_space_sandbox_model::SandboxLifecycle as L;
     let cases: &[(L, bool)] = &[
         (L::Created, false),
         (L::Creating, false),
@@ -4828,7 +4849,7 @@ fn sandbox_lifecycle_str_round_trip() {
     // lc.as_str())`; the read path is `text → SandboxLifecycle::from_str`.
     // This pins the round-trip for every variant the drain code can
     // see, so a typo in `as_str` or `from_str` fails loudly.
-    use pplx_space_common_core::types::SandboxLifecycle as L;
+    use pplx_space_sandbox_model::SandboxLifecycle as L;
     for variant in [
         L::Created,
         L::Creating,
@@ -5336,6 +5357,57 @@ async fn rp13_backoff_disabled_schedules_no_retry() {
     );
 }
 
+/// rp14: a `RestoreOutcome::Deferred` evacuation yields the next slot to a
+/// waiting non-deferred evacuation, then reclaims the following slot ahead of
+/// `Converging` or newly arriving non-deferred work without failure backoff.
+#[tokio::test]
+async fn rp14_deferred_stopped_restore_yields_single_slot_to_waiting_evacuation() {
+    let (first, second, third) = (SandboxId::new(), SandboxId::new(), SandboxId::new());
+    let sink = FakeSink::new();
+    sink.defer_restore(first);
+    sink.converge_restore(second);
+    let reconciler = Reconciler::new(config_enabled(1, 1), sink, FakeTerminator::default());
+    let restored = |r: &Reconciler<FakeSink, FakeTerminator>| -> Vec<SandboxId> {
+        r.sink
+            .restored_evacuations()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
+    };
+
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first]);
+
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first, second]);
+
+    reconciler
+        .sink
+        .restore_deferred
+        .lock()
+        .unwrap()
+        .remove(&first);
+    reconciler.sink.enqueue_restore_pending(vec![
+        (first, SandboxLifecycle::Stopped),
+        (second, SandboxLifecycle::Stopped),
+        (third, SandboxLifecycle::Stopped),
+    ]);
+    reconciler.tick().await;
+    wait_restore_in_flight_empty(&reconciler).await;
+    assert_eq!(restored(&reconciler), vec![first, second, first]);
+    assert!(reconciler.sink.restore_retry_calls().is_empty());
+}
+
 // =================================================================
 // G — KubeNodeGone recovery for draining nodes
 // =================================================================
@@ -5371,6 +5443,10 @@ async fn g1_gone_node_without_lookup_parks_and_keeps_promoting() {
     // The promote path still runs (the prior behavior, fail-safe).
     assert_eq!(reconciler.sink.promoted(), vec![(pinned, node)]);
     assert!(reconciler.sink.marked_lost_on_gone_node().is_empty());
+    assert_eq!(report.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 1);
+    let st = reconciler.sink.current_state(node);
+    assert_eq!(st.as_deref(), Some(PHASE_DRAINED));
 }
 
 #[tokio::test]
@@ -5564,6 +5640,36 @@ async fn g7_gone_node_recovery_converges_to_drained() {
 }
 
 #[tokio::test]
+async fn g7b_gone_node_holds_draining_until_created_release_completes() {
+    let node = NodeId::new();
+    let sink = FakeSink::new();
+    sink.set_initial_state(node, PHASE_DRAINING);
+    sink.set_draining_list(vec![node]);
+    sink.set_cordon_kube_node_gone(node);
+    let inc = |failed| {
+        Ok(GoneNodeResidentGiveup {
+            failed,
+            complete: false,
+        })
+    };
+    for out in [inc(1), Err("created release error"), inc(0)] {
+        sink.enqueue_fail_on_gone_node_outcome(node, out);
+    }
+    let lookup = Arc::new(FakeInstanceLookup::default());
+    lookup.set_gone(node, Some("uid-1"));
+    let reconciler = reconciler_with_lookup(sink, lookup);
+
+    let r1 = reconciler.tick().await;
+    assert_eq!(r1.kube_node_gone_failed_sandboxes, 1);
+    assert_eq!(r1.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 0);
+    assert_eq!(reconciler.tick().await.drained_transitions, 1);
+    let st = reconciler.sink.current_state(node);
+    assert_eq!(st.as_deref(), Some(PHASE_DRAINED));
+}
+
+#[tokio::test]
 async fn g8_gone_node_never_spawns_evacuations_even_when_bulk_fail_refuses() {
     // The evacuate claim guards only on `active_node_id` + lifecycle, and a
     // same-name replacement node reuses the same `nodes.id` — so when the
@@ -5714,7 +5820,7 @@ async fn p2_forced_drain_evacuates_residents_while_blocker_count_fails() {
 /// this one also passes against the pre-change tick, because a *successful*
 /// enumeration returning zero always reached the drive. It pins the criterion,
 /// not the fix; the query that made the zero case unreachable is regressed
-/// against in `store::pinned_local_only_scale_tests`.
+/// against in `pplx_space_sandbox_store::pinned_local_only`'s tests.
 #[tokio::test]
 async fn p3_forced_drain_with_zero_pinned_local_snapshots_reaches_evacuations() {
     let node = NodeId::new();

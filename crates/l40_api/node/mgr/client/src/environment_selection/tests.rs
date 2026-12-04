@@ -45,6 +45,30 @@ fn compatible_selection_requires_intent_and_exact_execution_acknowledgement() {
         mutation(&mut response);
         decode(&request, response).unwrap_err();
     }
+
+    let e0 = EnvironmentDefinition::try_from(response.definition.as_ref().unwrap()).unwrap();
+    let mut e1_spec = e0.descriptor().spec().clone();
+    let pplx_space_execution_spec::RuntimeBinding::ManagedRelease(release) = &mut e1_spec.runtime;
+    release.runtime.version = "1.17.0".parse().unwrap();
+    let e1 = EnvironmentDefinition::new(e1_spec.try_into().unwrap());
+    let stock_e1 = e1.execution_requirements().unwrap();
+    let mut boot = stock_e1.components()[0].clone();
+    boot.digest = Some(format!("sha256:{}", "4".repeat(64)).parse().unwrap());
+    let custom_e1 = e1.execution_requirements_with_boot_component(&boot);
+    let custom_e1 = custom_e1.unwrap();
+    let custom_req = Compatible::ColdBootSource((&custom_e1).into());
+    let accepted_selection = ExecutionEnvironmentSelection::ColdBoot as i32;
+    let resp = |e: &ExecutionMetadata| {
+        let (definition, execution) = (Some((&e1).into()), Some(e.into()));
+        ResolveExecutionEnvironmentResponse {
+            definition,
+            execution,
+            accepted_selection,
+        }
+    };
+    decode(&custom_req, resp(&custom_e1)).unwrap();
+    let bad = decode(&custom_req, resp(&stock_e1));
+    assert!(matches!(bad, Err(SelectionResponseError::Requirements)));
 }
 
 #[test]
@@ -67,6 +91,7 @@ fn old_readers_ignore_selection_and_new_readers_refuse_missing_acknowledgement()
         definition_schema_version: 0,
         reference: None,
         compatible: Some(compatible.clone()),
+        boot_component: None,
     };
     assert_eq!(
         OldRequest::decode(request.encode_to_vec().as_slice())

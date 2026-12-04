@@ -1,0 +1,72 @@
+[package]
+name = "pplx-space-substrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The Kubernetes substrate's items: the Kubernetes-only substrate helpers and
+# `wake_trace`'s restore-waiter timing.
+kubernetes = []
+# Test-only constructors other crates' tests use, through a dev-dependency.
+test-support = []
+
+[dependencies]
+axum = { workspace = true }
+prost-types = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["serde-human-readable"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tonic = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v5", "v7", "serde"] }
+pplx-space-accounts = { workspace = true, features = ["serde"] }
+pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-cluster-pool = { workspace = true }
+pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-env-vars = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
+pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+pplx-space-grpc-metrics = { workspace = true }
+pplx-space-k8s-ids = { workspace = true, features = ["serde"] }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-native-files = { workspace = true }
+pplx-space-net-common = { workspace = true, features = ["serde"] }
+pplx-space-node-api-client = { workspace = true }
+pplx-space-node-model = { workspace = true }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-public-api = { workspace = true, features = ["schema", "serde"] }
+pplx-space-public-api-http = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
+pplx-space-runtime-environment-catalog-store = { workspace = true }
+pplx-space-runtime-environment-policy-store = { workspace = true }
+pplx-space-sandbox-admission-model = { workspace = true }
+pplx-space-sandbox-metrics = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-sandbox-store = { workspace = true }
+pplx-space-sbx-mgr-client = { workspace = true }
+pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
+pplx-space-snapshot-store = { workspace = true }
+pplx-space-template-model = { workspace = true }
+pplx-space-template-release-store = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+tower-http = { workspace = true, features = ["trace"] }
+tracing-subscriber = { workspace = true }
+pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-http-server = { workspace = true }
+pplx-space-observability = { workspace = true, features = ["test-capture"] }
+pplx-space-test-env = { workspace = true }

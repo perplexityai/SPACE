@@ -1,35 +1,54 @@
 #![doc = include_str!("../README.md")]
 
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactKindParseError, ArtifactOrigin, ArtifactOriginParseError,
-    ExactStorageUri, ExecutionGeneration, ExecutionGenerationParseError, LocalArtifactId,
-    SandboxId, SnapshotContentHash, SnapshotId, SnapshotKind, SnapshotKindParseError, SnapshotName,
-    SnapshotParseError, SnapshotState, SnapshotStateParseError, TemplateName, TemplateParseError,
-};
-use pplx_space_common_core::types::{
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_artifact_model::{
     SnapshotArtifact as SnapshotArtifactFile, SnapshotArtifactParseError,
 };
 use pplx_space_content_digest::{Digest, DigestParseError};
 use pplx_space_execution_spec::SnapshotExecutionMetadata;
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::{ExecutionGeneration, ExecutionGenerationParseError, SandboxId};
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactKindParseError, ArtifactOrigin, ArtifactOriginParseError,
+    LocalArtifactId, SnapshotContentHash, SnapshotId, SnapshotKind, SnapshotKindParseError,
+    SnapshotName, SnapshotParseError, SnapshotState, SnapshotStateParseError,
+};
+use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{TemplateName, TemplateParseError};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub mod attempt;
+pub mod checkpoint;
+pub mod claimed;
+pub mod disk_artifact;
+pub mod environment;
+pub mod fork_source;
+pub mod listing;
 pub mod lost;
+pub mod objects;
+pub mod orphan_locations;
 mod placement;
+pub mod public;
+pub mod quarantine_recovery;
+pub mod retention;
+pub mod storage_location;
+pub mod upload;
+pub use orphan_locations::StagedLocation;
 pub use placement::{SnapshotStoragePlacement, storage_placements};
 
 /// Reading a snapshot catalog row failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GetSnapshotError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 
     #[error("snapshot {snapshot_id} has an invalid kind")]
     InvalidKind {
@@ -106,7 +125,7 @@ pub enum GetSnapshotError {
 #[derive(Debug, thiserror::Error)]
 pub enum InsertSnapshotError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 
     #[error("failed to load snapshot {snapshot_id} after insert")]
     Load {
@@ -126,6 +145,12 @@ pub enum InsertSnapshotError {
 
     #[error("snapshot {snapshot_id} has no storage location after insert")]
     MissingStorageLocation { snapshot_id: SnapshotId },
+
+    #[error("snapshot {snapshot_id} storage location is already queued for orphan sweeping")]
+    LocationOrphaned { snapshot_id: SnapshotId },
+
+    #[error("snapshot {snapshot_id} has a timestamp Postgres can't store")]
+    UnrepresentableTimestamp { snapshot_id: SnapshotId },
 }
 
 /// Values required to insert one snapshot and its durable storage location.
@@ -149,6 +174,9 @@ pub struct NewSnapshot {
     artifact: Option<SnapshotArtifact>,
     execution_metadata: Option<SnapshotExecutionMetadata>,
     generation: Option<ExecutionGeneration>,
+    written_off_node: bool,
+    staged_location: Option<StagedLocation>,
+    timestamp: Option<Timestamp>,
     storage_uri: ExactStorageUri,
 }
 
@@ -177,6 +205,9 @@ impl NewSnapshot {
             artifact: None,
             execution_metadata: None,
             generation: None,
+            written_off_node: false,
+            staged_location: None,
+            timestamp: None,
             storage_uri,
         }
     }
@@ -232,6 +263,31 @@ impl NewSnapshot {
         self.generation = generation;
         self
     }
+
+    /// Mark a disk artifact the control plane wrote after the sandbox's node
+    /// was gone (`snapshots.written_off_node`). Only the memory drop
+    /// (`pplx_space_sandbox_store::memory_drop`) sets it: no node holds a
+    /// local copy of such a disk, so a restore must fetch it from its URI.
+    pub fn written_off_node(mut self) -> Self {
+        self.written_off_node = true;
+        self
+    }
+
+    /// Require [`insert`] to adopt the pre-staged unowned location `stage` at `id = snapshot.id`
+    /// ([`orphan_locations::stage_unowned_location`]), failing closed with
+    /// [`InsertSnapshotError::LocationOrphaned`] if orphaned, swept, or superseded.
+    pub fn with_staged_location(mut self, stage: StagedLocation) -> Self {
+        self.staged_location = Some(stage);
+        self
+    }
+
+    /// Stamp the row's `timestamp` with `timestamp` instead of the insert
+    /// time. Only the memory drop sets it: its disk takes the timestamp of
+    /// the full snapshot it was copied from, so the drop moves no clock.
+    pub fn with_timestamp(mut self, timestamp: Timestamp) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
 }
 
 /// The common read model for one durable `snapshots` row.
@@ -256,6 +312,7 @@ pub struct SnapshotRecord {
     artifact: Option<SnapshotArtifact>,
     execution_metadata: Option<SnapshotExecutionMetadata>,
     generation: Option<ExecutionGeneration>,
+    written_off_node: bool,
     storage_location: Option<SnapshotStorageLocationRecord>,
 }
 
@@ -282,6 +339,12 @@ impl SnapshotRecord {
 
     pub const fn source_node_id(&self) -> Option<NodeId> {
         self.source_node_id
+    }
+
+    /// Whether the memory drop wrote this snapshot after its node was gone
+    /// (`snapshots.written_off_node`).
+    pub const fn is_written_off_node(&self) -> bool {
+        self.written_off_node
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -479,6 +542,7 @@ struct SnapshotRow {
     artifact_snapshot_name: Option<String>,
     execution_metadata: Option<Json<serde_json::Value>>,
     generation: Option<i64>,
+    written_off_node: bool,
     storage_location_id: Option<Uuid>,
     storage_location_snapshot_id: Option<SnapshotId>,
     storage_connection_string: Option<String>,
@@ -491,7 +555,7 @@ struct SnapshotRow {
 #[derive(Debug, thiserror::Error)]
 pub enum DeleteSnapshotCatalogError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// Migration scaffolding for callers whose surrounding workflow still uses
@@ -500,7 +564,7 @@ pub enum DeleteSnapshotCatalogError {
 impl From<DeleteSnapshotCatalogError> for sqlx::Error {
     fn from(error: DeleteSnapshotCatalogError) -> Self {
         match error {
-            DeleteSnapshotCatalogError::Database(source) => source,
+            DeleteSnapshotCatalogError::Database(source) => source.into(),
         }
     }
 }
@@ -511,22 +575,29 @@ impl From<DeleteSnapshotCatalogError> for sqlx::Error {
 /// storage backend. The caller owns authorization and row locks; requiring its
 /// open transaction keeps the child-before-parent deletion atomic with those
 /// workflow checks. Returns `false` when the snapshot did not exist.
-pub async fn delete_snapshot_catalog(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+///
+/// The caller must pass its open transaction.
+pub async fn delete_snapshot_catalog<C>(
+    tx: &mut C,
     snapshot_id: SnapshotId,
-) -> Result<bool, DeleteSnapshotCatalogError> {
+) -> Result<bool, DeleteSnapshotCatalogError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     // The catalog contract permits at most one row. Keep the predicate-based
     // delete defensive so legacy corruption cannot strand the parent row.
     sqlx::query(sql!(
         "DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1"
     ))
     .bind(snapshot_id.as_uuid())
-    .execute(&mut **tx)
-    .await?;
+    .execute((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     let result = sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
         .bind(snapshot_id.as_uuid())
-        .execute(&mut **tx)
-        .await?;
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -544,7 +615,7 @@ pub struct SnapshotArtifactDigest {
 #[derive(Debug, thiserror::Error)]
 pub enum RecordArtifactDigestsError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 
     #[error("snapshot {snapshot_id} already records a different digest for {artifact}")]
     Conflict {
@@ -563,7 +634,7 @@ pub enum RecordArtifactDigestsError {
 #[derive(Debug, thiserror::Error)]
 pub enum GetArtifactDigestsError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 
     #[error("snapshot {snapshot_id} records an unknown artifact")]
     InvalidArtifact {
@@ -591,11 +662,16 @@ pub enum GetArtifactDigestsError {
 ///
 /// Digests are write-once: a replay that repeats them is a no-op and one that
 /// disagrees is refused, so a later finalize cannot swap what restore verifies.
-pub async fn record_artifact_digests(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+///
+/// The caller must pass its open transaction.
+pub async fn record_artifact_digests<C>(
+    tx: &mut C,
     snapshot_id: SnapshotId,
     digests: &[SnapshotArtifactDigest],
-) -> Result<(), RecordArtifactDigestsError> {
+) -> Result<(), RecordArtifactDigestsError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     for entry in digests {
         let size_bytes = i64::try_from(entry.size_bytes).map_err(|_| {
             RecordArtifactDigestsError::SizeOutOfRange {
@@ -618,8 +694,9 @@ pub async fn record_artifact_digests(
         .bind(entry.artifact.file_name())
         .bind(entry.digest.to_string())
         .bind(size_bytes)
-        .execute(&mut **tx)
-        .await?;
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
         if result.rows_affected() != 1 {
             return Err(RecordArtifactDigestsError::Conflict {
                 snapshot_id,
@@ -633,7 +710,7 @@ pub async fn record_artifact_digests(
 /// The digests recorded for `snapshot_id`, ordered by artifact file name.
 /// Empty for attempts finalized before digests were recorded.
 pub async fn artifact_digests(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     snapshot_id: SnapshotId,
 ) -> Result<Vec<SnapshotArtifactDigest>, GetArtifactDigestsError> {
     let rows: Vec<(String, String, i64)> = sqlx::query_as(sql!(
@@ -643,8 +720,9 @@ pub async fn artifact_digests(
          ORDER BY artifact"
     ))
     .bind(snapshot_id.as_uuid())
-    .fetch_all(executor)
-    .await?;
+    .fetch_all(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
 
     rows.into_iter()
         .map(|(artifact, digest, size_bytes)| {
@@ -676,12 +754,12 @@ pub async fn artifact_digests(
 }
 
 /// Reading a ready artifact's storage location failed. A malformed stored
-/// row surfaces as a `sqlx::Error` decode failure, like every other typed
+/// row surfaces as a `DbError` decode failure, like every other typed
 /// column.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadyArtifactLocationError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// Where a `ready` snapshot's bytes live, as a restoring node needs it: the
@@ -704,7 +782,7 @@ pub struct ReadyArtifactLocation {
 /// `creating`, `failed` or `deleting` are invisible, which keeps a mid-flight
 /// upload, or a row claimed for prune, out of restore.
 pub async fn latest_ready_suspend_location_placed_on(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     node_ids: &[NodeId],
 ) -> Result<Option<ReadyArtifactLocation>, ReadyArtifactLocationError> {
@@ -725,8 +803,9 @@ pub async fn latest_ready_suspend_location_placed_on(
     ))
     .bind(sandbox_id)
     .bind(node_ids)
-    .fetch_optional(executor)
-    .await?;
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     Ok(row)
 }
 
@@ -735,7 +814,7 @@ pub async fn latest_ready_suspend_location_placed_on(
 /// placed on one of `node_ids`. Same placement and absence semantics as
 /// [`latest_ready_suspend_location_placed_on`].
 pub async fn ready_backup_location_placed_on(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     local_artifact_id: LocalArtifactId,
     artifact_kind: ArtifactKind,
@@ -760,22 +839,23 @@ pub async fn ready_backup_location_placed_on(
     .bind(local_artifact_id.as_uuid())
     .bind(artifact_kind.as_str())
     .bind(node_ids)
-    .fetch_optional(executor)
-    .await?;
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     Ok(row)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckBackupError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// Whether these exact immutable bytes have a usable ready backup. This is
 /// placement-independent so a former hosting node can release its local copy;
 /// it discloses neither the backup identity nor its storage credentials.
 pub async fn artifact_backup_ready(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     local_artifact_id: LocalArtifactId,
     artifact_kind: ArtifactKind,
@@ -795,8 +875,9 @@ pub async fn artifact_backup_ready(
     .bind(sandbox_id)
     .bind(local_artifact_id.as_uuid())
     .bind(artifact_kind.as_str())
-    .fetch_one(executor)
-    .await?)
+    .fetch_one(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
 }
 
 /// Whether `later`'s ready backup was captured by a later execution of
@@ -807,7 +888,7 @@ pub async fn artifact_backup_ready(
 /// registered in. `false` when either artifact has no such backup recording a
 /// generation.
 pub async fn artifact_captured_after(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     later: (LocalArtifactId, ArtifactKind),
     earlier: (LocalArtifactId, ArtifactKind),
@@ -838,14 +919,15 @@ pub async fn artifact_captured_after(
     .bind(later.1.as_str())
     .bind(earlier.0.as_uuid())
     .bind(earlier.1.as_str())
-    .fetch_one(executor)
-    .await?)
+    .fetch_one(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckArtifactRegistrationError {
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }
 
 /// Whether an attempt other than `except` already registered the local
@@ -853,7 +935,7 @@ pub enum CheckArtifactRegistrationError {
 /// committed attempt for these bytes was admitted, fenced or not. Only as durable as that
 /// row: once retention deletes it, this answers `false`.
 pub async fn artifact_registered_by_another_attempt(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     local_artifact_id: LocalArtifactId,
     except: SnapshotId,
@@ -870,8 +952,9 @@ pub async fn artifact_registered_by_another_attempt(
     .bind(sandbox_id)
     .bind(local_artifact_id.as_uuid())
     .bind(except)
-    .fetch_one(executor)
-    .await?)
+    .fetch_one(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
 }
 
 /// Whether `snapshot_id` is still the latest ready suspend attempt of
@@ -879,7 +962,7 @@ pub async fn artifact_registered_by_another_attempt(
 /// local cache needs: a ready backup of an older attempt cannot show which
 /// generation that cache contains.
 pub async fn is_latest_ready_suspend(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     snapshot_id: SnapshotId,
 ) -> Result<bool, CheckBackupError> {
@@ -898,15 +981,80 @@ pub async fn is_latest_ready_suspend(
     ))
     .bind(sandbox_id)
     .bind(snapshot_id)
-    .fetch_one(executor)
+    .fetch_one(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
+}
+
+/// Up to `limit` snapshot ids greater than `after` (all ids when `None`), in
+/// ascending order, in whatever state each snapshot is.
+///
+/// One array avoids per-row wire/decoder overhead for a large id page.
+pub async fn snapshot_ids_after(
+    executor: impl Executor<'_>,
+    after: Option<SnapshotId>,
+    limit: i64,
+) -> Result<Vec<SnapshotId>, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT ARRAY(
+             SELECT id FROM snapshots
+              WHERE id > COALESCE($1::UUID, '00000000-0000-0000-0000-000000000000'::UUID)
+              ORDER BY id
+              LIMIT $2
+         )"
+    ))
+    .bind(after)
+    .bind(limit)
+    .fetch_one(executor.into_sqlx())
     .await?)
+}
+
+/// The live storage location recorded for a snapshot, as
+/// [`org_storage_location`] reads it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrgStorageLocation {
+    /// The verbatim base-table value, which may be an encrypted-row stand-in.
+    pub storage_connection_string: String,
+    /// The snapshot is a fork copy still in `creating`: its destination is
+    /// prepared and its bytes are not written yet.
+    pub creating_fork_copy: bool,
+}
+
+/// The storage location recorded for `snapshot_id`, when it is not orphaned
+/// and the snapshot belongs to `org_id` or to no organization. `None`
+/// otherwise, including when the snapshot is another organization's.
+pub async fn org_storage_location(
+    executor: impl Executor<'_>,
+    snapshot_id: SnapshotId,
+    org_id: OrgId,
+) -> Result<Option<OrgStorageLocation>, DbError> {
+    let row: Option<(String, Option<bool>)> = sqlx::query_as(sql!(
+        "SELECT location.storage_connection_string,
+                snapshot.artifact_origin = 'fork' AND snapshot.state = 'creating'
+         FROM snapshot_storage_locations location
+         JOIN snapshots snapshot ON snapshot.id = location.snapshot_id
+         WHERE location.snapshot_id = $1
+           AND location.orphaned_at IS NULL
+           AND COALESCE(snapshot.org_id, $2) = $2"
+    ))
+    .bind(snapshot_id)
+    .bind(org_id.as_uuid())
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row.map(
+        |(storage_connection_string, creating_fork_copy)| OrgStorageLocation {
+            storage_connection_string,
+            // NULL when the snapshot has no artifact origin: not a fork copy.
+            creating_fork_copy: creating_fork_copy.unwrap_or(false),
+        },
+    ))
 }
 
 /// Fetch one snapshot catalog row by id.
 ///
 /// Returns the same typed model for every read. `None` means no row has this id.
 pub async fn get(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     snapshot_id: SnapshotId,
 ) -> Result<Option<SnapshotRecord>, GetSnapshotError> {
     let row: Option<SnapshotRow> = sqlx::query_as(sql!(
@@ -916,7 +1064,7 @@ pub async fn get(
                 sn.content_hash, sn.org_id, sn.failure_reason,
                 sn.last_attempt_at, sn.local_artifact_id, sn.artifact_kind,
                 sn.artifact_origin, sn.artifact_snapshot_name,
-                sn.execution_metadata, sn.generation,
+                sn.execution_metadata, sn.generation, sn.written_off_node,
                 ssl.id AS storage_location_id,
                 ssl.snapshot_id AS storage_location_snapshot_id,
                 ssl.storage_connection_string,
@@ -928,8 +1076,9 @@ pub async fn get(
          WHERE sn.id = $1"
     ))
     .bind(snapshot_id.as_uuid())
-    .fetch_optional(executor)
-    .await?;
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
 
     row.map(SnapshotRecord::try_from).transpose()
 }
@@ -1018,6 +1167,7 @@ impl TryFrom<SnapshotRow> for SnapshotRecord {
             artifact,
             execution_metadata,
             generation,
+            written_off_node: row.written_off_node,
             storage_location,
         })
     }
@@ -1133,10 +1283,16 @@ pub enum InsertOutcome {
 /// id for different content or a different location is a domain conflict. The
 /// caller owns the transaction so the two-table mutation cannot be committed
 /// partially.
-pub async fn insert(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+///
+/// The caller must pass its open `READ COMMITTED` transaction; other isolation
+/// levels are rejected so lock-then-read route guards see committed stages/orphans.
+pub async fn insert<C>(
+    tx: &mut C,
     snapshot: &NewSnapshot,
-) -> Result<(SnapshotRecord, InsertOutcome), InsertSnapshotError> {
+) -> Result<(SnapshotRecord, InsertOutcome), InsertSnapshotError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let artifact = snapshot.artifact.as_ref();
     let execution = snapshot
         .execution_metadata
@@ -1148,6 +1304,11 @@ pub async fn insert(
         .as_ref()
         .map(SnapshotContentHash::as_stored);
 
+    // Enforce READ COMMITTED and serialize per-snapshot staging/registration before writing rows.
+    let snapshot_id = snapshot.id;
+    orphan_locations::require_read_committed(&mut *tx).await?;
+    orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
+
     // Keep the conflict target implicit: snapshots has both a primary key on
     // id and a unique constraint on (id, org_id), and concurrent idempotent
     // inserts may collide on either one.
@@ -1158,9 +1319,10 @@ pub async fn insert(
               local_artifact_id, artifact_kind, artifact_origin,
               artifact_snapshot_name, runtime, runtime_version, guest_os,
               guest_arch, state_format_name, state_format_version,
-              execution_metadata, generation)
+              execution_metadata, generation, written_off_node, timestamp)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+                 COALESCE($25, NOW()))
          ON CONFLICT DO NOTHING
          RETURNING id"
     ))
@@ -1195,8 +1357,22 @@ pub async fn insert(
     .bind(state_format.map(|identity| identity.version.as_str()))
     .bind(snapshot.execution_metadata.as_ref().map(Json))
     .bind(snapshot.generation.map(ExecutionGeneration::get))
-    .fetch_optional(&mut **tx)
-    .await?;
+    .bind(snapshot.written_off_node)
+    .bind(
+        snapshot
+            .timestamp
+            .map(|timestamp| {
+                OffsetDateTime::from_unix_timestamp_nanos(timestamp.as_nanosecond()).map_err(|_| {
+                    InsertSnapshotError::UnrepresentableTimestamp {
+                        snapshot_id: snapshot.id,
+                    }
+                })
+            })
+            .transpose()?,
+    )
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
 
     if inserted_id.is_none() {
         let persisted = load_after_insert(tx, snapshot.id).await?;
@@ -1205,22 +1381,104 @@ pub async fn insert(
                 snapshot_id: snapshot.id,
             });
         }
+        if let Some(location) = persisted.storage_location() {
+            if location.storage_connection_string() != snapshot.storage_uri.as_wire() {
+                return Err(InsertSnapshotError::StorageLocationConflict {
+                    snapshot_id: snapshot.id,
+                });
+            }
+            if let Some(stage) = snapshot.staged_location
+                && (location.id() != snapshot.id.as_uuid()
+                    || location.created_at().as_nanosecond() != stage.0.unix_timestamp_nanos())
+            {
+                return Err(InsertSnapshotError::LocationOrphaned {
+                    snapshot_id: snapshot.id,
+                });
+            }
+            return Ok((persisted, InsertOutcome::AlreadyRegistered));
+        }
     }
 
-    // `UNIQUE (snapshot_id)` is the concurrency backstop: after a conflicting
-    // insert finishes, the aggregate reload observes the winning transaction's
-    // value without requiring a parent-row or location-row lock.
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (snapshot_id) DO NOTHING"
-    ))
-    .bind(snapshot.id.as_uuid())
-    .bind(snapshot.storage_uri.as_wire())
-    .bind(snapshot.org_id)
-    .execute(&mut **tx)
-    .await?;
+    // Serialize on the snapshot stage and destination route before attaching a location.
+    orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
+    orphan_locations::lock_storage_route(&mut *tx, &snapshot.storage_uri).await?;
+    if orphan_locations::orphan_pending(&mut *tx, &snapshot.storage_uri).await? {
+        if inserted_id.is_some() {
+            delete_unattached_snapshot(&mut *tx, snapshot_id).await?;
+        }
+        return Err(InsertSnapshotError::LocationOrphaned { snapshot_id });
+    }
+
+    let adopted = if let Some(stage) = snapshot.staged_location {
+        let (prefix, region, endpoint, path_style) =
+            orphan_locations::route_parts(&snapshot.storage_uri);
+        sqlx::query(sqlx::AssertSqlSafe(ADOPT_STAGED_LOCATION_SQL.as_str()))
+            .bind(snapshot_id.as_uuid())
+            .bind(snapshot.storage_uri.as_wire())
+            .bind(snapshot.org_id)
+            .bind(stage.0)
+            .bind(prefix)
+            .bind(region)
+            .bind(endpoint)
+            .bind(path_style)
+            .execute((&mut *tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
+
+    if adopted == 0 {
+        let q_unowned = sql!(
+            "SELECT orphaned_at IS NOT NULL, created_at FROM snapshot_storage_locations WHERE id = $1 AND snapshot_id IS NULL"
+        );
+        let unowned: Option<(bool, OffsetDateTime)> = sqlx::query_as(q_unowned)
+            .bind(snapshot_id.as_uuid())
+            .fetch_optional((&mut *tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?;
+        let refusal = match (unowned, snapshot.staged_location) {
+            (Some((true, _)), _) | (None, Some(_)) => {
+                Some(InsertSnapshotError::LocationOrphaned { snapshot_id })
+            }
+            (Some((false, at)), Some(stage)) if at != stage.0 => {
+                Some(InsertSnapshotError::LocationOrphaned { snapshot_id })
+            }
+            (Some((false, _)), _) => {
+                Some(InsertSnapshotError::StorageLocationConflict { snapshot_id })
+            }
+            (None, None)
+                if orphan_locations::active_stage_conflicts(
+                    &mut *tx,
+                    snapshot_id,
+                    &snapshot.storage_uri,
+                )
+                .await? =>
+            {
+                Some(InsertSnapshotError::StorageLocationConflict { snapshot_id })
+            }
+            (None, None) => None,
+        };
+        if let Some(err) = refusal {
+            if inserted_id.is_some() {
+                delete_unattached_snapshot(&mut *tx, snapshot_id).await?;
+            }
+            return Err(err);
+        }
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations
+                 (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (snapshot_id) DO NOTHING"
+        ))
+        .bind(snapshot_id.as_uuid())
+        .bind(snapshot.storage_uri.as_wire())
+        .bind(snapshot.org_id)
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    }
 
     let persisted = load_after_insert(tx, snapshot.id).await?;
     let Some(location) = persisted.storage_location() else {
@@ -1241,11 +1499,35 @@ pub async fn insert(
     Ok((persisted, outcome))
 }
 
-async fn load_after_insert(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+static ADOPT_STAGED_LOCATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    let same_stage = orphan_locations::same_route_sql("storage_connection_string", "$2", 5);
+    sql!(format!(
+        "UPDATE snapshot_storage_locations
+            SET snapshot_id = $1, storage_connection_string = $2, org_id = $3
+          WHERE id = $1 AND created_at = $4 AND snapshot_id IS NULL AND orphaned_at IS NULL AND {same_stage}
+            AND NOT EXISTS (SELECT 1 FROM snapshot_storage_locations a WHERE a.snapshot_id = $1)"
+    ))
+});
+
+async fn delete_unattached_snapshot(
+    tx: &mut impl orphan_locations::TxHandle,
     snapshot_id: SnapshotId,
-) -> Result<SnapshotRecord, InsertSnapshotError> {
-    get(&mut **tx, snapshot_id)
+) -> Result<(), DbError> {
+    sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
+        .bind(snapshot_id.as_uuid())
+        .execute(tx.cx())
+        .await?;
+    Ok(())
+}
+
+async fn load_after_insert<C>(
+    tx: &mut C,
+    snapshot_id: SnapshotId,
+) -> Result<SnapshotRecord, InsertSnapshotError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    get(&mut *tx, snapshot_id)
         .await
         .map_err(|source| InsertSnapshotError::Load {
             snapshot_id,
@@ -1259,6 +1541,7 @@ fn same_snapshot_identity(persisted: &SnapshotRecord, expected: &NewSnapshot) ->
         && persisted.kind() == expected.kind
         && persisted.org_id() == Some(expected.org_id)
         && persisted.artifact() == expected.artifact.as_ref()
+        && persisted.is_written_off_node() == expected.written_off_node
         && match (
             persisted.execution_metadata(),
             expected.execution_metadata.as_ref(),

@@ -11,7 +11,7 @@ use pplx_space_object_store::{
 };
 use rstest::{fixture, rstest};
 
-use crate::storage::StorageProbe;
+use crate::storage::{StatvfsStorageProbe, StorageAdmissionError, StorageProbe, env_u64};
 
 #[derive(Clone, Default)]
 struct MockObjectStore {
@@ -254,6 +254,36 @@ fn reserved_upload_reclaims_stale_temps_before_checking_capacity(
         .expect("stale temporary upload should be reclaimed before admission");
 
     assert!(!stale_upload_fixture.stale_path.exists());
+}
+
+#[rstest]
+fn storage_admission_from_env_probes_its_root_against_the_configured_floor() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let missing_root = tempdir.path().join("missing");
+    let unavailable = crate::blob_storage::from_env(missing_root.clone()).reserve(0);
+    assert!(matches!(
+        unavailable,
+        Err(BlobStorageError::Admission(StorageAdmissionError::Unavailable { path }))
+            if path == missing_root
+    ));
+
+    let status = StatvfsStorageProbe
+        .status(tempdir.path())
+        .expect("statvfs the test root");
+    // More than the filesystem holds, so the reservation fails however much is free.
+    let bytes = status.total_bytes + 1;
+    let rejected = crate::blob_storage::from_env(tempdir.path().to_path_buf()).reserve(bytes);
+    let floor = env_u64(
+        "SPACE_BUILDER_BLOB_MIN_AVAILABLE_BYTES",
+        pplx_space_node_disk_admission::DEFAULT_MIN_AVAILABLE_BYTES,
+    );
+    assert!(matches!(
+        rejected,
+        Err(BlobStorageError::Admission(StorageAdmissionError::AdmissionRejected {
+            required_available_bytes,
+            ..
+        })) if required_available_bytes == floor.saturating_add(bytes)
+    ));
 }
 
 #[rstest]

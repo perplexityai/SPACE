@@ -21,6 +21,7 @@ datadog-otel = ["otel", "datadog"]
 dashmap = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal", "fs", "user", "sched", "mount", "resource"] }
+pplx-space-artifact-model = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -32,7 +33,8 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 # internal
-pplx-space-common-core = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-atomic-file = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-grpc-server = { workspace = true }

@@ -1,26 +1,27 @@
 use pplx_space_accounts::NodeId;
 
-use pplx_space_common_core::sql;
 use std::time::Duration;
 
 use pplx_space_cluster_pool::{TemplateWarmPoolUsage, WarmPoolStore};
-use pplx_space_common_core::types::{SubstrateKind, TemplateDesiredState, TemplateName};
+use pplx_space_cluster_trigger_queue::enqueue_triggers;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor};
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicErrorDetail, PublicOperationResult,
     PublicTemplateOperationResult,
 };
+use pplx_space_sandbox_teardown::delete_reconcile_state_for_elements;
+use pplx_space_template_model::{TemplateDesiredState, TemplateName};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
+    public_operation_driver::PublicOperationExecutionResult,
     public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason},
-    public_sandbox_operations::PublicOperationExecutionResult,
     reconcile_queue::{
         NetworkPolicyTarget, ReconcileElementRef, ReconcileRef,
-        delete_reconcile_state_for_elements, enqueue_node_reconcile_refs_for_nodes,
+        enqueue_node_reconcile_refs_for_nodes,
     },
-    reconcile_trigger::enqueue_triggers,
 };
 
 const TEMPLATE_DELETE_RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -45,12 +46,12 @@ impl DeleteTemplateOperationPayload {
 
 #[derive(Debug, Clone)]
 pub struct DeleteTemplateOperationExecutor {
-    pool: PgPool,
+    db: Db,
 }
 
 impl DeleteTemplateOperationExecutor {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
     }
 
     pub async fn execute(
@@ -66,7 +67,7 @@ impl DeleteTemplateOperationExecutor {
     async fn execute_inner(
         &self,
         operation: &ClaimedPublicOperation,
-    ) -> Result<PublicOperationExecutionResult, sqlx::Error> {
+    ) -> Result<PublicOperationExecutionResult, DbError> {
         let payload = match serde_json::from_value::<DeleteTemplateOperationPayload>(
             operation.payload.clone(),
         ) {
@@ -101,7 +102,7 @@ impl DeleteTemplateOperationExecutor {
             }
         };
 
-        let Some(desired_state) = fetch_template_desired_state(&self.pool, &template).await? else {
+        let Some(desired_state) = fetch_template_desired_state(&self.db, &template).await? else {
             return Ok(terminal_failure(
                 operation,
                 PublicErrorCode::NotFound,
@@ -126,15 +127,15 @@ impl DeleteTemplateOperationExecutor {
             // replay sent while this operation was still active, still sets
             // `deleting` and answers 202; the template then stays `deleting`
             // until a new delete replaces the failed one.
-            if let Some(in_use) = template_in_use(&self.pool, &template).await? {
+            if let Some(in_use) = template_in_use(&self.db, &template).await? {
                 return Ok(in_use_failure(operation, &template, &in_use));
             }
-            mark_template_deleting(&self.pool, &template, operation).await?;
+            mark_template_deleting(&self.db, &template, operation).await?;
         }
 
-        let nodes = nodes_with_template_inventory(&self.pool, &template).await?;
+        let nodes = nodes_with_template_inventory(&self.db, &template).await?;
         if !nodes.is_empty() {
-            enqueue_template_delete_reconcile(&self.pool, &template, &nodes).await?;
+            enqueue_template_delete_reconcile(&self.db, &template, &nodes).await?;
             return Ok(PublicOperationExecutionResult {
                 state: OperationState::Queued,
                 progress_message: format!("waiting for {} node(s) to delete template", nodes.len()),
@@ -147,7 +148,7 @@ impl DeleteTemplateOperationExecutor {
         }
 
         if let MarkTemplateDeleted::InUse(in_use) =
-            mark_template_deleted(&self.pool, &template, operation.id.as_uuid()).await?
+            mark_template_deleted(&self.db, &template, operation.id.as_uuid()).await?
         {
             return Ok(in_use_failure(operation, &template, &in_use));
         }
@@ -207,12 +208,20 @@ pub struct TemplateInUse {
 }
 
 impl TemplateInUse {
-    /// `None` when nothing uses the template.
-    pub async fn check(
-        conn: &mut PgConnection,
-        template: &TemplateName,
-    ) -> Result<Option<Self>, sqlx::Error> {
+    /// `None` when nothing uses the template. Reads on `conn`, so a caller
+    /// that passes its transaction reads inside it and sees its own writes.
+    pub async fn check<C>(conn: &mut C, template: &TemplateName) -> Result<Option<Self>, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         let pools = WarmPoolStore::template_usage(conn, template).await?;
+        Ok((!pools.is_empty()).then_some(Self { pools }))
+    }
+
+    /// [`Self::check`] outside a transaction, each read on whichever pooled
+    /// connection `db` hands it.
+    pub async fn check_on(db: &Db, template: &TemplateName) -> Result<Option<Self>, DbError> {
+        let pools = WarmPoolStore::template_usage_on(db, template).await?;
         Ok((!pools.is_empty()).then_some(Self { pools }))
     }
 
@@ -355,83 +364,57 @@ fn count_noun(count: i64, noun: &str) -> String {
     }
 }
 
-/// [`TemplateInUse::check`] on a pooled connection.
+/// [`TemplateInUse::check_on`] outside a transaction.
 pub async fn template_in_use(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateName,
-) -> Result<Option<TemplateInUse>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    TemplateInUse::check(&mut conn, template).await
+) -> Result<Option<TemplateInUse>, DbError> {
+    TemplateInUse::check_on(db, template).await
 }
 
 async fn fetch_template_desired_state(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateName,
-) -> Result<Option<TemplateDesiredState>, sqlx::Error> {
-    let row = sqlx::query(sql!("SELECT desired_state FROM templates WHERE name = $1"))
-        .bind(template.as_str())
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.and_then(|row| {
-        row.try_get::<String, _>("desired_state")
-            .ok()
-            .and_then(|state| state.parse().ok())
-    }))
+) -> Result<Option<TemplateDesiredState>, DbError> {
+    let state = pplx_space_template_store::templates::desired_state(db, template).await?;
+    Ok(state.and_then(|state| state.parse().ok()))
 }
 
 async fn mark_template_deleting(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateName,
     operation: &ClaimedPublicOperation,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "UPDATE templates
-         SET desired_state = $2,
-             delete_requested_at = COALESCE(delete_requested_at, NOW()),
-             delete_requested_by = COALESCE(delete_requested_by, $3),
-             delete_operation_id = COALESCE(delete_operation_id, $4),
-             updated_at = NOW()
-         WHERE name = $1"
-    ))
-    .bind(template.as_str())
-    .bind(TemplateDesiredState::Deleting.as_str())
-    .bind(operation.actor_user_id)
-    .bind(operation.id.as_uuid())
-    .execute(pool)
-    .await?;
-    Ok(())
+) -> Result<(), DbError> {
+    pplx_space_template_store::templates::mark_deleting(
+        db,
+        template,
+        operation.actor_user_id,
+        operation.id.as_uuid(),
+    )
+    .await
 }
 
 async fn nodes_with_template_inventory(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateName,
-) -> Result<Vec<NodeId>, sqlx::Error> {
-    sqlx::query_scalar::<_, NodeId>(sql!(
-        "SELECT DISTINCT nti.node_id
-         FROM node_template_inventory nti
-         JOIN nodes n ON n.id = nti.node_id
-         LEFT JOIN node_direct nd ON nd.node_id = n.id
-         WHERE nti.template_name = $1
-           AND (
-             n.managed_by != $2
-             OR (nd.node_id IS NOT NULL AND nd.deleted_at IS NULL)
-           )"
-    ))
-    .bind(template.as_str())
-    .bind(SubstrateKind::Space)
-    .fetch_all(pool)
+) -> Result<Vec<NodeId>, DbError> {
+    pplx_space_node_template_inventory_store::direct::template_holder_ids(
+        db,
+        template,
+        SubstrateKind::Space,
+    )
     .await
 }
 
 async fn enqueue_template_delete_reconcile(
-    pool: &PgPool,
+    db: &Db,
     template: &TemplateName,
     node_ids: &[NodeId],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let refs = [ReconcileRef::template_desired_state(template.clone())];
-    enqueue_node_reconcile_refs_for_nodes(pool, node_ids.iter().copied(), &refs).await?;
+    enqueue_node_reconcile_refs_for_nodes(db, node_ids.iter().copied(), &refs).await?;
     enqueue_triggers(
-        pool,
+        db,
         node_ids.iter().copied(),
         pplx_space_state_reconciliation::ReconcileReason::TemplateDesiredStateUpdated,
     )
@@ -439,17 +422,24 @@ async fn enqueue_template_delete_reconcile(
     Ok(())
 }
 
-enum MarkTemplateDeleted {
+pub(crate) enum MarkTemplateDeleted {
     Deleted,
     InUse(TemplateInUse),
 }
 
-async fn mark_template_deleted(
-    pool: &PgPool,
+pub(crate) async fn mark_template_deleted(
+    db: &Db,
     template: &TemplateName,
     operation_id: Uuid,
-) -> Result<MarkTemplateDeleted, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<MarkTemplateDeleted, DbError> {
+    let mut tx = db.begin().await?;
+    // The template row first, as an admin release delete and a release
+    // registration take it, then the release rows. Taking it only at the
+    // final update would let an admin delete that holds it wait on a
+    // storage location this transaction deleted, while this one waits on
+    // that delete's tag row. `NO KEY UPDATE` is the lock the final update
+    // takes anyway, and doesn't conflict with foreign-key checks.
+    pplx_space_template_store::templates::lock_no_key_update(&mut tx, template).await?;
     if let Some(in_use) = TemplateInUse::check(&mut tx, template).await? {
         return Ok(MarkTemplateDeleted::InUse(in_use));
     }
@@ -469,26 +459,16 @@ async fn mark_template_deleted(
         ReconcileElementRef::template_base_snapshot_policy(template.clone()),
     ];
     delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_release_storage_locations
-         WHERE template_release_id IN (
-           SELECT id FROM template_releases WHERE template_name = $1
-         )"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
+    pplx_space_template_release_store::removal::delete_storage_locations_of_template(
+        &mut tx,
+        template.as_str(),
+    )
     .await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_release_tags WHERE template_name = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
-    .await?;
-    let releases = sqlx::query(sql!(
-        "DELETE FROM template_releases WHERE template_name = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
+    pplx_space_template_store::release_tags::delete_for_template(&mut tx, template).await?;
+    let releases = pplx_space_template_release_store::removal::delete_releases_of_template(
+        &mut tx,
+        template.as_str(),
+    )
     .await;
     if let Err(error) = releases {
         // A reference that committed after the check above. A new slot or
@@ -497,47 +477,18 @@ async fn mark_template_deleted(
         // count, such as a disabled config written after the cleanup's lock,
         // is deleted by the cleanup on a retry, so the original error goes
         // back to the dispatcher, which requeues it within its budget.
-        if error
-            .as_database_error()
-            .is_some_and(|db| db.is_foreign_key_violation())
-        {
+        if error.kind() == DbErrorKind::ForeignKeyViolation {
             tx.rollback().await?;
-            if let Some(in_use) = template_in_use(pool, template).await? {
+            if let Some(in_use) = template_in_use(db, template).await? {
                 return Ok(MarkTemplateDeleted::InUse(in_use));
             }
         }
         return Err(error);
     }
-    sqlx::query(sql!(
-        "DELETE FROM template_pool_policies WHERE template = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_default_auto_lifecycle_policies WHERE template = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(sql!(
-        "DELETE FROM template_base_snapshot_policies WHERE template = $1"
-    ))
-    .bind(template.as_str())
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE templates
-         SET desired_state = $2,
-             delete_operation_id = COALESCE(delete_operation_id, $3),
-             updated_at = NOW()
-         WHERE name = $1"
-    ))
-    .bind(template.as_str())
-    .bind(TemplateDesiredState::Deleted.as_str())
-    .bind(operation_id)
-    .execute(&mut *tx)
-    .await?;
+    pplx_space_template_store::pool_policies::delete(&mut tx, template).await?;
+    pplx_space_template_store::default_auto_lifecycle_policies::delete(&mut tx, template).await?;
+    pplx_space_template_store::base_snapshot_policies::delete(&mut tx, template).await?;
+    pplx_space_template_store::templates::mark_deleted(&mut tx, template, operation_id).await?;
     tx.commit().await?;
     Ok(MarkTemplateDeleted::Deleted)
 }
@@ -568,7 +519,7 @@ fn terminal_failure(
 
 fn internal_failure(
     operation: &ClaimedPublicOperation,
-    error: sqlx::Error,
+    error: DbError,
 ) -> PublicOperationExecutionResult {
     tracing::warn!(
         operation_id = %operation.id,
@@ -586,5 +537,7 @@ fn internal_failure(
     }
 }
 
+#[cfg(test)]
+mod golden_tests;
 #[cfg(test)]
 pub(crate) mod tests;

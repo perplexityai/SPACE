@@ -11,8 +11,6 @@
 //! points it at the cache filesystem and keeps the eviction-specific
 //! hysteresis gates.
 
-use std::time::Duration;
-
 pub use pplx_space_host_linux::disk::DiskUsage;
 use pplx_space_host_linux::disk::{DiskStatus, statvfs_status};
 
@@ -71,11 +69,6 @@ pub fn validate_fraction_pair(
 pub fn gate_engaged(usage_fraction: f64, engage_fraction: f64) -> bool {
     usage_fraction >= engage_fraction
 }
-
-/// Coarse retry pacing for loops that could not read disk usage —
-/// not a config knob; failing statvfs means something is wrong with
-/// the mount and hammering it helps nobody.
-pub const USAGE_READ_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests;

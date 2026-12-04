@@ -1,0 +1,55 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- A node's sandbox rows by active_node_id, in id order, for the reference
+-- check a gone node's row is deleted under: node_references' sample reads
+-- active_node_id = $1 AND lifecycle NOT IN ('failed', 'deleted') ORDER BY id
+-- LIMIT $3 (drain_terminate.rs) while the caller holds the node row FOR
+-- UPDATE. The only index on active_node_id, idx_sandboxes_active_node, has no
+-- id in its key, so the node's rows come out of it unordered and need a sort
+-- before the LIMIT. When the statistics put many rows on the node, as they do
+-- for a node whose rows have mostly been failed or deleted, the planner walks
+-- sandboxes_pkey in id order instead and filters, expecting the LIMIT to stop
+-- it early. A node with no matching row never stops it: the walk reads every
+-- row of the table, and the lock is held for it. With id in the key, the
+-- node's rows are one range of this index in id order, which the LIMIT reads
+-- without a sort, as idx_sandboxes_target_node_ordered already does for the
+-- target_node_id arm. node_unreferenced's NOT EXISTS on the same predicate
+-- needs no order and keeps its plan.
+--
+-- Not partial on active_node_id IS NOT NULL: the migration guard forbids
+-- partial indexes (see db/README.md). The index therefore also holds an entry
+-- for every row placed nowhere. id makes every key distinct, so B-tree
+-- deduplication cannot merge those entries: each is a full entry, and the
+-- index is about the size of idx_sandboxes_target_node_ordered, which has the
+-- same shape. idx_sandboxes_active_node stays for the statements that use it.
+--
+-- active_node_id is already a key of idx_sandboxes_active_node and id never
+-- changes, so no update that was HOT stops being HOT. sandboxes_set_updated_at
+-- bumps updated_at on every update that changes another column, and
+-- updated_at is a key of idx_sandboxes_suspended_updated_at, so those updates
+-- were already not HOT; each now adds an entry here too, including on rows
+-- whose active_node_id is NULL, which the partial index skips. Updates of only
+-- the columns that trigger leaves updated_at alone for, such as
+-- last_access_at, stay HOT.
+--
+-- CONCURRENTLY because sandboxes takes writes on every lifecycle change: a
+-- plain build holds SHARE on the table and would stall them for its
+-- duration. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, run this migration's down statement by hand and rerun; the
+-- migrator's `down` would roll back the previous migration, since this one has
+-- no history row.
+--
+-- The statement must be the file's only one, so it cannot set its own lock or
+-- statement timeout and runs under the session's (see db/README.md). Building
+-- concurrently takes SHARE UPDATE EXCLUSIVE, which does not block writers. It
+-- waits for every transaction in the database whose snapshot is older than its
+-- second scan, whatever tables that transaction reads, so a long-running one
+-- can hold the build past the session's lock timeout and leave an INVALID
+-- index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_sandboxes_active_node_ordered
+    ON public.sandboxes USING btree (active_node_id, id);

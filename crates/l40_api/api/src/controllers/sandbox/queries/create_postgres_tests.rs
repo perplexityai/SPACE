@@ -1,5 +1,5 @@
 use pplx_space_accounts::{NodeId, OrgId, UserId};
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
 use crate::controllers::substrate::{
@@ -9,48 +9,29 @@ use crate::federated_identity::{
     DEFAULT_FEDERATED_GRANT_AUDIENCE, FEDERATED_OWNER_GRANT_PURPOSE, FederatedOwner,
     FederatedServiceGrant,
 };
+use pplx_space_cluster_pool::{
+    ManualPoolConfigSpec, WarmPoolPolicyUpsert, upsert_fc_warm_pool_policy,
+};
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateTag, TemplateVisibility,
+};
 
+mod direct_worker_tests;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
 
-type InsertedPooledSandboxRow = (
-    Option<String>,
-    UserId,
-    OrgId,
-    String,
-    String,
-    String,
-    Option<NodeId>,
-    Option<NodeId>,
-    Option<String>,
-    Option<String>,
-    Option<i32>,
-    Option<i32>,
-    Option<i32>,
-    i64,
-);
-
-type InsertedFederatedPooledSandboxRow = (
-    UserId,
-    OrgId,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    Option<NodeId>,
-    Option<NodeId>,
-);
-use crate::models::{SandboxMetadata, SandboxMetadataValue};
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node, pg_test_db,
-};
+use pplx_space_db_test_fixtures::{SEED_USER_ID, TestDb, pg_test_db};
+use pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
 use pplx_space_state_reconciliation::ReconcileFacet;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use std::{
     collections::VecDeque,
     sync::{
@@ -65,30 +46,200 @@ async fn insert_actor(pool: &PgPool) -> TestResult<User> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
 
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Pooled Sandbox Insert Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("pooled-sandbox-insert-{org_id}"))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: "Pooled Sandbox Insert Test".to_string(),
+            slug: format!("pooled-sandbox-insert-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
 
-    Ok(sqlx::query_as::<_, User>(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Pooled Sandbox Insert Test', $3, 'member')
-         RETURNING id, email, password_hash, display_name, org_id, role, owner_source,
-                   created_at, updated_at"
-    ))
-    .bind(user_id)
-    .bind(format!("pooled-sandbox-insert-{user_id}@example.com"))
-    .bind(org_id)
-    .fetch_one(pool)
+    Ok(pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("pooled-sandbox-insert-{user_id}@example.com"),
+            password_hash: "unused".to_string(),
+            display_name: "Pooled Sandbox Insert Test".to_string(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?)
 }
 
-async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    insert_ready_worker_node(pool, node_id).await
+/// Insert a Kubernetes-managed restore-shaped create, still `restoring` and
+/// unplaced under `restore_lease_token`, as a create that restores from a
+/// snapshot inserts it.
+async fn insert_restoring_create(
+    pool: &PgPool,
+    actor: &User,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> TestResult {
+    insert_unplaced_create(pool, actor, sandbox_id, Some(restore_lease_token)).await
+}
+
+/// Insert a Kubernetes-managed create as `insert_unplaced` does: `creating`
+/// and unplaced, or, under `restore_lease_token`, `restoring`.
+async fn insert_unplaced_create(
+    pool: &PgPool,
+    actor: &User,
+    sandbox_id: SandboxId,
+    restore_lease_token: Option<Uuid>,
+) -> TestResult {
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: actor.id,
+            org_id: actor.org_id,
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:restoring",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &SandboxMetadata::default(),
+            auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        restore_lease_token,
+        300,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A plain Kubernetes create already `started` on `node_id` before its
+/// finalize: inserted `creating`, its node recorded, then flipped
+/// `started`/`on_node` by `wake::complete_wake`. That is the lifecycle,
+/// placement and node a converged activation receipt leaves, and the only
+/// columns finalize's third arm reads.
+async fn insert_receipt_converged_create(
+    pool: &PgPool,
+    actor: &User,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    insert_unplaced_create(pool, actor, sandbox_id, None).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    if !pplx_space_sandbox_store::wake::complete_wake(pool, sandbox_id, false).await? {
+        return Err("the creating row takes the wake completion".into());
+    }
+    Ok(())
+}
+
+/// A Kubernetes sandbox `started` on `node_id` with no `placement_changed_at`:
+/// adopted from the warm pool there, suspended, its restore claim reverted
+/// (which keeps the node and clears the placement clock), then restored again
+/// and stamped started by that restore's start.
+///
+/// On a Kubernetes row the suspend stamp stands in for the Kubernetes
+/// suspend's claim and finalize, which need a running execution; it sets
+/// only the lifecycle, so the row keeps the node columns it had before the
+/// stamp, where the finalize would clear `active_node_id`.
+async fn insert_started_without_placement_clock(
+    pool: &PgPool,
+    actor: &User,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    use pplx_space_sandbox_store::action_stamp::{
+        ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_started_after_start,
+    };
+    use pplx_space_sandbox_store::restore_lease::{
+        claim_user_restore, revert_restore_claim_clearing_placement_clock,
+    };
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: actor.id,
+            org_id: actor.org_id,
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:pooled",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &SandboxMetadata::default(),
+            auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+        return Err("the paused row takes the suspend stamp".into());
+    }
+    claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
+        .await?
+        .ok_or("the suspended row takes a restore claim")?;
+    revert_restore_claim_clearing_placement_clock(&mut *pool.acquire().await?, sandbox_id).await?;
+    claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
+        .await?
+        .ok_or("the reverted row takes a second restore claim")?;
+    if !stamp_started_after_start(pool, sandbox_id, StartSubstrate::ClaimsRestoring).await? {
+        return Err("the restoring row takes the start stamp".into());
+    }
+    Ok(())
+}
+
+async fn sandbox_record(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord> {
+    Ok(
+        pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row is missing")?,
+    )
+}
+
+async fn sandbox_exists(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .is_some())
+}
+
+/// `sandbox_id`'s row through the canonical by-id read; an error when it
+/// has no row.
+async fn sandbox_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_sandbox_store::SandboxRecord> {
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row is missing")?)
+}
+
+/// How many sandbox rows, in any lifecycle, the admin list finds for
+/// `filter`, up to two. The list's joins drop no row: every row has its
+/// user and organization.
+async fn admin_listed(pool: &PgPool, filter: AdminListFilter<'_>) -> TestResult<usize> {
+    Ok(
+        pplx_space_sandbox_store::direct::sandbox_listing::admin::list(pool, filter, 2)
+            .await?
+            .len(),
+    )
 }
 
 /// Create finalization moves a row to `started` on its node only out of the
@@ -124,7 +275,7 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
     ];
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
 
     let mut mismatches = Vec::new();
     for (stored, cells) in stored_lifecycle_matrix(["unplaced", "on_node", "leased"], EXPECTED) {
@@ -133,28 +284,17 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
             let sandbox_id = SandboxId::new();
             let restore_lease_token = (shape == "leased").then(OperationId::new);
             let placed_on = (shape == "on_node").then_some(node_id);
-            sqlx::query(sql!(
-                "INSERT INTO sandboxes (
-                     id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-                     network_policy_generation, restore_lease_token, restore_lease_expires_at
-                 )
-                 VALUES (
-                     $1, $2, $3, 'k8s', $4,
-                     CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1,
-                     $6, CASE WHEN $6::uuid IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END
-                 )"
-            ))
-            .bind(sandbox_id)
-            .bind(SEED_USER_ID)
-            .bind(SEED_ORG_ID)
-            .bind(stored)
-            .bind(placed_on)
-            .bind(restore_lease_token.map(|token| token.as_uuid()))
-            .execute(&db.pool)
+            pplx_space_sandbox_test_fixtures::matrix::kubernetes_row_for_finalize(
+                &db.pool,
+                sandbox_id,
+                stored,
+                placed_on,
+                restore_lease_token.map(|token| token.as_uuid()),
+            )
             .await?;
 
             let finalized = finalize_created_sandbox(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 sandbox_id,
                 "started",
                 "on_node",
@@ -164,11 +304,7 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
             )
             .await?;
 
-            let lifecycle: String =
-                sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .fetch_one(&db.pool)
-                    .await?;
+            let lifecycle = sandbox_row(&db.pool, sandbox_id).await?.lifecycle;
             let expected_lifecycle = if finalizes { "started" } else { stored };
             if finalized != finalizes || lifecycle != expected_lifecycle {
                 mismatches.push(format!(
@@ -187,23 +323,11 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', 'started', 'on_node', $4, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    insert_receipt_converged_create(&db.pool, &actor, sandbox_id, node_id).await?;
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -217,12 +341,9 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
         finalized,
         "a matching activation-completion receipt must not lose create ownership"
     );
-    let command_ready_pending: bool = sqlx::query_scalar(sql!(
-        "SELECT command_ready_pending FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let command_ready_pending = sandbox_row(&db.pool, sandbox_id)
+        .await?
+        .command_ready_pending;
     assert!(
         !command_ready_pending,
         "idempotent finalization must not restore a cleared readiness marker"
@@ -237,27 +358,11 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
     let restore_lease_token = OperationId::new();
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-             network_policy_generation, restore_lease_token, restore_lease_expires_at,
-             preserve_local_artifact_on_restore_failure
-         )
-         VALUES (
-             $1, $2, $3, 'k8s', 'restoring', 'unplaced', NULL, 1, $4,
-             NOW() + INTERVAL '5 minutes', TRUE
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .bind(restore_lease_token.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token.as_uuid()).await?;
 
     let wrong_owner_finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -272,7 +377,7 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     );
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -286,20 +391,13 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
         finalized,
         "the fork operation lease must finalize its restoring row"
     );
-    let (
-        remaining_restore_lease,
-        preserve_local_artifact,
-        command_ready_pending,
-        placement_changed_at,
-    ): (Option<Uuid>, bool, bool, Option<time::OffsetDateTime>) = sqlx::query_as(sql!(
-        "SELECT restore_lease_token, preserve_local_artifact_on_restore_failure,
-                    command_ready_pending, placement_changed_at
-             FROM sandboxes
-             WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (remaining_restore_lease, preserve_local_artifact, command_ready_pending) = (
+        row.restore_lease_token,
+        row.preserve_local_artifact_on_restore_failure,
+        row.command_ready_pending,
+    );
+    let placement_changed_at = row.placement_changed_at;
     assert!(
         remaining_restore_lease.is_none(),
         "successful finalization must release the restore ownership lease"
@@ -325,39 +423,25 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let restore_lease_token = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation, restore_lease_token, restore_lease_expires_at,
-             preserve_local_artifact_on_restore_failure
-         ) VALUES (
-             $1, $2, $3, 'k8s', 'restoring', 'unplaced', 1, $4,
-             NOW() + INTERVAL '5 minutes', TRUE
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .bind(restore_lease_token)
-    .execute(&db.pool)
-    .await?;
+    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token).await?;
 
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        &db.pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
+            pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
+        ),
+    )
+    .await?
+    {
+        return Err("the restoring row takes the start stamp".into());
+    }
 
-    let (remaining_restore_lease, preserve_local_artifact): (Option<Uuid>, bool) =
-        sqlx::query_as(sql!(
-            "SELECT restore_lease_token, preserve_local_artifact_on_restore_failure
-             FROM sandboxes
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let row = sandbox_row(&db.pool, sandbox_id).await?;
+    let (remaining_restore_lease, preserve_local_artifact) = (
+        row.restore_lease_token,
+        row.preserve_local_artifact_on_restore_failure,
+    );
     assert!(
         remaining_restore_lease.is_none(),
         "leaving restoring must clear the restore lease"
@@ -375,25 +459,13 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-                 network_policy_generation
-             )
-             VALUES ($1, $2, $3, 'k8s', 'started', 'on_node', $4, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    insert_started_without_placement_clock(&db.pool, &actor, sandbox_id, node_id).await?;
 
     let other_node_id = NodeId::new();
-    insert_node(&db.pool, other_node_id).await?;
+    insert_ready_worker_node(&db.pool, other_node_id).await?;
     let mismatched = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -403,19 +475,16 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     )
     .await?;
     assert!(!mismatched, "a different node receipt must lose the CAS");
-    let placement_changed_at: Option<time::OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let placement_changed_at = sandbox_record(&db.pool, sandbox_id)
+        .await?
+        .placement_changed_at;
     assert!(
         placement_changed_at.is_none(),
         "a losing receipt must not stamp placement freshness"
     );
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
@@ -426,15 +495,9 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
     .await?;
     assert!(finalized, "the converged node receipt is idempotent");
 
-    let (active_node_id, placement_changed_at): (Option<NodeId>, Option<time::OffsetDateTime>) =
-        sqlx::query_as(sql!(
-            "SELECT active_node_id, placement_changed_at
-             FROM sandboxes
-             WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let record = sandbox_record(&db.pool, sandbox_id).await?;
+    let (active_node_id, placement_changed_at) =
+        (record.active_node_id, record.placement_changed_at);
     assert_eq!(active_node_id, Some(node_id));
     assert!(
         placement_changed_at.is_some(),
@@ -449,24 +512,10 @@ async fn create_finalization_records_operation_leased_restore_failure() -> TestR
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let restore_operation_id = OperationId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation, restore_lease_token, restore_lease_expires_at
-         ) VALUES (
-             $1, $2, $3, 'k8s', 'restoring', 'unplaced', 1, $4,
-             NOW() + INTERVAL '5 minutes'
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .bind(restore_operation_id.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_operation_id.as_uuid()).await?;
 
     let finalized = finalize_created_sandbox(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         sandbox_id,
         "failed",
         "unplaced",
@@ -479,11 +528,7 @@ async fn create_finalization_records_operation_leased_restore_failure() -> TestR
         finalized,
         "the lease owner must record terminal restore failure"
     );
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let lifecycle = sandbox_row(&db.pool, sandbox_id).await?.lifecycle;
     assert_eq!(lifecycle, "failed");
     Ok(())
 }
@@ -492,27 +537,71 @@ async fn insert_template_release(
     template_name: &str,
     content_hash: &str,
 ) -> TestResult<Uuid> {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, $2, NULL, NULL)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template_name)
-    .execute(pool)
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: TemplateId::new(),
+            name: template_name,
+            description: None,
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
     .await?;
+    insert_release(pool, template_name, content_hash, None).await
+}
 
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, $2, 'fc', $3)"
-    ))
-    .bind(release_id)
-    .bind(template_name)
-    .bind(content_hash)
-    .execute(pool)
-    .await?;
-    Ok(release_id)
+async fn insert_release(
+    pool: &PgPool,
+    template_name: &str,
+    content_hash: &str,
+    org_id: Option<OrgId>,
+) -> TestResult<Uuid> {
+    register_release(pool, template_name, content_hash, org_id, None).await
+}
+
+/// Register a release of `template_name`'s `content_hash` bound to
+/// `environment`, or unbound for `None`, beside the template's other releases
+/// of that build.
+async fn insert_release_bound_to(
+    pool: &PgPool,
+    template_name: &str,
+    content_hash: &str,
+    environment: Option<String>,
+) -> TestResult<Uuid> {
+    let execution_metadata =
+        environment.map(|environment| serde_json::json!({ "environment": environment }));
+    register_release(
+        pool,
+        template_name,
+        content_hash,
+        None,
+        execution_metadata.as_ref(),
+    )
+    .await
+}
+
+async fn register_release(
+    pool: &PgPool,
+    template_name: &str,
+    content_hash: &str,
+    org_id: Option<OrgId>,
+    execution_metadata: Option<&serde_json::Value>,
+) -> TestResult<Uuid> {
+    let mut conn = pool.acquire().await?;
+    let release = pplx_space_template_release_store::registration::insert_release(
+        &mut *conn,
+        template_name,
+        "fc",
+        content_hash,
+        org_id,
+        execution_metadata,
+    )
+    .await?
+    .ok_or("template release conflicts with an existing one")?;
+    Ok(release.id)
 }
 
 async fn insert_template_release_tag(
@@ -521,15 +610,16 @@ async fn insert_template_release_tag(
     template_name: &str,
     tag: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, $2, $3)"
-    ))
-    .bind(release_id)
-    .bind(template_name)
-    .bind(tag)
-    .execute(pool)
+    let inserted = pplx_space_template_store::release_tags::insert_if_absent(
+        pool,
+        release_id,
+        template_name,
+        &TemplateTag::parse(tag)?,
+    )
     .await?;
+    if !inserted {
+        return Err(format!("template {template_name} already has tag {tag}").into());
+    }
     Ok(())
 }
 
@@ -539,38 +629,160 @@ async fn insert_org_specific_template_release(
     content_hash: &str,
     owner_org_id: OrgId,
 ) -> TestResult<Uuid> {
-    sqlx::query(
-        sql!("INSERT INTO templates (id, name, description, org_id, visibility, network_policy_generation)
-         VALUES ($1, $2, NULL, $3, 'org_specific', 1)"),
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: TemplateId::new(),
+            name: template_name,
+            description: None,
+            org_id: Some(owner_org_id),
+            visibility: TemplateVisibility::OrgSpecific,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
     )
-    .bind(Uuid::now_v7())
-    .bind(template_name)
-    .bind(owner_org_id)
-    .execute(pool)
-    .await?;
+    .await?
+    .ok_or("org-specific template conflicts with an existing one")?;
 
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-         VALUES ($1, $2, 'fc', $3, $4)"
-    ))
-    .bind(release_id)
-    .bind(template_name)
-    .bind(content_hash)
-    .bind(owner_org_id)
-    .execute(pool)
-    .await?;
+    let release_id = insert_release(pool, template_name, content_hash, Some(owner_org_id)).await?;
     insert_template_release_tag(pool, release_id, template_name, "latest").await?;
     Ok(release_id)
+}
+
+/// An operator-managed plaintext pool config of `vcpu` and `memory_mib` in
+/// the `space` namespace, refilling and warming one slot at a time.
+fn pool_config_spec(
+    vcpu: i32,
+    memory_mib: i32,
+    disk_mib: Option<i32>,
+    target_ready_slots: i32,
+    enabled: bool,
+) -> ManualPoolConfigSpec<'static> {
+    ManualPoolConfigSpec {
+        vcpu,
+        memory_mib,
+        disk_mib,
+        reset_disk_to_template_default: false,
+        target_ready_slots,
+        refill_per_tick: 1,
+        max_warming_slots: 1,
+        namespace: "space",
+        enabled,
+        encryptable: false,
+    }
+}
+
+/// Create the release's pool config for `spec`'s shape, or update the one
+/// it has, and return its id.
+async fn upsert_pool_config(
+    pool: &PgPool,
+    template_release_id: Uuid,
+    spec: ManualPoolConfigSpec<'_>,
+) -> TestResult<Uuid> {
+    let mut conn = pool.acquire().await?;
+    Ok(WarmPoolStore::upsert_manual_config(&mut *conn, template_release_id, &spec).await?)
+}
+
+/// The enabled 4 vCPU / 2048 MiB pool config the pooled creates claim from.
+async fn insert_pool_config(pool: &PgPool, template_release_id: Uuid) -> TestResult<Uuid> {
+    upsert_pool_config(
+        pool,
+        template_release_id,
+        pool_config_spec(4, 2048, None, 3, true),
+    )
+    .await
+}
+
+/// Give `release_id`, a release of `app-runtime`, an operator-managed config
+/// of `spec`'s shape whose disk I/O limits are `disk_io`, the way production
+/// comes by one: only a warm-pool policy sets limits other than the platform
+/// defaults, on the config the autoscaler makes for the policy's newest
+/// release, and an operator's upsert of that shape takes the config over and
+/// keeps them. The policy is disabled again, so it shapes no create. Returns
+/// the config's id.
+async fn pool_config_with_disk_io(
+    pool: &PgPool,
+    release_id: Uuid,
+    spec: ManualPoolConfigSpec<'_>,
+    disk_io: (i64, i64),
+) -> TestResult<Uuid> {
+    let policy = |enabled| {
+        app_runtime_policy(
+            spec.vcpu,
+            spec.memory_mib,
+            spec.disk_mib,
+            1,
+            1,
+            disk_io,
+            enabled,
+        )
+    };
+    upsert_fc_warm_pool_policy(pool, &policy(true)).await?;
+    let store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()));
+    let run = store.autoscale_configs("space", None).await?;
+    if !run.failed_candidates.is_empty() || !run.invalid_rows.is_empty() {
+        return Err(format!(
+            "the autoscaler failed {} candidates and skipped {} rows",
+            run.failed_candidates.len(),
+            run.invalid_rows.len()
+        )
+        .into());
+    }
+    upsert_fc_warm_pool_policy(pool, &policy(false)).await?;
+    let id = upsert_pool_config(pool, release_id, spec).await?;
+    let config = store
+        .config_with_counts(id)
+        .await?
+        .ok_or("the upserted config is missing")?;
+    if (
+        config.disk_io_max_operations_per_sec,
+        config.disk_io_max_bandwidth_mib_per_sec,
+    ) != disk_io
+    {
+        return Err("the autoscaler made no config of the shape for the release".into());
+    }
+    Ok(id)
+}
+
+/// The Firecracker warm-pool policy of `app-runtime` for one shape, as an
+/// operator writes it.
+fn app_runtime_policy(
+    vcpu: i32,
+    memory_mib: i32,
+    disk_mib: Option<i32>,
+    min_ready_slots: i32,
+    max_ready_slots: i32,
+    disk_io: (i64, i64),
+    enabled: bool,
+) -> WarmPoolPolicyUpsert<'static> {
+    WarmPoolPolicyUpsert {
+        template_name: "app-runtime",
+        vcpu,
+        memory_mib,
+        disk_mib,
+        min_ready_slots,
+        max_ready_slots,
+        refill_per_tick: 1,
+        max_warming_slots: 2,
+        retain_releases: 1,
+        disk_io_max_operations_per_sec: Some(disk_io.0),
+        disk_io_max_bandwidth_mib_per_sec: Some(disk_io.1),
+        enabled,
+        reset_disk_to_template_default: false,
+        reset_disk_io_to_default: false,
+    }
 }
 
 async fn mapped_federated_owner(
     pool: &PgPool,
     owner: &FederatedOwner,
 ) -> TestResult<SandboxCreateOwner> {
-    Ok(crate::federated_identity::materialize_owner(pool, owner)
-        .await?
-        .into())
+    Ok(crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        owner,
+    )
+    .await?
+    .into())
 }
 
 /// Grant expiries are set by the credential provider and stored verbatim, and the table
@@ -646,7 +858,7 @@ fn pooled_create_request(
 }
 
 fn pooled_create_input<'a>(
-    pool: &'a PgPool,
+    db: &'a Db,
     req: &'a CreateSandboxRequest,
     requested_template: &'a TemplateReference,
     auto_lifecycle: &'a AutoLifecyclePolicy,
@@ -655,7 +867,7 @@ fn pooled_create_input<'a>(
 ) -> PooledCreateInput<'a> {
     PooledCreateInput {
         federated_grant_audience: DEFAULT_FEDERATED_GRANT_AUDIENCE.parse().unwrap(),
-        pool,
+        db,
         req,
         env: &req.env,
         metric_identity: SandboxApiMetricIdentity::native("create"),
@@ -691,6 +903,7 @@ fn pooled_claim_with_pod(
         pool_slot_id: Some(Uuid::now_v7()),
         sandbox_id,
         content_hash: "sha256:pooled".to_string(),
+        template_release_id: None,
         pod_name: pod_name.to_string(),
         pod_uid: Some(PodUid::parse("pod-uid").unwrap()),
         execution_generation: 1,
@@ -712,19 +925,103 @@ fn sandbox_network_policy_element(sandbox_id: SandboxId) -> String {
     NetworkPolicyTarget::sandbox(sandbox_id).as_element_string()
 }
 
+/// `(generation, active)` of each of the sandbox's executions, newest first.
+async fn execution_generations(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Vec<(i64, bool)>> {
+    Ok(
+        pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+            .await?
+            .into_iter()
+            .map(|execution| (execution.generation, execution.active))
+            .collect(),
+    )
+}
+
 async fn pooled_slot_and_sandbox_state(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(String, String)> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT ps.state, s.lifecycle
-         FROM kubernetes_pool_slots ps
-         JOIN sandboxes s ON s.id = ps.reserved_sandbox_id
-         WHERE ps.reserved_sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let slot = reserved_slot(pool, sandbox_id)
+        .await?
+        .ok_or("no pool slot reserves the sandbox")?;
+    let lifecycle = sandbox_row(pool, sandbox_id).await?.lifecycle;
+    Ok((slot.state.as_str().to_owned(), lifecycle))
+}
+
+/// The pool slot reserving `sandbox_id`, read under the slot's row lock in a
+/// transaction of its own that ends with the read.
+async fn reserved_slot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<pplx_space_cluster_pool::ReservedPoolSlot>> {
+    let mut tx = pool.begin().await?;
+    let slot = WarmPoolStore::lock_reserved_slot(&mut *tx, sandbox_id).await?;
+    tx.rollback().await?;
+    Ok(slot)
+}
+
+/// A content hash the slot rows can store: they hold a parsed digest, where
+/// these tests' sandboxes and releases carry a placeholder spelling. Nothing
+/// here reads a slot's hash.
+const SLOT_CONTENT_HASH: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+
+/// Seed the warm-pool slot behind `claim` as the pool makes and a claim takes
+/// it: a `warming` slot of `config_id` reserving the claim's sandbox, marked
+/// `ready` with the claim's pod, then claimed under the claim's id. Returns
+/// the slot's id.
+async fn seed_claimed_slot(
+    pool: &PgPool,
+    config_id: Uuid,
+    template_release_id: Uuid,
+    template: &str,
+    claim: &PooledExecutionClaim,
+) -> TestResult<Uuid> {
+    let store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(pool.clone()));
+    let template_name = TemplateName::parse(template)?;
+    let vcpu = pplx_space_execution_spec::VcpuCount::try_from_u32(claim.vcpu.unwrap_or(4))?;
+    let memory =
+        pplx_space_byte_size::MemorySize::mib(u64::from(claim.memory_mib.unwrap_or(2048)))?;
+    let warming = store
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id,
+            template_release_id,
+            reserved_sandbox_id: claim.sandbox_id,
+            template_name: &template_name,
+            content_hash: SLOT_CONTENT_HASH.parse()?,
+            vcpu,
+            memory,
+            pod_name: &claim.pod_name,
+            pod_namespace: "space",
+        })
+        .await?;
+    store
+        .mark_slot_ready(
+            warming.id,
+            claim.pod_uid.as_ref().map_or("", PodUid::as_str),
+            &claim.pod_ip,
+            "worker-1",
+        )
+        .await?;
+    let mut tx = pool.begin().await?;
+    let claimed = WarmPoolStore::claim_ready_slot(
+        &mut *tx,
+        template_release_id,
+        vcpu,
+        memory,
+        "space",
+        claim.claim_id,
+        false,
+    )
+    .await?
+    .ok_or("the ready slot is claimable")?;
+    tx.commit().await?;
+    if claimed.id != warming.id {
+        return Err(format!("claimed slot {} instead of {}", claimed.id, warming.id).into());
+    }
+    Ok(claimed.id)
 }
 
 struct RetryingPoolSubstrate {
@@ -753,6 +1050,8 @@ struct RetryingPoolSubstrate {
     /// Each `label_adopted_execution` call: the client, the transient-failure policy,
     /// and whether the sandbox row existed yet.
     label_calls: Mutex<Vec<(Option<ClientId>, AdoptionLabelTransient, bool)>>,
+    /// The id of each slot `seed_claimed_slot` claimed, in call order.
+    seeded_slot_ids: Mutex<Vec<Uuid>>,
 }
 
 impl RetryingPoolSubstrate {
@@ -776,6 +1075,7 @@ impl RetryingPoolSubstrate {
             miss_refusal: None,
             admitted_lookups: Mutex::new(VecDeque::new()),
             admitted_lookup_calls: AtomicUsize::new(0),
+            seeded_slot_ids: Mutex::new(Vec::new()),
             rollback_calls: AtomicUsize::new(0),
             prepare_wait_until_ready: Mutex::new(Vec::new()),
             label_outcome: AdoptionLabelOutcome::Labeled,
@@ -787,6 +1087,33 @@ impl RetryingPoolSubstrate {
     fn with_admitted_lookup(self, lookup: AdmittedPoolClaimLookup) -> Self {
         self.admitted_lookups.lock().unwrap().push_back(lookup);
         self
+    }
+
+    /// Claim `claim`'s slot from this substrate's pool config, and carry the
+    /// claimed slot's id on `claim`, as a production claim does.
+    async fn seed_claimed_slot(
+        &self,
+        template: &str,
+        claim: &mut PooledExecutionClaim,
+    ) -> Result<(), ControllerError> {
+        let slot_id = seed_claimed_slot(
+            &self.pool,
+            self.pool_config_id,
+            self.template_release_id,
+            template,
+            claim,
+        )
+        .await
+        .map_err(|err| {
+            ControllerError::internal(format!("failed to seed test pool slot: {err}"))
+        })?;
+        claim.pool_slot_id = Some(slot_id);
+        self.seeded_slot_ids.lock().unwrap().push(slot_id);
+        Ok(())
+    }
+
+    fn seeded_slot_ids(&self) -> Vec<Uuid> {
+        self.seeded_slot_ids.lock().unwrap().clone()
     }
 
     fn admitted_lookup_calls(&self) -> usize {
@@ -831,6 +1158,13 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
 
     fn capabilities(&self) -> SubstrateCapabilities {
         SubstrateCapabilities::KUBERNETES
+    }
+
+    fn check_node_pool_placement(
+        &self,
+        _node_pool: &pplx_space_node_model::NodePoolName,
+    ) -> Result<(), SubstrateError> {
+        panic!("unused")
     }
 
     async fn create_execution(
@@ -953,10 +1287,14 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
 
     async fn claim_pooled_execution(
         &self,
-        _request: &PooledExecutionClaimRequest<'_>,
+        request: &PooledExecutionClaimRequest<'_>,
     ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
         self.claim_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(match self.claims.lock().unwrap().pop_front() {
+        let mut claim = self.claims.lock().unwrap().pop_front();
+        if let Some(claim) = &mut claim {
+            self.seed_claimed_slot(request.template, claim).await?;
+        }
+        Ok(match claim {
             Some(claim) => PooledExecutionClaimAttempt::claimed(
                 claim,
                 PooledExecutionPoolShape::new(4, 2048, Default::default()),
@@ -973,17 +1311,27 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
 
     async fn lookup_admitted_pooled_execution(
         &self,
-        _request: &PooledExecutionClaimRequest<'_>,
+        request: &PooledExecutionClaimRequest<'_>,
         _admitted: AdmittedPoolClaim,
         _sandbox_id: SandboxId,
     ) -> Result<AdmittedPoolClaimLookup, ControllerError> {
         self.admitted_lookup_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self
+        let mut lookup = self
             .admitted_lookups
             .lock()
             .unwrap()
             .pop_front()
-            .expect("missing test admitted lookup"))
+            .expect("missing test admitted lookup");
+        // Admission claimed the slot it hands over, unless the test seeded it
+        // before building the admission.
+        if let AdmittedPoolClaimLookup::Adoptable { claim, .. } = &mut lookup
+            && !claim
+                .pool_slot_id
+                .is_some_and(|slot_id| self.seeded_slot_ids().contains(&slot_id))
+        {
+            self.seed_claimed_slot(request.template, claim).await?;
+        }
+        Ok(lookup)
     }
 
     async fn rollback_pooled_execution_claim(
@@ -1000,12 +1348,10 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         client_id: Option<&ClientId>,
         on_transient: AdoptionLabelTransient,
     ) -> Result<AdoptionLabelOutcome, ControllerError> {
-        let committed: bool =
-            sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-                .bind(claim.sandbox_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|error| ControllerError::internal(error.to_string()))?;
+        let committed = pplx_space_sandbox_store::get(&self.pool, claim.sandbox_id)
+            .await
+            .map_err(|error| ControllerError::internal(error.to_string()))?
+            .is_some();
         self.label_calls
             .lock()
             .unwrap()
@@ -1016,52 +1362,34 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         Ok(self.label_outcome)
     }
 
-    async fn persist_pooled_execution_claim(
+    /// Records the claimed slot's pod as the sandbox's first execution, as the
+    /// Kubernetes bind does, but leaves the slot `claimed`: the claim the
+    /// tests assert on is the one [`RetryingPoolSubstrate::seed_claimed_slot`]
+    /// took.
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
-        request: &PooledExecutionClaimRequest<'_>,
+        tx: &mut C,
+        _request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
-        sqlx::query(sql!(
-            "INSERT INTO kubernetes_pool_slots (
-                 config_id, template_release_id, reserved_sandbox_id, template_name,
-                 content_hash, vcpu, memory_mib, pod_name, pod_namespace, pod_uid,
-                 pod_ip, k8s_node_name, state, claim_id, ready_at, claimed_at
-             )
-             VALUES (
-                 $1, $2, $3, $4, $5, $6, $7, $8, 'space', $9,
-                 $10::inet, 'worker-1', 'claimed', $11, NOW(), NOW()
-             )"
-        ))
-        .bind(self.pool_config_id)
-        .bind(self.template_release_id)
-        .bind(claim.sandbox_id)
-        .bind(request.template)
-        .bind(&claim.content_hash)
-        .bind(claim.vcpu.unwrap_or(4) as i32)
-        .bind(claim.memory_mib.unwrap_or(2048) as i32)
-        .bind(&claim.pod_name)
-        .bind(claim.pod_uid.as_ref().map(PodUid::as_str))
-        .bind(&claim.pod_ip)
-        .bind(claim.claim_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|err| {
-            ControllerError::internal(format!("failed to persist test pool slot: {err}"))
-        })?;
-
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-                 k8s_node_name, state, active
-             )
-             VALUES ($1, 1, $2, 'space', $3, $4::inet, 'worker-1', 'running', TRUE)"
-        ))
-        .bind(claim.sandbox_id)
-        .bind(&claim.pod_name)
-        .bind(claim.pod_uid.as_ref().map(PodUid::as_str))
-        .bind(&claim.pod_ip)
-        .execute(&mut **tx)
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
+        let source = WarmPoolStore::bind_source(&mut *tx, claim.claim_id, claim.sandbox_id)
+            .await
+            .map_err(|err| {
+                ControllerError::internal(format!("failed to read test pool slot: {err}"))
+            })?
+            .ok_or_else(|| ControllerError::internal("test pool slot is not claimed"))?;
+        let route_activation_id = claim
+            .pool_slot_id
+            .ok_or_else(|| ControllerError::internal("test claim has no pool slot id"))?;
+        pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
+            &mut *tx,
+            claim.sandbox_id,
+            &source,
+            route_activation_id,
+        )
         .await
         .map_err(|err| {
             ControllerError::internal(format!("failed to persist test pool execution: {err}"))
@@ -1080,7 +1408,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             ))
         })?;
         let marked = pplx_space_cluster_pool::WarmPoolStore::mark_claimed_slot_cleanup_pending(
-            &mut tx,
+            &mut *tx,
             claim.claim_id,
             claim.sandbox_id,
         )
@@ -1175,6 +1503,13 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
 
     fn capabilities(&self) -> SubstrateCapabilities {
         self.inner.capabilities()
+    }
+
+    fn check_node_pool_placement(
+        &self,
+        _node_pool: &pplx_space_node_model::NodePoolName,
+    ) -> Result<(), SubstrateError> {
+        panic!("unused")
     }
 
     async fn create_execution(
@@ -1344,7 +1679,7 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
     async fn label_adopted_execution(
         &self,
         claim: &PooledExecutionClaim,
-        client_id: Option<&pplx_space_common_core::types::ClientId>,
+        client_id: Option<&pplx_space_accounts::ClientId>,
         on_transient: AdoptionLabelTransient,
     ) -> Result<crate::controllers::substrate::AdoptionLabelOutcome, ControllerError> {
         self.inner
@@ -1352,12 +1687,15 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
             .await
     }
 
-    async fn persist_pooled_execution_claim(
+    async fn persist_pooled_execution_claim<C>(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut C,
         request: &PooledExecutionClaimRequest<'_>,
         claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<(), ControllerError>
+    where
+        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    {
         self.inner
             .persist_pooled_execution_claim(tx, request, claim)
             .await
@@ -1409,8 +1747,9 @@ async fn postgres_insert_pooled_sandbox_writes_api_row() -> TestResult {
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1420,75 +1759,43 @@ async fn postgres_insert_pooled_sandbox_writes_api_row() -> TestResult {
     let mut claim = pooled_claim(sandbox_id, node_id);
     claim.disk_mib = Some(32768);
     claim.disk_io_limits = pplx_space_execution_spec::DiskIoLimits::try_new(5_000, 200).unwrap();
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
 
     let inserted_id =
         insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
     tx.commit().await?;
 
     assert_eq!(inserted_id, sandbox_id);
-    let (
-        name,
-        user_id,
-        org_id,
-        managed_by,
-        lifecycle,
-        placement,
-        active_node_id,
-        target_node_id,
-        template_id,
-        content_hash,
-        vcpu,
-        memory_mib,
-        disk_mib,
-        network_policy_generation,
-    ): InsertedPooledSandboxRow = sqlx::query_as(sql!(
-        "SELECT name, user_id, org_id, managed_by, lifecycle, placement,
-                active_node_id, target_node_id, template_id, content_hash,
-                vcpu, memory_mib, disk_mib, network_policy_generation
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(name.as_deref(), Some("pooled-sandbox"));
-    assert_eq!(user_id, actor.id);
-    assert_eq!(org_id, actor.org_id);
-    assert_eq!(managed_by, "space");
-    assert_eq!(lifecycle, "paused");
-    assert_eq!(placement, "on_node");
-    assert_eq!(active_node_id, Some(node_id));
-    assert_eq!(target_node_id, Some(node_id));
-    assert_eq!(template_id.as_deref(), Some("seed"));
-    assert_eq!(content_hash.as_deref(), Some("sha256:pooled"));
-    assert_eq!(vcpu, Some(4));
-    assert_eq!(memory_mib, Some(2048));
-    assert_eq!(disk_mib, Some(32768));
-    assert_eq!(network_policy_generation, 1);
+    let record = sandbox_record(&db.pool, sandbox_id).await?;
+    assert_eq!(record.name.as_deref(), Some("pooled-sandbox"));
+    assert_eq!(record.user_id, Some(actor.id));
+    assert_eq!(record.org_id, Some(actor.org_id));
+    assert_eq!(record.managed_by, "space");
+    assert_eq!(record.lifecycle, "paused");
+    assert_eq!(record.placement, "on_node");
+    assert_eq!(record.active_node_id, Some(node_id));
+    assert_eq!(record.target_node_id, Some(node_id));
+    assert_eq!(record.template_id.as_deref(), Some("seed"));
+    assert_eq!(record.content_hash.as_deref(), Some("sha256:pooled"));
+    assert_eq!(record.vcpu, Some(4));
+    assert_eq!(record.memory_mib, Some(2048));
+    assert_eq!(record.disk_mib, Some(32768));
+    assert_eq!(record.network_policy_generation, 1);
 
-    let disk_io = sqlx::query_as::<_, (i64, i64)>(sql!(
-        "SELECT disk_io_max_operations_per_sec,
-                disk_io_max_bandwidth_mib_per_sec
-         FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let listed = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row is missing")?;
+    let disk_io = (
+        listed.disk_io_max_operations_per_sec,
+        listed.disk_io_max_bandwidth_mib_per_sec,
+    );
     assert_eq!(disk_io, (5_000, 200));
 
-    let (env, metadata, network_policy): (
-        serde_json::Value,
-        serde_json::Value,
-        Option<serde_json::Value>,
-    ) = sqlx::query_as(sql!(
-        "SELECT env, metadata, network_policy_override_json
-         FROM sandboxes
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let (env, metadata, network_policy) = (
+        record.env,
+        record.metadata,
+        record.network_policy_override_json,
+    );
     assert_eq!(env, serde_json::json!({"HELLO": "world"}));
     assert_eq!(metadata, serde_json::json!({"warm": true}));
     let network_policy: NetworkPolicyV1 =
@@ -1516,9 +1823,10 @@ async fn postgres_insert_pooled_sandbox_can_write_federated_owner_row() -> TestR
         subject_id: UpstreamSubjectId::parse("123")?,
     };
     let create_owner = mapped_federated_owner(&db.pool, &federated_owner).await?;
-    let mut tx = db.pool.begin().await?;
+    let pool_db = Db::from(db.pool.clone());
+    let mut tx = pool_db.begin().await?;
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1533,38 +1841,44 @@ async fn postgres_insert_pooled_sandbox_can_write_federated_owner_row() -> TestR
     tx.commit().await?;
 
     assert_eq!(inserted_id, sandbox_id);
-    let (
-        user_id,
-        org_id,
-        owner_source,
-        upstream_issuer,
-        stored_upstream_org_id,
-        upstream_subject_id,
-        lifecycle,
-        placement,
-        active_node_id,
-        target_node_id,
-    ): InsertedFederatedPooledSandboxRow = sqlx::query_as(sql!(
-        "SELECT s.user_id, s.org_id, u.owner_source, u.upstream_issuer, o.upstream_org_id,
-                u.upstream_subject_id, s.lifecycle, s.placement, s.active_node_id, s.target_node_id
-         FROM sandboxes s
-         JOIN users u ON u.id = s.user_id
-         JOIN organizations o ON o.id = s.org_id
-         WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let record = sandbox_record(&db.pool, sandbox_id).await?;
+    let (user_id, org_id, lifecycle, placement, active_node_id, target_node_id) = (
+        record.user_id.ok_or("sandbox row has no user")?,
+        record.org_id.ok_or("sandbox row has no organization")?,
+        record.lifecycle,
+        record.placement,
+        record.active_node_id,
+        record.target_node_id,
+    );
+    // The federated owner lookup matches a federated user and organization
+    // on each upstream value exactly, so finding the sandbox's owner through
+    // it reads back the issuer, upstream organization and subject.
+    let owner = pplx_space_accounts_store::organizations::federated_organization_user(
+        &db.pool,
+        "example-issuer",
+        &upstream_org_id,
+        "123",
+    )
+    .await?
+    .ok_or("no federated user maps to the upstream subject")?;
+    let (owner_user_id, owner_org_id) = (owner.user.id, owner.org.id);
+    let owner_source = owner.user.owner_source;
 
     assert_eq!(user_id, create_owner.user_id);
     assert_eq!(org_id, create_owner.org_id);
-    assert_eq!(owner_source, "federated_identity");
-    assert_eq!(upstream_issuer.as_deref(), Some("example-issuer"));
+    assert_eq!(owner_source.as_str(), "federated_identity");
+    assert_eq!(owner_user_id, user_id);
+    assert_eq!(owner_org_id, org_id);
     assert_eq!(
-        stored_upstream_org_id.as_deref(),
-        Some(upstream_org_id.as_str())
+        pplx_space_accounts_store::organizations::federated_organization_id(
+            &db.pool,
+            "example-issuer",
+            &upstream_org_id,
+        )
+        .await?,
+        Some(org_id),
+        "the organization records the upstream issuer and organization"
     );
-    assert_eq!(upstream_subject_id.as_deref(), Some("123"));
     assert_eq!(lifecycle, "paused");
     assert_eq!(placement, "on_node");
     assert_eq!(active_node_id, Some(node_id));
@@ -1589,9 +1903,10 @@ async fn postgres_pooled_federated_sandbox_persists_service_grant() -> TestResul
     };
     let federated_service_grant = test_service_grant()?;
     let create_owner = mapped_federated_owner(&db.pool, &federated_owner).await?;
-    let mut tx = db.pool.begin().await?;
+    let pool_db = Db::from(db.pool.clone());
+    let mut tx = pool_db.begin().await?;
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -1607,19 +1922,26 @@ async fn postgres_pooled_federated_sandbox_persists_service_grant() -> TestResul
     upsert_pooled_federated_service_grant(&mut tx, sandbox_id, &input).await?;
     tx.commit().await?;
 
-    let (grant_audience, grant_purpose, grant_blob): (String, String, Vec<u8>) =
-        sqlx::query_as(sql!(
-            "SELECT grant_audience, grant_purpose, grant_blob
-         FROM sandbox_federated_service_grants
-         WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    // The read matches the grant's audience and purpose exactly, so the
+    // sandbox's grant found under them carries both.
+    let grant = pplx_space_federated_grant_store::freshest_live_federated_grant(
+        &db.pool,
+        create_owner.org_id,
+        "test-provider",
+        FEDERATED_OWNER_GRANT_PURPOSE,
+    )
+    .await?
+    .ok_or("no live grant under the audience and purpose")?;
 
-    assert_eq!(grant_audience, "test-provider");
-    assert_eq!(grant_purpose, FEDERATED_OWNER_GRANT_PURPOSE);
-    assert_eq!(grant_blob, b"opaque-grant");
+    assert_eq!(
+        grant.sandbox_id, sandbox_id,
+        "the sandbox's grant is stored under the audience and purpose"
+    );
+    assert_eq!(
+        grant.upstream_subject_id, "123",
+        "the grant is read for the sandbox's federated owner"
+    );
+    assert_eq!(grant.grant_blob, b"opaque-grant");
     Ok(())
 }
 
@@ -1644,7 +1966,7 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
 
     let error = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -1656,12 +1978,63 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
 
     assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
     assert!(error.retry_after_header().is_some(), "{error}");
-    let (rows,): (i64,) = sqlx::query_as(sql!(
-        "SELECT COUNT(*) FROM sandboxes WHERE name = 'full-cluster-cold'"
-    ))
-    .fetch_one(&db.pool)
+    // Every row named `full-cluster-cold` starts with that name.
+    let rows = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            prefix: Some("full-cluster-cold"),
+            ..AdminListFilter::default()
+        },
+    )
     .await?;
     assert_eq!(rows, 0);
+
+    let backlog_controller = SandboxController::with_cluster_admission(
+        crate::controllers::substrate::Substrate::from_direct(
+            crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+        ),
+        crate::test_support::kubernetes::unscheduled_backlog_admission(&db.pool),
+    );
+    let mut backlog_req = pooled_create_request("backlog-cluster-cold", None);
+    backlog_req.boot_mode = Some("cold".to_string());
+    backlog_req.template = Some("seed:latest".parse()?);
+
+    let backlog_error = backlog_controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &backlog_req,
+            SandboxApiMetricIdentity::native("create"),
+            FederatedSandboxCreateContext::new(None, None),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .expect_err("an unscheduled-pod backlog at the ceiling refuses a cold create");
+
+    assert_eq!(
+        backlog_error.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{backlog_error}"
+    );
+    assert_eq!(
+        backlog_error.activation_rejection(),
+        Some(crate::controllers::substrate::ActivationRejectionKind::UnscheduledPodBacklog),
+        "{backlog_error}"
+    );
+    assert!(
+        backlog_error.retry_after_header().is_some(),
+        "{backlog_error}"
+    );
+    // Every row named `backlog-cluster-cold` starts with that name.
+    let backlog_rows = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            prefix: Some("backlog-cluster-cold"),
+            ..AdminListFilter::default()
+        },
+    )
+    .await?;
+    assert_eq!(backlog_rows, 0);
     Ok(())
 }
 
@@ -1681,7 +2054,7 @@ async fn postgres_cold_federated_create_is_atomic_with_grant_upsert() -> TestRes
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -1694,23 +2067,8 @@ async fn postgres_cold_federated_create_is_atomic_with_grant_upsert() -> TestRes
         .await;
 
     result.unwrap_err();
-    let (sandbox_count,): (i64,) = sqlx::query_as(sql!(
-        "SELECT COUNT(*)
-         FROM sandboxes s
-         JOIN users u ON u.id = s.user_id
-         JOIN organizations o ON o.id = s.org_id
-         WHERE u.owner_source = 'federated_identity'
-           AND o.owner_source = 'federated_identity'
-           AND u.upstream_issuer = $1
-           AND o.upstream_issuer = $1
-           AND o.upstream_org_id = $2
-           AND u.upstream_subject_id = $3"
-    ))
-    .bind(federated_owner.issuer.as_str())
-    .bind(federated_owner.org_id.as_str())
-    .bind(federated_owner.subject_id.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    // No sandbox row at all, so none the federated owner owns.
+    let sandbox_count = admin_listed(&db.pool, AdminListFilter::default()).await?;
     assert_eq!(sandbox_count, 0);
     Ok(())
 }
@@ -1737,7 +2095,7 @@ async fn postgres_federated_create_denies_api_key_org_specific_template() -> Tes
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -1751,15 +2109,15 @@ async fn postgres_federated_create_denies_api_key_org_specific_template() -> Tes
 
     let error = result.unwrap_err();
     assert_eq!(error.status(), StatusCode::NOT_FOUND);
-    let sandbox_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandboxes
-             WHERE template_id = 'api-key-secret'
-         )"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let sandbox_exists = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            template: Some("api-key-secret"),
+            ..AdminListFilter::default()
+        },
+    )
+    .await?
+        > 0;
     assert!(!sandbox_exists);
     Ok(())
 }
@@ -1787,7 +2145,7 @@ async fn postgres_federated_create_allows_mapped_org_specific_template() -> Test
 
     let result = controller
         .create(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
@@ -1801,15 +2159,15 @@ async fn postgres_federated_create_allows_mapped_org_specific_template() -> Test
 
     let error = result.unwrap_err();
     assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let sandbox_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandboxes
-             WHERE template_id = 'federated-secret'
-         )"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let sandbox_exists = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            template: Some("federated-secret"),
+            ..AdminListFilter::default()
+        },
+    )
+    .await?
+        > 0;
     assert!(!sandbox_exists);
     Ok(())
 }
@@ -1820,30 +2178,33 @@ async fn postgres_pool_configured_resources_uses_enabled_release_shape() -> Test
     let release_id =
         insert_template_release(&db.pool, "app-runtime", "sha256:pool-default").await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, disk_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES
-             ($1, $4, 16, 32768, 65536, 200, 1, 1, 'space', false, $5, $6),
-             ($2, $4, 4, 2048, 4096, 25, 1, 1, 'space', true, $5, $6),
-             ($3, $4, 2, 8192, 32768, 200, 1, 1, 'space', true, $5, $6)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(release_id)
-    .bind(6_000_i64)
-    .bind(150_i64)
-    .execute(&db.pool)
+    upsert_pool_config(
+        &db.pool,
+        release_id,
+        pool_config_spec(16, 32768, Some(65536), 200, false),
+    )
+    .await?;
+    upsert_pool_config(
+        &db.pool,
+        release_id,
+        pool_config_spec(4, 2048, Some(4096), 25, true),
+    )
+    .await?;
+    pool_config_with_disk_io(
+        &db.pool,
+        release_id,
+        pool_config_spec(2, 8192, Some(32768), 200, true),
+        (6_000, 150),
+    )
     .await?;
 
-    let resources =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("enabled pool config should provide resources");
+    let resources = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("enabled pool config should provide resources");
 
     assert_eq!(resources.resources.vcpu, Some(2));
     assert_eq!(resources.resources.memory_mib, Some(8192));
@@ -1852,15 +2213,18 @@ async fn postgres_pool_configured_resources_uses_enabled_release_shape() -> Test
         resources.disk_io_limits,
         pplx_space_execution_spec::DiskIoLimits::try_new(6_000, 150)?
     );
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET disk_mib = 131073
-         WHERE template_release_id = $1 AND vcpu = 2"
-    ))
-    .bind(release_id)
-    .execute(&db.pool)
+    upsert_pool_config(
+        &db.pool,
+        release_id,
+        pool_config_spec(2, 8192, Some(131073), 200, true),
+    )
     .await?;
-    let Err(error) =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id).await
+    let Err(error) = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await
     else {
         panic!("unsupported inherited configuration must not become a client size error");
     };
@@ -1868,35 +2232,42 @@ async fn postgres_pool_configured_resources_uses_enabled_release_shape() -> Test
     Ok(())
 }
 
+/// Register a node of `role` that publishes `app-runtime`'s `content_hash`
+/// build with `shape`, observed now.
 async fn insert_inventory_shape(
     pool: &PgPool,
     role: &str,
     content_hash: &str,
     shape: (i32, i32),
-    observed_secs_ago: i32,
 ) -> TestResult {
     let node_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.10'::INET, $2, 'space', 'ready')"
-    ))
-    .bind(node_id)
-    .bind(role)
-    .execute(pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        NodeId::from_uuid(node_id),
+        &RegistryNodeWrite {
+            address: Some("10.0.0.10"),
+            role: NodeRole::parse(role)?,
+            managed_by: SubstrateKind::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime, vcpu, memory_mib, observed_at
-         )
-         VALUES ($1, 'app-runtime', $2, 'fc', $3, $4, now() - make_interval(secs => $5))"
-    ))
-    .bind(node_id)
-    .bind(content_hash)
-    .bind(shape.0)
-    .bind(shape.1)
-    .bind(f64::from(observed_secs_ago))
-    .execute(pool)
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        pool,
+        NodeId::from_uuid(node_id),
+        &serde_json::json!([{
+            "template_name": "app-runtime",
+            "content_hash": content_hash,
+            "runtime": "fc",
+            "vcpu": shape.0,
+            "memory_mib": shape.1,
+        }]),
+    )
     .await?;
+    if accepted.is_empty() {
+        return Err("the inventory accepted no build of app-runtime".into());
+    }
     Ok(())
 }
 
@@ -1905,10 +2276,11 @@ async fn postgres_template_build_shape_prefers_the_builder_inventory() -> TestRe
     use crate::template_inventory_store::{TemplateBuildShape, release_build_shape};
     let db = pg_test_db().await?;
     insert_template_release(&db.pool, "app-runtime", "sha256:shape").await?;
-    insert_inventory_shape(&db.pool, "worker", "sha256:shape", (2, 2048), 0).await?;
-    insert_inventory_shape(&db.pool, "builder", "sha256:shape", (4, 4096), 60).await?;
-    insert_inventory_shape(&db.pool, "builder", "sha256:other", (8, 8192), 0).await?;
-    insert_inventory_shape(&db.pool, "builder", "sha256:partial", (4, 0), 0).await?;
+    // The builder publishes first, so the worker's observation is the newer.
+    insert_inventory_shape(&db.pool, "builder", "sha256:shape", (4, 4096)).await?;
+    insert_inventory_shape(&db.pool, "worker", "sha256:shape", (2, 2048)).await?;
+    insert_inventory_shape(&db.pool, "builder", "sha256:other", (8, 8192)).await?;
+    insert_inventory_shape(&db.pool, "builder", "sha256:partial", (4, 0)).await?;
 
     let template = TemplateName::parse("app-runtime").unwrap();
     let load = |content_hash| {
@@ -1930,13 +2302,14 @@ async fn postgres_template_build_shape_prefers_the_builder_inventory() -> TestRe
 async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shape() -> TestResult {
     let db = pg_test_db().await?;
     let release_id = insert_template_release(&db.pool, "app-runtime", "sha256:shape").await?;
-    insert_inventory_shape(&db.pool, "builder", "sha256:shape", (4, 4096), 0).await?;
+    insert_inventory_shape(&db.pool, "builder", "sha256:shape", (4, 4096)).await?;
     let template = TemplateName::parse("app-runtime").unwrap();
     let k8s = SubstrateCapabilities::KUBERNETES;
     let space = SubstrateCapabilities::DIRECT;
+    let pool_db = Db::from(db.pool.clone());
     let resolve_with = |substrate, boot_mode, requested, restoring| {
         resolve_cold_create_resources(
-            &db.pool,
+            &pool_db,
             ColdCreateShapeInput {
                 capabilities: substrate,
                 runtime: RuntimeKind::Firecracker,
@@ -1964,7 +2337,7 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
     assert_eq!(
         shape(&resources),
         (Some(4), Some(4096), None),
-        "an unshaped Kubernetes create must not boot at the shim's fixed defaults"
+        "an unshaped Kubernetes create takes the template's build shape"
     );
 
     let (resources, _, source) = resolve(
@@ -2003,16 +2376,11 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
         "a fork keeps its source snapshot's shape"
     );
 
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, disk_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 2, 8192, 32768, 1, 1, 1, 'space', true)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(release_id)
-    .execute(&db.pool)
+    upsert_pool_config(
+        &db.pool,
+        release_id,
+        pool_config_spec(2, 8192, Some(32768), 1, true),
+    )
     .await?;
     let (resources, _, source) = resolve(k8s, CreateBootMode::Fallthrough, unset()).await?;
     assert_eq!(
@@ -2022,9 +2390,9 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
     );
     assert_eq!(source, Some(CreateShapeSource::PoolConfig));
 
-    // A release with no build shape falls back to the shim default.
+    // A release with no build shape leaves the unset fields to the node.
     let (resources, _, source) = resolve_cold_create_resources(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         ColdCreateShapeInput {
             capabilities: k8s,
             runtime: RuntimeKind::Firecracker,
@@ -2042,26 +2410,238 @@ async fn postgres_kubernetes_create_fills_unset_resources_from_the_template_shap
     Ok(())
 }
 
+/// For a template with no enabled warm-pool policy, a cold create that
+/// resolves to a twin with no pool config of its own keeps its original's
+/// enabled one: the shape and disk I/O limits the operator set for the build.
+/// A policy shapes it instead, as for any release without a config, and the
+/// twin's own config wins over both. Twins exist only once the
+/// `(template_name, hash)` unique index is dropped, which the test does to
+/// stand in for the contract migration.
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_a_twin_without_a_pool_config_takes_its_originals() -> TestResult {
+    let db = pg_test_db().await?;
+    let original = insert_template_release(&db.pool, "app-runtime", "sha256:twinned").await?;
+    sqlx::query("DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique")
+        .execute(&db.pool)
+        .await?;
+    let twin = insert_release_bound_to(
+        &db.pool,
+        "app-runtime",
+        "sha256:twinned",
+        Some(format!("sha256:{}", "e".repeat(64))),
+    )
+    .await?;
+    let shape = |vcpu: i32| pool_config_spec(vcpu, 4096, Some(16384), 1, true);
+    let set_enabled = |release: Uuid, vcpu: i32, enabled: bool| {
+        upsert_pool_config(
+            &db.pool,
+            release,
+            pool_config_spec(vcpu, 4096, Some(16384), 1, enabled),
+        )
+    };
+    let pool_db = Db::from(db.pool.clone());
+    let resolve = || resolve_kubernetes_pool_configured_resources(&pool_db, "app-runtime", twin);
+    pool_config_with_disk_io(&db.pool, original, shape(2), (1_234, 56)).await?;
+
+    let assignment = resolve()
+        .await?
+        .expect("without a policy, the original's config should shape its twin's cold create");
+    assert_eq!(assignment.source, CreateShapeSource::PoolConfig);
+    assert_eq!(
+        (
+            assignment.resources.vcpu,
+            assignment.resources.memory_mib,
+            assignment.resources.disk_mib
+        ),
+        (Some(2), Some(4096), Some(16384)),
+        "the original's shape"
+    );
+    assert_eq!(
+        assignment.disk_io_limits,
+        DiskIoLimits::try_new(1_234, 56).unwrap()
+    );
+
+    // The twin takes its config as an operator's upsert of the original's
+    // shape passes it on: the same shape, with the original config's disk
+    // I/O limits copied over. The original's config of that shape is then
+    // disabled, leaving the twin's as the only one.
+    let original_config =
+        pool_config_with_disk_io(&db.pool, original, shape(3), (4_321, 56)).await?;
+    let twin_config = upsert_pool_config(&db.pool, twin, shape(3)).await?;
+    let mut conn = db.pool.acquire().await?;
+    WarmPoolStore::copy_config_disk_io_limits(&mut *conn, original_config, twin_config).await?;
+    WarmPoolStore::disable_config(&mut *conn, original_config)
+        .await?
+        .ok_or("the original's config is missing")?;
+    drop(conn);
+    set_enabled(twin, 3, false).await?;
+    assert_eq!(
+        resolve().await?.map(|assignment| assignment.resources.vcpu),
+        Some(Some(2)),
+        "a twin whose own config is disabled takes the original's"
+    );
+
+    set_enabled(original, 2, false).await?;
+    assert!(
+        resolve().await?.is_none(),
+        "a disabled config of the original shapes nothing"
+    );
+    set_enabled(original, 2, true).await?;
+
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, Some(32768), 1, 4, (2000, 200), true),
+    )
+    .await?;
+    let assignment = resolve()
+        .await?
+        .expect("the policy should shape the twin's cold create");
+    assert_eq!(
+        (assignment.source, assignment.resources.vcpu),
+        (CreateShapeSource::Policy, Some(4)),
+        "with a policy, the policy shapes it, so its demand counts for the policy"
+    );
+
+    set_enabled(twin, 3, true).await?;
+    let assignment = resolve()
+        .await?
+        .expect("the twin's own config should shape its cold create");
+    assert_eq!(
+        (assignment.source, assignment.resources.vcpu),
+        (CreateShapeSource::PoolConfig, Some(3)),
+        "the twin's own config wins"
+    );
+    assert_eq!(
+        assignment.disk_io_limits,
+        DiskIoLimits::try_new(4_321, 56).unwrap()
+    );
+    Ok(())
+}
+
+/// The original a twin takes its shape from is the one registration finds
+/// across both hash spellings: a `sha256:` release in another environment
+/// takes the bare original's config, and a `sha256:` release beside the
+/// original, in its environment, isn't a twin and takes none.
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_a_twin_under_the_other_spelling_takes_the_bare_originals_config() -> TestResult {
+    let db = pg_test_db().await?;
+    let bare = "d".repeat(64);
+    let original = insert_template_release(&db.pool, "app-runtime", &bare).await?;
+    sqlx::query("DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique")
+        .execute(&db.pool)
+        .await?;
+    let mut others = Vec::new();
+    for environment in [Some(format!("sha256:{}", "e".repeat(64))), None] {
+        others.push(
+            insert_release_bound_to(
+                &db.pool,
+                "app-runtime",
+                &format!("sha256:{bare}"),
+                environment,
+            )
+            .await?,
+        );
+    }
+    let (elsewhere, beside) = (others[0], others[1]);
+    upsert_pool_config(
+        &db.pool,
+        original,
+        pool_config_spec(2, 4096, Some(16384), 1, true),
+    )
+    .await?;
+
+    let pool = &db.pool;
+    let shape = |release: Uuid| async move {
+        Ok::<_, ControllerError>(
+            resolve_kubernetes_pool_configured_resources(
+                &Db::from(pool.clone()),
+                "app-runtime",
+                release,
+            )
+            .await?
+            .map(|assignment| (assignment.source, assignment.resources.vcpu)),
+        )
+    };
+    assert_eq!(
+        shape(elsewhere).await?,
+        Some((CreateShapeSource::PoolConfig, Some(2))),
+        "the twin under the other spelling takes the bare original's shape"
+    );
+    assert_eq!(
+        shape(beside).await?,
+        None,
+        "a release beside the original isn't a twin"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_shaped_default_create_miss_boots_cold_at_the_requested_shape() -> TestResult {
+    let db = pg_test_db().await?;
+    let release_id = insert_template_release(&db.pool, "app-runtime", "sha256:shaped").await?;
+    upsert_pool_config(
+        &db.pool,
+        release_id,
+        pool_config_spec(2, 8192, Some(32768), 1, true),
+    )
+    .await?;
+    let template = TemplateName::parse("app-runtime").unwrap();
+    let requested = SandboxResources {
+        vcpu: Some(4),
+        memory_mib: Some(4096),
+        disk_mib: None,
+    };
+    let boot_mode = CreateBootMode::from_api(None, requested.has_custom_vm_shape())
+        .expect("a shaped default create is accepted");
+    assert_eq!(boot_mode, CreateBootMode::Cold);
+    assert_eq!(
+        boot_mode.for_pool_attempt(None, &requested),
+        CreateBootMode::Fallthrough,
+        "the shaped create tries the pool first"
+    );
+
+    // The miss path resolves with the create's own mode, not the pool
+    // attempt's, so the configured pool shape does not replace the request.
+    let (resources, _, source) = resolve_cold_create_resources(
+        &Db::from(db.pool.clone()),
+        ColdCreateShapeInput {
+            capabilities: SubstrateCapabilities::KUBERNETES,
+            runtime: RuntimeKind::Firecracker,
+            boot_mode,
+            template: &template,
+            content_hash: "sha256:shaped",
+            template_release_id: release_id,
+            requested,
+            restoring: false,
+        },
+    )
+    .await?;
+    assert_eq!(
+        (resources.vcpu, resources.memory_mib, resources.disk_mib),
+        (Some(4), Some(4096), None)
+    );
+    assert_eq!(source, Some(CreateShapeSource::Request));
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_pool_miss_can_retain_rolling_policy_shape_before_materialization() -> TestResult {
     let db = pg_test_db().await?;
     let release_id = insert_template_release(&db.pool, "app-runtime", "sha256:new-release").await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, disk_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ('app-runtime', 'fc', 4, 8192, 32768, 1, 4, 1, 2, 1, 2000, 200)"
-    ))
-    .execute(&db.pool)
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, Some(32768), 1, 4, (2000, 200), true),
+    )
     .await?;
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("enabled policy should retain its shape before config materialization");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("enabled policy should retain its shape before config materialization");
 
     assert_eq!(assignment.resources.vcpu, Some(4));
     assert_eq!(assignment.resources.memory_mib, Some(8192));
@@ -2071,13 +2651,17 @@ async fn postgres_pool_miss_can_retain_rolling_policy_shape_before_materializati
         assignment.disk_io_limits,
         DiskIoLimits::try_new(2_000, 200).unwrap()
     );
-    sqlx::query(sql!(
-        "UPDATE warm_pool_policies SET disk_mib = 131073 WHERE template_name = 'app-runtime'"
-    ))
-    .execute(&db.pool)
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, Some(131073), 1, 4, (2000, 200), true),
+    )
     .await?;
-    let Err(error) =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id).await
+    let Err(error) = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await
     else {
         panic!("unsupported retained policy must require operator repair");
     };
@@ -2090,23 +2674,22 @@ async fn postgres_pool_miss_retains_policy_shape_without_legacy_opt_in() -> Test
     let db = pg_test_db().await?;
     let release_id = insert_template_release(&db.pool, "app-runtime", "sha256:new-release").await?;
 
-    // The deprecated per-policy flag no longer gates miss sizing.
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases,
-             retain_shape_on_miss, disk_io_max_operations_per_sec,
-             disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ('app-runtime', 'fc', 4, 8192, 1, 4, 1, 2, 1, FALSE, 2000, 200)"
-    ))
-    .execute(&db.pool)
+    // The deprecated per-policy flag `retain_shape_on_miss` keeps its column
+    // default, FALSE (the upsert verb doesn't write it), and no longer gates
+    // miss sizing.
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, None, 1, 4, (2000, 200), true),
+    )
     .await?;
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("an enabled policy supplies the cold-miss shape without the legacy flag");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("an enabled policy supplies the cold-miss shape without the legacy flag");
     assert_eq!(assignment.resources.vcpu, Some(4));
     assert_eq!(assignment.resources.memory_mib, Some(8192));
     assert_eq!(
@@ -2114,15 +2697,19 @@ async fn postgres_pool_miss_retains_policy_shape_without_legacy_opt_in() -> Test
         DiskIoLimits::try_new(2_000, 200).unwrap()
     );
 
-    sqlx::query(sql!(
-        "UPDATE warm_pool_policies SET enabled = FALSE WHERE template_name = 'app-runtime'"
-    ))
-    .execute(&db.pool)
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, None, 1, 4, (2000, 200), false),
+    )
     .await?;
     assert!(
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .is_none(),
+        resolve_kubernetes_pool_configured_resources(
+            &Db::from(db.pool.clone()),
+            "app-runtime",
+            release_id
+        )
+        .await?
+        .is_none(),
         "a disabled policy does not supply a cold-miss shape"
     );
     Ok(())
@@ -2131,35 +2718,25 @@ async fn postgres_pool_miss_retains_policy_shape_without_legacy_opt_in() -> Test
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_pool_miss_retains_shape_for_release_outside_warming_window() -> TestResult {
     let db = pg_test_db().await?;
+    // Registered first, the old release is the older of the two.
     let old_release_id =
         insert_template_release(&db.pool, "app-runtime", "sha256:old-release").await?;
     let new_release_id =
         insert_template_release(&db.pool, "app-runtime", "sha256:new-release").await?;
-    sqlx::query(sql!(
-        "UPDATE template_releases
-         SET created_at = CASE WHEN id = $1 THEN NOW() - INTERVAL '1 day' ELSE NOW() END
-         WHERE id = ANY($2::UUID[])"
-    ))
-    .bind(old_release_id)
-    .bind([old_release_id, new_release_id])
-    .execute(&db.pool)
+
+    upsert_fc_warm_pool_policy(
+        &db.pool,
+        &app_runtime_policy(4, 8192, None, 1, 4, (2000, 200), true),
+    )
     .await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES ('app-runtime', 'fc', 4, 8192, 1, 4, 1, 2, 1, 2000, 200)"
-    ))
-    .execute(&db.pool)
-    .await?;
-
-    let old_assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", old_release_id)
-            .await?
-            .expect("cold misses retain policy shape outside the warming window");
+    let old_assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        old_release_id,
+    )
+    .await?
+    .expect("cold misses retain policy shape outside the warming window");
     assert_eq!(old_assignment.resources.vcpu, Some(4));
     assert_eq!(old_assignment.resources.memory_mib, Some(8192));
     assert_eq!(
@@ -2167,9 +2744,13 @@ async fn postgres_pool_miss_retains_shape_for_release_outside_warming_window() -
         DiskIoLimits::try_new(2_000, 200).unwrap()
     );
     assert!(
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", new_release_id)
-            .await?
-            .is_some()
+        resolve_kubernetes_pool_configured_resources(
+            &Db::from(db.pool.clone()),
+            "app-runtime",
+            new_release_id
+        )
+        .await?
+        .is_some()
     );
     Ok(())
 }
@@ -2180,23 +2761,20 @@ async fn postgres_pool_miss_uses_same_policy_priority_as_zero_demand_materializa
     let db = pg_test_db().await?;
     let release_id = insert_template_release(&db.pool, "app-runtime", "sha256:new-release").await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases,
-             disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec
-         )
-         VALUES
-             ('app-runtime', 'fc', 4, 8192, 1, 100, 1, 2, 1, 2000, 200),
-             ('app-runtime', 'fc', 8, 16384, 5, 10, 1, 2, 1, 3000, 250)"
-    ))
-    .execute(&db.pool)
-    .await?;
+    for policy in [
+        app_runtime_policy(4, 8192, None, 1, 100, (2000, 200), true),
+        app_runtime_policy(8, 16384, None, 5, 10, (3000, 250), true),
+    ] {
+        upsert_fc_warm_pool_policy(&db.pool, &policy).await?;
+    }
 
-    let assignment =
-        resolve_kubernetes_pool_configured_resources(&db.pool, "app-runtime", release_id)
-            .await?
-            .expect("an enabled policy should provide the cold-miss assignment");
+    let assignment = resolve_kubernetes_pool_configured_resources(
+        &Db::from(db.pool.clone()),
+        "app-runtime",
+        release_id,
+    )
+    .await?
+    .expect("an enabled policy should provide the cold-miss assignment");
 
     assert_eq!(assignment.resources.vcpu, Some(8));
     assert_eq!(assignment.resources.memory_mib, Some(16384));
@@ -2218,8 +2796,9 @@ async fn postgres_failed_pooled_create_finalizes_after_claim_cleanup() -> TestRe
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2227,24 +2806,19 @@ async fn postgres_failed_pooled_create_finalizes_after_claim_cleanup() -> TestRe
         &create_owner,
     );
     let claim = pooled_claim(sandbox_id, node_id);
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
     tx.commit().await?;
     let substrate = crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone());
 
-    SandboxController::rollback_failed_pooled_create_with_substrate(&substrate, &db.pool, &claim)
-        .await?;
-
-    let sandbox_exists: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-             FROM sandboxes
-             WHERE id = $1
-         )"
-    ))
-    .bind(claim.sandbox_id)
-    .fetch_one(&db.pool)
+    SandboxController::rollback_failed_pooled_create_with_substrate(
+        &substrate,
+        &Db::from(db.pool.clone()),
+        &claim,
+    )
     .await?;
+
+    let sandbox_exists = sandbox_exists(&db.pool, claim.sandbox_id).await?;
 
     assert!(!sandbox_exists);
     Ok(())
@@ -2256,7 +2830,6 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let sandbox_id = SandboxId::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let mut req = pooled_create_request("pooled-sandbox-in-place-retry", None);
@@ -2264,8 +2837,9 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2275,18 +2849,8 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
 
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let mut substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),
@@ -2325,6 +2889,22 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
     let (slot_state, lifecycle) = pooled_slot_and_sandbox_state(&db.pool, sandbox_id).await?;
     assert_eq!(slot_state, "claimed");
     assert_eq!(lifecycle, "paused");
+    assert_eq!(
+        execution_generations(&db.pool, sandbox_id).await?,
+        vec![(1, true)],
+        "the persist step wrote the claimed pod's first generation"
+    );
+    let route_activation_id =
+        pplx_space_sandbox_store::k8s_executions::active_execution(&db.pool, sandbox_id, 0)
+            .await?
+            .ok_or("the claimed sandbox has an active execution")?
+            .route_activation_id
+            .map(|id| id.as_uuid());
+    assert_eq!(
+        route_activation_id,
+        substrate.seeded_slot_ids().first().copied(),
+        "the first execution's route activation is the claimed slot's id"
+    );
 
     Ok(())
 }
@@ -2335,15 +2915,15 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let sandbox_id = SandboxId::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let req = pooled_create_request("pooled-sandbox-terminal-prepare-failure", None);
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2352,18 +2932,8 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
     );
     input.template_release_id = release_id;
 
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),
@@ -2394,6 +2964,11 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
     let (slot_state, lifecycle) = pooled_slot_and_sandbox_state(&db.pool, sandbox_id).await?;
     assert_eq!(slot_state, "cleanup_pending");
     assert_eq!(lifecycle, "paused");
+    assert_eq!(
+        execution_generations(&db.pool, sandbox_id).await?,
+        vec![(1, true)],
+        "the persist step wrote the claimed pod's first generation"
+    );
     Ok(())
 }
 
@@ -2408,7 +2983,6 @@ async fn postgres_byok_org_bypasses_warm_pool_and_cold_creates() -> TestResult {
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let sandbox_id = SandboxId::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let mut req = pooled_create_request("byok-cold-start", None);
@@ -2416,8 +2990,9 @@ async fn postgres_byok_org_bypasses_warm_pool_and_cold_creates() -> TestResult {
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2430,18 +3005,8 @@ async fn postgres_byok_org_bypasses_warm_pool_and_cold_creates() -> TestResult {
     // that would otherwise claim the pool slot set up below.
     input.volume_encryption = true;
 
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     // A ready claim with a successful prepare is available, so a non-BYOK
     // create here would adopt the pool slot. The BYOK org must not.
@@ -2487,7 +3052,6 @@ async fn postgres_pinned_sandbox_id_bypasses_warm_pool_and_cold_creates() -> Tes
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let slot_sandbox_id = SandboxId::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let mut req = pooled_create_request("pinned-id-cold-start", None);
@@ -2498,8 +3062,9 @@ async fn postgres_pinned_sandbox_id_bypasses_warm_pool_and_cold_creates() -> Tes
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2511,18 +3076,8 @@ async fn postgres_pinned_sandbox_id_bypasses_warm_pool_and_cold_creates() -> Tes
     input.sandbox_id_pinned = true;
     assert_ne!(input.planned_sandbox_id, slot_sandbox_id);
 
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),
@@ -2578,19 +3133,8 @@ impl AdmittedCreateFixture {
         let actor = insert_actor(&db.pool).await?;
         let node_id = NodeId::new();
         let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-        let pool_config_id = Uuid::now_v7();
-        insert_node(&db.pool, node_id).await?;
-        sqlx::query(sql!(
-            "INSERT INTO kubernetes_pool_configs (
-                 id, template_release_id, vcpu, memory_mib, target_ready_slots,
-                 refill_per_tick, max_warming_slots, namespace, enabled
-             )
-             VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-        ))
-        .bind(pool_config_id)
-        .bind(release_id)
-        .execute(&db.pool)
-        .await?;
+        insert_ready_worker_node(&db.pool, node_id).await?;
+        let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
         let mut req = pooled_create_request("admitted-create", None);
         req.boot_mode = None;
         req.wait_until_ready = false;
@@ -2639,8 +3183,9 @@ impl AdmittedCreateFixture {
         volume_encryption: bool,
     ) -> Result<PoolCreateResult, ControllerError> {
         let create_owner = SandboxCreateOwner::local(&self.actor);
+        let pool_db = Db::from(self.db.pool.clone());
         let mut input = pooled_create_input(
-            &self.db.pool,
+            &pool_db,
             &self.req,
             &self.requested_template,
             &self.auto_lifecycle,
@@ -2663,25 +3208,31 @@ impl AdmittedCreateFixture {
     }
 
     async fn sandbox_rows(&self) -> TestResult<i64> {
-        Ok(
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-                .bind(self.sandbox_id)
-                .fetch_one(&self.db.pool)
-                .await?,
-        )
+        Ok(i64::from(
+            sandbox_exists(&self.db.pool, self.sandbox_id).await?,
+        ))
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> TestResult {
     let fixture = AdmittedCreateFixture::new().await?;
-    let admitted = fixture.admitted();
-    let substrate = fixture
-        .substrate()
-        .with_admitted_lookup(AdmittedPoolClaimLookup::Adoptable {
-            claim: Box::new(fixture.claim(admitted)),
-            pool_shape: PooledExecutionPoolShape::new(4, 2048, Default::default()),
-        });
+    // Admission claims a real slot first; the admission and the claim it
+    // hands over both name that slot.
+    let substrate = fixture.substrate();
+    let mut claim = pooled_claim(fixture.sandbox_id, fixture.node_id);
+    substrate
+        .seed_claimed_slot("seed", &mut claim)
+        .await
+        .map_err(|err| err.to_string())?;
+    let admitted = AdmittedPoolClaim {
+        claim_id: claim.claim_id,
+        pool_slot_id: claim.pool_slot_id.ok_or("the seeded slot has an id")?,
+    };
+    let substrate = substrate.with_admitted_lookup(AdmittedPoolClaimLookup::Adoptable {
+        claim: Box::new(claim),
+        pool_shape: PooledExecutionPoolShape::new(4, 2048, Default::default()),
+    });
 
     let result = fixture.run(&substrate, admitted, false).await?;
 
@@ -2700,21 +3251,30 @@ async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> 
         vec![true],
         "adoption waits for readiness even when the request does not"
     );
-    let (lifecycle, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
-    assert_eq!(lifecycle, "started");
-    assert_eq!(active_node_id, Some(fixture.node_id));
-    let executions: Vec<(i64, bool)> = sqlx::query_as(sql!(
-        "SELECT generation, active FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .fetch_all(&fixture.db.pool)
-    .await?;
+    let record = sandbox_row(&fixture.db.pool, fixture.sandbox_id).await?;
+    assert_eq!(record.lifecycle, "started");
+    assert_eq!(record.active_node_id, Some(fixture.node_id));
+    let executions: Vec<(i64, bool)> =
+        pplx_space_sandbox_store::debug_reads::executions(&fixture.db.pool, fixture.sandbox_id)
+            .await?
+            .into_iter()
+            .map(|execution| (execution.generation, execution.active))
+            .collect();
     assert_eq!(executions, vec![(1, true)]);
+    let route_activation_id = pplx_space_sandbox_store::k8s_executions::active_execution(
+        &fixture.db.pool,
+        fixture.sandbox_id,
+        0,
+    )
+    .await?
+    .ok_or("the adopted sandbox has an active execution")?
+    .route_activation_id
+    .map(|id| id.as_uuid());
+    assert_eq!(
+        route_activation_id,
+        Some(admitted.pool_slot_id),
+        "the adopted execution records the admission's slot"
+    );
 
     Ok(())
 }
@@ -2913,7 +3473,6 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let first_sandbox_id = SandboxId::new();
     let second_sandbox_id = SandboxId::new();
     let third_sandbox_id = SandboxId::new();
@@ -2923,8 +3482,9 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -2934,18 +3494,8 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
 
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
     let substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),
@@ -2992,6 +3542,13 @@ async fn postgres_pooled_create_reclaims_after_prepare_retry_budget_exhaustion()
     assert_eq!(second_lifecycle, "paused");
     assert_eq!(third_slot_state, "claimed");
     assert_eq!(third_lifecycle, "paused");
+    for sandbox_id in [first_sandbox_id, second_sandbox_id, third_sandbox_id] {
+        assert_eq!(
+            execution_generations(&db.pool, sandbox_id).await?,
+            vec![(1, true)],
+            "the persist step wrote each claimed pod's first generation"
+        );
+    }
 
     Ok(())
 }
@@ -3039,8 +3596,10 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
     let controller = direct_sandbox_controller(&db.pool);
     let mut req = pooled_create_request("federated-restore-sandbox", None);
     req.boot_mode = Some("cold".to_string());
-    req.network_policy =
-        Some(profiles.compose(&pplx_space_net_common::NetworkPolicyV1::deny_all()));
+    req.network_policy = Some(profiles.compose(
+        &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        crate::e2b::with_ecw_dns_resolver_allows,
+    ));
     req.template = Some("seed:latest".parse()?);
     let owner = test_federated_owner("8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a02")?;
     let grant = test_service_grant()?;
@@ -3048,11 +3607,12 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
     let source_sandbox_id = SandboxId::new();
     let error = controller
         .restore_fork_disk_as_new(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &actor,
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
+                added_egress_profiles: &Default::default(),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
@@ -3080,20 +3640,112 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id = insert_template_release(&db.pool, "seed", "sha256:fork-added-profile").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+    // The insert carries the composed policy; the trigger reports what it saw.
+    sqlx::query(sql!(
+        "CREATE OR REPLACE FUNCTION verify_fork_added_profile_insert()
+             RETURNS trigger
+             LANGUAGE plpgsql
+             AS $$
+             BEGIN
+                 IF NEW.lifecycle = 'restoring'
+                    AND NEW.egress_profiles = ARRAY['audit', 'sensor']::text[]
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"audit.example.test\"}]'::jsonb
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"source-only.example.test\"}]'::jsonb
+                    AND NOT NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"sensor-current.example.test\"}]'::jsonb THEN
+                     RAISE EXCEPTION 'observed composed fork policy';
+                 END IF;
+                 RAISE EXCEPTION 'fork policy missing added profile: %', NEW.network_policy_override_json;
+             END
+             $$"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER verify_fork_added_profile_insert
+             BEFORE INSERT ON sandboxes
+             FOR EACH ROW
+             EXECUTE FUNCTION verify_fork_added_profile_insert()"
+    ))
+    .execute(&db.pool)
+    .await?;
+
+    // The source saved `sensor` with a destination the current definition no
+    // longer lists; restore must keep the saved allow and not re-resolve `sensor`.
+    let source_profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"sensor":{"allow":[{"domain":"source-only.example.test"}]}}"#,
+    )?;
+    let current = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{
+            "sensor":{"allow":[{"domain":"sensor-current.example.test"}]},
+            "audit":{"allow":[{"domain":"audit.example.test"}]}
+        }"#,
+    )?;
+    let source_selection = current.select(Some("+sensor"), true)?;
+    let (selection, added) =
+        source_selection.extend_with(&current.parse_fork_additions(Some("+audit"))?);
+    let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(current);
+    let mut req = pooled_create_request("fork-added-profile-sandbox", None);
+    req.boot_mode = Some("cold".to_string());
+    req.network_policy = Some(source_profiles.compose(
+        &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        crate::e2b::with_ecw_dns_resolver_allows,
+    ));
+    req.template = Some("seed:latest".parse()?);
+    let owner = test_federated_owner("federated-fork-added-profile-org")?;
+    let grant = test_service_grant()?;
+    let error = controller
+        .restore_fork_disk_as_new(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &req,
+            SandboxApiMetricIdentity::native("fork"),
+            RestoreForkDiskAsNewContext {
+                added_egress_profiles: &added,
+                volume_encryption: false,
+                sandbox_id: SandboxId::new(),
+                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
+                    .with_egress_profiles(Some(&selection)),
+                operation_id: pplx_space_public_api::OperationId::new(),
+                restore_lease_seconds: 300,
+                snapshot: crate::controllers::substrate::SnapshotRef {
+                    snapshot_id: "snapshot-1",
+                    storage_uri: Some("s3://bucket/snapshot-1"),
+                    source_sandbox_id: SandboxId::new(),
+                },
+                activating_client: crate::controllers::substrate::ActivationClient::Inherit,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("observed composed fork policy"),
+        "fork restore did not compose the added profile: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() -> TestResult {
     let db = pg_test_db().await?;
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    insert_node(&db.pool, node_id).await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
 
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let req = pooled_create_request("pooled-sandbox-policy", Some(NetworkPolicyV1::default()));
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
+    let pool_db = Db::from(db.pool.clone());
     let input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3101,7 +3753,7 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
         &create_owner,
     );
     let claim = pooled_claim(sandbox_id, node_id);
-    let mut tx = db.pool.begin().await?;
+    let mut tx = pool_db.begin().await?;
 
     insert_pooled_sandbox(&mut tx, &input, &create_owner, &claim, "space").await?;
     enqueue_pooled_network_policy_reconcile_if_needed(
@@ -3114,31 +3766,25 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
     tx.commit().await?;
 
     let element = sandbox_network_policy_element(sandbox_id);
-    let (generation,): (i64,) = sqlx::query_as(sql!(
-        "SELECT generation
-         FROM node_reconcile_queue
-         WHERE node_id = $1
-           AND facet = $2
-           AND element = $3"
-    ))
-    .bind(node_id)
-    .bind(ReconcileFacet::NetworkPolicy.as_str())
-    .bind(&element)
-    .fetch_one(&db.pool)
-    .await?;
+    let queued =
+        pplx_space_cluster_trigger_queue::test_support::node_refs(&db.pool, node_id).await?;
+    let generation = queued
+        .iter()
+        .find(|queued| {
+            queued.facet == ReconcileFacet::NetworkPolicy.as_str()
+                && queued.element.as_deref() == Some(element.as_str())
+        })
+        .ok_or("the network-policy ref is not queued")?
+        .generation;
     assert_eq!(generation, 0);
 
-    let (reason,): (String,) = sqlx::query_as(sql!(
-        "SELECT reason
-         FROM node_reconcile_triggers
-         WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let triggers = pplx_space_cluster_trigger_queue::queued_triggers(&db.pool, &[node_id]).await?;
+    let [trigger] = triggers.as_slice() else {
+        return Err(format!("expected one queued trigger, found {triggers:?}").into());
+    };
     assert_eq!(
-        reason,
-        ReconcileReason::SandboxNetworkPolicyUpdated.as_str()
+        trigger.reasons,
+        [ReconcileReason::SandboxNetworkPolicyUpdated.as_str()]
     );
     Ok(())
 }
@@ -3162,7 +3808,6 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     let db = pg_test_db().await?;
     let actor = insert_actor(&db.pool).await?;
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let mut req = pooled_create_request("strict-pool-refused", None);
     req.boot_mode = Some("pool".to_string());
@@ -3170,21 +3815,12 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
 
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
 
+    let pool_db = Db::from(db.pool.clone());
     let refused_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3233,7 +3869,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // shows the 409 above came from the refusal and not from the boot mode.
     let plain_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3265,7 +3901,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // steady state, so that is not a corner.
     let fallthrough_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3303,7 +3939,7 @@ async fn postgres_strict_pool_placement_refusal_is_a_conflict_not_unavailable() 
     // operator can fix.
     let unresolvable_input = {
         let mut input = pooled_create_input(
-            &db.pool,
+            &pool_db,
             &req,
             &requested_template,
             &auto_lifecycle,
@@ -3381,14 +4017,29 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
     let fixture = AdmissionPoolFixture::new(1).await?;
     let slot = &fixture.slots[0];
     let node_id = NodeId::new();
-    insert_node(&fixture.db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(&slot.node_name)
-    .execute(&fixture.db.pool)
-    .await?;
+    insert_ready_worker_node(&fixture.db.pool, node_id).await?;
+    let node_uid = pplx_space_node_test_fixtures::ready_worker_node_uid(node_id);
+    let mapped = {
+        let mut conn = fixture.db.pool.acquire().await?;
+        pplx_space_node_registration_store::register_k8s_node(
+            &mut *conn,
+            pplx_space_node_registration_store::K8sNodeRegistration {
+                node_id,
+                name: &slot.node_name,
+                uid: &node_uid,
+                role: NodeRole::Worker,
+                address: None,
+                state: "registered",
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
+        )
+        .await?
+    };
+    if !mapped {
+        return Err(format!("node {node_id} takes the mapping to {}", slot.node_name).into());
+    }
     let pod = Pod {
         metadata: kube::api::ObjectMeta {
             name: Some(slot.pod_name.clone()),
@@ -3407,7 +4058,7 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
         }),
     };
     let kubernetes = || {
-        crate::controllers::substrate::kubernetes::tests::substrate_with_inventory_caches_and_pool(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
             vec![pod.clone()],
             Vec::new(),
             fixture.db.pool.clone(),
@@ -3435,14 +4086,9 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
 
     // Execution: the executor's input for this payload, through the
     // admitted-claim path from the previous change.
-    let actor: User = sqlx::query_as(sql!(
-        "SELECT id, email, password_hash, display_name, org_id, role, owner_source,
-                created_at, updated_at
-         FROM users WHERE id = $1"
-    ))
-    .bind(fixture.user_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let actor = pplx_space_accounts_store::users::get_user(&fixture.db.pool, fixture.user_id)
+        .await?
+        .ok_or("admission fixture user is missing")?;
     let create_owner = SandboxCreateOwner::local(&actor);
     let req = crate::public_sandbox_operations::controller_create_request(
         payload.request.clone(),
@@ -3458,8 +4104,9 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
         .expect("native creates carry the default policy");
     let template_network_policy = NetworkPolicyV1::deny_all();
     let content_hash = fixture.content_hash.to_string();
+    let pool_db = Db::from(fixture.db.pool.clone());
     let mut input = pooled_create_input(
-        &fixture.db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3493,16 +4140,11 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
         *substrate.prepared.lock().unwrap(),
         vec![(slot.reserved_sandbox_id, true)]
     );
-    let (lifecycle, active_node_id): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(slot.reserved_sandbox_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
-    assert_eq!(lifecycle, "started");
-    assert_eq!(active_node_id, Some(node_id));
+    let record = sandbox_row(&fixture.db.pool, slot.reserved_sandbox_id).await?;
+    assert_eq!(record.lifecycle, "started");
+    assert_eq!(record.active_node_id, Some(node_id));
     let public = crate::routes::public::sandboxes::read_public_sandbox(
-        &fixture.db.pool,
+        &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
         fixture.org_id,
         pplx_space_public_api::PublicSandboxId::from(slot.reserved_sandbox_id),
     )
@@ -3510,14 +4152,14 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
     .expect("created sandbox is readable");
     assert_eq!(public.idle_timeout.as_deref(), Some(expected_timeout));
     assert_eq!(public.idle_action, Some(expected_action));
-    let (state, claim_id): (String, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT state, claim_id FROM kubernetes_pool_slots WHERE id = $1"
-    ))
-    .bind(slot.id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    // `reserved_sandbox_id` is unique, so this is the slot's own row.
+    let reserved = reserved_slot(&fixture.db.pool, slot.reserved_sandbox_id)
+        .await?
+        .filter(|reserved| reserved.slot.id == slot.id)
+        .ok_or("the admitted slot is missing")?;
+    let (state, claim_id) = (reserved.state.as_str(), reserved.claim_id);
     assert_eq!(
-        (state.as_str(), claim_id),
+        (state, claim_id),
         ("bound", Some(admitted.claim_id)),
         "the admission claim is the one that bound"
     );
@@ -3551,7 +4193,6 @@ async fn pooled_create_with_label(
     let actor = insert_actor(&db.pool).await?;
     let node_id = NodeId::new();
     let release_id = insert_template_release(&db.pool, "seed", "sha256:pooled").await?;
-    let pool_config_id = Uuid::now_v7();
     let sandbox_id = SandboxId::new();
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let mut req = pooled_create_request("pooled-sandbox-adoption-label", None);
@@ -3560,8 +4201,9 @@ async fn pooled_create_with_label(
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
     let adopter = ClientId::parse("adopter").expect("test client id");
+    let pool_db = Db::from(db.pool.clone());
     let mut input = pooled_create_input(
-        &db.pool,
+        &pool_db,
         &req,
         &requested_template,
         &auto_lifecycle,
@@ -3571,18 +4213,8 @@ async fn pooled_create_with_label(
     input.template_release_id = release_id;
     input.boot_mode = CreateBootMode::Fallthrough;
     input.client_id = Some(&adopter);
-    insert_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             id, template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled
-         )
-         VALUES ($1, $2, 4, 2048, 3, 1, 1, 'space', true)"
-    ))
-    .bind(pool_config_id)
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let pool_config_id = insert_pool_config(&db.pool, release_id).await?;
     let mut substrate = RetryingPoolSubstrate::new(
         db.pool.clone(),
         pool_config_id,
@@ -3621,11 +4253,7 @@ async fn postgres_pooled_adoption_label_error_rolls_back_the_claim() -> TestResu
     );
     assert_eq!(substrate.rollback_calls(), 1);
     assert_eq!(substrate.prepare_calls(), 0);
-    let committed: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let committed = sandbox_exists(&db.pool, sandbox_id).await?;
     assert!(!committed, "the adoption didn't commit");
     Ok(())
 }
@@ -3647,13 +4275,11 @@ async fn postgres_pooled_adoption_labels_the_pod_before_it_commits() -> TestResu
         )],
         "labeled once, before the sandbox row exists"
     );
-    let record: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT activating_client_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(record.as_deref(), Some("adopter"));
+    let record = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row is missing")?
+        .activating_client_id;
+    assert_eq!(record.as_ref().map(ClientId::as_str), Some("adopter"));
     Ok(())
 }
 
@@ -3666,11 +4292,7 @@ async fn postgres_pooled_adoption_falls_back_cold_when_the_pod_cant_be_labeled()
 
     assert!(response?.is_none(), "the create builds cold");
     assert_eq!(substrate.prepare_calls(), 0);
-    let committed: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let committed = sandbox_exists(&db.pool, sandbox_id).await?;
     assert!(!committed, "the adoption didn't commit");
     Ok(())
 }
@@ -3703,11 +4325,7 @@ async fn postgres_pooled_adoption_transient_label_failure_fails_retryably_withou
         vec![AdoptionLabelTransient::ReleaseSlot]
     );
     assert_eq!(substrate.prepare_calls(), 0);
-    let committed: bool =
-        sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-            .bind(sandbox_id)
-            .fetch_one(&db.pool)
-            .await?;
+    let committed = sandbox_exists(&db.pool, sandbox_id).await?;
     assert!(!committed, "the adoption didn't commit");
     Ok(())
 }

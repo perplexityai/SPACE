@@ -170,6 +170,10 @@ spec:
             # fork whatever the values file meant.
             - name: SPACE_SANDBOX_FORK_ENABLED
               value: {{ required "fork.enabled is required: an empty value enables fork" .Values.fork.enabled | quote }}
+            # The drain's v2 engine: `:drain {engine: v2}` starts one only
+            # with this on; see `drainV2` in values.yaml.
+            - name: SPACE_DRAIN_V2_ENABLED
+              value: {{ .Values.drainV2.enabled | quote }}
             - name: POSTGRES_CONNECTION_STRING
               valueFrom:
                 secretKeyRef:
@@ -269,7 +273,7 @@ spec:
             # The node-api DaemonSets run in the release namespace. Unset, the
             # substrate looks for them in the sandbox namespace
             # (KubernetesState::try_from_env,
-            # crates/l40_api/api/src/controllers/substrate/kubernetes/mod.rs).
+            # crates/l40_api/substrate/kubernetes/src/lib.rs).
             - name: SPACE_NODE_API_NAMESPACE
               value: {{ .Release.Namespace | quote }}
             - name: SPACE_SANDBOX_POD_IMAGE

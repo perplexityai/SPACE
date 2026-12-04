@@ -10,6 +10,17 @@ pub fn service_name(default: &str) -> String {
     Identity::from_env(default).service_name().to_string()
 }
 
+/// This process's pod name: `SPACE_K8S_POD_NAME`, else `HOSTNAME` inside
+/// Kubernetes, where the kubelet sets it to the pod name. Outside Kubernetes
+/// `HOSTNAME` names the host, and reporting it would invent a pod.
+pub fn pod_name() -> Option<String> {
+    let lookup = |name: &str| std::env::var(name).ok();
+    first_nonblank([
+        lookup("SPACE_K8S_POD_NAME"),
+        lookup("KUBERNETES_SERVICE_HOST").and(lookup("HOSTNAME")),
+    ])
+}
+
 #[derive(Clone, Debug)]
 struct Setting {
     preferred: Option<String>,

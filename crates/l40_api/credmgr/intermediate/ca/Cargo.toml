@@ -1,0 +1,34 @@
+[package]
+name = "pplx-space-credmgr-intermediate-ca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+aws-config = { workspace = true }
+aws-sdk-acmpca = { workspace = true, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+base64 = { workspace = true }
+hex = { workspace = true }
+jiff = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+# `verify-aws` is what checks a node CSR's self-signature; without it the
+# authority would forward a request it never proved was signed by the key
+# inside it.
+x509-parser = { workspace = true, features = ["verify-aws"] }
+
+# internal
+pplx-space-credmgr-client = { workspace = true }
+pplx-space-grpc-rate-limiter = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }

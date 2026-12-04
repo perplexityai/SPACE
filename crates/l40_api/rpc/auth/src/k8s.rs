@@ -1,12 +1,12 @@
 //! Kubernetes `TokenReview` authentication path for node-api, and the
-//! reviewed-token cache ([`review_cache`]) that the build reviewers share.
+//! reviewed-token cache ([`TokenReviewCache`]) that the build reviewers share.
 //!
 //! This whole module is gated behind the `k8s` cargo feature via `mod k8s;` in
 //! the parent, so individual items here do not carry `#[cfg(feature = "k8s")]`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose};
@@ -14,9 +14,10 @@ use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenRe
 use kube::api::PostParams;
 use tonic::Status;
 
-mod review_cache;
-
-pub(super) use review_cache::{InFlightState, Lookup, TokenCacheKey, TokenReviewCache};
+pub(super) use pplx_space_token_review::cache::{
+    InFlightState, Lookup, TokenCacheKey, TokenReviewCache,
+};
+use pplx_space_token_review::rate_limit::ReviewRateLimiter;
 
 use super::{
     AuthConfigError, AuthSurface, AuthenticatedNodeIdentity, DataPlaneSessionRefreshAuthority,
@@ -35,6 +36,8 @@ const SPACE_NODE_API_AUTH_GUEST_BRIDGE_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_GUEST_BRIDGE_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS";
+const SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS";
 const SPACE_NODE_API_AUTH_TRUSTED_POLICY_SERVICE_ACCOUNTS_ENV: &str =
@@ -45,6 +48,10 @@ const SPACE_NODE_API_INTERNAL_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_NODE_API_INTERNAL_AUTH_ALLOWED_SERVICE_ACCOUNTS";
 const SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV: &str =
     "SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS";
+const SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS";
+const SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV: &str =
+    "SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS";
 
 const DEFAULT_NODE_API_AUDIENCE: &str = "space-node-api";
 const DEFAULT_NODE_API_INTERNAL_AUDIENCE: &str = "space-node-api-internal";
@@ -68,61 +75,6 @@ const DEFAULT_TOKEN_REVIEW_TIMEOUT_SECS: u64 = 5;
 // spray. Generous enough that node restarts / token rotations don't shed.
 const DEFAULT_TOKEN_REVIEW_RATE_PER_SEC: u64 = 50;
 const TOKEN_EXPIRATION_SKEW: Duration = Duration::from_secs(5);
-
-/// Token-bucket rate limiter for apiserver TokenReview calls. The concurrency
-/// semaphore bounds how many reviews run at once but not the *rate*: fast
-/// reviews free permits immediately, so a spray of distinct invalid tokens
-/// could still drive sustained high QPS at the apiserver. This caps the
-/// per-second rate (with a short burst) regardless of review latency.
-struct ReviewRateLimiter {
-    state: Mutex<RateLimiterState>,
-    refill_per_sec: f64,
-    burst: f64,
-}
-
-struct RateLimiterState {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl ReviewRateLimiter {
-    fn new(rate_per_sec: u64) -> Self {
-        let burst = rate_per_sec.max(1) as f64;
-        Self {
-            state: Mutex::new(RateLimiterState {
-                tokens: burst,
-                last_refill: Instant::now(),
-            }),
-            refill_per_sec: burst,
-            burst,
-        }
-    }
-
-    fn try_acquire(&self) -> bool {
-        self.try_acquire_at(Instant::now())
-    }
-
-    fn try_acquire_at(&self, now: Instant) -> bool {
-        let mut state = lock_or_recover(&self.state);
-        // `now` is captured before the lock, so a thread that wins the lock late
-        // can carry an older timestamp than a thread that already refilled.
-        // `saturating_duration_since` keeps a stale `now` from over-refilling
-        // here, and clamping `last_refill` upward keeps it from regressing —
-        // otherwise the next call would compute elapsed from a stale base and
-        // mint extra tokens, weakening the rate limit.
-        let elapsed = now
-            .saturating_duration_since(state.last_refill)
-            .as_secs_f64();
-        state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.burst);
-        state.last_refill = state.last_refill.max(now);
-        if state.tokens >= 1.0 {
-            state.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct K8sTokenReviewer {
@@ -379,6 +331,20 @@ impl K8sTokenReviewer {
             ));
         }
 
+        if policy.service_port_usernames.contains(username)
+            && !service_port_method(policy.role, method)
+        {
+            crate::metrics::node_api_decision(
+                "k8s",
+                surface.as_str(),
+                "deny",
+                "service_port_method_not_allowed",
+            );
+            return Err(Status::permission_denied(
+                "service-port service account is not allowed for this node-api method",
+            ));
+        }
+
         if log_accept {
             tracing::info!(
                 service_account = username,
@@ -453,11 +419,17 @@ pub(super) struct K8sTokenAuthConfig {
     node_api_allowed_usernames: BTreeSet<String>,
     node_api_guest_bridge_usernames: BTreeSet<String>,
     node_api_peer_node_usernames: BTreeSet<String>,
+    node_api_service_port_usernames: BTreeSet<String>,
     node_api_trusted_wait_ready_usernames: BTreeSet<String>,
     node_api_trusted_policy_usernames: BTreeSet<String>,
     template_transfer_usernames: BTreeSet<String>,
     node_api_internal_allowed_usernames: BTreeSet<String>,
     cluster_api_allowed_usernames: BTreeSet<String>,
+    /// Empty unless configured: no node-ctl principal is approved by default.
+    firewall_rules_fetch_usernames: BTreeSet<String>,
+    /// Configured apart from the fetch grant, so fetching never permits a
+    /// report.
+    firewall_rules_report_usernames: BTreeSet<String>,
     pub(super) cache_ttl: Duration,
     negative_cache_ttl: Duration,
     pub(super) cache_max_entries: usize,
@@ -510,6 +482,9 @@ impl K8sTokenAuthConfig {
             node_api_peer_node_usernames: qualified_env_set(
                 SPACE_NODE_API_AUTH_PEER_NODE_SERVICE_ACCOUNTS_ENV,
             ),
+            node_api_service_port_usernames: qualified_env_set(
+                SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS_ENV,
+            ),
             node_api_trusted_wait_ready_usernames: qualified_env_set(
                 SPACE_NODE_API_AUTH_TRUSTED_WAIT_READY_SERVICE_ACCOUNTS_ENV,
             ),
@@ -525,6 +500,12 @@ impl K8sTokenAuthConfig {
             cluster_api_allowed_usernames: qualified_env_set(
                 SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV,
             ),
+            firewall_rules_fetch_usernames: qualified_env_set(
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV,
+            ),
+            firewall_rules_report_usernames: qualified_env_set(
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV,
+            ),
             cache_ttl: Duration::from_secs(DEFAULT_TOKEN_REVIEW_CACHE_TTL_SECS),
             negative_cache_ttl: Duration::from_secs(DEFAULT_TOKEN_REVIEW_NEGATIVE_CACHE_TTL_SECS),
             cache_max_entries: DEFAULT_TOKEN_REVIEW_CACHE_MAX_ENTRIES,
@@ -536,6 +517,29 @@ impl K8sTokenAuthConfig {
             ),
             review_timeout: Duration::from_secs(DEFAULT_TOKEN_REVIEW_TIMEOUT_SECS),
         }))
+    }
+
+    /// Log each firewall rules grant as read and as qualified, once at the
+    /// startup of a service that serves ClusterApi.
+    pub(super) fn log_firewall_rules_grants(&self, env: &dyn pplx_space_env_vars::Environment) {
+        for (setting, granted) in [
+            (
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV,
+                &self.firewall_rules_fetch_usernames,
+            ),
+            (
+                SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS_ENV,
+                &self.firewall_rules_report_usernames,
+            ),
+        ] {
+            let raw = env.var(setting).ok();
+            tracing::info!(
+                setting,
+                raw = raw.as_deref().unwrap_or("<unset>"),
+                ?granted,
+                "firewall rules grant"
+            );
+        }
     }
 
     pub(super) fn validate_for_role(&self, role: NodeRole) -> Result<(), AuthConfigError> {
@@ -616,8 +620,11 @@ impl K8sTokenAuthConfig {
             trusted_wait_ready_usernames,
             guest_bridge_usernames: &self.node_api_guest_bridge_usernames,
             peer_node_usernames: &self.node_api_peer_node_usernames,
+            service_port_usernames: &self.node_api_service_port_usernames,
             trusted_policy_usernames,
             template_transfer_usernames: &self.template_transfer_usernames,
+            firewall_rules_fetch_usernames: &self.firewall_rules_fetch_usernames,
+            firewall_rules_report_usernames: &self.firewall_rules_report_usernames,
         })
     }
 }
@@ -651,8 +658,11 @@ struct AuthPolicy<'a> {
     trusted_wait_ready_usernames: Option<&'a BTreeSet<String>>,
     guest_bridge_usernames: &'a BTreeSet<String>,
     peer_node_usernames: &'a BTreeSet<String>,
+    service_port_usernames: &'a BTreeSet<String>,
     trusted_policy_usernames: Option<&'a BTreeSet<String>>,
     template_transfer_usernames: &'a BTreeSet<String>,
+    firewall_rules_fetch_usernames: &'a BTreeSet<String>,
+    firewall_rules_report_usernames: &'a BTreeSet<String>,
 }
 
 /// Guest operations retain their sandbox-scoped route-token checks downstream.
@@ -681,6 +691,7 @@ fn guest_bridge_method(role: NodeRole, path: &str) -> bool {
             "ResolveDataPlaneSessionRoute"
                 | "BindDataPlaneSessionProcess"
                 | "RecordDataPlaneSessionReconnect"
+                | "RecordDataPlaneSessionProcessExited"
                 | "GetDataPlaneSessionRevocationState"
                 | "GetDataPlaneOrgRevocationEpoch"
                 | "GetSandboxRuntimeAccess"
@@ -742,12 +753,25 @@ fn peer_node_method(role: NodeRole, path: &str) -> bool {
     }
 }
 
+/// The service-port caller (internal-api's `sandbox_service_ports.rs` and
+/// `data_plane_sessions/service_route.rs`) opens a sandbox port and its
+/// loopback bridge on a worker. Every other RPC stays refused for a
+/// service-port account, whatever else lists it.
+fn service_port_method(role: NodeRole, path: &str) -> bool {
+    role == NodeRole::Worker
+        && matches!(
+            path.strip_prefix("/space.node.api.v1.WorkerApi/"),
+            Some("AllowPort" | "SpacedOpenLoopbackBridge" | "SpacedWaitReady")
+        )
+}
+
 impl AuthPolicy<'_> {
     fn wait_ready_lifecycle_authority(&self, username: &str) -> WaitReadyLifecycleAuthority {
         if self
             .trusted_wait_ready_usernames
             .is_some_and(|usernames| usernames.contains(username))
             && !self.guest_bridge_usernames.contains(username)
+            && !self.service_port_usernames.contains(username)
         {
             WaitReadyLifecycleAuthority::Granted
         } else {
@@ -798,6 +822,12 @@ impl AuthPolicy<'_> {
         {
             caller.template_transfer_authority =
                 super::template_transfer::TemplateTransferAuthority::Granted;
+        }
+        if self.firewall_rules_fetch_usernames.contains(username) {
+            caller.firewall_rules_fetch_authority = super::FirewallRulesFetchAuthority::Granted;
+        }
+        if self.firewall_rules_report_usernames.contains(username) {
+            caller.firewall_rules_report_authority = super::FirewallRulesReportAuthority::Granted;
         }
         caller
     }
@@ -864,12 +894,6 @@ impl TokenReviewRejectReason {
             }
         }
     }
-}
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(super) fn accepted_token_cache_expiry(

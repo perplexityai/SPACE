@@ -1,6 +1,6 @@
 use super::*;
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 /// `GET /admin/api/v1/debug/sandbox/{id}` takes the lock wait as a retryable
 /// 503 and never takes the write conflict.
@@ -25,14 +25,18 @@ async fn a_sandbox_debug_read_pins_the_scope_to_read_only()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
 
-    let lock_wait = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+    );
     assert_eq!(
         contention_response(&lock_wait).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
         "a lock wait on the debug read is retryable, not internal"
     );
 
-    let deadlock = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await;
+    let deadlock = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await,
+    );
     assert_eq!(
         contention_response(&deadlock).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
@@ -40,7 +44,9 @@ async fn a_sandbox_debug_read_pins_the_scope_to_read_only()
     );
 
     // Outside the contention set: this one really is a 500.
-    let violation = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
+    let violation = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+    );
     assert!(contention_response(&violation).is_none());
 
     // Closed like the sibling `raise_sqlstate` tests: each injection fails a
@@ -134,8 +140,18 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     use axum::extract::{Path, State};
     use pplx_space_accounts::NodeId;
-    use pplx_space_common_core::sql;
-    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node};
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+    use pplx_space_node_test_fixtures::insert_ready_worker_node;
+    use pplx_space_sandbox_model::{
+        SandboxLifecycle, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
+        SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    };
+    use pplx_space_sandbox_teardown::direct::observed_publication::DegradedObservedState;
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let state = crate::routes::AppState::from_pool(db.pool.clone())
@@ -157,76 +173,101 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
     let artifact = uuid::Uuid::now_v7();
     let plain = SandboxId::new();
     let quarantined = SandboxId::new();
+    // Both held by their node's quarantine report, on that node; the
+    // quarantined one pinned to a full suspend artifact the node reported.
     for (sandbox_id, artifact) in [(plain, None), (quarantined, Some(artifact))] {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation, lifecycle,
-                                    placement, active_node_id, current_local_artifact_id,
-                                    current_local_artifact_kind, current_local_artifact_origin)
-             VALUES ($1, $2, $3, 1, 'quarantined', 'placed', $4, $5,
-                     CASE WHEN $5::UUID IS NULL THEN NULL ELSE 'full' END,
-                     CASE WHEN $5::UUID IS NULL THEN NULL ELSE 'suspend' END)"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node_id)
-        .bind(artifact)
-        .execute(&db.pool)
+        crate::test_support::seed_sandbox(
+            &db.pool,
+            crate::test_support::SandboxSeed {
+                placement: crate::test_support::SeedPlacement::OnNode(Some(node_id)),
+                lifecycle: pplx_space_sandbox_store::StoredSandboxLifecycle::Live(
+                    SandboxLifecycle::Quarantined,
+                ),
+                ..crate::test_support::SandboxSeed::new(
+                    sandbox_id,
+                    UserId::from_uuid(SEED_USER_ID),
+                    OrgId::from_uuid(SEED_ORG_ID),
+                    SandboxLifecycle::Quarantined,
+                )
+            },
+        )
         .await?;
+        if let Some(artifact) = artifact {
+            pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+                &mut *db.pool.acquire().await?,
+                sandbox_id,
+                Some((LocalArtifactId::from_uuid(artifact), ArtifactKind::Full)),
+                ArtifactOrigin::Suspend,
+            )
+            .await?;
+        }
     }
     let quarantine_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_quarantine_state
-             (sandbox_id, quarantine_id, source, reason_code, next_action)
-         VALUES ($1, $2, 'sbx_manager', 'pause_failed', 'requires_operator_attention')"
-    ))
-    .bind(quarantined)
-    .bind(quarantine_id)
-    .execute(&db.pool)
+    let evidence = serde_json::json!({});
+    let quarantine = pplx_space_sandbox_quarantine_store::orphan_quarantine::OrphanQuarantine {
+        sandbox_id: quarantined,
+        quarantine_id,
+        source: SandboxQuarantineSource::SbxManager,
+        reason_code: SandboxQuarantineReasonCode::PauseFailed,
+        reason_message: "",
+        next_action: SandboxQuarantineNextAction::RequiresOperatorAttention,
+        evidence: &evidence,
+    };
+    pplx_space_sandbox_quarantine_store::orphan_quarantine::upsert_state(
+        &db.pool,
+        &quarantine,
+        SandboxLifecycle::Started,
+        None,
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_quarantine_history
-             (id, quarantine_id, sandbox_id, source, action, reason_code)
-         VALUES ($1, $2, $3, 'sbx_manager', 'entered_quarantine', 'pause_failed')"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(quarantine_id)
-    .bind(quarantined)
-    .execute(&db.pool)
+    pplx_space_sandbox_quarantine_store::orphan_quarantine::insert_history(
+        &db.pool,
+        &quarantine,
+        uuid::Uuid::now_v7(),
+        SandboxQuarantineHistoryAction::EnteredQuarantine,
+    )
     .await?;
-    let snapshot_id = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, org_id, local_artifact_id,
-                                artifact_kind, artifact_origin)
-         VALUES ($1, $2, 'full', 'ready', $3, $4, 'full', 'suspend')"
-    ))
-    .bind(snapshot_id)
-    .bind(quarantined)
-    .bind(SEED_ORG_ID)
-    .bind(artifact)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://synthetic-bucket/snapshots/x', $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(SEED_ORG_ID)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id) VALUES ($1, $2)"
-    ))
-    .bind(quarantined)
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_snapshot_inventory (sandbox_id, snapshot_id, type, state)
-         VALUES ($1, 'f-synthetic', 'full', 'ready')"
-    ))
-    .bind(quarantined)
-    .execute(&db.pool)
+    // A ready snapshot and its object store location, written by the store's insert verb.
+    let snapshot = NewSnapshot::new(
+        SnapshotId::new(),
+        quarantined,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        ExactStorageUri::parse("s3://synthetic-bucket/snapshots/x?region=us-east-1")?,
+    )
+    .with_artifact(SnapshotArtifact::new(
+        Some(LocalArtifactId::from_uuid(artifact)),
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+        None,
+    )?);
+    let mut tx = db.pool.begin().await?;
+    pplx_space_snapshot_store::insert(&mut *tx, &snapshot).await?;
+    tx.commit().await?;
+    let observed =
+        pplx_space_sandbox_teardown::direct::observed_publication::write_degraded_observed_states(
+            &db.pool,
+            node_id,
+            &[DegradedObservedState {
+                sandbox_id: quarantined,
+                status: None,
+            }],
+        )
+        .await?;
+    if observed != [quarantined] {
+        return Err(format!("the node's observation was not recorded: {observed:?}").into());
+    }
+    pplx_space_sandbox_store::snapshot_inventory::upsert_published(
+        &db.pool,
+        &[quarantined],
+        serde_json::json!([{
+            "sandbox_id": quarantined.as_uuid(),
+            "snapshot_id": "f-synthetic",
+            "type": "full",
+            "state": "ready",
+        }]),
+    )
     .await?;
 
     let read = |sandbox_id: SandboxId| {
@@ -293,22 +334,44 @@ async fn the_debug_response_lists_env_names_without_values()
         .await
         .expect("app state from the test pool");
     let sandbox_id = SandboxId::new();
-    sqlx::query(pplx_space_common_core::sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             network_policy_generation, env
-         )
-         VALUES ($1, $2, $3, 'started', 'unplaced', 'k8s', 1, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(sqlx::types::Json(serde_json::json!({
-        "SYNTHETIC_TOKEN": "synthetic-value-1",
-        "EMPTY": "",
-    })))
-    .execute(&db.pool)
+    // A Kubernetes create with that env, finished `started`.
+    let env = std::collections::BTreeMap::from([
+        ("SYNTHETIC_TOKEN".to_owned(), "synthetic-value-1".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ]);
+    pplx_space_sandbox_store::insert_unplaced(
+        &db.pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        &db.pool, sandbox_id, "started", "on_node", None, true, None,
+    )
+    .await?
+    {
+        return Err("the create finishes started".into());
+    }
     let actor = User {
         id: UserId::new(),
         email: "debug-reader@example.test".to_string(),

@@ -60,7 +60,7 @@ fn node_local_suspend_registers_under_its_kubernetes_execution() {
 
     let mut space_runtime = row.clone();
     space_runtime.space_api_route_identity.substrate_kind =
-        Some(pplx_space_common_core::types::NodeManagedBy::Space);
+        Some(pplx_space_node_model::NodeManagedBy::Space);
     assert!(space_runtime.space_api_route_identity.pod_uid.is_some());
     assert_eq!(
         super::super::node_local_registration_generation(&space_runtime),
@@ -93,7 +93,7 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Paused);
         let mut fields = runtime_fields(generation(GENERATION), 7);
         fields.space_api_route_identity.substrate_kind =
-            Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes);
+            Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
         crate::db::update_runtime_fields(&conn, sandbox_id.parse().unwrap(), fields).unwrap();
         let service = service_with_runtime_probe(conn, true);
         let sandbox = service.lookup_sandbox(&sandbox_id).unwrap();
@@ -127,21 +127,13 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
                 .contains_key(super::super::AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA),
             "a refusal must disarm auto-lifecycle: {refused:?}"
         );
-        let payload: String = service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT payload FROM jobs WHERE kind = ?1 AND subject_id = ?2",
-                crate::db::fixture::params![
-                    crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
-                    sandbox_id
-                ],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let payload: crate::snapshot_upload::SnapshotUploadJobs =
-            serde_json::from_str(&payload).unwrap();
+        let payload =
+            crate::db::read::local_artifact_upload(&service.db.lock().unwrap(), local_artifact_id)
+                .unwrap()
+                .filter(|upload| upload.subject_id.as_deref() == Some(sandbox_id.as_str()))
+                .expect("the suspend persists the sandbox's upload of its capture")
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .unwrap();
         assert_eq!(payload.execution_generation, Some(generation(GENERATION)));
         // The running execution took this capture, with no record beside it.
         assert!(payload.execution_generation_names_capture);
@@ -215,7 +207,7 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                 insert_test_sandbox(&conn, &subject, SandboxState::Suspending);
                 let mut fields = runtime_fields(generation(GENERATION), 7);
                 fields.space_api_route_identity.substrate_kind =
-                    Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes);
+                    Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
                 crate::db::update_runtime_fields(&conn, id, fields).unwrap();
                 let artifact = LocalArtifactId::new();
                 let scratch = tempfile::tempdir().unwrap();
@@ -227,7 +219,11 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                     b"restorable-capture",
                 );
                 if case == "malformed_sidecar_handoff" {
-                    std::fs::write(path.join(crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME), b"malformed").unwrap();
+                    std::fs::write(
+                        path.join(crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME),
+                        b"malformed",
+                    )
+                    .unwrap();
                 }
                 crate::db::pin_suspended_artifact_for_cleanup(
                     &conn,
@@ -239,12 +235,35 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                 if restore_retirement {
                     // A published predecessor belongs to an older execution. Restore
                     // retirement persists MarkSuspended as stopping, not suspending.
-                    crate::db::complete_row_intent_cleanup(&conn, &subject, CleanupCompletion::MarkSuspended, Some((artifact, path.to_str().unwrap()))).unwrap();
-                    assert!(matches!(crate::db::update_state_from_states(&conn, &subject, crate::db::StateSet::of(&[SandboxState::Suspended]), SandboxState::Restoring).unwrap(), crate::db::StateWriteOutcome::Applied { .. }));
+                    crate::db::complete_row_intent_cleanup(
+                        &conn,
+                        &subject,
+                        CleanupCompletion::MarkSuspended,
+                        Some((artifact, path.to_str().unwrap())),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        crate::db::update_state_from_states(
+                            &conn,
+                            &subject,
+                            crate::db::StateSet::of(&[SandboxState::Suspended]),
+                            SandboxState::Restoring
+                        )
+                        .unwrap(),
+                        crate::db::StateWriteOutcome::Applied { .. }
+                    ));
                     let mut fields = runtime_fields(generation(GENERATION), 7);
-                    fields.space_api_route_identity.substrate_kind = Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes);
+                    fields.space_api_route_identity.substrate_kind =
+                        Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
                     crate::db::update_runtime_fields(&conn, id, fields).unwrap();
-                    crate::db::mark_cleanup_required(&conn, &subject, true, CleanupCompletion::MarkSuspended, "retire incomplete restore").unwrap();
+                    crate::db::mark_cleanup_required(
+                        &conn,
+                        &subject,
+                        true,
+                        CleanupCompletion::MarkSuspended,
+                        "retire incomplete restore",
+                    )
+                    .unwrap();
                 }
                 let mut payload = bound_upload_payload(artifact);
                 payload.meta.local_artifact_id = Some(artifact);
@@ -284,10 +303,14 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                 let service = service_with_runtime_probe(conn, true);
                 let row = service.lookup_sandbox(&subject).unwrap();
                 let work = crate::db::cleanup_jobs::CleanupWork {
-                    version: 1, sandbox_id: id, uuid8: row.uuid8.clone(),
+                    version: 1,
+                    sandbox_id: id,
+                    uuid8: row.uuid8.clone(),
                     execution_generation: row.space_api_route_identity.execution_generation,
-                    cleanup_id: None, completion: CleanupCompletion::MarkSuspended,
-                    keep_filesystem: true, immediate_kill: true,
+                    cleanup_id: None,
+                    completion: CleanupCompletion::MarkSuspended,
+                    keep_filesystem: true,
+                    immediate_kill: true,
                     guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                     published_artifact: None,
                 };
@@ -295,10 +318,16 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                     let db = service.db.lock().unwrap();
                     let job = crate::db::cleanup_jobs::persist(&db, work.clone()).unwrap();
                     if expired {
-                        db.execute("UPDATE jobs SET created_at = datetime('now', '-16 minutes') WHERE job_id = ?1", [job.to_string()]).unwrap();
+                        crate::db::test_fixtures::aged::job_created_16_minutes_ago(
+                            &db,
+                            &job.to_string(),
+                        );
                     }
                     // Rediscovery joins the same obligation and preserves its clock.
-                    assert_eq!(crate::db::cleanup_jobs::persist(&db, work.clone()).unwrap(), job);
+                    assert_eq!(
+                        crate::db::cleanup_jobs::persist(&db, work.clone()).unwrap(),
+                        job
+                    );
                     job
                 };
                 let pending_wake = service
@@ -310,19 +339,50 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                     pending_wake.transition,
                     crate::proto::WakeTransition::Wait as i32
                 );
-                let waiting = service.wake_with_start_config(
-                    subject.clone(), Some(Duration::from_millis(20)),
-                    Default::default(), true, None,
-                ).await.expect_err("blocking wake must honor its budget during handoff");
+                let waiting = service
+                    .wake_with_start_config(
+                        subject.clone(),
+                        Some(Duration::from_millis(20)),
+                        Default::default(),
+                        true,
+                        None,
+                    )
+                    .await
+                    .expect_err("blocking wake must honor its budget during handoff");
                 assert_eq!(waiting.code(), tonic::Code::DeadlineExceeded);
-                for step in 0..if terminal || expired || case == "malformed_sidecar_handoff" || restore_retirement || crosses_deadline { 1 } else { 2 } {
+                for step in 0..if terminal
+                    || expired
+                    || case == "malformed_sidecar_handoff"
+                    || restore_retirement
+                    || crosses_deadline
+                {
+                    1
+                } else {
+                    2
+                } {
                     let concurrent_handoff = case == "expired_concurrent_handoff";
-                    let handed_off = step == 1 || case == "malformed_sidecar_handoff" || case == "expired_handoff" || case == "expired_legacy_handoff" || concurrent_handoff;
-                    assert!(crate::db::cleanup_jobs::mark_running(&service.db.lock().unwrap(), &cleanup_job).unwrap());
+                    let handed_off = step == 1
+                        || case == "malformed_sidecar_handoff"
+                        || case == "expired_handoff"
+                        || case == "expired_legacy_handoff"
+                        || concurrent_handoff;
+                    assert!(
+                        crate::db::cleanup_jobs::mark_running(
+                            &service.db.lock().unwrap(),
+                            &cleanup_job
+                        )
+                        .unwrap()
+                    );
                     if concurrent_handoff {
-                        service.enqueue_node_local_suspend_backup(
-                            &row, artifact, path.to_str().unwrap(), Some(SuspendSnapshotFormat::Full),
-                        ).await.expect_err("the foreground attempt observes the outage");
+                        service
+                            .enqueue_node_local_suspend_backup(
+                                &row,
+                                artifact,
+                                path.to_str().unwrap(),
+                                Some(SuspendSnapshotFormat::Full),
+                            )
+                            .await
+                            .expect_err("the foreground attempt observes the outage");
                     }
                     if handed_off {
                         // Model the durable upload worker completing its handoff between
@@ -341,60 +401,105 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                         assert_eq!(payload.meta.local_artifact_id, Some(artifact));
                         payload.job_ids = vec![JobId::new()];
                         crate::snapshot_upload_jobs::persist_submitted_transfer_ids(
-                            &service.db, &upload.job_id, &payload,
-                        ).unwrap();
+                            &service.db,
+                            &upload.job_id,
+                            &payload,
+                        )
+                        .unwrap();
                     }
                     if concurrent_handoff {
                         // The worker persists success after the failed foreground read,
                         // before the expired attempt decides whether to quarantine.
-                        let settled = service.settle_failed_suspend_handoff(
-                            &row, artifact, Some(&cleanup_job), "expired foreground handoff",
-                        ).unwrap();
-                        assert!(settled.is_none(), "a concurrently persisted handoff must continue cleanup");
+                        let settled = service
+                            .settle_failed_suspend_handoff(
+                                &row,
+                                artifact,
+                                Some(&cleanup_job),
+                                "expired foreground handoff",
+                            )
+                            .unwrap();
+                        assert!(
+                            settled.is_none(),
+                            "a concurrently persisted handoff must continue cleanup"
+                        );
                     }
                     let fence = match service.try_cleanup_fence(&subject) {
-                        crate::service::cleanup_support::CleanupLockTryResult::Acquired(fence) => fence,
+                        crate::service::cleanup_support::CleanupLockTryResult::Acquired(fence) => {
+                            fence
+                        }
                         _ => panic!("test owns cleanup"),
                     };
                     let admission = crate::service::cleanup::CleanupAdmission::Persisted {
-                        sandbox_id: id, expected_execution_generation: row.space_api_route_identity.execution_generation,
-                        dispatch_job_id: Some(cleanup_job), auto_lifecycle_delete_receipt: None, fence,
+                        sandbox_id: id,
+                        expected_execution_generation: row
+                            .space_api_route_identity
+                            .execution_generation,
+                        dispatch_job_id: Some(cleanup_job),
+                        auto_lifecycle_delete_receipt: None,
+                        fence,
                     };
                     let dispatched = std::sync::atomic::AtomicBool::new(false);
                     let result = if crosses_deadline {
-                        let created = crate::db::read::cleanup_job_created_at(&service.db.lock().unwrap(), &cleanup_job).unwrap().unwrap().get();
-                        let sampled = std::sync::atomic::AtomicBool::new(false);
-                        service.ensure_suspend_backup_before_cleanup(&subject, None, Some(&cleanup_job), || {
-                            let age = if sampled.swap(true, std::sync::atomic::Ordering::SeqCst) { 900 } else { 899 };
-                            jiff::Timestamp::from_second(created + age).unwrap()
-                        }).await.map(|outcome| outcome.expect("failed handoff crossing its deadline must settle"))
-                    } else { service
-                        .run_cleanup_to_completion_with_node_dispatch_and_admission(
-                            SynchronousCleanupRequest {
-                                sandbox_id: &subject,
-                                uuid8: row.uuid8.as_str(),
-                                keep_filesystem: true,
-                                context: "suspend handoff retry",
-                                completion: CleanupCompletion::MarkSuspended,
-                                published_artifact: None,
-                                immediate_kill: true,
-                                guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
-                            },
-                            Some(admission),
-                            None,
-                            || async { Ok(()) },
-                            |_| async {
-                                dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-                                Ok(())
-                            },
+                        let created = crate::db::read::cleanup_job_created_at(
+                            &service.db.lock().unwrap(),
+                            &cleanup_job,
                         )
-                        .await };
+                        .unwrap()
+                        .unwrap()
+                        .get();
+                        let sampled = std::sync::atomic::AtomicBool::new(false);
+                        service
+                            .ensure_suspend_backup_before_cleanup(
+                                &subject,
+                                None,
+                                Some(&cleanup_job),
+                                || {
+                                    let age = if sampled
+                                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        900
+                                    } else {
+                                        899
+                                    };
+                                    jiff::Timestamp::from_second(created + age).unwrap()
+                                },
+                            )
+                            .await
+                            .map(|outcome| {
+                                outcome.expect("failed handoff crossing its deadline must settle")
+                            })
+                    } else {
+                        service
+                            .run_cleanup_to_completion_with_node_dispatch_and_admission(
+                                SynchronousCleanupRequest {
+                                    sandbox_id: &subject,
+                                    uuid8: row.uuid8.as_str(),
+                                    keep_filesystem: true,
+                                    context: "suspend handoff retry",
+                                    completion: CleanupCompletion::MarkSuspended,
+                                    published_artifact: None,
+                                    immediate_kill: true,
+                                    guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                                },
+                                Some(admission),
+                                None,
+                                || async { Ok(()) },
+                                |_| async {
+                                    dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    Ok(())
+                                },
+                            )
+                            .await
+                    };
                     assert_eq!(
                         dispatched.load(std::sync::atomic::Ordering::SeqCst),
                         handed_off || restore_retirement,
                         "{case}"
                     );
-                    service.record_cleanup_attempt(&cleanup_job, &result).await.unwrap();
+                    service
+                        .record_cleanup_attempt(&cleanup_job, &result)
+                        .await
+                        .unwrap();
                     if terminal || crosses_deadline || (expired && !handed_off) {
                         assert!(matches!(result.unwrap(), CleanupOutcome::Quarantined(_)));
                         let row = service.lookup_sandbox(&subject).unwrap();
@@ -470,16 +575,12 @@ async fn backup_rerequested_by_artifact_keeps_its_execution_generation() {
                     let db = service.db.lock().unwrap();
                     // The teardown failed and waits for its next drive, so the
                     // running-teardown fallback can't supply the generation.
-                    let teardown_job: JobId = db
-                            .query_row(
-                                "SELECT job_id FROM jobs WHERE kind = ?1 AND subject_id = ?2",
-                                crate::db::fixture::params![
-                                    crate::db::TEARDOWN_SUSPEND_JOB_KIND,
-                                    sandbox_id
-                                ],
-                                |row| row.get(0),
-                            )
-                            .unwrap();
+                    let teardown_job = crate::db::read::sandbox_view(&db, &sandbox_id)
+                        .teardown()
+                        .latest()
+                        .unwrap()
+                        .unwrap()
+                        .job_id;
                         pplx_space_common_jobs::db::fail_job_permanent(
                             db.raw(),
                             &teardown_job,
@@ -576,15 +677,7 @@ async fn eviction_reupload_of_a_refused_capture_keeps_its_execution_generation()
                 );
                 // Startup recovery marked the row suspended with the capture
                 // still pinned.
-                service
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sandboxes SET state = 'suspended' WHERE id = ?1",
-                        [&sandbox_id],
-                    )
-                    .unwrap();
+                mark_suspended_by_startup_recovery(&service.db.lock().unwrap(), &sandbox_id);
 
                 let job_id = service
                     .reupload_legacy_sandbox_for_eviction(&sandbox_id)
@@ -658,17 +751,18 @@ async fn a_restart_suspended_teardown_capture_never_registers_unfenced() {
                 let db = service.db.lock().unwrap();
                 // Startup recovery marked the row suspended with the capture
                 // still pinned, and its teardown still running.
-                db.execute(
-                    "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                    [&sandbox_id],
-                )
-                .unwrap();
+                mark_suspended_by_startup_recovery(&db, &sandbox_id);
                 // A retained upload that failed retriably gets a new attempt.
-                db.execute(
-                    "UPDATE jobs SET error_kind = 'retriable' WHERE dedup_key = ?1",
-                    [refused.staged.to_string()],
-                )
-                .unwrap();
+                if let Some(upload) =
+                    crate::db::read::local_artifact_upload(&db, refused.staged).unwrap()
+                {
+                    pplx_space_common_jobs::db::fail_job_retriable_exhausted(
+                        db.raw(),
+                        &upload.job_id,
+                        upload.error.as_deref().unwrap_or_default(),
+                    )
+                    .unwrap();
+                }
             }
             let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &sandbox_id)
                 .unwrap()
@@ -781,7 +875,7 @@ async fn legacy_capture_recovery_adopts_without_inventing_capture_order() {
             insert_test_sandbox(&conn, &sandbox_id, SandboxState::Paused);
             let mut fields = runtime_fields(generation(GENERATION), 7);
             fields.space_api_route_identity.substrate_kind =
-                Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes);
+                Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
             crate::db::update_runtime_fields(&conn, sandbox_id.parse().unwrap(), fields).unwrap();
             // A, captured and published by the previous execution's teardown.
             let cache_dir = tempfile::tempdir().unwrap();
@@ -809,18 +903,16 @@ async fn legacy_capture_recovery_adopts_without_inventing_capture_order() {
                 &conn,
                 &sandbox_id,
                 generation(GENERATION),
-                pplx_space_common_core::types::LocalArtifactId::new(),
+                pplx_space_snapshot_model::LocalArtifactId::new(),
             )
             .unwrap();
             // Only legacy plaintext recovery may adopt an unrelated capture.
             // New admissions bind an exact artifact; the classifier matrix
             // covers their refusal to choose the old canonical directory.
-            conn.execute(
-                "UPDATE sandboxes SET suspend_attempt_artifact_id = NULL,
-                     suspend_attempt_started_at = NULL WHERE id = ?1",
-                [&sandbox_id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::other_release::teardown_suspend_without_attempt_identity(
+                &conn,
+                &sandbox_id,
+            );
             let (service, _dispatched) = service_recording_cleanup(conn);
             service
                 .recover_prelaunch_startup_states_in(cache_dir.path(), &Default::default())
@@ -910,21 +1002,22 @@ async fn an_unreadable_capture_record_registers_nothing_but_an_upload_still_join
             stage_refused_capture(&refused, &snapshot_dir, false, joins_completed_upload);
             {
                 let db = service.db.lock().unwrap();
-                db.execute(
-                    "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                    [&sandbox_id],
-                )
-                .unwrap();
+                mark_suspended_by_startup_recovery(&db, &sandbox_id);
                 if joins_completed_upload {
-                    // An upload that completed, whose payload no longer
-                    // decodes.
-                    db.execute(
-                        "UPDATE jobs SET status = 'completed', error_kind = NULL, error = NULL,
-                                payload = 'not a payload'
-                          WHERE dedup_key = ?1",
-                        [refused.staged.to_string()],
-                    )
-                    .unwrap();
+                    // A later upload of the capture that completed, whose
+                    // payload this build can't decode, as a newer release's
+                    // can be after an image-only rollback: it can't vouch for
+                    // the generation, but the drive still joins it.
+                    let upload =
+                        insert_upload_job(&db, &sandbox_id, refused.staged, "not a payload");
+                    pplx_space_common_jobs::db::mark_job_running(db.raw(), &upload)
+                        .unwrap()
+                        .then_some(())
+                        .expect("the worker claims the upload");
+                    pplx_space_common_jobs::db::complete_job(db.raw(), &upload, 0)
+                        .unwrap()
+                        .then_some(())
+                        .expect("the worker completes the upload");
                 }
             }
             if !joins_completed_upload {
@@ -1007,18 +1100,14 @@ async fn rerequested_admitted_backup_keeps_its_execution_generation() {
                 refused.staged,
                 b"admitted-capture",
             );
-            service
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-                    crate::db::fixture::params![
-                        snapshot_dir.to_str().unwrap(),
-                        refused.staged.to_string()
-                    ],
-                )
-                .unwrap();
+            crate::db::stage_teardown_suspend_artifact(
+                &service.db.lock().unwrap(),
+                &sandbox_id,
+                generation(GENERATION),
+                refused.staged,
+                snapshot_dir.to_str().unwrap(),
+            )
+            .unwrap();
 
             let error = service
                 .enqueue_artifact_backup(internal_request(
@@ -1088,47 +1177,41 @@ async fn first_request_of_a_staged_capture_carries_the_teardown_generation() {
                 let conn = crate::db::test_conn();
                 let sandbox_id = SandboxId::new();
                 let sandbox_id_string = sandbox_id.to_string();
-                let staged = insert_stranded_teardown_suspend_sandbox(
-                    &conn,
-                    sandbox_id,
-                    generation(GENERATION),
-                );
                 let snapshot_root = tempfile::tempdir().unwrap();
                 let snapshot_dir = snapshot_root.path().join("suspend");
+                // The route names another generation, so only the teardown's
+                // own can be what the request carries.
+                let staged = insert_teardown_staged_under_route(
+                    &conn,
+                    sandbox_id,
+                    generation(GENERATION - 2),
+                    snapshot_dir.to_str().unwrap(),
+                );
                 crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
                     &snapshot_dir,
                     &sandbox_id_string,
                     staged,
                     b"staged-capture",
                 );
-                conn.execute(
-                    "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-                    crate::db::fixture::params![snapshot_dir.to_str().unwrap(), staged.to_string()],
-                )
-                .unwrap();
                 if recorded {
                     record_capture_generation(&snapshot_dir, staged);
                 }
-                // The route names another generation, so only the teardown's
-                // own can be what the request carries.
-                // A cleanup-owned row is stored as its lifecycle plus the
-                // cleanup over it.
-                let (lifecycle, cleanup_state) = match state {
-                    "cleanup_required" => ("stopping", Some("required")),
-                    other => (other, None),
-                };
-                conn.execute(
-                    "UPDATE sandboxes
-                        SET state = ?1, cleanup_state = ?4, space_api_route_execution_generation = ?2
-                      WHERE id = ?3",
-                    crate::db::fixture::params![
-                        lifecycle,
-                        GENERATION + 92,
-                        sandbox_id_string,
-                        cleanup_state
-                    ],
-                )
-                .unwrap();
+                match state {
+                    "suspending" => {}
+                    // Startup recovery hands a row no teardown owns to cleanup.
+                    "cleanup_required" => {
+                        crate::db::recover_interrupted_startup_states(&conn).unwrap();
+                    }
+                    "suspended" => mark_suspended_by_startup_recovery(&conn, &sandbox_id_string),
+                    other => panic!("no case moves the row to {other}"),
+                }
+                let status = crate::db::get_sandbox(&conn, &sandbox_id_string)
+                    .unwrap()
+                    .unwrap()
+                    .state;
+                if status.legacy_label() != state {
+                    panic!("the {state} case left the row {status:?}");
+                }
                 let (service, _dispatched) = service_recording_cleanup(conn);
 
                 let drive = answered_or_admitted(
@@ -1232,17 +1315,31 @@ fn stage_refused_capture(
         record_capture_generation(snapshot_dir, refused.staged);
     }
     let db = refused.service.db.lock().unwrap();
-    db.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![snapshot_dir.to_str().unwrap(), refused.staged.to_string()],
+    crate::db::stage_teardown_suspend_artifact(
+        &db,
+        &refused.sandbox_id.to_string(),
+        generation(GENERATION),
+        refused.staged,
+        snapshot_dir.to_str().unwrap(),
     )
     .unwrap();
     if !upload_retained {
-        db.execute(
-            "DELETE FROM jobs WHERE dedup_key = ?1",
-            [refused.staged.to_string()],
+        // The jobs retention pruner removes the refused upload once it is
+        // past its retention.
+        let upload = pplx_space_common_jobs::db::find_job_by_dedup_key(
+            db.raw(),
+            crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+            &refused.staged.to_string(),
         )
-        .unwrap();
+        .unwrap()
+        .expect("the refused upload is retained until pruned");
+        crate::db::test_fixtures::aged::job_completed_in_2000(&db, &upload.job_id.to_string());
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        assert_eq!(
+            pplx_space_common_jobs::db::prune_terminal_jobs(db.raw(), day, day).unwrap(),
+            1,
+            "only the refused upload is past its retention"
+        );
     }
 }
 
@@ -1256,4 +1353,74 @@ fn record_capture_generation(snapshot_dir: &std::path::Path, artifact: LocalArti
         crate::capture_record::RecordWriter::CapturingTeardown,
     )
     .unwrap();
+}
+
+/// The MarkSuspended completion startup cleanup recovery runs for a
+/// `suspending` row whose runtime is gone: `suspended`, pinning the staged
+/// capture, while its teardown job keeps running.
+pub(super) fn mark_suspended_by_startup_recovery(conn: &crate::db::Connection, sandbox_id: &str) {
+    crate::db::complete_row_intent_cleanup(
+        conn,
+        sandbox_id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        None,
+    )
+    .unwrap();
+    let status = crate::db::get_sandbox(conn, sandbox_id)
+        .unwrap()
+        .unwrap()
+        .state;
+    if status != crate::state::SandboxStatus::from(SandboxState::Suspended) {
+        panic!("the completion must mark {sandbox_id} suspended, found {status:?}");
+    }
+}
+
+/// [`insert_stranded_teardown_suspend_sandbox`]'s row, except that the
+/// teardown of [`GENERATION`] began on a paused row whose route still names
+/// `route_generation`, an earlier execution, and staged its capture at
+/// `local_path`.
+pub(super) fn insert_teardown_staged_under_route(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    route_generation: ExecutionGeneration,
+    local_path: &str,
+) -> LocalArtifactId {
+    let id = sandbox_id.to_string();
+    crate::service::tests::service_tests::insert_platform_owned_sandbox(
+        conn,
+        &id,
+        SandboxState::Paused,
+        None,
+    );
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            route_generation: Some(
+                pplx_space_sandbox_model::RouteGeneration::new(
+                    route_generation.get().unsigned_abs(),
+                )
+                .unwrap(),
+            ),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            execution_generation: Some(route_generation),
+            activation_attempt_id: Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-stranded").unwrap()),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    let staged = LocalArtifactId::new();
+    crate::db::begin_teardown_suspend(conn, &id, generation(GENERATION), staged).unwrap();
+    crate::db::stage_teardown_suspend_artifact(
+        conn,
+        &id,
+        generation(GENERATION),
+        staged,
+        local_path,
+    )
+    .unwrap();
+    staged
 }

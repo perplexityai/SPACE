@@ -25,8 +25,8 @@ pub(crate) fn profile_for_sandbox(
 }
 
 pub(super) fn memory_lifecycle_unsupported(message: &'static str) -> Status {
-    pplx_space_common_grpc::guest_capability_unsupported_status(
-        pplx_space_common_grpc::GuestCapability::PlatformOperations,
+    pplx_space_guest_capability::guest_capability_unsupported_status(
+        pplx_space_guest_capability::GuestCapability::PlatformOperations,
         message,
     )
 }
@@ -88,7 +88,7 @@ impl SandboxManagerService {
 pub(super) async fn wait_service(
     connector: &crate::node_manager_transport::NodeManagerConnector,
     id: &str,
-    execution: pplx_space_common_core::types::SandboxActivationAttemptId,
+    execution: pplx_space_sandbox_model::SandboxActivationAttemptId,
     port: std::num::NonZeroU16,
     budget: Duration,
 ) -> Result<(), Status> {

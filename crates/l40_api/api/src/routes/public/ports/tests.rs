@@ -2,6 +2,7 @@ use pplx_space_accounts::OrgId;
 
 use super::*;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_public_operation_test_fixtures::aged;
 use pplx_space_test_env::TestResult;
 
 #[test]
@@ -35,14 +36,18 @@ async fn record_port_response_replaces_expired_idempotency_record() -> TestResul
         return Ok(());
     };
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(org_id)
-    .bind(format!("Org {org_id}"))
-    .bind(format!("org-{}", org_id.as_uuid().simple()))
-    .execute(&db.pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        &db.pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: format!("Org {org_id}"),
+            slug: format!("org-{}", org_id.as_uuid().simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     let key = IdempotencyKey::parse("expired-open-port-key")?;
     let path_template = OperationPathTemplate::new(OPEN_PORT_PATH_TEMPLATE);
@@ -67,28 +72,23 @@ async fn record_port_response_replaces_expired_idempotency_record() -> TestResul
             updated_at: "2026-08-27T00:00:00Z".to_string(),
         },
     };
-    sqlx::query(sql!(
-        "INSERT INTO public_idempotency_records (
-             id,
-             org_id,
-             api_product,
-             method,
-             path_template,
-             idempotency_key,
-             request_fingerprint,
-             response_json,
-             expires_at
-         )
-         VALUES ($1, $2, 'native', 'POST', $3, $4, $5, $6, NOW() - INTERVAL '1 second')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(org_id)
-    .bind(path_template.as_str())
-    .bind(key.as_str())
-    .bind(fingerprint.as_str())
-    .bind(SqlJson(serde_json::to_value(&response)?))
-    .execute(&db.pool)
-    .await?;
+    // Recorded as the route records a port response, then past its
+    // retention, which only time passing ends.
+    let recorded_first =
+        pplx_space_public_operation_store::idempotency::insert_native_post_reply_if_absent(
+            &db.pool,
+            Uuid::now_v7(),
+            org_id,
+            path_template.as_str(),
+            key.as_str(),
+            fingerprint.as_str(),
+            serde_json::to_value(&response)?,
+        )
+        .await?;
+    if !recorded_first {
+        return Err("the first response was not recorded".into());
+    }
+    aged::idempotency_record_expired(&db.pool, org_id, key.as_str()).await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
 
     let recorded = record_idempotent_port_response(

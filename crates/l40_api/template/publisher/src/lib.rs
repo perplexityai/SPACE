@@ -37,9 +37,8 @@
 
 use std::str::FromStr;
 
-use pplx_space_common_core::types::{
-    DEFAULT_TEMPLATE_TAG, StorageUri, TemplateArtifact, TemplateName, TemplateReference,
-    TemplateReferenceParseError, TemplateSelector, template_object_key, template_object_prefix,
+use pplx_space_artifact_model::{
+    StorageUri, TemplateArtifact, template_object_key, template_object_prefix,
 };
 use pplx_space_content_digest::ContentHash;
 use pplx_space_execution_common::proto::ExecutionMetadata;
@@ -56,6 +55,10 @@ use pplx_space_object_store::{
     S3ObjectStore,
 };
 use pplx_space_template_manifest::TemplateManifest;
+use pplx_space_template_model::{
+    DEFAULT_TEMPLATE_TAG, TemplateName, TemplateReference, TemplateReferenceParseError,
+    TemplateSelector,
+};
 use tokio::sync::OnceCell;
 use tonic::Code;
 use tracing::{info, warn};
@@ -408,6 +411,7 @@ async fn resolved_latest_hash(
     template: &TemplateName,
 ) -> Result<Option<String>, RunTemplatePublishError> {
     let request = FindTemplateReleaseRequest {
+        environment: None,
         generic_only: false,
         caller_org_id: None,
         template_name: template.as_str().to_string(),
@@ -485,7 +489,7 @@ async fn ensure_artifacts(
                 source,
             })?;
 
-        let upstream_size = match (present, upstream) {
+        let upstream_meta = match (present, upstream) {
             // A complete copy already. Sizes are the check available without
             // reading either object; the manifest verification below is what
             // actually pins the contents.
@@ -511,7 +515,7 @@ async fn ensure_artifacts(
                     },
                 });
             }
-            (_, Some(there)) => there.size,
+            (_, Some(there)) => there,
         };
 
         info!(
@@ -526,7 +530,7 @@ async fn ensure_artifacts(
                 credentials,
                 source.target(&key),
                 destination.target(&key),
-                upstream_size,
+                &upstream_meta,
             )
             .await
             .map_err(|error| RunTemplatePublishError::ObjectStore {

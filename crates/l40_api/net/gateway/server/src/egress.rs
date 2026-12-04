@@ -199,7 +199,7 @@ pub(crate) fn authorize_host(
     }
 }
 
-pub(crate) fn allows_dns_query(policy: &NetworkPolicyV1, domain: &DomainName) -> bool {
+pub fn allows_dns_query(policy: &NetworkPolicyV1, domain: &DomainName) -> bool {
     if policy.denies_domain(domain) {
         false
     } else if policy.matches_domain_allow_rule(domain) {

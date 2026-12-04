@@ -9,8 +9,8 @@ use super::validation::*;
 use super::*;
 use crate::snapshot_request::SnapshotStorage;
 
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_host_layout::identities::gids;
+use pplx_space_sandbox_model::SandboxId;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -35,14 +35,14 @@ pub(super) struct EncryptedCaptureTestIo {
 enum CaptureDestination {
     Plain(crate::runtime_paths::CreateSnapshotPaths),
     Encrypted(
-        pplx_space_common_core::types::NodeSpacePath,
+        pplx_space_artifact_model::NodeSpacePath,
         capture_receipt::CaptureReceipt,
     ),
 }
 
 enum RestoreSource {
     Plain(crate::runtime_paths::LoadSnapshotPaths),
-    Encrypted(pplx_space_common_core::types::NodeSpacePath),
+    Encrypted(pplx_space_artifact_model::NodeSpacePath),
 }
 
 const BTRFS_SNAPSHOTS_DIR_NAME: &str = "snapshots";
@@ -628,7 +628,7 @@ impl NodeManagerService {
     async fn create_encrypted_snapshot(
         &self,
         typed_sandbox_id: SandboxId,
-        mount_dir: &pplx_space_common_core::types::NodeSpacePath,
+        mount_dir: &pplx_space_artifact_model::NodeSpacePath,
         receipt: &mut capture_receipt::CaptureReceipt,
     ) -> Result<Response<CaptureVmStateResponse>, Status> {
         let sandbox_id = typed_sandbox_id.to_string();
@@ -688,7 +688,7 @@ impl NodeManagerService {
     async fn write_encrypted_snapshot_files(
         &self,
         sandbox_id: &str,
-        mount_dir: &pplx_space_common_core::types::NodeSpacePath,
+        mount_dir: &pplx_space_artifact_model::NodeSpacePath,
         receipt: &mut capture_receipt::CaptureReceipt,
     ) -> Result<(), Status> {
         #[cfg(test)]
@@ -951,7 +951,9 @@ impl NodeManagerService {
         // from. Replace it with the sandbox's own while the VM is still
         // paused; a sandbox must not run under another VM's limits.
         if let Some(limiter) = rootfs_limiter
-            && let Err(error) = client.update_drive_rate_limiter("rootfs", limiter).await
+            && let Err(error) = client
+                .update_drive_rate_limiter("rootfs", &crate::fc_api::rate_limiter_json(limiter))
+                .await
         {
             let status = Status::internal(format!(
                 "apply rootfs rate limit after snapshot load failed: {error}"
@@ -1279,7 +1281,12 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
-            restore_instance_snapshot_in(&sandbox, &snapshot_name, gids::SPACE_CACHE_RW)?;
+            restore_instance_snapshot_in(
+                &sandbox,
+                &snapshot_name,
+                gids::SPACE_CACHE_RW,
+                super::artifact_fs::DiskForm::Rootfs,
+            )?;
             let snapshots =
                 super::artifact_fs::directory(&sandbox, BTRFS_SNAPSHOTS_DIR_NAME.as_ref())
                     .map_err(super::artifact_fs::error)?;
@@ -1366,7 +1373,14 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
-            restore_instance_snapshot_in(&sandbox, &snapshot_name, gids::SPACE_CACHE_RW)?;
+            // An upgrade's preserved copy of a staged encrypted checkpoint holds
+            // only its COW.
+            restore_instance_snapshot_in(
+                &sandbox,
+                &snapshot_name,
+                gids::SPACE_CACHE_RW,
+                super::artifact_fs::DiskForm::RootfsOrEncryptedCow,
+            )?;
             Ok(Response::new(RestoreInstanceSnapshotResponse {}))
         })
         .await
@@ -1408,12 +1422,13 @@ fn restore_instance_snapshot_in(
     sandbox: &std::fs::File,
     snapshot_name: &str,
     gid: u32,
+    accepted: super::artifact_fs::DiskForm,
 ) -> Result<(), Status> {
     let snapshots = super::artifact_fs::directory(sandbox, BTRFS_SNAPSHOTS_DIR_NAME.as_ref())
         .map_err(super::artifact_fs::error)?;
     let source = super::artifact_fs::directory(&snapshots, snapshot_name.as_ref())
         .map_err(super::artifact_fs::error)?;
-    super::artifact_fs::rollback(sandbox, &source, gid)
+    super::artifact_fs::rollback(sandbox, &source, gid, accepted)
 }
 
 /// Try `btrfs subvolume delete` first, fall back to
@@ -1607,7 +1622,7 @@ async fn prepare_balloon_for_snapshot(
             return;
         }
     };
-    let mode = balloon.mode();
+    let mode = crate::fc_api::balloon_mode(balloon);
     if balloon.stats_polling_interval_s > 0 {
         match tokio::time::timeout(BALLOON_PROBE_TIMEOUT, client.balloon_statistics()).await {
             Ok(Ok(stats)) => {

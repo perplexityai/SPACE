@@ -3,8 +3,7 @@
 # reviewed. A crate's target is crates/<layer>/ and its package name without
 # `pplx-space-`, split on `-`, with a leaf where another crate's path would
 # nest inside it; `rename` changes the package name only, never a binary's.
-# A legacy crate stays until it is dissolved; another stays only for a
-# reviewed reason.
+# A crate stays only for a reviewed reason.
 
 [crates]
 # l10_foundation (49)
@@ -182,13 +181,10 @@
 "pplx-space-archcheck" = { to = "crates/tools/archcheck" }
 "pplx-space-netgtw-bench" = { to = "crates/tools/net/gateway/bench", rename = "pplx-space-net-gateway-bench" }  # renamed
 "pplx-space-spaced-loopback-test" = { to = "crates/tools/spaced/loopback/test" }
-# stay (2)
-"pplx-space-common-core" = "stay"
 
 # Tracked files below crates/apps and crates/libs outside a crate, moving
 # with the layer most of their family's crates go to.
 [files]
-"crates/apps/space-cli/tests/login.rs" = "stay"
 "crates/libs/net/gateway/AGENTS.md" = "crates/l40_api/net/gateway/AGENTS.md"
 "crates/libs/net/gateway/CLAUDE.md" = "crates/l40_api/net/gateway/CLAUDE.md"
 "crates/libs/spaced/AGENTS.md" = "crates/l40_api/spaced/AGENTS.md"

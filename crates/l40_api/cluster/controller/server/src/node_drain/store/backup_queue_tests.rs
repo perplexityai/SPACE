@@ -19,18 +19,27 @@
 //!    because on legacy rows the marker is NULL and naming it is what sends a
 //!    backup down the sandbox-id-only route.
 
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use std::str::FromStr;
+
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_residency::CENSUS_INVENTORY_MAX_AGE;
+use pplx_space_sandbox_store::node_local_backup_pending;
+use pplx_space_sandbox_test_fixtures::aged;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
 use pplx_space_test_env::TestResult;
+use serde_json::Value;
 use uuid::Uuid;
 
+use super::tests::seed;
 use super::*;
-
-/// A page cap large enough that nothing in this module truncates. Truncation
-/// is `pinned_local_only_scale_tests`' subject; conflating the two would make
-/// a fixture change there able to fail an assertion here for an unrelated
-/// reason.
-const TEST_PAGE_CAP: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// How long ago the node last reported its backup inventory.
 #[derive(Clone, Copy)]
@@ -62,99 +71,108 @@ impl Gate {
 }
 
 /// Register a worker node and its census satellite row, stamping the
-/// backup-inventory gate as `gate` describes.
+/// backup-inventory gate as `gate` describes: the node's publication stamps
+/// it now (or never), and the gate's age is time passing since.
 async fn insert_node_with_gate(pool: &PgPool, gate: Gate) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.81'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    let node_id = seed::worker(pool, "10.0.0.81").await?;
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(60.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: true,
+            local_backup_inventory_reported_at: if gate.secs_ago().is_some() {
+                LocalBackupReportedAt::Stamp
+            } else {
+                LocalBackupReportedAt::Preserve
+            },
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, role,
-             scheduling_status, services, sandbox_inventory_pruned_at,
-             local_backup_inventory_reported_at, updated_at
-         )
-         VALUES (
-             $1, NOW(), NOW() + make_interval(secs => 60), TRUE,
-             'worker', 'ready', '[]'::jsonb, NOW(),
-             CASE WHEN $2::FLOAT8 IS NULL
-                  THEN NULL
-                  ELSE NOW() - make_interval(secs => $2)
-             END,
-             NOW()
-         )"
-    ))
-    .bind(node_id)
-    .bind(gate.secs_ago())
-    .execute(pool)
-    .await?;
+    // The publication writes nothing for a node it doesn't find.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.status_observed_at)
+        .ok_or("the publication must have written a snapshot")?;
+    if let Some(secs) = gate.secs_ago() {
+        sqlx::query(sql!(
+            "UPDATE node_status_snapshots
+                SET local_backup_inventory_reported_at =
+                        local_backup_inventory_reported_at - make_interval(secs => $2)
+              WHERE node_id = $1"
+        ))
+        .bind(node_id)
+        .bind(secs)
+        .execute(pool)
+        .await?;
+    }
     Ok(node_id)
 }
 
-/// A suspended sandbox pinned to `node` by `target_node_id`, with the legacy
-/// NULL `current_local_artifact_id` every legacy row
-/// carries. Returns its id.
+/// A suspended sandbox pinned to `node` by `target_node_id`, with the NULL
+/// `current_local_artifact_id` every legacy row carries and a suspend whose
+/// pod went missing before its artifact committed leaves. Placed and
+/// suspended 30 days ago. Returns its id.
 async fn insert_suspended_row(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
-    let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, placement_changed_at, lifecycle_changed_at,
-             network_policy_generation
-         )
-         VALUES (
-             $1, '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'suspended', 'unplaced', 'k8s',
-             $2, NOW() - INTERVAL '30 days', NOW() - INTERVAL '30 days', 1
-         )"
-    ))
-    .bind(id)
-    .bind(node)
-    .execute(pool)
-    .await?;
+    let id = seed::suspended_markerless(pool, node).await?;
+    aged::placed_and_changed_30_days_ago(pool, id).await?;
     Ok(id)
 }
 
 /// Make `sandbox` durable: a `state='ready'` full snapshot with a storage
 /// location, which is what `snapshot_durable_for_source_release` looks for.
 async fn make_durable(pool: &PgPool, sandbox: SandboxId, node: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "WITH inserted AS (
-             INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-             VALUES (space_uuid_v7(), $1, 'full', 'ready', $2, NOW())
-             RETURNING id
-         )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         SELECT id, 's3://test-bucket/' || id FROM inserted"
-    ))
-    .bind(sandbox)
-    .bind(node)
-    .execute(pool)
-    .await?;
+    let snapshot_id = SnapshotId::new();
+    let storage_uri =
+        ExactStorageUri::parse(&format!("s3://test-bucket/{snapshot_id}?region=us-east-1"))?;
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        storage_uri,
+    )
+    .with_source_node_id(Some(node));
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot_id} was already registered").into());
+    }
     Ok(())
 }
 
 /// Queue `sandbox` on `node` as holding an un-backed-up artifact of `kind`.
 /// Returns the artifact id, which the promotion assertions key on.
 async fn enqueue(pool: &PgPool, node: NodeId, sandbox: SandboxId, kind: &str) -> TestResult<Uuid> {
-    let artifact_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO node_local_backup_pending
-             (node_id, sandbox_id, artifact_id, artifact_kind)
-         VALUES ($1, $2, $3, $4)"
-    ))
-    .bind(node)
-    .bind(sandbox)
-    .bind(artifact_id)
-    .bind(kind)
-    .execute(pool)
+    let artifact_id = LocalArtifactId::new();
+    // The node's report of the one artifact; it skips a sandbox with no row.
+    let written = node_local_backup_pending::upsert_reported(
+        pool,
+        node,
+        &[sandbox],
+        &[artifact_id],
+        &[ArtifactKind::from_str(kind)?],
+    )
     .await?;
-    Ok(artifact_id)
+    if written != 1 {
+        return Err(format!("sandbox {sandbox} must be queued on node {node}").into());
+    }
+    Ok(artifact_id.as_uuid())
 }
 
 async fn analyze(pool: &PgPool) -> TestResult {
@@ -168,77 +186,20 @@ async fn analyze(pool: &PgPool) -> TestResult {
 }
 
 /// Run the history statement directly — the oracle every differential here is
-/// taken against.
+/// taken against. Its page is far larger than any fixture here, so nothing in
+/// this module truncates; truncation is the store's scale tests' subject.
 async fn history_answer(
     pool: &PgPool,
     node: NodeId,
     exclude_legacy: bool,
 ) -> TestResult<Vec<SandboxId>> {
-    let query = pinned_local_only_sandboxes_query(exclude_legacy, TEST_PAGE_CAP);
-    Ok(
-        sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(sql!(query.as_str())))
-            .bind(node)
-            .fetch_all(pool)
-            .await?,
-    )
+    Ok(sandbox_store::pinned_local_only::page(pool, node, exclude_legacy).await?)
 }
 
-/// Whether the gate fragment believes this node's inventory.
+/// Whether the gate believes this node's inventory. Which reports it believes
+/// is pinned by the node status store's own tests.
 async fn gate_is_fresh(pool: &PgPool, node: NodeId) -> TestResult<bool> {
-    let query = node_backup_inventory_gate_query();
-    Ok(
-        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql!(query.as_str())))
-            .bind(node)
-            .fetch_one(pool)
-            .await?,
-    )
-}
-
-/// The gate believes a recent report, and nothing else.
-///
-/// Runs first because every fallback assertion below is an assertion that the
-/// gate said no. If the gate said no for the wrong reason — or said no
-/// always — those tests would still pass while proving nothing, so the three
-/// cases are pinned separately here.
-#[tokio::test(flavor = "current_thread")]
-async fn the_gate_believes_a_recent_report_and_nothing_else() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-
-    for (gate, expected, name) in [
-        (Gate::Fresh, true, "a report inside the window"),
-        (Gate::Stale, false, "a report older than the window"),
-        (Gate::NeverReported, false, "a node that never reported"),
-    ] {
-        let node = insert_node_with_gate(pool, gate).await?;
-        assert_eq!(
-            gate_is_fresh(pool, node).await?,
-            expected,
-            "{name} must read as fresh={expected}"
-        );
-    }
-
-    // A node with no `node_status_snapshots` row at all — the state between
-    // registration and first census. Distinct from `NeverReported`, which has
-    // a row with a NULL column, and reachable in production, so it gets its
-    // own case rather than being assumed to behave like one.
-    let bare = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.82'::inet, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(bare)
-    .execute(pool)
-    .await?;
-    assert!(
-        !gate_is_fresh(pool, bare).await?,
-        "a node with no census row at all must not be believed — the EXISTS \
-         has nothing to match, and reading that as fresh would trust an empty \
-         queue for a node that has never spoken"
-    );
-    Ok(())
+    Ok(backup_inventory::fresh(pool, node).await?)
 }
 
 /// With the flag off, the queue is invisible — including where it would have
@@ -516,7 +477,7 @@ async fn the_queue_path_carries_an_artifact_identity_history_cannot() -> TestRes
 ///
 /// It holds because the queue and the release decision are different
 /// statements. The queue drives *work enumeration*; `draining → drained` is
-/// gated by `drain_blocking_sandboxes_query`, which counts from `sandboxes`
+/// gated by `drain_gate_blockers::count_on_node`, which counts from `sandboxes`
 /// through `drain_gate_blockers_for_node` and never consults the queue —
 /// `count_drain_blocking_sandboxes_on_node` does not even take the flag. A
 /// wrong-empty queue is therefore covered twice: the rows it omits are still
@@ -548,12 +509,9 @@ async fn a_wrongly_empty_queue_cannot_release_a_node_still_holding_an_artifact()
     // reports the believed-empty state — keying the premise on it would
     // quietly turn this into a test of the enumeration instead of a test of
     // the gate's independence.
-    let queued: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM node_local_backup_pending WHERE node_id = $1"
-    ))
-    .bind(node)
-    .fetch_one(pool)
-    .await?;
+    let queued = node_local_backup_pending::depth(pool, node, &[])
+        .await?
+        .depth;
     assert_eq!(
         queued, 0,
         "premise: the queue must hold nothing for this node, which is the \
@@ -566,11 +524,7 @@ async fn a_wrongly_empty_queue_cannot_release_a_node_still_holding_an_artifact()
     );
 
     // The property. The gate is a different statement and it is not fooled.
-    let gate = drain_blocking_sandboxes_query();
-    let blockers: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(gate.as_str())))
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
+    let blockers = sandbox_store::drain_gate_blockers::count_on_node(pool, node).await?;
     assert!(
         blockers >= 1,
         "the release gate must still hold this node: the queue said nothing \
@@ -585,10 +539,7 @@ async fn a_wrongly_empty_queue_cannot_release_a_node_still_holding_an_artifact()
     // gate that never returns zero at all.
     make_durable(pool, unbacked, node).await?;
     analyze(pool).await?;
-    let cleared: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(gate.as_str())))
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
+    let cleared = sandbox_store::drain_gate_blockers::count_on_node(pool, node).await?;
     assert_eq!(
         cleared, 0,
         "control: once the artifact is durable the same gate must release the \
@@ -633,11 +584,7 @@ async fn a_node_held_by_unrepresentable_bytes_still_converges() -> TestResult {
 
     // Premise: this row really does block the gate, or there is nothing to
     // converge and the assertion below would hold trivially.
-    let gate = drain_blocking_sandboxes_query();
-    let blockers: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(gate.as_str())))
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
+    let blockers = sandbox_store::drain_gate_blockers::count_on_node(pool, node).await?;
     assert!(
         blockers >= 1,
         "premise: an unpinned suspended row with no durable copy must block \
@@ -782,22 +729,25 @@ async fn a_blocker_no_promotion_can_act_on_leaves_the_queue_complete() -> TestRe
     };
     let pool = &db.pool;
     let node = insert_node_with_gate(pool, Gate::Fresh).await?;
-    let suspending = insert_suspended_row(pool, node).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(suspending)
-    .execute(pool)
-    .await?;
+    // A suspend in flight: claimed `suspending`, its pod still on the node.
+    let suspending = seed::started_on(pool, node).await?;
+    seed::first_execution(pool, suspending, Some(seed::SUSPEND_POD_UID), None).await?;
+    if !sandbox_store::suspend::claim(
+        pool,
+        suspending,
+        ExecutionGeneration::new(1)?,
+        &PodUid::parse(seed::SUSPEND_POD_UID)?,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    {
+        return Err("the suspend claim matched no row".into());
+    }
     analyze(pool).await?;
 
     // Premise: the gate does count this row, so a gate-keyed fallback would
     // have fired here and the assertion below is not true by construction.
-    let gate = drain_blocking_sandboxes_query();
-    let blockers: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(gate.as_str())))
-        .bind(node)
-        .fetch_one(pool)
-        .await?;
+    let blockers = sandbox_store::drain_gate_blockers::count_on_node(pool, node).await?;
     assert!(
         blockers >= 1,
         "premise: a pinned `suspending` row must block the gate"
@@ -844,16 +794,11 @@ async fn a_repinned_sandbox_is_not_enumerated_for_its_old_node() -> TestResult {
     let new_node = insert_node_with_gate(pool, Gate::Fresh).await?;
 
     // Queued on `old_node` — its disk really does hold the artifact — while a
-    // re-placement has already moved the pin to `new_node`.
-    let repinned = insert_suspended_row(pool, old_node).await?;
+    // re-placement has already moved the pin to `new_node`: the sandbox's
+    // last suspend was on `new_node`, and `old_node` still reports the
+    // artifact an earlier run left on its disk.
+    let repinned = insert_suspended_row(pool, new_node).await?;
     enqueue(pool, old_node, repinned, "full").await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $1 WHERE id = $2"
-    ))
-    .bind(new_node)
-    .bind(repinned)
-    .execute(pool)
-    .await?;
     // A genuinely-old-node row, so the assertion below is about the pin and
     // not about the queue read returning nothing at all.
     let still_here = insert_suspended_row(pool, old_node).await?;

@@ -30,6 +30,8 @@ test-hooks = [
 ]
 
 [dependencies]
+pplx-space-artifact-model = { workspace = true, features = ["serde"] }
+pplx-space-subject-model = { workspace = true, features = ["serde"] }
 rustix = { workspace = true, features = ["fs"] }
 nix = { workspace = true, features = ["dir", "fs", "user"] }
 arc-swap = { workspace = true }
@@ -66,16 +68,23 @@ pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
 pplx-space-auto-lifecycle-receipt = { workspace = true }
 pplx-space-byte-size = { workspace = true, features = ["serde"] }
-pplx-space-common-core = { workspace = true, features = ["serde"] }
+pplx-space-cluster-id = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-node-model = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
+pplx-space-snapshot-model = { workspace = true }
 pplx-space-template-runtime = { workspace = true }
+pplx-space-template-model = { workspace = true }
 pplx-space-btrfs = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-cgroup-v2 = { workspace = true }
 pplx-space-node-disk-admission = { workspace = true }
 pplx-space-template-cache-permissions = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
-pplx-space-file-io = { workspace = true }
-pplx-space-common-jobs = { workspace = true }
+pplx-space-rpc-status-protocol = { workspace = true }
+pplx-space-guest-capability = { workspace = true }
+pplx-space-reflink = { workspace = true }
 pplx-space-lru-reaper = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
@@ -124,16 +133,19 @@ pplx-space-spaced-host-client = { workspace = true }
 pplx-space-observability = { workspace = true, default-features = false }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-sbx-mgr-store = { workspace = true }
+pplx-space-sbx-mgr-node-mgr-transport = { workspace = true }
+pplx-space-sbx-mgr-vm-diagnostics = { workspace = true }
 pplx-space-template-manifest = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 
 [dev-dependencies]
+pplx-space-sql-locator = { workspace = true }
 rstest = { workspace = true }
 pplx-space-bearer-token = { workspace = true }
-pplx-space-common-core = { workspace = true, features = ["serde"] }
 pplx-space-sbx-mgr-store = { workspace = true, features = ["test-support"] }
 pplx-space-common-jobs = { workspace = true, features = ["test-support"] }
 pplx-space-net-gateway = { workspace = true, features = ["test-support"] }
+nix = { workspace = true, features = ["mount", "sched"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic", "metrics"] }
 pplx-space-credmgr = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "x509-parser"] }
@@ -154,5 +166,7 @@ pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
 pplx-space-policy-authority = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true, features = ["test-support"] }
+pplx-space-sbx-mgr-node-mgr-transport = { workspace = true, features = ["test-support"] }
+pplx-space-sbx-mgr-vm-diagnostics = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }

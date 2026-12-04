@@ -1,4 +1,11 @@
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::users::NewUser;
+use pplx_space_accounts_store::{NewOrganization, UserRole};
+use pplx_space_public_operation_store::operations::{
+    AdminOperationFilter, PublicOperationRow, fetch_admin, list_admin,
+};
+use pplx_space_public_operation_store::test_support::stored_payload;
+use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
@@ -51,22 +58,40 @@ fn admin_create_fingerprint_omits_node_pool_key_when_absent() {
 }
 
 #[test]
-fn admin_node_pool_requires_enabled_gate_and_kubernetes_substrate() {
+fn admin_node_pool_requires_enabled_gate_and_substrate_placement() {
     let node_pool = NodePoolName::parse("isolated-test-pool").unwrap();
+    let unsupported = |_: &NodePoolName| {
+        Err(SubstrateError::Unsupported {
+            message: "no node pools here".to_owned(),
+        })
+    };
 
-    let disabled = validate_admin_node_pool(Some(&node_pool), false, true).unwrap_err();
+    // The gate answers first: a substrate that would refuse is never asked.
+    let disabled = validate_admin_node_pool(Some(&node_pool), false, |_| {
+        panic!("the substrate must not be asked while placement is disabled")
+    })
+    .unwrap_err();
     assert_eq!(disabled.status, StatusCode::BAD_REQUEST);
     assert_eq!(disabled.message, "sandbox node-pool placement is disabled");
 
-    let unsupported = validate_admin_node_pool(Some(&node_pool), true, false).unwrap_err();
-    assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
+    let refused = validate_admin_node_pool(Some(&node_pool), true, unsupported).unwrap_err();
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        unsupported.message,
+        refused.message,
         "sandbox node-pool placement requires the Kubernetes substrate"
     );
 
-    validate_admin_node_pool(Some(&node_pool), true, true).unwrap();
-    validate_admin_node_pool(None, false, false).unwrap();
+    let failed = validate_admin_node_pool(Some(&node_pool), true, |_| {
+        Err(SubstrateError::Unavailable {
+            message: "down".to_owned(),
+        })
+    })
+    .unwrap_err();
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed.message, "Internal server error");
+
+    validate_admin_node_pool(Some(&node_pool), true, |_| Ok(())).unwrap();
+    validate_admin_node_pool(None, false, unsupported).unwrap();
 }
 
 #[test]
@@ -245,12 +270,11 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     // the "sandbox not found" the console used to surface.
     let managing_org = seed_org(&db.pool).await?;
     let managing_admin = seed_user(&db.pool, OrgId::from_uuid(managing_org)).await?;
-    let owned_by_operator_org: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1 AND org_id = $2)"
-    ))
-    .bind(sandbox_id)
-    .bind(managing_org)
-    .fetch_one(&db.pool)
+    let owned_by_operator_org = pplx_space_sandbox_store::row_reads::org_owns(
+        &db.pool,
+        SandboxId::from_uuid(sandbox_id),
+        OrgId::from_uuid(managing_org),
+    )
     .await?;
     assert!(!owned_by_operator_org);
 
@@ -264,7 +288,7 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     };
     let idempotency_key = IdempotencyKey::parse(Uuid::now_v7().to_string())?;
     let response = enqueue_admin_update_operation(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::from_uuid(owner_org),
         UserId::from_uuid(managing_admin),
         target,
@@ -275,16 +299,18 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     .map_err(|err| format!("enqueue failed: {}", err.message))?;
     assert_eq!(response.sandbox_id, public_sandbox_id);
 
-    let (op_org, op_actor, op_kind, op_target): (Uuid, Option<Uuid>, String, Option<String>) =
-        sqlx::query_as(sql!(
-            "SELECT org_id, actor_user_id, kind, target_id
-             FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(response.operation_id.as_uuid())
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(op_org, owner_org);
-    assert_eq!(op_actor, Some(managing_admin));
+    let operation = fetch_admin(&db.pool, response.operation_id)
+        .await?
+        .ok_or("no public_operations row")?
+        .operation;
+    let (op_org, op_actor, op_kind, op_target) = (
+        operation.org_id,
+        operation.actor_user_id,
+        operation.kind,
+        operation.target_id,
+    );
+    assert_eq!(op_org, OrgId::from_uuid(owner_org));
+    assert_eq!(op_actor, Some(UserId::from_uuid(managing_admin)));
     assert_eq!(op_kind, OperationKind::UpdateSandbox.as_str());
     assert_eq!(
         op_target.as_deref(),
@@ -293,53 +319,173 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
     Ok(())
 }
 
-async fn seed_org(pool: &sqlx::PgPool) -> Result<Uuid, sqlx::Error> {
+/// An organization without BYOK, the column's default.
+async fn seed_org(pool: &sqlx::PgPool) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> Result<Uuid, sqlx::Error> {
+async fn seed_user(pool: &sqlx::PgPool, org_id: OrgId) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        NewUser {
+            id: UserId::from_uuid(id),
+            email: format!("{id}@example.test"),
+            password_hash: "hash".to_owned(),
+            display_name: "Test User".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_sandbox(
+/// The managing organization's administrator with the lowest id.
+async fn managing_org_admin(pool: &sqlx::PgPool) -> TestResult<crate::models::User> {
+    let org_id = pplx_space_accounts_store::clusters::cluster_managing_org_id(pool).await?;
+    pplx_space_accounts_store::users::list_organization_users(pool, org_id)
+        .await?
+        .into_iter()
+        .filter(|user| user.role == UserRole::OrganizationAdmin)
+        .min_by_key(|user| user.id.as_uuid())
+        .ok_or_else(|| "the managing organization has no administrator".into())
+}
+
+/// The operations `list_admin` returns for `org_id`, `kind` and `target_id` (`None` matches any), with no limit.
+async fn admin_operations(
     pool: &sqlx::PgPool,
-    org_id: OrgId,
-    user_id: UserId,
-) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', 'started', 'placed', 1)"
-    ))
-    .bind(id)
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
+    org_id: Option<OrgId>,
+    kind: Option<OperationKind>,
+    target_id: Option<String>,
+) -> TestResult<Vec<PublicOperationRow>> {
+    Ok(list_admin(
+        pool,
+        AdminOperationFilter {
+            org_id,
+            state: None,
+            kind,
+            target_type: None,
+            target_ids: target_id.map(|target_id| vec![target_id]),
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|row| row.operation)
+    .collect())
+}
+
+/// A Kubernetes sandbox of `org_id`, created and started on a ready worker
+/// as a create does.
+async fn seed_sandbox(pool: &sqlx::PgPool, org_id: OrgId, user_id: UserId) -> TestResult<Uuid> {
+    let node = pplx_space_accounts::NodeId::new();
+    let mut conn = pool.acquire().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: node,
+            name: &format!("node-{node}"),
+            uid: &format!("uid-{node}"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.80"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
-    Ok(id)
+    drop(conn);
+    if !registered {
+        return Err(format!("{node} wasn't registered").into());
+    }
+    let id = SandboxId::new();
+    let env = std::collections::BTreeMap::new();
+    let metadata = std::collections::BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, id, node).await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        id,
+        "started",
+        "on_node",
+        Some(node),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("{id} didn't start").into());
+    }
+    Ok(id.as_uuid())
+}
+
+/// Register a ready disk snapshot of `sandbox`, a `checkpoint` artifact, as a
+/// node's backup registration does.
+async fn seed_checkpoint(pool: &sqlx::PgPool, org_id: OrgId, sandbox: Uuid) -> TestResult<Uuid> {
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, SnapshotState};
+
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    crate::test_support::insert_snapshot(
+        pool,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            SandboxId::from_uuid(sandbox),
+            SnapshotKind::Disk,
+            SnapshotState::Ready,
+            org_id,
+            "s3://admin-snapshots/checkpoint?region=us-east-1".parse()?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(pplx_space_snapshot_model::LocalArtifactId::new()),
+            ArtifactKind::Disk,
+            ArtifactOrigin::Snapshot,
+            Some("checkpoint".parse()?),
+        )?),
+    )
+    .await?;
+    Ok(snapshot_id.as_uuid())
 }
 
 /// The admin sandbox surface's `public_operations` arms carry the disposition
@@ -368,7 +514,7 @@ async fn seed_sandbox(
 async fn the_operation_store_arms_carry_the_disposition_by_scope()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let wrap = PublicOperationStoreError::Sql;
+    let wrap = |error: sqlx::Error| PublicOperationStoreError::Sql(error.into());
 
     let lock_wait = wrap(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await);
     for scope in [ContentionScope::ReadOnly, ContentionScope::Writing] {
@@ -463,7 +609,7 @@ async fn the_create_prechecks_answer_a_lost_lock_race_as_retryable()
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
 
     let lock_wait = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
-    let contended = create_precheck_failure(org_id, &lock_wait);
+    let contended = create_precheck_failure(org_id, &DbError::from(lock_wait));
     assert_eq!(contended.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(contended.retryable);
 
@@ -471,14 +617,14 @@ async fn the_create_prechecks_answer_a_lost_lock_race_as_retryable()
     // abort is still retryable.
     let deadlock = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "40P01").await;
     assert_eq!(
-        create_precheck_failure(org_id, &deadlock).status,
+        create_precheck_failure(org_id, &DbError::from(deadlock)).status,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
     // Outside the contention set: a real failure, and the caller's 500.
     let violation = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await;
     assert_eq!(
-        create_precheck_failure(org_id, &violation).status,
+        create_precheck_failure(org_id, &DbError::from(violation)).status,
         StatusCode::INTERNAL_SERVER_ERROR
     );
 
@@ -555,17 +701,7 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let direct = AppState::from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
@@ -576,7 +712,7 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
         let mut kubernetes = AppState::from_pool(db.pool.clone()).await?;
         kubernetes.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
             crate::controllers::substrate::Substrate::from_kubernetes(
-                crate::controllers::substrate::kubernetes::tests::substrate_with_store(
+                crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
                     db.pool.clone(),
                 ),
             ),
@@ -612,12 +748,35 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
         .await;
 
         assert_eq!(response.status(), expected_status, "{substrate} substrate");
-        let persisted_pins: Vec<Option<String>> = sqlx::query_scalar(sql!(
-            "SELECT payload_json->>'node_pool' FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(org_id)
-        .fetch_all(&db.pool)
-        .await?;
+        // Every operation in the org, read in one snapshot: no read verb
+        // returns a create's payload without claiming it.
+        let mut snapshot = Db::from(db.pool.clone()).begin_snapshot().await?;
+        let mut persisted_pins: Vec<Option<String>> = Vec::new();
+        for listed in list_admin(
+            &mut snapshot,
+            AdminOperationFilter {
+                org_id: Some(OrgId::from_uuid(org_id)),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: i64::MAX,
+            },
+        )
+        .await?
+        {
+            let operation_id = OperationId::from_uuid(listed.operation.operation_id);
+            let payload = stored_payload(&mut snapshot, operation_id)
+                .await?
+                .ok_or("the listed operation is gone")?;
+            persisted_pins.push(
+                payload
+                    .get("node_pool")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        snapshot.rollback().await?;
         if expected_status == StatusCode::ACCEPTED {
             assert_eq!(
                 persisted_pins,
@@ -696,17 +855,7 @@ async fn admin_create_through_handler(
     org_id: OrgId,
     owner: UserId,
 ) -> TestResult<(crate::models::User, SandboxOperationResponse)> {
-    let admin = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(pool)
-    .await?;
+    let admin = managing_org_admin(pool).await?;
     let mut headers = HeaderMap::new();
     headers.insert(IDEMPOTENCY_KEY_HEADER, Uuid::now_v7().to_string().parse()?);
     let response = create_sandbox(
@@ -927,7 +1076,7 @@ mod cross_org_routes {
     use crate::routes::admin::test_fixtures::{
         AdminRouterHarness, admin_router_harness, admin_router_harness_with,
     };
-    use crate::routes::public::hidden_operations::HiddenOperationsGate;
+    use crate::routes::hidden_operations::HiddenOperationsGate;
 
     async fn tenant_sandbox(harness: &AdminRouterHarness) -> TestResult<PublicSandboxId> {
         let id = seed_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
@@ -982,21 +1131,33 @@ mod cross_org_routes {
         assert_eq!(session["kind"], "terminal");
         assert_eq!(session["scopes"], json!(["terminal:connect"]));
         let token = session["attach"]["token"].as_str().expect("attach token");
-        let rows: Vec<(String, Uuid, Option<Uuid>, String, bool)> = sqlx::query_as(sql!(
-            "SELECT session_id, org_id, actor_user_id, kind,
-                    token_expires_at <= NOW() + INTERVAL '5 minutes'
-             FROM data_plane_sessions
-             WHERE token_hash = $1"
-        ))
-        .bind(crate::auth::hash_token(token))
-        .fetch_all(&harness.db.pool)
-        .await?;
+        let token_hash = crate::auth::hash_token(token);
+        // The route stamps the token's expiry from this process's clock when
+        // it mints the token, so the bound is read from the same clock, after
+        // the create returned.
+        let attach_window_end = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let rows: Vec<_> =
+            pplx_space_data_plane_session_store::test_support::stored_sessions(&harness.db.pool)
+                .await?
+                .into_iter()
+                .filter(|row| row.token_hash.as_deref() == Some(token_hash.as_str()))
+                .map(|row| {
+                    (
+                        row.session_id,
+                        row.org_id,
+                        row.actor_user_id,
+                        row.kind,
+                        row.token_expires_at
+                            .is_some_and(|expires_at| expires_at <= attach_window_end),
+                    )
+                })
+                .collect();
         assert_eq!(
             rows,
             vec![(
                 session["id"].as_str().expect("session id").to_owned(),
-                harness.tenant_org.as_uuid(),
-                Some(harness.operator.id.as_uuid()),
+                harness.tenant_org,
+                Some(harness.operator.id),
                 "terminal".to_owned(),
                 true,
             )],
@@ -1079,17 +1240,19 @@ mod cross_org_routes {
         let token_hash = |session_id: String| {
             let pool = harness.db.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(sql!(
-                    "SELECT token_hash FROM data_plane_sessions WHERE session_id = $1"
-                ))
-                .bind(session_id)
-                .fetch_one(&pool)
-                .await
+                let route = pplx_space_data_plane_session_store::direct::live_session_route(
+                    &pool,
+                    &session_id,
+                    None,
+                )
+                .await?
+                .ok_or("the session is gone")?;
+                TestResult::Ok(route.token_hash)
             }
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
 
-        let tenant_session = crate::routes::public::sessions::create_terminal_session_for_sandbox(
+        let tenant_session = crate::routes::mirror::create_terminal_session_for_sandbox(
             &harness.state,
             harness.tenant_org,
             harness.tenant_admin,
@@ -1150,23 +1313,25 @@ mod cross_org_routes {
         let token_hash = |session_id: String| {
             let pool = harness.db.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(sql!(
-                    "SELECT token_hash FROM data_plane_sessions WHERE session_id = $1"
-                ))
-                .bind(session_id)
-                .fetch_one(&pool)
-                .await
+                let route = pplx_space_data_plane_session_store::direct::live_session_route(
+                    &pool,
+                    &session_id,
+                    None,
+                )
+                .await?
+                .ok_or("the session is gone")?;
+                TestResult::Ok(route.token_hash)
             }
         };
         let admin_token_hash = token_hash(admin_session_id.clone()).await?;
 
-        let tenant_command = crate::routes::public::sessions::create_command_session(
+        let tenant_command = crate::routes::mirror::create_command_session(
             &harness.state.public_session_store(),
             harness.tenant_org,
             harness.tenant_admin,
             sandbox,
             serde_json::from_value(body.clone())?,
-            crate::routes::public::sessions::RouteIdempotency {
+            crate::routes::mirror::RouteIdempotency {
                 key: IdempotencyKey::parse(key.to_owned())?,
                 path_template: crate::public_operations::OperationPathTemplate::new(
                     pplx_space_public_api::routes::CREATE_COMMAND.path(),
@@ -1202,16 +1367,14 @@ mod cross_org_routes {
             return Ok(());
         };
         let sandbox = tenant_sandbox(&harness).await?;
-        let snapshot_id = Uuid::now_v7();
+        let snapshot_id =
+            seed_checkpoint(&harness.db.pool, harness.tenant_org, sandbox.as_uuid()).await?;
+        // A label an earlier release may have stored: no writer in this
+        // history sets one, and the listing still returns the column.
         sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, local_artifact_id,
-                 artifact_kind, artifact_origin, artifact_snapshot_name, label
-             ) VALUES ($1, $2, 'disk', 'ready', $3, 'disk', 'snapshot', 'checkpoint', 'before-upgrade')"
+            "UPDATE snapshots SET label = 'before-upgrade' WHERE id = $1"
         ))
         .bind(snapshot_id)
-        .bind(sandbox.as_uuid())
-        .bind(Uuid::now_v7())
         .execute(&harness.db.pool)
         .await?;
         let path = format!("/sandboxes/{sandbox}/snapshots");
@@ -1226,7 +1389,7 @@ mod cross_org_routes {
         assert_eq!(
             data[0]["id"],
             pplx_space_public_api::PublicSnapshotId::from(
-                pplx_space_common_core::types::SnapshotId::from_uuid(snapshot_id)
+                pplx_space_snapshot_model::SnapshotId::from_uuid(snapshot_id)
             )
             .to_string()
         );
@@ -1305,15 +1468,20 @@ mod cross_org_routes {
             .as_str()
             .expect("operation id")
             .to_owned();
-        let (org_id, actor, kind, payload): (Uuid, Option<Uuid>, String, serde_json::Value) =
-            sqlx::query_as(sql!(
-                "SELECT org_id, actor_user_id, kind, payload_json
-                 FROM public_operations
-                 WHERE operation_id = $1"
-            ))
-            .bind(OperationId::from_str(&operation_id)?.as_uuid())
-            .fetch_one(&harness.db.pool)
-            .await?;
+        let operation_id_value = OperationId::from_str(&operation_id)?;
+        let operation = fetch_admin(&harness.db.pool, operation_id_value)
+            .await?
+            .ok_or("the rollback operation is gone")?
+            .operation;
+        let (org_id, actor, kind) = (
+            operation.org_id.as_uuid(),
+            operation.actor_user_id.map(UserId::as_uuid),
+            operation.kind,
+        );
+        // Only the dispatcher's claim reads a payload back.
+        let payload = stored_payload(&harness.db.pool, operation_id_value)
+            .await?
+            .ok_or("the rollback operation is gone")?;
         assert_eq!(org_id, harness.tenant_org.as_uuid());
         assert_eq!(actor, Some(harness.operator.id.as_uuid()));
         assert_eq!(kind, OperationKind::RollbackSandbox.as_str());
@@ -1383,13 +1551,9 @@ mod cross_org_routes {
                 .contains("rollback is not enabled"),
             "{error}"
         );
-        let operations: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM public_operations WHERE target_id = $1"
-        ))
-        .bind(sandbox.to_string())
-        .fetch_one(&harness.db.pool)
-        .await?;
-        assert_eq!(operations, 0);
+        let operations =
+            admin_operations(&harness.db.pool, None, None, Some(sandbox.to_string())).await?;
+        assert_eq!(operations.len(), 0);
         let events = harness.audit_events(&path).await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert_names_sandbox(&events[0], &harness, sandbox);
@@ -1551,18 +1715,8 @@ mod cross_org_routes {
         let sandbox = tenant_sandbox(&harness).await?;
         // One snapshot of the sandbox, so every form's snapshot page must name
         // it: an empty page would match under any form.
-        let snapshot_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, local_artifact_id,
-                 artifact_kind, artifact_origin, artifact_snapshot_name, label
-             ) VALUES ($1, $2, 'disk', 'ready', $3, 'disk', 'snapshot', 'checkpoint', 'id-forms')"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox.as_uuid())
-        .bind(Uuid::now_v7())
-        .execute(&harness.db.pool)
-        .await?;
+        let snapshot_id =
+            seed_checkpoint(&harness.db.pool, harness.tenant_org, sandbox.as_uuid()).await?;
         let dashed = sandbox.as_uuid().to_string();
         let undashed = sandbox.as_uuid().simple().to_string();
         let forms = [
@@ -1597,20 +1751,23 @@ mod cross_org_routes {
                 answers[0],
                 Some(serde_json::Value::String(
                     pplx_space_public_api::PublicSnapshotId::from(
-                        pplx_space_common_core::types::SnapshotId::from_uuid(snapshot_id)
+                        pplx_space_snapshot_model::SnapshotId::from_uuid(snapshot_id)
                     )
                     .to_string()
                 )),
                 "every form's page names the seeded snapshot"
             ),
             MirrorRoute::ForceRollback => {
-                let targets: Vec<Option<String>> = sqlx::query_scalar(sql!(
-                    "SELECT target_id FROM public_operations WHERE org_id = $1 AND kind = $2"
-                ))
-                .bind(harness.tenant_org.as_uuid())
-                .bind(OperationKind::RollbackSandbox.as_str())
-                .fetch_all(&harness.db.pool)
-                .await?;
+                let targets: Vec<Option<String>> = admin_operations(
+                    &harness.db.pool,
+                    Some(harness.tenant_org),
+                    Some(OperationKind::RollbackSandbox),
+                    None,
+                )
+                .await?
+                .into_iter()
+                .map(|operation| operation.target_id)
+                .collect();
                 assert_eq!(targets, vec![Some(sandbox.to_string())]);
             }
             MirrorRoute::TerminalSessions | MirrorRoute::Commands => {}
@@ -1639,6 +1796,76 @@ mod cross_org_routes {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn admin_create_validates_sandbox_request_limits() -> TestResult {
+        use pplx_space_public_api::limits::MIN_SANDBOX_MEMORY_MIB;
+
+        let Some(harness) = admin_router_harness().await? else {
+            return Ok(());
+        };
+        let create = |resources: serde_json::Value| {
+            json!({
+                "org_id": harness.tenant_org,
+                "sandbox": {
+                    "name": null,
+                    "template": "seed",
+                    "runtime": "fc",
+                    "env": {},
+                    "metadata": {},
+                    "resources": resources,
+                },
+            })
+        };
+
+        let (status, error) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-below-min-memory")],
+                Some(create(json!({ "memory_mib": MIN_SANDBOX_MEMORY_MIB - 1 }))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(
+            error.to_string().contains("resources.memory_mib"),
+            "{error}"
+        );
+        let enqueued = admin_operations(
+            &harness.db.pool,
+            Some(harness.tenant_org),
+            Some(OperationKind::CreateSandbox),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            enqueued.len(),
+            0,
+            "rejected create must not enqueue an operation"
+        );
+
+        let (status, accepted) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-at-min-memory")],
+                Some(create(json!({ "memory_mib": MIN_SANDBOX_MEMORY_MIB }))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+
+        let (status, accepted) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-omitted-resources")],
+                Some(create(serde_json::Value::Null)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+
+        Ok(())
+    }
 }
 
 /// An admin create is admitted once, for the ID it records.
@@ -1650,7 +1877,7 @@ async fn admin_create_is_admitted_for_the_sandbox_it_records()
     };
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let created = create_sandbox_for_org(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         AdminCreateSandboxRequest {
             org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
             user_id: None,

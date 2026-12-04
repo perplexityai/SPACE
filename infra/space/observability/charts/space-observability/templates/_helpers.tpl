@@ -12,6 +12,12 @@
 {{- $port -}}
 {{- end -}}
 
+{{/* "true" when the gateway runs a metrics pipeline: to the bundled
+Prometheus (metrics.enabled) or to gateway.metricsExport.endpoint. */}}
+{{- define "space-observability.metricsPipeline" -}}
+{{- if or .Values.metrics.enabled .Values.gateway.metricsExport.endpoint }}true{{ end -}}
+{{- end -}}
+
 {{- define "space-observability.labels" -}}
 app.kubernetes.io/part-of: space-observability
 app.kubernetes.io/managed-by: {{ .Release.Service }}

@@ -445,3 +445,85 @@ fn historical_arm_firecracker_resolves_without_qualifying_unknown_bindings() {
         GuestProfile::resolve(&unknown, Default::default()).unwrap_err();
     }
 }
+
+#[test]
+fn rate_limiter_json_matches_firecracker_contract() {
+    let limiter = RateLimiter {
+        bandwidth: TokenBucket {
+            size: 104_857_600,
+            refill_time_ms: 1000,
+        },
+        operations: TokenBucket {
+            size: 5_000,
+            refill_time_ms: 5_000,
+        },
+    };
+    assert_eq!(
+        firecracker::rate_limiter_json(&limiter),
+        json!({
+            "bandwidth": { "size": 104_857_600, "refill_time": 1000 },
+            "ops": { "size": 5_000, "refill_time": 5_000 }
+        })
+    );
+}
+
+#[test]
+fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
+    use pplx_space_firecracker_api::FirecrackerBalloon;
+
+    let device = |amount_mib, deflate_on_oom, stats_polling_interval_s, hinting, reporting| {
+        FirecrackerBalloon {
+            amount_mib,
+            deflate_on_oom,
+            stats_polling_interval_s,
+            free_page_hinting: hinting,
+            free_page_reporting: reporting,
+        }
+    };
+    let cases = [
+        (
+            BalloonConfig::new(
+                BalloonDevice::Inflate {
+                    amount_mib: NonZeroU32::new(1024).unwrap(),
+                    deflate_on_oom: true,
+                },
+                0,
+            ),
+            json!({
+                "amount_mib": 1024,
+                "deflate_on_oom": true,
+                "stats_polling_interval_s": 0,
+                "free_page_hinting": false,
+                "free_page_reporting": false
+            }),
+            device(1024, true, 0, false, false),
+        ),
+        (
+            BalloonConfig::new(BalloonDevice::FreePageReporting, 5),
+            json!({
+                "amount_mib": 0,
+                "deflate_on_oom": false,
+                "stats_polling_interval_s": 5,
+                "free_page_hinting": false,
+                "free_page_reporting": true
+            }),
+            device(0, false, 5, false, true),
+        ),
+        (
+            BalloonConfig::new(BalloonDevice::FreePageHinting, 0),
+            json!({
+                "amount_mib": 0,
+                "deflate_on_oom": false,
+                "stats_polling_interval_s": 0,
+                "free_page_hinting": true,
+                "free_page_reporting": false
+            }),
+            device(0, false, 0, true, false),
+        ),
+    ];
+    for (config, expected, reported) in cases {
+        assert_eq!(firecracker::balloon_json(config), expected, "{config:?}");
+        // What Firecracker reports back for the device maps to the same mode.
+        assert_eq!(firecracker::balloon_mode(reported), config.mode());
+    }
+}

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::service::cleanup_support::{StateWriteRejected, require_state_write_from};
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible};
 
 fn completed_suspend_retry_response(
     sandbox: &crate::db::SandboxRow,
@@ -191,8 +192,10 @@ impl SandboxManagerService {
                  should still be suspended",
             ));
         }
-        let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-        let artifact_guard = artifact_lock.lock_for_capture().await;
+        let artifact_guard = self
+            .write_gate
+            .lock_for_capture(&sandbox.id, DrainCompatible::Suspend)
+            .await;
         // A blocking suspend commits the full artifact before replying. If the
         // caller loses the response or its control-plane marker write fails,
         // retrying must return that exact committed artifact instead of trying
@@ -247,8 +250,12 @@ impl SandboxManagerService {
             }
             result.map(|()| local_artifact_id)
         };
+        // Boxed so the test wrappers don't copy the work's state onto the
+        // stack.
         #[cfg(test)]
-        let work = super::pause_resume::inherit_guest_preparation(work);
+        let work = super::pause_resume::inherit_guest_preparation(
+            super::super::start_support::inherit_requested_vm_activations(Box::pin(work)),
+        );
         let publication =
             self.spawn_detached_state_writer("SuspendPublication", &task_sandbox_id, work)?;
         if !blocking {
@@ -276,7 +283,7 @@ impl SandboxManagerService {
         &self,
         context: &SuspendRequestContext,
         _wake_guard: &crate::auto_lifecycle::LifecycleMutexGuard,
-        _artifact_guard: &crate::auto_lifecycle::LifecycleMutexGuard,
+        _artifact_guard: &ArtifactWriteGuard,
     ) -> Result<(String, SuspendSnapshotPublicationContext), Status> {
         self.ensure_snapshot_restore_supported("suspend")?;
         self.settle_guest_update_for_lifecycle(&context.sandbox_id)
@@ -516,7 +523,7 @@ impl SandboxManagerService {
             let error = if sandbox.state.is_unowned(SandboxState::Failed) {
                 format!(
                     "cannot suspend: {}",
-                    pplx_space_common_core::node_drain_signals::SUSPEND_SANDBOX_FAILED_MARKER
+                    pplx_space_rpc_contracts::node_drain_signals::SUSPEND_SANDBOX_FAILED_MARKER
                 )
             } else {
                 format!(

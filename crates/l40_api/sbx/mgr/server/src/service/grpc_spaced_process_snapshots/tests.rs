@@ -3,7 +3,7 @@ use crate::db::test_fixtures::state_write_fixtures::{admit_stop, complete_stop};
 
 #[test]
 fn snapshot_inventory_does_not_return_partial_success_for_oversized_sidecars() {
-    use pplx_space_common_core::inventory::MAX_ENCODED_BYTES;
+    use pplx_space_rpc_contracts::inventory::MAX_ENCODED_BYTES;
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("f-large");
     std::fs::create_dir(&directory).unwrap();
@@ -30,7 +30,7 @@ fn snapshot_inventory_does_not_return_partial_success_for_oversized_sidecars() {
 #[tokio::test]
 async fn rollback_checkout_excludes_gc_and_rejects_existing_delete_owner() {
     use crate::service::tests::service_tests::service_for_teardown_test;
-    use pplx_space_common_core::types::{ArtifactKind, LocalArtifactId};
+    use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
     let service = service_for_teardown_test(crate::db::test_conn());
     let sandbox = uuid::Uuid::now_v7().to_string();
     let name = "f-checkout";
@@ -81,7 +81,7 @@ async fn rollback_checkout_excludes_gc_and_rejects_existing_delete_owner() {
 #[test]
 fn transferred_disk_snapshot_inventory_requires_publication_and_valid_binding() {
     use crate::local_artifacts::{ArtifactState, NamedArtifactPublication};
-    use pplx_space_common_core::types::{ArtifactKind, SnapshotName};
+    use pplx_space_snapshot_model::{ArtifactKind, SnapshotName};
     let root = tempfile::tempdir().unwrap();
     let mut btrfs = Vec::new();
     let mut publications = Vec::new();
@@ -166,7 +166,7 @@ fn transferred_disk_snapshot_inventory_requires_publication_and_valid_binding() 
 #[test]
 fn snapshot_inventory_requires_publication_and_capture_files_and_never_invents_provenance() {
     use crate::local_artifacts::{ArtifactState, NamedArtifactPublication};
-    use pplx_space_common_core::types::{ArtifactKind, SnapshotName};
+    use pplx_space_snapshot_model::{ArtifactKind, SnapshotName};
     let root = tempfile::tempdir().unwrap();
     let cases = [
         ("f-ready", Some(ArtifactState::Ready), true, true, "ready"),
@@ -482,9 +482,9 @@ fn full_rollback_restage_writes_only_over_a_stopped_row() {
 
 /// DeleteSnapshots maps each `delete_named_snapshot` outcome to its answer,
 /// by name and for `all=true`; that helper's tests own the row and byte
-/// ordering. An in-use row, including one a failed row commit left `deleting`,
-/// refuses the name. An unreadable row answers `Internal`, and a row naming
-/// another path `FailedPrecondition`. Delete-all omits each of them from
+/// ordering. A row a failed row commit left `deleting` refuses the name. A
+/// failed publication read answers `Internal`, and a row naming another path
+/// `FailedPrecondition`. Delete-all omits each of them from
 /// `deleted` and goes on. None reaches node-manager. A catalogued snapshot is
 /// renamed to GC staging, and node-manager deletes that path once the
 /// artifact lock is released; once the rename and the row delete are done the
@@ -494,11 +494,11 @@ fn full_rollback_restage_writes_only_over_a_stopped_row() {
 /// through for all.
 #[tokio::test]
 async fn delete_snapshots_answers_each_named_delete_outcome() {
-    use pplx_space_common_core::types::{ArtifactKind, LocalArtifactId, SnapshotName};
     use pplx_space_node_mgr_client::proto::{
         BtrfsSnapshotInfo, DeleteCacheArtifactRequest, DeleteCacheArtifactResponse,
         ListBtrfsSnapshotsRequest, ListBtrfsSnapshotsResponse,
     };
+    use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotName};
     use std::path::Path;
     use tonic::Code;
 
@@ -506,9 +506,9 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
     enum Setup {
         Deletable,
         StagingDeleteFails,
-        Pinned,
         AlreadyDeleting,
-        UnreadableRow,
+        /// The publication read fails, as on a database error.
+        PublicationReadFails,
         PathDiffers,
         UncataloguedDeleteFails,
     }
@@ -524,7 +524,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
     // whether the snapshot is listed as deleted; an error is its code and the
     // start of its message)
     type Answer<T> = Result<T, (Code, &'static str)>;
-    let cases: [(Setup, Deletes, Answer<()>, Answer<bool>); 7] = [
+    let cases: [(Setup, Deletes, Answer<()>, Answer<bool>); 6] = [
         (Setup::Deletable, Deletes::Staging, Ok(()), Ok(true)),
         (
             Setup::StagingDeleteFails,
@@ -533,19 +533,13 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
             Ok(true),
         ),
         (
-            Setup::Pinned,
-            Deletes::Nothing,
-            Err((Code::FailedPrecondition, "snapshot is in use")),
-            Ok(false),
-        ),
-        (
             Setup::AlreadyDeleting,
             Deletes::Nothing,
             Err((Code::FailedPrecondition, "snapshot is in use")),
             Ok(false),
         ),
         (
-            Setup::UnreadableRow,
+            Setup::PublicationReadFails,
             Deletes::Nothing,
             Err((Code::Internal, "inspect snapshot publication")),
             Ok(false),
@@ -574,7 +568,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
             // was held while node-manager deleted it.
             let deletions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let coordinator = Arc::new(std::sync::OnceLock::<
-                crate::auto_lifecycle::AutoLifecycleCoordinator,
+                crate::service::write_gate::NodeWriteGate,
             >::new());
             let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
                 .unary("ListBtrfsSnapshots", |_: ListBtrfsSnapshotsRequest| {
@@ -596,9 +590,8 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                         let lock_held = coordinator
                             .get()
                             .expect("the service is built before any delete")
-                            .artifact_lock(&sandbox)
-                            .try_lock_owned()
-                            .is_err();
+                            .try_lock_for_read(&sandbox, crate::service::write_gate::Reader::Test)
+                            .is_none();
                         deletions
                             .lock()
                             .unwrap()
@@ -624,7 +617,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 },
             );
             coordinator
-                .set(service.auto_lifecycle.clone())
+                .set(service.write_gate.clone())
                 .unwrap_or_else(|_| unreachable!());
             // `for_test_in` roots the sandbox cache here.
             let local_path = format!(
@@ -641,7 +634,6 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 setup,
                 Setup::Deletable
                     | Setup::StagingDeleteFails
-                    | Setup::Pinned
                     | Setup::AlreadyDeleting
                     | Setup::PathDiffers
             ) {
@@ -663,35 +655,36 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
             }
             let db = service.db.lock().unwrap();
             match setup {
-                Setup::Pinned => {
-                    db.execute(
-                        "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1",
-                        [artifact.to_string()],
-                    )
-                    .unwrap();
-                }
                 // As a failed row commit leaves it.
                 Setup::AlreadyDeleting => {
-                    db.execute("UPDATE local_artifacts SET state = 'deleting'", [])
-                        .unwrap();
-                }
-                // An id that is not a UUID does not decode.
-                Setup::UnreadableRow => {
-                    db.execute(
-                        "INSERT INTO local_artifacts (local_artifact_id, sandbox_id,
-                             artifact_kind, artifact_origin, snapshot_name, local_path,
-                             created_at)
-                         VALUES ('not-a-uuid', ?1, 'disk', 'snapshot', ?2, ?3, '0')",
-                        [sandbox.clone(), NAME.to_string(), local_path.clone()],
+                    let changed = crate::db::local_artifact_leases::mark_artifact_deleting(
+                        &db,
+                        &artifact.to_string(),
                     )
                     .unwrap();
+                    if changed != 1 {
+                        panic!("the catalogued snapshot was not ready to delete");
+                    }
                 }
                 Setup::Deletable
                 | Setup::StagingDeleteFails
+                | Setup::PublicationReadFails
                 | Setup::PathDiffers
                 | Setup::UncataloguedDeleteFails => {}
             }
             drop(db);
+            // Hide the publication table so its read fails.
+            let rename = |from: &str, to: &str| {
+                service
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                    .unwrap();
+            };
+            if setup == Setup::PublicationReadFails {
+                rename("local_artifacts", "local_artifacts_hidden");
+            }
 
             let result = service
                 .delete_snapshots(crate::service::activation_support::internal_request(
@@ -703,6 +696,9 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
                 ))
                 .await
                 .map(|response| response.into_inner().deleted == [NAME]);
+            if setup == Setup::PublicationReadFails {
+                rename("local_artifacts_hidden", "local_artifacts");
+            }
             let expected = if all {
                 delete_all
             } else {
@@ -739,7 +735,7 @@ async fn delete_snapshots_answers_each_named_delete_outcome() {
 /// GC staging, in the fixed-length `.gc-pending-<id>` shape and in the earlier
 /// `<name>.gc-pending-<id>` one that keeps the snapshot's own name.
 fn gc_staging_names() -> [String; 2] {
-    let id = pplx_space_common_core::types::LocalArtifactId::new();
+    let id = pplx_space_snapshot_model::LocalArtifactId::new();
     [
         format!(".gc-pending-{id}"),
         format!("d-user-keep.gc-pending-{id}"),
@@ -756,7 +752,7 @@ const MARKER_IN_ORDINARY_NAMES: [&str; 2] = ["d-x.gc-pending-note", "run.gc-pend
 #[test]
 fn snapshot_inventory_omits_gc_staging() {
     let root = tempfile::tempdir().unwrap();
-    let id = pplx_space_common_core::types::LocalArtifactId::new();
+    let id = pplx_space_snapshot_model::LocalArtifactId::new();
     // Only on disk: the scan for full snapshots finds it.
     std::fs::create_dir(
         root.path()
@@ -792,8 +788,8 @@ fn snapshot_inventory_omits_gc_staging() {
 }
 
 /// GC staging is logically deleted bytes that only the orphan sweep removes, so
-/// no snapshot RPC treats it as a snapshot. Deleting it by name, rolling back to
-/// it and exporting it are refused, and delete-all passes over it. None reaches
+/// no snapshot RPC treats it as a snapshot. Deleting it by name and rolling back
+/// to it are refused, and delete-all passes over it. None reaches
 /// node-manager's delete, and the staging stays for the sweep. A name that
 /// merely contains the marker is an ordinary snapshot, deleted by name and by
 /// delete-all.
@@ -885,22 +881,6 @@ async fn snapshot_rpcs_refuse_gc_staging() {
             name,
             "cannot rollback to an internal snapshot artifact",
         );
-        let exported = service
-            .export_snapshot(crate::service::activation_support::internal_request(
-                crate::proto::ExportSnapshotRequest {
-                    sandbox_id: sandbox.clone(),
-                    snapshot_name: name.clone(),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .map(drop);
-        refused(
-            exported,
-            "ExportSnapshot",
-            name,
-            "cannot export an internal snapshot artifact",
-        );
     }
     assert!(deletions.lock().unwrap().is_empty());
     let ordinary_path = |name: &str| {
@@ -941,4 +921,169 @@ async fn snapshot_rpcs_refuse_gc_staging() {
         .map(|name| ordinary_path(name))
         .collect();
     assert_eq!(*deletions.lock().unwrap(), by_name_then_all);
+}
+
+/// A root-owned sandbox in `state`, which a root caller may restart without
+/// a route identity.
+fn root_owned_sandbox(conn: &crate::db::Connection, state: SandboxState) -> String {
+    let sandbox = SandboxId::new().to_string();
+    crate::db::fixture::insert_test_sandbox(conn, &sandbox, state);
+    crate::db::update_user(conn, &sandbox, &pplx_space_accounts::ROOT_SANDBOX_OWNER).unwrap();
+    sandbox
+}
+
+/// On a sealed node, a rollback that would restart the sandbox is refused
+/// before anything is stopped or rewritten, under the seal's marker; one that
+/// doesn't restart goes ahead to its input checks, as on a node never sealed.
+#[tokio::test]
+async fn a_sealed_node_refuses_a_restarting_rollback_before_it_stops_anything() {
+    let conn = crate::db::test_conn();
+    let sandbox = root_owned_sandbox(&conn, SandboxState::Started);
+    let service = SandboxManagerService::for_test(conn);
+    let rollback = |auto_restart: bool, snapshot_name: &str| {
+        service.rollback(crate::service::activation_support::internal_request(
+            RollbackRequest {
+                sandbox_id: sandbox.clone(),
+                snapshot_name: snapshot_name.to_owned(),
+                auto_restart,
+                ..Default::default()
+            },
+        ))
+    };
+    let missing_inputs = |status: Status| {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+        assert!(status.message().contains("rootfs.ext4"), "{status}");
+    };
+    missing_inputs(rollback(true, "d-unsealed").await.unwrap_err());
+
+    service.activation_seal.seal(&service.db, 3).unwrap();
+    for snapshot_name in ["d-sealed", "f-sealed"] {
+        let refused = rollback(true, snapshot_name).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        assert!(
+            refused
+                .message()
+                .contains(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+            "{snapshot_name}: {refused}"
+        );
+        assert_eq!(
+            service.lookup_sandbox(&sandbox).unwrap().state,
+            SandboxStatus::from(SandboxState::Started)
+        );
+    }
+    missing_inputs(rollback(false, "d-sealed").await.unwrap_err());
+}
+
+/// A restart the seal refused after the rollback was applied, its row left
+/// stopped, says the rollback was applied and the sandbox needs starting,
+/// without the seal's marker, so a caller that retries on the marker doesn't
+/// roll back again; any other failure, a node not sealed or a row not
+/// stopped keeps the restart's own error.
+#[tokio::test]
+async fn a_late_seal_refusal_says_the_rollback_was_applied() {
+    let conn = crate::db::test_conn();
+    let stopped = root_owned_sandbox(&conn, SandboxState::Stopped);
+    let started = root_owned_sandbox(&conn, SandboxState::Started);
+    let service = SandboxManagerService::for_test(conn);
+    let refusal = || Status::failed_precondition("node activations are sealed (generation 3)");
+    let failure = |sandbox: &str, status: Status| {
+        service.rollback_restart_failure(sandbox, "d-snap", ActivationAdmissionKind::Cold, status)
+    };
+
+    let unsealed = failure(&stopped, refusal());
+    assert_eq!(unsealed.message(), refusal().message());
+
+    service.activation_seal.seal(&service.db, 3).unwrap();
+    let applied = failure(&stopped, refusal());
+    assert_eq!(applied.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        applied.message(),
+        format!(
+            "the rollback of sandbox {stopped} to d-snap was applied; the sandbox is stopped \
+             because the node was sealed during the rollback: start it"
+        )
+    );
+    assert!(
+        !applied
+            .message()
+            .contains(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+        "{applied:?}"
+    );
+    assert_eq!(
+        failure(&started, refusal()).message(),
+        refusal().message(),
+        "a row the restart moved on"
+    );
+    let other = failure(&stopped, Status::internal("launch failed"));
+    assert_eq!(
+        (other.code(), other.message()),
+        (tonic::Code::Internal, "launch failed")
+    );
+}
+
+/// On a node known sealed, a rollback that doesn't restart a stopped sandbox,
+/// which has no VM, is refused with the sealed refusal before it stops or
+/// rewrites anything: the row stays stopped with its pinned disk, and
+/// node-manager isn't asked. On a node never sealed, or one whose seal row
+/// couldn't be read, the same rollback goes ahead to its input checks, which
+/// the fixture's missing snapshot files fail before anything is rewritten.
+#[tokio::test]
+async fn a_sealed_node_refuses_a_rollback_without_restart_of_a_sandbox_without_a_vm() {
+    for (sealed, unknown) in [(false, false), (true, false), (false, true)] {
+        let conn = crate::db::test_conn();
+        let sandbox = root_owned_sandbox(&conn, SandboxState::Stopped);
+        if unknown {
+            conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
+                .unwrap();
+        }
+        let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default().serve();
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            crate::service::SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..crate::service::SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let pin = pplx_space_snapshot_model::LocalArtifactId::new();
+        let execution = service.lookup_sandbox(&sandbox).unwrap().node_execution_id;
+        service
+            .local_artifacts()
+            .publish_stopped(&sandbox, execution, pin, "/tmp/stopped-disk")
+            .unwrap();
+        if sealed {
+            service.activation_seal.seal(&service.db, 3).unwrap();
+        }
+        assert_eq!(service.activation_seal.read_error().is_some(), unknown);
+        let answer = service
+            .rollback(crate::service::activation_support::internal_request(
+                RollbackRequest {
+                    sandbox_id: sandbox.clone(),
+                    snapshot_name: "d-snap".to_owned(),
+                    auto_restart: false,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        let case = format!("sealed: {sealed}, unknown: {unknown}: {answer:?}");
+        assert_eq!(answer.code(), tonic::Code::FailedPrecondition, "{case}");
+        if sealed {
+            assert!(
+                answer
+                    .message()
+                    .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{case}"
+            );
+        } else {
+            assert!(answer.message().contains("rootfs.ext4"), "{case}");
+        }
+        let row = service.lookup_sandbox(&sandbox).unwrap();
+        assert_eq!(
+            row.state,
+            SandboxStatus::from(SandboxState::Stopped),
+            "{case}"
+        );
+        assert_eq!(row.current_local_artifact_id, Some(pin), "{case}");
+        assert_eq!(node_manager.calls(), Vec::<String>::new(), "{case}");
+    }
 }

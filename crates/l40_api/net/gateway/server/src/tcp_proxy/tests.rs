@@ -104,7 +104,7 @@ async fn failed_plaintext_connect() -> FailedPlaintextConnect {
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -194,7 +194,7 @@ async fn dns_attributed_pypi_proxy() -> (TcpProxy, Arc<NetworkPolicyV1>) {
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -421,7 +421,7 @@ async fn failed_policy_refresh_cancels_established_tcp_connections() {
     let failed_loader: crate::state::PolicyLoader = Arc::new(|| {
         Box::pin(async {
             Err(crate::state::HydrateNetworkStateError::GetNetworkPolicy {
-                sandbox_id: pplx_space_common_core::types::SandboxId::new(),
+                sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
                 source: tonic::Status::unavailable("forced policy refresh failure"),
             })
         })
@@ -528,7 +528,7 @@ async fn tcp_admission_returns_the_authorized_route_or_deny() {
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -683,7 +683,7 @@ async fn tcp_handoff_allows_current_and_rejects_replaced_policy() {
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -734,7 +734,7 @@ async fn record_emits_one_connection_metric_and_reports_every_failure_outcome() 
         stats: Arc::new(ProxyStats::new()),
         network_state: GatewayNetworkState::no_identity(),
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::new(vec![host.clone()]),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -922,7 +922,7 @@ async fn devbox_full_proxy_run_extracts_sni_from_real_client() {
         stats: Arc::new(ProxyStats::new()),
         network_state: state,
         tls_interception: Default::default(),
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: debug_state.clone(),
         shutdown_token: shutdown.clone(),

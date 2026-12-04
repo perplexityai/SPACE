@@ -7,6 +7,32 @@
 {{- if not (or .Values.datasources.prometheus.enabled .Values.datasources.loki.enabled .Values.datasources.tempo.enabled) }}
 {{- fail "Enable at least one datasource" }}
 {{- end }}
+{{- $customFolderNames := dict }}
+{{- range $index, $entry := .Values.dashboards.extraConfigMaps }}
+{{- if kindIs "string" $entry }}
+{{- if not $entry }}
+{{- fail (printf "dashboards.extraConfigMaps[%d] must be a non-empty ConfigMap name" $index) }}
+{{- end }}
+{{- else if kindIs "map" $entry }}
+{{- if or (not (kindIs "string" $entry.name)) (not $entry.name) }}
+{{- fail (printf "dashboards.extraConfigMaps[%d].name must be a non-empty string" $index) }}
+{{- end }}
+{{- if and (hasKey $entry "folder") (not (kindIs "string" $entry.folder)) }}
+{{- fail (printf "dashboards.extraConfigMaps[%d].folder must be a string" $index) }}
+{{- end }}
+{{- if and $entry.folder (ne $entry.folder "SPACE") }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $entry.name) }}
+{{- fail (printf "dashboards.extraConfigMaps[%d].name must be a valid ConfigMap name" $index) }}
+{{- end }}
+{{- if hasKey $customFolderNames $entry.name }}
+{{- fail (printf "dashboards.extraConfigMaps[%d].name %q is already listed with a custom folder" $index $entry.name) }}
+{{- end }}
+{{- $_ := set $customFolderNames $entry.name true }}
+{{- end }}
+{{- else }}
+{{- fail (printf "dashboards.extraConfigMaps[%d] must be a string or {name, folder} mapping" $index) }}
+{{- end }}
+{{- end }}
 {{- range $name := list "prometheus" "loki" "tempo" }}
 {{- $source := index $.Values.datasources $name }}
 {{- if and $source.enabled (not $source.url) }}

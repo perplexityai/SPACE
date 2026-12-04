@@ -32,7 +32,7 @@ pplx-space-spaced-guest-protocol = { workspace = true }
 pplx-space-accounts = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true }
 pplx-space-common-cli = { workspace = true }
-pplx-space-common-core = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-content-digest = { workspace = true }
 pplx-space-durations = { workspace = true }
@@ -42,5 +42,6 @@ pplx-space-net-common = { workspace = true }
 pplx-space-net-gateway-client = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }

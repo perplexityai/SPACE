@@ -62,6 +62,7 @@ fn unverified_external_copies_are_not_usable_bindings() {
             false,
             false,
         )],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),

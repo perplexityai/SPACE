@@ -19,8 +19,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
-pub(crate) use crate::inline_operations::InlineExecution;
 pub(crate) use crate::inline_operations::InlineExecutor;
 use crate::inline_operations::{InlineOperations, InlinePermit, InlineStart};
 use crate::public_operations::{InlineClaim, PublicOperationStore, PublicOperationStoreError};
@@ -50,14 +48,8 @@ impl InlineCreate {
     /// Inline execution through the state's controller, or `None` when the
     /// kill switch is off.
     pub(crate) fn from_env(state: &AppState) -> Option<Self> {
-        if !pplx_space_env_vars::env_flag_var(
-            NATIVE_CREATE_INLINE_ENV,
-            DEFAULT_NATIVE_CREATE_INLINE_ENABLED,
-        ) {
-            return None;
-        }
         Some(Self {
-            wait: inline_wait(std::env::var(NATIVE_CREATE_INLINE_WAIT_ENV).ok().as_deref()),
+            wait: wait_from_env()?,
             executor: Arc::new(CreateSandboxOperationExecutor::new(
                 state.pool.clone(),
                 state.sandbox_controller.clone(),
@@ -105,6 +97,16 @@ impl InlineCreate {
             }
         }
     }
+}
+
+/// How long a claimed create's request waits for its inline execution, or
+/// `None` when the kill switch is off.
+pub(crate) fn wait_from_env() -> Option<Duration> {
+    pplx_space_env_vars::env_flag_var(
+        NATIVE_CREATE_INLINE_ENV,
+        DEFAULT_NATIVE_CREATE_INLINE_ENABLED,
+    )
+    .then(|| inline_wait(std::env::var(NATIVE_CREATE_INLINE_WAIT_ENV).ok().as_deref()))
 }
 
 /// The configured wait, falling back to the default when unset or malformed

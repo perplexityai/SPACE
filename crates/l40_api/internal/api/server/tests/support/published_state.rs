@@ -1,14 +1,23 @@
 //! Fixtures shared by public publication behavior tests and private unit tests.
 
-use pplx_space_accounts::NodeId;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId, SnapshotId};
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_node_api_client::proto::PublishedSandboxState;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// The org every sandbox and snapshot these fixtures write belongs to.
+pub(super) const TEST_ORG_ID: Uuid = Uuid::from_u128(1);
 
 pub(super) async fn insert_active_sandbox(
     pool: &PgPool,
@@ -83,8 +92,8 @@ pub(super) async fn insert_k8s_execution(
     Ok(())
 }
 
-/// Typed reader for the `sandboxes` x `sandbox_k8s_executions` join keyed by
-/// `sandboxes.id`, covering the publish-outcome columns the
+/// Typed reader pairing a sandbox's row with its only Kubernetes execution,
+/// covering the publish-outcome columns the
 /// `publish_sandbox_states` behavior suite checks most often. Deliberately
 /// excludes `active_node_id` and `current_local_artifact_id`: both are set
 /// to run-varying UUIDs by most fixtures here, and most of these call sites
@@ -93,7 +102,7 @@ pub(super) async fn insert_k8s_execution(
 /// The two sites that do care about those columns use their own readers
 /// below with an explicit redaction (or a deterministic-`None` assertion)
 /// instead.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub(super) struct SandboxExecutionRow {
     pub(super) lifecycle: String,
     pub(super) active: bool,
@@ -104,21 +113,44 @@ pub(super) async fn sandbox_execution_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<SandboxExecutionRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.active, e.state
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = sandbox_row(pool, sandbox_id).await?;
+    let execution = sole_execution(pool, sandbox_id).await?;
+    Ok(SandboxExecutionRow {
+        lifecycle: record.lifecycle,
+        active: execution.active,
+        state: execution.state,
+    })
+}
+
+/// The sandbox's row as `sandbox_store::get` reads it; a missing row is a
+/// fixture error.
+pub(super) async fn sandbox_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<pplx_space_sandbox_store::SandboxRecord> {
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?)
+}
+
+/// The sandbox's only Kubernetes execution: these readers pair the row with
+/// it, so a sandbox with none, or with several, is a fixture error.
+pub(super) async fn sole_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<ExecutionRow> {
+    let mut executions = debug_reads::executions(pool, sandbox_id).await?;
+    match executions.len() {
+        1 => Ok(executions.remove(0)),
+        count => Err(format!("sandbox {sandbox_id} has {count} executions, expected one").into()),
+    }
 }
 
 /// Typed reader adding the current local artifact id to
-/// [`SandboxExecutionRow`], for the one behavior (a finalized suspend) that
-/// asserts an exact match against a run-varying artifact id.
-#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+/// [`SandboxExecutionRow`], for the behaviors that assert the current local
+/// artifact id exactly: a finalized suspend's run-varying id, or no marker at
+/// all.
+#[derive(Debug, serde::Serialize)]
 pub(super) struct SandboxExecutionArtifactRow {
     pub(super) lifecycle: String,
     pub(super) active: bool,
@@ -130,15 +162,14 @@ pub(super) async fn sandbox_execution_artifact_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<SandboxExecutionArtifactRow> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.active, e.state, s.current_local_artifact_id
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = sandbox_row(pool, sandbox_id).await?;
+    let execution = sole_execution(pool, sandbox_id).await?;
+    Ok(SandboxExecutionArtifactRow {
+        lifecycle: record.lifecycle,
+        active: execution.active,
+        state: execution.state,
+        current_local_artifact_id: record.current_local_artifact_id,
+    })
 }
 
 pub(super) async fn insert_ready_suspend_snapshot(
@@ -147,49 +178,49 @@ pub(super) async fn insert_ready_suspend_snapshot(
     node_id: NodeId,
 ) -> TestResult<SnapshotId> {
     let snapshot_id = SnapshotId::new();
-    let local_artifact_id = LocalArtifactId::new();
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES (
-             $1, $2, 'full', 'ready', $3,
-             '00000000-0000-0000-0000-000000000001',
-             $4, 'full', 'suspend'
-         )",
+    let artifact = SnapshotArtifact::new(
+        Some(LocalArtifactId::new()),
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+        None,
+    )?;
+    register_snapshot(
+        pool,
+        NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            OrgId::from_uuid(TEST_ORG_ID),
+            ExactStorageUri::parse("s3://space-test/suspend-snapshot?region=us-east-1")?,
+        )
+        .with_source_node_id(Some(node_id))
+        .with_artifact(artifact),
     )
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(local_artifact_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES (
-             $1,
-             's3://space-test/suspend-snapshot',
-             '00000000-0000-0000-0000-000000000001'
-         )",
-    )
-    .bind(snapshot_id)
-    .execute(pool)
     .await?;
     Ok(snapshot_id)
+}
+
+/// Register `snapshot` and its storage location in one transaction.
+pub(super) async fn register_snapshot(pool: &PgPool, snapshot: NewSnapshot) -> TestResult {
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    pplx_space_snapshot_store::insert(&mut tx, &snapshot).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(super) async fn snapshot_local_artifact_id(
     pool: &PgPool,
     snapshot_id: SnapshotId,
 ) -> TestResult<Uuid> {
-    Ok(
-        sqlx::query_scalar("SELECT local_artifact_id FROM snapshots WHERE id = $1")
-            .bind(snapshot_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    let snapshot = pplx_space_snapshot_store::get(pool, snapshot_id)
+        .await?
+        .ok_or_else(|| format!("snapshot {snapshot_id} has no row"))?;
+    let local_artifact_id = snapshot
+        .artifact()
+        .and_then(SnapshotArtifact::local_artifact_id)
+        .ok_or_else(|| format!("snapshot {snapshot_id} has no local artifact id"))?;
+    Ok(local_artifact_id.as_uuid())
 }
 
 pub(super) fn published_sandbox_state(

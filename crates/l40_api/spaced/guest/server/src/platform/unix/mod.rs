@@ -173,7 +173,7 @@ mod local_admission;
 mod memlock;
 mod meta;
 mod networking;
-mod port_forward;
+use pplx_space_spaced_guest_port_forward as port_forward;
 #[cfg(test)]
 mod transport;
 #[path = "../../maintenance.rs"]
@@ -245,6 +245,10 @@ pub struct SpacedGuestServiceConfig {
     pub local_socket_path: Option<PathBuf>,
     pub bridge_socket_path: Option<PathBuf>,
     pub guest_uptime_source: fn() -> Option<prost_types::Duration>,
+    /// What a diagnostic-draining bridge Ping reports as used memory, in bytes.
+    /// Configurable so a test can fix the value or its absence; the deployed
+    /// configuration reads `/proc/meminfo`.
+    pub guest_memory_used_source: fn() -> Option<u64>,
     pub default_operation_user: GuestUserName,
     /// Image WORKDIR; explicit process cwd takes precedence.
     pub default_working_dir: Option<PathBuf>,
@@ -265,12 +269,13 @@ impl Default for SpacedGuestServiceConfig {
         Self {
             host_connector_type: HostConnectorType::default(),
             local_socket_path: Some(
-                pplx_space_common_core::guest::linux::paths::default_guest_uds_path(
-                    pplx_space_common_core::guest::linux::paths::SPACED_GUEST_SOCKET_FILE,
+                pplx_space_guest_process::linux::paths::default_guest_uds_path(
+                    pplx_space_guest_process::linux::paths::SPACED_GUEST_SOCKET_FILE,
                 ),
             ),
             bridge_socket_path: Some(pplx_space_spaced_client::default_bridge_guest_uds_path()),
             guest_uptime_source: read_guest_uptime,
+            guest_memory_used_source: meta::guest_memory_used_bytes,
             default_operation_user: execution.default_operation_user,
             default_working_dir: execution.default_working_dir,
             filesystem_execution: execution.filesystem_execution,
@@ -305,6 +310,8 @@ struct SpacedGuestServiceInner {
     bridge_socket_path: Option<PathBuf>,
     http2_preface_timeout: Duration,
     guest_uptime_source: fn() -> Option<prost_types::Duration>,
+    guest_memory_used_source: fn() -> Option<u64>,
+    guest_memory_read_slots: Arc<Semaphore>,
     ready: watch::Sender<bool>,
     ready_events: watch::Sender<u64>,
     loopback_bridge: LoopbackBridgeManager,
@@ -395,6 +402,8 @@ impl SpacedGuestService {
                 bridge_socket_path: config.bridge_socket_path,
                 http2_preface_timeout: config.http2_preface_timeout,
                 guest_uptime_source: config.guest_uptime_source,
+                guest_memory_used_source: config.guest_memory_used_source,
+                guest_memory_read_slots: Arc::new(Semaphore::new(1)),
                 ready,
                 ready_events,
                 loopback_bridge,

@@ -5,15 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId};
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_test_env::TestResult;
 
 use super::*;
-use crate::controllers::substrate::kubernetes::tests::{
-    deleted_pod_kubernetes_client, insert_k8s_execution, insert_test_sandbox_row,
-    substrate_with_store_and_client,
+use crate::controllers::substrate::kubernetes::test_fixtures::{
+    deleted_pod_kubernetes_client, substrate_with_store_and_client,
 };
+use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
 
 const POD_NAME: &str = "space-sbx-suspend-race-g1";
 const POD_UID: &str = "suspend-race-uid";
@@ -33,27 +36,27 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
-    insert_test_sandbox_row(pool, sandbox_id, "suspending").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspending").await?;
     // The node already committed the suspend, so the substrate only retires
     // the pod and finalizes the row; it never reaches the node.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(LocalArtifactId::new())
-    .execute(pool)
+    let artifact_id = LocalArtifactId::new();
+    set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((artifact_id, ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
-    insert_k8s_execution(pool, sandbox_id, 1, POD_NAME, POD_UID, None, true).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET state = 'suspended' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    let pinned = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .and_then(|row| row.current_local_artifact_id);
+    if pinned != Some(artifact_id) {
+        return Err("the suspending row takes the artifact pin".into());
+    }
+    insert_running_k8s_execution(pool, sandbox_id, 1, POD_NAME, POD_UID, None, true).await?;
+    if compare_and_set_active_state(pool, sandbox_id, 1, "suspended", "running").await? != 1 {
+        return Err("the seeded execution is not running".into());
+    }
     sqlx::query(sql!(
         "CREATE FUNCTION wake_claims_after_suspend() RETURNS trigger AS $$
          BEGIN
@@ -89,7 +92,7 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
 
     controller
         .action(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             Some(&sandbox),
             SandboxApiMetricIdentity::native(SandboxAction::Suspend.as_str()),
@@ -99,11 +102,10 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
         )
         .await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?;
+    let lifecycle = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row exists")?
+        .lifecycle;
     assert_eq!(lifecycle, "restoring");
     Ok(())
 }

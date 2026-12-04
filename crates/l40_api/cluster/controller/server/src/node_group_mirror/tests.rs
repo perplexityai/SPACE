@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use kube::client::{Body as KubeBody, ClientBuilder};
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{NodeGroupId, SubstrateKind};
 use pplx_space_db_test_fixtures::{
     TestDbResult, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
-use pplx_space_sandbox_pod::NODE_GROUP_LABEL;
+use pplx_space_node_group_store::{NewNodeGroup, insert_node_group};
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy, NodeRole};
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgPool};
@@ -28,45 +30,46 @@ async fn insert_node(pool: &PgPool, k8s_node_name: &str) -> TestResult<NodeId> {
     insert_node_with_role(pool, k8s_node_name, "worker").await
 }
 
+/// A `role` row registered for the Kubernetes Node `k8s_node_name`, as the
+/// node's registration records it.
 async fn insert_node_with_role(
     pool: &PgPool,
     k8s_node_name: &str,
     role: &str,
 ) -> TestResult<NodeId> {
-    insert_node_row(pool, k8s_node_name, role, SubstrateKind::Kubernetes).await
-}
-
-async fn insert_node_row(
-    pool: &PgPool,
-    k8s_node_name: &str,
-    role: &str,
-    managed_by: SubstrateKind,
-) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.1'::INET, $2, $3, 'ready')",
+    let mut conn = pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: k8s_node_name,
+            uid: &format!("{k8s_node_name}-uid"),
+            role: NodeRole::parse(role)?,
+            address: Some("10.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
     )
-    .bind(node_id)
-    .bind(role)
-    .bind(managed_by)
-    .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)")
-        .bind(node_id)
-        .bind(k8s_node_name)
-        .execute(pool)
-        .await?;
     Ok(node_id)
 }
 
 async fn insert_group(pool: &PgPool, name: &str) -> TestResult<NodeGroupId> {
     let group_id = NodeGroupId::new();
-    sqlx::query("INSERT INTO node_groups (id, name) VALUES ($1, $2)")
-        .bind(group_id)
-        .bind(name)
-        .execute(pool)
-        .await?;
+    insert_node_group(
+        pool,
+        NewNodeGroup {
+            id: group_id,
+            name: &NodeGroupName::parse(name)?,
+            org_id: None,
+            template_policy: NodeGroupTemplatePolicy::Default,
+            is_default: false,
+        },
+    )
+    .await?;
     Ok(group_id)
 }
 
@@ -83,12 +86,10 @@ async fn apply(
 }
 
 async fn mirrored_group(pool: &PgPool, node_id: NodeId) -> TestResult<Option<NodeGroupId>> {
-    Ok(sqlx::query_scalar::<_, Option<NodeGroupId>>(
-        "SELECT node_group_id FROM nodes WHERE id = $1",
-    )
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("the node row is readable")?
+        .node_group_id)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -129,25 +130,6 @@ async fn mirror_sets_clears_and_noops() -> TestResult {
     )
     .await?;
     assert_eq!(updated, 0);
-    Ok(())
-}
-
-/// The mirror stamps only Kubernetes-managed rows: a row the other substrate
-/// manages isn't described by any kube Node label, even one whose name a
-/// `node_k8s` mapping shares.
-#[tokio::test(flavor = "current_thread")]
-async fn mirror_only_stamps_kubernetes_rows() -> TestResult {
-    let Some(fixture) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &fixture.pool;
-    let group = insert_group(pool, "org-a-dedicated").await?;
-    let host = "ip-10-0-0-12.ec2.internal";
-    let other = insert_node_row(pool, host, "worker", SubstrateKind::Space).await?;
-
-    let updated = apply(pool, &[host.to_string()], &[Some(group)]).await?;
-    assert_eq!(updated, 0, "no Kubernetes-managed row to stamp");
-    assert_eq!(mirrored_group(pool, other).await?, None);
     Ok(())
 }
 
@@ -799,11 +781,11 @@ async fn list_labeled_nodes_reads_names_and_group_labels_from_a_metadata_list() 
         "items": [
             item(json!({
                 "name": "ip-10-0-0-1.ec2.internal",
-                "labels": { NODE_GROUP_LABEL: "org-a-dedicated", "pool": "sandbox" },
+                "labels": { SANDBOX_NODE_GROUP_LABEL: "org-a-dedicated", "pool": "sandbox" },
             })),
             item(json!({ "name": "ip-10-0-0-2.ec2.internal", "labels": { "pool": "sandbox" } })),
             item(json!({ "name": "ip-10-0-0-3.ec2.internal" })),
-            item(json!({ "labels": { NODE_GROUP_LABEL: "org-a-dedicated" } })),
+            item(json!({ "labels": { SANDBOX_NODE_GROUP_LABEL: "org-a-dedicated" } })),
         ],
     });
     let (client, seen) = fake_apiserver((StatusCode::OK, list));

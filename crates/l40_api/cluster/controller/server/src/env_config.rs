@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use pplx_space_common_core::types::snapshot_sweeper_grace_seconds;
 use pplx_space_durations::PositiveDuration;
+use pplx_space_snapshot_model::snapshot_sweeper_grace_seconds;
 
 /// A borrowed configuration source shared by the reconciler parsers.
 pub(crate) struct EnvConfig<'a>(pub(crate) &'a dyn pplx_space_env_vars::Environment);
@@ -34,6 +34,13 @@ impl EnvConfig<'_> {
             Ok("0" | "false" | "False" | "FALSE") => false,
             _ => default,
         }
+    }
+
+    /// A switch in the shared `env_flag` vocabulary (`1`, `true`, `yes`, `on`
+    /// or `enabled`, and their negatives, in any case). Unset or any other
+    /// value keeps `default`.
+    pub(crate) fn flag(&self, var: &str, default: bool) -> bool {
+        pplx_space_env_vars::env_flag(self.0.var(var).ok().as_deref(), default)
     }
 
     /// A switch whose `true` is the non-destructive mode, such as a dry run.
@@ -194,11 +201,7 @@ where
         Ok(n) => Some(n.min(ceiling)),
         Err(err)
             if *err.kind() == std::num::IntErrorKind::PosOverflow
-                && raw
-                    .strip_prefix('+')
-                    .unwrap_or(raw)
-                    .bytes()
-                    .all(|b| b.is_ascii_digit()) =>
+                && raw.trim_prefix('+').bytes().all(|b| b.is_ascii_digit()) =>
         {
             Some(ceiling)
         }

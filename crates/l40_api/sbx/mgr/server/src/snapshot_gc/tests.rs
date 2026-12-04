@@ -1,6 +1,5 @@
 use super::*;
 use crate::db::Connection;
-use crate::db::fixture::params;
 use std::fs;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
@@ -11,8 +10,12 @@ fn open_test_db() -> Connection {
 }
 
 fn test_ownership() -> GcOwnership {
+    let coordinator = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     GcOwnership {
-        coordinator: crate::auto_lifecycle::AutoLifecycleCoordinator::default(),
+        write_gate: crate::service::write_gate::NodeWriteGate::unsealed_for_test(
+            coordinator.clone(),
+        ),
+        coordinator,
         drain: Arc::new(crate::service::drain::DrainState::default()),
         shutdown: CancellationToken::new(),
         node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
@@ -21,49 +24,68 @@ fn test_ownership() -> GcOwnership {
 
 const TEST_ART_ID: &str = "01939e3e-0000-7000-8000-000000000001";
 
-fn insert_artifact_row(
+/// The sandbox the test artifacts belong to. The reaper reads only an
+/// artifact's pins, never its owner's row.
+const SANDBOX: &str = "01939e3e-0000-7000-8000-0000000000b1";
+
+fn artifact_id(id: &str) -> LocalArtifactId {
+    id.parse().unwrap()
+}
+
+/// A `ready` artifact no sandbox pins, published as a named snapshot is,
+/// with its backup completed when `backed_up`.
+fn publish_unpinned_artifact(
     conn: &Connection,
     id: &str,
     sandbox_id: &str,
     local_path: &str,
-    created_at_secs: u64,
-    last_touched_at_secs: u64,
-    backup_completed_at_secs: Option<u64>,
+    backed_up: bool,
 ) {
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at, last_touched_at,
-             backup_completed_at
-         ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, ?4, ?5, ?6)",
-        params![
-            id,
-            sandbox_id,
-            local_path,
-            created_at_secs.to_string(),
-            last_touched_at_secs.to_string(),
-            backup_completed_at_secs.map(|s| s.to_string()),
-        ],
+    crate::db::publish_named_local_artifact(
+        conn,
+        sandbox_id,
+        artifact_id(id),
+        pplx_space_snapshot_model::ArtifactKind::Full,
+        &pplx_space_snapshot_model::SnapshotName::parse(format!("d-{id}")).unwrap(),
+        local_path,
     )
     .unwrap();
+    if backed_up {
+        crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
+    }
 }
 
-fn insert_sandbox_row(conn: &Connection, id: &str, current_local_artifact_id: Option<&str>) {
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, user, runtime, created_at, updated_at,
-             process_env_json, auto_lifecycle_json, auto_lifecycle_state_json,
-             current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin
-         ) VALUES (?1, ?2, 'suspended', 'seed', 'u', 'fc', '0', '0', '{}', '{}', '{}', ?3, ?4, ?5)",
-        params![
-            id,
-            "uuid8",
-            current_local_artifact_id,
-            current_local_artifact_id.map(|_| "full"),
-            current_local_artifact_id.map(|_| "suspend"),
-        ],
-    )
-    .unwrap();
+/// A backed-up artifact the paused sandbox `sandbox_id` pins as its current
+/// one, as a suspend that rolls back after publishing its capture leaves it.
+fn pin_on_paused_sandbox(conn: &Connection, sandbox_id: &str, id: &str, local_path: &str) {
+    crate::db::fixture::insert_test_sandbox(conn, sandbox_id, crate::state::SandboxState::Paused);
+    let paused = crate::db::read::sandbox(conn, sandbox_id).unwrap().unwrap();
+    let suspending = crate::db::begin_suspend(conn, sandbox_id, artifact_id(id)).unwrap();
+    let pinned = suspending
+        && crate::db::rollback_published_suspend_to_paused(
+            conn,
+            &paused,
+            artifact_id(id),
+            local_path,
+        )
+        .unwrap();
+    pinned
+        .then_some(())
+        .expect("the paused sandbox pins its rolled-back capture");
+    crate::db::mark_local_artifact_backup_completed(conn, id).unwrap();
+}
+
+/// A backed-up artifact no sandbox pins, created and last touched at the
+/// epoch, so any touch or grace window is measured from a known age.
+fn insert_backdated_artifact_row(conn: &Connection, id: &str, sandbox_id: &str, local_path: &str) {
+    publish_unpinned_artifact(conn, id, sandbox_id, local_path, true);
+    crate::db::test_fixtures::aged::local_artifact_published_at_epoch(conn, id);
+}
+
+/// The number of `local_artifacts` rows, decodable or not: the reaper's
+/// first discovery page examines every row of a table this small.
+fn artifact_row_count(conn: &Connection) -> usize {
+    ArtifactScan::default().next_page(conn).unwrap().examined
 }
 
 fn make_artifact_dir(root: &TempDir, name: &str, bytes: usize) -> String {
@@ -115,31 +137,27 @@ fn full_disk() -> crate::disk_usage::DiskUsage {
     }
 }
 
-/// Paused, like the sibling reaper tests. A reaped candidate's staging
-/// directory is handed to node-manager, which here is an absent socket dialed
-/// once. Nothing here reads elapsed time — eligibility is decided from the
-/// `now_secs` this test passes in — so the clock only has to not be real.
+/// One corrupt row can't wedge the discovery page: a `last_touched_at` that
+/// isn't a timestamp, which no release writes, is retained while its valid
+/// sibling is still reaped. Paused, like the sibling reaper tests. A reaped
+/// candidate's staging directory is handed to node-manager, which here is an
+/// absent socket dialed once. Nothing here reads elapsed time — eligibility is
+/// decided from the `now_secs` this test passes in — so the clock only has to
+/// not be real.
 #[tokio::test(start_paused = true)]
 async fn malformed_artifact_times_are_retained_without_blocking_valid_siblings() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let malformed = make_artifact_dir(&tmp, "malformed", 4096);
     let valid = make_artifact_dir(&tmp, "valid", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &malformed, 0, 0, Some(0));
-    insert_artifact_row(
+    insert_backdated_artifact_row(&conn, TEST_ART_ID, "sbx1", &malformed);
+    insert_backdated_artifact_row(
         &conn,
         "01939e3e-0000-7000-8000-000000000002",
         "sbx1",
         &valid,
-        0,
-        0,
-        Some(0),
     );
-    conn.execute(
-        "UPDATE local_artifacts SET last_touched_at = 'invalid' WHERE local_artifact_id = ?1",
-        [TEST_ART_ID],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::artifact_touched_at_not_a_timestamp(&conn, TEST_ART_ID);
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
     // A timestamp corrupted between planning and execution must also fail closed.
@@ -207,8 +225,8 @@ async fn reaps_idle_uploaded_unpinned_artifact() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
     let deletions = Arc::new(Mutex::new(Vec::new()));
     let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("DeleteCacheArtifact", {
@@ -248,10 +266,7 @@ async fn reaps_idle_uploaded_unpinned_artifact() {
     assert_eq!(*deletions.lock().unwrap(), vec![staging]);
     assert_eq!(node_manager.calls(), vec!["DeleteCacheArtifact".to_owned()]);
     let conn = db.lock().expect("mutex poisoned");
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM local_artifacts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(artifact_row_count(&conn), 0);
 }
 
 /// Below the engage fraction the tick is a no-op even with a
@@ -263,8 +278,8 @@ async fn does_not_reap_below_engage_fraction() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -301,8 +316,8 @@ async fn does_not_reap_when_backup_not_completed() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, "art1", "sbx1", &path, 0, 0, None);
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, false);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -328,8 +343,7 @@ async fn does_not_reap_committed_or_suspend_predecessor_pin() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", Some(TEST_ART_ID));
+    pin_on_paused_sandbox(&conn, SANDBOX, TEST_ART_ID, &path);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -347,18 +361,11 @@ async fn does_not_reap_committed_or_suspend_predecessor_pin() {
     assert_eq!(report.deleted, 0);
     assert!(std::path::Path::new(&path).exists());
 
-    db.lock()
+    // A re-suspend moves the pin to its predecessor until it publishes.
+    crate::db::begin_suspend(&db.lock().unwrap(), SANDBOX, LocalArtifactId::new())
         .unwrap()
-        .execute(
-            "UPDATE sandboxes
-                SET suspend_predecessor_artifact_id = current_local_artifact_id,
-                    current_local_artifact_id = NULL,
-                    current_local_artifact_kind = NULL,
-                    current_local_artifact_origin = NULL
-              WHERE id = 'sbx1'",
-            [],
-        )
-        .unwrap();
+        .then_some(())
+        .expect("the paused sandbox begins suspending");
     let page = ArtifactScan::default()
         .next_page(&db.lock().unwrap())
         .unwrap();
@@ -388,8 +395,8 @@ async fn does_not_reap_when_not_idle() {
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
     let now = now_secs();
-    insert_artifact_row(&conn, "art1", "sbx1", &path, now, now, Some(now));
-    insert_sandbox_row(&conn, "sbx1", None);
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -421,8 +428,7 @@ async fn run_loop_startup_does_not_reset_live_restore_lease() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art-live-restore", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", Some(TEST_ART_ID));
+    pin_on_paused_sandbox(&conn, SANDBOX, TEST_ART_ID, &path);
 
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
@@ -531,30 +537,37 @@ fn gc_pending_reaping_requires_absent_registry_and_pin() {
         &artifacts,
         &root.path().join("snapshot.gc-pending-invalid")
     ));
-    {
-        let conn = db.lock().unwrap();
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx-kept", "/missing", 0, 0, None);
-        insert_sandbox_row(&conn, "sbx-kept", Some(TEST_ART_ID));
-    }
+    publish_unpinned_artifact(&db.lock().unwrap(), TEST_ART_ID, SANDBOX, "/missing", false);
     for state in ["ready", "restoring", "deleting"] {
-        db.lock()
-            .unwrap()
-            .execute("UPDATE local_artifacts SET state = ?1", [state])
-            .unwrap();
+        let lease: Option<Box<dyn std::any::Any>> = match state {
+            "restoring" => Some(Box::new(
+                artifacts
+                    .check_out_for_restore(artifact_id(TEST_ART_ID))
+                    .unwrap(),
+            )),
+            "deleting" => Some(Box::new(
+                artifacts
+                    .check_out_for_delete(artifact_id(TEST_ART_ID))
+                    .unwrap(),
+            )),
+            _ => None,
+        };
         assert!(!gc_pending_is_unowned(&artifacts, &path), "{state}");
+        drop(lease);
     }
-    db.lock()
+    artifacts
+        .check_out_for_delete(artifact_id(TEST_ART_ID))
         .unwrap()
-        .execute("DELETE FROM local_artifacts", [])
+        .commit()
         .unwrap();
+    // A pin whose row is gone retains the staging.
+    pin_on_paused_sandbox(&db.lock().unwrap(), SANDBOX, TEST_ART_ID, "/missing");
+    crate::db::test_fixtures::corrupt::artifact_row_gone(&db.lock().unwrap(), TEST_ART_ID);
     assert!(
         !gc_pending_is_unowned(&artifacts, &path),
         "dangling pin retains evidence"
     );
-    db.lock()
-        .unwrap()
-        .execute("DELETE FROM sandboxes", [])
-        .unwrap();
+    crate::db::delete_sandbox(&db.lock().unwrap(), SANDBOX).unwrap();
     assert!(
         gc_pending_is_unowned(&artifacts, &path),
         "completed cleanup releases evidence"
@@ -645,8 +658,8 @@ async fn completed_restore_after_planning_still_honors_grace_when_idle_is_zero()
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "art1", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-    insert_sandbox_row(&conn, "sbx1", None);
+    insert_backdated_artifact_row(&conn, TEST_ART_ID, SANDBOX, &path);
+    crate::db::fixture::insert_test_sandbox(&conn, SANDBOX, crate::state::SandboxState::Suspended);
     let now = now_secs();
     let observed = ArtifactScan::default().next_page(&conn).unwrap();
     assert_eq!(observed.artifacts[0].last_touched_at_secs, 0);
@@ -660,7 +673,7 @@ async fn completed_restore_after_planning_still_honors_grace_when_idle_is_zero()
     let (outcome, staging) = execute_one(
         &artifacts,
         TEST_ART_ID,
-        "sbx1",
+        SANDBOX,
         GcEligibility {
             now_secs: now,
             idle_secs: 0,
@@ -678,15 +691,27 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
     let conn = open_test_db();
     let tmp = TempDir::new().unwrap();
     let path = make_artifact_dir(&tmp, "artifact", 4096);
-    insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
+    publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
     let db = crate::db::SharedConnection::new(conn);
     let artifacts = LocalArtifacts::new(db.clone());
     let ownership = test_ownership();
-    for lock in [
-        ownership.coordinator.artifact_lock("sbx1"),
-        ownership.coordinator.staging_lock("sbx1"),
-    ] {
-        let guard = lock.lock_owned().await;
+    for artifact in [true, false] {
+        let guard: Box<dyn Send> = if artifact {
+            Box::new(
+                ownership
+                    .write_gate
+                    .lock_for_read(SANDBOX, crate::service::write_gate::Reader::Test)
+                    .await,
+            )
+        } else {
+            Box::new(
+                ownership
+                    .coordinator
+                    .staging_lock(SANDBOX)
+                    .lock_owned()
+                    .await,
+            )
+        };
         let report = gc_tick(
             artifacts.clone(),
             db.clone(),
@@ -705,6 +730,7 @@ async fn gc_defers_to_publication_staging_drain_and_shutdown_ownership() {
     }
     let closed = GcOwnership {
         coordinator: ownership.coordinator.clone(),
+        write_gate: ownership.write_gate.clone(),
         drain: crate::service::tests::closed_drain_for_test(),
         shutdown: CancellationToken::new(),
         node_manager: ownership.node_manager.clone(),
@@ -784,8 +810,12 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
             fs::create_dir_all(&staging).unwrap();
             fs::write(Path::new(&staging).join("occupant"), b"x").unwrap();
         }
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-        insert_sandbox_row(&conn, "sbx1", None);
+        publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+        crate::db::fixture::insert_test_sandbox(
+            &conn,
+            SANDBOX,
+            crate::state::SandboxState::Suspended,
+        );
         conn.execute_batch(
             "CREATE TEMP TRIGGER refuse_artifact_delete BEFORE DELETE ON local_artifacts
              BEGIN SELECT RAISE(ABORT, 'injected row commit failure'); END;",
@@ -797,7 +827,7 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
         execute_one(
             &artifacts,
             TEST_ART_ID,
-            "sbx1",
+            SANDBOX,
             GcEligibility {
                 now_secs: now_secs(),
                 idle_secs: 0,
@@ -805,15 +835,12 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
             },
         )
         .unwrap_err();
-        let state: String = db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-                [TEST_ART_ID],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let (_, state) = crate::db::local_artifact_leases::artifact_path_and_state(
+            &db.lock().unwrap(),
+            TEST_ART_ID,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(state, expected_state, "{case}");
         assert_eq!(Path::new(&path).exists(), kept, "{case}");
 
@@ -838,10 +865,11 @@ fn row_commit_failure_after_the_rename_is_finished_by_startup_recovery() {
 #[tokio::test]
 async fn named_delete_failing_partway_leaves_staging_for_the_orphan_sweep() {
     use crate::local_artifacts::NamedSnapshotDelete;
-    use pplx_space_common_core::types::{ArtifactKind, SandboxId, SnapshotName};
     use pplx_space_node_mgr_client::proto::{
         DeleteCacheArtifactRequest, DeleteCacheArtifactResponse,
     };
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_snapshot_model::{ArtifactKind, SnapshotName};
 
     const NAME: &str = "d-user-partial";
     let root = TempDir::new().unwrap();
@@ -967,15 +995,7 @@ async fn orphan_sweep_reclaims_staging_in_either_shape() {
         fs::write(dir.join("memory"), b"staged").unwrap();
     }
     let conn = open_test_db();
-    insert_artifact_row(
-        &conn,
-        &ids[4].to_string(),
-        "sbx-owned",
-        "/missing",
-        0,
-        0,
-        None,
-    );
+    publish_unpinned_artifact(&conn, &ids[4].to_string(), "sbx-owned", "/missing", false);
     let artifacts = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
     let deletions = Arc::new(Mutex::new(Vec::new()));
     let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
@@ -1028,14 +1048,18 @@ fn reaper_evicts_artifacts_whose_names_are_long() {
         let tmp = TempDir::new().unwrap();
         let name = format!("d-{}", "x".repeat(length - 2));
         let path = make_artifact_dir(&tmp, &name, 4096);
-        insert_artifact_row(&conn, TEST_ART_ID, "sbx1", &path, 0, 0, Some(0));
-        insert_sandbox_row(&conn, "sbx1", None);
+        publish_unpinned_artifact(&conn, TEST_ART_ID, SANDBOX, &path, true);
+        crate::db::fixture::insert_test_sandbox(
+            &conn,
+            SANDBOX,
+            crate::state::SandboxState::Suspended,
+        );
         let artifacts = LocalArtifacts::new(crate::db::SharedConnection::new(conn));
 
         let (outcome, staging) = execute_one(
             &artifacts,
             TEST_ART_ID,
-            "sbx1",
+            SANDBOX,
             GcEligibility {
                 now_secs: now_secs(),
                 idle_secs: 0,
@@ -1063,4 +1087,123 @@ fn reaper_evicts_artifacts_whose_names_are_long() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn orphan_scan_reopens_listings_across_pages_without_stale_enoent_warnings() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|err| std::io::Error::other(err.to_string()))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    for i in 0..80 {
+        let sbx = tmp.path().join(format!("sbx-{i:03}"));
+        fs::create_dir_all(sbx.join("instance")).unwrap();
+        fs::write(sbx.join("metadata.json"), b"{}").unwrap();
+    }
+    let surviving_orphan = tmp
+        .path()
+        .join(format!("sbx-079/.gc-pending-{}", LocalArtifactId::new()));
+    fs::create_dir_all(&surviving_orphan).unwrap();
+
+    let fork_root = crate::service::fork_artifact::copy_staging_root_under(tmp.path());
+    for i in 0..150 {
+        fs::create_dir_all(fork_root.join(format!("op-{i:03}"))).unwrap();
+    }
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let active = crate::service::fork_artifact::CopyOperationReservations::default();
+    let stale_now = now_secs().saturating_add(FORK_COPY_ORPHAN_MIN_AGE_SECS + 1);
+
+    let (gc_found, fork_found) = tracing::subscriber::with_default(subscriber, || {
+        let mut gc_scan = OrphanScan::default();
+        let mut gc_found = std::collections::HashSet::new();
+        gc_found.extend(
+            gc_scan
+                .next_page(tmp.path(), OrphanKind::GcPending, &active, stale_now)
+                .unwrap(),
+        );
+
+        let mut fork_scan = OrphanScan::default();
+        let mut fork_found = std::collections::HashSet::new();
+        fork_found.extend(
+            fork_scan
+                .next_page(&fork_root, OrphanKind::ForkCopy, &active, stale_now)
+                .unwrap(),
+        );
+
+        // Delete directories between pages and create new ones that sort after the cursor.
+        for i in 0..79 {
+            fs::remove_dir_all(tmp.path().join(format!("sbx-{i:03}"))).unwrap();
+        }
+        let added_orphan = tmp.path().join(format!(
+            "sbx-080/snapshots/.gc-pending-{}",
+            LocalArtifactId::new()
+        ));
+        fs::create_dir_all(&added_orphan).unwrap();
+
+        for i in 0..149 {
+            fs::remove_dir_all(fork_root.join(format!("op-{i:03}"))).unwrap();
+        }
+        let added_fork = fork_root.join("op-150");
+        fs::create_dir_all(&added_fork).unwrap();
+
+        let next_gc_page: std::collections::HashSet<_> = gc_scan
+            .next_page(tmp.path(), OrphanKind::GcPending, &active, stale_now)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let next_fork_page: std::collections::HashSet<_> = fork_scan
+            .next_page(&fork_root, OrphanKind::ForkCopy, &active, stale_now)
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            next_gc_page,
+            std::collections::HashSet::from([surviving_orphan.clone(), added_orphan])
+        );
+        assert_eq!(
+            next_fork_page,
+            std::collections::HashSet::from([fork_root.join("op-149"), added_fork])
+        );
+        gc_found.extend(next_gc_page);
+        fork_found.extend(next_fork_page);
+        (gc_found, fork_found)
+    });
+
+    assert!(gc_found.contains(&surviving_orphan));
+    assert!(fork_found.contains(&fork_root.join("op-149")));
+    let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        output.is_empty(),
+        "expected no WARN logs for entries removed between pages, got:\n{output}"
+    );
 }

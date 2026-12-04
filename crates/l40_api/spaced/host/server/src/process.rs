@@ -58,7 +58,7 @@ impl Process for SpacedHostService {
         request: Request<StartRequest>,
     ) -> Result<Response<Self::StartStream>, Status> {
         let request = bridge_process_start_request(request.into_inner(), self.inner.guest_agent)
-            .map_err(pplx_space_common_grpc::mark_guest_process_error)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_start",
@@ -70,7 +70,7 @@ impl Process for SpacedHostService {
                         client
                             .start(request)
                             .await
-                            .map_err(pplx_space_common_grpc::mark_guest_process_error)
+                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
                     }
                 },
             )
@@ -83,7 +83,7 @@ impl Process for SpacedHostService {
         request: Request<ConnectProcessRequest>,
     ) -> Result<Response<Self::ConnectProcessStream>, Status> {
         let request = bridge_process_connect_request(request.into_inner())
-            .map_err(pplx_space_common_grpc::mark_guest_process_error)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_connect",
@@ -95,7 +95,7 @@ impl Process for SpacedHostService {
                         client
                             .connect_process(request)
                             .await
-                            .map_err(pplx_space_common_grpc::mark_guest_process_error)
+                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
                     }
                 },
             )

@@ -5,32 +5,6 @@ use pplx_space_node_api_client::proto::{
 use prost::Message;
 use tonic::Code;
 
-#[test]
-fn missing_node_id_file_generates_uuid_v7() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-
-    let (node_id, source) = resolve_node_id_with_env(&path, None).unwrap();
-    let persisted = std::fs::read_to_string(&path).unwrap();
-
-    assert_eq!(persisted.trim(), node_id);
-    assert_eq!(source, path.display().to_string());
-    assert_eq!(node_id.chars().nth(14), Some('7'));
-}
-
-#[test]
-fn env_node_id_takes_precedence_over_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-    std::fs::write(&path, "not-a-uuid\n").unwrap();
-
-    let (node_id, source) =
-        resolve_node_id_with_env(&path, Some("  cluster-api-0\n".to_string())).unwrap();
-
-    assert_eq!(node_id, "cluster-api-0");
-    assert_eq!(source, SPACE_NODE_ID_ENV);
-}
-
 #[tokio::test]
 async fn cluster_api_decodes_a_large_full_sandbox_census() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

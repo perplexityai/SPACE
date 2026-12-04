@@ -40,9 +40,9 @@ const SPACE_K8S_TOKEN_AUTH_STATIC_FALLBACK_ENABLED_ENV: &str =
     "SPACE_K8S_TOKEN_AUTH_STATIC_FALLBACK_ENABLED";
 
 /// Node role for an auth surface. Reuses the shared registry vocabulary from
-/// `pplx-space-common-core` (with its `FromStr`/`Display`) rather than forking a
+/// `pplx-space-node-model` (with its `FromStr`/`Display`) rather than forking a
 /// parallel enum; parse inbound role strings at the boundary via `FromStr`.
-pub use pplx_space_common_core::types::NodeRole;
+pub use pplx_space_node_model::NodeRole;
 
 #[derive(Clone)]
 pub struct NodeApiAuthLayer {
@@ -230,6 +230,9 @@ impl NodeApiAuthConfig {
         #[cfg(feature = "k8s")]
         if let Some(k8s) = &k8s {
             k8s.validate_for_role(role)?;
+            if role == NodeRole::Cluster {
+                k8s.log_firewall_rules_grants(env);
+            }
         }
 
         #[cfg(not(feature = "k8s"))]
@@ -301,6 +304,8 @@ pub struct NodeApiAuthenticatedCaller {
     data_plane_session_refresh_authority: DataPlaneSessionRefreshAuthority,
     template_release_read_authority: TemplateReleaseReadAuthority,
     template_transfer_authority: template_transfer::TemplateTransferAuthority,
+    firewall_rules_fetch_authority: FirewallRulesFetchAuthority,
+    firewall_rules_report_authority: FirewallRulesReportAuthority,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -360,6 +365,26 @@ pub enum TemplateReleaseReadAuthority {
     Unscoped,
 }
 
+/// Whether the caller may fetch its node's firewall instructions as node-ctl
+/// (`FetchFirewallRules`): only a reviewed service account that
+/// `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS` lists, none
+/// by default, and never a static-token caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirewallRulesFetchAuthority {
+    Denied,
+    Granted,
+}
+
+/// Whether the caller may record its node's firewall observation as node-ctl
+/// (`ReportFirewallRules`): only a reviewed service account that
+/// `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS` lists. A
+/// setting of its own, so reading instructions never permits writing evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirewallRulesReportAuthority {
+    Denied,
+    Granted,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KubernetesAuthenticationMode {
     Disabled,
@@ -411,6 +436,8 @@ impl NodeApiAuthenticatedCaller {
                     template_transfer::TemplateTransferAuthority::Denied
                 }
             },
+            firewall_rules_fetch_authority: FirewallRulesFetchAuthority::Denied,
+            firewall_rules_report_authority: FirewallRulesReportAuthority::Denied,
         }
     }
 
@@ -427,6 +454,8 @@ impl NodeApiAuthenticatedCaller {
             data_plane_session_refresh_authority,
             template_release_read_authority: TemplateReleaseReadAuthority::NodeScoped,
             template_transfer_authority: template_transfer::TemplateTransferAuthority::Denied,
+            firewall_rules_fetch_authority: FirewallRulesFetchAuthority::Denied,
+            firewall_rules_report_authority: FirewallRulesReportAuthority::Denied,
         }
     }
 
@@ -441,6 +470,8 @@ impl NodeApiAuthenticatedCaller {
             data_plane_session_refresh_authority: DataPlaneSessionRefreshAuthority::Granted,
             template_release_read_authority: TemplateReleaseReadAuthority::NodeScoped,
             template_transfer_authority: template_transfer::TemplateTransferAuthority::Denied,
+            firewall_rules_fetch_authority: FirewallRulesFetchAuthority::Denied,
+            firewall_rules_report_authority: FirewallRulesReportAuthority::Denied,
         }
     }
 
@@ -454,6 +485,8 @@ impl NodeApiAuthenticatedCaller {
             data_plane_session_refresh_authority: DataPlaneSessionRefreshAuthority::Denied,
             template_release_read_authority: TemplateReleaseReadAuthority::NodeScoped,
             template_transfer_authority: template_transfer::TemplateTransferAuthority::Denied,
+            firewall_rules_fetch_authority: FirewallRulesFetchAuthority::Denied,
+            firewall_rules_report_authority: FirewallRulesReportAuthority::Denied,
         }
     }
 
@@ -481,6 +514,14 @@ impl NodeApiAuthenticatedCaller {
 
     pub const fn template_release_read_authority(&self) -> TemplateReleaseReadAuthority {
         self.template_release_read_authority
+    }
+
+    pub const fn firewall_rules_fetch_authority(&self) -> FirewallRulesFetchAuthority {
+        self.firewall_rules_fetch_authority
+    }
+
+    pub const fn firewall_rules_report_authority(&self) -> FirewallRulesReportAuthority {
+        self.firewall_rules_report_authority
     }
 }
 

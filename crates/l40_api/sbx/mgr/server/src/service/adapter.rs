@@ -43,8 +43,6 @@ impl SandboxManager for SandboxManagerService {
     type SpacedStartProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type SpacedConnectProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type ServicePortIngressStream = BoxedStatusStream<ServicePortIngressFrame>;
-    type ExportSnapshotStream = SbxExportSnapshotStream;
-    type ExportSandboxStream = SbxExportSandboxStream;
     type ScanCleanupTargetsStream = BoxedStatusStream<CleanupTargetBatch>;
 
     async fn create(
@@ -99,6 +97,20 @@ impl SandboxManager for SandboxManagerService {
         request: Request<ListPendingLocalBackupsRequest>,
     ) -> Result<Response<ListPendingLocalBackupsResponse>, Status> {
         SandboxManagerService::list_pending_local_backups(self, request).await
+    }
+
+    async fn drain_node(
+        &self,
+        request: Request<crate::proto::DrainNodeRequest>,
+    ) -> Result<Response<crate::proto::DrainNodeResponse>, Status> {
+        SandboxManagerService::drain_node(self, request).await
+    }
+
+    async fn preview_drain_node(
+        &self,
+        request: Request<crate::proto::PreviewDrainNodeRequest>,
+    ) -> Result<Response<crate::proto::PreviewDrainNodeResponse>, Status> {
+        SandboxManagerService::preview_drain_node(self, request).await
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
@@ -245,6 +257,16 @@ impl SandboxManager for SandboxManagerService {
         request: Request<crate::proto::GetRuntimeUpgradeRequest>,
     ) -> Result<Response<crate::proto::GetRuntimeUpgradeResponse>, Status> {
         SandboxManagerService::get_runtime_upgrade(self, &request).map(Response::new)
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        request: Request<crate::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<Response<crate::proto::AbandonRuntimeUpgradeResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::abandon_runtime_upgrade(self, request)
+            .await
+            .map(Response::new)
     }
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
@@ -570,43 +592,11 @@ impl SandboxManager for SandboxManagerService {
         Ok(response)
     }
 
-    async fn wait(&self, request: Request<WaitRequest>) -> Result<Response<WaitResponse>, Status> {
-        SandboxManagerService::wait(self, request).await
-    }
-
     async fn clone_from_donor(
         &self,
         request: Request<CloneFromDonorRequest>,
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         SandboxManagerService::clone_from_donor(self, request).await
-    }
-
-    async fn export_snapshot(
-        &self,
-        request: Request<ExportSnapshotRequest>,
-    ) -> Result<Response<Self::ExportSnapshotStream>, Status> {
-        SandboxManagerService::export_snapshot(self, request).await
-    }
-
-    async fn import_snapshot(
-        &self,
-        request: Request<tonic::Streaming<ImportSnapshotRequest>>,
-    ) -> Result<Response<ImportSnapshotResponse>, Status> {
-        SandboxManagerService::import_snapshot(self, request).await
-    }
-
-    async fn export_sandbox(
-        &self,
-        request: Request<ExportSandboxRequest>,
-    ) -> Result<Response<Self::ExportSandboxStream>, Status> {
-        SandboxManagerService::export_sandbox(self, request).await
-    }
-
-    async fn import_sandbox(
-        &self,
-        request: Request<tonic::Streaming<ImportSandboxRequest>>,
-    ) -> Result<Response<ImportSandboxResponse>, Status> {
-        SandboxManagerService::import_sandbox(self, request).await
     }
 }
 

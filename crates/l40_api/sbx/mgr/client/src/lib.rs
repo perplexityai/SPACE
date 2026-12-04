@@ -11,16 +11,18 @@ use tonic::transport::{Channel, Endpoint};
 pub use pplx_space_sbx_mgr_protocol::{
     ACCESS_IDLE_UPDATE_ACK_METADATA, ACTIVATION_POLICY_HEALTH_SERVICE,
     AUTHORITATIVE_ROUTE_IDENTITY_REQUIRED_METADATA, CLEANUP_REFUSAL_REASON_METADATA,
-    OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE, PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE,
-    RESTART_RETRY_ON_SUCCESSOR_METADATA, RETAINED_FILESYSTEM_ONLY_COPY_REASON,
-    STOP_NOT_ADMITTED_METADATA, SUSPEND_PUBLICATION_PENDING_REASON,
+    CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE, OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
+    PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE, RESTART_RETRY_ON_SUCCESSOR_METADATA,
+    RETAINED_FILESYSTEM_ONLY_COPY_REASON, STOP_NOT_ADMITTED_METADATA, SUSPEND_CAPTURE_UNRESOLVED,
+    SUSPEND_PUBLICATION_PENDING_REASON, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
     TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON,
     authoritative_route_identity_required_status, auto_lifecycle, direct_restore_start_request,
     encode_optional_sandbox_id, is_authoritative_route_identity_required,
     is_restart_retry_on_successor, is_retained_filesystem_only_copy_status, is_stop_not_admitted,
-    is_suspend_publication_pending_status, is_template_policy_dependency, lifecycle, operations,
-    proto, restart_retry_on_successor_status, retained_filesystem_only_copy_status,
-    stop_not_admitted_status, suspend_publication_pending_status,
+    is_suspend_publication_pending_status, is_template_policy_dependency, lifecycle,
+    mark_restart_retry_on_successor, operations, proto, restart_retry_on_successor_status,
+    retained_filesystem_only_copy_status, stop_not_admitted_status,
+    suspend_evidence_requires_retention, suspend_publication_pending_status,
     template_policy_dependency_status,
 };
 
@@ -41,6 +43,7 @@ const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
 fn configured_endpoint() -> Result<Endpoint, tonic::transport::Error> {
     Ok(Endpoint::try_from(LOCAL_ENDPOINT_URI)?
         .max_frame_size(pplx_space_common_grpc::BULK_HTTP2_MAX_FRAME_SIZE)
+        .initial_connection_window_size(pplx_space_common_grpc::MULTIPLEXED_CONNECTION_WINDOW_BYTES)
         .timeout(REQUEST_TIMEOUT)
         .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(KEEP_ALIVE_TIMEOUT))
@@ -155,26 +158,44 @@ pub async fn connect_fresh() -> Result<SandboxManagerGrpcClient, ConnectError> {
     Ok(client_from_channel(channel))
 }
 
+/// Dial a sandbox-manager socket at `socket_path` with the settings
+/// [`connect`] uses, for tests that serve a sandbox-manager of their own.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn connect_channel_at(socket_path: &Path) -> Result<Channel, ConnectError> {
+    Ok(pplx_space_common_grpc::connect_uds_channel_with_endpoint(
+        "sandbox-manager",
+        socket_path,
+        configured_endpoint()?,
+    )
+    .await?)
+}
+
 /// Build an sbx-manager client without opening the Unix socket immediately.
 ///
 /// The lazy channel intentionally uses the same request timeout and HTTP/2
 /// keepalive settings as [`connect`]. Individual RPCs surface socket failures.
 pub fn lazy() -> SandboxManagerGrpcClient {
     static CLIENT: std::sync::OnceLock<SandboxManagerGrpcClient> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
-                Path::new(SOCKET_PATH),
-                configured_endpoint().expect("static endpoint URI is valid"),
-            );
-            client_from_channel(channel)
-        })
-        .clone()
+    CLIENT.get_or_init(lazy_dedicated).clone()
+}
+
+/// Build an sbx-manager client on a connection of its own, opened by its
+/// first RPC.
+///
+/// [`lazy`] hands every caller the same process-wide connection. Each call
+/// here returns a separate one with the same settings, for a caller that
+/// keeps some of its RPCs apart from the rest.
+pub fn lazy_dedicated() -> SandboxManagerGrpcClient {
+    let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+        Path::new(SOCKET_PATH),
+        configured_endpoint().expect("static endpoint URI is valid"),
+    );
+    client_from_channel(channel)
 }
 
 /// Sandboxes requested per `List` page: one inventory-client round trip.
 const LIST_PAGE_SIZE: u32 = {
-    let size = pplx_space_common_core::inventory::READ_BATCH_ITEMS;
+    let size = pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS;
     assert!(size <= u32::MAX as usize);
     size as u32
 };

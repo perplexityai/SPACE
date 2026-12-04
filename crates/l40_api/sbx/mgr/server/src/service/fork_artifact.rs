@@ -1,15 +1,17 @@
+use crate::{metrics::snapshot::fork_copy_transfer, proto::ForkDiskStorageClass};
 use pplx_space_accounts::JobId;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, SandboxId, SnapshotArtifact, SubjectId,
-};
+use pplx_space_artifact_model::SnapshotArtifact;
 use pplx_space_node_disk_admission::{
     CacheDiskMeasurement, CacheDiskProbeError, read_cache_disk_measurement,
 };
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
+use pplx_space_subject_model::SubjectId;
 use pplx_space_volmgr_client::{
     VOLMGR_SOCKET,
     proto::{
-        CopyObjectRequest, ExistingFilePolicy, GetTransferJobRequest, PullFileRequest,
-        PushFileRequest, TransferJobStatus,
+        CopyObjectRequest, CopyStorageClass, ExistingFilePolicy, GetTransferJobRequest,
+        PullFileRequest, PushFileRequest, TransferJobStatus,
     },
     snapshot_artifact_to_proto,
 };
@@ -202,6 +204,7 @@ pub(super) struct CopyObjectsRequest<'a> {
     pub(super) destination: &'a crate::snapshot_upload::SnapshotUploadConfig,
     pub(super) destination_storage_uri: String,
     pub(super) destination_origin: ArtifactOrigin,
+    pub(super) disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 pub(super) async fn copy_objects(
@@ -287,6 +290,7 @@ where
         destination,
         destination_storage_uri,
         destination_origin,
+        disk_storage_class,
     } = request;
     let metadata_path = copy_dir.join(SnapshotArtifact::Metadata.file_name());
     pull_object(
@@ -316,24 +320,32 @@ where
             source,
             destination,
             rootfs_artifact,
+            disk_storage_class,
         )
         .await
         {
+            // Copy completion reports stored object bytes, not the logical
+            // rootfs size. The volume manager verifies the stored lengths match.
             Ok(()) => Some(size),
             Err(error)
-                if matches!(
-                    error.code(),
-                    tonic::Code::Unimplemented
-                        | tonic::Code::InvalidArgument
-                        | tonic::Code::FailedPrecondition
-                        | tonic::Code::Aborted
-                ) =>
+                if disk_storage_class.is_none()
+                    && matches!(
+                        error.code(),
+                        tonic::Code::Unimplemented
+                            | tonic::Code::InvalidArgument
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::Aborted
+                    ) =>
             {
                 tracing::warn!(%operation_id, %error, "server-side disk copy unavailable; using disk transfer");
                 None
             }
             Err(error) => return Err(error),
         }
+    } else if disk_storage_class.is_some() {
+        return Err(Status::failed_precondition(
+            "a classed fork requires source rootfs size metadata",
+        ));
     } else {
         None
     };
@@ -407,6 +419,7 @@ where
         published_durable_artifact: Some(crate::proto::PublishedDurableArtifact {
             storage_uri: destination_storage_uri,
             bytes_published: rootfs_bytes.saturating_add(metadata_uploaded),
+            verified_disk_storage_class: disk_storage_class.map(|class| class as i32),
         }),
     })
 }
@@ -417,25 +430,38 @@ async fn copy_remote_disk(
     source: &crate::snapshot_upload::SnapshotUploadConfig,
     destination: &crate::snapshot_upload::SnapshotUploadConfig,
     artifact: SnapshotArtifact,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 ) -> Result<(), Status> {
     bounded_transfer(
         async {
-            let submitted = volmgr
-                .submit_copy_object(CopyObjectRequest {
-                    subject_id: SubjectId::Sandbox(sandbox_id).to_string(),
-                    source_s3_uri: artifact_uri(source, artifact),
-                    destination_s3_uri: artifact_uri(destination, artifact),
-                })
-                .await
-                .map_err(|error| match error.code() {
-                    tonic::Code::Unimplemented
-                    | tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::PermissionDenied
-                    | tonic::Code::Unauthenticated => error,
-                    _ => Status::unavailable(format!("submit fork disk copy: {error}")),
-                })?
-                .into_inner();
+            let destination_storage_class = match disk_storage_class {
+                None => None,
+                Some(ForkDiskStorageClass::Hot) => Some(CopyStorageClass::Hot as i32),
+                Some(ForkDiskStorageClass::Cold) => Some(CopyStorageClass::Cold as i32),
+                Some(ForkDiskStorageClass::Unspecified) => {
+                    return Err(Status::invalid_argument("invalid fork disk storage class"));
+                }
+            };
+            let request = CopyObjectRequest {
+                subject_id: SubjectId::Sandbox(sandbox_id).to_string(),
+                source_s3_uri: artifact_uri(source, artifact),
+                destination_s3_uri: artifact_uri(destination, artifact),
+                destination_storage_class,
+            };
+            let submitted = if destination_storage_class.is_some() {
+                volmgr.submit_classed_copy_object(request).await
+            } else {
+                volmgr.submit_copy_object(request).await
+            }
+            .map_err(|error| match error.code() {
+                tonic::Code::Unimplemented
+                | tonic::Code::InvalidArgument
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated => error,
+                _ => Status::unavailable(format!("submit fork disk copy: {error}")),
+            })?
+            .into_inner();
             let job_id: JobId = submitted
                 .job_id
                 .parse()
@@ -472,6 +498,7 @@ async fn copy_remote_disk(
         },
         FORK_COPY_TRANSFER_DEADLINE,
         "copy",
+        disk_storage_class,
     )
     .await
 }
@@ -659,6 +686,7 @@ async fn pull_object(
         }),
         FORK_COPY_TRANSFER_DEADLINE,
         "pull",
+        None,
     )
     .await
     .map_err(|error| map_pull_error(artifact.file_name(), error))?
@@ -689,6 +717,7 @@ async fn push_object(
         }),
         FORK_COPY_TRANSFER_DEADLINE,
         "push",
+        None,
     )
     .await
     .map_err(|error| Status::unavailable(format!("push fork artifact: {error}")))?
@@ -700,19 +729,20 @@ async fn bounded_transfer<T>(
     future: impl std::future::Future<Output = Result<T, Status>>,
     deadline: Duration,
     operation: &'static str,
+    disk_storage_class: Option<ForkDiskStorageClass>,
 ) -> Result<T, Status> {
     let started_at = Instant::now();
     match tokio::time::timeout(deadline, future).await {
         Ok(Ok(value)) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "success", started_at);
+            fork_copy_transfer(operation, "success", disk_storage_class, started_at);
             Ok(value)
         }
         Ok(Err(error)) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "error", started_at);
+            fork_copy_transfer(operation, "error", disk_storage_class, started_at);
             Err(error)
         }
         Err(_) => {
-            crate::metrics::snapshot::fork_copy_transfer(operation, "timeout", started_at);
+            fork_copy_transfer(operation, "timeout", disk_storage_class, started_at);
             Err(Status::deadline_exceeded(format!(
                 "fork copy {operation} exceeded {} seconds",
                 deadline.as_secs()

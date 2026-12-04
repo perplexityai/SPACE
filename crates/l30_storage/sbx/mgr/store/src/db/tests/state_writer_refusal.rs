@@ -13,12 +13,13 @@ use super::database_rows;
 use crate::db::Connection;
 use crate::state::{CleanupState, SandboxStatus, Teardown};
 use pplx_space_accounts::SandboxOwner;
+use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, ExactStorageUri, ExecutionGeneration, LocalArtifactId,
-    SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
-    SandboxQuarantineSource, SandboxRuntimeLabel, TransferScopeId,
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction,
+    SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
 };
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, TransferScopeId};
 use rusqlite::params;
 
 use crate::db::{

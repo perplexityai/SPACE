@@ -1,6 +1,7 @@
 use super::*;
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{NodeManagedBy, NodeRole, admin::AdminNodeDrainability};
+use pplx_space_admin_protocol::AdminNodeDrainability;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
 
 #[test]
 fn action_url_appends_colon_action() {
@@ -56,8 +57,11 @@ fn row(id: &str) -> AdminNodeResponse {
         drain_mode: None,
         drain_started_at: None,
         drain_last_error: None,
+        drain_engine: None,
+        drain: None,
         terminate_decrement_capacity: false,
         k8s_node_name: None,
+        instance_id: None,
         metadata: serde_json::Value::Null,
         last_heartbeat: None,
         created_at: "2026-05-14T00:00:00Z".to_string(),
@@ -65,6 +69,7 @@ fn row(id: &str) -> AdminNodeResponse {
         deleted_at: None,
         sandboxes_active: Some(0),
         sandboxes_local_snapshots: Some(0),
+        occupancy_unavailable: false,
         drainability: None,
         residency_evidence: None,
         network_slots: AdminNodeNetworkSlots::default(),
@@ -419,6 +424,35 @@ fn render_node_detail_uses_dash_for_nulls() {
     }
 }
 
+/// A count the database cancelled is unknown. `-` would read as "not asked
+/// for", so the counts say why they are missing and drainability says it could
+/// not be computed.
+#[test]
+fn render_node_detail_marks_a_cancelled_count_unavailable() {
+    let mut node = row("11111111-1111-1111-1111-111111111111");
+    node.sandboxes_active = None;
+    node.sandboxes_local_snapshots = None;
+    node.occupancy_unavailable = true;
+    let out = render_node_detail(&node);
+    for label in ["Active Sandboxes", "Local Snapshots"] {
+        assert!(
+            out.lines().any(|line| line.starts_with(label)
+                && line.ends_with(" unavailable (the database cancelled the count)")),
+            "expected `{label}` to be unavailable, got:\n{out}"
+        );
+    }
+    assert!(
+        out.lines().any(|line| line.starts_with("Drainability")
+            && line.ends_with(" not computed: the database cancelled the count")),
+        "{out}"
+    );
+
+    // Counts that were computed, or never asked for, render as before.
+    let counted = render_node_detail(&row("22222222-2222-2222-2222-222222222222"));
+    assert!(!counted.contains("unavailable"), "{counted}");
+    assert!(!counted.contains("Drainability"), "{counted}");
+}
+
 #[test]
 fn render_warm_pool_config_emits_config_and_slot_counts() {
     let config = WarmPoolConfigResponse {
@@ -440,7 +474,7 @@ fn render_warm_pool_config_emits_config_and_slot_counts() {
         updated_at: "2026-05-19T00:01:00Z".to_string(),
     };
 
-    let out = render_warm_pool_config(&config);
+    let out = render_warm_pool_config(&config, "GET /admin/api/v1/warm-pools");
 
     assert!(out.contains("app-runtime"));
     assert!(out.contains("sha256:abc"));
@@ -537,6 +571,103 @@ fn resolve_warm_pool_ref_errors_on_ambiguous_template_name() {
         }
         other => panic!("expected Argument, got {other:?}"),
     }
+}
+
+/// `disable` takes only a full UUID. A unique ID prefix and a template
+/// reference that `warm-pool get` would each resolve to one config are
+/// refused before any request, and an unknown UUID reaches the server.
+#[tokio::test]
+async fn disable_warm_pool_deletes_only_the_named_uuid() {
+    use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse};
+    use std::sync::{Arc, Mutex};
+
+    let original = warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime");
+    let original_id = original.id;
+    let configs = vec![
+        warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime"),
+        warm_pool("22222222-2222-2222-2222-222222222222", "seed"),
+    ];
+    let mut disabled = serde_json::to_value(&original).unwrap();
+    disabled["enabled"] = serde_json::json!(false);
+    let deleted: Arc<Mutex<Vec<Uuid>>> = Arc::default();
+    let recorder = Arc::clone(&deleted);
+    let app = Router::new().route(
+        "/admin/api/v1/warm-pools/{pool_id}",
+        axum::routing::delete(move |Path(pool_id): Path<Uuid>| async move {
+            recorder.lock().unwrap().push(pool_id);
+            if pool_id == original_id {
+                Json(disabled).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "cluster pool config not found").into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = AdminClient::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic-token",
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let out = client
+        .disable_warm_pool("11111111-1111-1111-1111-111111111111", false)
+        .await
+        .unwrap();
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("Enabled ") && line.trim_end().ends_with(" false")),
+        "{out}"
+    );
+    assert!(
+        out.contains("DELETE /admin/api/v1/warm-pools/11111111-1111-1111-1111-111111111111"),
+        "{out}"
+    );
+    let json = client
+        .disable_warm_pool(
+            " 11111111-1111-1111-1111-111111111111 "
+                .to_uppercase()
+                .as_str(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["enabled"],
+        false
+    );
+    for reference in [
+        "11111111",
+        "1111",
+        "app-runtime",
+        "app-runtime@sha256:abcdef012345",
+        "",
+    ] {
+        if !reference.is_empty() {
+            resolve_warm_pool_ref(reference, &configs).unwrap();
+        }
+        let err = client
+            .disable_warm_pool(reference, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Argument(_)),
+            "{reference:?}: {err:?}"
+        );
+    }
+    let err = client
+        .disable_warm_pool("33333333-3333-3333-3333-333333333333", false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CliError::Api { status: 404, .. }), "{err:?}");
+
+    let unknown = Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![original_id, original_id, unknown]
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 fn warm_pool(id: &str, template_name: &str) -> WarmPoolConfigResponse {

@@ -1,4 +1,5 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_postgres_pool::DbError;
+use pplx_space_sandbox_model::SandboxId;
 
 use axum::{
     Extension, Json,
@@ -17,7 +18,7 @@ use crate::{
         admin::support::{self, ContentionScope},
         authz::is_managing_org_admin,
         debug::{
-            response::{DebugSection, SandboxDebugResponse},
+            response::{DebugSection, SandboxDebugResponse, sandbox_sections},
             sources::{self, source_error},
         },
     },
@@ -39,7 +40,7 @@ fn api_error(status: StatusCode, error: &'static str) -> Response {
 /// scope is always [`ContentionScope::ReadOnly`]: every contention SQLSTATE
 /// answers a retryable 503, and none of them takes the write-specific 409,
 /// which would report a read as the caller's write losing a race.
-fn contention_response(error: &sqlx::Error) -> Option<Response> {
+fn contention_response(error: &DbError) -> Option<Response> {
     let (status, message) = support::contention_disposition(ContentionScope::ReadOnly, error)?;
     Some((status, Json(serde_json::json!({ "error": message }))).into_response())
 }
@@ -93,7 +94,7 @@ pub async fn get_sandbox_debug(
 async fn fetch_postgres_debug_sections(
     state: &AppState,
     sandbox_id: SandboxId,
-) -> Result<Option<SandboxDebugResponse>, sqlx::Error> {
+) -> Result<Option<SandboxDebugResponse>, DbError> {
     let Some(sandbox) = sources::lifecycle::fetch(&state.pool, sandbox_id).await? else {
         return Ok(None);
     };
@@ -108,7 +109,7 @@ async fn fetch_postgres_debug_sections(
     let (observed, pods, snapshots, ports, timeline, quarantine) =
         tokio::join!(observed, pods, snapshots, ports, timeline, quarantine);
     let observed = observed.map_err(source_error);
-    let sections = sandbox.into_sections(observed.as_ref().ok().cloned().flatten());
+    let sections = sandbox_sections(sandbox, observed.as_ref().ok().cloned().flatten());
 
     Ok(Some(SandboxDebugResponse {
         sandbox_id,

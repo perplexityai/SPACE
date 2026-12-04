@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pplx_space_common_grpc::{
-    GrpcClient, GrpcRetryContext, GrpcRetryPolicy, RateLimited, SandboxServiceRouteNotReady,
-    is_temporary_tcp_failure, rate_limited_status, retry_grpc_status_with_context,
-    retry_grpc_status_with_context_if, sandbox_service_route_not_ready_status,
+    GrpcClient, GrpcRetryContext, GrpcRetryPolicy, RateLimited, is_temporary_tcp_failure,
+    rate_limited_status, retry_grpc_status_with_context, retry_grpc_status_with_context_if,
     should_reconnect_status, uds_per_sandbox_limit_exceeded_status,
 };
 use tonic::{Code, Status};
@@ -68,39 +67,6 @@ fn parses_rate_limited_status_from_legacy_message() {
             try_again: Some(Duration::from_millis(42))
         })
     );
-}
-
-#[test]
-fn parses_sandbox_service_route_not_ready_status() {
-    let status =
-        sandbox_service_route_not_ready_status(Code::FailedPrecondition, "guest still converging");
-    assert_eq!(
-        SandboxServiceRouteNotReady::from_metadata(status.metadata()),
-        Some(SandboxServiceRouteNotReady)
-    );
-    assert_eq!(
-        SandboxServiceRouteNotReady::from_status(&status),
-        Some(SandboxServiceRouteNotReady)
-    );
-
-    let legacy = Status::unavailable("sandbox service route port exposure is not applied");
-    assert_eq!(
-        SandboxServiceRouteNotReady::from_metadata(legacy.metadata()),
-        None
-    );
-    assert_eq!(
-        SandboxServiceRouteNotReady::from_status(&legacy),
-        Some(SandboxServiceRouteNotReady)
-    );
-
-    assert_eq!(
-        SandboxServiceRouteNotReady::from_status(&Status::failed_precondition("runtime missing")),
-        None
-    );
-
-    let wrong_code =
-        sandbox_service_route_not_ready_status(Code::Internal, "carries marker metadata");
-    assert_eq!(SandboxServiceRouteNotReady::from_status(&wrong_code), None);
 }
 
 #[test]

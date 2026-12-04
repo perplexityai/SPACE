@@ -12,19 +12,22 @@ workspace = true
 
 [features]
 default = []
-host-runtime = ["dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-uds-peer-auth"]
+host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-cgroup-v2", "dep:pplx-space-atomic-file", "dep:pplx-space-pidfd-process"]
 # The node's root-owned store of runtime releases and guest kernels, which
 # node-manager publishes into.
 artifact-store = ["dep:rustix", "rustix/fs"]
+test-support = ["artifact-store", "pplx-space-execution-catalog/test-support"]
 
 [dependencies]
+pplx-space-artifact-model = { workspace = true }
+pplx-space-atomic-file = { workspace = true, optional = true }
 pplx-space-execution-catalog = { workspace = true }
 aws-lc-rs = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["process", "thread"], optional = true }
-nix = { workspace = true, features = ["fs", "sched", "process", "resource", "signal", "user", "poll"], optional = true }
+rustix = { workspace = true, features = ["thread"], optional = true }
+nix = { workspace = true, features = ["fs", "sched", "process", "resource", "user"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util = { workspace = true }
@@ -37,27 +40,30 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-tower = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
 
 # internal
-pplx-space-common-core = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
 pplx-space-template-runtime = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-cgroup-v2 = { workspace = true, optional = true }
+pplx-space-pidfd-process = { workspace = true, optional = true }
 pplx-space-common-grpc = { workspace = true }
-pplx-space-file-io = { workspace = true, features = ["reflink"] }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
-pplx-space-guest-process = { workspace = true, features = ["serde"] }
+pplx-space-firecracker-api = { workspace = true }
+pplx-space-fs-verity = { workspace = true }
 pplx-space-linux-ids = { workspace = true, features = ["serde"] }
+pplx-space-net-common = { workspace = true }
 pplx-space-metrics-emit = { workspace = true, optional = true }
-pplx-space-transparent-proxy-socket = { workspace = true, optional = true }
 pplx-space-network-roles = { workspace = true, features = ["serde"] }
-pplx-space-uds-peer-auth = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pplx-space-reflink = { workspace = true }
+pplx-space-transparent-proxy-socket = { workspace = true, optional = true }
 
 [build-dependencies]
 anyhow = { workspace = true }
@@ -65,6 +71,9 @@ pplx-space-common-proto-build = { workspace = true }
 tonic-prost-build = { workspace = true }
 [dev-dependencies]
 pplx-space-execution-catalog = { workspace = true, features = ["test-support"] }
+pplx-space-guest-process = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
+rustix = { workspace = true, features = ["process"] }
 pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "test-util"] }

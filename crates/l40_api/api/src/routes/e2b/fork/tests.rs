@@ -119,27 +119,27 @@ fn internal_per_target_failures_do_not_expose_persisted_details() {
 async fn federated_replay_uses_the_owner_organization_namespace() -> TestResult {
     let db = pg_test_db().await?;
     let api_key_org_id = OrgId::new();
-    let owner_org_id = OrgId::new();
     let owner = crate::federated_identity::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("upstream-org")?,
         subject_id: UpstreamSubjectId::parse("upstream-user")?,
     };
-    sqlx::query(pplx_space_common_core::sql!(
-        "INSERT INTO organizations (
-             id, name, slug, owner_source, upstream_issuer, upstream_org_id
-         )
-         VALUES ($1, 'Federated owner', $2, 'federated_identity', $3, $4)"
-    ))
-    .bind(owner_org_id)
-    .bind(format!("federated-{owner_org_id}"))
-    .bind(owner.issuer.as_str())
-    .bind(owner.org_id.as_str())
-    .execute(&db.pool)
+    let proposed_org_id = OrgId::new();
+    let owner_org_id = pplx_space_accounts_store::organizations::upsert_federated_organization(
+        &db.pool,
+        pplx_space_accounts_store::FederatedOrganization {
+            proposed_id: proposed_org_id,
+            name: "Federated owner",
+            slug: &format!("federated-{proposed_org_id}"),
+            upstream_issuer: owner.issuer.as_str(),
+            upstream_org_id: owner.org_id.as_str(),
+        },
+    )
     .await?;
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, api_key_org_id, Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), api_key_org_id, Some(&owner))
+            .await?,
         Some(owner_org_id)
     );
     Ok(())
@@ -155,13 +155,17 @@ async fn first_federated_fork_materializes_the_owner_namespace() -> TestResult {
     };
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), OrgId::new(), Some(&owner)).await?,
         None
     );
-    let materialized = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let materialized = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
 
     assert_eq!(
-        resolve_fork_replay_org_id(&db.pool, OrgId::new(), Some(&owner)).await?,
+        resolve_fork_replay_org_id(&Db::from(db.pool.clone()), OrgId::new(), Some(&owner)).await?,
         Some(materialized.org_id)
     );
     Ok(())
@@ -177,7 +181,7 @@ async fn invalid_federated_grant_does_not_materialize_owner_namespace() -> TestR
     };
 
     let error = prepare_fork_owner(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         OrgId::new(),
         None,
         &HeaderMap::new(),
@@ -187,20 +191,14 @@ async fn invalid_federated_grant_does_not_materialize_owner_namespace() -> TestR
     .expect_err("a federated fork without a service grant is unauthorized");
     assert_eq!(error.status, StatusCode::UNAUTHORIZED);
 
-    let owner_org_exists: bool = sqlx::query_scalar(pplx_space_common_core::sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM organizations
-             WHERE owner_source = 'federated_identity'
-               AND upstream_issuer = $1
-               AND upstream_org_id = $2
-         )"
-    ))
-    .bind(owner.issuer.as_str())
-    .bind(owner.org_id.as_str())
-    .fetch_one(&db.pool)
+    let owner_org = pplx_space_accounts_store::organizations::federated_organization_id(
+        &db.pool,
+        owner.issuer.as_str(),
+        owner.org_id.as_str(),
+    )
     .await?;
     assert!(
-        !owner_org_exists,
+        owner_org.is_none(),
         "unauthorized fork persisted its owner org"
     );
     Ok(())

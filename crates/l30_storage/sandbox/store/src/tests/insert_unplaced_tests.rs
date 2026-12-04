@@ -8,15 +8,15 @@
 use std::collections::BTreeMap;
 
 use crate::StoredSandboxLifecycle;
+use pplx_space_accounts::ClientId;
 use pplx_space_auto_lifecycle::{
     AutoLifecyclePolicy, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
 };
-use pplx_space_common_core::types::ClientId;
 use pplx_space_execution_spec::DiskIoLimits;
 use sqlx::types::JsonValue;
 
 use super::*;
-use crate::{SandboxCreate, SandboxStoreError, insert_unplaced};
+use crate::{SandboxCreate, insert_unplaced};
 
 const LEASE_SECONDS: i32 = 120;
 
@@ -294,8 +294,9 @@ async fn insert_unplaced_refuses_an_existing_id_in_every_lifecycle() -> TestResu
         )
         .await
         .expect_err("a duplicate id must be refused");
+        let error = sqlx::Error::from(error);
 
-        let SandboxStoreError::Database(sqlx::Error::Database(database)) = &error else {
+        let sqlx::Error::Database(database) = &error else {
             return Err(format!("{lifecycle}: not a database error: {error:?}").into());
         };
         assert!(database.is_unique_violation(), "{lifecycle}: {error:?}");
@@ -316,7 +317,9 @@ async fn insert_pooled_records_the_adopting_client() -> TestResult {
     let egress_profiles = inputs.egress_profiles();
     let id = SandboxId::new();
 
-    crate::insert_pooled(&db.pool, &inputs.create(id, &egress_profiles), None).await?;
+    let mut tx = db.pool.begin().await?;
+    crate::insert_pooled(&mut *tx, &inputs.create(id, &egress_profiles), None).await?;
+    tx.commit().await?;
 
     let recorded: Option<String> = sqlx::query_scalar(sql!(
         "SELECT activating_client_id FROM sandboxes WHERE id = $1"

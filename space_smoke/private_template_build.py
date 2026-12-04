@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import random
 import re
 import secrets
 import time
 import uuid
 from dataclasses import replace
 from functools import partial
+from threading import Event
 
 from space_smoke.adapters import (
     EcwConfig,
@@ -15,14 +17,33 @@ from space_smoke.adapters import (
     EcwSdk,
     KindHarness,
     _ecw_control_plane_json,
+    run_api_key_name,
 )
+from space_smoke.capabilities import EcwSandboxReconcileUnmatched, RateLimitProbe
 from space_smoke.fixtures import retry_sandbox_delete
 from space_smoke.runtime import (
     ResourceScope,
     ScenarioContext,
     SmokeConfigurationError,
+    cancellation_point,
+    cleanup_seconds_left,
+    primary_failure,
     run_concurrently,
 )
+from space_smoke.services import CREATE_LOOKUP_SECONDS, CREATE_RETURN_WAIT_SECONDS
+
+# The template delete route's answers to a lost lock race, by envelope code:
+# `contention_disposition` in `crates/l40_api/api/src/routes/admin/support.rs`,
+# rendered with `retryable: true` by the templates module's
+# `contention_envelope`. The run's sibling deletes run concurrently and can
+# lose such a race to each other.
+DELETE_CONTENTION_MESSAGES = {
+    "conflict": "operation conflicted with a concurrent admin write; retry the request",
+    "service_unavailable": "operation conflicted with a concurrent change; retry the request",
+}
+# The error envelope's retry contract: at most five attempts, backing off from
+# one second with jitter, a mutation replayed with the same Idempotency-Key.
+DELETE_ATTEMPTS = 5
 
 
 class PrivateTemplateBuildAssertions:
@@ -42,18 +63,28 @@ class PrivateTemplateBuildAssertions:
         )
         self.owner: EcwConfig | None = None
         self.foreign: EcwConfig | None = None
+        self.owner_org_id = ""
+        self.foreign_org_id = ""
         self.digest = ""
         self.templates: list[str] = []
 
+    def owner_probe(self) -> RateLimitProbe:
+        assert self.owner is not None
+        return EcwSdk(self.owner)
+
+    def foreign_probe(self) -> RateLimitProbe:
+        assert self.foreign is not None
+        return EcwSdk(self.foreign)
+
     def _key(self, org_id: str, user_id: str) -> EcwConfig:
-        key = secrets.token_hex(32)
+        name = run_api_key_name("build")
         self.resources.defer(
-            "delete run-owned build key",
-            lambda: self.kind.delete_api_key(key),
+            "revoke run-owned build key",
+            lambda: self.kind.revoke_api_key(name, org_id=org_id),
             critical=True,
         )
-        self.kind.seed_api_key(key, org_id=org_id, user_id=user_id)
-        return replace(self.config, api_key=key)
+        secret = self.kind.mint_api_key(name, org_id=org_id, user_id=user_id)
+        return replace(self.config, api_key=secret)
 
     def prepare(self) -> None:
         admin = self.kind.admin_request
@@ -71,6 +102,8 @@ class PrivateTemplateBuildAssertions:
         self.context.verify(owner_id != foreign_org, "build keys share an organization")
         self.owner = self._key(owner_id, owner_users[0]["id"])
         self.foreign = self._key(foreign_org, foreign_users[0]["id"])
+        self.owner_org_id = owner_id
+        self.foreign_org_id = foreign_org
         self.context.record("build_owner_org", owner_id)
         self.context.record("build_foreign_org", foreign_org)
         self._own_template(self.base)
@@ -98,6 +131,21 @@ class PrivateTemplateBuildAssertions:
         )
         self.context.record("private_base", self.base)
         self.context.record("private_base_digest", self.digest)
+
+    def build_shared_control_and_owner_children(self) -> None:
+        """The foreign tenant's shared-seed control and the owner's children, at once.
+
+        Neither build reads what the other makes: the control derives from the
+        shared seed under the foreign key, the owner's children from the
+        private base under the owner's. Both finish before the denials, so a
+        denial still follows a build the foreign key was seen to make.
+        """
+
+        failure = primary_failure(
+            run_concurrently([self.build_shared_control, self.build_owner_children])
+        )
+        if failure is not None:
+            raise failure
 
     def build_shared_control(self) -> None:
         assert self.foreign is not None
@@ -175,6 +223,7 @@ class PrivateTemplateBuildAssertions:
     def _build(self, config: EcwConfig, name: str, base: str, command: str) -> None:
         spec = self._allocate(config, name)
         path = f"/templates/{name}/builds/{spec['buildID']}"
+        cancellation_point()
         self._ecw(
             config,
             "POST",
@@ -204,6 +253,7 @@ class PrivateTemplateBuildAssertions:
             "space_smoke_instance": uuid.uuid4().hex,
         }
         created = []
+        returned = Event()
 
         def delete_sandbox() -> None:
             if created:
@@ -211,13 +261,39 @@ class PrivateTemplateBuildAssertions:
             else:
                 sdk.kill_matching(metadata)
 
+        def delete_created() -> None:
+            # An interrupted concurrent build can still be inside its create.
+            # Wait for it once, here and not in the delete's retries, within
+            # cleanup's time less a lookup, as Native creates do; then kill
+            # what it returned, or what its metadata finds.
+            left = cleanup_seconds_left()
+            returned.wait(
+                CREATE_RETURN_WAIT_SECONDS if left is None else max(0.0, left - CREATE_LOOKUP_SECONDS)
+            )
+            try:
+                retry_sandbox_delete(delete_sandbox)
+            except EcwSandboxReconcileUnmatched:
+                if created:
+                    retry_sandbox_delete(delete_sandbox)
+                    return
+                if not returned.is_set():
+                    raise RuntimeError(
+                        f"create space_smoke_instance={metadata['space_smoke_instance']} still in "
+                        "flight when cleanup ended; left for the leftover check"
+                    ) from None
+                raise
+
+        # Before the compensation is armed: a build cancelled here sends no
+        # create, so its cleanup has nothing to wait for.
+        cancellation_point()
         cleanup = self.resources.defer(
-            "delete derived-template sandbox",
-            lambda: retry_sandbox_delete(delete_sandbox),
-            critical=True,
+            "delete derived-template sandbox", delete_created, critical=True
         )
-        sandbox = sdk.create(template=name, timeout=120, metadata=metadata)
-        created.append(sandbox)
+        try:
+            sandbox = sdk.create(template=name, timeout=120, metadata=metadata)
+            created.append(sandbox)
+        finally:
+            returned.set()
         self.context.record(name + "_sandbox_id", sandbox.sandbox_id)
         result = sandbox.run(command)
         self.context.verify(
@@ -226,6 +302,10 @@ class PrivateTemplateBuildAssertions:
         cleanup.release()
 
     def _own_template(self, name: str) -> None:
+        # An interrupted concurrent build stops here, and before its build POST
+        # and its sandbox create: its cleanup may already be running and would
+        # not see what it created next.
+        cancellation_point()
         # One compensation, armed with the first template, deletes them all.
         if not self.templates:
             self.resources.defer(
@@ -254,7 +334,33 @@ class PrivateTemplateBuildAssertions:
 
     def _delete_template(self, name: str) -> None:
         admin = self.kind.admin_request
-        response = admin("DELETE", f"templates/{name}", expected=(202, 404))
+        # One key for every attempt, so a replay adopts the delete operation
+        # an attempt committed before it lost the race instead of adding one.
+        key = str(uuid.uuid4())
+        for attempt in range(1, DELETE_ATTEMPTS + 1):
+            response = admin(
+                "DELETE",
+                f"templates/{name}",
+                expected=(202, 404, 409, 503),
+                idempotency_key=key,
+            )
+            code = (response or {}).get("code")
+            if code not in DELETE_CONTENTION_MESSAGES:
+                break
+            status = 409 if code == "conflict" else 503
+            refusal = f"HTTP {status}: {response.get('message')}"
+            if (
+                response.get("retryable") is not True
+                or response.get("message") != DELETE_CONTENTION_MESSAGES[code]
+            ):
+                raise SmokeConfigurationError(f"Kind admin DELETE templates/{name}: {refusal}")
+            self.context.record(name + "_delete_contention_refusals", attempt)
+            self.context.verify(
+                attempt < DELETE_ATTEMPTS,
+                f"template {name} delete lost a lock race on all "
+                f"{DELETE_ATTEMPTS} attempts: {refusal}",
+            )
+            self.context.wait(2 ** (attempt - 1) * random.uniform(1, 1.5))
         if response and "operation_id" in response:
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:

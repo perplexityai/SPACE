@@ -2,7 +2,8 @@
 //! the shared worker pool. Ships default-disabled.
 //!
 //! Each tick: seed the singleton default generic `node_groups` row (idempotent,
-//! UUIDv7); label shared worker Nodes with [`NODE_GROUP_LABEL`].
+//! UUIDv7); label shared worker Nodes with
+//! [`SANDBOX_NODE_GROUP_LABEL`](pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL).
 //!
 //! The seed is the one `node_groups` write in SPACE that does not go through
 //! the admin API (`/admin/api/v1` on the shared host, `/v1` on the dedicated
@@ -74,7 +75,7 @@
 //! [`WorkerNodeLabels`] for kube (reflector scan, not a per-tick LIST).
 //! Production impls in [`store`] and [`kube`]; fakes in tests.
 
-use pplx_space_common_core::types::NodeGroupId;
+use pplx_space_node_model::NodeGroupId;
 
 use std::time::Duration;
 
@@ -85,10 +86,9 @@ use pplx_space_api::routes::admin::audit::{
     SYSTEM_ACTOR_NODE_GROUP_LABELER, SystemNodeGroupAuditEntry, record_node_group_system,
 };
 use pplx_space_api::routes::admin::node_groups::group_state_summary;
-use pplx_space_common_core::types::{
-    NodeGroupName, NodeGroupNameParseError, NodeGroupTemplatePolicy,
-};
 use pplx_space_durations::PositiveDuration;
+use pplx_space_node_model::{NodeGroupName, NodeGroupNameParseError, NodeGroupTemplatePolicy};
+use pplx_space_postgres_pool::DbError;
 
 use crate::env_config;
 
@@ -105,17 +105,9 @@ pub use kube::KubeWorkerNodes;
 pub use store::NodeGroupDbStore;
 pub use tick::Reconciler;
 
-/// Node label that binds a kube Node to its SPACE node group, re-exported from
-/// the canonical definition in `common-core`'s placement module.
-///
-/// Not defined here on purpose: `build_sandbox_pod` renders required
-/// nodeAffinity over this same key, so the writer and the reader must be the
-/// same string by construction rather than by two constants agreeing.
-#[cfg(feature = "kubernetes")]
-pub use pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL as NODE_GROUP_LABEL;
-
 /// Taint key carried by dedicated (org-owned) node-group nodes, re-exported
-/// from `common-core`'s placement module. The value is the owning org's UUID.
+/// from `pplx-space-sandbox-pod`'s placement module. The value is the owning
+/// org's UUID.
 ///
 /// Deliberately not `space.pplx.net/dedicated`, which is the cred-authority
 /// fence: only one taint per key+effect is allowed, and a reconciler enumerating
@@ -301,7 +293,8 @@ impl ReconcilerConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultNodeGroup {
     pub id: NodeGroupId,
-    /// `node_groups.name` — the value written to [`NODE_GROUP_LABEL`].
+    /// `node_groups.name` — the value written to
+    /// [`SANDBOX_NODE_GROUP_LABEL`](pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL).
     /// Parsed at the SQL boundary, so a row created out-of-band with an
     /// invalid slug surfaces as [`EnsureDefaultGroupError::InvalidName`]
     /// instead of reaching a Node label.
@@ -349,7 +342,7 @@ impl EnsuredDefaultGroup {
 #[derive(Debug, thiserror::Error)]
 pub enum EnsureDefaultGroupError {
     #[error("db error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[from] DbError),
     /// No default exists and the seed INSERT conflicted. Needs an operator
     /// decision, so retrying won't clear it.
     ///
@@ -414,7 +407,7 @@ pub trait NodeGroupSink: Send + Sync + 'static {
     /// rather than guessing — see the gate in [`Reconciler::tick`].
     fn non_default_group_count(
         &self,
-    ) -> impl std::future::Future<Output = Result<i64, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<i64, DbError>> + Send;
 }
 
 /// One worker Node as seen on the kube side.
@@ -447,7 +440,8 @@ pub struct WorkerNode {
     /// meaning "someone assigned a group" rather than "someone touched the
     /// Node".
     pub resource_version: String,
-    /// Current [`NODE_GROUP_LABEL`] value, if any.
+    /// Current [`SANDBOX_NODE_GROUP_LABEL`](pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL)
+    /// value, if any.
     pub node_group: Option<String>,
     /// Whether the node carries the [`DEDICATED_TAINT_KEY`] taint.
     /// Dedicated nodes are owned by the operator dedicated-group flow
@@ -501,7 +495,8 @@ pub trait WorkerNodeLabels: Send + Sync + 'static {
         node: &WorkerNode,
     ) -> impl std::future::Future<Output = Option<WorkerNode>> + Send;
 
-    /// Set [`NODE_GROUP_LABEL`]` = value` on one Node. Only ever called for
+    /// Set [`SANDBOX_NODE_GROUP_LABEL`](pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL)` = value`
+    /// on one Node. Only ever called for
     /// nodes that had no node-group label as of the [`Self::current_worker_node`]
     /// read immediately preceding it; the patch must carry
     /// `node.resource_version` as a precondition so a concurrent label by another

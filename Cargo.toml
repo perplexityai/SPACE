@@ -36,18 +36,23 @@ members = [
     "crates/test_support/mock/branching/key/provider/svc",
     "crates/l10_foundation/spaced/build",
     "crates/l40_api/spaced/guest/execution",
+    "crates/l40_api/spaced/guest/file/watch",
+    "crates/l40_api/spaced/guest/rpc/status",
     "crates/l20_domain/spaced/guest/protocol",
     "crates/l20_domain/spaced/protocol",
     "crates/l20_domain/spaced/update",
     "crates/l40_api/spaced/client",
     "crates/l40_api/spaced/guest/client",
     "crates/l40_api/spaced/guest/server",
+    "crates/l40_api/spaced/guest/port/forward",
     "crates/l40_api/spaced/guest/update",
     "crates/l40_api/spaced/host/client",
     "crates/l40_api/spaced/host/server",
     "crates/test_support/test/env",
     "crates/l10_foundation/bearer/token",
+    "crates/l10_foundation/token/review",
     "crates/l10_foundation/tokio/runtime",
+    "crates/l30_storage/accounts/store",
     "crates/l30_storage/sandbox/store",
     "crates/l30_storage/sandbox/quarantine/store",
     "crates/l30_storage/sandbox/teardown",
@@ -61,28 +66,40 @@ members = [
     "crates/l30_storage/sbx/mgr/migrations",
     "crates/l20_domain/sbx/mgr/protocol",
     "crates/l40_api/sbx/mgr/server",
+    "crates/l40_api/sbx/mgr/vm/diagnostics",
+    "crates/l40_api/sbx/mgr/node/mgr/transport",
     "crates/l30_storage/sbx/mgr/store",
     "crates/l10_foundation/rustls/provider",
+    "crates/l10_foundation/sql/codec",
     "crates/l10_foundation/sql/locator",
     "crates/l10_foundation/service/lifecycle",
     "crates/l10_foundation/service/mutex",
+    "crates/l10_foundation/keyed/lock",
+    "crates/l40_api/oci/image/mount",
     "crates/l10_foundation/sqlite",
     "crates/l10_foundation/unix/socket/path",
     "crates/l10_foundation/uds/peer/auth",
     "crates/l10_foundation/unix/socket/bind",
-    "crates/l10_foundation/valkey",
     "crates/l10_foundation/grpc/rate/limiter",
     "crates/l10_foundation/systemd/watchdog",
     "crates/l40_api/node/api/client",
     "crates/l40_api/node/api/server",
+    "crates/l40_api/node/id/file",
     "crates/l40_api/node/ctl/server",
+    "crates/l40_api/node/ctl/kubernetes",
     "crates/l40_api/node/ctl/client",
     "crates/l20_domain/k8s/node/id",
     "crates/test_support/node/api/sim",
     "crates/l40_api/node/mgr/client",
+    "crates/l20_domain/node/drain",
     "crates/l20_domain/node/mgr/protocol",
+    "crates/l20_domain/node/model",
+    "crates/l20_domain/sandbox/admission/model",
+    "crates/l20_domain/sandbox/model",
     "crates/l40_api/node/mgr/server",
     "crates/l30_storage/node/registration/store",
+    "crates/l30_storage/node/group/store",
+    "crates/l30_storage/node/template/inventory/store",
     "crates/l40_api/node/runtime/core",
     "crates/l40_api/node/runtime/manager/client",
     "crates/l40_api/node/runtime/manager/server",
@@ -90,38 +107,70 @@ members = [
     "crates/l20_domain/execution/common",
     "crates/l40_api/execution/catalog",
     "crates/l30_storage/runtime/environment/catalog/store",
+    "crates/l30_storage/runtime/upgrade/campaign/store",
     "crates/l30_storage/node/status/store",
+    "crates/l30_storage/node/execution/inventory/store",
     "crates/l30_storage/runtime/environment/policy/store",
     "crates/l20_domain/net/common",
+    "crates/l20_domain/net/egress/profiles",
     "crates/l10_foundation/transparent/proxy/socket",
+    "crates/l10_foundation/windows/vsock",
     "crates/l40_api/net/gateway/client",
     "crates/l20_domain/net/gateway/protocol",
     "crates/l40_api/net/gateway/server",
+    "crates/l40_api/net/gateway/reserved/dns",
     "crates/l40_api/build/mgr/engine",
     "crates/l40_api/build/mgr/client",
     "crates/l40_api/build/mgr/server",
+    "crates/l40_api/oci/guest/bundle",
     "crates/l10_foundation/object/store",
+    "crates/l10_foundation/storage/uri",
     "crates/l10_foundation/page/cache",
+    "crates/l10_foundation/content/hasher",
+    "crates/l10_foundation/zstd/file/codec",
+    "crates/l10_foundation/zstd/stream",
+    "crates/l10_foundation/upload/writer",
     "crates/l10_foundation/postgres/contention",
+    "crates/l10_foundation/redis/limiter",
+    "crates/l30_storage/sandbox/admission/store",
+    "crates/l40_api/sandbox/admission",
     "crates/l20_domain/public/api",
     "crates/l40_api/native/files",
     "crates/l40_api/public/api/http",
+    "crates/l40_api/public/operation/engine",
+    "crates/l40_api/accounts/auth",
     "crates/l40_api/api",
+    "crates/l40_api/federated/identity/resolver",
+    "crates/l40_api/substrate/core",
+    "crates/l40_api/substrate/direct",
+    "crates/l40_api/substrate/kubernetes",
+    "crates/l40_api/substrate/placement",
     "crates/l20_domain/api/route",
     "crates/l10_foundation/byte/size",
-    "crates/libs/common/core",
+    "crates/l10_foundation/domain/name",
+    "crates/l10_foundation/ip/cidr",
     "crates/l10_foundation/semver",
     "crates/l10_foundation/durations",
     "crates/l10_foundation/stopwatch",
+    "crates/l10_foundation/cgroup/v2",
+    "crates/l10_foundation/pidfd/process",
     "crates/l10_foundation/common/cli",
     "crates/l10_foundation/connection/admission",
     "crates/l10_foundation/common/grpc/transport",
     "crates/l10_foundation/grpc/lb",
-    "crates/l10_foundation/file/io",
+    "crates/l10_foundation/aes/gcm/stream",
+    "crates/l10_foundation/sparse/file",
+    "crates/l10_foundation/reflink",
+    "crates/l10_foundation/nofollow/fs",
+    "crates/l10_foundation/env/map",
+    "crates/l10_foundation/root/command",
+    "crates/l10_foundation/disk/headroom",
     "crates/l10_foundation/common/jobs",
     "crates/l10_foundation/lru/reaper",
     "crates/l10_foundation/common/proto/build",
     "crates/l10_foundation/work/coalescer",
+    "crates/l10_foundation/rollout/queue",
+    "crates/l10_foundation/idempotency/key",
     "crates/l40_api/rpc/auth",
     "crates/l40_api/grpc/server",
     "crates/l40_api/local/health",
@@ -129,9 +178,19 @@ members = [
     "crates/l30_storage/postgres/pool",
     "crates/l30_storage/sandbox/residency",
     "crates/l10_foundation/content/digest",
+    "crates/l10_foundation/fs/verity",
     "crates/l10_foundation/cpu/arch",
+    "crates/l10_foundation/cpu/admission",
+    "crates/l10_foundation/host/cpu",
+    "crates/l10_foundation/oci/registry",
     "crates/l40_api/data/plane/server",
+    "crates/l40_api/data/plane/sessions",
     "crates/test_support/db/test/fixtures",
+    "crates/l30_storage/sandbox/test/fixtures",
+    "crates/l30_storage/node/test/fixtures",
+    "crates/l30_storage/snapshot/test/fixtures",
+    "crates/l30_storage/public/operation/test/fixtures",
+    "crates/l30_storage/template/test/fixtures",
     "crates/l30_storage/db/migrate",
     "crates/l10_foundation/dependency/drain",
     "crates/l20_domain/ecw/credential",
@@ -139,19 +198,33 @@ members = [
     "crates/l10_foundation/aws/client",
     "crates/l10_foundation/s3/http/client",
     "crates/l10_foundation/env/vars",
+    "crates/l10_foundation/aws/imds",
     "crates/l10_foundation/test/hooks",
     "crates/l10_foundation/feature/flags",
     "crates/l20_domain/events",
+    "crates/l30_storage/data/plane/session/store",
+    "crates/l30_storage/direct/coordinator",
+    "crates/l30_storage/direct/store",
+    "crates/l30_storage/admin/audit/store",
     "crates/l30_storage/federated/grant/store",
+    "crates/l30_storage/firewall/rules/store",
+    "crates/l30_storage/public/operation/store",
+    "crates/l30_storage/node/runtime/manager/store",
+    "crates/l30_storage/build/mgr/store",
+    "crates/l30_storage/volmgr/store",
+    "crates/l30_storage/node/mgr/store",
     "crates/l40_api/ingress/admission",
     "crates/l10_foundation/metrics/emit",
     "crates/l10_foundation/grpc/metrics",
     "crates/l10_foundation/reconcile/metrics",
+    "crates/l40_api/sandbox/lifecycle",
     "crates/l40_api/sandbox/metrics",
     "crates/l10_foundation/observability",
+    "crates/l10_foundation/stream/relay",
     "crates/l40_api/internal/api/server",
     "crates/l10_foundation/k8s/ids",
     "crates/l10_foundation/kube/client",
+    "crates/l10_foundation/kube/leader/election",
     "crates/l20_domain/state/reconciliation",
     "crates/l20_domain/cluster/id",
     "crates/l20_domain/accounts",
@@ -160,25 +233,45 @@ members = [
     "crates/l10_foundation/guest/capability",
     "crates/l10_foundation/guest/status",
     "crates/l10_foundation/job/id",
+    "crates/l10_foundation/pty",
+    "crates/l10_foundation/uuid/id",
     "crates/l40_api/sandbox/grpc",
     "crates/l40_api/sandbox/pod",
     "crates/l10_foundation/request/id",
     "crates/l20_domain/execution/spec",
     "crates/l20_domain/template/runtime",
     "crates/l20_domain/template/manifest",
+    "crates/l20_domain/template/model",
+    "crates/l20_domain/snapshot/model",
+    "crates/l20_domain/artifact/model",
+    "crates/l20_domain/byok/model",
+    "crates/l20_domain/subject/model",
+    "crates/l20_domain/admin/protocol",
+    "crates/l20_domain/archive/model",
     "crates/l20_domain/policy/authority",
+    "crates/l20_domain/firewall/rules/model",
+    "crates/l20_domain/firewall/rules/protocol",
     "crates/l10_foundation/linux/ids",
+    "crates/l10_foundation/host/command",
+    "crates/l10_foundation/procfs",
     "crates/l10_foundation/host/linux",
+    "crates/l10_foundation/netns",
     "crates/l20_domain/host/layout",
     "crates/l40_api/node/disk/admission",
+    "crates/l40_api/template/builds",
     "crates/l40_api/template/cache/permissions",
     "crates/l20_domain/network/roles",
     "crates/l20_domain/auto/lifecycle/policy",
     "crates/l10_foundation/pii",
     "crates/l20_domain/rpc/contracts",
+    "crates/l20_domain/rpc/status/protocol",
     "crates/l10_foundation/btrfs",
+    "crates/l10_foundation/block/device",
     "crates/l20_domain/db/identity",
     "crates/l10_foundation/http/server",
+    "crates/l10_foundation/firecracker/api",
+    "crates/l10_foundation/path/protection",
+    "crates/l10_foundation/atomic/file",
     "crates/l40_api/cluster/controller/server",
     "crates/l30_storage/cluster/pool",
     "crates/l40_api/cluster/reconciler",
@@ -186,12 +279,20 @@ members = [
     "crates/l40_api/template/mgr/server",
     "crates/l40_api/template/mgr/client",
     "crates/l30_storage/template/mgr/store",
+    "crates/l30_storage/node/ctl/store",
+    "crates/l30_storage/template/release/store",
+    "crates/l30_storage/template/store",
+    "crates/l30_storage/template/release/original",
+    "crates/l30_storage/byok/store",
+    "crates/l30_storage/storage/vend/store",
     "crates/l40_api/template/publisher",
     "crates/l40_api/credmgr/client",
     "crates/l40_api/credmgr/server",
+    "crates/l40_api/credmgr/intermediate/ca",
     "crates/l20_domain/credential/injection",
     "crates/l40_api/credential/provider/client",
     "crates/l20_domain/credential/provider/proto",
+    "crates/l40_api/credential/references",
     "crates/l50_app/volmgr/svc",
     "crates/l40_api/volmgr/client",
     "crates/l40_api/volmgr/server",
@@ -213,7 +314,7 @@ edition = "2024"
 # on): that is the minimum we can prove green. Raise both together when bumping.
 # Edition 2024 independently requires >=1.85. Members inherit via
 # `rust-version.workspace = true`.
-rust-version = "1.99.1"
+rust-version = "1.100.0"
 authors = ["Perplexity AI"]
 license = "Apache-2.0"
 publish = false
@@ -326,6 +427,7 @@ rustls = { version = "0.23.46", default-features = false }
 schemars = "1"
 serde = "1"
 serde_json = "1"
+serde_path_to_error = "0.1"
 semver = "1"
 blake3 = "1.8.7"
 sha2 = "0.11"
@@ -334,6 +436,7 @@ socket2 = "0.6"
 # The published SQLx 0.9 bounds libsqlite3-sys below the patched SQLite release.
 # Pin upstream's compatibility fix until a registry release includes it.
 sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", default-features = false }
+syn = { version = "2", default-features = false }
 tempfile = "3"
 tar = "0.4.46"
 flate2 = "1"
@@ -363,6 +466,7 @@ tracing-log = "0.2"
 # tracing-opentelemetry 0.33 is the matching line for opentelemetry 0.32.
 tracing-opentelemetry = "0.33"
 tracing-subscriber = "0.3"
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 x509-parser = "0.18"
@@ -370,106 +474,181 @@ zeroize = "1"
 zstd = { version = "0.14.3", features = ["zstdmt"] }
 
 # internal
+pplx-space-accounts-auth = { path = "crates/l40_api/accounts/auth" }
 pplx-space-api = { path = "crates/l40_api/api" }
 pplx-space-api-route = { path = "crates/l20_domain/api/route" }
 pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
 pplx-space-s3-http-client = { path = "crates/l10_foundation/s3/http/client" }
 pplx-space-bearer-token = { path = "crates/l10_foundation/bearer/token" }
+pplx-space-token-review = { path = "crates/l10_foundation/token/review" }
 pplx-space-build-mgr = { path = "crates/l40_api/build/mgr/engine" }
 pplx-space-build-mgr-client = { path = "crates/l40_api/build/mgr/client" }
 pplx-space-build-mgr-server = { path = "crates/l40_api/build/mgr/server" }
+pplx-space-build-mgr-store = { path = "crates/l30_storage/build/mgr/store" }
+pplx-space-oci-guest-bundle = { path = "crates/l40_api/oci/guest/bundle" }
 pplx-space-byte-size = { path = "crates/l10_foundation/byte/size" }
-pplx-space-common-core = { path = "crates/libs/common/core" }
+pplx-space-domain-name = { path = "crates/l10_foundation/domain/name" }
+pplx-space-ip-cidr = { path = "crates/l10_foundation/ip/cidr" }
 pplx-space-durations = { path = "crates/l10_foundation/durations" }
 pplx-space-stopwatch = { path = "crates/l10_foundation/stopwatch" }
+pplx-space-cgroup-v2 = { path = "crates/l10_foundation/cgroup/v2" }
+pplx-space-pidfd-process = { path = "crates/l10_foundation/pidfd/process" }
 pplx-space-common-cli = { path = "crates/l10_foundation/common/cli" }
 pplx-space-connection-admission = { path = "crates/l10_foundation/connection/admission" }
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }
 pplx-space-grpc-lb = { path = "crates/l10_foundation/grpc/lb" }
-pplx-space-file-io = { path = "crates/l10_foundation/file/io" }
+pplx-space-aes-gcm-stream = { path = "crates/l10_foundation/aes/gcm/stream" }
+pplx-space-sparse-file = { path = "crates/l10_foundation/sparse/file" }
+pplx-space-reflink = { path = "crates/l10_foundation/reflink" }
+pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
+pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
+pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
+pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }
 pplx-space-lru-reaper = { path = "crates/l10_foundation/lru/reaper" }
 pplx-space-common-proto-build = { path = "crates/l10_foundation/common/proto/build" }
 pplx-space-work-coalescer = { path = "crates/l10_foundation/work/coalescer" }
+pplx-space-rollout-queue = { path = "crates/l10_foundation/rollout/queue" }
+pplx-space-idempotency-key = { path = "crates/l10_foundation/idempotency/key" }
 pplx-space-content-digest = { path = "crates/l10_foundation/content/digest" }
+pplx-space-fs-verity = { path = "crates/l10_foundation/fs/verity" }
 pplx-space-cpu-arch = { path = "crates/l10_foundation/cpu/arch" }
+pplx-space-cpu-admission = { path = "crates/l10_foundation/cpu/admission" }
+pplx-space-host-cpu = { path = "crates/l10_foundation/host/cpu" }
+pplx-space-oci-registry = { path = "crates/l10_foundation/oci/registry" }
 pplx-space-data-plane-server = { path = "crates/l40_api/data/plane/server" }
+pplx-space-data-plane-sessions = { path = "crates/l40_api/data/plane/sessions" }
 pplx-space-db-migrate = { path = "crates/l30_storage/db/migrate" }
 pplx-space-db-test-fixtures = { path = "crates/test_support/db/test/fixtures" }
+pplx-space-direct-coordinator = { path = "crates/l30_storage/direct/coordinator" }
+pplx-space-direct-store = { path = "crates/l30_storage/direct/store" }
 pplx-space-dependency-drain = { path = "crates/l10_foundation/dependency/drain" }
 pplx-space-ecw-credential = { path = "crates/l20_domain/ecw/credential" }
 pplx-space-env-vars = { path = "crates/l10_foundation/env/vars" }
+pplx-space-aws-imds = { path = "crates/l10_foundation/aws/imds" }
 pplx-space-test-hooks = { path = "crates/l10_foundation/test/hooks" }
 pplx-space-migration-checksums = { path = "crates/l10_foundation/migration/checksums" }
 pplx-space-execution-catalog = { path = "crates/l40_api/execution/catalog" }
 pplx-space-execution-common = { path = "crates/l20_domain/execution/common" }
 pplx-space-runtime-environment-catalog-store = { path = "crates/l30_storage/runtime/environment/catalog/store" }
 pplx-space-runtime-environment-policy-store = { path = "crates/l30_storage/runtime/environment/policy/store" }
+pplx-space-runtime-upgrade-campaign-store = { path = "crates/l30_storage/runtime/upgrade/campaign/store" }
 pplx-space-node-status-store = { path = "crates/l30_storage/node/status/store" }
+pplx-space-node-execution-inventory-store = { path = "crates/l30_storage/node/execution/inventory/store" }
 pplx-space-feature-flags = { path = "crates/l10_foundation/feature/flags" }
 pplx-space-events = { path = "crates/l20_domain/events" }
+pplx-space-accounts-store = { path = "crates/l30_storage/accounts/store" }
+pplx-space-data-plane-session-store = { path = "crates/l30_storage/data/plane/session/store" }
+pplx-space-admin-audit-store = { path = "crates/l30_storage/admin/audit/store" }
 pplx-space-federated-grant-store = { path = "crates/l30_storage/federated/grant/store" }
+pplx-space-firewall-rules-store = { path = "crates/l30_storage/firewall/rules/store" }
+pplx-space-public-operation-store = { path = "crates/l30_storage/public/operation/store" }
+pplx-space-node-runtime-manager-store = { path = "crates/l30_storage/node/runtime/manager/store" }
+pplx-space-node-mgr-store = { path = "crates/l30_storage/node/mgr/store" }
 pplx-space-ingress-admission = { path = "crates/l40_api/ingress/admission" }
 pplx-space-credmgr = { path = "crates/l40_api/credmgr/server" }
+pplx-space-credmgr-intermediate-ca = { path = "crates/l40_api/credmgr/intermediate/ca" }
 pplx-space-credmgr-client = { path = "crates/l40_api/credmgr/client" }
 pplx-space-credential-injection = { path = "crates/l20_domain/credential/injection" }
 pplx-space-credential-injection-store = { path = "crates/l30_storage/credential/injection/store" }
+pplx-space-byok-store = { path = "crates/l30_storage/byok/store" }
+pplx-space-storage-vend-store = { path = "crates/l30_storage/storage/vend/store" }
 pplx-space-credential-provider-client = { path = "crates/l40_api/credential/provider/client" }
 pplx-space-credential-provider-proto = { path = "crates/l20_domain/credential/provider/proto" }
+pplx-space-credential-references = { path = "crates/l40_api/credential/references" }
 pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
+pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }
 pplx-space-net-gateway = { path = "crates/l40_api/net/gateway/server" }
+pplx-space-net-gateway-reserved-dns = { path = "crates/l40_api/net/gateway/reserved/dns" }
 pplx-space-net-gateway-client = { path = "crates/l40_api/net/gateway/client" }
 pplx-space-net-gateway-protocol = { path = "crates/l20_domain/net/gateway/protocol" }
 pplx-space-node-api-client = { path = "crates/l40_api/node/api/client" }
 pplx-space-node-ctl-client = { path = "crates/l40_api/node/ctl/client" }
 pplx-space-node-api-server = { path = "crates/l40_api/node/api/server" }
+pplx-space-node-id-file = { path = "crates/l40_api/node/id/file" }
 pplx-space-node-ctl-server = { path = "crates/l40_api/node/ctl/server" }
+pplx-space-node-ctl-kubernetes = { path = "crates/l40_api/node/ctl/kubernetes" }
+pplx-space-node-ctl-store = { path = "crates/l30_storage/node/ctl/store" }
 pplx-space-k8s-node-id = { path = "crates/l20_domain/k8s/node/id" }
 pplx-space-node-api-sim = { path = "crates/test_support/node/api/sim" }
 pplx-space-node-mgr = { path = "crates/l40_api/node/mgr/server" }
 pplx-space-node-mgr-client = { path = "crates/l40_api/node/mgr/client" }
+pplx-space-node-drain = { path = "crates/l20_domain/node/drain" }
 pplx-space-node-mgr-protocol = { path = "crates/l20_domain/node/mgr/protocol" }
+pplx-space-node-model = { path = "crates/l20_domain/node/model" }
+pplx-space-node-group-store = { path = "crates/l30_storage/node/group/store" }
 pplx-space-node-registration-store = { path = "crates/l30_storage/node/registration/store" }
 pplx-space-node-runtime-core = { path = "crates/l40_api/node/runtime/core" }
 pplx-space-node-runtime-manager = { path = "crates/l40_api/node/runtime/manager/server" }
 pplx-space-node-runtime-manager-client = { path = "crates/l40_api/node/runtime/manager/client" }
 pplx-space-node-runtime-supervisor = { path = "crates/l40_api/node/runtime/supervisor" }
+pplx-space-node-template-inventory-store = { path = "crates/l30_storage/node/template/inventory/store" }
 pplx-space-net-common = { path = "crates/l20_domain/net/common" }
+pplx-space-net-egress-profiles = { path = "crates/l20_domain/net/egress/profiles" }
 pplx-space-transparent-proxy-socket = { path = "crates/l10_foundation/transparent/proxy/socket" }
+pplx-space-windows-vsock = { path = "crates/l10_foundation/windows/vsock" }
 pplx-space-object-store = { path = "crates/l10_foundation/object/store" }
+pplx-space-storage-uri = { path = "crates/l10_foundation/storage/uri" }
 pplx-space-page-cache = { path = "crates/l10_foundation/page/cache" }
+pplx-space-content-hasher = { path = "crates/l10_foundation/content/hasher" }
+pplx-space-zstd-file-codec = { path = "crates/l10_foundation/zstd/file/codec" }
+pplx-space-zstd-stream = { path = "crates/l10_foundation/zstd/stream" }
+pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
+pplx-space-redis-limiter = { path = "crates/l10_foundation/redis/limiter" }
+pplx-space-sandbox-admission = { path = "crates/l40_api/sandbox/admission" }
+pplx-space-sandbox-admission-model = { path = "crates/l20_domain/sandbox/admission/model" }
+pplx-space-sandbox-admission-store = { path = "crates/l30_storage/sandbox/admission/store" }
 pplx-space-public-api = { path = "crates/l20_domain/public/api" }
 pplx-space-native-files = { path = "crates/l40_api/native/files" }
 pplx-space-public-api-http = { path = "crates/l40_api/public/api/http" }
+pplx-space-public-operation-engine = { path = "crates/l40_api/public/operation/engine" }
 pplx-space-metrics-emit = { path = "crates/l10_foundation/metrics/emit" }
 pplx-space-grpc-metrics = { path = "crates/l10_foundation/grpc/metrics" }
 pplx-space-reconcile-metrics = { path = "crates/l10_foundation/reconcile/metrics" }
+pplx-space-sandbox-lifecycle = { path = "crates/l40_api/sandbox/lifecycle" }
 pplx-space-sandbox-metrics = { path = "crates/l40_api/sandbox/metrics" }
+pplx-space-sandbox-model = { path = "crates/l20_domain/sandbox/model" }
 pplx-space-observability = { path = "crates/l10_foundation/observability", default-features = false }
+pplx-space-stream-relay = { path = "crates/l10_foundation/stream/relay" }
 pplx-space-internal-api-server = { path = "crates/l40_api/internal/api/server" }
-pplx-space-internal-api-svc = { path = "crates/l50_app/internal/api/svc" }
 pplx-space-k8s-ids = { path = "crates/l10_foundation/k8s/ids" }
 pplx-space-kube-client = { path = "crates/l10_foundation/kube/client" }
+pplx-space-kube-leader-election = { path = "crates/l10_foundation/kube/leader/election" }
 pplx-space-cluster-id = { path = "crates/l20_domain/cluster/id" }
 pplx-space-accounts = { path = "crates/l20_domain/accounts" }
 pplx-space-federated-identity = { path = "crates/l20_domain/federated/identity" }
+pplx-space-federated-identity-resolver = { path = "crates/l40_api/federated/identity/resolver" }
 pplx-space-guest-process = { path = "crates/l20_domain/guest/process" }
 pplx-space-guest-capability = { path = "crates/l10_foundation/guest/capability" }
 pplx-space-guest-status = { path = "crates/l10_foundation/guest/status" }
 pplx-space-job-id = { path = "crates/l10_foundation/job/id" }
+pplx-space-pty = { path = "crates/l10_foundation/pty" }
+pplx-space-uuid-id = { path = "crates/l10_foundation/uuid/id" }
 pplx-space-sandbox-grpc = { path = "crates/l40_api/sandbox/grpc" }
 pplx-space-sandbox-pod = { path = "crates/l40_api/sandbox/pod" }
 pplx-space-request-id = { path = "crates/l10_foundation/request/id" }
 pplx-space-execution-spec = { path = "crates/l20_domain/execution/spec" }
 pplx-space-template-runtime = { path = "crates/l20_domain/template/runtime" }
 pplx-space-template-manifest = { path = "crates/l20_domain/template/manifest" }
+pplx-space-template-model = { path = "crates/l20_domain/template/model" }
+pplx-space-snapshot-model = { path = "crates/l20_domain/snapshot/model" }
+pplx-space-artifact-model = { path = "crates/l20_domain/artifact/model" }
+pplx-space-byok-model = { path = "crates/l20_domain/byok/model" }
+pplx-space-subject-model = { path = "crates/l20_domain/subject/model" }
+pplx-space-admin-protocol = { path = "crates/l20_domain/admin/protocol" }
+pplx-space-firewall-rules-model = { path = "crates/l20_domain/firewall/rules/model" }
+pplx-space-firewall-rules-protocol = { path = "crates/l20_domain/firewall/rules/protocol" }
 pplx-space-policy-authority = { path = "crates/l20_domain/policy/authority" }
 pplx-space-linux-ids = { path = "crates/l10_foundation/linux/ids" }
+pplx-space-host-command = { path = "crates/l10_foundation/host/command" }
+pplx-space-procfs = { path = "crates/l10_foundation/procfs" }
 pplx-space-host-linux = { path = "crates/l10_foundation/host/linux" }
+pplx-space-netns = { path = "crates/l10_foundation/netns" }
 pplx-space-host-layout = { path = "crates/l20_domain/host/layout" }
 pplx-space-node-disk-admission = { path = "crates/l40_api/node/disk/admission" }
+pplx-space-template-builds = { path = "crates/l40_api/template/builds" }
 pplx-space-template-cache-permissions = { path = "crates/l40_api/template/cache/permissions" }
 pplx-space-network-roles = { path = "crates/l20_domain/network/roles" }
 pplx-space-auto-lifecycle = { path = "crates/l20_domain/auto/lifecycle/policy" }
@@ -479,14 +658,24 @@ pplx-space-local-health = { path = "crates/l40_api/local/health" }
 pplx-space-service-host = { path = "crates/l40_api/service/host" }
 pplx-space-rpc-auth = { path = "crates/l40_api/rpc/auth" }
 pplx-space-rpc-contracts = { path = "crates/l20_domain/rpc/contracts" }
+pplx-space-rpc-status-protocol = { path = "crates/l20_domain/rpc/status/protocol" }
 pplx-space-btrfs = { path = "crates/l10_foundation/btrfs" }
+pplx-space-block-device = { path = "crates/l10_foundation/block/device" }
 pplx-space-db-identity = { path = "crates/l20_domain/db/identity" }
 pplx-space-http-server = { path = "crates/l10_foundation/http/server" }
+pplx-space-firecracker-api = { path = "crates/l10_foundation/firecracker/api" }
+pplx-space-path-protection = { path = "crates/l10_foundation/path/protection" }
+pplx-space-atomic-file = { path = "crates/l10_foundation/atomic/file" }
 pplx-space-cluster-controller-server = { path = "crates/l40_api/cluster/controller/server" }
 pplx-space-cluster-pool = { path = "crates/l30_storage/cluster/pool" }
 pplx-space-cluster-reconciler = { path = "crates/l40_api/cluster/reconciler" }
 pplx-space-cluster-trigger-queue = { path = "crates/l30_storage/cluster/trigger/queue" }
 pplx-space-sandbox-portability = { path = "crates/l30_storage/sandbox/portability" }
+pplx-space-sandbox-test-fixtures = { path = "crates/l30_storage/sandbox/test/fixtures" }
+pplx-space-node-test-fixtures = { path = "crates/l30_storage/node/test/fixtures" }
+pplx-space-snapshot-test-fixtures = { path = "crates/l30_storage/snapshot/test/fixtures" }
+pplx-space-public-operation-test-fixtures = { path = "crates/l30_storage/public/operation/test/fixtures" }
+pplx-space-template-test-fixtures = { path = "crates/l30_storage/template/test/fixtures" }
 pplx-space-sandbox-residency = { path = "crates/l30_storage/sandbox/residency" }
 pplx-space-sandbox-quarantine-store = { path = "crates/l30_storage/sandbox/quarantine/store" }
 pplx-space-sandbox-routability = { path = "crates/l30_storage/sandbox/routability" }
@@ -499,37 +688,51 @@ pplx-space-snapshot-store = { path = "crates/l30_storage/snapshot/store" }
 pplx-space-sbx-mgr-migrations = { path = "crates/l30_storage/sbx/mgr/migrations" }
 pplx-space-sbx-mgr = { path = "crates/l40_api/sbx/mgr/server" }
 pplx-space-sbx-mgr-client = { path = "crates/l40_api/sbx/mgr/client" }
+pplx-space-sbx-mgr-vm-diagnostics = { path = "crates/l40_api/sbx/mgr/vm/diagnostics" }
+pplx-space-sbx-mgr-node-mgr-transport = { path = "crates/l40_api/sbx/mgr/node/mgr/transport" }
 pplx-space-sbx-mgr-protocol = { path = "crates/l20_domain/sbx/mgr/protocol" }
 pplx-space-sbx-mgr-store = { path = "crates/l30_storage/sbx/mgr/store" }
 pplx-space-postgres-pool = { path = "crates/l30_storage/postgres/pool" }
 pplx-space-rustls-provider = { path = "crates/l10_foundation/rustls/provider" }
 pplx-space-semver = { path = "crates/l10_foundation/semver" }
+pplx-space-sql-codec = { path = "crates/l10_foundation/sql/codec" }
 pplx-space-sql-locator = { path = "crates/l10_foundation/sql/locator" }
 pplx-space-service-lifecycle = { path = "crates/l10_foundation/service/lifecycle" }
 pplx-space-state-reconciliation = { path = "crates/l20_domain/state/reconciliation" }
+pplx-space-substrate = { path = "crates/l40_api/substrate/core" }
+pplx-space-substrate-direct = { path = "crates/l40_api/substrate/direct" }
+pplx-space-substrate-kubernetes = { path = "crates/l40_api/substrate/kubernetes" }
+pplx-space-substrate-placement = { path = "crates/l40_api/substrate/placement" }
 pplx-space-service-mutex = { path = "crates/l10_foundation/service/mutex" }
+pplx-space-keyed-lock = { path = "crates/l10_foundation/keyed/lock" }
+pplx-space-oci-image-mount = { path = "crates/l40_api/oci/image/mount" }
 pplx-space-sqlite = { path = "crates/l10_foundation/sqlite" }
 pplx-space-systemd-watchdog = { path = "crates/l10_foundation/systemd/watchdog" }
 pplx-space-spaced-build = { path = "crates/l10_foundation/spaced/build" }
 pplx-space-spaced-guest-protocol = { path = "crates/l20_domain/spaced/guest/protocol" }
 pplx-space-spaced-guest-execution = { path = "crates/l40_api/spaced/guest/execution" }
+pplx-space-spaced-guest-file-watch = { path = "crates/l40_api/spaced/guest/file/watch" }
+pplx-space-spaced-guest-rpc-status = { path = "crates/l40_api/spaced/guest/rpc/status" }
 pplx-space-spaced-protocol = { path = "crates/l20_domain/spaced/protocol" }
 pplx-space-spaced-update = { path = "crates/l20_domain/spaced/update" }
 pplx-space-spaced-guest-update = { path = "crates/l40_api/spaced/guest/update" }
 pplx-space-spaced-client = { path = "crates/l40_api/spaced/client" }
 pplx-space-spaced-guest-client = { path = "crates/l40_api/spaced/guest/client" }
 pplx-space-spaced-guest-server = { path = "crates/l40_api/spaced/guest/server" }
+pplx-space-spaced-guest-port-forward = { path = "crates/l40_api/spaced/guest/port/forward" }
 pplx-space-spaced-host-client = { path = "crates/l40_api/spaced/host/client" }
 pplx-space-spaced-host-server = { path = "crates/l40_api/spaced/host/server" }
 pplx-space-template-mgr = { path = "crates/l40_api/template/mgr/server" }
 pplx-space-template-mgr-client = { path = "crates/l40_api/template/mgr/client" }
 pplx-space-template-mgr-store = { path = "crates/l30_storage/template/mgr/store" }
+pplx-space-template-release-store = { path = "crates/l30_storage/template/release/store" }
+pplx-space-template-release-original = { path = "crates/l30_storage/template/release/original" }
+pplx-space-template-store = { path = "crates/l30_storage/template/store" }
 pplx-space-template-publisher = { path = "crates/l40_api/template/publisher" }
 pplx-space-test-env = { path = "crates/test_support/test/env" }
 pplx-space-unix-socket-path = { path = "crates/l10_foundation/unix/socket/path" }
 pplx-space-uds-peer-auth = { path = "crates/l10_foundation/uds/peer/auth" }
 pplx-space-unix-socket-bind = { path = "crates/l10_foundation/unix/socket/bind" }
-pplx-space-valkey = { path = "crates/l10_foundation/valkey" }
 pplx-space-grpc-rate-limiter = { path = "crates/l10_foundation/grpc/rate/limiter" }
 pplx-space-tokio-runtime = { path = "crates/l10_foundation/tokio/runtime" }
 [profile.release]
@@ -545,6 +748,9 @@ opt-level = 1
 [profile.test.package.pplx-space-sbx-mgr]
 opt-level = 1
 
+[profile.test.package.pplx-space-substrate-kubernetes]
+opt-level = 1
+
 # Dependencies whose test cost is the compiled work itself, not the Rust
 # around it, so the debug profile's opt-level 0 lands directly on wall time.
 #
@@ -553,9 +759,13 @@ opt-level = 1
 # term in the SQLite-heavy suites. `bcrypt` and `blowfish` are the same shape —
 # a cost-12 hash is 4096 Blowfish key schedules, and each password-handling
 # test pays for several. `sha2` hashes mebibytes of rootfs images in the
-# template-mgr tests; in CI, optimizing it took those tests from 27 s to 8 s
-# in total. Optimizing every dependency (`"*"`) instead added 3.5 minutes to a
-# test build without a cached copy and made the test run no faster.
+# zstd-file-codec round-trip tests; in CI, optimizing it took the rootfs tests
+# from 27 s to 8 s in total. `md-5` computes the `Content-MD5` of every upload
+# body, in the object-store multipart tests on both the client and their fake
+# S3, over tens of MiB per test; optimizing it cut the two slowest of those
+# tests' run time by a third or more. Optimizing every dependency (`"*"`)
+# instead added 3.5 minutes to a test build without a cached copy and made the
+# test run no faster.
 #
 # Scoped to `test` because that is where the cost falls; the `release` profile
 # already optimizes these and `dev` builds nothing that runs them in a loop.
@@ -569,6 +779,37 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.md-5]
+opt-level = 3
+
+# archcheck's repository test runs every rule over the whole tree: each
+# `pattern_ratchet` instance matches its regexes and globs against every
+# production file. That matching and archcheck's own loops around it are the
+# test's cost, so archcheck is optimized together with the regex and glob
+# crates it spends it in. Unoptimized, the test took 5.9 s alone and up to
+# 18 s in CI; optimized, it takes 0.9 s. Optimizing only the regex crates left
+# it at 2.9 s, and only archcheck at 3.6 s. This adds about 4 s to a test build
+# without a cached copy and 10 s to one after an archcheck change. `syn`, which
+# archcheck parses Rust sources with, is left out: optimizing it saved 0.03 s
+# here, and because every procedural macro compiles it, it cost about 5 s more.
+[profile.test.package.pplx-space-archcheck]
+opt-level = 3
+
+[profile.test.package.regex-automata]
+opt-level = 3
+
+[profile.test.package.regex-syntax]
+opt-level = 3
+
+[profile.test.package.aho-corasick]
+opt-level = 3
+
+[profile.test.package.memchr]
+opt-level = 3
+
+[profile.test.package.globset]
 opt-level = 3
 
 [profile.dev-release]

@@ -1,5 +1,18 @@
-use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{SandboxId, SnapshotId};
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_model::{NodeManagedBy, SubstrateKind};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity,
+};
+use pplx_space_sandbox_store::SandboxCreate;
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use uuid::Uuid;
 
 use super::*;
@@ -10,10 +23,13 @@ use crate::proto::{
     PublishedSandboxState,
 };
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDb, insert_ready_worker_node,
-    try_pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
 };
+use pplx_space_node_status_store::test_support::snapshot_stamps;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind as ProtoArtifactKind, PendingLocalBackup};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -23,6 +39,39 @@ use tonic::Request;
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
+
+/// A create of `sandbox_id` under the seed user, managed by `managed_by`,
+/// with the default network policy as its override.
+fn sandbox_create(sandbox_id: SandboxId, managed_by: SubstrateKind) -> SandboxCreate<'static> {
+    static POLICY: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())
+            .expect("the default network policy serializes")
+    });
+    static ENV: BTreeMap<String, String> = BTreeMap::new();
+    static METADATA: std::sync::LazyLock<pplx_space_sandbox_store::SandboxMetadata> =
+        std::sync::LazyLock::new(BTreeMap::new);
+    static AUTO_LIFECYCLE: std::sync::LazyLock<AutoLifecyclePolicy> =
+        std::sync::LazyLock::new(AutoLifecyclePolicy::default);
+    SandboxCreate {
+        id: sandbox_id,
+        name: None,
+        user_id: UserId::from_uuid(SEED_USER_ID),
+        org_id: OrgId::from_uuid(SEED_ORG_ID),
+        managed_by: managed_by.as_str(),
+        template: "base",
+        content_hash: "sha256:base",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: DiskIoLimits::default(),
+        env: &ENV,
+        metadata: &METADATA,
+        auto_lifecycle: &AUTO_LIFECYCLE,
+        network_policy_override_json: Some(&POLICY),
+        egress_profiles: &[],
+        activating_client_id: None,
+    }
+}
 
 struct Mirror {
     db: TestDb,
@@ -61,76 +110,110 @@ impl Mirror {
     /// Every test that seeds a snapshot to exercise artifact identity
     /// therefore exercises it alone, and the two tests that want the second
     /// disjunct call [`Mirror::pin_marker`] to opt in.
+    ///
+    /// Reached as a Kubernetes suspend whose pod went missing leaves it: a
+    /// pool claim onto this node, then the finalize that clears a stale
+    /// marker. Unplaced with no active node, its target still this node.
     async fn suspended_sandbox(&self) -> TestResult<SandboxId> {
+        let sandbox_id = self.pooled_sandbox(SubstrateKind::Kubernetes).await?;
+        let mut tx = Db::from(self.pool().clone()).begin().await?;
+        pplx_space_sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(
+            &mut tx, sandbox_id, true,
+        )
+        .await?;
+        tx.commit().await?;
+        let record = pplx_space_sandbox_store::get(self.pool(), sandbox_id)
+            .await?
+            .ok_or("the pooled sandbox has a row")?;
+        (record.lifecycle == "suspended" && record.target_node_id == Some(self.node_id))
+            .then_some(sandbox_id)
+            .ok_or_else(|| format!("the finalize left {record:?}").into())
+    }
+
+    /// A Direct sandbox created onto this node and suspended there: `started`
+    /// with `active_node_id` alone naming the node, which a Direct create
+    /// writes, then the Direct suspend's stamp.
+    async fn direct_suspended_sandbox(&self) -> TestResult<SandboxId> {
+        let sandbox_id = self.started_direct_sandbox().await?;
+        stamp_action_lifecycle(self.pool(), sandbox_id, ActionStamp::Suspend)
+            .await?
+            .then_some(sandbox_id)
+            .ok_or_else(|| "a started sandbox admits the suspend stamp".into())
+    }
+
+    /// A Direct sandbox created onto this node: `started`, placed on it
+    /// through `active_node_id`.
+    async fn started_direct_sandbox(&self) -> TestResult<SandboxId> {
         let sandbox_id = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, active_node_id,
-                 target_node_id, managed_by, network_policy_override_json,
-                 network_policy_generation, placement_changed_at
-             )
-             VALUES ($1, $2, $3, 'suspended', 'on_node', NULL, $4, 'k8s', $5, 1, NOW())"
-        ))
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(self.node_id)
-        .bind(sqlx::types::Json(
-            &pplx_space_net_common::NetworkPolicyV1::default(),
-        ))
-        .execute(self.pool())
+        pplx_space_sandbox_store::insert_unplaced(
+            self.pool(),
+            &sandbox_create(sandbox_id, SubstrateKind::Space),
+            false,
+            None,
+            0,
+        )
+        .await?;
+        pplx_space_sandbox_store::create::finalize_created(
+            self.pool(),
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(self.node_id),
+            true,
+            None,
+        )
+        .await?
+        .then_some(sandbox_id)
+        .ok_or_else(|| "a creating sandbox admits its finalize".into())
+    }
+
+    /// A sandbox of `managed_by` a pool claim put on this node: `paused`,
+    /// both attachment columns naming it.
+    async fn pooled_sandbox(&self, managed_by: SubstrateKind) -> TestResult<SandboxId> {
+        let sandbox_id = SandboxId::new();
+        pplx_space_sandbox_store::insert_pooled(
+            &mut *self.pool().acquire().await?,
+            &sandbox_create(sandbox_id, managed_by),
+            Some(self.node_id),
+        )
         .await?;
         Ok(sandbox_id)
     }
 
-    /// A `snapshots` row for one exact artifact, plus the storage location
-    /// every real snapshot row carries from the moment it is inserted.
-    ///
-    /// `age` back-dates `snapshots.timestamp`. The delete guard reads no
-    /// timestamp — both its arms are keyed on artifact identity — so this
-    /// only keeps rows distinguishable in a fixture that seeds several, and
-    /// matches production, where a snapshot predates the census that notices
-    /// it.
+    /// A `snapshots` row for one exact artifact, with the storage location
+    /// every snapshot row carries from the moment it is inserted:
+    /// `snapshot_store::insert` writes it at `BeginArtifactBackup`, before a
+    /// byte is uploaded, so a `creating` row has one too.
     async fn snapshot(
         &self,
         sandbox_id: SandboxId,
         artifact_id: Uuid,
         kind: ArtifactKind,
         state: &str,
-        age: Duration,
     ) -> TestResult<SnapshotId> {
         let snapshot_id = SnapshotId::new();
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (
-                 id, sandbox_id, type, state, source_node_id, org_id,
-                 local_artifact_id, artifact_kind, artifact_origin, timestamp
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $3, 'suspend',
-                     NOW() - make_interval(secs => $8))"
-        ))
-        .bind(snapshot_id)
-        .bind(sandbox_id)
-        .bind(kind.as_str())
-        .bind(state)
-        .bind(self.node_id)
-        .bind(SEED_ORG_ID)
-        .bind(artifact_id)
-        .bind(age.as_secs_f64())
-        .execute(self.pool())
-        .await?;
-        // `snapshot_store::insert` writes the storage location at
-        // `BeginArtifactBackup`, before a byte is uploaded, so a `creating`
-        // row has one too. Seeding it only for `ready` rows would make the
-        // durability probe pass for the right answer by the wrong mechanism —
-        // a missing join partner rather than a non-terminal state.
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations
-                 (snapshot_id, storage_connection_string, org_id)
-             VALUES ($1, 's3://space-test/pending-backup', $2)"
-        ))
-        .bind(snapshot_id)
-        .bind(SEED_ORG_ID)
-        .execute(self.pool())
+        let snapshot_kind = match kind {
+            ArtifactKind::Disk => SnapshotKind::Disk,
+            ArtifactKind::Full => SnapshotKind::Full,
+        };
+        pplx_space_snapshot_store::insert(
+            &mut *self.pool().acquire().await?,
+            &NewSnapshot::new(
+                snapshot_id,
+                sandbox_id,
+                snapshot_kind,
+                state.parse::<SnapshotState>()?,
+                OrgId::from_uuid(SEED_ORG_ID),
+                ExactStorageUri::parse(&format!("s3://space-test/{snapshot_id}?region=us-east-1"))?,
+            )
+            .with_source_node_id(Some(self.node_id))
+            .with_artifact(SnapshotArtifact::new(
+                Some(LocalArtifactId::from_uuid(artifact_id)),
+                kind,
+                ArtifactOrigin::Suspend,
+                None,
+            )?),
+        )
         .await?;
         Ok(snapshot_id)
     }
@@ -145,24 +228,19 @@ impl Mirror {
         artifact_id: Uuid,
         kind: ArtifactKind,
     ) -> TestResult<()> {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = $3,
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(artifact_id)
-        .bind(kind.as_str())
-        .execute(self.pool())
+        pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+            &mut *self.pool().acquire().await?,
+            sandbox_id,
+            Some((LocalArtifactId::from_uuid(artifact_id), kind)),
+            ArtifactOrigin::Suspend,
+        )
         .await?;
         Ok(())
     }
 
     /// Move the sandbox off this mirror's node, the way a restore elsewhere
-    /// does: placement writes `target_node_id = placed.node_id`, so both
-    /// attachment columns name the new node.
+    /// does: its pod's placement writes both attachment columns, so both name
+    /// the new node.
     ///
     /// The delete guard's departed-marker arm requires this. A durable marker does
     /// not by itself order the marker against the queued artifact — the marker
@@ -173,18 +251,18 @@ impl Mirror {
     async fn relocate_to_other_node(&self, sandbox_id: SandboxId) -> TestResult<NodeId> {
         let other_node_id = NodeId::new();
         insert_ready_worker_node(self.pool(), other_node_id).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = $2,
-                    target_node_id = $2,
-                    placement = 'on_node'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(other_node_id)
-        .execute(self.pool())
-        .await?;
+        self.place_pod_on(sandbox_id, other_node_id).await?;
         Ok(other_node_id)
+    }
+
+    /// Record `node_id` as the node the sandbox's pod was scheduled on: both
+    /// attachment columns name it.
+    async fn place_pod_on(&self, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
+        let mut tx = Db::from(self.pool().clone()).begin().await?;
+        pplx_space_sandbox_store::wake::record_pod_node_placement(&mut tx, sandbox_id, node_id)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Give the sandbox a direct route naming a *different* node, without
@@ -196,72 +274,55 @@ impl Mirror {
     async fn route_to_other_node(&self, sandbox_id: SandboxId) -> TestResult<NodeId> {
         let other_node_id = NodeId::new();
         insert_ready_worker_node(self.pool(), other_node_id).await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities (
-                 sandbox_id, route_generation, current_node_id, substrate_kind,
-                 execution_generation, activation_attempt_id
-             )
-             VALUES ($1, 1, $2, 'space', 1, $3)"
-        ))
-        .bind(sandbox_id)
-        .bind(other_node_id)
-        .bind(Uuid::now_v7())
-        .execute(self.pool())
+        let identity = SandboxRouteIdentity::try_new(
+            sandbox_id,
+            RouteGeneration::INITIAL,
+            other_node_id,
+            NodeManagedBy::Space,
+            ExecutionGeneration::new(1)?,
+            SandboxActivationAttemptId::new(),
+            None,
+        )?;
+        let accepted = pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *self.pool().acquire().await?,
+            &identity,
+        )
         .await?;
-        Ok(other_node_id)
+        accepted
+            .then_some(other_node_id)
+            .ok_or_else(|| "a sandbox with no route must accept its first one".into())
     }
 
-    /// Mark the sandbox `deleted` without removing the row, the way the census
-    /// prune does when a node stops reporting a space-managed sandbox.
+    /// Mark this node's Direct sandboxes that a census omits `deleted`
+    /// without removing their rows: the census prune of an empty complete
+    /// inventory, without the rest of the publication.
     ///
     /// The queue row survives: the foreign key cascades on a row *delete*, and
     /// a tombstone is not one.
-    async fn tombstone(&self, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(self.pool())
-        .await?;
+    async fn tombstone_absent_direct_sandboxes(&self) -> TestResult {
+        let mut tx = Db::from(self.pool().clone()).begin().await?;
+        let ids =
+            pplx_space_sandbox_store::ingest::census_prune_candidates(&mut tx, self.node_id, &[])
+                .await?;
+        pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut tx, &ids)
+            .await?;
+        crate::status::prune_absent_node_sandboxes(&mut tx, self.node_id, &ids).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Detach the sandbox from every node in `sandboxes`, leaving any direct
     /// route as the only signal that names one.
     async fn unplace(&self, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = NULL,
-                    target_node_id = NULL,
-                    placement = 'unplaced'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(self.pool())
-        .await?;
-        Ok(())
-    }
-
-    /// Attach the sandbox to this mirror's node through `active_node_id`
-    /// alone, clearing `target_node_id`.
-    ///
-    /// The distinction matters to the residency union: with the target column
-    /// also naming this node, a predicate that consulted only the direct
-    /// route and `active_node_id` would still be caught by the target
-    /// disjunct, and the fixture would not discriminate.
-    async fn attach_active_only(&self, sandbox_id: SandboxId) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = $2,
-                    target_node_id = NULL,
-                    placement = 'on_node'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(self.node_id)
-        .execute(self.pool())
-        .await?;
-        Ok(())
+        let unplaced =
+            pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
+                &mut *self.pool().acquire().await?,
+                sandbox_id,
+            )
+            .await?;
+        unplaced
+            .then_some(())
+            .ok_or_else(|| "only a stopped sandbox refuses the unplace".into())
     }
 
     /// A queue row as a prior census would have left it. `created_at` takes
@@ -273,57 +334,46 @@ impl Mirror {
         artifact_id: Uuid,
         kind: ArtifactKind,
     ) -> TestResult<()> {
-        sqlx::query(sql!(
-            "INSERT INTO node_local_backup_pending
-                 (node_id, sandbox_id, artifact_id, artifact_kind)
-             VALUES ($1, $2, $3, $4)"
-        ))
-        .bind(self.node_id)
-        .bind(sandbox_id)
-        .bind(artifact_id)
-        .bind(kind.as_str())
-        .execute(self.pool())
+        let written = pplx_space_sandbox_store::node_local_backup_pending::upsert_reported(
+            self.pool(),
+            self.node_id,
+            &[sandbox_id],
+            &[LocalArtifactId::from_uuid(artifact_id)],
+            &[kind],
+        )
         .await?;
-        Ok(())
+        (written == 1)
+            .then_some(())
+            .ok_or_else(|| "the queue row's sandbox must exist".into())
     }
 
     async fn queue(&self) -> TestResult<Vec<(SandboxId, Uuid, String)>> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT sandbox_id, artifact_id, artifact_kind
-               FROM node_local_backup_pending
-              WHERE node_id = $1
-              ORDER BY sandbox_id"
-        ))
-        .bind(self.node_id)
-        .fetch_all(self.pool())
-        .await?)
+        Ok(
+            pplx_space_sandbox_store::test_support::reads::node_local_backup_rows(
+                self.pool(),
+                self.node_id,
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.sandbox_id, row.artifact_id.as_uuid(), row.artifact_kind))
+            .collect(),
+        )
     }
 
     async fn gate(&self) -> TestResult<Option<OffsetDateTime>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT local_backup_inventory_reported_at
-               FROM node_status_snapshots
-              WHERE node_id = $1"
-        ))
-        .bind(self.node_id)
-        .fetch_one(self.pool())
-        .await?)
+        Ok(snapshot_stamps(self.pool(), self.node_id)
+            .await?
+            .ok_or("the node must have a snapshot")?
+            .local_backup_inventory_reported_at)
     }
 
-    async fn backdate_gate(&self) -> TestResult<OffsetDateTime> {
-        sqlx::query(sql!(
-            "UPDATE node_status_snapshots
-                SET local_backup_inventory_reported_at =
-                        local_backup_inventory_reported_at - make_interval(hours => 1)
-              WHERE node_id = $1"
-        ))
-        .bind(self.node_id)
-        .execute(self.pool())
-        .await?;
+    /// The gate a census just stamped. Each publication stamps at its own
+    /// transaction's clock, so a later stamp is strictly later.
+    async fn stamped_gate(&self) -> TestResult<OffsetDateTime> {
         Ok(self
             .gate()
             .await?
-            .expect("back-dating requires an already-stamped gate"))
+            .expect("a mirrored census must stamp the gate"))
     }
 
     async fn publish(&self, census: Census) -> Result<(), tonic::Status> {
@@ -441,15 +491,17 @@ async fn decide_for(
     state_only: BTreeSet<SandboxId>,
 ) -> TestResult<PendingLocalBackupCensus> {
     let reported = pending.map(|pending| PendingLocalBackupReport { pending });
-    let mut conn = mirror.pool().acquire().await?;
-    Ok(decide(
-        &mut conn,
+    let mut tx = Db::from(mirror.pool().clone()).begin().await?;
+    let census = decide(
+        &mut tx,
         reported.as_ref(),
         prune,
         &state_only,
         mirror.node_id,
     )
-    .await?)
+    .await?;
+    tx.commit().await?;
+    Ok(census)
 }
 
 fn declined(census: &PendingLocalBackupCensus) -> Option<LocalBackupQueueOutcome> {
@@ -748,7 +800,7 @@ async fn the_gate_advances_on_every_accepted_census() -> TestResult {
         return Ok(());
     };
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
-    let first = mirror.backdate_gate().await?;
+    let first = mirror.stamped_gate().await?;
 
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
     let second = mirror.gate().await?.expect("a mirrored census must stamp");
@@ -824,13 +876,7 @@ async fn an_absent_artifact_with_a_durable_copy_leaves_the_queue() -> TestResult
         .seed_queue_row(sandbox_id, artifact_id, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(300),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "ready")
         .await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;
@@ -855,13 +901,7 @@ async fn an_absent_artifact_with_no_durable_copy_is_kept_and_counted() -> TestRe
     // An upload that started and never finished is not a durable copy, and it
     // is the shape most likely to be mistaken for one.
     mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(300),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "creating")
         .await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;
@@ -907,13 +947,7 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
         .seed_queue_row(released, released_artifact, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            released,
-            released_artifact,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(300),
-        )
+        .snapshot(released, released_artifact, ArtifactKind::Full, "ready")
         .await?;
 
     // Absent with only an unfinished upload: kept, and counted as a casualty.
@@ -923,13 +957,7 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
         .seed_queue_row(casualty, casualty_artifact, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            casualty,
-            casualty_artifact,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(300),
-        )
+        .snapshot(casualty, casualty_artifact, ArtifactKind::Full, "creating")
         .await?;
 
     // Reported *and* tombstoned. The census prune mints `deleted` from absence
@@ -939,12 +967,19 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
     // gap and alerted an inventory disagreement that had not happened. Without
     // this row in the fixture, restoring that guard leaves every assertion
     // below green.
-    let reported_tombstone = mirror.suspended_sandbox().await?;
+    let reported_tombstone = mirror.direct_suspended_sandbox().await?;
     let tombstone_artifact = Uuid::now_v7();
     mirror
         .seed_queue_row(reported_tombstone, tombstone_artifact, ArtifactKind::Full)
         .await?;
-    mirror.tombstone(reported_tombstone).await?;
+    mirror.tombstone_absent_direct_sandboxes().await?;
+    let tombstoned = pplx_space_sandbox_store::get(mirror.pool(), reported_tombstone)
+        .await?
+        .ok_or("the prune keeps the tombstoned row")?
+        .lifecycle;
+    if tombstoned != "deleted" {
+        return Err(format!("the census prune left the row {tombstoned}").into());
+    }
 
     // Reported, but the control plane has no row for it: the upsert's `EXISTS`
     // filters it out, so it is the whole of the reported-minus-upserted gap.
@@ -965,20 +1000,19 @@ async fn the_reconcile_counts_agree_with_the_rows_it_leaves() -> TestResult {
         panic!("a well-formed report on an accepted census must mirror");
     };
 
-    let mut conn = mirror.pool().acquire().await?;
-    let counts = reconcile(&mut conn, mirror.node_id, &report).await?;
+    let mut tx = Db::from(mirror.pool().clone()).begin().await?;
+    let counts = reconcile(&mut tx, mirror.node_id, &report).await?;
+    tx.commit().await?;
 
     // Re-derive from the rows rather than restating the expected numbers, so a
     // wrong derivation fails here even if the fixture drifts.
-    let (rows, absent_rows): (i64, i64) = sqlx::query_as(sql!(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT (sandbox_id = ANY($2)))
-           FROM node_local_backup_pending
-          WHERE node_id = $1"
-    ))
-    .bind(mirror.node_id)
-    .bind(vec![reported_again, reported_tombstone])
-    .fetch_one(&mut *conn)
-    .await?;
+    let left = mirror.queue().await?;
+    let rows = i64::try_from(left.len())?;
+    let absent_rows = i64::try_from(
+        left.iter()
+            .filter(|(sandbox_id, _, _)| ![reported_again, reported_tombstone].contains(sandbox_id))
+            .count(),
+    )?;
 
     assert_eq!(
         (counts.depth as i64, counts.retained_absent as i64),
@@ -1027,21 +1061,16 @@ async fn an_absent_artifact_whose_sandbox_moved_on_leaves_the_queue() -> TestRes
     let queued_artifact = Uuid::now_v7();
     let marker_artifact = Uuid::now_v7();
     mirror
-        .seed_queue_row(sandbox_id, queued_artifact, ArtifactKind::Full)
-        .await?;
-    mirror
         .pin_marker(sandbox_id, marker_artifact, ArtifactKind::Full)
         .await?;
-    // Stamped *older* than the queue row, so no timestamp ordering could
-    // justify the delete — only the marker can.
+    // Registered before the queue row, so its `timestamp` is older than the
+    // row's `created_at`: no timestamp ordering could justify the delete —
+    // only the marker can.
     mirror
-        .snapshot(
-            sandbox_id,
-            marker_artifact,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(900),
-        )
+        .snapshot(sandbox_id, marker_artifact, ArtifactKind::Full, "ready")
+        .await?;
+    mirror
+        .seed_queue_row(sandbox_id, queued_artifact, ArtifactKind::Full)
         .await?;
     // The relocation is what makes the name true and the delete correct. A
     // durable marker on a sandbox still attached to this node is the retain
@@ -1084,24 +1113,7 @@ async fn a_census_that_stops_naming_a_sandbox_keeps_its_casualty_row() -> TestRe
     let Some(mirror) = mirror().await? else {
         return Ok(());
     };
-    let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, active_node_id,
-             target_node_id, managed_by, network_policy_override_json,
-             network_policy_generation, placement_changed_at
-         )
-         VALUES ($1, $2, $3, 'started', 'on_node', $4, $4, 'space', $5, 1, NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(mirror.node_id)
-    .bind(sqlx::types::Json(
-        &pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(mirror.pool())
-    .await?;
+    let sandbox_id = mirror.started_direct_sandbox().await?;
     let artifact = Uuid::now_v7();
     mirror
         .seed_queue_row(sandbox_id, artifact, ArtifactKind::Full)
@@ -1110,11 +1122,10 @@ async fn a_census_that_stops_naming_a_sandbox_keeps_its_casualty_row() -> TestRe
     // The successor's first census: complete, and naming nothing.
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
 
-    let lifecycle: String =
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(mirror.pool())
-            .await?;
+    let lifecycle = pplx_space_sandbox_store::debug_reads::record(mirror.pool(), sandbox_id)
+        .await?
+        .expect("the prune tombstones the row rather than deleting it")
+        .lifecycle;
     assert_eq!(
         lifecycle, "deleted",
         "precondition: the prune must have tombstoned this sandbox, or the \
@@ -1161,25 +1172,13 @@ async fn a_durable_marker_does_not_release_a_row_while_the_sandbox_stays_on_the_
         .pin_marker(sandbox_id, marker_artifact, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            sandbox_id,
-            marker_artifact,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(900),
-        )
+        .snapshot(sandbox_id, marker_artifact, ArtifactKind::Full, "ready")
         .await?;
     // `suspended_sandbox` seeds `active_node_id = NULL`, which is already the
     // post-reaper shape the test below covers. Attach it for real, so this
     // test exercises `active_node_id = <node>` and the two are not the same
     // fixture under different names.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(mirror.node_id)
-    .execute(mirror.pool())
-    .await?;
+    mirror.place_pod_on(sandbox_id, mirror.node_id).await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;
 
@@ -1221,23 +1220,14 @@ async fn an_unplaced_sandbox_still_targeting_this_node_keeps_its_row() -> TestRe
         .pin_marker(sandbox_id, marker_artifact, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            sandbox_id,
-            marker_artifact,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(900),
-        )
+        .snapshot(sandbox_id, marker_artifact, ArtifactKind::Full, "ready")
         .await?;
-    // The post-reaper shape: unplaced, no active node, target still this one.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'unplaced', active_node_id = NULL, target_node_id = $2
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(mirror.node_id)
-    .execute(mirror.pool())
+    // The post-reaper shape: unplaced, no active node, target still this one
+    // (`suspended_sandbox` seeds the target).
+    pplx_space_sandbox_store::sweeper::unplace_reverted_restore(
+        &mut *mirror.pool().acquire().await?,
+        sandbox_id,
+    )
     .await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;
@@ -1265,13 +1255,7 @@ async fn a_durable_copy_of_the_other_kind_does_not_clear_the_row() -> TestResult
     // Same artifact id, `disk` rather than `full`. The departed-marker arm cannot
     // fire either: this sandbox has no marker.
     mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Disk,
-            "ready",
-            Duration::from_secs(900),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Disk, "ready")
         .await?;
 
     mirror.reports_nothing_pending(sandbox_id).await?;
@@ -1342,7 +1326,7 @@ async fn only_a_mirrored_census_advances_the_gate() -> TestResult {
     let sandbox_id = mirror.suspended_sandbox().await?;
 
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
-    let stamped = mirror.backdate_gate().await?;
+    let stamped = mirror.stamped_gate().await?;
 
     // 1. An `Items` delta tick: no report, and no complete inventory either,
     //    so it never could have mirrored. Preserve.
@@ -1390,7 +1374,7 @@ async fn only_a_mirrored_census_advances_the_gate() -> TestResult {
          withdrawn rather than left to age"
     );
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
-    mirror.backdate_gate().await?;
+    mirror.stamped_gate().await?;
 
     // 2b. A *Full* census carrying no report at all — sandbox-manager timed
     //     out, or the writer rolled back to a build without this path. This
@@ -1410,7 +1394,7 @@ async fn only_a_mirrored_census_advances_the_gate() -> TestResult {
     // no-op against an already-NULL column. The timestamp is not compared
     // again until the final arm, which re-arms for itself.
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
-    mirror.backdate_gate().await?;
+    mirror.stamped_gate().await?;
 
     // 3. A degraded row in the same publication, which the report then says
     //    nothing about, for a sandbox the control plane knows is holding a
@@ -1437,7 +1421,7 @@ async fn only_a_mirrored_census_advances_the_gate() -> TestResult {
          left to expire"
     );
     mirror.publish(Census::full(Vec::new(), Vec::new())).await?;
-    let stamped = mirror.backdate_gate().await?;
+    let stamped = mirror.stamped_gate().await?;
 
     // 4. A malformed report.
     let mut malformed = pending_backup(sandbox_id, Uuid::now_v7(), ArtifactKind::Full);
@@ -1487,13 +1471,7 @@ async fn a_degraded_sandbox_whose_marker_is_backed_up_does_not_withdraw_the_repo
         .pin_marker(sandbox_id, marker_artifact, ArtifactKind::Full)
         .await?;
     mirror
-        .snapshot(
-            sandbox_id,
-            marker_artifact,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(900),
-        )
+        .snapshot(sandbox_id, marker_artifact, ArtifactKind::Full, "ready")
         .await?;
 
     let mut degraded = suspended(sandbox_id);
@@ -1598,19 +1576,19 @@ async fn a_degraded_sandbox_routed_elsewhere_does_not_withdraw_the_report() -> T
 /// this sandbox as departed and certify a census that omits an artifact with
 /// no durable copy — on the node whose disk is holding it.
 ///
-/// The fixture is built to discriminate: `target_node_id` is cleared, so
-/// `active_node_id` is the only column naming this node and a predicate that
-/// preferred the route over it has nothing else to catch the sandbox.
+/// The fixture is built to discriminate: a Direct create writes only
+/// `active_node_id`, so it is the only column naming this node and a
+/// predicate that preferred the route over it has nothing else to catch the
+/// sandbox.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_route_elsewhere_does_not_certify_a_sandbox_still_held_here() -> TestResult {
     let Some(mirror) = mirror().await? else {
         return Ok(());
     };
-    let sandbox_id = mirror.suspended_sandbox().await?;
+    let sandbox_id = mirror.direct_suspended_sandbox().await?;
     mirror
         .pin_marker(sandbox_id, Uuid::now_v7(), ArtifactKind::Full)
         .await?;
-    mirror.attach_active_only(sandbox_id).await?;
     mirror.route_to_other_node(sandbox_id).await?;
 
     let mut degraded = suspended(sandbox_id);
@@ -1644,13 +1622,7 @@ async fn a_declined_census_leaves_the_rows_alone() -> TestResult {
         .await?;
     // Durable, so a set-replace that ran would certainly delete it.
     mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "ready",
-            Duration::from_secs(300),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "ready")
         .await?;
 
     mirror
@@ -1713,13 +1685,7 @@ async fn finalizing_an_old_artifact_leaves_the_new_artifacts_row() -> TestResult
     let old_artifact = Uuid::now_v7();
     let new_artifact = Uuid::now_v7();
     let old_snapshot = mirror
-        .snapshot(
-            sandbox_id,
-            old_artifact,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(600),
-        )
+        .snapshot(sandbox_id, old_artifact, ArtifactKind::Full, "creating")
         .await?;
 
     // The node has already re-suspended onto a newer artifact, so the census
@@ -1765,13 +1731,7 @@ async fn a_finalize_onto_an_orphaned_location_leaves_the_row() -> TestResult {
     let sandbox_id = mirror.suspended_sandbox().await?;
     let artifact = Uuid::now_v7();
     let snapshot_id = mirror
-        .snapshot(
-            sandbox_id,
-            artifact,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(600),
-        )
+        .snapshot(sandbox_id, artifact, ArtifactKind::Full, "creating")
         .await?;
     mirror
         .publish(Census::full(
@@ -1781,12 +1741,18 @@ async fn a_finalize_onto_an_orphaned_location_leaves_the_row() -> TestResult {
         .await?;
     // Orphaned before the finalize lands — the sweeper and the sandbox-delete
     // path both reach this state while an upload is still `creating`.
-    sqlx::query(sql!(
-        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
-    ))
-    .bind(snapshot_id)
-    .execute(mirror.pool())
-    .await?;
+    let location_id = pplx_space_snapshot_store::get(mirror.pool(), snapshot_id)
+        .await?
+        .and_then(|snapshot| snapshot.storage_location().map(|location| location.id()))
+        .ok_or("the snapshot has its storage location")?;
+    pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
+        mirror.pool(),
+        snapshot_id,
+        location_id,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the live location detaches")?;
 
     finalize(
         &mirror.service,
@@ -1814,22 +1780,10 @@ async fn only_a_ready_finalize_of_the_queued_artifact_clears_its_row() -> TestRe
     let sandbox_id = mirror.suspended_sandbox().await?;
     let artifact_id = Uuid::now_v7();
     let failed_attempt = mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(600),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "creating")
         .await?;
     let ready_attempt = mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(300),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "creating")
         .await?;
     mirror
         .publish(Census::full(
@@ -1977,13 +1931,7 @@ async fn a_finalize_racing_a_census_converges_within_one_census() -> TestResult 
     let sandbox_id = mirror.suspended_sandbox().await?;
     let artifact_id = Uuid::now_v7();
     let snapshot_id = mirror
-        .snapshot(
-            sandbox_id,
-            artifact_id,
-            ArtifactKind::Full,
-            "creating",
-            Duration::from_secs(600),
-        )
+        .snapshot(sandbox_id, artifact_id, ArtifactKind::Full, "creating")
         .await?;
     mirror
         .publish(Census::full(
@@ -2134,143 +2082,5 @@ async fn a_report_without_a_census_prune_never_reaches_the_queue() -> TestResult
          could not prune against, so the permission it had earned is \
          withdrawn rather than left standing"
     );
-    Ok(())
-}
-
-/// Neither disjunct of the delete guard may fall back to reading a sandbox's
-/// whole snapshot history per queue row. Asserted on the index the plan names
-/// rather than on a buffer count, because counts move with the machine and the
-/// statistics while the index is the property.
-///
-/// An earlier revision nested the disjunction inside one correlated `EXISTS`.
-/// It selected exactly the same rows and cost 20,403 shared buffers against
-/// 1,203, because no index covered an `OR` spanning two different key sets —
-/// invisible to every test that checks only which rows come back, which is why
-/// this one reads the plan.
-///
-/// It EXPLAINs [`DELETE_DURABLE_ABSENT`] itself, so the `USING` join and the
-/// node filter around the shared predicate are pinned here too.
-#[tokio::test(flavor = "current_thread")]
-async fn the_delete_guard_resolves_through_indexes_not_a_history_scan() -> TestResult {
-    let Some(mirror) = mirror().await? else {
-        return Ok(());
-    };
-    seed_at_scale(mirror.pool(), mirror.node_id).await?;
-
-    let plan = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(sql!(
-        format!("EXPLAIN (COSTS OFF) {}", DELETE_DURABLE_ABSENT.as_str()).as_str()
-    )))
-    .bind(mirror.node_id)
-    .bind(Vec::<Uuid>::new())
-    .fetch_all(mirror.pool())
-    .await?
-    .into_iter()
-    .map(|(line,)| line)
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    // Both disjuncts, counted rather than merely present. They are the same
-    // fragment over different artifact expressions, so a single hit would be
-    // satisfied by the own-bytes arm alone and the assertion would say nothing
-    // about whether the departed-marker arm still had an index.
-    let index_hits = plan.matches("idx_snapshots_ready_local_artifact").count();
-    assert_eq!(
-        index_hits, 2,
-        "both artifact-identity probes must resolve through \
-         idx_snapshots_ready_local_artifact; found {index_hits}, plan was:\n{plan}"
-    );
-    assert!(
-        !plan.contains("Seq Scan on snapshots"),
-        "a sequential scan over snapshots means a probe lost its index; \
-         plan was:\n{plan}"
-    );
-    Ok(())
-}
-
-/// Enough rows that the planner prefers an index, and enough snapshots per
-/// sandbox that a lost index shows up as a history scan rather than as noise.
-///
-/// **The row count has a floor.** At roughly 40k snapshots (2,000 sandboxes
-/// x 20) or fewer, the planner costs a sequential scan of `snapshots` below
-/// the index probes and the plan assertion fails on a fixture that is
-/// perfectly correct, so a smaller fixture would be testing the planner's
-/// costing thresholds rather than whether the predicate is sargable. 2,000
-/// sandboxes x 50 snapshots (100k) clears that floor with margin.
-///
-/// Every seeded id is `gen_random_uuid()` rather than `space_uuid_v7()`,
-/// including the `snapshot_storage_locations.id` that would otherwise come
-/// from its column default. Both `snapshots.id` and
-/// `snapshot_storage_locations.id` default to the PL/pgSQL `space_uuid_v7()`,
-/// which costs about 8x a `gen_random_uuid()` call, and at 100k rows per table
-/// that dominates the whole test. Nothing here depends on the ids being
-/// time-ordered: the plan is keyed on `(sandbox_id, local_artifact_id,
-/// artifact_kind)` and the fixture never reads an id back.
-///
-/// The two 100k-row inserts run with `session_replication_role = replica`,
-/// which turns off their foreign-key checks. Postgres checks those row by row,
-/// two or three lookups per row, and they were most of the fixture's cost.
-/// Every seeded reference is taken from a row that already exists, so there is
-/// nothing for a check to catch, and neither table has a trigger of its own
-/// that the setting would also skip. The sandboxes insert keeps its triggers.
-async fn seed_at_scale(pool: &PgPool, node: NodeId) -> TestResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, placement_changed_at, lifecycle_changed_at,
-             current_local_artifact_id, current_local_artifact_kind,
-             current_local_artifact_origin, network_policy_generation
-         )
-         SELECT gen_random_uuid(), $1, $2, 'suspended', 'unplaced', 'k8s', $3,
-                NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour',
-                gen_random_uuid(), 'full', 'suspend', 1
-           FROM generate_series(1, 2000)"
-    ))
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(node)
-    .execute(pool)
-    .await?;
-    let mut bulk = pool.begin().await?;
-    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
-        .execute(&mut *bulk)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id, timestamp,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         SELECT gen_random_uuid(), s.id, 'full', 'ready', $1, $2,
-                NOW() - (g * INTERVAL '1 minute'), gen_random_uuid(), 'full', 'suspend'
-           FROM sandboxes s CROSS JOIN generate_series(1, 50) g"
-    ))
-    .bind(node)
-    .bind(SEED_ORG_ID)
-    .execute(&mut *bulk)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (id, snapshot_id, storage_connection_string, org_id)
-         SELECT gen_random_uuid(), id, 's3://space-test/plan-probe', $1 FROM snapshots"
-    ))
-    .bind(SEED_ORG_ID)
-    .execute(&mut *bulk)
-    .await?;
-    bulk.commit().await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_local_backup_pending (
-             node_id, sandbox_id, artifact_id, artifact_kind
-         )
-         SELECT $1, s.id, gen_random_uuid(), 'full' FROM sandboxes s LIMIT 200"
-    ))
-    .bind(node)
-    .execute(pool)
-    .await?;
-    // Only the four tables the plan reads. A database-wide ANALYZE also walks
-    // every table the migrations create, none of which this statement touches.
-    sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations, node_local_backup_pending"
-    ))
-    .execute(pool)
-    .await?;
     Ok(())
 }

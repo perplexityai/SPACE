@@ -183,17 +183,32 @@ impl tower::Service<http::Request<Body>> for RotatingChannel {
     type Error = <Channel as tower::Service<http::Request<Body>>>::Error;
     type Future = <Channel as tower::Service<http::Request<Body>>>::Future;
 
+    /// Keeps polling the channel acquired on the first poll until it is ready.
+    ///
+    /// The channel's buffer queues a pending poll for a slot, and the clone
+    /// that polled owns that place in the queue and any slot it is granted.
+    /// Replacing the clone on a re-poll would drop a granted slot and requeue
+    /// at the back, so under a full buffer the waiters would keep passing
+    /// slots to one another and never send a request.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.current.insert(self.shared.acquire()).poll_ready(cx)
+        let shared = &self.shared;
+        let ready = std::task::ready!(
+            self.current
+                .get_or_insert_with(|| shared.acquire())
+                .poll_ready(cx)
+        );
+        if ready.is_err() {
+            self.current = None;
+        }
+        Poll::Ready(ready)
     }
 
-    /// Uses the channel `poll_ready` readied. Acquiring when there is none
-    /// keeps a caller that skipped `poll_ready` — a tower contract violation,
-    /// but not one worth panicking a request path over — on the current
-    /// connection.
+    /// Sends on the channel `poll_ready` readied and releases it, so the next
+    /// request acquires the shared channel again and follows any rotation.
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         self.current
-            .get_or_insert_with(|| self.shared.acquire())
+            .take()
+            .expect("RotatingChannel::call requires a successful poll_ready")
             .call(request)
     }
 }

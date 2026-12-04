@@ -211,7 +211,7 @@ async fn readiness_claim_cannot_authorize_a_different_dispatch_observation() {
         }))
         .await
         .unwrap_err();
-    assert!(pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error).is_some());
+    assert!(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some());
     assert_eq!(configured.load(std::sync::atomic::Ordering::SeqCst), 0);
     stop.cancel();
     server.await.unwrap();

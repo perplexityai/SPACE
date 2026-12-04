@@ -7,12 +7,12 @@
 //!
 //! The drain keeps everything around them: the candidate lists, the node row
 //! lock and lock timeout, the standalone `FOR UPDATE` / `FOR SHARE` reads, the
-//! transactions, and the snapshot and node writes beside them. Three
+//! transactions, and the snapshot and node writes beside them. Two
 //! statements lock their own rows with `FOR UPDATE SKIP LOCKED` in a CTE
-//! ([`mark_sandbox_failed_on_node_query`],
-//! [`abandon_stale_resident_sandboxes_query`] and
-//! [`fail_resident_sandboxes_on_gone_node_query`]); those locks moved with
-//! them. Every write function runs on the executor its caller passes.
+//! ([`mark_sandbox_failed_on_node_query`] and
+//! [`abandon_stale_resident_sandboxes_query`]); [`lock_failable_residents_on_gone_node`]
+//! and [`fail_resident_sandboxes_on_gone_node`] split claim from flip in the
+//! caller's transaction.
 //! [`revert_pod_less_resident_to_suspended`] requires the caller's
 //! transaction: it has no row-state guard of its own and relies on the
 //! precheck its caller re-ran under that transaction's locks.
@@ -20,9 +20,10 @@
 //! Three statements bind a lifecycle set (`$3` of
 //! [`abandon_stale_resident_sandboxes_query`] and of
 //! [`mark_sandbox_failed_on_node_query`], `$2` of
+//! [`lock_failable_residents_on_gone_node`] and
 //! [`fail_resident_sandboxes_on_gone_node_query`]). The caller chooses the
 //! set (the drain's non-evacuable and suspend-evacuable sets, and
-//! `pplx-space-sandbox-residency`'s resident set) and passes its wire strings.
+//! `pplx-space-sandbox-residency`'s gone-node failable resident set) and passes its wire strings.
 //!
 //! [`gone_node_identity_guards`] is also interpolated by the drain's
 //! in-flight snapshot give-up, a `snapshots` write that stays with the drain,
@@ -31,22 +32,25 @@
 //! directly. Production code calls the function here that binds each one.
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, LocalArtifactId, NodeDrainMode, NodeDrainPhase, SandboxId,
-    SandboxLifecycle,
-};
 use pplx_space_durations::PositiveDuration;
+use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, SubstrateKind};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
 use std::sync::LazyLock;
+use std::time::Duration;
+use uuid::Uuid;
 
-use pplx_space_common_core::sql;
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    current_disk_artifact_backup_ready, current_suspend_snapshot_ready,
-    failed_repair_revert_eligibility, inflight_suspend_upload_exists, latest_full_snapshot_ready,
+    any_durable_snapshot_exists, current_disk_artifact_backup_ready,
+    current_suspend_snapshot_ready, failed_repair_revert_eligibility,
+    gone_node_stopped_resident_spared, inflight_suspend_upload_exists, latest_full_snapshot_ready,
     newest_full_snapshot_unambiguous, pod_less_drain_revert_loses_no_newer_bytes,
     recoverable_suspend_snapshot_exists, snapshot_durable_for_source_release,
 };
-use sqlx::{Postgres, Transaction};
+use pplx_space_sandbox_residency::active_execution_bound_elsewhere;
+use pplx_space_sql_locator::sql;
 
 /// Saturating seconds-as-`i64` for SQL binds; any value above `i64::MAX`
 /// is "never" in human terms.
@@ -75,11 +79,11 @@ fn secs_bind(duration: PositiveDuration) -> i64 {
 /// it to `suspending` with the pre-evacuation lifecycle as the marker, or
 /// resumes a claim that already carries the same marker.
 pub async fn claim_evacuation_suspend(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     pre_lifecycle: SandboxLifecycle,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let claimed = sqlx::query(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'suspending',
@@ -99,6 +103,7 @@ pub async fn claim_evacuation_suspend(
                  WHERE n.id = $3
                    AND n.drain_phase = $4
                    AND n.drain_mode = $5
+                   AND n.drain_engine IS NULL
             )"
     ))
     .bind(sandbox_id)
@@ -106,7 +111,7 @@ pub async fn claim_evacuation_suspend(
     .bind(source_node_id)
     .bind(NodeDrainPhase::Draining)
     .bind(NodeDrainMode::Forced)
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(claimed.rows_affected() == 1)
 }
@@ -287,12 +292,12 @@ pub async fn claim_evacuation_suspend(
 /// Writes an **operation step**: the marker is the evacuation's claim on the
 /// row.
 pub async fn claim_stopped_evacuation(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     allow_new_claims: bool,
     reused_durable_artifact: Option<LocalArtifactId>,
-) -> Result<StoppedEvacuationClaim, sqlx::Error> {
+) -> Result<StoppedEvacuationClaim, DbError> {
     let durable = current_disk_artifact_backup_ready("s");
     // The `prior` CTE reads the marker as it was before this statement: a
     // single statement evaluates against one snapshot, so the join yields the
@@ -375,6 +380,7 @@ pub async fn claim_stopped_evacuation(
                  WHERE n.id = $2
                    AND n.drain_phase = $3
                    AND n.drain_mode = $4
+                   AND n.drain_engine IS NULL
             )
       RETURNING prior.evacuation_restore_target IS NULL"
     );
@@ -385,7 +391,7 @@ pub async fn claim_stopped_evacuation(
         .bind(NodeDrainMode::Forced)
         .bind(allow_new_claims)
         .bind(reused_durable_artifact)
-        .fetch_optional(executor)
+        .fetch_optional(executor.into_sqlx())
         .await?;
     Ok(match claimed {
         Some(true) => StoppedEvacuationClaim::Claimed,
@@ -439,8 +445,10 @@ impl StoppedEvacuationClaim {
 ///
 /// * Without the `nodes` term an `:undrain` landing between the claim and here
 ///   would still plant a pin. The claim and the teardown authorization both
-///   ask too; the teardown's placement clear does not (it re-proves only that
-///   no execution is active), which is recorded as an enablement blocker.
+///   ask too; the teardown's placement clear does not (it re-proves the
+///   `stopped` lifecycle, the marker, the durable disk, residence on the
+///   source node and that no execution is active, not the node's drain
+///   state), which is recorded as an enablement blocker.
 /// * Without the pin term it wrote whatever identity the node handed back over
 ///   whatever was already there. Benign in the shape the claim guarantees —
 ///   the claim proved the row pinless, so there is nothing to overwrite — but
@@ -470,11 +478,11 @@ impl StoppedEvacuationClaim {
 /// Writes an **observed projection**: the identity of the artifact the node
 /// just published.
 pub async fn record_stopped_evacuation_artifact(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     local_artifact_id: LocalArtifactId,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let written = sqlx::query(sql!(
         "UPDATE sandboxes
             SET current_local_artifact_id = $4,
@@ -498,6 +506,7 @@ pub async fn record_stopped_evacuation_artifact(
                  WHERE n.id = $2
                    AND n.drain_phase = $8
                    AND n.drain_mode = $9
+                   AND n.drain_engine IS NULL
             )"
     ))
     .bind(sandbox_id)
@@ -509,7 +518,7 @@ pub async fn record_stopped_evacuation_artifact(
     .bind(SandboxLifecycle::Stopped.as_str())
     .bind(NodeDrainPhase::Draining)
     .bind(NodeDrainMode::Forced)
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(written.rows_affected() == 1)
 }
@@ -526,10 +535,10 @@ pub async fn record_stopped_evacuation_artifact(
 /// calls it only from the `SubstrateSink::evacuate_sandbox` call that made the
 /// claim, after that call's suspend failed.
 pub async fn revert_evacuation_suspend_claim(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     pre_lifecycle: SandboxLifecycle,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let reverted = sqlx::query(sql!(
         "UPDATE sandboxes s
             SET lifecycle = $2,
@@ -546,7 +555,7 @@ pub async fn revert_evacuation_suspend_claim(
     ))
     .bind(sandbox_id)
     .bind(pre_lifecycle.as_str())
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(reverted.rows_affected() == 1)
 }
@@ -559,15 +568,15 @@ pub async fn revert_evacuation_suspend_claim(
 /// re-checked. A row that already left `suspending` matches nothing, and the
 /// drain does not ask whether it matched.
 pub async fn commit_evacuation_suspend(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'suspended'
              WHERE id = $1 AND lifecycle = 'suspending'"
     ))
     .bind(sandbox_id)
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(())
 }
@@ -581,10 +590,10 @@ pub async fn commit_evacuation_suspend(
 /// Writes an **operation step**: it ends the evacuation. The guard is the
 /// `restoring` lifecycle alone; the marker is not re-checked.
 pub async fn finalize_evacuation_restore(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     target_lifecycle: SandboxLifecycle,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let finalized = sqlx::query(sql!(
         "UPDATE sandboxes
                 SET lifecycle = $2,
@@ -594,7 +603,7 @@ pub async fn finalize_evacuation_restore(
     ))
     .bind(sandbox_id)
     .bind(target_lifecycle.as_str())
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(finalized.rows_affected() == 1)
 }
@@ -641,17 +650,17 @@ pub fn schedule_restore_retry_query() -> &'static str {
 /// absurd setting degrades to "interval out of range" instead of a negative
 /// interval that would silently disable the backoff.
 pub async fn schedule_restore_retry(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     backoff_base: PositiveDuration,
     backoff_cap: PositiveDuration,
-) -> Result<Option<i32>, sqlx::Error> {
-    sqlx::query_scalar::<_, i32>(schedule_restore_retry_query())
+) -> Result<Option<i32>, DbError> {
+    Ok(sqlx::query_scalar::<_, i32>(schedule_restore_retry_query())
         .bind(sandbox_id)
         .bind(secs_bind(backoff_base))
         .bind(secs_bind(backoff_cap))
-        .fetch_optional(executor)
-        .await
+        .fetch_optional(executor.into_sqlx())
+        .await?)
 }
 
 /// Re-drive evacuation rows stranded after their local suspended artifact was
@@ -693,12 +702,14 @@ pub fn redrive_stranded_suspending_query() -> String {
 /// execution and the published artifact or ready snapshot, that a suspend the
 /// controller never committed did finish.
 pub async fn redrive_stranded_suspending_evacuations(
-    executor: impl sqlx::PgExecutor<'_>,
-) -> Result<Vec<SandboxId>, sqlx::Error> {
+    executor: impl Executor<'_>,
+) -> Result<Vec<SandboxId>, DbError> {
     let query = redrive_stranded_suspending_query();
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .fetch_all(executor)
-        .await
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
+            .fetch_all(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// `$1` = sandbox id, `$2` = source node id. Atomic mark-failed for a sandbox
@@ -739,15 +750,15 @@ pub fn mark_sandbox_lost_query() -> String {
 /// Writes an **inference**: a drain give-up. It refuses while a durable
 /// snapshot exists or an upload is in flight from any node.
 pub async fn mark_sandbox_lost(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     let query = mark_sandbox_lost_query();
     let result = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
         .bind(source_node_id)
-        .execute(executor)
+        .execute(executor.into_sqlx())
         .await?;
     Ok(result.rows_affected())
 }
@@ -780,6 +791,7 @@ pub async fn mark_sandbox_lost(
 /// stuck-snapshot reaper terminalizes it (≈10h), after which this fires.
 pub fn mark_sandbox_lost_on_gone_node_query() -> String {
     let inflight_upload = inflight_suspend_upload_exists("sandboxes");
+    let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$2");
     let identity_guards = gone_node_identity_guards("$2", "$3");
     format!(
         "UPDATE sandboxes
@@ -787,6 +799,7 @@ pub fn mark_sandbox_lost_on_gone_node_query() -> String {
           WHERE id = $1
             AND lifecycle = 'suspended'
             AND target_node_id = $2
+            AND (sandboxes.active_node_id IS NULL OR sandboxes.active_node_id = $2)
             AND NOT EXISTS (
                 SELECT 1
                   FROM snapshots sn
@@ -796,6 +809,7 @@ pub fn mark_sandbox_lost_on_gone_node_query() -> String {
                    AND sn.state = 'ready'
             )
             AND NOT {inflight_upload}
+            AND NOT {bound_elsewhere}
             {identity_guards}"
     )
 }
@@ -807,17 +821,17 @@ pub fn mark_sandbox_lost_on_gone_node_query() -> String {
 ///
 /// Writes an **inference**: a drain give-up on the cloud provider's verdict.
 pub async fn mark_sandbox_lost_on_gone_node(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     expected_uid: Option<&str>,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     let query = mark_sandbox_lost_on_gone_node_query();
     let result = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
         .bind(source_node_id)
         .bind(expected_uid)
-        .execute(executor)
+        .execute(executor.into_sqlx())
         .await?;
     Ok(result.rows_affected())
 }
@@ -832,13 +846,16 @@ pub async fn mark_sandbox_lost_on_gone_node(
 /// same row id) — its registration bumps `node_k8s.k8s_node_uid` and the
 /// inventory reflector resets `drain_phase`, and either change must refuse the
 /// give-up so the replacement's freshly suspended sandboxes (and its live
-/// in-flight uploads) can't be mutated under the dead node's verdict.
+/// in-flight uploads) can't be mutated under the dead node's verdict. The
+/// phase is v1's (`drain_engine IS NULL`): a v2 drain's node, or one under an
+/// engine this build doesn't know, is never v1's to give up on.
 pub fn gone_node_identity_guards(node_param: &str, uid_param: &str) -> String {
     format!(
         "AND EXISTS (
                 SELECT 1 FROM nodes
                  WHERE id = {node_param}
                    AND drain_phase = 'draining'
+                   AND drain_engine IS NULL
             )
             AND EXISTS (
                 SELECT 1 FROM node_k8s
@@ -909,12 +926,12 @@ pub fn adopt_remote_snapshot_on_gone_node_query() -> String {
 /// place of the local artifact that died with the node. The lifecycle stays
 /// `suspended`.
 pub async fn adopt_remote_snapshot_on_gone_node(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     settle: PositiveDuration,
     expected_uid: Option<&str>,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     let flipped = sqlx::query(sqlx::AssertSqlSafe(sql!(
         adopt_remote_snapshot_on_gone_node_query(),
     )))
@@ -922,7 +939,7 @@ pub async fn adopt_remote_snapshot_on_gone_node(
     .bind(source_node_id)
     .bind(expected_uid)
     .bind(secs_bind(settle))
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?
     .rows_affected();
     Ok(flipped)
@@ -982,17 +999,17 @@ pub fn mark_sandbox_failed_on_node_query() -> &'static str {
 ///
 /// Writes an **inference**: a drain give-up on the node's refusal.
 pub async fn mark_sandbox_failed_on_node(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     suspend_evacuable: &[&str],
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(mark_sandbox_failed_on_node_query())
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar(mark_sandbox_failed_on_node_query())
         .bind(sandbox_id)
         .bind(source_node_id)
         .bind(suspend_evacuable)
-        .fetch_all(executor)
-        .await
+        .fetch_all(executor.into_sqlx())
+        .await?)
 }
 
 /// `$1` = sandbox id, `$2` = source node id, `$3` = settle seconds (BIGINT).
@@ -1086,11 +1103,11 @@ pub fn adopt_remote_snapshot_for_drain_query() -> String {
 /// Writes an **inference**: a drain give-up that adopts the remote snapshot.
 /// The lifecycle stays `suspended`.
 pub async fn adopt_remote_snapshot_for_drain(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     settle: PositiveDuration,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     // `PositiveDuration` guarantees a non-zero settle, so the SQL never
     // sees a zero interval that would fire on a just-suspended row.
     let flipped = sqlx::query(sqlx::AssertSqlSafe(sql!(
@@ -1099,11 +1116,17 @@ pub async fn adopt_remote_snapshot_for_drain(
     .bind(sandbox_id)
     .bind(source_node_id)
     .bind(secs_bind(settle))
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?
     .rows_affected();
     Ok(flipped)
 }
+
+/// How long a sandbox may sit in a non-evacuable resident transient
+/// lifecycle before a forced drain's [`abandon_stale_resident_sandboxes`]
+/// fails it. The cluster-controller's stale-abandon default and the node holds
+/// read's [`crate::node_holds::STUCK_TRANSIENT_AFTER`] are both this constant.
+pub const STALE_ABANDON_AFTER: Duration = Duration::from_secs(600);
 
 /// `$1` = node id, `$2` = age seconds (BIGINT), `$3` = the non-evacuable
 /// resident transient lifecycle strings (the drain's
@@ -1112,7 +1135,9 @@ pub async fn adopt_remote_snapshot_for_drain(
 /// attached to the node (`active_node_id = $1 OR target_node_id = $1`) wedged
 /// in one of those lifecycles past `$2` seconds (measured by
 /// `lifecycle_changed_at`) to `'failed'`, returning the claimed ids, while the
-/// node is still `drain_phase = 'draining'`.
+/// node is still `drain_phase = 'draining'` under the v1 engine
+/// (`drain_engine IS NULL`): a v2 drain's node, or one under an engine this
+/// build doesn't know, is never v1's to sweep.
 ///
 /// The node match is `active_node_id OR target_node_id` so the sweep covers
 /// exactly the rows the drain-complete gate counts as blockers: the resident
@@ -1173,6 +1198,7 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
                 SELECT 1 FROM nodes
                  WHERE id = $1
                    AND drain_phase = 'draining'
+                   AND drain_engine IS NULL
             )
           FOR UPDATE SKIP LOCKED
      )
@@ -1191,23 +1217,24 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
 ///
 /// Writes an **inference**: the drain's age limit.
 pub async fn abandon_stale_resident_sandboxes(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     node_id: NodeId,
     age: PositiveDuration,
     lifecycles: &[&str],
-) -> Result<Vec<(SandboxId, String)>, sqlx::Error> {
+) -> Result<Vec<(SandboxId, String)>, DbError> {
     let query = abandon_stale_resident_sandboxes_query();
-    sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(node_id)
         .bind(secs_bind(age))
         .bind(lifecycles)
-        .fetch_all(executor)
-        .await
+        .fetch_all(executor.into_sqlx())
+        .await?)
 }
 
-/// `$1` = node id, `$2` = the resident lifecycle strings
-/// (`RESIDENT_LIFECYCLES` as `text[]`), `$3` = the
-/// `node_k8s.k8s_node_uid` observed by the EC2 cross-check (nullable). The
+/// `$1` = node id, `$2` = the failable resident lifecycle strings
+/// (`GONE_NODE_FAILABLE_RESIDENT_LIFECYCLES` as `text[]`), `$3` = the
+/// `node_k8s.k8s_node_uid` observed by the EC2 cross-check (nullable),
+/// `$4` = claimed `UUID[]`, `$5` = `DEAD_UPLOAD_SETTLE` seconds. The
 /// KubeNodeGone recovery's bulk give-up: flip every sandbox still resident on
 /// a draining node (`active_node_id = $1`) to `'failed'` once the node's kube
 /// Node is gone **and** EC2 has confirmed the backing instance terminated.
@@ -1219,8 +1246,7 @@ pub async fn abandon_stale_resident_sandboxes(
 /// a suspended row's recoverability depends on its remote snapshot, which the
 /// per-sandbox adopt/mark-lost give-up evaluates individually.
 ///
-/// Two sparing clauses are shared with [`abandon_stale_resident_sandboxes_query`]
-/// because those rows are recoverable *without* the dead node:
+/// Sparing clauses keep rows recoverable *without* the dead node:
 /// - A **marked `restoring`** row (`evacuation_restore_target IS NOT NULL`)
 ///   reads from the durable S3 snapshot; the cluster-wide restore sweep
 ///   re-drives it onto a healthy cohort node (its crash-recovery arm selects
@@ -1232,8 +1258,9 @@ pub async fn abandon_stale_resident_sandboxes(
 ///   current-cycle-`creating`/`ready` snapshot branch can match (the
 ///   exact-identity branch requires `active_node_id IS NULL`): a `ready`
 ///   backup means the bytes are durable, and a `creating` one is settled by
-///   the stuck-snapshot reaper (its terminal flip makes the row eligible
-///   here on a later tick). Failing either now would discard a durable or
+///   `pplx_space_snapshot_store::lost::fail_inflight_uploads_from_gone_node`
+///   or the stuck-snapshot reaper (its terminal flip makes the row eligible
+///   here on the next tick). Failing either now would discard a durable or
 ///   pending-durable copy. The `ready`-evidence row is spared knowing it
 ///   has no automatic path forward today — the crash-redrive requires
 ///   `active_node_id IS NULL` (proof of execution retirement, which the
@@ -1244,11 +1271,15 @@ pub async fn abandon_stale_resident_sandboxes(
 ///   execution-retirement bookkeeping under the EC2-terminated verdict is
 ///   future work; it belongs in the substrate store, which owns that
 ///   bookkeeping.
+/// - A **`stopped`** row (evacuation-marked or unmarked) with any durable
+///   `full` or `disk` snapshot ([`any_durable_snapshot_exists`]) or an
+///   unsettled / cross-node `creating` `disk` upload is spared via
+///   [`gone_node_stopped_resident_spared`].
 ///
 /// Guards, atomic with the flip:
-/// - `EXISTS (... drain_phase = 'draining')` — an admin `:undrain` landing
-///   between `list_draining_nodes()` and this UPDATE aborts the sweep
-///   (mirrors [`abandon_stale_resident_sandboxes_query`]).
+/// - `EXISTS (... drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)`
+///   — an admin `:undrain` or phase change aborts the sweep, and non-v1 /
+///   non-Kubernetes rows are never swept.
 /// - `EXISTS (node_k8s.k8s_node_uid IS NOT DISTINCT FROM $3)` — refuse if a
 ///   same-name kube Node replacement bumped the uid since the EC2 cross-check
 ///   observed it: `nodes.id` is `v5(name, role)`, so a replacement instance
@@ -1257,71 +1288,109 @@ pub async fn abandon_stale_resident_sandboxes(
 ///   reflector resets `drain_phase`. Mirrors `drained_node_terminator`'s
 ///   uid-guarded delete.
 ///
-/// Returns `(id, pre_failure_lifecycle)` per claimed row via the
-/// data-modifying CTE (the bare `RETURNING` would only see the post-flip
-/// `'failed'`) so the caller can emit per-sandbox `space.sandbox` events with
-/// the real `from_state`. `FOR UPDATE SKIP LOCKED` lets a concurrent
-/// completion CAS that already holds a row's lock be skipped this tick rather
-/// than fought over. No substrate teardown follows the flip: the kube Node is
-/// gone, so its pods are reaped by Kubernetes' pod garbage collector, not by
-/// us. Extracted as a builder so the guard set is unit-testable against a
-/// live Postgres without constructing a `KubernetesSubstrate`.
+/// Returns `(id, pre_failure_lifecycle)` per claimed row via `prior` after
+/// [`lock_failable_residents_on_gone_node`] (`FOR UPDATE SKIP LOCKED`) and
+/// non-fork `creating` upload locks.
 pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
     let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+    let stopped_spared = gone_node_stopped_resident_spared("sandboxes", "$1", "$5");
+    let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$1");
     format!(
-        "WITH claimed AS (
-         SELECT id, lifecycle
-           FROM sandboxes
-          WHERE active_node_id = $1
-            AND lifecycle = ANY($2)
-            AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
-            AND NOT (
-                lifecycle = 'suspending'
-                AND evacuation_restore_target IS NOT NULL
-                AND {recoverable}
-            )
-            AND EXISTS (
-                SELECT 1 FROM nodes
-                 WHERE id = $1
-                   AND drain_phase = 'draining'
-            )
-            AND EXISTS (
-                SELECT 1 FROM node_k8s
-                 WHERE node_id = $1
-                   AND k8s_node_uid IS NOT DISTINCT FROM $3
-            )
-          FOR UPDATE SKIP LOCKED
-     )
-     UPDATE sandboxes s
-        SET lifecycle = 'failed',
-            evacuation_restore_target = NULL
-       FROM claimed c
-      WHERE s.id = c.id
-      RETURNING s.id, c.lifecycle"
+        "UPDATE sandboxes
+            SET lifecycle = 'failed', evacuation_restore_target = NULL
+           FROM (SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4)) prior
+          WHERE sandboxes.id = prior.id AND sandboxes.active_node_id = $1
+            AND sandboxes.lifecycle = ANY($2) AND sandboxes.managed_by = $7
+            AND (sandboxes.evacuation_restore_target IS NULL OR sandboxes.lifecycle = 'suspending'
+              OR (sandboxes.lifecycle = 'stopped' AND sandboxes.evacuation_restore_target = 'stopped'))
+            AND NOT (sandboxes.lifecycle = 'suspending' AND sandboxes.evacuation_restore_target IS NOT NULL AND {recoverable})
+            AND NOT {stopped_spared}
+            AND NOT {bound_elsewhere}
+            AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id AND e.active AND NOT (e.id = ANY($8)))
+            AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
+            AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
+          RETURNING sandboxes.id, prior.lifecycle"
     )
 }
 
-/// Fail every sandbox still resident in one of `lifecycles` on a draining node
-/// whose kube Node is gone and whose instance is terminated
-/// ([`fail_resident_sandboxes_on_gone_node_query`]). `lifecycles` is the
-/// resident set, as wire strings; `expected_uid` is the
-/// `node_k8s.k8s_node_uid` the cross-check observed. Returns `(id,
-/// pre-failure lifecycle)` for each row flipped.
-///
-/// Writes an **inference**: a drain give-up on the cloud provider's verdict.
-pub async fn fail_resident_sandboxes_on_gone_node(
-    executor: impl sqlx::PgExecutor<'_>,
+pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyLock::new(|| {
+    let recoverable = recoverable_suspend_snapshot_exists("s");
+    let any_durable = any_durable_snapshot_exists("s");
+    let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
+    sql!(format!(
+        "SELECT s.id FROM sandboxes s
+          WHERE s.active_node_id = $1 AND s.lifecycle = ANY($2) AND s.managed_by = $3
+            AND (s.evacuation_restore_target IS NULL OR s.lifecycle = 'suspending'
+              OR (s.lifecycle = 'stopped' AND s.evacuation_restore_target = 'stopped'))
+            AND NOT (s.lifecycle = 'suspending' AND s.evacuation_restore_target IS NOT NULL AND (SELECT {recoverable}))
+            AND NOT (s.lifecycle = 'stopped' AND (SELECT {any_durable}))
+            AND NOT (SELECT {bound_elsewhere})
+          ORDER BY s.id FOR UPDATE SKIP LOCKED"
+    ))
+});
+
+/// Lock candidate Kubernetes residents on `node_id` in `lifecycles`
+/// (`FOR UPDATE SKIP LOCKED` in `id` order) until the caller's open transaction
+/// ends. Open tx required.
+pub async fn lock_failable_residents_on_gone_node<C>(
+    tx: &mut C,
     node_id: NodeId,
     lifecycles: &[&str],
+) -> Result<Vec<SandboxId>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(
+        LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE.as_str(),
+    ))
+    .bind(node_id)
+    .bind(lifecycles)
+    .bind(SubstrateKind::Kubernetes)
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
+/// Fail `claimed` Kubernetes sandboxes still resident in `lifecycles` on a gone
+/// node in `drain_phase` (`'draining'` or `'drained'`), deferring `stopped` rows
+/// whose disk upload is active within `dead_upload_settle`. Writes an **inference**
+/// on the cloud provider's verdict; caller must pass its open transaction after
+/// locking `nodes`, `node_k8s`, [`lock_failable_residents_on_gone_node`], and
+/// same-node `creating` disk uploads.
+pub async fn fail_resident_sandboxes_on_gone_node<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    drain_phase: &str,
+    lifecycles: &[&str],
     expected_uid: Option<&str>,
-) -> Result<Vec<(SandboxId, String)>, sqlx::Error> {
+    claimed: &[SandboxId],
+    dead_upload_settle: Duration,
+) -> Result<Vec<(SandboxId, String)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let locked_exec_ids: Vec<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT id FROM sandbox_k8s_executions
+          WHERE sandbox_id = ANY($1) AND active
+          ORDER BY id FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(claimed)
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
     let query = fail_resident_sandboxes_on_gone_node_query();
-    sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(node_id)
         .bind(lifecycles)
         .bind(expected_uid)
-        .fetch_all(executor)
-        .await
+        .bind(claimed)
+        .bind(dead_upload_settle.as_secs().cast_signed())
+        .bind(drain_phase)
+        .bind(SubstrateKind::Kubernetes)
+        .bind(&locked_exec_ids)
+        .fetch_all((&mut *tx).into_sqlx())
+        .await?)
 }
 
 /// The pod-less give-up's revert of a resident with no pod to `suspended`,
@@ -1338,11 +1407,14 @@ pub async fn fail_resident_sandboxes_on_gone_node(
 /// nothing runs the sandbox. The statement has no lifecycle, placement or
 /// node guard of its own; it relies on the caller's precheck re-run in the
 /// same transaction under the node row's shared lock and the sandbox and
-/// execution row locks.
-pub async fn revert_pod_less_resident_to_suspended(
-    tx: &mut Transaction<'_, Postgres>,
+/// execution row locks. The caller must pass its open transaction.
+pub async fn revert_pod_less_resident_to_suspended<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     /// Built once: every input is a literal or a bind placeholder.
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = failed_repair_revert_eligibility("s");
@@ -1376,7 +1448,7 @@ pub async fn revert_pod_less_resident_to_suspended(
     });
     let reverted = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
-        .execute(&mut **tx)
+        .execute(tx.into_sqlx())
         .await?
         .rows_affected();
     Ok(reverted > 0)

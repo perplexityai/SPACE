@@ -2,7 +2,7 @@
 //!
 //! Reads the shared worker pool out of the cluster-controller's existing
 //! watcher-backed Node reflector (`K8sCaches::nodes`) and patches the
-//! [`super::NODE_GROUP_LABEL`] with a JSON merge patch, using the
+//! [`SANDBOX_NODE_GROUP_LABEL`] with a JSON merge patch, using the
 //! cluster-controller's service-account credentials — the only way to set a
 //! label under the NodeRestriction-protected prefix.
 //!
@@ -34,11 +34,11 @@ use kube::Api;
 use kube::api::{Patch, PatchParams};
 use kube::runtime::reflector::ObjectRef;
 use pplx_space_api::controllers::substrate::kubernetes::K8sCaches;
-use pplx_space_sandbox_pod::{SandboxNodeSelector, SandboxPodConfigValues};
-
-use super::{
-    DEDICATED_TAINT_KEY, NODE_GROUP_LABEL, WorkerNode, WorkerNodeLabels, WorkerNodeLabelsError,
+use pplx_space_sandbox_pod::{
+    SANDBOX_NODE_GROUP_LABEL, SandboxNodeSelector, SandboxPodConfigValues,
 };
+
+use super::{DEDICATED_TAINT_KEY, WorkerNode, WorkerNodeLabels, WorkerNodeLabelsError};
 
 pub struct KubeWorkerNodes {
     client: kube::Client,
@@ -81,7 +81,7 @@ fn worker_node(node: &Node) -> Option<WorkerNode> {
         .metadata
         .labels
         .as_ref()
-        .and_then(|labels| labels.get(NODE_GROUP_LABEL))
+        .and_then(|labels| labels.get(SANDBOX_NODE_GROUP_LABEL))
         .cloned();
     let dedicated = node
         .spec
@@ -126,7 +126,7 @@ impl KubeWorkerNodes {
     }
 }
 
-/// Merge-patch body that sets [`NODE_GROUP_LABEL`]` = value` guarded by the
+/// Merge-patch body that sets [`SANDBOX_NODE_GROUP_LABEL`]` = value` guarded by the
 /// observed `resourceVersion`. Including the resourceVersion in the patched
 /// object makes the API server reject the patch with a 409 Conflict when the
 /// Node has changed since it was read — the atomicity guard behind the
@@ -141,7 +141,7 @@ fn label_patch(node: &WorkerNode, value: &str) -> serde_json::Value {
     serde_json::json!({
         "metadata": {
             "resourceVersion": node.resource_version,
-            "labels": { NODE_GROUP_LABEL: value }
+            "labels": { SANDBOX_NODE_GROUP_LABEL: value }
         }
     })
 }

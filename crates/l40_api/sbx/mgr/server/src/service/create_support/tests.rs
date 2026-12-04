@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
 use crate::service::activation_support::internal_request;
@@ -492,23 +492,20 @@ async fn sandbox_starts_prefer_the_build_of_their_saved_environment() {
     let cache = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(
+    let template_hash = format!("sha256:{}", "a".repeat(64));
+    crate::service::reconcile::tests::insert_created_test_sandbox(
         &conn,
         &id,
         crate::state::SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template_hash: Some(&template_hash),
+            ..Default::default()
+        },
     );
     let twin = EnvironmentReference::new(Digest::sha256([2; 32]));
     let execution =
         ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]).with_environment(twin);
-    conn.execute(
-        "UPDATE sandboxes SET execution_metadata_json = ?1, template_hash = ?2 WHERE id = ?3",
-        (
-            serde_json::to_string(&execution).unwrap(),
-            format!("sha256:{}", "a".repeat(64)),
-            &id,
-        ),
-    )
-    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &execution).unwrap();
     let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
     assert_eq!(
         sandbox_template_preference(&sandbox),
@@ -653,7 +650,7 @@ async fn retained_rootfs_inspection_errors_defer_recovery_without_selecting_temp
 async fn retained_instance_permission_recovery_and_repair_preserve_disk() {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use crate::template_resolver::fake::FakeTemplateResolver;
-    use pplx_space_common_core::types::SandboxArtifactMetadata;
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_cpu_arch::Arch;
     use pplx_space_node_mgr_client::proto::{
         PrepareSandboxArtifactDirRequest, PrepareSandboxArtifactDirResponse,

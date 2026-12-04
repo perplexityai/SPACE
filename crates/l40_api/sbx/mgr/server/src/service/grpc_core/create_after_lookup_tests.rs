@@ -199,11 +199,8 @@ impl Fixture {
         crate::db::get_sandbox(&self.service.db_conn().unwrap(), id).unwrap()
     }
 
-    pub(super) fn row_count(&self) -> i64 {
-        self.service
-            .db_conn()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM sandboxes", [], |row| row.get(0))
+    pub(super) fn row_count(&self) -> usize {
+        crate::db::read::counts(&self.service.db_conn().unwrap(), crate::db::read::Resident)
             .unwrap()
     }
 
@@ -222,6 +219,7 @@ impl Fixture {
                 }),
                 vcpu: None,
                 memory_mib: None,
+                environment_required: false,
             }],
             "{context}"
         );
@@ -461,14 +459,14 @@ pub(super) fn insert_pool_donor(conn: &crate::db::Connection, build: &str) -> St
     crate::db::update_space_api_route_identity(
         conn,
         donor,
-        &pplx_space_common_core::types::SpaceApiRouteIdentity {
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
             sandbox_id: Some(donor),
-            route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(1).unwrap()),
+            route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(1).unwrap()),
             current_node_id: Some(pplx_space_accounts::NodeId::new()),
             substrate_kind: Some(NodeManagedBy::Space),
             execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
             activation_attempt_id: Some(
-                pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
             ),
             ..Default::default()
         },
@@ -979,7 +977,7 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
             if matches!(evidence, Evidence::Missing) {
                 std::fs::remove_file(&path).unwrap();
             } else {
-                let artifact = pplx_space_common_core::types::SandboxArtifactMetadata::new(
+                let artifact = pplx_space_artifact_model::SandboxArtifactMetadata::new(
                     created.sandbox_id.parse().unwrap(),
                     observed,
                     TEMPLATE.parse().unwrap(),

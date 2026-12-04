@@ -27,6 +27,10 @@ jobs:
       contents: read
       packages: read
       pull-requests: read
+    env:
+      REVIEWDOG_ARCHIVE: reviewdog_0.21.2_Linux_x86_64.tar.gz
+      REVIEWDOG_URL: https://github.com/reviewdog/reviewdog/releases/download/v0.21.2/reviewdog_0.21.2_Linux_x86_64.tar.gz
+      REVIEWDOG_SHA256: 30413aa3c7443e9c3c157fe5766cad40e3bb39a32e210ee69b710a8d5c4b8e51
     strategy:
       fail-fast: false
       matrix:
@@ -48,21 +52,6 @@ jobs:
             cargo_registry: restore
             timeout: 45
             archcheck: true
-          # Lints libraries one at a time (ci/scripts/lib/rust-isolated-crates.sh)
-          # in a job of its own, so it lengthens neither clippy nor the tests.
-          # Its compiler cache is a family of its own: its crates build with
-          # other feature sets than the workspace pass, and two jobs saving one
-          # family would replace and trim each other's snapshots.
-          - name: Rust isolated crates
-            scope: rust
-            command: bash ci/scripts/run-rust-checks.sh isolated-crates
-            runner: ubuntu-24.04-16core
-            rust_cache: true
-            rust_cache_key: isolated-crates
-            rust_cache_size: 2G
-            rust_cache_refresh_misses: 20
-            cargo_registry: restore
-            timeout: 45
 
     steps:
       - name: Check out SPACE
@@ -180,7 +169,8 @@ jobs:
           SPACE_CI_SCCACHE_DIR: ${{ runner.temp }}/space-sccache
           SPACE_CI_SCCACHE_RUN_DIR: ${{ runner.temp }}/space-sccache-run
           SPACE_CI_SCCACHE_SIZE: ${{ matrix.rust_cache_size }}
-          # The lint jobs check alone only the crates this change can affect.
+          # Clippy runs the sbx-mgr production checks only when this change
+          # can affect their crates (ci/scripts/lib/rust-affected-crates.sh).
           SPACE_RUST_LINT_BASE: ${{ steps.scope.outputs.base }}
           # Unset, run-rust-checks.sh uses its default; 1 turns the parallel
           # front end off.
@@ -269,11 +259,46 @@ jobs:
           fi
           if ((status > 1)); then echo "::error title=archcheck::cargo arch exited ${status}; see above."; exit 1; fi
 
-      - name: Set up reviewdog
-        if: ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && steps.archcheck.outcome == 'success' && github.event_name == 'pull_request') }}
-        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1.5.0
+      # reviewdog's GitHub release download fails now and then, as the
+      # protobuf compiler's does, and is cached the same way; see the Windows
+      # job below. Main, which annotates nothing, fetches it only to save it,
+      # so a failed fetch there doesn't fail the job: the step's timeout turns
+      # a stalled download into a step failure, which continue-on-error
+      # absorbs, before it can reach the job's timeout.
+      - name: Restore reviewdog
+        if: >-
+          ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && ((steps.archcheck.outcome == 'success' && github.event_name == 'pull_request') || (matrix.archcheck == true && github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          reviewdog_version: v0.21.2
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-${{ env.REVIEWDOG_ARCHIVE }}-${{ env.REVIEWDOG_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: space-release-asset-v1-${{ env.REVIEWDOG_ARCHIVE }}-${{ env.REVIEWDOG_SHA256 }}-
+
+      - name: Set up reviewdog
+        id: fetch-reviewdog
+        if: >-
+          ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && ((steps.archcheck.outcome == 'success' && github.event_name == 'pull_request') || (matrix.archcheck == true && github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
+        continue-on-error: ${{ github.event_name == 'push' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/release-assets/${REVIEWDOG_ARCHIVE}"
+          bash ci/scripts/fetch-release-asset.sh "${REVIEWDOG_URL}" "${REVIEWDOG_SHA256}" "${archive}"
+          install -d "${RUNNER_TEMP}/reviewdog/bin"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/reviewdog/bin" reviewdog
+          echo "${RUNNER_TEMP}/reviewdog/bin" >>"${GITHUB_PATH}"
+          "${RUNNER_TEMP}/reviewdog/bin/reviewdog" -version
+
+      - name: Save reviewdog
+        if: >-
+          ${{ steps.scope.outputs.needed == 'true' && (!cancelled() && steps.fetch-reviewdog.outputs.downloaded == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-${{ env.REVIEWDOG_ARCHIVE }}-${{ env.REVIEWDOG_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Advisory findings only in changed files, unless the pull request
       # changes the rules or archcheck itself (old or new names), or its file
@@ -374,6 +399,10 @@ jobs:
     name: Windows guest checks
     runs-on: windows-2025
     timeout-minutes: 25
+    env:
+      PROTOC_ARCHIVE: protoc-35.0-win64.zip
+      PROTOC_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-win64.zip
+      PROTOC_SHA256: d1cede9e308cc3eb072392af1c02ccae4bdd3d2f374ec2970dbd8cdfdaa91363
     steps:
       - name: Check out SPACE
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -399,15 +428,44 @@ jobs:
             exit 1
           fi
           printf '%s\n' "${decision}" >>"${GITHUB_OUTPUT}"
+      # The protobuf compiler's GitHub release download fails now and then
+      # (a 5xx, or a 618 once its signed redirect has expired). Main saves the
+      # archive it checked in the Actions cache, and every run restores the
+      # newest one, so only a miss downloads, with bounded retries. A cached
+      # archive that fails the pinned checksum is downloaded again, never used,
+      # and main then saves the good one under a newer key; see
+      # ci/scripts/fetch-release-asset.sh. A failed restore or save costs only
+      # a download, so neither fails the job.
+      - name: Restore the protobuf compiler
+        if: steps.scope.outputs.needed == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-${{ env.PROTOC_ARCHIVE }}-${{ env.PROTOC_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: space-release-asset-v1-${{ env.PROTOC_ARCHIVE }}-${{ env.PROTOC_SHA256 }}-
+      - name: Fetch the protobuf compiler
+        id: fetch-protoc
+        if: steps.scope.outputs.needed == 'true'
+        timeout-minutes: 5
+        shell: bash
+        run: >-
+          bash ci/scripts/fetch-release-asset.sh "${PROTOC_URL}" "${PROTOC_SHA256}"
+          "${RUNNER_TEMP}/release-assets/${PROTOC_ARCHIVE}"
+      - name: Save the protobuf compiler
+        if: >-
+          ${{ steps.scope.outputs.needed == 'true' && (steps.fetch-protoc.outputs.downloaded == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-assets
+          key: space-release-asset-v1-${{ env.PROTOC_ARCHIVE }}-${{ env.PROTOC_SHA256 }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Install protobuf compiler
         if: steps.scope.outputs.needed == 'true'
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "release-assets\$env:PROTOC_ARCHIVE"
           $destination = Join-Path $env:RUNNER_TEMP "protoc"
-          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-win64.zip -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "d1cede9e308cc3eb072392af1c02ccae4bdd3d2f374ec2970dbd8cdfdaa91363") {
-            throw "protoc archive checksum mismatch"
-          }
           Expand-Archive $archive -DestinationPath $destination
           "PROTOC=$destination\bin\protoc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
           "PROTOC_INCLUDE=$destination\include" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -417,14 +475,16 @@ jobs:
         if: steps.scope.outputs.needed == 'true'
         run: >-
           cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets
-          -p pplx-space-spaced-guest-server -p pplx-space-spaced-guest-svc
+          -p pplx-space-spaced-guest-server -p pplx-space-windows-vsock
+          -p pplx-space-spaced-guest-svc
           -p pplx-space-spaced-guest-cli -p pplx-space-spaced-guest-update
           -- -D warnings
       - name: Run native Windows unit tests
         if: steps.scope.outputs.needed == 'true'
         run: >-
           cargo test --locked --target x86_64-pc-windows-msvc
-          -p pplx-space-spaced-guest-server -p pplx-space-spaced-guest-update --lib
+          -p pplx-space-spaced-guest-server -p pplx-space-windows-vsock
+          -p pplx-space-spaced-guest-update --lib
       - name: Run native Windows CLI tests
         if: steps.scope.outputs.needed == 'true'
         run: >-

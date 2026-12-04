@@ -2,6 +2,7 @@
 //! by eviction, with their artifact-format and precondition helpers.
 
 use super::*;
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter, Producer};
 
 /// Precondition for durable artifact backup: the node must
 /// have both cluster-api env vars wired so the durable worker can
@@ -165,10 +166,10 @@ pub(super) fn artifact_backup_format(
     artifact: &crate::db::LocalArtifactRow,
 ) -> Result<pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat, Status> {
     match artifact.artifact_kind {
-        pplx_space_common_core::types::ArtifactKind::Full => {
+        pplx_space_snapshot_model::ArtifactKind::Full => {
             reupload_format_from_sidecar(&artifact.local_path)
         }
-        pplx_space_common_core::types::ArtifactKind::Disk => {
+        pplx_space_snapshot_model::ArtifactKind::Disk => {
             sidecarless_format_from_artifacts(&artifact.local_path)
         }
     }
@@ -176,9 +177,9 @@ pub(super) fn artifact_backup_format(
 
 pub(super) fn current_instance_backup_precondition(
     state: impl Into<SandboxStatus>,
-    expected_kind: pplx_space_common_core::types::ArtifactKind,
+    expected_kind: pplx_space_snapshot_model::ArtifactKind,
 ) -> Result<(), Status> {
-    use pplx_space_common_core::types::ArtifactKind;
+    use pplx_space_snapshot_model::ArtifactKind;
     let state = state.into();
     let current_kind = match state.unowned() {
         Some(SandboxState::Stopped) => ArtifactKind::Disk,
@@ -186,13 +187,13 @@ pub(super) fn current_instance_backup_precondition(
         Some(SandboxState::Restoring) if expected_kind == ArtifactKind::Full => {
             return Err(Status::failed_precondition(format!(
                 "cannot back up current instance: {}",
-                pplx_space_common_core::node_drain_signals::REUPLOAD_SANDBOX_RESTORING_MARKER
+                pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_SANDBOX_RESTORING_MARKER
             )));
         }
         Some(SandboxState::Failed) => {
             return Err(Status::failed_precondition(format!(
                 "cannot back up current instance: {}",
-                pplx_space_common_core::artifact_backup_signals::CURRENT_INSTANCE_BACKUP_SANDBOX_FAILED_MARKER
+                pplx_space_rpc_contracts::artifact_backup_signals::CURRENT_INSTANCE_BACKUP_SANDBOX_FAILED_MARKER
             )));
         }
         // Being deleted, or quarantined, which only recovery or deletion moves
@@ -238,7 +239,7 @@ pub(super) fn current_instance_backup_precondition(
     let message = if state.is_unowned(SandboxState::Suspended) {
         format!(
             "requested {expected_kind} backup but {}",
-            pplx_space_common_core::artifact_backup_signals::CURRENT_INSTANCE_BACKUP_PUBLISHES_FULL_MARKER
+            pplx_space_rpc_contracts::artifact_backup_signals::CURRENT_INSTANCE_BACKUP_PUBLISHES_FULL_MARKER
         )
     } else {
         format!(
@@ -252,11 +253,22 @@ pub(super) fn artifact_backup_lookup_error(status: Status, full_current_instance
     if full_current_instance && status.code() == tonic::Code::NotFound {
         Status::failed_precondition(format!(
             "cannot back up current instance: {}",
-            pplx_space_common_core::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER
+            pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER
         ))
     } else {
         status
     }
+}
+
+/// Who asks [`SandboxManagerService::enqueue_artifact_backup_authorized`] for
+/// a backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::service) enum BackupCaller {
+    /// The `EnqueueArtifactBackup` RPC. An artifact it publishes first is a
+    /// node-local artifact producer's ([`Producer::BackupPublication`]).
+    Rpc,
+    /// The node drain, whose publications and uploads are its own work.
+    NodeDrain,
 }
 
 /// Which caller a backup file preflight answers for. The drain reconciler
@@ -273,7 +285,7 @@ pub(super) enum BackupFilesPolicy {
 
 impl BackupFilesPolicy {
     fn missing(self, path: &str) -> Status {
-        use pplx_space_common_core::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER;
+        use pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER;
         match self {
             Self::Backup {
                 full_current_instance: true,
@@ -297,7 +309,7 @@ impl BackupFilesPolicy {
     }
 
     fn unusable(self, detail: &str) -> Status {
-        use pplx_space_common_core::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER;
+        use pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER;
         match self {
             Self::Backup {
                 full_current_instance: true,
@@ -331,7 +343,7 @@ pub(super) async fn require_artifact_backup_files(
     inspector: &dyn crate::retained_source::RetainedSourceInspector,
     sandbox_id: &str,
     local_path: &str,
-    kind: pplx_space_common_core::types::ArtifactKind,
+    kind: pplx_space_snapshot_model::ArtifactKind,
     format: crate::proto::SuspendSnapshotFormat,
     policy: BackupFilesPolicy,
 ) -> Result<(), Status> {
@@ -366,13 +378,13 @@ pub(super) async fn require_artifact_backup_files(
         }
     }
     for file in files {
-        if file.kind == pplx_space_common_core::types::SnapshotArtifact::RootfsBtrfsSend {
+        if file.kind == pplx_space_artifact_model::SnapshotArtifact::RootfsBtrfsSend {
             // Disk artifacts never retain a source: they have no sidecar.
             let source_id = match kind {
-                pplx_space_common_core::types::ArtifactKind::Full => {
+                pplx_space_snapshot_model::ArtifactKind::Full => {
                     super::sidecar_rootfs_send_source_id(local_path)?
                 }
-                pplx_space_common_core::types::ArtifactKind::Disk => None,
+                pplx_space_snapshot_model::ArtifactKind::Disk => None,
             };
             match crate::retained_source::btrfs_send_rootfs_presence(
                 inspector,
@@ -530,9 +542,9 @@ impl SandboxManagerService {
             )
         })?;
         if sandbox.current_local_artifact_kind
-            != Some(pplx_space_common_core::types::ArtifactKind::Full)
+            != Some(pplx_space_snapshot_model::ArtifactKind::Full)
             || sandbox.current_local_artifact_origin
-                != Some(pplx_space_common_core::types::ArtifactOrigin::Suspend)
+                != Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend)
         {
             return Err(Status::failed_precondition(
                 "current suspended instance artifact is not a full suspend artifact",
@@ -573,10 +585,10 @@ impl SandboxManagerService {
             sandbox_id: artifact.sandbox_id.clone(),
             local_artifact_id: artifact.local_artifact_id.to_string(),
             artifact_kind: match artifact.artifact_kind {
-                pplx_space_common_core::types::ArtifactKind::Disk => {
+                pplx_space_snapshot_model::ArtifactKind::Disk => {
                     crate::proto::ArtifactKind::Disk as i32
                 }
-                pplx_space_common_core::types::ArtifactKind::Full => {
+                pplx_space_snapshot_model::ArtifactKind::Full => {
                     crate::proto::ArtifactKind::Full as i32
                 }
             },
@@ -617,7 +629,7 @@ impl SandboxManagerService {
     }
 
     pub(super) fn reusable_artifact_backup_attempt(
-        status: pplx_space_common_jobs::JobStatus,
+        status: crate::db::jobs::JobStatus,
         has_failure: bool,
         payload: &str,
     ) -> Result<Option<String>, serde_json::Error> {
@@ -628,8 +640,7 @@ impl SandboxManagerService {
         if has_failure
             || !matches!(
                 status,
-                pplx_space_common_jobs::JobStatus::Pending
-                    | pplx_space_common_jobs::JobStatus::Running
+                crate::db::jobs::JobStatus::Pending | crate::db::jobs::JobStatus::Running
             )
         {
             return Ok(None);
@@ -649,18 +660,30 @@ impl SandboxManagerService {
         request: Request<EnqueueArtifactBackupRequest>,
     ) -> Result<Response<EnqueueArtifactBackupResponse>, Status> {
         self.authorize_peer(&request, "EnqueueArtifactBackup", ALLOW_SANDBOX_OPERATOR)?;
-        let req = request.into_inner();
+        self.enqueue_artifact_backup_authorized(request.into_inner(), BackupCaller::Rpc)
+            .await
+    }
+
+    /// [`Self::enqueue_artifact_backup`] once its peer is authorized, or for a
+    /// caller this process already trusts: the node drain, which publishes
+    /// the snapshot of a suspended sandbox whose row pins no artifact and
+    /// finishes a local-only artifact's upload through it. For the RPC, an
+    /// artifact the backup publishes first, from a named snapshot or the
+    /// current instance, asks the activation seal under the artifact lock,
+    /// which refuses it on a sealed node when the sandbox has no VM; the
+    /// drain's own publications don't ask.
+    pub(in crate::service) async fn enqueue_artifact_backup_authorized(
+        &self,
+        req: EnqueueArtifactBackupRequest,
+        caller: BackupCaller,
+    ) -> Result<Response<EnqueueArtifactBackupResponse>, Status> {
         let sandbox_id = req.sandbox_id.trim();
         if sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
         let expected_kind = match crate::proto::ArtifactKind::try_from(req.expected_artifact_kind) {
-            Ok(crate::proto::ArtifactKind::Disk) => {
-                pplx_space_common_core::types::ArtifactKind::Disk
-            }
-            Ok(crate::proto::ArtifactKind::Full) => {
-                pplx_space_common_core::types::ArtifactKind::Full
-            }
+            Ok(crate::proto::ArtifactKind::Disk) => pplx_space_snapshot_model::ArtifactKind::Disk,
+            Ok(crate::proto::ArtifactKind::Full) => pplx_space_snapshot_model::ArtifactKind::Full,
             _ => {
                 return Err(Status::invalid_argument(
                     "expected_artifact_kind is required",
@@ -674,15 +697,20 @@ impl SandboxManagerService {
             return Err(status);
         }
 
-        let full_current_instance = expected_kind
-            == pplx_space_common_core::types::ArtifactKind::Full
+        let full_current_instance = expected_kind == pplx_space_snapshot_model::ArtifactKind::Full
             && matches!(
                 req.source.as_ref(),
                 Some(crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(_))
                     | None
             );
-        let (sandbox, _guard) = self
-            .lock_artifact_for_sandbox(sandbox_id)
+        let (sandbox, mut guard) = self
+            .lock_artifact_for_sandbox(
+                sandbox_id,
+                match caller {
+                    BackupCaller::Rpc => DrainCompatible::BackupUpload,
+                    BackupCaller::NodeDrain => DrainCompatible::DrainPublication,
+                },
+            )
             .await
             .map_err(|status| artifact_backup_lookup_error(status, full_current_instance))?;
         // An eviction claims a row under this lock, so a backup that waited
@@ -704,6 +732,12 @@ impl SandboxManagerService {
         if full_current_instance {
             self.ensure_snapshot_restore_supported("enqueue_artifact_backup")?;
         }
+        // An RPC that publishes what it adopts is a producer too, admitted
+        // under the lock it already holds, which it keeps until it answers.
+        let admit_producer = |guard: &mut ArtifactWriteGuard| match caller {
+            BackupCaller::Rpc => guard.admit(LockedWriter::Producer(Producer::BackupPublication)),
+            BackupCaller::NodeDrain => Ok(()),
+        };
         // Outer Some means the destination was already resolved before adopting
         // an unpinned suspend; its inner None selects the configured env default.
         let mut pre_adoption_upload_config = None;
@@ -723,7 +757,7 @@ impl SandboxManagerService {
             }
             Some(crate::proto::enqueue_artifact_backup_request::Source::SnapshotName(value)) => {
                 let name =
-                    pplx_space_common_core::types::SnapshotName::parse(value).map_err(|err| {
+                    pplx_space_snapshot_model::SnapshotName::parse(value).map_err(|err| {
                         Status::invalid_argument(format!("invalid snapshot_name: {err}"))
                     })?;
                 if crate::service::grpc_spaced_process_snapshots::is_internal_snapshot_name(
@@ -741,9 +775,9 @@ impl SandboxManagerService {
                     (existing, false)
                 } else {
                     let adopted_kind = if name.as_str().starts_with("d-") {
-                        pplx_space_common_core::types::ArtifactKind::Disk
+                        pplx_space_snapshot_model::ArtifactKind::Disk
                     } else if name.as_str().starts_with("f-") {
-                        pplx_space_common_core::types::ArtifactKind::Full
+                        pplx_space_snapshot_model::ArtifactKind::Full
                     } else {
                         return Err(Status::failed_precondition(format!(
                             "snapshot {name} does not identify a disk or full artifact"
@@ -763,6 +797,7 @@ impl SandboxManagerService {
                             "snapshot {name} has no published local artifact"
                         )));
                     }
+                    admit_producer(&mut guard)?;
                     let local_artifact_id = LocalArtifactId::new();
                     self.local_artifacts
                         .publish_named_snapshot(
@@ -791,6 +826,7 @@ impl SandboxManagerService {
                 let current_id = match (sandbox.state.unowned(), sandbox.current_local_artifact_id)
                 {
                     (Some(SandboxState::Suspended), None) => {
+                        admit_producer(&mut guard)?;
                         let sandbox_dir =
                             std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
                         let local_path = canonical_suspend_snapshot_dir(&sandbox_dir)
@@ -821,6 +857,7 @@ impl SandboxManagerService {
                         current_id
                     }
                     (Some(SandboxState::Stopped), None) => {
+                        admit_producer(&mut guard)?;
                         let id = LocalArtifactId::new();
                         let snapshot_name = format!("d-stop-{id}");
                         let mut node_client =
@@ -936,7 +973,7 @@ impl SandboxManagerService {
         if let Some(job) = &previous_job {
             let job_status = job
                 .status
-                .parse::<pplx_space_common_jobs::JobStatus>()
+                .parse::<crate::db::jobs::JobStatus>()
                 .map_err(|error| {
                     Status::internal(format!(
                         "persisted artifact backup status is invalid for {}: {error}",
@@ -972,10 +1009,10 @@ impl SandboxManagerService {
                 return Ok(Response::new(EnqueueArtifactBackupResponse {
                     local_artifact_id: artifact.local_artifact_id.to_string(),
                     artifact_kind: match artifact.artifact_kind {
-                        pplx_space_common_core::types::ArtifactKind::Disk => {
+                        pplx_space_snapshot_model::ArtifactKind::Disk => {
                             crate::proto::ArtifactKind::Disk as i32
                         }
-                        pplx_space_common_core::types::ArtifactKind::Full => {
+                        pplx_space_snapshot_model::ArtifactKind::Full => {
                             crate::proto::ArtifactKind::Full as i32
                         }
                     },
@@ -1006,7 +1043,7 @@ impl SandboxManagerService {
         };
         let execution_generation =
             self.capture_execution_generation(&sandbox, &artifact, previous_job.as_ref())?;
-        let backup_attempt_id = pplx_space_common_core::types::BackupAttemptId::new();
+        let backup_attempt_id = pplx_space_snapshot_model::BackupAttemptId::new();
         let backup_attempt_id = match self
             .submit_artifact_backup(
                 &sandbox,
@@ -1043,10 +1080,10 @@ impl SandboxManagerService {
         Ok(Response::new(EnqueueArtifactBackupResponse {
             local_artifact_id: artifact.local_artifact_id.to_string(),
             artifact_kind: match artifact.artifact_kind {
-                pplx_space_common_core::types::ArtifactKind::Disk => {
+                pplx_space_snapshot_model::ArtifactKind::Disk => {
                     crate::proto::ArtifactKind::Disk as i32
                 }
-                pplx_space_common_core::types::ArtifactKind::Full => {
+                pplx_space_snapshot_model::ArtifactKind::Full => {
                     crate::proto::ArtifactKind::Full as i32
                 }
             },
@@ -1071,16 +1108,13 @@ impl SandboxManagerService {
         .await
     }
 
+    /// `selector`'s sandbox, read again under its artifact lock, which
+    /// `writer` holds.
     pub(super) async fn lock_artifact_for_sandbox(
         &self,
         selector: &str,
-    ) -> Result<
-        (
-            crate::db::SandboxRow,
-            crate::auto_lifecycle::LifecycleMutexGuard,
-        ),
-        Status,
-    > {
+        writer: DrainCompatible,
+    ) -> Result<(crate::db::SandboxRow, ArtifactWriteGuard), Status> {
         let id = self.lookup_sandbox(selector)?.id;
         #[cfg(test)]
         if let Some(hook) = self
@@ -1094,7 +1128,7 @@ impl SandboxManagerService {
         }
         let guard = super::restart_admission::wait_for_activation_admission(
             &id,
-            self.auto_lifecycle.artifact_lock(&id).lock_owned(),
+            self.write_gate.lock(&id, writer),
         )
         .await?;
         // Re-resolve only the canonical identity: the selector may match a
@@ -1132,7 +1166,7 @@ impl SandboxManagerService {
         // failures as `SubstrateError::NotFound`, which must stay
         // retryable.
         let (sandbox, _guard) =
-            self.lock_artifact_for_sandbox(sandbox_id)
+            self.lock_artifact_for_sandbox(sandbox_id, DrainCompatible::SuspendReupload)
                 .await
                 .map_err(|status| {
                     if status.code() == tonic::Code::NotFound {
@@ -1140,7 +1174,7 @@ impl SandboxManagerService {
                     "cannot reupload snapshot: {marker} for sandbox_id={sandbox_id} \
                      — sbx-mgr has no record of this sandbox on this node",
                     marker =
-                        pplx_space_common_core::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER,
+                        pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER,
                 ))
                     } else {
                         status
@@ -1164,7 +1198,7 @@ impl SandboxManagerService {
             let msg = if sandbox.state.is_unowned(SandboxState::Restoring) {
                 format!(
                     "cannot reupload snapshot: {}",
-                    pplx_space_common_core::node_drain_signals::REUPLOAD_SANDBOX_RESTORING_MARKER,
+                    pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_SANDBOX_RESTORING_MARKER,
                 )
             } else {
                 format!(
@@ -1192,7 +1226,7 @@ impl SandboxManagerService {
             self.retained_source_inspector.as_ref(),
             &sandbox.id,
             &snapshot_dir,
-            pplx_space_common_core::types::ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactKind::Full,
             reupload_format,
             BackupFilesPolicy::Reupload,
         )
@@ -1248,14 +1282,14 @@ impl SandboxManagerService {
         )?;
         let execution_generation =
             self.capture_execution_generation(&sandbox, &artifact, previous_job.as_ref())?;
-        let backup_attempt_id = pplx_space_common_core::types::BackupAttemptId::new();
+        let backup_attempt_id = pplx_space_snapshot_model::BackupAttemptId::new();
         let outcome = self
             .submit_artifact_backup(
                 &sandbox,
                 ArtifactBackupSubmission {
                     local_artifact_id,
-                    artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
-                    artifact_origin: pplx_space_common_core::types::ArtifactOrigin::Suspend,
+                    artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+                    artifact_origin: pplx_space_snapshot_model::ArtifactOrigin::Suspend,
                     snapshot_name: None,
                     backup_attempt_id,
                     snapshot_dir: &snapshot_dir,
@@ -1318,8 +1352,8 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
         artifact: &crate::db::LocalArtifactRow,
-        previous_job: Option<&pplx_space_common_jobs::Job>,
-    ) -> Result<Option<pplx_space_common_core::types::ExecutionGeneration>, Status> {
+        previous_job: Option<&crate::db::jobs::Job>,
+    ) -> Result<Option<pplx_space_sandbox_model::ExecutionGeneration>, Status> {
         if let Some(generation) = capture_generation_from_record(artifact)? {
             return Ok(Some(generation));
         }
@@ -1360,8 +1394,8 @@ impl SandboxManagerService {
 /// Whether `previous_job`, the bytes' earlier upload, recorded `generation`
 /// as the capturing execution's, so a re-upload under it may order captures.
 pub(super) fn earlier_upload_vouches(
-    previous_job: Option<&pplx_space_common_jobs::Job>,
-    generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+    previous_job: Option<&crate::db::jobs::Job>,
+    generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
 ) -> bool {
     generation.is_some()
         && previous_job
@@ -1382,7 +1416,7 @@ pub(super) fn earlier_upload_vouches(
 /// rather than registering unfenced.
 fn capture_generation_from_record(
     artifact: &crate::db::LocalArtifactRow,
-) -> Result<Option<pplx_space_common_core::types::ExecutionGeneration>, Status> {
+) -> Result<Option<pplx_space_sandbox_model::ExecutionGeneration>, Status> {
     let artifact_dir = &artifact.local_path;
     crate::capture_record::read(
         std::path::Path::new(artifact_dir),
@@ -1400,7 +1434,7 @@ fn capture_generation_from_record(
 /// before taking it, while another artifact operation or host mutation holds
 /// the sandbox, such as the network-slot reset that follows its cleanup. That
 /// refusal carries
-/// [`NODE_MANAGER_SANDBOX_BUSY_MARKER`](pplx_space_common_core::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER)
+/// [`NODE_MANAGER_SANDBOX_BUSY_MARKER`](pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER)
 /// and passes through as `Unavailable` for the caller to retry. Any other
 /// failure is internal, a transport `Unavailable` and node-manager's other
 /// `Unavailable` answers included.
@@ -1408,7 +1442,7 @@ fn stopped_disk_adoption_status(error: Status) -> Status {
     let message = format!("adopt stopped disk artifact: {error}");
     let node_manager_refused = error.code() == tonic::Code::Unavailable
         && error.message().contains(
-            pplx_space_common_core::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER,
+            pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER,
         );
     if node_manager_refused {
         Status::unavailable(message)

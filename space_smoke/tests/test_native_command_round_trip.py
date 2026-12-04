@@ -550,6 +550,10 @@ class NativeCommandRoundTripTests(unittest.TestCase):
                         "seed",
                         ready_timeout_seconds=3,
                         request_timeout_seconds=3,
+                        # The Native default. The attempt counts below are
+                        # the conflict retry's 1 s floor within the 3 s
+                        # deadline.
+                        poll_interval_seconds=0.2,
                     )
                 )
                 sandbox = native_module._NativeSandbox(factory, _SANDBOX_ID)

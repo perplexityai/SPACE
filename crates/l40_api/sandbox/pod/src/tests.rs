@@ -1,8 +1,8 @@
-fn placement_template() -> pplx_space_common_core::types::TemplateCompatSpec {
-    pplx_space_common_core::types::TemplateCompatSpec {
-        name: pplx_space_common_core::types::TemplateName::parse("seed").unwrap(),
+fn placement_template() -> pplx_space_node_model::TemplateCompatSpec {
+    pplx_space_node_model::TemplateCompatSpec {
+        name: pplx_space_template_model::TemplateName::parse("seed").unwrap(),
         org_id: None,
-        visibility: pplx_space_common_core::types::TemplateVisibility::Generic,
+        visibility: pplx_space_template_model::TemplateVisibility::Generic,
     }
 }
 
@@ -10,22 +10,22 @@ fn node_group(name: &str) -> NodeGroupName {
     NodeGroupName::parse(name).unwrap()
 }
 
-fn shared_group(name: &str) -> pplx_space_common_core::types::NodeGroup {
-    pplx_space_common_core::types::NodeGroup {
-        id: pplx_space_common_core::types::NodeGroupId::new(),
+fn shared_group(name: &str) -> pplx_space_node_model::NodeGroup {
+    pplx_space_node_model::NodeGroup {
+        id: pplx_space_node_model::NodeGroupId::new(),
         name: node_group(name),
-        policy: pplx_space_common_core::types::NodeGroupPolicy::Generic { is_default: false },
+        policy: pplx_space_node_model::NodeGroupPolicy::Generic { is_default: false },
         template_allowlist: std::collections::BTreeSet::new(),
     }
 }
 
-fn dedicated_group(name: &str, org_id: OrgId) -> pplx_space_common_core::types::NodeGroup {
-    pplx_space_common_core::types::NodeGroup {
-        id: pplx_space_common_core::types::NodeGroupId::new(),
+fn dedicated_group(name: &str, org_id: OrgId) -> pplx_space_node_model::NodeGroup {
+    pplx_space_node_model::NodeGroup {
+        id: pplx_space_node_model::NodeGroupId::new(),
         name: node_group(name),
-        policy: pplx_space_common_core::types::NodeGroupPolicy::Dedicated {
+        policy: pplx_space_node_model::NodeGroupPolicy::Dedicated {
             org_id,
-            template_policy: pplx_space_common_core::types::NodeGroupTemplatePolicy::Default,
+            template_policy: pplx_space_node_model::NodeGroupTemplatePolicy::Default,
         },
         template_allowlist: std::collections::BTreeSet::new(),
     }
@@ -38,10 +38,10 @@ fn dedicated_group(name: &str, org_id: OrgId) -> pplx_space_common_core::types::
 /// builds.
 fn org_specific_node_group_placement() -> NodeGroupPlacement {
     let org = TEST_ORG_ID;
-    let template = pplx_space_common_core::types::TemplateCompatSpec {
-        name: pplx_space_common_core::types::TemplateName::parse(ORG_SPECIFIC_TEMPLATE).unwrap(),
+    let template = pplx_space_node_model::TemplateCompatSpec {
+        name: pplx_space_template_model::TemplateName::parse(ORG_SPECIFIC_TEMPLATE).unwrap(),
         org_id: Some(org),
-        visibility: pplx_space_common_core::types::TemplateVisibility::OrgSpecific,
+        visibility: pplx_space_template_model::TemplateVisibility::OrgSpecific,
     };
     NodeGroupPlacement::for_caller(
         Some(org),
@@ -80,14 +80,15 @@ use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecyclePolicy, AutoLifecycleStage,
 };
-use pplx_space_common_core::types::NodeGroupName;
+use pplx_space_node_model::NodeGroupName;
+use pplx_space_template_model::TemplateCachePartition;
 
-const TEST_SANDBOX_ID: pplx_space_common_core::types::SandboxId =
-    pplx_space_common_core::types::SandboxId::from_uuid(Uuid::from_u128(
+const TEST_SANDBOX_ID: pplx_space_sandbox_model::SandboxId =
+    pplx_space_sandbox_model::SandboxId::from_uuid(Uuid::from_u128(
         0x019de67463d77ef0a5888e106a878093,
     ));
-const TEST_POOL_SANDBOX_ID: pplx_space_common_core::types::SandboxId =
-    pplx_space_common_core::types::SandboxId::from_uuid(Uuid::from_u128(
+const TEST_POOL_SANDBOX_ID: pplx_space_sandbox_model::SandboxId =
+    pplx_space_sandbox_model::SandboxId::from_uuid(Uuid::from_u128(
         0x019e5f38cd2e7400b3c8e33ae36692d7,
     ));
 const TEST_USER_ID: pplx_space_accounts::UserId =
@@ -486,10 +487,8 @@ fn on_demand_request<'a>(
 
 /// The activating client every test runtime is attributed to, so the golden
 /// pod snapshots show the `space.pplx.net/client-id` label.
-static TEST_CLIENT_ID: std::sync::LazyLock<pplx_space_common_core::types::ClientId> =
-    std::sync::LazyLock::new(|| {
-        pplx_space_common_core::types::ClientId::from_header(Some("example-client"))
-    });
+static TEST_CLIENT_ID: std::sync::LazyLock<pplx_space_accounts::ClientId> =
+    std::sync::LazyLock::new(|| pplx_space_accounts::ClientId::from_header(Some("example-client")));
 
 /// Exhaustive `SandboxRuntimePodMetadata` literal for tests to mutate or
 /// struct-update from. Neither pod-render type derives `Default` (every field
@@ -524,7 +523,7 @@ fn test_runtime<'a>(
 /// from. See [`test_runtime`] for why this isn't a `Default` impl.
 fn test_common<'a>(
     pod_name: &'a str,
-    sandbox_id: pplx_space_common_core::types::SandboxId,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
     execution_generation: i64,
     env: &'a BTreeMap<String, String>,
 ) -> SandboxPodCommon<'a> {
@@ -597,8 +596,8 @@ fn build_sandbox_pod_kill_switch_disables_ssd_tier_bias() {
 #[test]
 fn build_sandbox_pod_direct_restore_keeps_artifact_kind_and_node_assignment() {
     for (artifact_kind, checkpoint) in [
-        (pplx_space_common_core::types::ArtifactKind::Full, "suspend"),
-        (pplx_space_common_core::types::ArtifactKind::Disk, "stopped"),
+        (pplx_space_snapshot_model::ArtifactKind::Full, "suspend"),
+        (pplx_space_snapshot_model::ArtifactKind::Disk, "stopped"),
     ] {
         let env = BTreeMap::new();
         let auto_lifecycle_json = test_auto_lifecycle_json();
@@ -809,6 +808,65 @@ fn build_sandbox_pod_omits_node_services_bias_by_default() {
 }
 
 #[test]
+fn pooled_pod_requires_node_services_ready_when_affinity_enabled() {
+    let env = BTreeMap::new();
+    let render = |node_services_ready_affinity| {
+        let common = SandboxPodCommon {
+            pod_name: "space-sbx-pool-ready-g1",
+            sandbox_id: TEST_POOL_SANDBOX_ID,
+            execution_generation: 1,
+            template: "seed",
+            content_hash: Some(TEST_CONTENT_HASH),
+            env: &env,
+            traceparent: None,
+            activation_attempt_id: None,
+            environment: None,
+        };
+        let pool = SandboxPoolPodMetadata {
+            slot_id: TEST_POOL_SLOT_ID,
+            config_id: TEST_POOL_CONFIG_ID,
+            vcpu: VcpuCount::try_from_u32(2).unwrap(),
+            memory: MemorySize::mib(2048).unwrap(),
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+        };
+        let cfg = SandboxPodConfig {
+            node_services_ready_affinity,
+            ..test_pod_config()
+        };
+        build_sandbox_pod(
+            &cfg,
+            SandboxPodRequest::Pooled {
+                common,
+                pool,
+                node_group_placement: None,
+            },
+        )
+    };
+
+    let disabled = render(false);
+    let req_exprs = |pod: &Pod| -> Vec<_> {
+        required_node_selector_terms(pod)
+            .iter()
+            .flat_map(|t| t.match_expressions.as_deref().unwrap_or_default())
+            .filter(|e| e.key == NODE_SERVICES_READY_LABEL)
+            .cloned()
+            .collect()
+    };
+    assert!(req_exprs(&disabled).is_empty());
+
+    let enabled = render(true);
+    let ready_exprs = req_exprs(&enabled);
+    assert_eq!(ready_exprs.len(), 1);
+    assert_eq!(ready_exprs[0].operator, "NotIn");
+    assert_eq!(
+        ready_exprs[0].values.as_deref(),
+        Some([NODE_SERVICES_NOT_READY_VALUE.into()].as_slice())
+    );
+    assert!(node_services_ready_terms(&enabled).is_empty());
+}
+
+#[test]
 fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
     let env = BTreeMap::new();
     let auto_lifecycle_json = test_auto_lifecycle_json();
@@ -825,7 +883,7 @@ fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
         },
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common,
             runtime,
             suspend_restore_storage_uri: Some(
@@ -894,10 +952,9 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         memory_mib: Some(8192),
         ..runtime
     };
-    let activation_attempt_id =
-        pplx_space_common_core::types::SandboxActivationAttemptId::from_uuid(Uuid::from_u128(
-            0x019f80000000700080000000000000aa,
-        ));
+    let activation_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
+        Uuid::from_u128(0x019f80000000700080000000000000aa),
+    );
     let common = |pod_name, sandbox_id, execution_generation| SandboxPodCommon {
         activation_attempt_id: Some(activation_attempt_id),
         ..test_common(pod_name, sandbox_id, execution_generation, &env)
@@ -938,7 +995,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g2",
                 TEST_SANDBOX_ID,
@@ -961,7 +1018,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g3",
                 TEST_SANDBOX_ID,
@@ -993,7 +1050,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         },
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g4",
                 TEST_SANDBOX_ID,
@@ -1023,7 +1080,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         },
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g6",
                 TEST_SANDBOX_ID,
@@ -1052,7 +1109,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g5",
                 TEST_SANDBOX_ID,
@@ -1080,20 +1137,19 @@ fn sandbox_pod_shapes_render_expected_yaml() {
     let upgrade_target = pplx_space_execution_spec::EnvironmentReference::new(
         pplx_space_content_digest::Digest::sha256([7; 32]),
     );
-    let runtime_upgrade = |target_state,
-                           checkpoint_local_artifact_id: Option<
-        pplx_space_common_core::types::LocalArtifactId,
-    >| {
-        PodRuntimeUpgrade {
-            operation_id: Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0011),
-            target_environment: upgrade_target,
-            authorization_id: "environment-block-e0",
-            authorization_reason: "e0 runs a blocked runtime",
-            memory_loss: checkpoint_local_artifact_id.is_some(),
-            target_state,
-            checkpoint_local_artifact_id,
-        }
-    };
+    let runtime_upgrade =
+        |target_state,
+         checkpoint_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>| {
+            PodRuntimeUpgrade {
+                operation_id: Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0011),
+                target_environment: upgrade_target,
+                authorization_id: "environment-block-e0",
+                authorization_reason: "e0 runs a blocked runtime",
+                memory_loss: checkpoint_local_artifact_id.is_some(),
+                target_state,
+                checkpoint_local_artifact_id,
+            }
+        };
     let restore_runtime_upgrade =
         |name, generation, artifact_kind, storage_uri, source_node, upgrade| {
             build_sandbox_pod(
@@ -1119,7 +1175,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
     let restore_runtime_upgrade_stopped = restore_runtime_upgrade(
         "space-sbx-019de67463d77ef0a5888e106a878093-g21",
         21,
-        pplx_space_common_core::types::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Disk,
         None,
         Some("worker-source"),
         runtime_upgrade(PodRuntimeUpgradeTargetState::Stopped, None),
@@ -1127,7 +1183,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
     let restore_runtime_upgrade_started = restore_runtime_upgrade(
         "space-sbx-019de67463d77ef0a5888e106a878093-g22",
         22,
-        pplx_space_common_core::types::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Disk,
         None,
         Some("worker-source"),
         runtime_upgrade(PodRuntimeUpgradeTargetState::Started, None),
@@ -1135,12 +1191,12 @@ fn sandbox_pod_shapes_render_expected_yaml() {
     let restore_runtime_upgrade_suspended = restore_runtime_upgrade(
         "space-sbx-019de67463d77ef0a5888e106a878093-g23",
         23,
-        pplx_space_common_core::types::ArtifactKind::Full,
+        pplx_space_snapshot_model::ArtifactKind::Full,
         Some("s3://space-test/suspend-snapshots/current?region=us-east-1"),
         None,
         runtime_upgrade(
             PodRuntimeUpgradeTargetState::Started,
-            Some(pplx_space_common_core::types::LocalArtifactId::from_uuid(
+            Some(pplx_space_snapshot_model::LocalArtifactId::from_uuid(
                 Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0012),
             )),
         ),
@@ -1161,7 +1217,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g4",
                 TEST_SANDBOX_ID,
@@ -1186,7 +1242,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Disk,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Disk,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g5",
                 TEST_SANDBOX_ID,
@@ -1352,7 +1408,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         },
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g11",
                 TEST_SANDBOX_ID,
@@ -1402,7 +1458,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g15",
                 TEST_SANDBOX_ID,
@@ -1587,7 +1643,7 @@ fn every_sandbox_pod_shape_requests_one_network_slot() {
             &config,
             SandboxPodRequest::Restore {
                 stopped_materialization: None,
-                artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+                artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
                 common: common("space-sbx-restore-g2", TEST_SANDBOX_ID, 2),
                 runtime,
                 suspend_restore_storage_uri: None,
@@ -1713,7 +1769,7 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g3",
                 TEST_SANDBOX_ID,
@@ -1863,7 +1919,7 @@ fn build_sandbox_pod_hard_pins_portable_restore_to_source_node() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common("space-sbx-pin-g2", TEST_SANDBOX_ID, 2, &env),
             runtime,
             suspend_restore_storage_uri: Some("s3://space-test/suspend-snapshots/current"),
@@ -1938,7 +1994,7 @@ fn build_sandbox_pod_source_annotation_without_pin_renders_no_source_affinity() 
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common("space-sbx-redrive-g3", TEST_SANDBOX_ID, 3, &env),
             runtime,
             suspend_restore_storage_uri: Some("s3://space-test/suspend-snapshots/current"),
@@ -2000,7 +2056,7 @@ fn build_sandbox_pod_shortlist_renders_or_terms_with_preferred_source() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common("space-sbx-shortlist-g2", TEST_SANDBOX_ID, 2, &env),
             runtime,
             suspend_restore_storage_uri: Some("s3://space-test/suspend-snapshots/current"),
@@ -2086,7 +2142,7 @@ fn build_sandbox_pod_hard_pin_without_ssd_affinity_omits_placement_block() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common("space-sbx-pin-noheadroom-g2", TEST_SANDBOX_ID, 2, &env),
             runtime,
             suspend_restore_storage_uri: Some("s3://space-test/suspend-snapshots/current"),
@@ -2136,7 +2192,7 @@ fn restore_with_extra_tolerations_renders_pod_tolerations() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g4",
                 TEST_SANDBOX_ID,
@@ -2253,7 +2309,7 @@ fn extra_required_affinity_renders_into_required_node_selector_term() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g5",
                 TEST_SANDBOX_ID,
@@ -2550,7 +2606,7 @@ fn node_group_placement_and_drain_cohort_are_anded_in_one_term() {
         &test_pod_config(),
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 pod_name: "space-sbx-node-group-g3",
                 sandbox_id: TEST_SANDBOX_ID,
@@ -2691,7 +2747,7 @@ fn local_only_restore_keeps_direct_node_assignment_under_placement() {
         &test_pod_config(),
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 pod_name: "space-sbx-node-group-g4",
                 sandbox_id: TEST_SANDBOX_ID,
@@ -2876,7 +2932,7 @@ fn soft_pinned_restore_suppresses_the_dedicated_preference() {
         &test_pod_config(),
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 pod_name: "space-sbx-node-group-g14",
                 sandbox_id: TEST_SANDBOX_ID,
@@ -3082,7 +3138,7 @@ fn restore_shortlist_suppresses_dedicated_preference_but_keeps_toleration() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 pod_name: "space-sbx-node-group-g6",
                 sandbox_id: TEST_SANDBOX_ID,
@@ -3469,7 +3525,7 @@ fn an_empty_preferred_node_name_does_not_drop_the_required_shortlist() {
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 pod_name: "space-sbx-node-group-g19",
                 sandbox_id: TEST_SANDBOX_ID,
@@ -3619,7 +3675,7 @@ fn cold_create_env_reaches_infra_pod_contract() {
 /// artifact kind selects, so the field is what changes the shim's intent.
 #[test]
 fn a_stopped_re_placement_pod_names_its_materialization_to_the_shim() {
-    let artifact_id = pplx_space_common_core::types::LocalArtifactId::new();
+    let artifact_id = pplx_space_snapshot_model::LocalArtifactId::new();
     let materializing = render_stopped_re_placement(Some(StoppedMaterialization {
         artifact_id,
         excluded_node_names: &[],
@@ -3667,7 +3723,7 @@ fn a_stopped_re_placement_pod_names_its_materialization_to_the_shim() {
 fn a_stopped_re_placement_pod_is_kept_off_every_prior_host() {
     let excluded = vec!["worker-a".to_string(), "worker-b".to_string()];
     let pod = render_stopped_re_placement(Some(StoppedMaterialization {
-        artifact_id: pplx_space_common_core::types::LocalArtifactId::new(),
+        artifact_id: pplx_space_snapshot_model::LocalArtifactId::new(),
         excluded_node_names: &excluded,
     }));
     let terms = pod
@@ -3697,7 +3753,7 @@ fn a_stopped_re_placement_pod_is_kept_off_every_prior_host() {
     let affinity = |pod: Pod| pod.spec.and_then(|spec| spec.affinity);
     assert_eq!(
         affinity(render_stopped_re_placement(Some(StoppedMaterialization {
-            artifact_id: pplx_space_common_core::types::LocalArtifactId::new(),
+            artifact_id: pplx_space_snapshot_model::LocalArtifactId::new(),
             excluded_node_names: &[],
         }))),
         affinity(render_stopped_re_placement(None)),
@@ -3718,7 +3774,7 @@ fn render_stopped_re_placement(stopped_materialization: Option<StoppedMaterializ
         &config,
         SandboxPodRequest::Restore {
             stopped_materialization,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g4",
                 TEST_SANDBOX_ID,
@@ -3797,6 +3853,48 @@ fn a_bound_pod_requires_its_environment_label_and_an_unbound_one_does_not() {
     );
 }
 
+/// The environment annotations a bound on-demand pod renders in shadow and
+/// on are the ones `shim/testdata/bound-create-environment.json` gives the
+/// shim, whose test reads the same file: shadow names the environment for
+/// the census only, and on also tells the shim to require it at create.
+#[test]
+fn bound_create_environment_reaches_the_shim_contract() {
+    let contract: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(include_str!(
+        "../../../../../shim/testdata/bound-create-environment.json"
+    ))
+    .unwrap();
+    let env = BTreeMap::new();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    for (mode, required) in [("shadow", false), ("on", true)] {
+        let pod = build_sandbox_pod(
+            &test_pod_config(),
+            on_demand_request(
+                SandboxPodCommon {
+                    environment: Some(PodEnvironment {
+                        reference: bound_environment(),
+                        required,
+                    }),
+                    ..test_common("space-sbx-env-g1", TEST_SANDBOX_ID, 1, &env)
+                },
+                test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json),
+            ),
+        );
+        let rendered: BTreeMap<String, String> = pod
+            .metadata
+            .annotations
+            .unwrap()
+            .into_iter()
+            .filter(|(key, _)| {
+                key == SANDBOX_ENVIRONMENT_ANNOTATION
+                    || key == SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION
+            })
+            .collect();
+        assert_eq!(rendered, contract[mode], "{mode}");
+    }
+}
+
 /// A restore pre-bound to its source node renders no other affinity: the
 /// scheduler is bypassed, so no scoring or exclusion term applies. Its
 /// environment requirement still has to render, since kubelet checks required
@@ -3812,7 +3910,7 @@ fn a_direct_assigned_restore_still_requires_its_environment() {
             &test_pod_config(),
             SandboxPodRequest::Restore {
                 stopped_materialization: None,
-                artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+                artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
                 common: SandboxPodCommon {
                     environment,
                     ..test_common("space-sbx-env-g3", TEST_SANDBOX_ID, 3, &env)
@@ -3862,7 +3960,7 @@ fn every_shortlist_term_repeats_the_environment_requirement() {
         },
         SandboxPodRequest::Restore {
             stopped_materialization: None,
-            artifact_kind: pplx_space_common_core::types::ArtifactKind::Full,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: SandboxPodCommon {
                 environment: Some(PodEnvironment {
                     reference: bound_environment(),
@@ -3957,4 +4055,120 @@ fn a_shadowed_pod_records_its_environment_without_requiring_it() {
         .unwrap()
         .remove(SANDBOX_ENVIRONMENT_ANNOTATION);
     assert_eq!(shadowed.metadata, unbound.metadata);
+}
+
+/// The partition-less presence key is the one every reader and older
+/// publisher uses: pin its exact value so twin support can't move it.
+#[test]
+fn template_build_label_key_is_unchanged() {
+    assert_eq!(
+        template_build_presence_label_key("seed", "sha256:abc"),
+        "space.pplx.net/template-build-seed-dde61e5dbf96b1909cdf1c6f"
+    );
+}
+
+#[test]
+fn template_partition_label_key_is_a_distinct_presence_key() {
+    let environment: TemplateCachePartition =
+        TemplateCachePartition::from_key(&format!("sha256:{}", "cd".repeat(32))).unwrap();
+    let partition_less = template_build_presence_label_key("seed", "sha256:abc");
+    let legacy =
+        template_partition_presence_label_key("seed", "sha256:abc", TemplateCachePartition::Legacy);
+    let bound = template_partition_presence_label_key("seed", "sha256:abc", environment);
+    assert_ne!(legacy, partition_less);
+    assert_ne!(bound, partition_less);
+    assert_ne!(bound, legacy);
+    for key in [&legacy, &bound] {
+        let (_, name) = key.split_once('/').unwrap();
+        assert!(key.starts_with("space.pplx.net/template-build-seed-"));
+        assert!(name.len() <= 63);
+        assert!(is_template_presence_metadata_key(key));
+    }
+}
+
+/// A pod that requires its environment prefers a node holding the build in
+/// that environment's cache partition, since a twin shares its original's
+/// digest; an unbound or shadowed pod prefers a node holding the digest in
+/// any partition.
+#[test]
+fn a_bound_pod_prefers_a_node_caching_its_environment_s_build() {
+    let env = BTreeMap::new();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    let preferred_template_key = |environment: Option<PodEnvironment>| {
+        let pod = build_sandbox_pod(
+            &test_pod_config(),
+            SandboxPodRequest::OnDemand {
+                common: SandboxPodCommon {
+                    environment,
+                    ..test_common("space-sbx-bound-g1", TEST_SANDBOX_ID, 1, &env)
+                },
+                runtime: test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json),
+                node_pool: None,
+                node_group_placement: None,
+            },
+        );
+        preferred_scheduling_terms(&pod)
+            .into_iter()
+            .flat_map(|term| term.preference.match_expressions.unwrap_or_default())
+            .map(|expression| expression.key)
+            .find(|key| is_template_presence_metadata_key(key))
+            .expect("an on-demand create prefers a node caching its template")
+    };
+    let bound = PodEnvironment {
+        reference: bound_environment(),
+        required: true,
+    };
+    assert_eq!(
+        preferred_template_key(Some(bound)),
+        template_partition_presence_label_key("seed", TEST_CONTENT_HASH, bound.cache_partition())
+    );
+    assert_ne!(bound.cache_partition(), TemplateCachePartition::Legacy);
+    let any_partition = template_build_presence_label_key("seed", TEST_CONTENT_HASH);
+    assert_eq!(preferred_template_key(None), any_partition);
+    let shadowed = PodEnvironment {
+        required: false,
+        ..bound
+    };
+    assert_eq!(preferred_template_key(Some(shadowed)), any_partition);
+}
+
+#[test]
+fn an_environment_write_round_trips_and_stays_outside_the_template_write_prefix() {
+    let reference = TemplateReference::from_str(&format!("seed@{TEST_CONTENT_HASH}")).unwrap();
+    let write = TemplateEnvironmentWrite::new(reference.clone(), bound_environment()).unwrap();
+    let key = write.annotation_key();
+    let value = write.annotation_value();
+
+    assert_eq!(
+        parse_template_environment_write_annotation(&key, &value),
+        Some(write.clone())
+    );
+    // A node-ctl that predates it doesn't parse it as a template write.
+    assert!(!is_template_write_annotation_key(&key));
+    assert_eq!(parse_template_write_annotation(&key, &value), None);
+    // Each environment's request of a digest has its own key.
+    let other = TemplateEnvironmentWrite::new(
+        reference,
+        format!("sha256:{}", "f".repeat(64)).parse().unwrap(),
+    )
+    .unwrap();
+    assert_ne!(other.annotation_key(), key);
+    // Only an exact digest names one build.
+    assert_eq!(
+        TemplateEnvironmentWrite::new(
+            TemplateReference::from_str("seed:latest").unwrap(),
+            bound_environment()
+        ),
+        None
+    );
+    // A tag after a valid environment reaches the digest check, and fails it.
+    assert_eq!(
+        parse_template_environment_write_annotation(
+            &key,
+            &format!("{} seed:latest", bound_environment())
+        ),
+        None
+    );
 }

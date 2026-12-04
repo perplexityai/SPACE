@@ -30,6 +30,13 @@
 //! `SPACE_TRANSIENT_LIFECYCLE_SWEEPER_ENABLED=false` disables the entire
 //! loop.
 //!
+//! The command-ready-pending phase, the deadline for a `started` row whose
+//! create stopped waiting for its guest (`command_ready_pending`), has its
+//! own switch, `SPACE_TRANSIENT_LIFECYCLE_SWEEPER_COMMAND_READY_PENDING_ENABLED`,
+//! off unless set to a `true` spelling. It heals a marker whose guest probes
+//! ready and reaps a row whose guest probes wedged, or stays unreachable past
+//! the terminal age ([`ReconcilerConfig::command_ready_pending_enabled`]).
+//!
 //! ## Verify before destroy
 //!
 //! Aging out is **select -> probe -> classify -> act**. The CAS to `failed`
@@ -191,19 +198,20 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::cluster_reconciler::{
     self as metrics, AgedTransientOutcome, CleanupOutcome, CommandReadyOutcome,
-    FailedCleanupOutcome, Loop, OutcomeEvent, UnrestorableOutcome, WakeLifecycle,
+    FailedCleanupOutcome, Loop, OutcomeEvent, UnrestorableOutcome, VERDICT_NOT_PROBED,
+    WakeLifecycle,
 };
 use pplx_space_api::controllers::substrate::{
     AbandonedRestoreRetirement, CommandReadyProbe, PodFenceMismatch, RetireExecutionOutcome,
     RetireFence, RetireStopRoute, Substrate,
 };
-use pplx_space_common_core::types::{SandboxId, SandboxLifecycle};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_events::{
     SandboxEvent, SandboxEventBoolField, SandboxEventDetails, SandboxEventSource,
     SandboxEventTrigger, SandboxEventType,
 };
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;
@@ -730,9 +738,8 @@ pub(crate) const DEFAULT_COMMAND_READY_PENDING_PROBE_TIMEOUT: Duration = Duratio
 pub(crate) const DEFAULT_COMMAND_READY_PENDING_TERMINAL_AGE_SECS: u64 = 3600;
 /// Minimum time since the last placement change before a provably-
 /// unrestorable `restoring` row (no source node, no eligible snapshot, no
-/// in-flight upload — see
-/// `pplx_space_sandbox_store::sweeper::unrestorable_restoring_guards`) is
-/// failed.
+/// in-flight upload — see `unrestorable_restoring_guards` in
+/// `pplx-space-sandbox-store`'s `sweeper` module) is failed.
 /// The predicate itself is the primary guard; this window is belt-and-braces
 /// against enqueue latency and unmodeled transients, so it only needs to
 /// comfortably exceed suspend→backup-enqueue time (seconds).
@@ -791,7 +798,11 @@ pub struct ReconcilerConfig {
     /// When true, probe-and-resolve preserved `started` +
     /// `command_ready_pending` rows older than
     /// [`Self::command_ready_pending_age`]. Independent of `enabled` so an
-    /// operator can run only this reaper. Default `false`.
+    /// operator can run only this reaper. Default `false`; set
+    /// `SPACE_TRANSIENT_LIFECYCLE_SWEEPER_COMMAND_READY_PENDING_ENABLED` to a
+    /// `true` spelling to turn it on. The node's activation-completion receipt
+    /// and the data-plane confirmation clear a marker whose guest came up, so
+    /// the rows left for it are the ones with no evidence the guest ever did.
     pub command_ready_pending_enabled: bool,
     /// Minimum age (since the row entered `started` with the marker set) before
     /// a `command_ready_pending` row is probed. Generous by design — see
@@ -937,7 +948,10 @@ impl ReconcilerConfig {
             // disable it rather than leave it running.
             failed_cleanup_enabled: config.destructive_gate("SPACE_FAILED_SANDBOX_CLEANUP_ENABLED"),
             failed_cleanup_batch_size: default.failed_cleanup_batch_size,
-            command_ready_pending_enabled: false,
+            command_ready_pending_enabled: config.truthy_default(
+                "SPACE_TRANSIENT_LIFECYCLE_SWEEPER_COMMAND_READY_PENDING_ENABLED",
+                default.command_ready_pending_enabled,
+            ),
             command_ready_pending_age: default.command_ready_pending_age,
             command_ready_pending_probe_timeout: default.command_ready_pending_probe_timeout,
             command_ready_pending_terminal_age: default.command_ready_pending_terminal_age,
@@ -1093,7 +1107,7 @@ pub trait SweepSink: Send + Sync + 'static {
         &self,
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<Vec<SweepCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<SweepCandidate>, DbError>> + Send;
 
     /// Batch-probe `sandbox_ids` on one node, bounded by `probe_timeout`.
     /// Read-only. Ids the node did not answer for may be absent from the
@@ -1123,7 +1137,7 @@ pub trait SweepSink: Send + Sync + 'static {
         sandbox_id: SandboxId,
         target: SandboxLifecycle,
         age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Verify — and repair, when a live matching pod exists — routability of
     /// the row's active execution, for an alive `restoring` row the DB
@@ -1184,7 +1198,7 @@ pub trait SweepSink: Send + Sync + 'static {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         fence: &RetireFence,
-    ) -> impl std::future::Future<Output = Result<Option<RevertedToSuspended>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<RevertedToSuspended>, DbError>> + Send;
 
     /// CAS one provably-unrecoverable row from `lifecycle` to `'failed'`,
     /// with the same guards as the candidate select, including the
@@ -1198,7 +1212,7 @@ pub trait SweepSink: Send + Sync + 'static {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         guard: FailGuard,
-    ) -> impl std::future::Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<String>, DbError>> + Send;
 
     /// Undo a fail this sweep just made, when the retire it was supposed to
     /// enable turned out to be refused.
@@ -1214,7 +1228,7 @@ pub trait SweepSink: Send + Sync + 'static {
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
         write_token: &str,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// List markerless `restoring` rows the restore planner provably cannot
     /// restore from anywhere — unplaced, no execution history naming a node,
@@ -1223,13 +1237,13 @@ pub trait SweepSink: Send + Sync + 'static {
     /// `placement_changed_at`, **not** `lifecycle_changed_at`: restore claims
     /// preserve the latter as the source-selection boundary, so it is not an
     /// activity clock; legacy rows may also carry prior lifecycle-clock
-    /// refreshes. See
-    /// `pplx_space_sandbox_store::sweeper::unrestorable_restoring_guards` for
-    /// the full predicate and the deliberate absence of a lease guard.
+    /// refreshes. See `unrestorable_restoring_guards` in
+    /// `pplx-space-sandbox-store`'s `sweeper` module for the full predicate
+    /// and the deliberate absence of a lease guard.
     fn list_unrestorable_restoring(
         &self,
         min_placement_age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<Vec<(SandboxId, Duration)>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<(SandboxId, Duration)>, DbError>> + Send;
 
     /// CAS one provably-unrestorable `restoring` row to `'failed'`,
     /// re-checking the full source-absence predicate atomically in the
@@ -1239,7 +1253,7 @@ pub trait SweepSink: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         min_placement_age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Best-effort substrate cleanup for a sandbox the sweep just
     /// flipped to `'failed'` or reverted to `'suspended'`. Tears down any
@@ -1303,7 +1317,7 @@ pub trait SweepSink: Send + Sync + 'static {
         lifecycle: SandboxLifecycle,
         reverted: &RevertedToSuspended,
         preserve_local_artifact: bool,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Undo a reap this sweep just made, when the retire it was supposed to
     /// enable turned out to be refused.
@@ -1318,7 +1332,7 @@ pub trait SweepSink: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         write_token: &str,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Whether a [`Self::cleanup_after_sweep`] carrying this fence would be
     /// permitted right now, without tearing anything down.
@@ -1346,7 +1360,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn list_failed_active_executions(
         &self,
         batch_size: i64,
-    ) -> impl std::future::Future<Output = Result<Vec<FailedCleanupCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<FailedCleanupCandidate>, DbError>> + Send;
 
     /// Re-read a failed-cleanup candidate's first activation, as the listing
     /// classifies it. `None` when the sandbox is no longer `failed` with an
@@ -1354,7 +1368,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn first_activation(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<Option<FirstActivation>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<FirstActivation>, DbError>> + Send;
 
     /// Rotate the cleanup candidate before attempting deletion so repeated
     /// failures do not monopolize every tick.
@@ -1367,7 +1381,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn note_failed_cleanup_attempt(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<(), DbError>> + Send;
 
     /// Same contract as [`Self::cleanup_after_sweep`], for the failed-cleanup
     /// pass's own candidates, with `stop_route` naming where the retire sends
@@ -1386,7 +1400,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn repair_failed_active_execution(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// List preserved `started` rows whose `command_ready_pending` marker has
     /// stayed set longer than `age` (a slow create returned `started` and no
@@ -1396,7 +1410,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn list_command_ready_pending(
         &self,
         age: PositiveDuration,
-    ) -> impl std::future::Future<Output = Result<Vec<CommandReadyPendingCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<CommandReadyPendingCandidate>, DbError>> + Send;
 
     /// Probe the guest's command-readiness without recreating its execution.
     /// `Ready` means heal (clear the marker); `Wedged` means reap.
@@ -1411,7 +1425,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn heal_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<(), DbError>> + Send;
 
     /// CAS-flip a wedged `started` + `command_ready_pending` row to `failed`,
     /// returning whether this call actually claimed it. The CAS re-checks both
@@ -1423,7 +1437,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<Option<String>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<String>, DbError>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1499,19 +1513,31 @@ impl<S: SweepSink> Reconciler<S> {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub async fn tick(&self) -> TickReport {
+        self.tick_until(&CancellationToken::new()).await
+    }
+
+    pub async fn tick_until(&self, shutdown_token: &CancellationToken) -> TickReport {
         let mut report = TickReport::default();
-        if self.config.enabled {
-            self.sweep_transient_lifecycles(&mut report).await;
+        if self.config.enabled && !shutdown_token.is_cancelled() {
+            self.sweep_transient_lifecycles(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.enabled && self.config.unrestorable_restoring_enabled {
-            self.sweep_unrestorable_restoring(&mut report).await;
+        if self.config.enabled
+            && self.config.unrestorable_restoring_enabled
+            && !shutdown_token.is_cancelled()
+        {
+            self.sweep_unrestorable_restoring(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.failed_cleanup_enabled {
-            self.cleanup_failed_active_executions(&mut report).await;
+        if self.config.failed_cleanup_enabled && !shutdown_token.is_cancelled() {
+            self.cleanup_failed_active_executions(&mut report, shutdown_token)
+                .await;
         }
-        if self.config.command_ready_pending_enabled {
-            self.sweep_command_ready_pending(&mut report).await;
+        if self.config.command_ready_pending_enabled && !shutdown_token.is_cancelled() {
+            self.sweep_command_ready_pending(&mut report, shutdown_token)
+                .await;
         }
         report
     }
@@ -1520,16 +1546,29 @@ impl<S: SweepSink> Reconciler<S> {
     /// flipping, probe their nodes (one `SandboxState` call per node,
     /// sequential), classify each row, and apply the one provably-safe
     /// action per row. See the module docs for the decision table.
-    async fn sweep_transient_lifecycles(&self, report: &mut TickReport) {
+    async fn sweep_transient_lifecycles(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         // SELECT. Track each lifecycle's resolved threshold so the act-phase
         // CASes re-check the same age window the select used.
         let mut ages: HashMap<SandboxLifecycle, PositiveDuration> = HashMap::new();
         let mut candidates: Vec<SweepCandidate> = Vec::new();
         for lifecycle in SWEEPABLE_LIFECYCLES.iter().copied() {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let Some(age) = self.config.resolve_age(lifecycle) else {
                 continue;
             };
-            match self.sink.list_aged_transient(lifecycle, age).await {
+            let Some(listed) = shutdown_token
+                .run_until_cancelled(self.sink.list_aged_transient(lifecycle, age))
+                .await
+            else {
+                return;
+            };
+            match listed {
                 Ok(mut rows) => {
                     ages.insert(lifecycle, age);
                     candidates.append(&mut rows);
@@ -1562,11 +1601,18 @@ impl<S: SweepSink> Reconciler<S> {
             &targets,
             self.config.probe_timeout,
             self.config.tick / 2,
+            shutdown_token,
         )
         .await;
+        if shutdown_token.is_cancelled() {
+            return;
+        }
 
         // CLASSIFY + ACT.
         for candidate in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let Some(age) = ages.get(&candidate.lifecycle).copied() else {
                 // A candidate only exists because its lifecycle resolved an
                 // age above; this arm is unreachable but cheap to keep total.
@@ -1636,11 +1682,16 @@ impl<S: SweepSink> Reconciler<S> {
         {
             Ok(claimed) => claimed,
             Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %candidate.sandbox_id,
-                    error = %err,
-                    "transient_lifecycle_sweeper: converge CAS failed; will retry on next tick"
-                );
+                OutcomeEvent::aged_transient(
+                    AgedTransientOutcome::Error,
+                    candidate.lifecycle.as_str(),
+                    verdict.as_str(),
+                )
+                .reason("converge_write_failed")
+                .sandbox_id(candidate.sandbox_id)
+                .age_secs(candidate.age.as_secs())
+                .error(&err)
+                .warn();
                 return;
             }
         };
@@ -1740,12 +1791,16 @@ impl<S: SweepSink> Reconciler<S> {
         {
             Ok(claimed) => claimed,
             Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %candidate.sandbox_id,
-                    error = %err,
-                    "transient_lifecycle_sweeper: converge CAS failed after hydration; \
-                     will retry on next tick"
-                );
+                OutcomeEvent::aged_transient(
+                    AgedTransientOutcome::Error,
+                    candidate.lifecycle.as_str(),
+                    verdict.as_str(),
+                )
+                .reason("converge_write_failed")
+                .sandbox_id(candidate.sandbox_id)
+                .age_secs(candidate.age.as_secs())
+                .error(&err)
+                .warn();
                 return;
             }
         };
@@ -1836,11 +1891,16 @@ impl<S: SweepSink> Reconciler<S> {
         {
             Ok(claimed) => claimed,
             Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %candidate.sandbox_id,
-                    error = %err,
-                    "transient_lifecycle_sweeper: revert CAS failed; will retry on next tick"
-                );
+                OutcomeEvent::aged_transient(
+                    AgedTransientOutcome::Error,
+                    candidate.lifecycle.as_str(),
+                    verdict.as_str(),
+                )
+                .reason("revert_write_failed")
+                .sandbox_id(candidate.sandbox_id)
+                .age_secs(candidate.age.as_secs())
+                .error(&err)
+                .warn();
                 return;
             }
         };
@@ -1966,13 +2026,18 @@ impl<S: SweepSink> Reconciler<S> {
                         sandbox_id = %candidate.sandbox_id,
                         "the reverted row moved on before the refused retire could undo it"
                     ),
-                    Err(err) => tracing::error!(
-                        sandbox_id = %candidate.sandbox_id,
-                        error = %err,
-                        lifecycle = %candidate.lifecycle,
+                    Err(err) => OutcomeEvent::substrate_cleanup(
+                        CleanupOutcome::Error,
+                        candidate.lifecycle.as_str(),
+                    )
+                    .reason("undo_revert_write_failed")
+                    .sandbox_id(candidate.sandbox_id)
+                    .error(&err)
+                    .detail(
                         "could not undo a revert whose cleanup was refused; the row is \
-                         suspended with an active execution and no reconciler revisits it"
-                    ),
+                         suspended with an active execution and no reconciler revisits it",
+                    )
+                    .error_level(),
                 }
             }
             Err(err) => {
@@ -2066,12 +2131,16 @@ impl<S: SweepSink> Reconciler<S> {
         {
             Ok(claimed) => claimed,
             Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    lifecycle = %lifecycle_label,
-                    error = %err,
-                    "transient_lifecycle_sweeper: fail CAS failed; will retry on next tick"
-                );
+                OutcomeEvent::aged_transient(
+                    AgedTransientOutcome::Error,
+                    &lifecycle_label,
+                    verdict.as_str(),
+                )
+                .reason("give_up_write_failed")
+                .sandbox_id(sandbox_id)
+                .age_secs(candidate.age.as_secs())
+                .error(&err)
+                .warn();
                 return;
             }
         };
@@ -2200,13 +2269,17 @@ impl<S: SweepSink> Reconciler<S> {
                         sandbox_id = %sandbox_id,
                         "the failed row moved on before the refused retire could undo it"
                     ),
-                    Err(err) => tracing::error!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        lifecycle = %lifecycle_label,
-                        "could not undo an age-out whose retire was refused; the row is failed \
-                         with a live execution and nothing walks a failed row back"
-                    ),
+                    Err(err) => {
+                        OutcomeEvent::substrate_cleanup(CleanupOutcome::Error, &lifecycle_label)
+                            .reason("undo_give_up_write_failed")
+                            .sandbox_id(sandbox_id)
+                            .error(&err)
+                            .detail(
+                                "could not undo an age-out whose retire was refused; the row is \
+                                 failed with a live execution and nothing walks a failed row back",
+                            )
+                            .error_level()
+                    }
                 }
             }
             Err(err) => {
@@ -2248,9 +2321,19 @@ impl<S: SweepSink> Reconciler<S> {
     /// predicate requires no active execution, so there is no pod or
     /// execution row to retire. Drift between select and act is handled by
     /// the fail CAS re-checking the full predicate atomically.
-    async fn sweep_unrestorable_restoring(&self, report: &mut TickReport) {
+    async fn sweep_unrestorable_restoring(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         let age = self.config.unrestorable_restoring_min_placement_age;
-        let candidates = match self.sink.list_unrestorable_restoring(age).await {
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(self.sink.list_unrestorable_restoring(age))
+            .await
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(candidates) => candidates,
             Err(err) => {
                 tracing::warn!(
@@ -2262,15 +2345,18 @@ impl<S: SweepSink> Reconciler<S> {
             }
         };
         for (sandbox_id, placement_age) in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let claimed = match self.sink.fail_unrestorable_restoring(sandbox_id, age).await {
                 Ok(claimed) => claimed,
                 Err(err) => {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        "transient_lifecycle_sweeper: unrestorable-restoring fail CAS \
-                         errored; will retry on next tick"
-                    );
+                    OutcomeEvent::unrestorable_restoring(UnrestorableOutcome::Error)
+                        .reason("fail_write_failed")
+                        .sandbox_id(sandbox_id)
+                        .age_secs(placement_age.as_secs())
+                        .error(&err)
+                        .warn();
                     continue;
                 }
             };
@@ -2324,10 +2410,20 @@ impl<S: SweepSink> Reconciler<S> {
     /// shared sweeper loop (the transient age-out and failed-cleanup run in the
     /// same task); unprobed candidates roll to the next tick, and the
     /// `random()` candidate ordering keeps that fair.
-    async fn sweep_command_ready_pending(&self, report: &mut TickReport) {
+    async fn sweep_command_ready_pending(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         let age = self.config.command_ready_pending_age;
         let terminal_age = self.config.command_ready_pending_terminal_age.get();
-        let candidates = match self.sink.list_command_ready_pending(age).await {
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(self.sink.list_command_ready_pending(age))
+            .await
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(ids) => ids,
             Err(err) => {
                 tracing::warn!(
@@ -2346,6 +2442,9 @@ impl<S: SweepSink> Reconciler<S> {
         let budget = self.config.tick / 2;
         let total = candidates.len();
         for (probed, candidate) in candidates.into_iter().enumerate() {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let CommandReadyPendingCandidate {
                 sandbox_id,
                 pending_age,
@@ -2361,19 +2460,24 @@ impl<S: SweepSink> Reconciler<S> {
                 );
                 break;
             }
-            match self
-                .sink
-                .probe_command_ready(sandbox_id, self.config.command_ready_pending_probe_timeout)
+            let Some(probe) = shutdown_token
+                .run_until_cancelled(self.sink.probe_command_ready(
+                    sandbox_id,
+                    self.config.command_ready_pending_probe_timeout,
+                ))
                 .await
-            {
+            else {
+                return;
+            };
+            match probe {
                 CommandReadyProbe::Ready => {
                     if let Err(err) = self.sink.heal_command_ready_pending(sandbox_id).await {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %err,
-                            "transient_lifecycle_sweeper: failed to clear command_ready_pending \
-                             marker after a ready probe; will retry on next tick"
-                        );
+                        OutcomeEvent::command_ready_pending(CommandReadyOutcome::Error)
+                            .reason("heal_write_failed")
+                            .sandbox_id(sandbox_id)
+                            .age_secs(pending_age.as_secs())
+                            .error(&err)
+                            .warn();
                         continue;
                     }
                     OutcomeEvent::command_ready_pending(
@@ -2483,11 +2587,13 @@ impl<S: SweepSink> Reconciler<S> {
         let write_token = match self.sink.reap_command_ready_pending(sandbox_id).await {
             Ok(claimed) => claimed,
             Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    error = %err,
-                    "transient_lifecycle_sweeper: reap CAS failed; will retry on next tick"
-                );
+                OutcomeEvent::command_ready_pending(CommandReadyOutcome::Error)
+                    .reason("reap_write_failed")
+                    .sandbox_id(sandbox_id)
+                    .age_secs(pending_age.as_secs())
+                    .detail(outcome.as_str())
+                    .error(&err)
+                    .warn();
                 return;
             }
         };
@@ -2598,12 +2704,15 @@ impl<S: SweepSink> Reconciler<S> {
                         sandbox_id = %sandbox_id,
                         "the reaped row moved on before the refused retire could undo it"
                     ),
-                    Err(err) => tracing::error!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        "could not undo a reap whose retire was refused; the row is failed \
-                         without its command-ready marker and will not be reaped again"
-                    ),
+                    Err(err) => OutcomeEvent::substrate_cleanup(CleanupOutcome::Error, "started")
+                        .reason("undo_reap_write_failed")
+                        .sandbox_id(sandbox_id)
+                        .error(&err)
+                        .detail(
+                            "could not undo a reap whose retire was refused; the row is failed \
+                             without its command-ready marker and will not be reaped again",
+                        )
+                        .error_level(),
                 }
             }
             Err(err) => {
@@ -2675,6 +2784,7 @@ impl<S: SweepSink> Reconciler<S> {
                     FailedCleanupOutcome::Error,
                     observation.verdict.as_str(),
                 )
+                .reason("repair_write_failed")
                 .sandbox_id(sandbox_id)
                 .detail(node_status_label(observation))
                 .error(&error)
@@ -2691,13 +2801,22 @@ impl<S: SweepSink> Reconciler<S> {
         }
     }
 
-    async fn cleanup_failed_active_executions(&self, report: &mut TickReport) {
+    async fn cleanup_failed_active_executions(
+        &self,
+        report: &mut TickReport,
+        shutdown_token: &CancellationToken,
+    ) {
         self.failed_cleanup_backoff().start_tick();
-        let candidates = match self
-            .sink
-            .list_failed_active_executions(self.config.failed_cleanup_batch_size)
+        let Some(listed) = shutdown_token
+            .run_until_cancelled(
+                self.sink
+                    .list_failed_active_executions(self.config.failed_cleanup_batch_size),
+            )
             .await
-        {
+        else {
+            return;
+        };
+        let candidates = match listed {
             Ok(candidates) => candidates,
             Err(error) => {
                 tracing::warn!(
@@ -2758,10 +2877,17 @@ impl<S: SweepSink> Reconciler<S> {
             &targets,
             self.config.probe_timeout,
             self.config.tick / 2,
+            shutdown_token,
         )
         .await;
+        if shutdown_token.is_cancelled() {
+            return;
+        }
 
         for candidate in candidates {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
             let sandbox_id = candidate.sandbox_id;
             let observation = observations
                 .get(&sandbox_id)
@@ -2772,11 +2898,18 @@ impl<S: SweepSink> Reconciler<S> {
             // Rotate before acting either way, so a persistently deferred
             // candidate cannot monopolize the front of the batch.
             if let Err(error) = self.sink.note_failed_cleanup_attempt(sandbox_id).await {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    error = %error,
-                    "transient_lifecycle_sweeper: failed to rotate failed cleanup candidate; skipping attempt"
-                );
+                // A waiting candidate was not probed, so it has no verdict.
+                let event = if waiting.contains(&sandbox_id) {
+                    OutcomeEvent::failed_cleanup(FailedCleanupOutcome::Error, VERDICT_NOT_PROBED)
+                } else {
+                    OutcomeEvent::failed_cleanup(FailedCleanupOutcome::Error, verdict.as_str())
+                        .detail(node_status_label(observation))
+                };
+                event
+                    .reason("rotate_write_failed")
+                    .sandbox_id(sandbox_id)
+                    .error(&error)
+                    .warn();
                 continue;
             }
             if waiting.contains(&sandbox_id) {
@@ -2810,12 +2943,12 @@ impl<S: SweepSink> Reconciler<S> {
                         continue;
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %error,
-                            "transient_lifecycle_sweeper: could not re-read a failed create's \
-                             first activation; not retiring its live VM this tick"
-                        );
+                        OutcomeEvent::failed_cleanup(FailedCleanupOutcome::Error, verdict.as_str())
+                            .reason("first_activation_read_failed")
+                            .sandbox_id(sandbox_id)
+                            .detail(node_status_label(observation))
+                            .error(&error)
+                            .warn();
                         continue;
                     }
                 }
@@ -2946,7 +3079,8 @@ pub async fn run<S: SweepSink>(
             "transient_lifecycle_sweeper disabled \
              (SPACE_TRANSIENT_LIFECYCLE_SWEEPER_ENABLED, \
               SPACE_FAILED_SANDBOX_CLEANUP_ENABLED, and \
-              the fixed-disabled command-ready-pending reaper are all false); waiting for shutdown"
+              SPACE_TRANSIENT_LIFECYCLE_SWEEPER_COMMAND_READY_PENDING_ENABLED \
+              are all false); waiting for shutdown"
         );
         shutdown_token.cancelled().await;
         return;
@@ -2976,14 +3110,15 @@ pub async fn run<S: SweepSink>(
     interval.tick().await;
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                let started = Instant::now();
-                let _ = reconciler.tick().await;
-                metrics::loop_latency(Loop::TransientLifecycleSweeper, started);
-            }
+            biased;
             _ = shutdown_token.cancelled() => {
                 tracing::info!("transient_lifecycle_sweeper stopping");
                 return;
+            }
+            _ = interval.tick() => {
+                let started = Instant::now();
+                let _ = reconciler.tick_until(&shutdown_token).await;
+                metrics::loop_latency(Loop::TransientLifecycleSweeper, started);
             }
         }
     }
@@ -2993,7 +3128,7 @@ pub async fn run<S: SweepSink>(
 /// sink from `(pool, substrate)` and runs the loop.
 pub async fn run_with_substrate(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     substrate: Arc<Substrate>,
     shutdown_token: CancellationToken,
 ) {

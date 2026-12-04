@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::write_gate::VmActivationAdmission;
 use super::*;
+use crate::activation_seal::ActivationInFlightToken;
 use pplx_space_env_vars::valid_positive_f64;
 use pplx_space_sandbox_metrics::admission::{
     AdmissionDecision, AdmissionOperationClass, AdmissionPermitOutcome, AdmissionQueueOutcome,
@@ -33,6 +35,10 @@ pub(super) struct ActivationCleanupGuard {
     runtime_label: SandboxRuntimeLabel,
     cleanup: Option<ActivationCleanup>,
     permit: Option<ActivationAdmissionPermit>,
+    /// Held until the guard is consumed or dropped, which is when the
+    /// activation's last step, its detached finalizer included, has finished
+    /// or handed its failure to cleanup.
+    in_flight: Option<ActivationInFlightToken>,
     interrupted_reason_code: SandboxQuarantineReasonCode,
     interrupted_reason: &'static str,
     failure_reason: Option<String>,
@@ -55,6 +61,7 @@ impl ActivationCleanupGuard {
             runtime_label,
             cleanup: Some(Box::new(cleanup)),
             permit: None,
+            in_flight: None,
             interrupted_reason_code,
             interrupted_reason,
             failure_reason: None,
@@ -65,8 +72,15 @@ impl ActivationCleanupGuard {
         self.runtime_label = runtime_label;
     }
 
+    #[cfg(test)]
     pub(super) fn admit(&mut self, permit: ActivationAdmissionPermit) {
         self.permit = Some(permit);
+    }
+
+    pub(super) fn admit_activation(&mut self, admission: VmActivationAdmission) {
+        let (permit, in_flight) = admission.into_parts();
+        self.permit = Some(permit);
+        self.in_flight = Some(in_flight);
     }
 
     pub(super) fn cleanup(mut self) {
@@ -262,15 +276,26 @@ impl SandboxStartExecutionPath {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ActivationAdmissionKind {
+pub(crate) enum ActivationAdmissionKind {
     Cold,
     Restore,
     ResidentResume,
 }
 
 impl ActivationAdmissionKind {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 3] = [Self::Cold, Self::Restore, Self::ResidentResume];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Restore => "restore",
+            Self::ResidentResume => "resident_resume",
+        }
+    }
+
     /// The limiter class that meters this kind, if one does.
-    const fn limited(self) -> Option<LimitedActivationKind> {
+    pub(super) const fn limited(self) -> Option<LimitedActivationKind> {
         match self {
             Self::Cold => Some(LimitedActivationKind::Cold),
             Self::Restore => Some(LimitedActivationKind::Restore),
@@ -316,34 +341,17 @@ tokio::task_local! {
     pub(super) static REQUESTED_VM_ACTIVATIONS: Arc<std::sync::Mutex<Vec<ActivationAdmissionKind>>>;
 }
 
-impl SandboxManagerService {
-    /// The launch-time admission for a cold boot, a snapshot restore and the
-    /// resume of a resident paused VM. Each path calls this before it sends
-    /// node-manager `LaunchSandbox` (cold boot, restore) or `ResumeSandbox`
-    /// (resident resume), and holds the permit across that request. A
-    /// restore's permit ends before the restore loads the snapshot and resumes
-    /// the VM. Two resumes do not pass here: a checkpoint's resume of the VM it
-    /// paused, and a stop's resume of a paused VM so its guest can flush.
-    ///
-    /// Cold boots and restores wait for [`ActivationAdmissionLimiter`]
-    /// capacity and are refused when it stays exhausted. A resident resume
-    /// takes an [`ActivationAdmissionPermit::Unlimited`] permit at once.
-    pub(super) async fn admit_vm_activation(
-        &self,
-        kind: ActivationAdmissionKind,
-        sandbox_id: &str,
-    ) -> Result<ActivationAdmissionPermit, Status> {
-        #[cfg(test)]
-        if let Ok(admitted) = REQUESTED_VM_ACTIVATIONS.try_with(Arc::clone) {
-            admitted.lock().unwrap().push(kind);
-        }
-        match kind.limited() {
-            Some(limited) => {
-                self.activation_admission_limiter
-                    .acquire(limited, sandbox_id)
-                    .await
-            }
-            None => Ok(ActivationAdmissionPermit::Unlimited),
+/// `future` under the caller's [`REQUESTED_VM_ACTIVATIONS`], if it has one,
+/// for work a request hands to a spawned task, which doesn't inherit it.
+#[cfg(test)]
+pub(super) fn inherit_requested_vm_activations<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let requested = REQUESTED_VM_ACTIVATIONS.try_with(Arc::clone).ok();
+    async move {
+        match requested {
+            Some(requested) => REQUESTED_VM_ACTIVATIONS.scope(requested, future).await,
+            None => future.await,
         }
     }
 }

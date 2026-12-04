@@ -14,7 +14,7 @@ workspace = true
 pplx-space-byte-size = { workspace = true }
 pplx-space-content-digest = { workspace = true }
 pplx-space-cpu-arch = { workspace = true }
-pplx-space-k8s-ids = { workspace = true }
+pplx-space-host-cpu = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -30,4 +30,5 @@ serde = [
     "pplx-space-byte-size/serde",
     "pplx-space-content-digest/serde",
     "pplx-space-cpu-arch/serde",
+    "pplx-space-host-cpu/serde",
 ]

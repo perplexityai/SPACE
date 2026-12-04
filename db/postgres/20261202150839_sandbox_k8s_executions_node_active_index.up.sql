@@ -1,0 +1,46 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- A node's active executions, by sandbox id, for the reference guard a gone
+-- node's row is deleted under: node_unreferenced's NOT EXISTS (active AND
+-- k8s_node_name = $3) in the guarded DELETE, and node_references' sample
+-- (active AND k8s_node_name = $2 ORDER BY sandbox_id LIMIT $3), both run while
+-- the caller holds the node row FOR UPDATE. No index has k8s_node_name, so
+-- both read idx_k8s_executions_active_sandbox, fetch the heap row of every
+-- active execution in the cluster and keep the ones on the node: a node
+-- nothing names costs a read of every active execution, and the lock is held
+-- for it. The key leads with the name and active, so either read is one range
+-- of the index in sandbox_id order, which the sample's ORDER BY ... LIMIT
+-- reads without a sort, and with sandbox_id in the key both can be index-only
+-- scans. Not partial on active: the migration guard forbids partial indexes
+-- (see db/README.md). The index therefore also holds an entry for every
+-- retired execution; B-tree deduplication stores a sandbox's retired
+-- executions on the same node as one posting list.
+--
+-- k8s_node_name becomes an indexed column, so the updates that set or clear
+-- it on an active execution (record_node_name and pod tracking's reset) are
+-- no longer HOT. Updates that change active were already not HOT, because
+-- idx_k8s_executions_active_sandbox is partial on it; each now adds an entry
+-- here too. Updates that change neither column, such as state or updated_at
+-- alone, stay HOT.
+--
+-- CONCURRENTLY because sandbox_k8s_executions takes writes on every pod
+-- lifecycle change: a plain build holds SHARE on the table and would stall
+-- them for its duration. That makes this a single-statement `-- no-transaction`
+-- migration, which the migrator does not retry. A failed build can leave an
+-- INVALID index behind with no history row. There is no IF NOT EXISTS so that
+-- a rerun fails on that index instead of skipping it and recording the
+-- migration as applied. To recover, run this migration's down statement by
+-- hand and rerun; the migrator's `down` would roll back the previous
+-- migration, since this one has no history row.
+--
+-- The statement must be the file's only one, so it cannot set its own lock or
+-- statement timeout and runs under the session's (see db/README.md). Building
+-- concurrently takes SHARE UPDATE EXCLUSIVE, which does not block writers. It
+-- waits for every transaction in the database whose snapshot is older than its
+-- second scan, whatever tables that transaction reads, so a long-running one
+-- can hold the build past the session's lock timeout and leave an INVALID
+-- index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_k8s_executions_node_active_sandbox
+    ON public.sandbox_k8s_executions USING btree (k8s_node_name, active, sandbox_id);

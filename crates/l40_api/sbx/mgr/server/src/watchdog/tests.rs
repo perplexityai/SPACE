@@ -1,12 +1,12 @@
 use super::*;
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_common_core::types::{
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxId, SandboxQuarantineNextAction,
     SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
     SpaceApiRouteIdentity,
 };
-use pplx_space_k8s_ids::PodUid;
 
 #[tokio::test]
 async fn gateway_metric_registry_forgets_retired_builds() {
@@ -89,6 +89,7 @@ pub(super) fn test_health() -> SandboxHealth {
         lifecycle_epoch: 0,
         next_health_probe_at: Instant::now(),
         health_probe_sequence: 0,
+        firecracker_timeout_streak: 0,
         last_console_tail_at: None,
         guest_unresponsive: None,
         node_lease_backoff: None,
@@ -99,7 +100,7 @@ fn test_route_identity() -> SpaceApiRouteIdentity {
     SpaceApiRouteIdentity {
         route_generation: Some(RouteGeneration::new(42).expect("route generation parses")),
         current_node_id: Some(NodeId::new()),
-        substrate_kind: Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
         execution_generation: Some(ExecutionGeneration::new(7).expect("generation parses")),
         pod_uid: Some(PodUid::parse("pod-uid-42").expect("pod uid parses")),
         ..Default::default()
@@ -145,9 +146,11 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn restart_test_info(sandbox_id: &str) -> SidecarInfo {
     SidecarInfo {
+        template: "seed".to_string(),
         guest_image: Default::default(),
         node_execution_id: None,
         sandbox_id: sandbox_id.to_string(),
+        created_at: None,
         uid: Some(20_001),
         runtime_pid: Some(30_001),
         spaced_host_pid: Some(30_002),
@@ -250,11 +253,7 @@ fn net_gateway_relaunch_args_keep_pool_gateway_no_identity() {
     let id = "0199c1e0-0000-7000-8000-000000000003";
     let conn = crate::db::test_conn();
     insert_test_sandbox(&conn, id, crate::state::SandboxState::Started);
-    conn.execute(
-        "UPDATE sandboxes SET pool_template = 'seed' WHERE id = ?1",
-        crate::db::fixture::params![id],
-    )
-    .expect("pool template update");
+    crate::db::set_pool_template(&conn, id, Some("seed")).expect("pool template update");
     set_runtime_fields(&conn, id, test_route_identity());
 
     let db = crate::db::SharedConnection::new(conn);
@@ -291,9 +290,11 @@ async fn clear_netgtw_probe_state_drops_cached_process_observations() {
     );
     watchdog
         .add_sandbox(SidecarInfo {
+            template: "seed".to_string(),
             guest_image: Default::default(),
             node_execution_id: None,
             sandbox_id: "0199c1e0-0000-7000-8000-000000000001".to_string(),
+            created_at: None,
             uid: Some(20001),
             runtime_pid: None,
             spaced_host_pid: None,
@@ -451,15 +452,8 @@ async fn successful_gateway_commit_updates_authority_and_clears_probe_state() {
 async fn rejected_gateway_commit_preserves_probe_state() {
     let sandbox_id = "0199c1e0-0000-7000-8000-000000000006";
     let (watchdog, _tracker) = watchdog_with_committed_gateway(sandbox_id).await;
-    watchdog
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET netgtw_pid = ?1 WHERE id = ?2",
-            crate::db::fixture::params![50_003, sandbox_id],
-        )
-        .unwrap();
+    // The row's own uid (set_runtime_fields); only the gateway pid moves on.
+    crate::db::update_netgtw_pid(&watchdog.db.lock().unwrap(), sandbox_id, 20_001, 50_003).unwrap();
 
     commit_netgtw_replacement(
         sandbox_id,
@@ -527,6 +521,21 @@ async fn recover_all_monitors_running_vm_without_consulting_cache_dir() {
         watchdog.get_health(&sandbox_id).await.is_some(),
         "running VM with a DB row must be re-registered for monitoring \
          regardless of cache-dir readability"
+    );
+    let persisted_created_at = {
+        let db = watchdog.db.lock().expect("database lock");
+        crate::db::read::sandbox(&db, &sandbox_id)
+            .expect("read sandbox row")
+            .expect("sandbox row")
+            .created_at
+    };
+    let info = watchdog
+        .sidecar_info_for_test(&sandbox_id)
+        .await
+        .expect("recovered VM");
+    assert_eq!(
+        info.created_at.expect("recovered creation time").get(),
+        persisted_created_at.parse::<i64>().expect("epoch seconds"),
     );
 }
 
@@ -1100,7 +1109,7 @@ async fn pause_failed_recovery_fixture(
 ) -> (
     crate::db::SharedConnection,
     Arc<SnapshotScheduler>,
-    AutoLifecycleCoordinator,
+    NodeWriteGate,
     HealthLifecycleEpochs,
     SandboxId,
 ) {
@@ -1125,14 +1134,16 @@ async fn pause_failed_recovery_fixture(
         .expect("pause-failed quarantine must be recorded")
     );
     let db = crate::db::SharedConnection::new(conn);
-    let auto_lifecycle = AutoLifecycleCoordinator::default();
+    let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
+    let write_gate = NodeWriteGate::unsealed_for_test(auto_lifecycle.clone());
     let lifecycle_epochs = HealthLifecycleEpochs::default();
     let snapshot_scheduler = Arc::new(SnapshotScheduler::new(Arc::new(
         crate::snapshot_scheduler::CheckpointContext {
             db: db.clone(),
-            auto_lifecycle: auto_lifecycle.clone(),
+            auto_lifecycle,
             health_lifecycle: lifecycle_epochs.clone(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            write_gate: write_gate.clone(),
         },
     )));
     snapshot_scheduler
@@ -1154,7 +1165,7 @@ async fn pause_failed_recovery_fixture(
     (
         db,
         snapshot_scheduler,
-        auto_lifecycle,
+        write_gate,
         lifecycle_epochs,
         sandbox_id,
     )
@@ -1162,12 +1173,12 @@ async fn pause_failed_recovery_fixture(
 
 #[tokio::test]
 async fn pause_failed_recovery_applies_node_side_effects() {
-    let (db, snapshot_scheduler, auto_lifecycle, lifecycle_epochs, sandbox_id) =
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
         pause_failed_recovery_fixture(VmState::Paused).await;
     reconcile_pause_failed_quarantine(
         &db,
         snapshot_scheduler.as_ref(),
-        &auto_lifecycle,
+        &write_gate,
         &lifecycle_epochs,
         &sandbox_id,
         0,
@@ -1200,23 +1211,22 @@ async fn pause_failed_recovery_applies_node_side_effects() {
 
 #[tokio::test]
 async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
-    let (db, snapshot_scheduler, auto_lifecycle, lifecycle_epochs, sandbox_id) =
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
         pause_failed_recovery_fixture(VmState::Paused).await;
     let sandbox_id_string = sandbox_id.to_string();
-    let artifact_guard = auto_lifecycle
-        .artifact_lock(&sandbox_id_string)
-        .lock_owned()
+    let artifact_guard = write_gate
+        .lock_for_read(&sandbox_id_string, crate::service::write_gate::Reader::Test)
         .await;
     let recovery = {
         let db = db.clone();
         let snapshot_scheduler = snapshot_scheduler.clone();
-        let auto_lifecycle = auto_lifecycle.clone();
+        let write_gate = write_gate.clone();
         let lifecycle_epochs = lifecycle_epochs.clone();
         tokio::spawn(async move {
             reconcile_pause_failed_quarantine(
                 &db,
                 snapshot_scheduler.as_ref(),
-                &auto_lifecycle,
+                &write_gate,
                 &lifecycle_epochs,
                 &sandbox_id,
                 0,
@@ -1306,7 +1316,7 @@ async fn lifecycle_edge_preserves_status_and_discards_in_flight_probe() {
     let conn = crate::db::test_conn();
     let db = crate::db::SharedConnection::new(conn);
     let observations = std::array::from_fn(|_| sample(HealthProbeOutcome::Success));
-    apply_composed_health_result(
+    let accepted = apply_composed_health_result(
         &state,
         &db,
         Some(Ok((
@@ -1314,12 +1324,18 @@ async fn lifecycle_edge_preserves_status_and_discards_in_flight_probe() {
             Some(crate::state::SandboxState::Started),
             0,
             ComposedProbeResult {
+                template: "seed".to_string(),
                 observations,
                 guest_status: None,
+                memory_used_bytes: None,
             },
         ))),
     )
     .await;
+    assert!(
+        accepted.is_none(),
+        "a probe from an older lifecycle epoch is discarded"
+    );
 
     let map = state.lock().await;
     let health = map.get(&sandbox_id).expect("sandbox health exists");
@@ -1354,6 +1370,7 @@ async fn missing_guest_uptime_preserves_last_observation() {
             Some(crate::state::SandboxState::Started),
             0,
             ComposedProbeResult {
+                template: "seed".to_string(),
                 observations: std::array::from_fn(|_| sample(HealthProbeOutcome::Success)),
                 guest_status: Some(pplx_space_spaced_host_client::proto::GetStatusResponse {
                     ready: false,
@@ -1361,6 +1378,7 @@ async fn missing_guest_uptime_preserves_last_observation() {
                     host_version: None,
                     guest_version: None,
                 }),
+                memory_used_bytes: None,
             },
         ))),
     )
@@ -1447,19 +1465,19 @@ fn spaced_host_restart_args_preserve_control_socket_and_only_notify_qualified_gu
     }
 }
 
+/// A `failed` row, which releases before the public baseline stored and
+/// nothing converts, stays failed with its reason however healthy its
+/// probes look.
 #[tokio::test]
 async fn successful_health_probes_leave_failed_lifecycle_unchanged() {
     let sandbox_id = SandboxId::new().to_string();
     let conn = crate::db::test_conn();
     insert_test_sandbox(&conn, &sandbox_id, crate::state::SandboxState::Failed);
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            "guest bridge health probe failed after 3 consecutive failures: timeout",
-            &sandbox_id
-        ],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::failure_reason(
+        &conn,
+        &sandbox_id,
+        "guest bridge health probe failed after 3 consecutive failures: timeout",
+    );
     let db = crate::db::SharedConnection::new(conn);
     let state = Arc::new(Mutex::new(HashMap::from([(
         sandbox_id.clone(),
@@ -1476,6 +1494,7 @@ async fn successful_health_probes_leave_failed_lifecycle_unchanged() {
                 Some(crate::state::SandboxState::Failed),
                 0,
                 ComposedProbeResult {
+                    template: "seed".to_string(),
                     observations: [
                         firecracker,
                         sample(HealthProbeOutcome::Success),
@@ -1488,6 +1507,7 @@ async fn successful_health_probes_leave_failed_lifecycle_unchanged() {
                         host_version: None,
                         guest_version: None,
                     }),
+                    memory_used_bytes: None,
                 },
             ))),
         )
@@ -1538,7 +1558,10 @@ impl DeadGatewayFixture {
             .unary(
                 "Launch",
                 move |_: pplx_space_node_mgr_client::proto::LaunchRequest| {
-                    launch().map(|pid| pplx_space_node_mgr_client::proto::LaunchResponse { pid })
+                    launch().map(|pid| pplx_space_node_mgr_client::proto::LaunchResponse {
+                        pid,
+                        inherited_gateway_sockets: 0,
+                    })
                 },
             )
             .serve();
@@ -1644,6 +1667,7 @@ impl DeadGatewayFixture {
                 Some(crate::state::SandboxState::Started),
                 0,
                 ComposedProbeResult {
+                    template: "seed".to_string(),
                     observations: [
                         firecracker,
                         sample(HealthProbeOutcome::Success),
@@ -1651,6 +1675,7 @@ impl DeadGatewayFixture {
                         net_gateway,
                     ],
                     guest_status: None,
+                    memory_used_bytes: None,
                 },
             ))),
         )
@@ -1982,4 +2007,92 @@ async fn other_launch_failures_retry_every_sweep_without_backoff() {
 
     assert_eq!(fixture.sweep_for(6).await.len(), 6);
     assert!(fixture.backoff().await.is_none());
+}
+
+#[test]
+fn timeout_backoff_probe_delay_stays_below_stale_window() {
+    for sequence in 0..64 {
+        let delay = timeout_backoff_probe_delay("sbx", sequence);
+        assert!(delay >= HEALTH_PROBE_MIN_INTERVAL + HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA);
+        // Leave at least a few sweeps of slack before health would read stale.
+        assert!(delay + 3 * HEALTH_SCHEDULER_TICK < HEALTH_STALE_AFTER);
+    }
+}
+
+#[test]
+fn firecracker_probe_outcome_extends_next_probe_only_while_timeouts_repeat() {
+    let mut health = test_health();
+    let scheduled = Instant::now() + HEALTH_PROBE_MIN_INTERVAL;
+    health.next_health_probe_at = scheduled;
+
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Timeout);
+    assert_eq!(health.firecracker_timeout_streak, 1);
+    assert_eq!(health.next_health_probe_at, scheduled);
+
+    let before = Instant::now();
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Timeout);
+    let after = Instant::now();
+    assert_eq!(health.firecracker_timeout_streak, 2);
+    // One regular jittered interval plus the extra backoff, from the second timeout.
+    let shortest = HEALTH_PROBE_MIN_INTERVAL + HEALTH_PROBE_TIMEOUT_BACKOFF_EXTRA;
+    let longest = shortest + Duration::from_secs(HEALTH_PROBE_JITTER_RANGE_SECS);
+    assert!(health.next_health_probe_at >= before + shortest);
+    assert!(health.next_health_probe_at <= after + longest);
+
+    record_firecracker_probe_outcome(&mut health, "sbx", HealthProbeOutcome::Success);
+    assert_eq!(health.firecracker_timeout_streak, 0);
+}
+
+#[tokio::test]
+async fn gateway_replacement_names_the_old_gateway_and_commits_only_a_new_one() {
+    // A node that hands sockets over answers with the new gateway; one that
+    // predates the handover answers with the live one, which must stay
+    // committed so the cycle can fall back to stopping it.
+    for (answered_pid, inherited_sockets, replaced) in [(40_003, 2, true), (30_003, 0, false)] {
+        let sandbox_id = "0199c1e0-0000-7000-8000-000000000006";
+        let (mut watchdog, _tracker) = watchdog_with_committed_gateway(sandbox_id).await;
+        let requested = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&requested);
+        let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "Launch",
+                move |request: pplx_space_node_mgr_client::proto::LaunchRequest| {
+                    *seen.lock().unwrap() = request.replace_gateway_pid;
+                    Ok(pplx_space_node_mgr_client::proto::LaunchResponse {
+                        pid: answered_pid,
+                        inherited_gateway_sockets: inherited_sockets,
+                    })
+                },
+            )
+            .serve();
+        watchdog.node_manager = node_manager.connector();
+
+        let relaunch = watchdog
+            .replace_netgtw(sandbox_id, 20_001, 30_003)
+            .await
+            .expect("replace net-gateway");
+
+        assert_eq!(*requested.lock().unwrap(), Some(30_003));
+        assert_eq!(
+            relaunch,
+            NetGatewayRelaunch {
+                pid: answered_pid,
+                inherited_sockets,
+            }
+        );
+        let row = crate::db::get_sandbox(&watchdog.db.lock().unwrap(), sandbox_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.netgtw_pid, Some(answered_pid));
+        let sha = watchdog
+            .get_health(sandbox_id)
+            .await
+            .unwrap()
+            .netgtw_git_sha;
+        assert_eq!(
+            sha.is_none(),
+            replaced,
+            "probe state clears only on a new gateway"
+        );
+    }
 }

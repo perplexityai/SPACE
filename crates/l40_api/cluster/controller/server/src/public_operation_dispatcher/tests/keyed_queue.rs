@@ -2,7 +2,7 @@
 //! sandbox, and deferred retries that hand their slot back.
 
 use super::*;
-use pplx_space_api::public_operations::PUBLIC_OPERATION_CLAIM_LOCK_KEY;
+use pplx_space_public_operation_engine::public_operations::PUBLIC_OPERATION_CLAIM_LOCK_KEY;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -98,26 +98,61 @@ async fn create_op(
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
-) -> Result<OperationId, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    OperationId,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     create_queued_operation(store, org_id, ApiProduct::Native, kind, target_id).await
 }
 
-async fn defer_until(pool: &PgPool, operation_id: OperationId, secs: i64) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET next_attempt_at = NOW() + make_interval(secs => $2::BIGINT)
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(secs)
-    .execute(pool)
-    .await?;
+/// Every stored operation, in any org.
+async fn all_operations(pool: &PgPool) -> Result<Vec<PublicOperationRow>, sqlx::Error> {
+    Ok(pplx_space_public_operation_store::operations::list_admin(
+        pool,
+        pplx_space_public_operation_store::operations::AdminOperationFilter {
+            org_id: None,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: None,
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|row| row.operation)
+    .collect())
+}
+
+/// Every event of `operation_id`, in order.
+async fn operation_events(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> Result<Vec<pplx_space_public_operation_store::events::PublicOperationEventRow>, sqlx::Error> {
+    Ok(
+        pplx_space_public_operation_store::events::list_after_sequence(
+            pool,
+            operation_id,
+            None,
+            i64::MAX,
+        )
+        .await?,
+    )
+}
+
+/// Make `operation_id` due now, as if its backoff had run out: only time
+/// passing does that.
+async fn make_due(pool: &PgPool, operation_id: OperationId) -> TestResult {
+    aged::operation_due(pool, operation_id).await?;
     Ok(())
 }
 
 async fn claim_all(
     store: &PublicOperationStore,
-) -> Result<PublicOperationClaim, pplx_space_api::public_operations::PublicOperationStoreError> {
+) -> Result<
+    PublicOperationClaim,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+> {
     store
         .claim_operations(ClaimPublicOperations {
             limits: ClaimLimits::any(64),
@@ -226,18 +261,19 @@ async fn stuck_sandboxes_hand_back_their_slots_and_never_starve_other_sandboxes(
     assert_eq!(executor.max_overlap_per_key.load(Ordering::SeqCst), 1);
     // Each stuck sandbox ran only its first wake; the later wakes wait
     // behind it in request order, without being claimed or charged.
-    let later_wakes_untouched: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM public_operations
-         WHERE operation_id = ANY($1) AND attempts = 0 AND state = 'queued'"
-    ))
-    .bind(
-        stuck
-            .chunks(3)
-            .flat_map(|wakes| wakes[1..].iter().map(|id| id.as_uuid()))
-            .collect::<Vec<_>>(),
-    )
-    .fetch_one(&db.pool)
-    .await?;
+    let later_wakes: Vec<uuid::Uuid> = stuck
+        .chunks(3)
+        .flat_map(|wakes| wakes[1..].iter().map(|id| id.as_uuid()))
+        .collect();
+    let later_wakes_untouched = all_operations(&db.pool)
+        .await?
+        .iter()
+        .filter(|stored| {
+            later_wakes.contains(&stored.operation_id)
+                && stored.attempts == 0
+                && stored.state == "queued"
+        })
+        .count();
     assert_eq!(later_wakes_untouched, 8);
     // A deferred wake is requeued with backoff rather than parked running.
     for first_wake in stuck.chunks(3).map(|wakes| wakes[0]) {
@@ -261,7 +297,7 @@ async fn admit_inline_round(
     round: usize,
     inline_runs: &mut JoinSet<ExecutionOutcome>,
 ) -> Result<(Vec<OperationId>, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use pplx_space_api::public_operations::{
+    use pplx_space_public_operation_engine::public_operations::{
         CreateInlinePublicOperationResult, CreatePublicOperation, CreatePublicOperationIdempotency,
         HttpOperationMethod, OperationPathTemplate,
     };
@@ -298,7 +334,7 @@ async fn admit_inline_round(
                     idempotency: Some(idempotency.clone()),
                     traceparent: None,
                 },
-                pplx_space_api::public_operations::InlineClaimOffer {
+                pplx_space_public_operation_engine::public_operations::InlineClaimOffer {
                     org_limit: None,
                     acquire: || Some(()),
                 },
@@ -306,7 +342,7 @@ async fn admit_inline_round(
             .await?;
         match result {
             CreateInlinePublicOperationResult::Claimed(claim) => {
-                let pplx_space_api::public_operations::InlineClaimed {
+                let pplx_space_public_operation_engine::public_operations::InlineClaimed {
                     claim_token,
                     operation,
                     ..
@@ -373,14 +409,35 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
     for sandbox in 0..4 {
         let key = format!("{SLOW_PREFIX}{sandbox}");
         let wake = create_op(&store, org_id, OperationKind::WakeSandbox, &key).await?;
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET next_attempt_at = NOW() + INTERVAL '100 milliseconds'
-             WHERE operation_id = $1"
-        ))
-        .bind(wake.as_uuid())
-        .execute(&db.pool)
+        // Claimed, then handed back for 100 ms with the dispatcher's
+        // busy-sandbox hand-back (no attempt charged, its first start
+        // undone): it ends queued, with no claim token, no attempts and no
+        // start, so the claim treats it as never started. Unlike a fresh
+        // wake it keeps claim generation 1 and its claim stamp, and it has
+        // none of the claim and hand-back events production appends; this
+        // test reads none of them.
+        let token = format!("handed-back-{wake}");
+        pplx_space_public_operation_store::operations::claim_created(
+            &mut *db.pool.acquire().await?,
+            wake,
+            &token,
+        )
         .await?;
+        if !pplx_space_public_operation_store::operations::requeue_claimed(
+            &db.pool,
+            wake,
+            &token,
+            pplx_space_public_operation_store::operations::Requeue {
+                progress_message: "waiting for an earlier operation on the same sandbox",
+                retry_after_secs: 0.1,
+                count_attempt: false,
+                undo_first_start: true,
+            },
+        )
+        .await?
+        {
+            return Err("the wake's claim was lost".into());
+        }
         bypassed.push(wake);
         bypassed.push(create_op(&store, org_id, OperationKind::DeleteSandbox, &key).await?);
     }
@@ -392,16 +449,23 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
     assert_eq!(claimed, 0);
     recorded.extend(queued);
 
+    // Each sandbox's operations run one after another, and a dispatcher claims
+    // only on its tick, so each one waits for a dispatcher's next tick after
+    // the one before it ends; a short tick keeps that wait small.
+    let config = || ReconcilerConfig {
+        tick: Duration::from_millis(5),
+        ..fast_loop_config(4)
+    };
     let shutdown = CancellationToken::new();
     let dispatchers = [
         tokio::spawn(run(
-            fast_loop_config(4),
+            config(),
             store.clone(),
             executor.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(run(
-            fast_loop_config(4),
+            config(),
             store.clone(),
             executor.clone(),
             shutdown.clone(),
@@ -440,13 +504,23 @@ async fn one_sandboxs_operations_never_overlap_across_two_dispatchers() -> TestR
             .filter(|(key, _)| key == sandbox)
             .map(|(_, operation_id)| operation_id.as_uuid())
             .collect::<Vec<_>>();
-        let requested: Vec<uuid::Uuid> = sqlx::query_scalar(sql!(
-            "SELECT operation_id FROM public_operations
-             WHERE target_id = $1 ORDER BY requested_at, operation_id"
-        ))
-        .bind(sandbox)
-        .fetch_all(&db.pool)
-        .await?;
+        let mut requested = pplx_space_public_operation_store::operations::list_admin(
+            &db.pool,
+            pplx_space_public_operation_store::operations::AdminOperationFilter {
+                org_id: None,
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: Some(vec![sandbox.to_string()]),
+                limit: i64::MAX,
+            },
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.operation.requested_at, row.operation.operation_id))
+        .collect::<Vec<_>>();
+        requested.sort();
+        let requested: Vec<uuid::Uuid> = requested.into_iter().map(|(_, id)| id).collect();
         assert_eq!(ran, requested, "{sandbox} ran in request order");
     }
     Ok(())
@@ -485,7 +559,7 @@ async fn claim_holds_back_operations_behind_their_sandboxs_live_or_earlier_work(
         .await?;
     assert!(claimed_ids(&claim_all(&store).await?).is_empty());
 
-    defer_until(&db.pool, first, 0).await?;
+    make_due(&db.pool, first).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![first]);
     assert_eq!(
         operation_state(&db.pool, second).await?,
@@ -573,7 +647,7 @@ async fn delete_supersedes_backed_off_work_but_not_a_pending_create() -> TestRes
     }
     // The wake comes due while the delete runs: the delete's live claim
     // holds it back.
-    defer_until(&db.pool, wake, 0).await?;
+    make_due(&db.pool, wake).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), Vec::new());
     Ok(())
 }
@@ -591,14 +665,7 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     let later = create_op(&store, org_id, OperationKind::DeleteSandbox, "sbx_stale").await?;
 
     // The replica running `first` stops renewing.
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '120 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(first.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_claimed(&db.pool, first, DbTime::Ago(Duration::from_secs(120))).await?;
 
     let recovered = claim_all(&store).await?;
     assert_eq!(claimed_ids(&recovered), vec![first]);
@@ -629,14 +696,16 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     // A delete that passed a wake in backoff goes stale. Once the wake is
     // due, the delete is reclaimed first, fencing its old execution, rather
     // than letting the wake start beside it.
-    let wake = create_op(
+    let wake = create_backed_off_operation(
         &store,
         org_id,
+        ApiProduct::Native,
         OperationKind::WakeSandbox,
         "sbx_stale_bypass",
+        Duration::from_secs(600),
+        false,
     )
     .await?;
-    defer_until(&db.pool, wake, 600).await?;
     let delete = create_op(
         &store,
         org_id,
@@ -645,15 +714,8 @@ async fn stale_claim_recovery_keeps_the_sandboxs_order() -> TestResult {
     )
     .await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![delete]);
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET claimed_at = NOW() - INTERVAL '120 seconds'
-         WHERE operation_id = $1"
-    ))
-    .bind(delete.as_uuid())
-    .execute(&db.pool)
-    .await?;
-    defer_until(&db.pool, wake, 0).await?;
+    aged::operation_claimed(&db.pool, delete, DbTime::Ago(Duration::from_secs(120))).await?;
+    make_due(&db.pool, wake).await?;
     assert_eq!(claimed_ids(&claim_all(&store).await?), vec![delete]);
     Ok(())
 }
@@ -774,7 +836,7 @@ async fn a_delete_requested_after_a_create_never_runs_first() -> TestResult {
         "the delete must wait for the pending create"
     );
 
-    defer_until(&db.pool, create, 0).await?;
+    make_due(&db.pool, create).await?;
     while tick(&config, &store, &executor).await?.claimed > 0 {}
 
     let completed = executor.completed.lock().expect("lock").clone();
@@ -813,34 +875,42 @@ async fn busy_key_hand_back_delay(
     } else {
         running
     };
-    let stale = if second_delete {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET state = 'succeeded', claim_token = '', completed_at = NOW()
-             WHERE operation_id = $1"
-        ))
+    if second_delete {
+        // The running delete's completion commits before its execution is
+        // reaped.
+        let claim_token = executor
+            .claim_token
+            .lock()
+            .expect("lock")
+            .clone()
+            .ok_or("the blocked execution recorded its claim")?;
+        if !store
+            .complete_claimed_operation(CompleteClaimedPublicOperation {
+                claim_token,
+                operation_id: running,
+                progress_message: "completed".to_string(),
+                result_json: serde_json::json!({}),
+            })
+            .await?
+        {
+            return Err("the running delete's claim was lost".into());
+        }
     } else {
-        sqlx::query(sql!(
-            "UPDATE public_operations SET claimed_at = NOW() - INTERVAL '1 hour'
-             WHERE operation_id = $1"
-        ))
-    };
-    stale.bind(running.as_uuid()).execute(&db.pool).await?;
+        aged::operation_claimed(&db.pool, running, DbTime::Ago(Duration::from_secs(60 * 60)))
+            .await?;
+    }
     let delay_secs: f64 = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let delay: Option<f64> = sqlx::query_scalar(sql!(
-                "SELECT EXTRACT(EPOCH FROM next_attempt_at - updated_at)::DOUBLE PRECISION
-                 FROM public_operations
-                 WHERE operation_id = $1 AND state = 'queued'
-                   AND EXISTS (
-                       SELECT 1 FROM public_operation_events
-                       WHERE operation_id = $1 AND event_type = $2
-                   )"
-            ))
-            .bind(handed_back.as_uuid())
-            .bind(PublicOperationEventType::Requeued.as_str())
-            .fetch_optional(&db.pool)
-            .await?;
+            // Events first: the hand-back writes the row and its `requeued`
+            // event in one transaction, so a row read after the event is
+            // visible is that hand-back's or a later write's.
+            let requeued = operation_events(&db.pool, handed_back)
+                .await?
+                .iter()
+                .any(|event| event.event_type == PublicOperationEventType::Requeued.as_str());
+            let stored = stored_operation(&db.pool, handed_back).await?;
+            let delay = (stored.state == "queued" && requeued)
+                .then(|| (stored.next_attempt_at - stored.updated_at).as_seconds_f64());
             if let Some(delay) = delay {
                 return Ok::<f64, sqlx::Error>(delay);
             }
@@ -943,14 +1013,11 @@ async fn an_execution_finishing_during_a_claim_frees_its_sandbox_for_that_claim(
 
     // Claimed once and run, not handed back as if the finished delete were
     // still running here.
-    let claims: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM public_operation_events
-         WHERE operation_id = $1 AND event_type = $2"
-    ))
-    .bind(second.as_uuid())
-    .bind(PublicOperationEventType::Claimed.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    let claims = operation_events(&db.pool, second)
+        .await?
+        .iter()
+        .filter(|event| event.event_type == PublicOperationEventType::Claimed.as_str())
+        .count();
     assert_eq!(claims, 1);
     Ok(())
 }
@@ -995,9 +1062,16 @@ async fn a_delete_cancels_its_sandboxs_queued_create_which_then_never_runs() -> 
     let other_org = OrgId::from_uuid(seed_org(&db.pool).await?);
     let store = PublicOperationStore::new(db.pool.clone());
     // One create is waiting out a retry backoff, one has never been claimed.
-    let backed_off =
-        create_op(&store, org_id, OperationKind::CreateSandbox, "sbx_cancel_1").await?;
-    defer_until(&db.pool, backed_off, 300).await?;
+    let backed_off = create_backed_off_operation(
+        &store,
+        org_id,
+        ApiProduct::Native,
+        OperationKind::CreateSandbox,
+        "sbx_cancel_1",
+        Duration::from_secs(300),
+        false,
+    )
+    .await?;
     let fresh = create_op(&store, org_id, OperationKind::CreateSandbox, "sbx_cancel_2").await?;
     // Neither another sandbox's create nor another organization's create of
     // the same id is the delete's to cancel.
@@ -1020,7 +1094,7 @@ async fn a_delete_cancels_its_sandboxs_queued_create_which_then_never_runs() -> 
         execution_concurrency: 8,
         ..single_claim_config()
     };
-    defer_until(&db.pool, backed_off, 0).await?;
+    make_due(&db.pool, backed_off).await?;
     while tick(&config, &store, &executor).await?.claimed > 0 {}
 
     let mut ran = executor
@@ -1282,22 +1356,25 @@ async fn a_create_released_while_its_delete_commits_ends_canceled() -> TestResul
     let claim = claim_all(&store).await?;
     // The delete is requested, but not yet committed, when the attempt ends.
     let mut requesting = db.pool.begin().await?;
-    let (requested, _superseded) = pplx_space_api::public_operations::create_operation_tx(
-        &mut requesting,
-        pplx_space_api::public_operations::CreatePublicOperation {
-            org_id,
-            actor_user_id: None,
-            api_product: ApiProduct::Native,
-            kind: OperationKind::DeleteSandbox,
-            target_type: Some(OperationTargetType::Sandbox),
-            target_id: Some("sbx_released_meanwhile"),
-            payload_json: serde_json::json!({}),
-            idempotency: None,
-            traceparent: None,
-        },
-    )
-    .await?;
-    let pplx_space_api::public_operations::CreatePublicOperationResult::Created(delete) = requested
+    let (requested, _superseded) =
+        pplx_space_public_operation_engine::public_operations::create_operation_tx(
+            &mut *requesting,
+            pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::DeleteSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some("sbx_released_meanwhile"),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            },
+        )
+        .await?;
+    let pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(
+        delete,
+    ) = requested
     else {
         panic!("expected a created delete, got {requested:?}");
     };

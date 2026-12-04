@@ -15,6 +15,7 @@ import socket
 import ssl
 import struct
 import sys
+import time
 from functools import partial
 from pathlib import Path
 
@@ -374,9 +375,18 @@ async def serve(args):
         os.close(health_descriptor)
 
 
-def receive_exact(stream, size):
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("DNS-over-TLS exchange exceeded its timeout")
+    return left
+
+
+def receive_exact(stream, size, deadline=None):
     result = bytearray()
     while len(result) < size:
+        if deadline is not None:
+            stream.settimeout(remaining(deadline))
         data = stream.recv(size - len(result))
         if not data:
             raise ConnectionResetError("peer closed before replying")
@@ -410,6 +420,10 @@ def probe(spec, sessions):
 
             return protocols.probe(spec, sessions)
         dns_over_tls = spec.get("dns_over_tls", False)
+        # A socket timeout bounds each call. A DNS-over-TLS exchange instead
+        # gets one deadline across connect, handshake, query and reply, so the
+        # runner's per-attempt budget holds.
+        deadline = time.monotonic() + spec.get("timeout", 0.7) if dns_over_tls else None
         datagram = kind in ("udp", "dns-udp") and not dns_over_tls
         if session and session in sessions:
             stream = sessions[session]
@@ -422,6 +436,7 @@ def probe(spec, sessions):
             if dns_over_tls:
                 context = ssl.create_default_context()
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
+                stream.settimeout(remaining(deadline))
                 stream = context.wrap_socket(stream, server_hostname=RESOLVERS[target])
             elif kind == "tls-echo":
                 context = ssl.create_default_context(cafile=spec["certificate"])
@@ -431,6 +446,8 @@ def probe(spec, sessions):
                 sessions[session] = stream
         if kind.startswith("dns-"):
             request = query(spec["host"], secrets.randbelow(65536))
+            if deadline is not None:
+                stream.settimeout(remaining(deadline))
             stream.sendall(
                 request if datagram else struct.pack("!H", len(request)) + request
             )
@@ -438,7 +455,9 @@ def probe(spec, sessions):
                 stream.recv(65536)
                 if datagram
                 else receive_exact(
-                    stream, struct.unpack("!H", receive_exact(stream, 2))[0]
+                    stream,
+                    struct.unpack("!H", receive_exact(stream, 2, deadline))[0],
+                    deadline,
                 )
             )
             return dict(received=True, **dns_result(response, request))

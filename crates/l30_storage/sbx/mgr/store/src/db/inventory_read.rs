@@ -4,7 +4,7 @@
 
 use crate::db::db_private_outside_tests;
 use crate::db::{Connection, Error};
-use pplx_space_common_core::inventory::{
+use pplx_space_rpc_contracts::inventory::{
     InventoryBudget, InventoryLimitExceeded, MAX_ITEMS, MAX_RAW_BYTES,
 };
 use rusqlite::{Row, types::ValueRef};
@@ -281,7 +281,7 @@ db_private_outside_tests! {
         while let Some(row) = rows.next()? {
             check_row(row, &mut budget)?;
             let id: String = row.get(0)?;
-            if pplx_space_common_core::ids::sandbox_id_matches(&id, selector) {
+            if pplx_space_sandbox_model::ids::sandbox_id_matches(&id, selector) {
                 if matched.is_some() {
                     return Err(InventoryReadError::Ambiguous);
                 }

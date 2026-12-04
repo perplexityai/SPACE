@@ -1,7 +1,6 @@
 use super::cleanup_helpers::*;
 use super::validation::*;
 use super::*;
-use pplx_space_common_core::sandbox_storage::{validate_rootfs_bytes, validate_rootfs_mib};
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_host_layout::paths;
 use pplx_space_host_layout::paths::{FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO};
@@ -9,6 +8,7 @@ use pplx_space_node_runtime_core::proto::{ArtifactIntegrityRequirement, Verified
 use pplx_space_node_runtime_core::runtime_inventory::{
     ExecutionSelectionMode, ExecutionSourceIntegrity, RuntimeFileRole, boot_component_role,
 };
+use pplx_space_sandbox_model::sandbox_storage::{validate_rootfs_bytes, validate_rootfs_mib};
 
 struct PreparationOwnership {
     lease: SlotInfo,
@@ -17,30 +17,38 @@ struct PreparationOwnership {
 }
 
 impl NodeManagerService {
-    async fn launch_admitted_runtime(
+    pub(super) async fn launch_admitted_runtime(
         &self,
-        sandbox_id: &str,
+        lease: &SlotInfo,
         request: pplx_space_node_runtime_core::proto::LaunchRuntimeRequest,
     ) -> Result<pplx_space_node_runtime_core::proto::LaunchRuntimeResponse, Status> {
+        let sandbox_id = lease.sandbox_id.as_str();
         let expected_environment = request
             .verified_runtime
             .as_ref()
             .map(|verified| verified.environment_reference.clone());
-        let launched = self
-            .runtime_supervisor
-            .launch_runtime(request)
-            .await
-            .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
-            .into_inner();
-        if expected_environment
-            .is_some_and(|reference| launched.accepted_environment_reference != reference)
-        {
-            kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid).await;
-            return Err(Status::failed_precondition(
-                "supervisor did not acknowledge the verified execution environment",
-            ));
-        }
-        Ok(launched)
+        let namespace = request.network_namespace.clone();
+        let launch = async {
+            let launched = self
+                .runtime_supervisor
+                .launch_runtime(request)
+                .await
+                .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
+                .into_inner();
+            // Inside the gate, so the kill runs before an acceptance the
+            // gate holds back.
+            if expected_environment
+                .is_some_and(|reference| launched.accepted_environment_reference != reference)
+            {
+                kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid)
+                    .await;
+                return Err(Status::failed_precondition(
+                    "supervisor did not acknowledge the verified execution environment",
+                ));
+            }
+            Ok(launched)
+        };
+        self.admit_launch(lease, &namespace, launch).await
     }
 
     async fn acquire_preparation_ownership(
@@ -77,7 +85,9 @@ impl NodeManagerService {
         }
         validate_sandbox_uid(sandbox_id, uid, current.sandbox_uid)?;
         if self.pool.shutdown_token.is_cancelled() {
-            return Err(Status::unavailable("node-manager is shutting down"));
+            return Err(Status::unavailable(
+                pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+            ));
         }
         Ok(PreparationOwnership {
             lease: current,
@@ -151,13 +161,13 @@ fn parse_execution_selection_mode(value: i32) -> Result<ExecutionSelectionMode, 
 fn sandbox_metadata(
     req: &PrepareSandboxRequest,
     execution: pplx_space_execution_spec::ExecutionMetadata,
-) -> Result<pplx_space_common_core::types::SandboxArtifactMetadata, Status> {
+) -> Result<pplx_space_artifact_model::SandboxArtifactMetadata, Status> {
     use std::str::FromStr;
 
-    use pplx_space_common_core::types::{
-        ORPHANED_SANDBOX_TEMPLATE, SandboxArtifactMetadata, SandboxId, TemplateName,
-    };
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_content_digest::ContentHash;
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_template_model::{ORPHANED_SANDBOX_TEMPLATE, TemplateName};
 
     let sandbox_id = SandboxId::from_str(&req.sandbox_id)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -200,12 +210,22 @@ fn sandbox_metadata(
 }
 
 fn write_sandbox_metadata_atomic(path: &Path, contents: &[u8]) -> Result<(), Status> {
+    write_sandbox_metadata_with_group(path, contents, gids::SPACE_CACHE_RW)
+}
+
+/// Write `metadata.json` readable and writable by its group, as every
+/// sandbox-manager and the VM owner need it.
+pub(super) fn write_sandbox_metadata_with_group(
+    path: &Path,
+    contents: &[u8],
+    gid: u32,
+) -> Result<(), Status> {
     use std::io::Write;
     super::artifact_fs::write_atomic(path, |mut output| {
         output
             .write_all(contents)
             .map_err(super::artifact_fs::error)?;
-        super::trusted_paths::set_permissions(output, Some(gids::SPACE_CACHE_RW), 0o660)
+        super::trusted_paths::set_permissions(output, Some(gid), 0o660)
     })
     .map(|_| ())
 }
@@ -573,18 +593,7 @@ impl NodeManagerService {
             };
             let authentication = match component.integrity {
                 ExecutionSourceIntegrity::FsVerity => Some(Authentication::FsVerity(
-                    component
-                        .metadata
-                        .digest
-                        .map(pplx_space_node_runtime_core::catalog::compiled_verity_digest)
-                        .transpose()
-                        .map_err(|error| Status::failed_precondition(error.to_string()))?
-                        .flatten()
-                        .ok_or_else(|| {
-                            Status::failed_precondition(
-                                "sealed boot component has no trusted measurement",
-                            )
-                        })?,
+                    sealed_boot_component_verity(component)?,
                 )),
                 ExecutionSourceIntegrity::CatalogSha256 if standalone => Some(
                     Authentication::CatalogSha256(component.metadata.digest.ok_or_else(|| {
@@ -593,6 +602,11 @@ impl NodeManagerService {
                         )
                     })?),
                 ),
+                ExecutionSourceIntegrity::CatalogSha256
+                    if resolved_execution.environment.is_some() =>
+                {
+                    custom_boot_kernel_sha256(component)?.map(Authentication::CatalogSha256)
+                }
                 // Firecracker retains its existing SHA-verified legacy path.
                 ExecutionSourceIntegrity::CatalogSha256
                 | ExecutionSourceIntegrity::UnverifiedExternal => None,
@@ -708,7 +722,7 @@ impl NodeManagerService {
             self.ensure_guest_dhcp(sandbox_id, req.execution_fence.as_ref())
                 .await?;
         }
-        let launched = self.launch_admitted_runtime(sandbox_id, request).await?;
+        let launched = self.launch_admitted_runtime(&lease, request).await?;
         let fc_pid = launched.pid;
         if let Err(error) = self.pool.set_pid(sandbox_id, fc_pid) {
             tracing::error!(
@@ -1225,6 +1239,28 @@ fn run_rootfs_resize_command(
     Err(Status::internal(format!(
         "{operation} failed with status {status}"
     )))
+}
+
+use pplx_space_node_runtime_core::runtime_inventory::ResolvedArtifactComponent as ResolvedBootComp;
+
+pub(super) fn sealed_boot_component_verity(
+    c: &ResolvedBootComp,
+) -> Result<pplx_space_node_runtime_core::verity::VerityDigest, Status> {
+    use pplx_space_node_runtime_core::catalog::compiled_verity_digest;
+    let fp = |s: &str| Status::failed_precondition(s);
+    let cat = c.metadata.digest.map(compiled_verity_digest).transpose();
+    let v = c.verity.or(cat.map_err(|e| fp(&e.to_string()))?.flatten());
+    v.ok_or_else(|| fp("sealed boot component has no trusted measurement"))
+}
+
+pub(super) fn custom_boot_kernel_sha256(
+    c: &ResolvedBootComp,
+) -> Result<Option<pplx_space_content_digest::Digest>, Status> {
+    let fp = |s: &str| Status::failed_precondition(s);
+    let d = c.metadata.digest;
+    let d = d.ok_or_else(|| fp("authenticated boot component has no catalog digest"))?;
+    let stock = pplx_space_node_runtime_core::catalog::is_compiled_kernel_digest(d);
+    Ok((!stock.map_err(|e| fp(&e.to_string()))?).then_some(d))
 }
 
 // Keep a per-process warning sample while counting every legacy launch.

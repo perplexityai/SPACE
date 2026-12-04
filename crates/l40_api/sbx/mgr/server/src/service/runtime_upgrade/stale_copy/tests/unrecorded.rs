@@ -168,7 +168,9 @@ fn add_non_directories(snapshots_dir: &std::path::Path) -> [String; 3] {
 /// A directory whose name isn't UTF-8 is left out of the inventory: the
 /// listing can't show it and no snapshot RPC can name it. Decoded lossily, it
 /// would pass for a real snapshot named with the replacement character, which
-/// is listed once, beside it.
+/// is listed once, beside it. Linux only: APFS refuses a name that isn't
+/// UTF-8 (`EILSEQ`), so the fixture can't be made on macOS.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_name_that_isnt_utf8_is_left_out() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -213,18 +215,17 @@ impl Fixture {
     /// backup stamp.
     fn add_stamped_named_snapshot(&self) {
         let path = self.add_snapshot_dir("d-named");
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     snapshot_name, local_path, created_at, backup_completed_at
-                 ) VALUES (?1, ?2, 'disk', 'snapshot', 'd-named', ?3, '0', '0')",
-                crate::db::fixture::params![NAMED, self.sandbox_id, path.to_string_lossy()],
-            )
-            .unwrap();
+        let db = self.service.db.lock().unwrap();
+        crate::db::publish_named_local_artifact(
+            &db,
+            &self.sandbox_id,
+            NAMED.parse().unwrap(),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            &"d-named".parse().unwrap(),
+            &path.to_string_lossy(),
+        )
+        .unwrap();
+        crate::db::mark_local_artifact_backup_completed(&db, NAMED).unwrap();
     }
 }
 

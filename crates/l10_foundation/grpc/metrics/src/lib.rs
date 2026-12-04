@@ -6,9 +6,16 @@
 //! the served interface for rate-limit metrics. OTLP exports it as
 //! `service.role`, separately from process identity; native DogStatsD retains
 //! the legacy `service` tag.
+//!
+//! The balancer and rotation metrics also carry `pod_name`, the Datadog
+//! Agent's own key, so they join its `kubernetes.*` metrics. Pods on one node
+//! otherwise share a DogStatsD context, where a gauge keeps only the last
+//! value per flush, so all but one pod's client would vanish.
 
 #[macro_use(metric_vocabulary)]
 extern crate pplx_space_metrics_emit;
+
+use std::sync::OnceLock;
 
 use pplx_space_metrics_emit::{counter, distribution, gauge, tag};
 
@@ -78,26 +85,37 @@ pub fn client_connection_rotation(service: &str, outcome: &str) {
     counter(
         "grpc.client.connection_rotation",
         1,
-        &[tag("service", service), tag("outcome", outcome)],
+        &with_pod([tag("service", service), tag("outcome", outcome)]),
     );
 }
 
-/// Endpoints a client is currently balancing over.
+/// Endpoints a client is currently balancing over. Sent on each change and
+/// every 10 seconds while the balancer's feed runs.
 pub fn client_lb_endpoints(service: &str, count: usize) {
     gauge(
         "grpc.client.lb.endpoints",
         count as f64,
-        &[tag("service", service)],
+        &with_pod([tag("service", service)]),
     );
 }
 
-/// Whether a client is serving through its Service-address fallback.
+/// Whether a client is serving through its Service-address fallback. Sent on
+/// each change and every 10 seconds while the balancer's feed runs.
 pub fn client_lb_fallback(service: &str, active: bool) {
     gauge(
         "grpc.client.lb.fallback",
         u8::from(active).into(),
-        &[tag("service", service)],
+        &with_pod([tag("service", service)]),
     );
+}
+
+/// Appends `pod_name` when this process knows its pod.
+fn with_pod<const N: usize>(tags: [String; N]) -> Vec<String> {
+    static POD: OnceLock<Option<String>> = OnceLock::new();
+    let pod = POD.get_or_init(|| {
+        pplx_space_observability::identity::pod_name().map(|pod| tag("pod_name", pod))
+    });
+    tags.into_iter().chain(pod.clone()).collect()
 }
 
 pub fn server_rate_limiter_request(

@@ -7,10 +7,11 @@
 
 use pplx_space_metrics_emit::{counter, gauge, tag, timing_ms};
 
-/// Nodes in the sandbox placement set whose node-local service pods are not
-/// all `Ready` — the population currently deprioritized for new placements.
-/// Expected to spike to roughly the DaemonSet `maxUnavailable` share during a
-/// worker rollout and return to zero after.
+/// Nodes in the sandbox placement set whose watched node-local service pods
+/// lack a non-terminating `Ready` instance — the population currently
+/// deprioritized for new placements. Expected to rise across the union of
+/// rolling nodes during worker DaemonSet waves (`deleteFirst` pod replacement
+/// gaps and `ServiceMutex` post-lock startup windows) and return to zero after.
 pub fn not_ready_nodes(count: usize) {
     gauge("node_service_readiness.not_ready_nodes", count as f64, &[]);
 }
@@ -94,11 +95,13 @@ pub fn tick_duration_ms(millis: u64) {
     );
 }
 
-/// `1` while the *writer* is failing open: more of the fleet reads not-ready
-/// than the watched DaemonSets' rollout budgets can explain, so `Ready` is
-/// published everywhere and stale `false` labels are actively cleared. Alert on
-/// this — it means the signal is not describing a rollout, and placement is
-/// running unbiased until it clears.
+/// `1` while the *writer* is failing open: strictly more than
+/// `max_not_ready_fraction` (`50%` on fleets of 10 or more nodes for the
+/// 6-daemon default) of evaluated workers read not-ready, so `Ready` is
+/// published everywhere and stale `false` labels are actively cleared. A wide
+/// concurrent multi-DaemonSet rollout can briefly cross the `50%` majority cap;
+/// sustained `1` outside an active rollout signals fleet or watch degradation
+/// and leaves placement unbiased until it clears.
 pub fn fail_open(active: bool) {
     gauge(
         "node_service_readiness.fail_open",

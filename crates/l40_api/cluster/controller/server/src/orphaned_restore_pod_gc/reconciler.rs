@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::cluster_reconciler::{self as metrics, OrphanedRestorePodOutcome as O};
 use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_k8s_ids::PodUid;
-use sqlx::PgPool;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
 use tokio_util::sync::CancellationToken;
 
 use super::backend::{DeleteOutcome, KubernetesPodBackend, PodBackend, SandboxStore};
 use super::classify::{
-    Disposition, RestorePodSnapshot, SandboxRestoreState, SkipClass, classify_disposition,
+    Disposition, RestorePodSnapshot, SandboxRestoreState, SkipClass, classify_pod,
 };
 use super::config::ReconcilerConfig;
 use super::events::{CleanupOutcome, emit_cleanup_event};
@@ -99,7 +99,9 @@ struct PendingTeardown {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
-    /// Restore pods present in the reflector cache this tick.
+    /// Pods present in the reflector cache this tick that this loop
+    /// classifies: restore pods, terminal pods when `terminal_pods` is on,
+    /// and old enough running pods when `running_pods` is on.
     pub scanned: u32,
     /// Orphans past the observation threshold (the actionable candidate set).
     pub orphans_detected: u32,
@@ -336,7 +338,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
     async fn classify_all(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error> {
+    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         let chunk = usize::try_from(self.config.batch_size)
             .unwrap_or(usize::MAX)
             .max(1);
@@ -553,7 +555,14 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         }
         self.trim_rate_window(now);
 
-        let pods = self.pod_backend.list_restore_pods().await;
+        let scope = self.config.scan_scope(jiff::Timestamp::now());
+        let pods: Vec<RestorePodSnapshot> = self
+            .pod_backend
+            .list_restore_pods()
+            .await
+            .into_iter()
+            .filter(|pod| pod.is_scanned(scope))
+            .collect();
         report.scanned = u32::try_from(pods.len()).unwrap_or(u32::MAX);
 
         let mut eligible: Vec<EligiblePod> = Vec::new();
@@ -639,7 +648,12 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut still_orphan: HashSet<PodUid> = HashSet::new();
         for eligible in eligible {
-            match classify_disposition(states.get(&eligible.sandbox_id), eligible.generation) {
+            match classify_pod(
+                states.get(&eligible.sandbox_id),
+                &eligible.pod,
+                eligible.generation,
+                scope,
+            ) {
                 Disposition::Orphaned(_reason) => {
                     still_orphan.insert(eligible.uid.clone());
                     let first_seen = *self
@@ -833,14 +847,19 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             self.emit_outcome(O::AlreadyGone, candidate, &fresh);
             return CandidateFlow::Processed;
         }
-        if !fresh.is_restore
+        // Re-derived from the wall clock now, so the fresh read is held to the
+        // same age floor at the moment of the delete.
+        let scope = self.config.scan_scope(jiff::Timestamp::now());
+        if !fresh.is_scanned(scope)
             || fresh.sandbox_id != Some(candidate.sandbox_id)
             || fresh.generation != Some(candidate.generation)
         {
-            // Same UID, but the identity the scan classified (restore marker,
-            // owning sandbox, execution generation) no longer holds, so the
-            // cached verdict says nothing about this object. Drop its clock so
-            // it re-ages under whatever it now is.
+            // Same UID, but the identity the scan classified (a pod this loop
+            // scans, owning sandbox, execution generation) no longer holds, so
+            // the cached verdict says nothing about this object. Drop its
+            // clock so it re-ages under whatever it now is. The recheck below
+            // classifies the fresh snapshot, so a restore marker or phase that
+            // changed since the scan decides from what the pod is now.
             self.first_seen_orphan.remove(&candidate.uid);
             self.emit_outcome(O::StaleIdentity, candidate, &fresh);
             return CandidateFlow::Processed;
@@ -860,9 +879,12 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         )
         .await
         {
-            Ok(Ok(states)) => {
-                classify_disposition(states.get(&candidate.sandbox_id), candidate.generation)
-            }
+            Ok(Ok(states)) => classify_pod(
+                states.get(&candidate.sandbox_id),
+                &fresh,
+                candidate.generation,
+                scope,
+            ),
             Ok(Err(err)) => {
                 // An unverifiable recheck must not count as continuous-orphan
                 // time (the same rule as a failed scan), or the pod could be
@@ -1034,7 +1056,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
 /// retire. Ships default-disabled; when enabled, starts in
 /// dry-run.
 pub async fn run(
-    pool: PgPool,
+    pool: impl Into<Db>,
     kube: Arc<KubernetesSubstrate>,
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,
@@ -1055,11 +1077,14 @@ pub async fn run(
         tick_budget_secs = config.tick_budget.as_secs(),
         batch_size = config.batch_size,
         teardown_stuck_after_secs = config.teardown_stuck_after.get().as_secs(),
+        terminal_pods = config.terminal_pods,
+        running_pods = config.running_pods,
+        running_pod_min_age_secs = config.running_pod_min_age.get().as_secs(),
         dry_run = config.dry_run,
         "starting orphaned_restore_pod_gc"
     );
 
-    let pod_backend = KubernetesPodBackend::new(kube);
+    let pod_backend = KubernetesPodBackend::new(kube, config.running_pods);
     let store = SandboxDbStore::new(pool);
     let mut reconciler = Reconciler::new(config.clone(), pod_backend, store)
         .with_shutdown(shutdown_token.child_token());

@@ -84,8 +84,8 @@ pub async fn serve(args: GatewayArgs) -> anyhow::Result<()> {
     let network_state = GatewayNetworkState::pending_policy();
     let known_egress_state = KnownEgressState::default();
     let installed_policy_ref = install_policy(&network_state, args.policy).await?;
-    let reserved_dns =
-        ReservedDnsCore::new().context("failed to initialize reserved-DNS resolution")?;
+    let reserved_dns = ReservedDnsCore::new(pplx_space_net_gateway::egress::allows_dns_query)
+        .context("failed to initialize reserved-DNS resolution")?;
 
     let shutdown = CancellationToken::new();
     let tcp = tokio::spawn(tcp_proxy::run(tcp_proxy::TcpProxyConfig {

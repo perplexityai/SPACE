@@ -1,0 +1,1155 @@
+//! A sandbox the node suspended for idleness: its row is `suspended` and
+//! unplaced, `active_node_id` is NULL, and `target_node_id` names the worker
+//! holding the local artifact. Wake and delete must reach that worker.
+use super::*;
+
+/// The node-published idle-suspend shape: a suspended resident on `node_id`,
+/// a row whose only placement is `target_node_id = node_id`, and the route
+/// identity of the execution the node suspended, which its publication
+/// leaves in place (so `Sandbox::active_node_id` still reads `node_id`).
+async fn seed_idle_suspended(
+    pool: &PgPool,
+    state: &SimState,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    endpoint: &str,
+) -> TestResult {
+    seed_worker(pool, node_id, endpoint).await?;
+    seed_idle_suspended_sandbox(pool, state, sandbox_id, node_id, None).await?;
+    Ok(())
+}
+
+async fn seed_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResult {
+    insert_ready_worker(pool, node_id, endpoint, "9.0.0").await?;
+    insert_installed_component(
+        pool,
+        node_id,
+        "rootfs",
+        "system",
+        Some(ROOTFS_DIGEST),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`seed_idle_suspended`] on an already seeded worker. `local_policy` is an
+/// on-node override the resident holds with Local authority. The sandbox's
+/// checkpoint is ready on remote storage.
+async fn seed_idle_suspended_sandbox(
+    pool: &PgPool,
+    state: &SimState,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    local_policy: Option<&AutoLifecyclePolicy>,
+) -> TestResult {
+    insert_sandbox(pool, sandbox_id, Some(node_id)).await?;
+    insert_direct_route_provenance(pool, sandbox_id, 1).await?;
+    let activation_attempt_id = SandboxActivationAttemptId::new();
+    seed_route_identity(
+        pool,
+        sandbox_id,
+        node_id,
+        1,
+        1,
+        activation_attempt_id.as_uuid(),
+    )
+    .await?;
+    // The route identity still names the node, so its publication lands.
+    publish_observed_suspended(pool, sandbox_id, node_id).await?;
+    insert_full_snapshot(
+        pool,
+        sandbox_id,
+        node_id,
+        FullSnapshot::ready("9.0.0", "s3://bucket/snapshots/sandbox?region=us-east-1")
+            .with_component(snapshot_component(
+                "rootfs",
+                "system",
+                Some(ROOTFS_DIGEST),
+                None,
+                None,
+            ))?,
+    )
+    .await?;
+    let mut resident = creating_record(sandbox_id).with_route_identity_provenance(
+        1,
+        1,
+        Some(NodeManagedBy::Space),
+    );
+    resident.status = "running".to_owned();
+    // A Wake that needs no transition reports this identity, as
+    // sandbox-manager does for the execution it holds.
+    resident.activation_attempt_id = Some(activation_attempt_id.to_string());
+    if local_policy.is_some() {
+        resident.auto_lifecycle_authority = PolicyAuthority::Local;
+    }
+    state.insert_new(resident).await?;
+    if let Some(policy) = local_policy {
+        use prost::Message;
+        state
+            .apply_access_deadline(
+                &sandbox_id.to_string(),
+                None,
+                Some(
+                    pplx_space_sbx_mgr_client::auto_lifecycle::policy::policy_to_proto(policy)
+                        .encode_to_vec(),
+                ),
+            )
+            .await?;
+    }
+    state.suspend_to_shared_dir(&sandbox_id.to_string()).await?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Placement {
+    lifecycle: String,
+    placement: String,
+    active_node_id: Option<NodeId>,
+    restore_lease_token: Option<Uuid>,
+}
+
+async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement> {
+    let record = stored_sandbox(pool, sandbox_id).await?;
+    Ok(Placement {
+        lifecycle: record.lifecycle,
+        placement: record.placement,
+        active_node_id: record.active_node_id,
+        restore_lease_token: record.restore_lease_token,
+    })
+}
+
+/// The sandbox's route identity node and execution generation, and the last
+/// execution generation its provenance reserved; an error when it lacks
+/// either row.
+async fn route_and_reservation(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(NodeId, i64, i64)> {
+    let route = stored_route_identity(pool, sandbox_id).await?;
+    let (_, last_execution_generation) = stored_route_provenance(pool, sandbox_id).await?;
+    Ok((
+        NodeId::from_uuid(route.current_node_id),
+        route.execution_generation,
+        last_execution_generation,
+    ))
+}
+
+#[rstest::rstest]
+#[case::explicit(None)]
+#[case::command(Some(ExecutionActivityKind::Command))]
+#[tokio::test(flavor = "current_thread")]
+async fn wake_restores_an_idle_suspended_sandbox_on_its_artifact_node(
+    #[case] wake_activity: Option<ExecutionActivityKind>,
+) -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_idle_suspended(
+        &fixture.pool,
+        &state,
+        sandbox_id,
+        node_id,
+        server.endpoint(),
+    )
+    .await?;
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .expect("sandbox row");
+    assert_eq!(sandbox.active_node_id, Some(node_id));
+
+    Box::pin(fixture.substrate.wake_execution(
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        &sandbox,
+        Duration::from_secs(5),
+        wake_activity,
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+    ))
+    .await?;
+
+    assert_eq!(state.get(&sandbox_id.to_string()).await?.status, "running");
+    assert_eq!(
+        placement(&fixture.pool, sandbox_id).await?,
+        Placement {
+            lifecycle: "started".to_owned(),
+            placement: "on_node".to_owned(),
+            active_node_id: Some(node_id),
+            restore_lease_token: None,
+        }
+    );
+    drop(server);
+    Ok(())
+}
+
+/// The node holding the idle-suspended record may carry a Local override of
+/// the auto-lifecycle policy. An implicit wake honors it as a placed wake
+/// does: the cluster policy, which callers check first, is not enough. Like
+/// the worker, it refuses only a dormant record: one already running under
+/// another wake's restore lease is that restore's to finish.
+#[tokio::test(flavor = "current_thread")]
+async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() -> TestResult {
+    #[derive(Debug)]
+    enum Expect {
+        Refused,
+        Woken,
+        RestoreInFlight,
+    }
+
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_worker(&fixture.pool, node_id, server.endpoint()).await?;
+    let no_wake = suspend_on_access_idle(60, false);
+    let wake_on_access = suspend_on_access_idle(60, true);
+
+    for (label, local_policy, restore_in_flight, expect) in [
+        ("override denies", &no_wake, false, Expect::Refused),
+        ("override allows", &wake_on_access, false, Expect::Woken),
+        (
+            "override denies a record another restore started",
+            &no_wake,
+            true,
+            Expect::RestoreInFlight,
+        ),
+    ] {
+        let sandbox_id = SandboxId::new();
+        seed_idle_suspended_sandbox(
+            &fixture.pool,
+            &state,
+            sandbox_id,
+            node_id,
+            Some(local_policy),
+        )
+        .await?;
+        let lease_token = Uuid::now_v7();
+        if restore_in_flight {
+            state.set_status(&sandbox_id.to_string(), "running").await?;
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+        }
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+            .await?
+            .expect("sandbox row");
+
+        let result = Box::pin(fixture.substrate.wake_execution(
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+            &sandbox,
+            Duration::from_secs(5),
+            Some(ExecutionActivityKind::Command),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        ))
+        .await;
+
+        let status = state.get(&sandbox_id.to_string()).await?.status;
+        let row = placement(&fixture.pool, sandbox_id).await?;
+        match expect {
+            Expect::Woken => {
+                result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(status, "running", "{label}");
+                assert_eq!(row.lifecycle, "started", "{label}");
+            }
+            Expect::Refused => {
+                let error = match result {
+                    Ok(_) => panic!("{label}: a denied implicit wake must not restore"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(error, SubstrateError::Conflict { .. }),
+                    "{label}: {error:?}"
+                );
+                assert_eq!(
+                    status, "suspended",
+                    "{label}: the record must stay suspended"
+                );
+                assert_eq!(
+                    row,
+                    Placement {
+                        lifecycle: "suspended".to_owned(),
+                        placement: "unplaced".to_owned(),
+                        active_node_id: None,
+                        restore_lease_token: None,
+                    },
+                    "{label}"
+                );
+            }
+            Expect::RestoreInFlight => {
+                let error = match result {
+                    Ok(_) => panic!("{label}: the lease owner's restore must not be joined"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(error, SubstrateError::RestoreInFlight { .. }),
+                    "{label}: {error:?}"
+                );
+                assert_eq!(status, "running", "{label}");
+                assert_eq!(
+                    row,
+                    Placement {
+                        lifecycle: "restoring".to_owned(),
+                        placement: "unplaced".to_owned(),
+                        active_node_id: None,
+                        restore_lease_token: Some(lease_token),
+                    },
+                    "{label}"
+                );
+            }
+        }
+    }
+    drop(server);
+    Ok(())
+}
+
+/// An implicit access wake of a row with no route receipt, whose only
+/// placement is `target_node_id`, honors that node's Local override too.
+#[tokio::test(flavor = "current_thread")]
+async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_worker(&fixture.pool, node_id, server.endpoint()).await?;
+    let no_wake = suspend_on_access_idle(60, false);
+    let wake_on_access = suspend_on_access_idle(60, true);
+
+    for (label, local_policy, expect_wake) in [
+        ("override denies", &no_wake, false),
+        ("override allows", &wake_on_access, true),
+    ] {
+        let sandbox_id = SandboxId::new();
+        seed_idle_suspended_sandbox(
+            &fixture.pool,
+            &state,
+            sandbox_id,
+            node_id,
+            Some(local_policy),
+        )
+        .await?;
+        pplx_space_direct_store::route_identities::delete(&fixture.pool, sandbox_id).await?;
+        set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+            .await?
+            .expect("sandbox row");
+        assert_eq!(sandbox.active_node_id, None, "{label}");
+
+        let result = Box::pin(fixture.substrate.access_runtime_client(
+            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                "ingress",
+            ),
+            &sandbox,
+            ExecutionActivityKind::Access,
+            Duration::from_secs(5),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        ))
+        .await;
+
+        let status = state.get(&sandbox_id.to_string()).await?.status;
+        let row = placement(&fixture.pool, sandbox_id).await?;
+        if expect_wake {
+            result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(status, "running", "{label}");
+            assert_eq!(row.lifecycle, "started", "{label}");
+        } else {
+            let error = match result {
+                Ok(_) => panic!("{label}: a denied implicit wake must not restore"),
+                Err(error) => error,
+            };
+            assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{label}");
+            assert_eq!(
+                status, "suspended",
+                "{label}: the record must stay suspended"
+            );
+            assert_eq!(row.lifecycle, "suspended", "{label}");
+            assert_eq!(row.restore_lease_token, None, "{label}");
+        }
+    }
+    drop(server);
+    Ok(())
+}
+
+/// Moves the seeded route identity to `route_node` at `route_generation` and
+/// sets the last reserved generation, as earlier receipts and reservations
+/// leave them.
+async fn set_route_and_provenance(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    route_node: NodeId,
+    route_generation: i64,
+    last_generation: i64,
+) -> TestResult {
+    // The seeded identity and provenance sit at generation 1, which every
+    // caller's generations reach, so both writes land as given.
+    let seeded = stored_route_identity(pool, sandbox_id).await?;
+    let identity = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::new(u64::try_from(route_generation)?)?,
+        route_node,
+        SubstrateKind::Space,
+        ExecutionGeneration::new(route_generation)?,
+        SandboxActivationAttemptId::from_uuid(seeded.activation_attempt_id),
+        None,
+    )?;
+    let mut tx = pool.begin().await?;
+    if !pplx_space_direct_store::route_identities::store_unless_newer(&mut *tx, &identity).await? {
+        return Err(format!("route identity of {sandbox_id} was not moved").into());
+    }
+    pplx_space_direct_store::route_provenance::retain_generations(
+        &mut *tx,
+        sandbox_id,
+        RouteGeneration::new(u64::try_from(last_generation)?)?,
+        ExecutionGeneration::new(last_generation)?,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Suspended,
+    /// `restoring` with its owner's token left on an expired lease.
+    RestoringExpiredLease,
+    RestoreLeaseHeld,
+    /// Read `suspended`, then moved to `deleting` by a delete.
+    Deleting,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RouteOn {
+    Source,
+    Other,
+}
+
+#[derive(Debug)]
+enum Expect {
+    Adopted,
+    RestoredElsewhereKeepingSource,
+    RestoreInFlight,
+    Untouched,
+    RestoredElsewhereDeletingSource,
+}
+
+#[derive(Debug)]
+struct Case {
+    label: &'static str,
+    record_status: &'static str,
+    record_generation: i64,
+    route: (RouteOn, i64),
+    last_generation: i64,
+    row: Row,
+    source_is_candidate: bool,
+    expect: Expect,
+}
+
+/// A wake that raced the node's suspend can leave the record live on the
+/// artifact node while the row is `suspended` with no active node. A wake
+/// adopts that record when it runs on the route identity's node, at or above
+/// that identity's execution generation, and no restore owner can still
+/// record a newer one: the row holds no restore-lease token, or the route
+/// identity, the record and the last reservation are one generation. It
+/// places the row back on that node and wakes it there, with no restore and
+/// no new generation, and the Wake's receipt catches the route identity up.
+/// Any other live record is restored
+/// around, as is a row under a live restore lease or one that left the
+/// lifecycle the wake read; the cleanup keeps a source copy it does not read
+/// as dormant.
+#[rstest::rstest]
+#[case::receipt_never_persisted(Case {
+    label: "live record ahead of a receipt its wake never persisted",
+    record_status: "running",
+    record_generation: 2,
+    route: (RouteOn::Source, 1),
+    last_generation: 2,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::Adopted,
+})]
+#[case::at_the_receipt_below_an_abandoned_reservation(Case {
+    label: "live record at the receipt, below an abandoned reservation",
+    record_status: "running",
+    record_generation: 1,
+    route: (RouteOn::Source, 1),
+    last_generation: 2,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::Adopted,
+})]
+#[case::expired_owners_receipt_matches(Case {
+    label: "restoring row whose expired owner's receipt matches the record",
+    record_status: "running",
+    record_generation: 2,
+    route: (RouteOn::Source, 2),
+    last_generation: 2,
+    row: Row::RestoringExpiredLease,
+    source_is_candidate: true,
+    expect: Expect::Adopted,
+})]
+#[case::expired_owner_reserved_the_records_generation(Case {
+    label: "restoring row whose expired owner reserved the record's generation",
+    record_status: "running",
+    record_generation: 2,
+    route: (RouteOn::Source, 1),
+    last_generation: 2,
+    row: Row::RestoringExpiredLease,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::expired_owner_reserved_past_the_record(Case {
+    label: "restoring row whose expired owner reserved past the record",
+    record_status: "running",
+    record_generation: 2,
+    route: (RouteOn::Source, 2),
+    last_generation: 3,
+    row: Row::RestoringExpiredLease,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::route_on_the_other_worker(Case {
+    label: "route identity on the other worker",
+    record_status: "running",
+    record_generation: 2,
+    route: (RouteOn::Other, 1),
+    last_generation: 2,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::record_older_than_the_receipt(Case {
+    label: "live record older than the receipt",
+    record_status: "running",
+    record_generation: 1,
+    route: (RouteOn::Source, 2),
+    last_generation: 2,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::record_ahead_of_the_last_reservation(Case {
+    label: "live record ahead of the last reserved generation",
+    record_status: "running",
+    record_generation: 3,
+    route: (RouteOn::Source, 2),
+    last_generation: 2,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::undecodable_lifecycle(Case {
+    label: "record whose lifecycle the API cannot decode",
+    record_status: "migrating",
+    record_generation: 1,
+    route: (RouteOn::Source, 1),
+    last_generation: 1,
+    row: Row::Suspended,
+    source_is_candidate: true,
+    expect: Expect::RestoredElsewhereKeepingSource,
+})]
+#[case::under_another_wakes_restore_lease(Case {
+    label: "live record under another wake's restore lease",
+    record_status: "running",
+    record_generation: 1,
+    route: (RouteOn::Source, 1),
+    last_generation: 1,
+    row: Row::RestoreLeaseHeld,
+    source_is_candidate: true,
+    expect: Expect::RestoreInFlight,
+})]
+#[case::row_now_deleting(Case {
+    label: "live record, row now deleting",
+    record_status: "running",
+    record_generation: 1,
+    route: (RouteOn::Source, 1),
+    last_generation: 1,
+    row: Row::Deleting,
+    source_is_candidate: true,
+    expect: Expect::Untouched,
+})]
+#[case::suspended_record_on_a_non_candidate(Case {
+    label: "suspended record on a node that is not a candidate",
+    record_status: "suspended",
+    record_generation: 1,
+    route: (RouteOn::Source, 1),
+    last_generation: 1,
+    row: Row::Suspended,
+    source_is_candidate: false,
+    expect: Expect::RestoredElsewhereDeletingSource,
+})]
+#[tokio::test(flavor = "current_thread")]
+async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let source_id = NodeId::new();
+    let other_id = NodeId::new();
+    let (source_server, source) = start_sim_worker(source_id).await?;
+    let (other_server, other) = start_sim_worker(other_id).await?;
+    seed_worker(&fixture.pool, source_id, source_server.endpoint()).await?;
+    seed_worker(&fixture.pool, other_id, other_server.endpoint()).await?;
+
+    let label = case.label;
+    let sandbox_id = SandboxId::new();
+    seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
+    let (route_on, route_generation) = case.route;
+    let route_node = match route_on {
+        RouteOn::Source => source_id,
+        RouteOn::Other => other_id,
+    };
+    set_route_and_provenance(
+        &fixture.pool,
+        sandbox_id,
+        route_node,
+        route_generation,
+        case.last_generation,
+    )
+    .await?;
+    source
+        .set_route_identity_provenance(
+            &sandbox_id.to_string(),
+            Some(u64::try_from(case.record_generation)?),
+            Some(case.record_generation),
+            None,
+        )
+        .await?;
+    if case.record_status != "suspended" {
+        source
+            .set_status(&sandbox_id.to_string(), case.record_status)
+            .await?;
+    }
+    if !case.source_is_candidate {
+        pplx_space_sandbox_teardown::observed_states::delete(&fixture.pool, sandbox_id).await?;
+    }
+    let lease_token = Uuid::now_v7();
+    match case.row {
+        Row::RestoreLeaseHeld => {
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+        }
+        Row::RestoringExpiredLease => {
+            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+            expire_restore_lease(&fixture.pool, sandbox_id, lease_token).await?;
+        }
+        Row::Suspended | Row::Deleting => {}
+    }
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .expect("sandbox row");
+    // The wake carries the lifecycle it read; a delete moves the row on after.
+    if let Row::Deleting = case.row {
+        pplx_space_sandbox_store::delete::mark_deleting(
+            &mut *fixture.pool.acquire().await?,
+            sandbox_id,
+        )
+        .await?;
+    }
+
+    let result = Box::pin(fixture.substrate.wake_execution(
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        &sandbox,
+        Duration::from_secs(5),
+        None,
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+    ))
+    .await;
+
+    let source_status = source
+        .get(&sandbox_id.to_string())
+        .await
+        .ok()
+        .map(|record| record.status);
+    let other_status = other
+        .get(&sandbox_id.to_string())
+        .await
+        .ok()
+        .map(|record| record.status);
+    let placed = placement(&fixture.pool, sandbox_id).await?;
+    let route = route_and_reservation(&fixture.pool, sandbox_id).await?;
+    let restored_elsewhere = Placement {
+        lifecycle: "started".to_owned(),
+        placement: "on_node".to_owned(),
+        active_node_id: Some(other_id),
+        restore_lease_token: None,
+    };
+    match case.expect {
+        Expect::Adopted => {
+            let activation = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(
+                activation.binding.runtime_endpoint.uri().port_u16(),
+                Some(source_server.port()),
+                "{label}: the wake must reach the record's worker"
+            );
+            assert_eq!(
+                i64::try_from(activation.binding.execution_generation)?,
+                case.record_generation,
+                "{label}"
+            );
+            assert_eq!(
+                placed,
+                Placement {
+                    lifecycle: "started".to_owned(),
+                    placement: "on_node".to_owned(),
+                    active_node_id: Some(source_id),
+                    restore_lease_token: None,
+                },
+                "{label}"
+            );
+            assert_eq!(
+                route,
+                (source_id, case.record_generation, case.last_generation),
+                "{label}: the Wake's receipt catches the route identity up to \
+                 the record, and an adoption reserves no generation"
+            );
+            assert_eq!(source_status.as_deref(), Some("running"), "{label}");
+            assert_eq!(other_status, None, "{label}: restored elsewhere");
+        }
+        Expect::RestoredElsewhereKeepingSource => {
+            result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(placed, restored_elsewhere, "{label}");
+            assert_eq!(other_status.as_deref(), Some("running"), "{label}");
+            assert_eq!(
+                source_status.as_deref(),
+                Some(case.record_status),
+                "{label}: a copy the cleanup cannot read as dormant must not be deleted"
+            );
+        }
+        Expect::RestoreInFlight => {
+            let error = match result {
+                Ok(_) => panic!("{label}: the lease owner's restore must not be joined"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, SubstrateError::RestoreInFlight { .. }),
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                placed,
+                Placement {
+                    lifecycle: "restoring".to_owned(),
+                    placement: "unplaced".to_owned(),
+                    active_node_id: None,
+                    restore_lease_token: Some(lease_token),
+                },
+                "{label}"
+            );
+            assert_eq!(other_status, None, "{label}");
+        }
+        Expect::Untouched => {
+            assert!(result.is_err(), "{label}: the wake must not succeed");
+            let Row::Deleting = case.row else {
+                unreachable!("{label}")
+            };
+            assert_eq!(
+                placed,
+                Placement {
+                    lifecycle: "deleting".to_owned(),
+                    placement: "unplaced".to_owned(),
+                    active_node_id: None,
+                    restore_lease_token: None,
+                },
+                "{label}"
+            );
+            assert_eq!(source_status.as_deref(), Some("running"), "{label}");
+            assert_eq!(other_status, None, "{label}");
+        }
+        Expect::RestoredElsewhereDeletingSource => {
+            result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(placed, restored_elsewhere, "{label}");
+            assert_eq!(other_status.as_deref(), Some("running"), "{label}");
+            assert_eq!(
+                source_status, None,
+                "{label}: the source copy must be cleaned up"
+            );
+        }
+    }
+    drop(source_server);
+    drop(other_server);
+    Ok(())
+}
+
+/// A wake that adopts a `Started` record ahead of the route identity, whose
+/// receipt an earlier wake never persisted, commits the row `started` only
+/// with the route identity at the record's execution. A Wake that fails after
+/// the record was read leaves nothing the next wake cannot repair, through
+/// `wake_execution` or `access_runtime_client` alike, and nothing is restored
+/// on another worker.
+#[tokio::test(flavor = "current_thread")]
+async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult {
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Wake,
+        Access,
+    }
+
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let source_id = NodeId::new();
+    let other_id = NodeId::new();
+    let (source_server, source) = start_sim_worker(source_id).await?;
+    let (other_server, other) = start_sim_worker(other_id).await?;
+    seed_worker(&fixture.pool, source_id, source_server.endpoint()).await?;
+    seed_worker(&fixture.pool, other_id, other_server.endpoint()).await?;
+    let wake_on_access = suspend_on_access_idle(60, true);
+
+    for (label, entry, first_wake_fails) in [
+        ("wake whose first Wake fails", Entry::Wake, true),
+        ("access whose first Wake fails", Entry::Access, true),
+        ("access", Entry::Access, false),
+    ] {
+        let sandbox_id = SandboxId::new();
+        seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
+        set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
+        set_route_and_provenance(&fixture.pool, sandbox_id, source_id, 1, 2).await?;
+        source
+            .set_route_identity_provenance(&sandbox_id.to_string(), Some(2), Some(2), None)
+            .await?;
+        source
+            .set_status(&sandbox_id.to_string(), "running")
+            .await?;
+
+        let wake = |sandbox: Sandbox| {
+            let substrate = &fixture.substrate;
+            async move {
+                match entry {
+                    Entry::Wake => Box::pin(substrate.wake_execution(
+                        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+                        &sandbox,
+                        Duration::from_secs(5),
+                        None,
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                    ))
+                    .await
+                    .map(drop)
+                    .map_err(|error| format!("{error:?}")),
+                    Entry::Access => Box::pin(substrate.access_runtime_client(
+                        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("ingress"),
+                        &sandbox,
+                        ExecutionActivityKind::Access,
+                        Duration::from_secs(5),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                    ))
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string()),
+                }
+            }
+        };
+        let route = || route_and_reservation(&fixture.pool, sandbox_id);
+
+        if first_wake_fails {
+            source.fail_next_wake(sandbox_id.to_string()).await;
+            let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+                .await?
+                .expect("sandbox row");
+            assert!(
+                wake(sandbox).await.is_err(),
+                "{label}: the failed Wake must fail the wake"
+            );
+            let row = placement(&fixture.pool, sandbox_id).await?;
+            let (_, route_generation, _) = route().await?;
+            assert!(
+                row.lifecycle != "started" || route_generation == 2,
+                "{label}: the row is `started` while its route identity trails the record: \
+                 {row:?}, route identity at {route_generation}"
+            );
+        }
+        let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+            .await?
+            .expect("sandbox row");
+        wake(sandbox)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+
+        assert_eq!(
+            placement(&fixture.pool, sandbox_id).await?,
+            Placement {
+                lifecycle: "started".to_owned(),
+                placement: "on_node".to_owned(),
+                active_node_id: Some(source_id),
+                restore_lease_token: None,
+            },
+            "{label}"
+        );
+        assert_eq!(
+            route().await?,
+            (source_id, 2, 2),
+            "{label}: the route identity names the record's execution, and no \
+             generation is reserved"
+        );
+        assert_eq!(
+            source.get(&sandbox_id.to_string()).await?.status,
+            "running",
+            "{label}"
+        );
+        assert!(
+            other.get(&sandbox_id.to_string()).await.is_err(),
+            "{label}: nothing is restored on the other worker"
+        );
+    }
+    drop(source_server);
+    drop(other_server);
+    Ok(())
+}
+
+/// The race's other ending: the woken worker's completion wrote `started`
+/// after the node's suspend projection cleared `active_node_id`. The next
+/// lookup adopts the record by the wake's rule, here past a reservation that
+/// a restore abandoned when the completion cleared its lease; a record older
+/// than the route identity is still unassigned.
+#[tokio::test(flavor = "current_thread")]
+async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_worker(&fixture.pool, node_id, server.endpoint()).await?;
+
+    // (label, route identity's execution generation, record's, last
+    // reserved, adopted)
+    for (label, route_generation, record_generation, last_generation, expect_adopted) in [
+        (
+            "record at the receipt, below an abandoned reservation",
+            2,
+            2,
+            3,
+            true,
+        ),
+        ("record older than the receipt", 2, 1, 2, false),
+    ] {
+        let sandbox_id = SandboxId::new();
+        seed_idle_suspended_sandbox(&fixture.pool, &state, sandbox_id, node_id, None).await?;
+        set_route_and_provenance(
+            &fixture.pool,
+            sandbox_id,
+            node_id,
+            route_generation,
+            last_generation,
+        )
+        .await?;
+        state
+            .set_route_identity_provenance(
+                &sandbox_id.to_string(),
+                Some(u64::try_from(record_generation)?),
+                Some(record_generation),
+                None,
+            )
+            .await?;
+        state.set_status(&sandbox_id.to_string(), "running").await?;
+        // The woken worker's completion lands after the suspend projection
+        // cleared the active node, and clears the lease a restore had
+        // claimed: `started` and `on_node`, with none.
+        let token = Uuid::now_v7();
+        claim_restore_lease(&fixture.pool, sandbox_id, 60, token).await?;
+        if !pplx_space_sandbox_store::wake::complete_wake(&fixture.pool, sandbox_id, false).await? {
+            return Err(format!("{label}: the wake did not complete").into());
+        }
+
+        let result = Box::pin(fixture.substrate.runtime_client(
+            sandbox_id,
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        ))
+        .await;
+
+        let row = placement(&fixture.pool, sandbox_id).await?;
+        if expect_adopted {
+            result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(row.active_node_id, Some(node_id), "{label}");
+            assert_eq!(row.lifecycle, "started", "{label}");
+        } else {
+            let error = match result {
+                Ok(_) => panic!("{label}: a stale record must not be adopted"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{label}"
+            );
+            assert_eq!(row.active_node_id, None, "{label}");
+        }
+    }
+    drop(server);
+    Ok(())
+}
+
+/// A placed suspended sandbox still wakes through the worker's Wake RPC, not
+/// the restore lease: the row keeps the lifecycle the caller finalizes.
+#[tokio::test(flavor = "current_thread")]
+async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_idle_suspended(
+        &fixture.pool,
+        &state,
+        sandbox_id,
+        node_id,
+        server.endpoint(),
+    )
+    .await?;
+    let policy = suspend_on_access_idle(60, true);
+    place_suspended_sandbox(&fixture.pool, sandbox_id, node_id, &policy).await?;
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .expect("sandbox row");
+
+    Box::pin(fixture.substrate.wake_execution(
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
+        &sandbox,
+        Duration::from_secs(5),
+        None,
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+    ))
+    .await?;
+
+    assert_eq!(state.get(&sandbox_id.to_string()).await?.status, "running");
+    assert_eq!(
+        placement(&fixture.pool, sandbox_id).await?,
+        Placement {
+            lifecycle: "suspended".to_owned(),
+            placement: "on_node".to_owned(),
+            active_node_id: Some(node_id),
+            restore_lease_token: None,
+        }
+    );
+    drop(server);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_of_an_idle_suspended_sandbox_tears_down_its_artifact_node() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_idle_suspended(
+        &fixture.pool,
+        &state,
+        sandbox_id,
+        node_id,
+        server.endpoint(),
+    )
+    .await?;
+
+    Box::pin(fixture.substrate.delete_execution(sandbox_id)).await?;
+
+    assert!(
+        state.get(&sandbox_id.to_string()).await.is_err(),
+        "the artifact node must delete its local sandbox"
+    );
+    drop(server);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_without_any_node_placement_stays_unavailable() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    insert_sandbox(&fixture.pool, sandbox_id, None).await?;
+
+    let error = Box::pin(fixture.substrate.delete_execution(sandbox_id))
+        .await
+        .expect_err("no node can be reached");
+
+    assert!(
+        matches!(error, SubstrateError::Unavailable { .. }),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// An implicit access wake the sandbox's own policy does not allow is refused
+/// before it reaches the node, naming the sandbox and the state it rests in,
+/// which the Native routes answer with `createCommand`'s refusal details.
+#[tokio::test(flavor = "current_thread")]
+async fn an_access_wake_the_sandbox_policy_refuses_names_the_sandbox_at_rest() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let (server, state) = start_sim_worker(node_id).await?;
+    seed_idle_suspended(
+        &fixture.pool,
+        &state,
+        sandbox_id,
+        node_id,
+        server.endpoint(),
+    )
+    .await?;
+    set_auto_lifecycle_policy(
+        &fixture.pool,
+        sandbox_id,
+        &suspend_on_access_idle(60, false),
+    )
+    .await?;
+    let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
+        .await?
+        .expect("sandbox row");
+
+    let error = match Box::pin(fixture.substrate.access_runtime_client(
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("files_read"),
+        &sandbox,
+        ExecutionActivityKind::Access,
+        Duration::from_secs(5),
+        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+    ))
+    .await
+    {
+        Ok(_) => panic!("a policy that does not wake on access must not restore"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        error.sandbox_not_running_refusal(),
+        Some(pplx_space_substrate::controller_error::SandboxNotRunning {
+            sandbox_id,
+            lifecycle: SandboxLifecycle::Suspended,
+        })
+    );
+    assert_eq!(
+        state.get(&sandbox_id.to_string()).await?.status,
+        "suspended"
+    );
+    drop(server);
+    Ok(())
+}

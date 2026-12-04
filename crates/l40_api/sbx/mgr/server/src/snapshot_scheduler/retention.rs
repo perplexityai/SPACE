@@ -6,18 +6,20 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::metrics::snapshot::SchedulerCaptureSkip;
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use tokio::sync::Mutex;
 
 use super::{CheckpointContext, SandboxSnapshotState};
-use pplx_space_common_core::types::ArtifactKind;
 use pplx_space_node_mgr_client::NodeManagerGrpcClient;
+use pplx_space_snapshot_model::ArtifactKind;
 
 use crate::local_artifacts::{CheckoutError, LocalArtifacts, NamedSnapshotDelete};
+use crate::service::write_gate::{DrainCompatible, LockedWriter, Producer};
 
 /// Snapshot retention per tier. Each tier's count covers the gap to the next tier.
 /// d-1m:  keep 5  → covers minutes 1-5 (until d-5m takes over)
@@ -125,9 +127,9 @@ pub(super) fn retention_candidate(
 ///
 /// The staging is deleted with the locks released: the pruned rows are gone,
 /// so nothing owns it, and under the locks a node-manager deletion backlog
-/// would stall the sandbox's publication, rollback, export and backup
-/// enqueue. Besides this prune's own staging, the listing shows unowned
-/// staging that an earlier delete, by any deleter, failed to remove
+/// would stall the sandbox's publication, rollback and backup enqueue.
+/// Besides this prune's own staging, the listing shows unowned staging that an
+/// earlier delete, by any deleter, failed to remove
 /// ([`Staged::delete`] says which of it this tick retries). All of a tick's
 /// deletes share one [`STAGING_DELETE_BUDGET`], so however much staging a
 /// prune leaves, they hold the node's scheduler loop for at most that long;
@@ -167,6 +169,10 @@ pub(super) fn retention_candidate(
 /// with the locks released as the flush always ran, so the delete time does
 /// not separate it from the capture. Its value is handed to `capture` and
 /// returned.
+///
+/// The capture's locks admit it as a producer
+/// ([`Producer::ScheduledDiskSnapshot`]): on a sealed node, a sandbox that no
+/// longer has a VM is refused, and the tick fails with nothing captured.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prune_and_capture<T>(
     node_client: &mut NodeManagerGrpcClient,
@@ -181,9 +187,9 @@ pub(super) async fn prune_and_capture<T>(
     let artifacts = LocalArtifacts::new(ctx.db.clone());
     let mut staged = Staged::default();
     let pruned = {
-        let (_wake_guard, _artifact_guard) = ctx
-            .auto_lifecycle
-            .artifact_publication_locks(sandbox_id, ArtifactKind::Disk)
+        let _artifact_guard = ctx
+            .write_gate
+            .lock(sandbox_id, DrainCompatible::GarbageCollection)
             .await;
         prune_scheduled_snapshots(node_client, &artifacts, sandbox_id, cache_root, &mut staged)
             .await
@@ -210,9 +216,14 @@ pub(super) async fn prune_and_capture<T>(
     }
     let prepared = prepare(node_client).await?;
     let (_wake_guard, _artifact_guard) = ctx
-        .auto_lifecycle
-        .artifact_publication_locks(sandbox_id, ArtifactKind::Disk)
-        .await;
+        .write_gate
+        .lock_for_publication(
+            sandbox_id,
+            ArtifactKind::Disk,
+            LockedWriter::Producer(Producer::ScheduledDiskSnapshot),
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())?;
     capture(node_client, &prepared).await?;
     Ok(prepared)
 }

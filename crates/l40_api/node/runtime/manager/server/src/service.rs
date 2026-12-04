@@ -44,6 +44,16 @@ const ALLOW_INSTALL: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
 
+/// How protection problems name this service and the node store, whose
+/// release and kernel roots are the audit's install roots.
+const AUDITED_SERVICE: &str = "the runtime manager";
+const AUDITED_INSTALL_STORE: &str = "the node store";
+
+/// The protection audit's identity for this process.
+pub(crate) fn audit_identity() -> AuditIdentity {
+    AuditIdentity::of_this_process(AUDITED_SERVICE, AUDITED_INSTALL_STORE)
+}
+
 #[derive(Clone)]
 pub struct RuntimeManagerService {
     roots: Arc<ScanRoots>,
@@ -83,7 +93,7 @@ impl RuntimeManagerService {
             listing_slot: Arc::new(Semaphore::new(1)),
             digests: Arc::new(Mutex::new(DigestCache::default())),
             state_dir,
-            audit_identity: AuditIdentity::of_this_process(),
+            audit_identity: audit_identity(),
             peer_authorizer: UdsPeerAuthorizer::new_with_default_local_roles(
                 SERVICE_NAME.as_str(),
                 [UdsPeerAccount::with_fallback_uid(
@@ -159,7 +169,7 @@ fn parse_line(runtime: RuntimeKind, value: &str) -> Result<RuntimeLine, Status> 
 /// The release a runtime request names. The runtime must be named.
 fn parse_release(runtime_kind: i32, version: &str) -> Result<RuntimeIdentity, Status> {
     let kind = parse_runtime(runtime_kind, None)?;
-    let version = RuntimeVersion::parse(version.strip_prefix('v').unwrap_or(version))
+    let version = RuntimeVersion::parse(version.trim_prefix('v'))
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     Ok(RuntimeIdentity { kind, version })
 }

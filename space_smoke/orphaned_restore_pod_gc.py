@@ -54,6 +54,7 @@ GC_DRY_RUN_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_DRY_RUN"
 GC_INTERVAL_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_INTERVAL_SECS"
 GC_THRESHOLD_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_THRESHOLD_SECS"
 GC_TICK_BUDGET_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TICK_BUDGET_SECS"
+GC_TERMINAL_PODS_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS"
 
 # The only controller env this scenario may touch (`ReconcilerConfig::from_env`
 # reads exactly these), and the closed vocabulary its overrides come from.
@@ -66,8 +67,9 @@ GC_ENV_KEYS: tuple[str, ...] = (
     GC_TICK_BUDGET_ENV,
     "SPACE_ORPHANED_RESTORE_POD_GC_BATCH_SIZE",
     "SPACE_ORPHANED_RESTORE_POD_GC_TEARDOWN_STUCK_AFTER_SECS",
+    GC_TERMINAL_PODS_ENV,
 )
-_BOOLEAN_KEYS = frozenset({GC_ENABLED_ENV, GC_DRY_RUN_ENV})
+_BOOLEAN_KEYS = frozenset({GC_ENABLED_ENV, GC_DRY_RUN_ENV, GC_TERMINAL_PODS_ENV})
 _BOOLEAN_VALUES = frozenset({"true", "false"})
 _COUNT_VALUE = re.compile(r"[1-9][0-9]{0,5}")
 
@@ -443,7 +445,7 @@ class OrphanedRestorePodGcAssertions:
 
     # --- verdicts ---------------------------------------------------------------
 
-    def expect_reaped(self, *orphans: PlantedOrphan, protected: PlantedOrphan | None = None) -> None:
+    def expect_reaped(self, *orphans: PlantedOrphan) -> None:
         """The loop deleted every plant, none of them before it reached the threshold.
 
         One loop polls every outstanding plant, so each is watched from its
@@ -460,22 +462,7 @@ class OrphanedRestorePodGcAssertions:
         last_present = {orphan.token: orphan.planted_at for orphan in orphans}
         outstanding = list(orphans)
         deadline = max(orphan.planted_at for orphan in orphans) + settings.reap_budget_seconds
-        survival_deadline = time.monotonic() + settings.survival_window_seconds if protected else 0
         while True:
-            if protected is not None:
-                document = self._control.restore_pod_document(protected.name)
-                metadata = (document or {}).get("metadata") or {}
-                self._fixture.verify(
-                    document is not None
-                    and metadata.get("uid") == protected.uid
-                    and not metadata.get("deletionTimestamp"),
-                    "the GC disturbed a protected orphan while its control aged",
-                    pod=protected.name,
-                    uid_before=protected.uid,
-                    uid_now=metadata.get("uid"),
-                    deleting=bool(metadata.get("deletionTimestamp")),
-                    failure_evidence=lambda: self._gc_evidence(protected.name),
-                )
             for orphan in list(outstanding):
                 polled_at = time.monotonic()
                 if self._control.restore_pod_document(orphan.name) is not None:
@@ -483,58 +470,16 @@ class OrphanedRestorePodGcAssertions:
                     continue
                 outstanding.remove(orphan)
                 self._judge_reap(orphan, last_present[orphan.token], polled_at, settings)
-                if protected is not None:
-                    # Keep observing after the control establishes a live GC,
-                    # including when that reap lands late in the age window.
-                    survival_deadline = max(
-                        survival_deadline, polled_at + 2 * settings.interval_seconds
-                    )
-            if not outstanding and time.monotonic() >= survival_deadline:
+            if not outstanding:
                 break
             self._fixture.verify(
-                not outstanding or time.monotonic() < deadline,
+                time.monotonic() < deadline,
                 "a planted orphan was not reaped within the budget",
                 pods=[orphan.name for orphan in outstanding],
                 reap_budget_seconds=settings.reap_budget_seconds,
                 failure_evidence=lambda: self._gc_evidence(*(o.name for o in outstanding)),
             )
             self._fixture.wait(settings.poll_seconds)
-
-    def expect_left_alone(
-        self, orphan: PlantedOrphan, *, while_reaping: PlantedOrphan | None = None
-    ) -> None:
-        """Keep the same uid through a full survival window and optional control reap."""
-
-        if while_reaping is not None:
-            self.expect_reaped(while_reaping, protected=orphan)
-            self._fixture.record(
-                f"left_alone_g{orphan.generation}_{orphan.token}",
-                self._require_settings().survival_window_seconds,
-            )
-            return
-
-        self._hold_through_window(
-            orphan.name,
-            orphan.uid,
-            "the GC deleted a planted pod at a generation the backup fence would not refuse",
-            record_key=f"left_alone_g{orphan.generation}_{orphan.token}",
-        )
-
-    def expect_gone(self, orphan: PlantedOrphan) -> None:
-        """The plant is gone within the reap budget, whoever removed it."""
-
-        settings = self._require_settings()
-        deadline = time.monotonic() + settings.reap_budget_seconds
-        while self._control.restore_pod_document(orphan.name) is not None:
-            self._fixture.verify(
-                time.monotonic() < deadline,
-                "a superseded planted pod was not removed within the budget",
-                pod=orphan.name,
-                reap_budget_seconds=settings.reap_budget_seconds,
-                failure_evidence=lambda: self._gc_evidence(orphan.name),
-            )
-            self._fixture.wait(settings.poll_seconds)
-        self._release_removal(orphan.token)
 
     def _judge_reap(
         self, orphan: PlantedOrphan, last_present: float, first_gone: float, settings: GcSettings

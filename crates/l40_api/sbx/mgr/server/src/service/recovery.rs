@@ -1,6 +1,6 @@
 //! Startup and periodic repair of interrupted lifecycle operations.
 
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::cache_cleanup::{ReconcileSource, cleanup_orphaned_dirs, ensure_sandbox_cache_root_in};
 use super::cleanup_support::{CleanupCompletion, CleanupLockTryResult, CleanupRecoveryTarget};
@@ -10,6 +10,7 @@ use super::suspend_snapshot_publication::recovered_sandbox_row_fields;
 use super::suspend_snapshot_publication::{
     self, SuspendSnapshotPublicationDecision, canonical_suspend_snapshot_dir,
 };
+use super::write_gate::DrainCompatible;
 use super::*;
 use crate::db::{edges, require_startup_state_write};
 use crate::metrics::sandbox::worker::{
@@ -17,12 +18,12 @@ use crate::metrics::sandbox::worker::{
 };
 use futures_util::{StreamExt, stream};
 use orphan_dispatch::AdmittedRecoveryKind;
-use pplx_space_common_core::types::{
-    SandboxId, SandboxIdParseError, SandboxQuarantineNextAction, SandboxQuarantineSource,
-};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
+};
+use pplx_space_sandbox_model::{
+    SandboxId, SandboxIdParseError, SandboxQuarantineNextAction, SandboxQuarantineSource,
 };
 
 const SUSPEND_RECOVERY_KIND: &str = "suspend";
@@ -731,12 +732,6 @@ impl SandboxManagerService {
         schedule: &mut crate::retained_source::InspectionSchedule,
         hold: impl Send + 'static,
     ) -> crate::retained_source::RetainedSourceVerdicts {
-        for row in rows.iter().filter(|row| unowned_publication(row)) {
-            if shutdown.is_cancelled() {
-                break;
-            }
-            self.spawn_encrypted_capture_seal(cache_dir, row);
-        }
         let verdicts = self
             .inspect_retained_sources_in(
                 rows.iter()
@@ -746,22 +741,41 @@ impl SandboxManagerService {
                 schedule,
             )
             .await;
-        let (service, cache_dir, shutdown) =
+        let (service, recovery_cache_dir, recovery_shutdown) =
             (self.clone(), cache_dir.to_path_buf(), shutdown.clone());
+        let recovery_rows = rows.clone();
         let recovered = tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            if let Err(error) = service
-                .recover_deferred_suspend_publications_in(&cache_dir, rows, &shutdown, &verdicts)
-            {
+            if let Err(error) = service.recover_deferred_suspend_publications_in(
+                &recovery_cache_dir,
+                recovery_rows,
+                &recovery_shutdown,
+                &verdicts,
+            ) {
                 tracing::warn!(%error, "periodic suspend publication recovery failed; will retry");
             }
             verdicts
         })
         .await;
-        recovered.unwrap_or_else(|error| {
-            tracing::warn!(%error, "periodic suspend publication recovery task failed");
-            Default::default()
-        })
+        let verdicts = match recovered {
+            Ok(verdicts) => verdicts,
+            Err(error) => {
+                // Seal retries do not depend on classification, so a failed
+                // classification task still dispatches them.
+                tracing::warn!(%error, "periodic suspend publication recovery task failed");
+                Default::default()
+            }
+        };
+        // Classify completed captures before seal retries take their fences.
+        // Otherwise a no-op seal can exclude publication on every pass, even
+        // after the previous pass sealed the capture successfully.
+        for row in rows.iter().filter(|row| unowned_publication(row)) {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            self.spawn_encrypted_capture_seal(cache_dir, row);
+        }
+        verdicts
     }
 
     /// Retry, in its own task, the seal of an encrypted capture that a suspend
@@ -778,9 +792,10 @@ impl SandboxManagerService {
         if !row.volume_encryption {
             return;
         }
-        let (Ok(wake), Ok(artifact)) = (
+        let (Ok(wake), Some(artifact)) = (
             self.auto_lifecycle.wake_lock(&row.id).try_lock_owned(),
-            self.auto_lifecycle.artifact_lock(&row.id).try_lock_owned(),
+            self.write_gate
+                .try_lock(&row.id, DrainCompatible::SuspendRecovery),
         ) else {
             return;
         };
@@ -844,8 +859,10 @@ impl SandboxManagerService {
             }
             let wake = self.auto_lifecycle.wake_lock(&row.id);
             let Ok(_wake) = wake.try_lock() else { continue };
-            let artifact = self.auto_lifecycle.artifact_lock(&row.id);
-            let Ok(_artifact) = artifact.try_lock() else {
+            let Some(_artifact) = self
+                .write_gate
+                .try_lock(&row.id, DrainCompatible::SuspendRecovery)
+            else {
                 continue;
             };
             let CleanupLockTryResult::Acquired(_cleanup) = self.try_cleanup_fence(&row.id) else {
@@ -949,7 +966,7 @@ impl SandboxManagerService {
         sandbox_dir: std::path::PathBuf,
         decision: SuspendSnapshotPublicationDecision,
         origin: SuspendSnapshotPublicationRecoveryOrigin,
-        teardown_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        teardown_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         verdicts: &crate::retained_source::RetainedSourceVerdicts,
     ) -> Result<crate::db::StartupRecoveryRecord, StartupRecoveryError> {
         let refused = matches!(decision, SuspendSnapshotPublicationDecision::CaptureRefused);
@@ -1182,7 +1199,7 @@ impl SandboxManagerService {
     fn stage_recovered_teardown_artifact(
         &self,
         row: crate::db::SandboxRow,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         local_artifact_id: LocalArtifactId,
         snapshot_dir: std::path::PathBuf,
     ) -> Result<crate::db::StartupRecoveryRecord, StartupRecoveryError> {

@@ -1,8 +1,9 @@
 //! Abandoned suspend directories are the cleanup record, including after the
 //! lifecycle row has returned to a stable state. The inventory loop owns retry.
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::*;
+use crate::snapshot_upload::sidecar_artifact_id;
 use std::collections::VecDeque;
 use std::fs::ReadDir;
 use std::path::{Path, PathBuf};
@@ -80,13 +81,13 @@ impl SandboxManagerService {
             // whose deletion is pending. No unlink occurs until node-manager
             // confirms exclusion from surviving captures and transfers.
             let wake = self.auto_lifecycle.wake_lock(&id);
-            let artifact = self.auto_lifecycle.artifact_lock(&id);
             let guards = match (
                 wake.try_lock(),
-                artifact.try_lock(),
+                self.write_gate
+                    .try_lock(&id, DrainCompatible::StagingCleanup),
                 self.try_cleanup_fence(&id),
             ) {
-                (Ok(wake), Ok(artifact), CleanupLockTryResult::Acquired(cleanup)) => {
+                (Ok(wake), Some(artifact), CleanupLockTryResult::Acquired(cleanup)) => {
                     Some((wake, artifact, cleanup))
                 }
                 _ => None,
@@ -236,20 +237,6 @@ impl SandboxManagerService {
         }
         Ok(paths)
     }
-}
-
-/// The artifact a snapshot directory's sidecar names, read without validating
-/// the artifact. `None` is an absent, unreadable or unparsable sidecar:
-/// unknown identity, never evidence about ownership.
-fn sidecar_artifact_id(snapshot_dir: &Path) -> Option<LocalArtifactId> {
-    #[derive(serde::Deserialize)]
-    struct Identity {
-        local_artifact_id: Option<LocalArtifactId>,
-    }
-    let path = snapshot_dir.join(crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME);
-    serde_json::from_slice::<Identity>(&std::fs::read(path).ok()?)
-        .ok()?
-        .local_artifact_id
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -8,10 +8,10 @@
 //! - `domain_dependencies`: no Domain crate has a normal or build dependency,
 //!   optional or not, on a fenced package: one `[rules.layers.domain_fences]`
 //!   lists, such as an async runtime or an HTTP client, or a Foundation
-//!   crate, legacy or not, with a required (normal or build, not optional)
-//!   dependency on a fenced package, which fences it under that package's
-//!   family. A fenced package that is a driver or a storage helper is left
-//!   to `storage_access`.
+//!   crate with a required (normal or build, not optional) dependency on a
+//!   fenced package, which fences it under that package's family. A fenced
+//!   package that is a driver or a storage helper is left to
+//!   `storage_access`.
 //! - `model_protocol`: no model has a normal or build dependency on a
 //!   protocol.
 
@@ -58,11 +58,10 @@ impl Fence {
 }
 
 /// The fenced packages, to why: those `[rules.layers.domain_fences]` lists,
-/// and, to a fixpoint, each Foundation crate, legacy or not, with a
-/// required dependency on a fenced package, by the earliest such dependency
-/// its manifest declares when the crate is reached. A listed Foundation
-/// crate that its dependencies fence too is derived, so that its entry is
-/// stale.
+/// and, to a fixpoint, each Foundation crate with a required dependency on
+/// a fenced package, by the earliest such dependency its manifest declares
+/// when the crate is reached. A listed Foundation crate that its
+/// dependencies fence too is derived, so that its entry is stale.
 fn fences(config: &LayersConfig, graph: &Graph<'_>) -> BTreeMap<String, Fence> {
     let mut fences: BTreeMap<String, Fence> = config
         .domain_fences
@@ -294,6 +293,12 @@ impl Domain {
         let Some(member) = graph.member(from) else {
             return format!("no workspace member is named {from}");
         };
+        if member.is_test_fixtures() {
+            return format!(
+                "the Domain checks leave {from} out: {}",
+                member.layer_text("which is test support", "")
+            );
+        }
         if member.layer != Some(Layer::Domain) {
             return format!("{from} is not in l20_domain");
         }
@@ -343,17 +348,20 @@ pub(super) fn stale_entries(
     let policy = &ctx.layers_policy;
     let mut findings = Vec::new();
     for package in config.protocols.iter() {
-        let reason = match graph.member(package).map(|member| member.layer) {
+        let reason = match graph.member(package) {
             None => "no workspace member has this name".to_owned(),
             // Its placement finding covers a crate without a layer.
-            Some(None) => continue,
-            Some(Some(Layer::Domain)) => match protocol_suffix(package) {
-                Some(suffix) => format!("its name ends in {suffix}, which makes it a protocol"),
+            Some(member) if member.layer.is_none() => continue,
+            Some(member) if member.layer == Some(Layer::Domain) => match protocol_suffix(package) {
+                Some(suffix) => {
+                    format!("its name ends in {suffix}, which makes it a protocol")
+                }
                 None => continue,
             },
-            Some(Some(layer)) => {
-                format!("a protocol is an l20_domain crate, and its layer is {layer}")
-            }
+            Some(member) => format!(
+                "a protocol is an l20_domain crate, and {}",
+                member.layer_text("which is test support", "")
+            ),
         };
         findings.push(config_finding(
             "stale_entries",

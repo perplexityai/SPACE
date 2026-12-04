@@ -1,7 +1,20 @@
 //! Seeds and whole-database readers shared by the store's tests and
 //! sbx-mgr's other test suites, exposed through the `test-support` feature.
+//!
+//! The raw writes sbx-mgr's tests keep live in one module per reason the
+//! test writes the state itself: [`aged`] (time passing), [`crashed`] (a
+//! crash or race between production writes), [`other_release`] (another
+//! release's rows), [`matrix`] (one value varied across a sweep's cases) and
+//! [`corrupt`] (values no release writes, which a reader refuses, fails to
+//! decode, falls back on or reports). The path at a call site names the
+//! reason.
 use super::*;
 
+pub mod aged;
+pub mod corrupt;
+pub mod crashed;
+pub mod matrix;
+pub mod other_release;
 pub mod state_write_fixtures;
 
 /// [`complete_cleanup_episode_for_job`] outside a cleanup job.
@@ -61,6 +74,7 @@ pub fn fence_runtime_upgrade(
                 .execution_metadata
                 .as_ref()
                 .expect("the fixture's sandbox has a saved consumer"),
+            attempt_id: Some(&crate::db::new_runtime_upgrade_attempt_id()),
         },
     )
     .unwrap()
@@ -181,6 +195,117 @@ pub fn quarantine_claim_state(
             ))
         },
     )
+    .unwrap()
+}
+
+/// One quarantine episode's retry bookkeeping as stored, `None` without an
+/// episode: the attempts recovery has claimed and the no-progress reason the
+/// last pass recorded. Production reads `last_error` only inside its own
+/// recovery statements (the scan, the claim, the no-progress record and the
+/// startup re-arm); no read verb returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineRetry {
+    pub attempt_count: i64,
+    pub last_error: Option<String>,
+}
+
+pub fn quarantine_retry(conn: &Connection, sandbox_id: SandboxId) -> Option<QuarantineRetry> {
+    conn.query_row(
+        "SELECT attempt_count, last_error FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string()],
+        |row| {
+            Ok(QuarantineRetry {
+                attempt_count: row.get(0)?,
+                last_error: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .unwrap()
+}
+
+/// What one quarantine episode records about itself, as stored, `None`
+/// without an episode. Production writes these columns and prunes the
+/// history. No read verb returns `source`, `reason_message`, `next_action`
+/// or the history rows, and the reads that return `reason_code` trim or
+/// parse it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineAudit {
+    pub source: String,
+    pub reason_code: String,
+    pub reason_message: Option<String>,
+    pub next_action: String,
+    /// The episode's history rows, oldest first.
+    pub history: Vec<QuarantineAuditHistoryRow>,
+}
+
+/// One `sandbox_quarantine_history` row of the current episode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineAuditHistoryRow {
+    pub action: String,
+    pub reason_code: Option<String>,
+}
+
+pub fn quarantine_audit(conn: &Connection, sandbox_id: SandboxId) -> Option<QuarantineAudit> {
+    let (quarantine_id, source, reason_code, reason_message, next_action): (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT quarantine_id, source, reason_code, reason_message, next_action
+               FROM sandbox_quarantine_state
+              WHERE sandbox_id = ?1",
+            params![sandbox_id.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .unwrap()?;
+    let history = conn
+        .prepare(
+            "SELECT action, reason_code
+               FROM sandbox_quarantine_history
+              WHERE quarantine_id = ?1
+              ORDER BY occurred_at, id",
+        )
+        .unwrap()
+        .query_map(params![quarantine_id], |row| {
+            Ok(QuarantineAuditHistoryRow {
+                action: row.get(0)?,
+                reason_code: row.get(1)?,
+            })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    Some(QuarantineAudit {
+        source,
+        reason_code,
+        reason_message,
+        next_action,
+        history,
+    })
+}
+
+/// Whether the row's node execution authority is retired, `None` without a
+/// row. Production decides on it only inside its own statements' predicates.
+pub fn node_execution_retired(conn: &Connection, sandbox_id: SandboxId) -> Option<bool> {
+    conn.query_row(
+        "SELECT node_execution_retired FROM sandboxes WHERE id = ?1",
+        params![sandbox_id.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
     .unwrap()
 }
 
@@ -316,11 +441,7 @@ pub fn record_quarantine_recovery_attempt(
     sandbox_id: SandboxId,
     reason: QuarantineRecoveryNoProgressReason,
 ) -> QuarantineRecoveryNoProgressOutcome {
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    aged::quarantine_retry_due(conn, sandbox_id);
     let [candidate] = scan_quarantine_recovery_candidates(conn)
         .unwrap()
         .candidates

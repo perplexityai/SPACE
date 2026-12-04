@@ -20,7 +20,7 @@ from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request
 
 from space_smoke.native import NativeConfig, _safe_origin, _URL_OPEN
-from space_smoke.runtime import ScenarioContext
+from space_smoke.runtime import ScenarioContext, cancellation_point, pause
 
 _TERMINAL = frozenset({"canceled", "expired", "failed", "succeeded"})
 _MAX_JSON_BYTES = 1024 * 1024
@@ -189,6 +189,10 @@ class NativeHardeningFixture:
         create = method == "POST" and path == "/v1/sandboxes"
         if create and token is not None and token != self.config.token:
             raise ValueError("Create probes must use the fixture owner credential")
+        if method not in {"GET", "HEAD"}:
+            # A `run_concurrently` call that was interrupted creates and
+            # changes nothing more.
+            cancellation_point()
         if create:
             idempotency_key = idempotency_key or self.key("create")
             with self._lock:
@@ -342,7 +346,7 @@ class NativeHardeningFixture:
                 return response.body
             if response.status not in {200, 404, 429, 502, 503, 504}:
                 raise AssertionError(f"Native polling returned HTTP {response.status}")
-            time.sleep(min(
+            pause(min(
                 max(self.config.poll_interval_seconds, 0.05),
                 max(0, deadline - time.monotonic()),
             ))
@@ -388,6 +392,8 @@ class NativeHardeningFixture:
         `on_event`, when given, sees each event as it arrives, on the reading
         thread, so a caller reading on another thread can act mid-stream.
         """
+        # An interrupted `run_concurrently` call opens no further attachment.
+        cancellation_point()
         if timeout <= 0 or (max_events is not None and max_events <= 0):
             raise ValueError("Native stream bounds must be positive")
         if initial_read_delay_seconds < 0 or event_read_delay_seconds < 0:
@@ -481,7 +487,7 @@ class NativeHardeningFixture:
         if delay >= deadline - time.monotonic():
             raise TimeoutError("Native slow-reader delay exceeded stream budget")
         if delay:
-            time.sleep(delay)
+            pause(delay)
 
     def cleanup(self) -> None:
         """Await accepted mutations before deletion; early 404 is not completion."""
@@ -551,7 +557,7 @@ class NativeHardeningFixture:
                                 break
                     elif response.status not in {409, 429, 500, 502, 503, 504}:
                         raise RuntimeError(f"Native cleanup DELETE returned {response.status}")
-                    time.sleep(min(1, remaining()))
+                    pause(min(1, remaining()))
             except Exception as error:
                 failures.append(f"{sandbox_id}: {type(error).__name__}")
         self.context.record("native_cleanup", {

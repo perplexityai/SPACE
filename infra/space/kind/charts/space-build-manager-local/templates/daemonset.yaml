@@ -110,7 +110,8 @@ spec:
             - --listen={{ .Values.listen }}
           # Privileged root: build-manager loop-mounts the seed and target
           # images and bind-mounts containerd snapshots to assemble OCI
-          # rootfs (crates/l40_api/build/mgr/engine/src/oci/{assembly,containerd}.rs),
+          # rootfs (crates/l40_api/build/mgr/engine/src/oci/assembly.rs and
+          # crates/l40_api/oci/image/mount/src/lib.rs),
           # drives the node's containerd, and enters build VMs' network
           # namespaces to SSH in (crates/l40_api/build/mgr/engine/src/ssh.rs).
           securityContext:
@@ -206,7 +207,8 @@ spec:
             # HostToContainer: build-manager's OCI-rootfs, assembly and
             # snapshot-view mounts under /space/cache/firecracker/builds must
             # stay in this pod's mount namespace, never in the node's mount
-            # table (crates/l40_api/build/mgr/engine/src/oci/{assembly,containerd}.rs),
+            # table (crates/l40_api/build/mgr/engine/src/oci/assembly.rs and
+            # crates/l40_api/oci/image/mount/src/lib.rs),
             # and a slave mount never propagates outward. It must not be None:
             # that gives the pod a private copy of every mount under
             # /space/cache when it starts, encrypted snapshot volumes
@@ -215,14 +217,15 @@ spec:
             {{- include "space-node-service.mount.cache" (dict) | nindent 12 }}
             # HostToContainer: each build VM's network-namespace handle is a
             # bind mount node-manager makes on the node after build-manager
-            # started (crates/l40_api/node/mgr/server/src/net/linux.rs); without
+            # started (crates/l10_foundation/netns/src/linux.rs); without
             # propagation the pod would see only the empty placeholder file and
             # `nsenter --net` into the VM would fail (build/mgr/src/ssh.rs).
             - name: netns
               mountPath: /var/run/netns
               mountPropagation: HostToContainer
             # The node's containerd: image pulls and snapshot views for OCI
-            # builds, and the scratch-build container (crates/l40_api/build/mgr/engine/src/oci/containerd.rs).
+            # builds (crates/l40_api/oci/image/mount/src/lib.rs), and the
+            # scratch-build container (crates/l40_api/build/mgr/engine/scripts/build-seed.sh).
             - name: containerd-run
               mountPath: /run/containerd
             - name: containerd-lib

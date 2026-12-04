@@ -29,17 +29,20 @@ async fn apply_guest_outcome(
             Some(crate::state::SandboxState::Started),
             0,
             ComposedProbeResult {
+                template: "seed".to_string(),
                 observations,
                 guest_status: None,
+                memory_used_bytes: None,
             },
         ))),
     )
     .await
+    .and_then(|accepted| accepted.transition)
 }
 
 #[tokio::test]
 async fn only_degrading_transitions_gather_evidence_and_console_tails_are_rate_limited() {
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
     let state = Arc::new(Mutex::new(HashMap::from([(
         sandbox_id.clone(),
         test_health(),
@@ -113,7 +116,7 @@ async fn only_degrading_transitions_gather_evidence_and_console_tails_are_rate_l
 async fn guest_health_episode_emits_unresponsive_then_recovered_events() {
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
     let state = Arc::new(Mutex::new(HashMap::from([(
         sandbox_id.clone(),
         test_health(),
@@ -203,7 +206,7 @@ async fn guest_health_episode_emits_unresponsive_then_recovered_events() {
 /// the episode, or the next stall goes unreported.
 #[tokio::test]
 async fn guest_health_episode_closes_when_a_probe_finds_the_guest_healthy_after_a_sweep() {
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
     let state = Arc::new(Mutex::new(HashMap::from([(
         sandbox_id.clone(),
         test_health(),
@@ -572,7 +575,13 @@ fn write_cgroup(dir: &Path, scale: u64) {
         ("memory.current", format!("{}\n", 300 * MIB * scale)),
         (
             "memory.stat",
-            format!("anon {}\nfile 4096\n", 256 * MIB * scale),
+            format!(
+                "anon {}\nfile {}\nfile_mapped 0\nfile_dirty {}\nfile_writeback {}\n",
+                256 * MIB * scale,
+                100 * MIB * scale,
+                40 * MIB * scale,
+                5 * MIB * scale
+            ),
         ),
         ("memory.max", format!("{}\n", 1024 * MIB * scale)),
         (
@@ -589,6 +598,24 @@ fn write_cgroup(dir: &Path, scale: u64) {
                 3 * scale
             ),
         ),
+        (
+            "io.stat",
+            format!(
+                "259:0 rbytes={} wbytes={} rios=1 wios=1 dbytes=0 dios=0\n\
+                 253:1 rbytes={} wbytes={} rios=1 wios=1 dbytes=0 dios=0\n",
+                10 * MIB * scale,
+                20 * MIB * scale,
+                MIB * scale,
+                2 * MIB * scale
+            ),
+        ),
+        (
+            "io.pressure",
+            format!(
+                "some avg10={scale}.125 avg60=0.00 avg300=0.00 total=1\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            ),
+        ),
     ] {
         std::fs::write(dir.join(file), content).unwrap();
     }
@@ -599,7 +626,7 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
     // The node's sandbox cgroup parent as sandbox-manager's chart mounts it:
     // the parent's own files, a sidecar cgroup and the VM's jailer cgroup.
     let parent = tempfile::tempdir().unwrap();
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
     write_cgroup(parent.path(), 4);
     write_cgroup(&parent.path().join(format!("sbx-{sandbox_id}")), 3);
     let vm_cgroup = parent.path().join(&sandbox_id);
@@ -635,6 +662,14 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
                 resources.memory_max_events,
                 resources.memory_oom_kills,
             ),
+            (
+                resources.memory_file_mib,
+                resources.memory_file_dirty_mib,
+                resources.memory_file_writeback_mib,
+                resources.io_read_mib,
+                resources.io_write_mib,
+                resources.io_pressure_some_avg10,
+            ),
             resources.errors.count,
             resources.errors.first,
         )
@@ -658,15 +693,40 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
                 Some(6),
                 Some(2)
             ),
+            (
+                Some(200),
+                Some(80),
+                Some(10),
+                Some(22),
+                Some(44),
+                Some(2.125)
+            ),
             0,
             None,
+        )
+    );
+
+    // Without the io controller there is no `io.stat`, and without PSI no
+    // `io.pressure`: their fields stay unset and no read counts as failed.
+    std::fs::remove_file(vm_cgroup.join("io.stat")).unwrap();
+    std::fs::remove_file(vm_cgroup.join("io.pressure")).unwrap();
+    let (cpu, memory, page_cache_and_io, failed, first) =
+        sample(TransitionEvidence::gather(&request, None, &paths, limits, &reads).await);
+    assert_eq!(
+        (cpu, memory, page_cache_and_io, failed, first),
+        (
+            full.0.clone(),
+            full.1,
+            (Some(200), Some(80), Some(10), None, None, None),
+            0,
+            None
         )
     );
 
     // A file that cannot be read leaves only its own fields unset, and is
     // reported with its path.
     std::fs::remove_file(vm_cgroup.join("memory.pressure")).unwrap();
-    let (cpu, memory, failed, first) =
+    let (cpu, memory, _, failed, first) =
         sample(TransitionEvidence::gather(&request, None, &paths, limits, &reads).await);
     assert_eq!(
         (cpu, memory, failed),
@@ -685,7 +745,7 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
     // With no VM cgroup under the parent, every read fails and the report
     // keeps the first failure once.
     std::fs::remove_dir_all(&vm_cgroup).unwrap();
-    let (cpu, memory, failed, first) =
+    let (cpu, memory, page_cache_and_io, failed, first) =
         sample(TransitionEvidence::gather(&request, None, &paths, limits, &reads).await);
     assert_eq!(
         (cpu, memory, failed),
@@ -695,6 +755,7 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
             9
         )
     );
+    assert_eq!(page_cache_and_io, (None, None, None, None, None, None));
     assert!(
         first
             .expect("the failed reads are reported")
@@ -706,7 +767,7 @@ async fn resource_sample_reads_the_vm_cgroup_under_the_mounted_parent() {
 async fn cgroup_parent_is_the_mount_when_present_and_the_host_path_otherwise() {
     use pplx_space_node_runtime_core::cgroup_paths::{jailer_cgroup_path, jailer_cgroup_path_in};
 
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
     let mounted = tempfile::tempdir().unwrap();
     assert_eq!(choose_cgroup_parent(mounted.path()).await, mounted.path());
 

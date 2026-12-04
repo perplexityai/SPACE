@@ -12,10 +12,9 @@
 //! It isn't part of the snapshot metadata. That sidecar is uploaded with the
 //! snapshot and copied into the metadata of artifacts derived from it, so a
 //! restore or a fork elsewhere would inherit an execution that isn't its own.
-//! This file is in no upload's artifact list; a sandbox transfer, which moves
-//! the whole directory, carries it with the capture it describes. Nor is it in
-//! the node's database, so a sandbox manager rolled back to a release without
-//! it opens that database unchanged and ignores the file.
+//! This file is in no upload's artifact list. Nor is it in the node's
+//! database, so a sandbox manager rolled back to a release without it opens
+//! that database unchanged and ignores the file.
 //!
 //! Only a record the capturing teardown wrote as it published the capture
 //! orders captures ([`read_capture_order`]). Startup recovery also writes
@@ -27,7 +26,8 @@
 
 use std::path::Path;
 
-use pplx_space_common_core::types::{ExecutionGeneration, LocalArtifactId};
+use pplx_space_sandbox_model::ExecutionGeneration;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 /// The record's file name in the capture's directory.
 pub(crate) const CAPTURE_RECORD_FILENAME: &str = "capture.json";

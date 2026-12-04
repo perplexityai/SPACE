@@ -11,15 +11,17 @@ use super::cleanup_support::{
 use super::create::StartFromCheckpointLaunch;
 use super::create_support::*;
 use super::spaced_bridge::*;
+use super::start_support::ActivationAdmissionKind;
 use super::tail_support::*;
+use super::write_gate::{DrainCompatible, LockedWriter, Producer, Reader};
 use super::*;
 use futures_util::StreamExt;
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_events::{
     SandboxEventBoolField, SandboxEventDetails, SandboxEventSource, SandboxEventType,
     emit_sandbox_event,
 };
 use pplx_space_network_roles::GuestPort;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use rollback_state::restage_rolled_back_full_snapshot;
 use std::str::FromStr;
@@ -91,9 +93,9 @@ pub(crate) fn fail_snapshot_metadata(path: std::path::PathBuf) {
     SNAPSHOT_METADATA_FAULTS.lock().unwrap().push(path);
 }
 
-/// A snapshot directory users can't list, delete, roll back to, export or
-/// back up: sbx-mgr's own disk artifacts, and GC staging (logically deleted
-/// bytes that only the orphan sweep removes).
+/// A snapshot directory users can't list, delete, roll back to or back up:
+/// sbx-mgr's own disk artifacts, and GC staging (logically deleted bytes that
+/// only the orphan sweep removes).
 pub(super) fn is_internal_snapshot_name(snapshot_name: &str) -> bool {
     snapshot_name.starts_with(CURRENT_INSTANCE_DISK_ARTIFACT_PREFIX)
         || snapshot_name.starts_with(OPERATION_DISK_ARTIFACT_PREFIX)
@@ -256,15 +258,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedConnectProcessRequest>,
     ) -> Result<Response<BoxedStatusStream<SpacedProcessEvent>>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ConnectProcess.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ConnectProcess)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ConnectProcess,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -272,16 +272,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedConnectProcess",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
@@ -317,15 +308,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedListProcessesRequest>,
     ) -> Result<Response<SpacedListProcessesResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ListProcesses.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ListProcesses)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ListProcesses,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let Some(operation) = req.operation.as_ref() else {
             return Err(Status::invalid_argument(
                 "spaced operation payload is required",
@@ -333,16 +322,7 @@ impl SandboxManagerService {
         };
         let include_exited = operation.include_exited;
         let process_id = operation.process_id.clone();
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedListProcesses",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let processes = client
@@ -358,15 +338,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedSendSignalRequest>,
     ) -> Result<Response<SpacedSendSignalResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::SendSignal.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::SendSignal)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::SendSignal,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -378,15 +356,7 @@ impl SandboxManagerService {
         if signal <= 0 {
             return Err(Status::invalid_argument("signal must be greater than 0"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -399,15 +369,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedSendInputRequest>,
     ) -> Result<Response<SpacedSendInputResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::SendInput.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::SendInput)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::SendInput,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -415,15 +383,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -436,15 +396,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedCloseStdinRequest>,
     ) -> Result<Response<SpacedCloseStdinResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::CloseStdin.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::CloseStdin)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::CloseStdin,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -452,15 +410,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.close_stdin(operation.process_id.clone()).await?;
@@ -471,15 +421,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedResizePtyRequest>,
     ) -> Result<Response<SpacedResizePtyResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::ResizePty.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::ResizePty)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::ResizePty,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -490,15 +438,7 @@ impl SandboxManagerService {
         let size = operation
             .size
             .ok_or_else(|| Status::invalid_argument("pty size is required"))?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -511,15 +451,13 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedKillProcessRequest>,
     ) -> Result<Response<SpacedKillProcessResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::KillProcess.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::KillProcess)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::KillProcess,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = req
             .operation
             .as_ref()
@@ -527,15 +465,7 @@ impl SandboxManagerService {
         if operation.process_id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.kill_process(operation.process_id.clone()).await?;
@@ -607,11 +537,7 @@ impl SandboxManagerService {
                 );
             }
         }
-        Ok(Response::new(SpacedOpenLoopbackBridgeResponse {
-            status: response.status,
-            detail: response.detail,
-            service_generation: response.service_generation,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_close_loopback_bridge(
@@ -910,7 +836,7 @@ impl SandboxManagerService {
     ) -> Result<Response<ListSnapshotsResponse>, Status> {
         self.authorize_peer(&request, "ListSnapshots", ALLOW_SANDBOX_OBSERVER)?;
         let req = request.get_ref();
-        use pplx_space_common_core::inventory::{InventoryBudget, MAX_ENCODED_BYTES, MAX_ITEMS};
+        use pplx_space_rpc_contracts::inventory::{InventoryBudget, MAX_ENCODED_BYTES, MAX_ITEMS};
         use prost::Message as _;
         let mut request_budget = InventoryBudget::new(MAX_ITEMS, MAX_ENCODED_BYTES);
         for id in &req.sandbox_ids {
@@ -928,8 +854,10 @@ impl SandboxManagerService {
 
         for sandbox_id in sandbox_ids {
             let sandbox = self.lookup_snapshot_inventory_sandbox(sandbox_id).await?;
-            let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-            let _guard = artifact_lock.lock().await;
+            let _guard = self
+                .write_gate
+                .lock_for_read(&sandbox.id, Reader::Listing)
+                .await;
             let sandbox = self.lookup_snapshot_inventory_sandbox(sandbox.id).await?;
             let batch = list_snapshots_for_sandbox(
                 &mut node_client,
@@ -1036,7 +964,7 @@ fn project_snapshot_inventory(
     btrfs: Vec<pplx_space_node_mgr_client::proto::BtrfsSnapshotInfo>,
     publications: Vec<crate::local_artifacts::NamedArtifactPublication>,
 ) -> Result<Vec<SnapshotDetail>, Status> {
-    use pplx_space_common_core::inventory::{
+    use pplx_space_rpc_contracts::inventory::{
         InventoryBudget, InventoryLimitExceeded, MAX_ENCODED_BYTES, MAX_ITEMS, MAX_RAW_BYTES,
     };
     use prost::Message as _;
@@ -1055,7 +983,7 @@ fn project_snapshot_inventory(
         if is_internal_snapshot_name(&snapshot.name) {
             continue;
         }
-        pplx_space_common_core::types::SnapshotName::parse(&snapshot.name).map_err(|error| {
+        pplx_space_snapshot_model::SnapshotName::parse(&snapshot.name).map_err(|error| {
             Status::data_loss(format!("invalid snapshot inventory name: {error}"))
         })?;
         snapshots.insert(
@@ -1150,9 +1078,9 @@ fn project_snapshot_inventory(
             snapshot.state = "incomplete".into();
         } else if full || transfer_binding.is_some() {
             let kind = if full {
-                pplx_space_common_core::types::ArtifactKind::Full
+                pplx_space_snapshot_model::ArtifactKind::Full
             } else {
-                pplx_space_common_core::types::ArtifactKind::Disk
+                pplx_space_snapshot_model::ArtifactKind::Disk
             };
             let publication = publications.get(&snapshot.id).filter(|publication| {
                 publication.artifact_kind == kind
@@ -1240,7 +1168,7 @@ impl SandboxManagerService {
         snapshot_name: &str,
     ) -> Result<Option<crate::local_artifacts::RestoreLease>, Status> {
         let name = snapshot_name
-            .parse::<pplx_space_common_core::types::SnapshotName>()
+            .parse::<pplx_space_snapshot_model::SnapshotName>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let Some(publication) = self
             .local_artifacts
@@ -1302,9 +1230,41 @@ impl SandboxManagerService {
         }
 
         let sandbox = self.lookup_sandbox(sandbox_id)?;
-        let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-        let artifact_guard = artifact_lock.lock().await;
+        // A full snapshot restarts by restoring it, a disk snapshot by a cold
+        // boot.
+        let is_full = snapshot_name.starts_with("f-");
+        let restart_activation = if is_full {
+            ActivationAdmissionKind::Restore
+        } else {
+            ActivationAdmissionKind::Cold
+        };
+        // A rollback that doesn't restart rewrites the sandbox's disk, which a
+        // drain may already have reported durable, and leaves it stopped. It
+        // is a producer like any other: a node known sealed refuses it for a
+        // sandbox without a VM before it stops or rewrites anything, and it
+        // holds its token until it returns, so a drain that seals the node
+        // meanwhile reports the sandbox pending until it ends. A running or
+        // paused sandbox's rollback is admitted; the stopped sandbox it leaves
+        // keeps a v2 drain pending, since the drain doesn't move one. A
+        // restarting rollback is an activation, refused below by the seal's
+        // check of its restart.
+        let artifact_guard = if auto_restart {
+            self.write_gate
+                .lock_for_activation(&sandbox.id, restart_activation)
+                .await
+        } else {
+            self.write_gate
+                .lock_for_write(&sandbox.id, LockedWriter::Producer(Producer::Rollback))
+                .await?
+        };
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
+        #[cfg(test)]
+        if !auto_restart {
+            crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
+                &self.auto_lifecycle.rollback_admission_barrier,
+            )
+            .await;
+        }
         self.require_snapshot_mutation_ownership(&sandbox.id)?;
         // A full rollback restages the canonical checkpoint, which a verified
         // upgrade still owes the retirement of the old runtime's checkpoint at.
@@ -1327,7 +1287,7 @@ impl SandboxManagerService {
         // don't restore from it: a running sandbox is stopped first, and a
         // stopped row's pin is dropped before the disk is rewritten.
         let pins_suspend_artifact = sandbox.current_local_artifact_origin
-            == Some(pplx_space_common_core::types::ArtifactOrigin::Suspend);
+            == Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
         if sandbox.state.is_unowned(SandboxState::Suspended)
             || sandbox.cleanup_completion == Some(CleanupCompletion::MarkSuspended)
             || (pins_suspend_artifact
@@ -1362,7 +1322,7 @@ impl SandboxManagerService {
         let published_route_identity = sandbox.space_api_route_identity.clone();
         let preserves_kubernetes_identity = req.route_identity.is_none()
             && published_route_identity.effective_substrate_kind()
-                == Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes);
+                == Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
         let requested_route_identity = if preserves_kubernetes_identity {
             published_route_identity
         } else {
@@ -1383,9 +1343,17 @@ impl SandboxManagerService {
             ));
         }
 
+        // A sealed node refuses the restart's activation: refuse the rollback
+        // before it stops or rewrites anything, rather than leave a
+        // rolled-back sandbox stopped. A seal that lands after this check
+        // still refuses the restart ([`Self::rollback_restart_failure`]).
+        if auto_restart {
+            self.write_gate
+                .check_activation(restart_activation, &sandbox.id)?;
+        }
+
         // Check every required input before stopping the VM. A published full
         // transfer may intentionally omit rootfs and is not disk-rollbackable.
-        let is_full = snapshot_name.starts_with("f-");
         if is_full {
             self.ensure_snapshot_restore_supported("rollback_full_snapshot")?;
         }
@@ -1645,13 +1613,24 @@ impl SandboxManagerService {
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                     expected_node_execution: None,
                 })
-                .await?;
+                .await
+                .map_err(|status| {
+                    self.rollback_restart_failure(&id, snapshot_name, restart_activation, status)
+                })?;
             } else {
                 // Disk-only snapshot: fresh boot
                 let mut start = disk_snapshot_rollback_start_request(id.clone(), netns_path);
                 start.route_identity = space_api_route_identity_to_wire(&route_identity);
                 self.start_sandbox_with_authority(start, false, restart_authority)
-                    .await?;
+                    .await
+                    .map_err(|status| {
+                        self.rollback_restart_failure(
+                            &id,
+                            snapshot_name,
+                            restart_activation,
+                            status,
+                        )
+                    })?;
             }
         }
 
@@ -1660,6 +1639,38 @@ impl SandboxManagerService {
             rolled_back_to: snapshot_name.clone(),
             route_identity: applied_route_identity,
         }))
+    }
+
+    /// The error of a rollback whose restart failed after the disk was
+    /// rewritten. When the seal refuses the restart's `activation` (a seal
+    /// that landed after [`Self::rollback`] checked it) and the row is
+    /// stopped, the error says the rollback was applied and the sandbox is
+    /// stopped, so the caller starts it rather than rolling back again. It
+    /// carries neither the seal's refusal nor its marker, which callers retry
+    /// on: a retry would roll back again. Any other failure is the restart's
+    /// own.
+    pub(super) fn rollback_restart_failure(
+        &self,
+        sandbox_id: &str,
+        snapshot_name: &str,
+        activation: ActivationAdmissionKind,
+        status: Status,
+    ) -> Status {
+        let sealed = status.code() == tonic::Code::FailedPrecondition
+            && self
+                .write_gate
+                .check_activation(activation, sandbox_id)
+                .is_err();
+        let stopped = self
+            .lookup_sandbox(sandbox_id)
+            .is_ok_and(|row| row.state.is_unowned(SandboxState::Stopped));
+        if !(sealed && stopped) {
+            return status;
+        }
+        Status::failed_precondition(format!(
+            "the rollback of sandbox {sandbox_id} to {snapshot_name} was applied; the sandbox is \
+             stopped because the node was sealed during the rollback: start it"
+        ))
     }
 }
 

@@ -364,22 +364,18 @@ macro_rules! edge_table {
 }
 
 edge_table! {
-    // Create, pool clone and import.
+    // Create and pool clone.
 
     /// `insert_sandbox_with_cleanup_episode_and_route_evidence` (create,
-    /// pool clone) and `transfer::reserve_import` insert a `creating` row with
-    /// an armed cleanup episode.
+    /// pool clone) inserts a `creating` row with an armed cleanup episode.
     CREATE_INSERT: Request, INSERT => Creating;
     /// `create_with_id` through `write_create_completed`.
     CREATE_COMPLETE: Completion, of(&[Creating]) => Created;
     /// `create_with_id` in base-snapshot mode, through
     /// `write_base_snapshot_create_completed` after its own `created` write.
     CREATE_BASE_SNAPSHOT_COMPLETE: Completion, of(&[Created]) => Suspended;
-    /// `complete_pool_clone` and `complete_import`, under their armed
-    /// episodes.
-    CLONE_OR_IMPORT_COMPLETE_SUSPENDED: Completion, of(&[Creating]) => Suspended;
-    /// `complete_import` of a stopped export.
-    IMPORT_COMPLETE_STOPPED: Completion, of(&[Creating]) => Stopped;
+    /// `complete_pool_clone`, under its armed episode.
+    CLONE_COMPLETE_SUSPENDED: Completion, of(&[Creating]) => Suspended;
 
     // Cold start and restore activation.
 

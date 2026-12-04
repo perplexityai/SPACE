@@ -5,13 +5,26 @@ use uuid::Uuid;
 use super::*;
 use crate::models::User;
 use crate::user_role::UserRole;
-use pplx_space_common_core::sql;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use tower::ServiceExt;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::{NodeAddress, NodeDrainMode, NodeManagedBy, NodeRole};
+use pplx_space_node_model::{NodeAddress, NodeDrainMode, NodeManagedBy, NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_node_registration_store::drain_v2::StoredV2Report;
+use pplx_space_node_registration_store::drain_write::{
+    DrainColumnsUpdate, set_drain_last_error, update_drain_columns,
+};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::node_holds;
+
+use super::holds::{NODE_HOLDS_LIMIT, holds_response};
 
 fn test_admin_node_row() -> AdminNodeRow {
     AdminNodeRow {
@@ -40,6 +53,8 @@ fn test_admin_node_row() -> AdminNodeRow {
         drain_mode: None,
         drain_started_at: None,
         drain_last_error: None,
+        drain_engine: None,
+        drain_status: None,
         terminate_decrement_capacity: false,
         node_group_id: None,
         metadata: None,
@@ -56,6 +71,7 @@ fn test_admin_node_row() -> AdminNodeRow {
         updated_at: None,
         deleted_at: None,
         substrate_node_id: None,
+        instance_id: None,
     }
 }
 
@@ -167,8 +183,8 @@ fn escalating_a_gentle_drain_keeps_the_drains_age() {
 }
 
 /// That a NULL or unparseable `nodes.drain_mode` is escalatable is a
-/// composition of two properties pinned elsewhere —
-/// `types::node::tests::{absent,unrecognized}_drain_mode_column_reads_as_gentle`
+/// composition of two properties pinned elsewhere — node-model's
+/// `node::tests::{absent,unrecognized}_drain_mode_column_reads_as_gentle`
 /// for the resolution, and `escalating_a_gentle_drain_keeps_the_drains_age` for
 /// the transition. There was a test here restating that composition; it asserted
 /// nothing independently breakable, and its docstring claimed to pin the
@@ -299,21 +315,6 @@ fn force_upload_local_snapshots_never_changes_drain_phase() {
     }
 }
 
-/// `:force-upload-local-snapshots` may only run while the user-API drain gate is
-/// refusing wakes, because the legacy reupload it triggers reads the live
-/// `/space/cache/<id>/snapshot/` directory and a concurrent wake plus re-suspend
-/// would let it register a torn snapshot.
-///
-/// The handler expresses that as `NodeDrainState::blocks_placement`, the same
-/// predicate the gate itself uses — sharing it is the point, since the hazard is
-/// precisely a reader that believes wakes are blocked when they are not. This
-/// test pins the truth table that makes the sharing correct: a **gentle**
-/// `draining` node is the one non-NULL phase the endpoint must refuse.
-///
-/// Coverage gap, stated rather than papered over: this asserts the predicate, not
-/// the handler wiring — `apply_force_upload_local_snapshots` needs a full
-/// `AppState` (pool + substrate + auth) that this module has no harness for. What
-/// it does catch is the predicate drifting out from under the endpoint.
 /// The refusal text an operator actually reads must not carry the source
 /// indentation of the literal that produced it.
 ///
@@ -325,15 +326,20 @@ fn force_upload_local_snapshots_never_changes_drain_phase() {
 /// on the source is what gives this an oracle.
 #[test]
 fn force_upload_refusal_text_has_no_embedded_indentation() {
-    use pplx_space_common_core::types::{NodeDrainPhase, NodeDrainState};
+    use pplx_space_node_drain::V2DrainPhase;
+    use pplx_space_node_model::{NodeDrain, NodeDrainPhase};
 
     let states = [
         None,
-        NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), Some("gentle")),
+        NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), Some("gentle")),
+        Some(NodeDrain::V2 {
+            phase: V2DrainPhase::Cancelling,
+        }),
+        Some(NodeDrain::Unknown),
     ];
     for state in states {
-        let (error, detail) = super::force_upload_gate_open_message(state);
-        for text in [error, detail] {
+        let refusal = super::force_upload_refusal(state).expect("refused");
+        for text in [refusal.audit, refusal.detail] {
             assert!(
                 !text.contains("  "),
                 "operator-facing text carries embedded indentation: {text:?}"
@@ -342,25 +348,114 @@ fn force_upload_refusal_text_has_no_embedded_indentation() {
     }
 }
 
+/// `:force-upload-local-snapshots` may only run while the user-API drain gate is
+/// refusing wakes, because the legacy reupload it triggers reads the live
+/// `/space/cache/<id>/snapshot/` directory and a concurrent wake plus re-suspend
+/// would let it register a torn snapshot.
+///
+/// The handler expresses that as `force_upload_refusal`, which admits a v1
+/// drain only through `NodeDrain::refuses_activations`, the same predicate the
+/// gate itself uses — sharing it is the point, since the hazard is precisely a
+/// reader that believes wakes are blocked when they are not. A **gentle**
+/// `draining` node is the one non-NULL v1 phase the endpoint must refuse.
+///
+/// Under a v2 drain, in every phase and while its cancel is pending, it is
+/// refused with its own code: the cancel can unseal the node before the row
+/// says so, and the upload reads the live snapshot directory. A v1 drain whose
+/// gate is open, no drain, and a drain this build can't read are refused
+/// without a code, as before v2. The handler's wiring is covered by
+/// `drain_handler_tests::force_upload_is_refused_under_a_v2_drain_and_runs_under_v1`.
+#[test]
+fn force_upload_runs_only_under_a_v1_drain_that_refuses_activations() {
+    use pplx_space_node_drain::V2DrainPhase;
+    use pplx_space_node_model::NodeDrain;
+
+    let v1 = |phase, mode| NodeDrain::from_columns(None, Some(phase), mode);
+    let v2 = |phase| Some(NodeDrain::V2 { phase });
+    for (name, drain) in [
+        ("v1 forced draining", v1(PHASE_DRAINING, Some("forced"))),
+        ("v1 drained", v1(PHASE_DRAINED, Some("gentle"))),
+        ("v1 terminating", v1(PHASE_TERMINATING, None)),
+    ] {
+        assert_eq!(super::force_upload_refusal(drain), None, "{name}");
+    }
+    for (name, drain, code) in [
+        ("no drain", None, None),
+        (
+            "v1 gentle draining",
+            v1(PHASE_DRAINING, Some("gentle")),
+            None,
+        ),
+        ("v1 draining, no mode", v1(PHASE_DRAINING, None), None),
+        ("unknown", Some(NodeDrain::Unknown), None),
+        (
+            "v2 draining",
+            v2(V2DrainPhase::Draining),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 drained",
+            v2(V2DrainPhase::Drained),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 terminating",
+            v2(V2DrainPhase::Terminating),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+        (
+            "v2 cancel pending",
+            v2(V2DrainPhase::Cancelling),
+            Some(super::FORCE_UPLOAD_DRAIN_V2_CODE),
+        ),
+    ] {
+        let refusal = super::force_upload_refusal(drain).unwrap_or_else(|| panic!("{name} runs"));
+        assert_eq!(refusal.code, code, "{name}");
+    }
+}
+
+/// The force-upload gate aborts on an engine or a phase this build doesn't
+/// know, as an unknown phase did before v2, rather than reading the drain:
+/// it can't tell whether such a drain refuses wakes. Known drains read as
+/// they are.
+#[test]
+fn force_upload_aborts_on_an_unknown_drain() {
+    use pplx_space_node_drain::V2DrainPhase;
+    for (engine, phase, expected) in [
+        (Some("v9"), Some("drained"), "unrecognized drain engine"),
+        (None, Some("unrecognized"), "unrecognized drain phase"),
+        (Some("v2"), Some("unrecognized"), "unrecognized drain phase"),
+    ] {
+        let err = super::force_upload_drain_state(engine, phase, None)
+            .expect_err("an unknown drain aborts the upload");
+        assert!(err.contains(expected), "{err}");
+    }
+    assert_eq!(
+        super::force_upload_drain_state(Some("v2"), Some("drained"), None),
+        Ok(Some(NodeDrain::V2 {
+            phase: V2DrainPhase::Drained
+        }))
+    );
+    assert_eq!(super::force_upload_drain_state(None, None, None), Ok(None));
+}
+
 #[test]
 fn force_upload_requires_a_closed_wake_gate() {
-    use pplx_space_common_core::types::{NodeDrainMode, NodeDrainPhase, NodeDrainState};
+    use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase};
 
     // No drain at all: the gate is open, so the action is refused.
-    assert!(
-        !NodeDrainState::from_columns(None, None).is_some_and(NodeDrainState::blocks_placement)
-    );
+    assert!(!NodeDrain::from_v1_columns(None, None).is_some_and(NodeDrain::blocks_placement));
 
     // Gentle + draining: non-NULL phase, but the gate is deliberately open.
     let gentle_draining =
-        NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), Some("gentle"))
+        NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), Some("gentle"))
             .expect("a phase was supplied");
     assert!(
         !gentle_draining.blocks_placement(),
         "a gentle drain must not satisfy the force-upload precondition"
     );
     // ...and the same is true when nobody set a mode, since that reads as gentle.
-    let unset_mode = NodeDrainState::from_columns(Some(NodeDrainPhase::Draining), None)
+    let unset_mode = NodeDrain::from_v1_columns(Some(NodeDrainPhase::Draining), None)
         .expect("a phase was supplied");
     assert!(!unset_mode.blocks_placement());
 
@@ -373,7 +468,7 @@ fn force_upload_requires_a_closed_wake_gate() {
         (NodeDrainPhase::Terminating, NodeDrainMode::Forced),
         (NodeDrainPhase::Terminating, NodeDrainMode::Gentle),
     ] {
-        let state = NodeDrainState::from_columns(Some(phase), Some(mode.as_str()))
+        let state = NodeDrain::from_v1_columns(Some(phase), Some(mode.as_str()))
             .expect("a phase was supplied");
         assert!(
             state.blocks_placement(),
@@ -439,8 +534,8 @@ fn an_omitted_replace_after_terminate_is_unexpressed_and_defaults_to_replace() {
         // This pins the parse only. That an omitted field *resolves* to
         // auto-replace is a separate, independently-breakable property — flipping
         // `unwrap_or(true)` leaves this assertion green — and lives with the type
-        // in
-        // `types::admin::tests::an_unexpressed_replace_after_terminate_resolves_to_auto_replace`.
+        // in `pplx_space_admin_protocol`'s
+        // `admin::tests::an_unexpressed_replace_after_terminate_resolves_to_auto_replace`.
         assert_eq!(
             req.replace_after_terminate, None,
             "{body:?}: an omitted field must stay distinguishable from an explicit true"
@@ -1078,10 +1173,10 @@ fn terminate_is_blocked_by_either_half_of_occupancy() {
     }
 }
 
-/// The 502 body's `reconciler_will_retry` must be true only for the phases the
+/// The 503 body's `reconciler_will_retry` must be true only for the phases the
 /// reconciler's work lists actually scan.
 ///
-/// The operator-visible property: a 502 that says a retry is coming is an
+/// The operator-visible property: a 503 that says a retry is coming is an
 /// instruction to wait. On a `drained` node nothing is coming — no reconciler
 /// re-cordons it — so waiting leaves the node schedulable until the drained-node
 /// terminator destroys it, and any sandbox placed in that window dies with the
@@ -1186,7 +1281,7 @@ fn only_an_expressed_disagreement_conflicts_with_the_drain_in_flight() {
     }
 }
 
-/// The two recovery hints the 502 body and the `drain_last_error` write read are
+/// The two recovery hints the 503 body and the `drain_last_error` write read are
 /// different questions, and each consumer has to read its own.
 ///
 /// Asserted as a pair per transition because each flag alone is a one-line
@@ -1384,7 +1479,7 @@ fn only_the_drain_starting_edge_persists_a_replacement_intent() {
 }
 
 /// The phase a transition leaves behind, which both the audit's `to_phase` and
-/// the 502's retry promise read.
+/// the 503's retry promise read.
 ///
 /// `UpdateInFlightDrain` is the case worth asserting: it re-asserts `draining`,
 /// and returning `None` there — mirroring `:undrain`, or copying `NoChange`'s
@@ -1573,26 +1668,20 @@ async fn fleet_http_inventory_preserves_legacy_counts_and_explicit_opt_out() -> 
         return Ok(());
     };
     let nodes = [Uuid::now_v7(), Uuid::now_v7()];
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role)
-         SELECT id, '127.0.0.1'::INET, 'worker' FROM UNNEST($1::UUID[]) id"
-    ))
-    .bind(nodes.as_slice())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
-                               active_node_id, target_node_id, network_policy_generation)
-         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
-                '00000000-0000-0000-0000-000000000001', lifecycle, 'placed', 'k8s',
-                CASE WHEN lifecycle = 'started' THEN $1::UUID END, $1, 1
-           FROM UNNEST(ARRAY['started', 'started', 'suspended']) lifecycle"
-    ))
-    .bind(nodes[0])
-    .execute(&db.pool)
-    .await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    for node in nodes {
+        register_worker(&db.pool, NodeId::from_uuid(node), "127.0.0.1").await?;
+    }
+    // Two running on the first node, and one suspended off it.
+    for lifecycle in [
+        SandboxLifecycle::Started,
+        SandboxLifecycle::Started,
+        SandboxLifecycle::Suspended,
+    ] {
+        sandbox_on_node(&db.pool, NodeId::from_uuid(nodes[0]), lifecycle).await?;
+    }
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let app = axum::Router::new()
         .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
         .layer(Extension(AuthUser(actor)))
@@ -1658,16 +1747,12 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
         )
         .await?;
     let state = AppState::from_pool(pool).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'),
-         (space_uuid_v7(), '127.0.0.2', 'worker')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    register_worker(&db.pool, node_id, "127.0.0.1").await?;
+    register_worker(&db.pool, NodeId::new(), "127.0.0.2").await?;
     let mut lock = db.pool.begin().await?;
     sqlx::query(sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE"))
         .execute(&mut *lock)
@@ -1744,12 +1829,13 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
     sqlx::query(sql!("SET LOCAL lock_timeout = '20ms'"))
         .execute(&mut *guard_tx)
         .await?;
-    let error = node_store::sandbox_occupancy_for_node_in_tx(
-        &mut guard_tx,
+    let error = pplx_space_sandbox_store::admin_occupancy::terminate_occupancy(
+        &mut *guard_tx,
         node_id,
         ResidencyEvidence::LifecycleOnly,
     )
     .await
+    .map_err(sqlx::Error::from)
     .unwrap_err();
     assert_eq!(
         error.as_database_error().unwrap().code().as_deref(),
@@ -1775,6 +1861,122 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
     Ok(())
 }
 
+/// The occupancy statement cancelled at the role's `statement_timeout`
+/// (`57014`) costs the reads their counts, not the nodes. The lock holds the
+/// counting statement until a short test-local timeout cancels it; nothing
+/// else these reads run touches `sandboxes`. That timeout applies to every
+/// statement the degraded reads run, so it leaves the others room on a loaded
+/// runner, and the reads after the lock is released run without it.
+#[tokio::test]
+async fn a_cancelled_occupancy_read_serves_nodes_marked_unavailable() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            db.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("statement_timeout", "200ms"), ("lock_timeout", "0")]),
+        )
+        .await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let router = |state: AppState| {
+        axum::Router::new()
+            .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
+            .route(
+                "/admin/api/v1/nodes/{spec}",
+                axum::routing::get(get_admin_node),
+            )
+            .layer(Extension(AuthUser(actor.clone())))
+            .with_state(state)
+    };
+    let timed_out = router(AppState::from_pool(pool).await?);
+    let unbounded = router(AppState::from_pool(db.pool.clone()).await?);
+    let get = |app: &axum::Router, uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(&uri)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            let status = response.status();
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 100_000).await?,
+            )?;
+            TestResult::<_>::Ok((status, body))
+        }
+    };
+    let nodes = [NodeId::new(), NodeId::new()];
+    register_worker(&db.pool, nodes[0], "127.0.0.1").await?;
+    register_worker(&db.pool, nodes[1], "127.0.0.2").await?;
+    let mut lock = db.pool.begin().await?;
+    sqlx::query(sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *lock)
+        .await?;
+
+    for uri in [
+        "/admin/api/v1/nodes".to_string(),
+        "/admin/api/v1/nodes?include_occupancy=true".to_string(),
+    ] {
+        let (status, body) = get(&timed_out, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let rows = body.as_array().expect("node list");
+        assert_eq!(rows.len(), nodes.len(), "{uri}");
+        for row in rows {
+            assert_eq!(row["occupancy_unavailable"], true, "{uri}: {row}");
+            assert!(row["sandboxes_active"].is_null(), "{uri}: {row}");
+            assert!(row["sandboxes_local_snapshots"].is_null(), "{uri}: {row}");
+            assert!(row.get("drainability").is_none(), "{uri}: {row}");
+            // Only the counting statement was cancelled: a cancelled
+            // read-state query would turn into this field instead.
+            assert!(row.get("read_state_error").is_none(), "{uri}: {row}");
+        }
+    }
+    let (status, body) = get(&timed_out, format!("/admin/api/v1/nodes/{}", nodes[0])).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], nodes[0].to_string());
+    assert_eq!(body["occupancy_unavailable"], true, "{body}");
+    assert!(body["sandboxes_active"].is_null(), "{body}");
+    assert!(body["sandboxes_local_snapshots"].is_null(), "{body}");
+    assert!(body.get("drainability").is_none(), "{body}");
+    assert!(body.get("residency_evidence").is_none(), "{body}");
+    assert!(body.get("read_state_error").is_none(), "{body}");
+    // A ranking cannot be served without its counts, so it still fails.
+    let (status, body) = get(
+        &timed_out,
+        "/admin/api/v1/nodes?role=worker&sort=drainability".into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    // Inventory reads never asked for the counts, so nothing is unavailable.
+    let (status, body) = get(
+        &timed_out,
+        "/admin/api/v1/nodes?include_occupancy=false".into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body[0].get("occupancy_unavailable").is_none(), "{body}");
+    lock.rollback().await?;
+
+    let (status, body) = get(&unbounded, "/admin/api/v1/nodes".into()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["sandboxes_active"], 0, "{body}");
+    assert!(body[0].get("occupancy_unavailable").is_none(), "{body}");
+    let (status, body) = get(&unbounded, format!("/admin/api/v1/nodes/{}", nodes[0])).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sandboxes_active"], 0, "{body}");
+    assert!(body.get("occupancy_unavailable").is_none(), "{body}");
+    Ok(())
+}
+
 fn inventory_test_actor(org_id: OrgId) -> User {
     User {
         id: UserId::new(),
@@ -1789,39 +1991,49 @@ fn inventory_test_actor(org_id: OrgId) -> User {
     }
 }
 
+fn node_sandboxes_uri(query: &str) -> axum::http::Uri {
+    format!("/nodes/n/sandboxes?{query}")
+        .parse()
+        .expect("valid URI")
+}
+
 #[tokio::test]
 async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult<()> {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
     let other_node = Uuid::now_v7();
-    sqlx::query(sql!("INSERT INTO nodes (id, address, role) VALUES ($1, '127.0.0.1', 'worker'), ($2, '127.0.0.2', 'worker')"))
-        .bind(node_id).bind(other_node).execute(&db.pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
-            active_node_id, target_node_id, network_policy_generation)
-         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
-            '00000000-0000-0000-0000-000000000001', 'started', 'placed', 'k8s',
-            CASE WHEN n <= 150 THEN $1 ELSE $2 END,
-            CASE WHEN n <= 205 THEN $1 ELSE $2 END, 1
-         FROM generate_series(1, 210) n"
-    ))
-    .bind(node_id)
-    .bind(other_node)
-    .execute(&db.pool)
-    .await?;
-    let mut after = None;
+    register_worker(&db.pool, node_id, "127.0.0.1").await?;
+    register_worker(&db.pool, NodeId::from_uuid(other_node), "127.0.0.2").await?;
+    // 150 on the node, 55 suspended off it (listed by their target node
+    // alone) and 5 on the other node.
+    let mut tx = db.pool.begin().await?;
+    for n in 1..=210 {
+        let on = if n <= 205 {
+            node_id
+        } else {
+            NodeId::from_uuid(other_node)
+        };
+        let id = adopt_pooled(&mut tx, on).await?;
+        if (151..=205).contains(&n) {
+            suspend_off_node(&mut tx, id).await?;
+        }
+    }
+    tx.commit().await?;
+    let mut after: Option<SandboxId> = None;
     let mut ids = Vec::new();
     for expected_len in [100, 100, 5] {
+        let query = after.map(|after| format!("after={after}"));
         let response = list_node_sandboxes(
             State(state.clone()),
             Extension(AuthUser(actor.clone())),
             Path(node_id),
-            Query(NodeSandboxesQuery { after }),
+            node_sandboxes_uri(query.as_deref().unwrap_or("")),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1845,7 +2057,7 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
         State(state.clone()),
         Extension(AuthUser(actor.clone())),
         Path(NodeId::new()),
-        Query(NodeSandboxesQuery { after: None }),
+        node_sandboxes_uri(""),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -1855,11 +2067,713 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
         State(state),
         Extension(AuthUser(member)),
         Path(node_id),
-        Query(NodeSandboxesQuery { after: None }),
+        node_sandboxes_uri(""),
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     Ok(())
+}
+
+async fn node_sandboxes_body(
+    state: &AppState,
+    actor: &User,
+    node_id: NodeId,
+    query: &str,
+) -> TestResult<(StatusCode, Vec<u8>)> {
+    let response = list_node_sandboxes(
+        State(state.clone()),
+        Extension(AuthUser(actor.clone())),
+        Path(node_id),
+        node_sandboxes_uri(query),
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1_000_000).await?;
+    Ok((status, body.to_vec()))
+}
+
+/// `count` rows on `node`, all changed at `changed_at`, returning their ids.
+async fn insert_history_rows(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+    active: bool,
+    changed_at: &str,
+    count: i32,
+) -> TestResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
+            active_node_id, target_node_id, lifecycle_changed_at, network_policy_generation)
+         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
+            '00000000-0000-0000-0000-000000000001', $2, 'placed', 'k8s',
+            CASE WHEN $3 THEN $1::UUID END, CASE WHEN $3 THEN NULL ELSE $1::UUID END,
+            $4::TIMESTAMPTZ, 1
+         FROM generate_series(1, $5) n
+         RETURNING id"
+    ))
+    .bind(node_id)
+    .bind(lifecycle)
+    .bind(active)
+    .bind(changed_at)
+    .bind(count)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The history parameters filter, order newest change first and page across
+/// rows that share a timestamp; with none of them the body is what it was.
+#[tokio::test]
+async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = AppState::from_pool(db.pool.clone()).await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let node_id = NodeId::new();
+    let other_node = NodeId::new();
+    register_worker(&db.pool, node_id, "127.0.0.3").await?;
+    register_worker(&db.pool, other_node, "127.0.0.4").await?;
+    let drain_started = "2026-01-01T00:00:00.123456Z";
+    // 120 failures in one microsecond, so a page boundary falls inside a tie.
+    insert_history_rows(&db.pool, node_id, "failed", true, drain_started, 70).await?;
+    insert_history_rows(&db.pool, node_id, "failed", false, drain_started, 50).await?;
+    insert_history_rows(&db.pool, node_id, "failed", true, "2025-12-31T23:00:00Z", 5).await?;
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        "started",
+        true,
+        "2026-01-01T01:00:00Z",
+        3,
+    )
+    .await?;
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        "deleted",
+        false,
+        "2026-01-01T02:00:00Z",
+        2,
+    )
+    .await?;
+    insert_history_rows(&db.pool, other_node, "failed", true, drain_started, 4).await?;
+
+    // Failed during the drain, newest change first, across two pages.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for expected in [100, 20] {
+        let mut query =
+            format!("order=lifecycle_changed_desc&lifecycle=failed&changed_since={drain_started}");
+        if let Some(cursor) = &cursor {
+            query.push_str(&format!("&cursor={cursor}"));
+        }
+        let (status, body) = node_sandboxes_body(&state, &actor, node_id, &query).await?;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        let rows = body["sandboxes"].as_array().expect("rows");
+        assert_eq!(rows.len(), expected);
+        for row in rows {
+            assert_eq!(row["lifecycle"], "failed");
+            assert_eq!(row["lifecycle_changed_at"], drain_started);
+            seen.push(row["id"].as_str().expect("id").to_string());
+        }
+        assert!(body.get("next_after").is_none());
+        cursor = body["next_cursor"].as_str().map(str::to_string);
+        assert_eq!(cursor.is_some(), expected == 100);
+    }
+    assert_eq!(seen.len(), 120);
+    assert!(
+        seen.windows(2).all(|pair| pair[0] > pair[1]),
+        "ids descend within the tie"
+    );
+
+    // Newest change first across lifecycles; a repeated and a comma list agree.
+    let (_, body) = node_sandboxes_body(
+        &state,
+        &actor,
+        node_id,
+        "order=lifecycle_changed_desc&lifecycle=started&lifecycle=deleted",
+    )
+    .await?;
+    let (_, comma) = node_sandboxes_body(
+        &state,
+        &actor,
+        node_id,
+        "order=lifecycle_changed_desc&lifecycle=deleted,started",
+    )
+    .await?;
+    assert_eq!(body, comma);
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let lifecycles: Vec<&str> = body["sandboxes"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["lifecycle"].as_str().expect("lifecycle"))
+        .collect();
+    assert_eq!(
+        lifecycles,
+        ["deleted", "deleted", "started", "started", "started"]
+    );
+
+    // A filter in id order keeps the id order and its cursor.
+    let (_, body) = node_sandboxes_body(&state, &actor, node_id, "lifecycle=failed").await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let ids: Vec<&str> = body["sandboxes"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids.len(), 100);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(body["next_after"].is_string());
+    assert!(body["sandboxes"][0].get("lifecycle_changed_at").is_none());
+    // The last page holds the rest of the failures and none of the rows
+    // inserted after them in another lifecycle.
+    let after = body["next_after"].as_str().expect("next_after");
+    let (_, body) = node_sandboxes_body(
+        &state,
+        &actor,
+        node_id,
+        &format!("lifecycle=failed&after={after}"),
+    )
+    .await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let rows = body["sandboxes"].as_array().expect("rows");
+    assert_eq!(rows.len(), 25);
+    assert!(rows.iter().all(|row| row["lifecycle"] == "failed"));
+    assert!(body["next_after"].is_null());
+
+    for refused in [
+        "lifecycle=running",
+        "changed_since=yesterday",
+        "order=newest",
+        "cursor=abc",
+        &format!("order=lifecycle_changed_desc&after={}", Uuid::now_v7()),
+        "order=lifecycle_changed_desc&cursor=not-a-cursor",
+    ] {
+        let (status, _) = node_sandboxes_body(&state, &actor, node_id, refused).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+
+    // Empty history parameters are unset: the request takes the default path.
+    let (status, empty) = node_sandboxes_body(
+        &state,
+        &actor,
+        node_id,
+        "lifecycle=&changed_since=&order=&cursor=",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, unset) = node_sandboxes_body(&state, &actor, node_id, "").await?;
+    assert_eq!(empty, unset);
+
+    // No new parameter: the body is the list's original shape, field for
+    // field, and the bytes the original statement and serialization give.
+    // Key order depends on serde_json's `preserve_order`, which feature
+    // unification decides per build, so the bytes are compared with that
+    // serialization rather than a literal.
+    let small = NodeId::new();
+    register_worker(&db.pool, small, "127.0.0.5").await?;
+    let [id] = insert_history_rows(&db.pool, small, "failed", true, drain_started, 1).await?[..]
+    else {
+        return Err("one row inserted".into());
+    };
+    let (status, body) = node_sandboxes_body(&state, &actor, small, "").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?,
+        serde_json::json!({
+            "sandboxes": [{
+                "id": id.to_string(),
+                "lifecycle": "failed",
+                "active_node_id": small.to_string(),
+                "target_node_id": null
+            }],
+            "next_after": null
+        })
+    );
+    let rows = AdminNodeStore::new(db.pool.clone())
+        .list_sandboxes(small, None, 101)
+        .await?;
+    assert_eq!(
+        body,
+        serde_json::to_vec(&serde_json::json!({ "sandboxes": rows, "next_after": null }))?
+    );
+    Ok(())
+}
+
+/// The store recognizes a lifecycle only in the exact form the filter
+/// compares; another case, surrounding whitespace or a non-ASCII letter is
+/// listed as stored and matched by no lifecycle filter, in both orders.
+#[tokio::test]
+async fn node_placements_list_only_the_exact_stored_form_as_recognized() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    register_worker(&db.pool, node_id, "127.0.0.6").await?;
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        "started",
+        true,
+        "2026-01-01T00:00:00Z",
+        1,
+    )
+    .await?;
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        " Started ",
+        true,
+        "2026-01-01T01:00:00Z",
+        1,
+    )
+    .await?;
+    // A capital I with a dot (U+0130), which a collation-aware `lower` folds
+    // to an ASCII `i`.
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        "FA\u{130}LED",
+        true,
+        "2026-01-01T02:00:00Z",
+        1,
+    )
+    .await?;
+    let started = StoredSandboxLifecycle::Live(pplx_space_sandbox_model::SandboxLifecycle::Started);
+    let failed = StoredSandboxLifecycle::Live(pplx_space_sandbox_model::SandboxLifecycle::Failed);
+    let exact = node_placements::NodePlacementLifecycle::Stored(started);
+    let spaced = node_placements::NodePlacementLifecycle::Unrecognized(" Started ".to_string());
+    let dotted = node_placements::NodePlacementLifecycle::Unrecognized("FA\u{130}LED".to_string());
+
+    let (by_id, by_change) =
+        placement_lifecycles(&db.pool, node_id, NodePlacementFilter::default()).await?;
+    assert_eq!(by_id, [exact.clone(), spaced.clone(), dotted.clone()]);
+    assert_eq!(by_change, [dotted, spaced, exact.clone()]);
+    assert_eq!(
+        by_id
+            .iter()
+            .map(|lifecycle| lifecycle.as_str())
+            .collect::<Vec<_>>(),
+        ["started", " Started ", "FA\u{130}LED"]
+    );
+
+    let only = |lifecycle| NodePlacementFilter {
+        lifecycles: Some(vec![lifecycle]),
+        ..NodePlacementFilter::default()
+    };
+    let (by_id, by_change) = placement_lifecycles(&db.pool, node_id, only(started)).await?;
+    assert_eq!((by_id, by_change), (vec![exact.clone()], vec![exact]));
+    let (by_id, by_change) = placement_lifecycles(&db.pool, node_id, only(failed)).await?;
+    assert_eq!((by_id, by_change), (Vec::new(), Vec::new()));
+    Ok(())
+}
+
+/// The node's placement lifecycles through `filter`, by id and by change.
+async fn placement_lifecycles(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    filter: NodePlacementFilter,
+) -> TestResult<(
+    Vec<node_placements::NodePlacementLifecycle>,
+    Vec<node_placements::NodePlacementLifecycle>,
+)> {
+    let by_id = node_placements::list_by_id(pool, node_id, &filter, None, 10)
+        .await?
+        .into_iter()
+        .map(|row| row.lifecycle)
+        .collect();
+    let by_change = node_placements::list_by_change(pool, node_id, &filter, None, 10)
+        .await?
+        .into_iter()
+        .map(|row| row.lifecycle)
+        .collect();
+    Ok((by_id, by_change))
+}
+
+/// A lifecycle the store doesn't recognize is listed as stored, and the rows
+/// around it on the page are still returned, in both orders.
+#[tokio::test]
+async fn node_placements_list_an_unrecognized_lifecycle_as_stored() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    register_worker(&db.pool, node_id, "127.0.0.7").await?;
+    insert_history_rows(&db.pool, node_id, "failed", true, "2026-01-01T00:00:00Z", 2).await?;
+    insert_history_rows(
+        &db.pool,
+        node_id,
+        "not-a-lifecycle",
+        false,
+        "2026-01-01T01:00:00Z",
+        1,
+    )
+    .await?;
+    insert_history_rows(&db.pool, node_id, "failed", true, "2026-01-01T02:00:00Z", 2).await?;
+    let unrecognized =
+        node_placements::NodePlacementLifecycle::Unrecognized("not-a-lifecycle".to_string());
+    let failed = node_placements::NodePlacementLifecycle::Stored(StoredSandboxLifecycle::Live(
+        pplx_space_sandbox_model::SandboxLifecycle::Failed,
+    ));
+    let filter = NodePlacementFilter::default();
+
+    let by_id: Vec<_> = node_placements::list_by_id(&db.pool, node_id, &filter, None, 10)
+        .await?
+        .into_iter()
+        .map(|row| row.lifecycle)
+        .collect();
+    let by_change: Vec<_> = node_placements::list_by_change(&db.pool, node_id, &filter, None, 10)
+        .await?
+        .into_iter()
+        .map(|row| row.lifecycle)
+        .collect();
+    let expected = [
+        failed.clone(),
+        failed.clone(),
+        unrecognized,
+        failed.clone(),
+        failed,
+    ];
+    assert_eq!(by_id, expected);
+    assert_eq!(by_change, expected);
+    assert_eq!(by_id[2].as_str(), "not-a-lifecycle");
+    Ok(())
+}
+
+/// Register a Direct worker at `address`, with no heartbeat yet.
+async fn register_worker(pool: &sqlx::PgPool, node_id: NodeId, address: &str) -> TestResult {
+    register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: None,
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Register Kubernetes node `node_id` in `role` as the node controller does:
+/// its `nodes` row and its `node_k8s` row named `name`, under the Node UID
+/// [`k8s_node_uid`] gives it, with EC2 instance `instance` recorded, or none.
+pub(super) async fn register_k8s(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    role: NodeRole,
+    name: &str,
+    address: &str,
+    instance: Option<&str>,
+) -> TestResult {
+    let instance = instance
+        .map(|id| pplx_space_k8s_node_id::Ec2InstanceId::parse(id).ok_or("not an instance ID"))
+        .transpose()?;
+    let uid = k8s_node_uid(node_id);
+    let mut conn = pool.acquire().await?;
+    let registered = pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name,
+            uid: &uid,
+            role,
+            address: Some(address),
+            state: "registered",
+            manage_state: true,
+            instance_id: instance.as_ref(),
+        },
+        |_| {},
+    )
+    .await?;
+    if !registered {
+        return Err(format!("node {node_id} was not registered").into());
+    }
+    Ok(())
+}
+
+/// The Node UID [`register_k8s`] registers `node_id` under.
+pub(super) fn k8s_node_uid(node_id: NodeId) -> String {
+    format!("uid-{node_id}")
+}
+
+/// A v2 drain to leave a node in, as the admin API and the cluster
+/// controller's loop write one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct V2Drain<'a> {
+    /// `draining`, `drained` or `terminating`, or `None` for an undrained
+    /// node whose cancel is still pending.
+    pub(super) phase: Option<&'static str>,
+    /// The `:drain`'s hold, which puts the deadline that long after its start.
+    pub(super) hold_seconds: i64,
+    /// The last report the loop stored, if any. A `drained` or
+    /// `terminating` drain has stored a finished one first, which got it
+    /// there.
+    pub(super) report: Option<&'a StoredV2Report>,
+    /// The instance a `terminating` drain fenced, if it did.
+    pub(super) fence: Option<&'a str>,
+}
+
+/// Leave Kubernetes node `node_id` in `drain`: start it as a v2 `:drain`
+/// does, then move it through the loop's report and phase writes and the
+/// admin `:terminate` or `:undrain` that reaches its phase.
+pub(super) async fn seed_v2_drain(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    drain: V2Drain<'_>,
+) -> TestResult {
+    use pplx_space_node_registration_store::drain_v2;
+
+    let move_phase = |phase: Option<&'static str>, set_started_at, clear_started_at| {
+        update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase,
+                set_started_at,
+                clear_started_at,
+                terminate_decrement_capacity: None,
+                drain_mode: None,
+            },
+        )
+    };
+    let mut written = move_phase(Some(PHASE_DRAINING), true, false).await?;
+    let mut conn = pool.acquire().await?;
+    drain_v2::start_v2_drain(&mut *conn, node_id, drain.hold_seconds).await?;
+    drop(conn);
+    let generation = drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("the v2 drain didn't start")?
+        .generation;
+    let generation = i64::try_from(generation)?;
+    if matches!(drain.phase, Some(PHASE_DRAINED | PHASE_TERMINATING)) {
+        record_v2_report(pool, node_id, generation, &StoredV2Report::default()).await?;
+        written &= drain_v2::advance_v2_drained(pool, node_id, generation).await?;
+    }
+    if let Some(report) = drain.report {
+        record_v2_report(pool, node_id, generation, report).await?;
+    }
+    match drain.phase {
+        Some(PHASE_TERMINATING) => {
+            written &= move_phase(Some(PHASE_TERMINATING), false, false).await?;
+            if let Some(instance) = drain.fence {
+                let mut conn = pool.acquire().await?;
+                drain_v2::write_fence(&mut *conn, node_id, instance).await?;
+            }
+        }
+        None => written &= move_phase(None, false, true).await?,
+        Some(_) => {}
+    }
+    if !written {
+        return Err(format!("node {node_id} wasn't moved to {drain:?}").into());
+    }
+    Ok(())
+}
+
+/// Store `report` as `node_id`'s v2 drain's last, under `generation`, with
+/// the sandboxes it lists running added to the drain's observed set.
+async fn record_v2_report(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    generation: i64,
+    report: &StoredV2Report,
+) -> TestResult {
+    let running: Vec<String> = report
+        .pending
+        .iter()
+        .filter(|pending| pending.running)
+        .map(|pending| pending.sandbox_id.clone())
+        .collect();
+    let stored = pplx_space_node_registration_store::drain_v2::record_v2_report(
+        pool,
+        node_id,
+        generation,
+        report,
+        &running,
+        &[],
+    )
+    .await?;
+    if !stored {
+        return Err(format!("node {node_id}'s report wasn't stored").into());
+    }
+    Ok(())
+}
+
+/// Move `node_id`'s `draining` v2 drain to `drained` as the loop does once
+/// the node reports nothing left: a finished report, then the phase.
+#[cfg(feature = "kubernetes")]
+pub(super) async fn advance_v2_to_drained(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    let generation = pplx_space_node_registration_store::drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("no v2 drain to advance")?
+        .generation;
+    let generation = i64::try_from(generation)?;
+    record_v2_report(pool, node_id, generation, &StoredV2Report::default()).await?;
+    if pplx_space_node_registration_store::drain_v2::advance_v2_drained(pool, node_id, generation)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(format!("node {node_id} wasn't advanced to drained").into())
+    }
+}
+
+/// Finish `node_id`'s pending v2 cancel as the controller does once the node
+/// lifts the drain's cordon.
+#[cfg(feature = "kubernetes")]
+pub(super) async fn finish_v2_cancel(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult {
+    use pplx_space_node_registration_store::drain_v2;
+
+    let generation = drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("no v2 drain to cancel")?
+        .generation;
+    let uid = k8s_node_uid(node_id);
+    if drain_v2::finish_v2_cancel(pool, node_id, i64::try_from(generation)?, Some(&uid)).await? {
+        Ok(())
+    } else {
+        Err(format!("node {node_id}'s cancel wasn't pending").into())
+    }
+}
+
+/// Adopt a new sandbox from a warm pool onto `node_id`, as a pooled create
+/// does: `paused` and `on_node`, with `node_id` its active and target node.
+pub(super) async fn adopt_pooled(
+    tx: &mut sqlx::PgConnection,
+    node_id: NodeId,
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let env = std::collections::BTreeMap::new();
+    let metadata = std::collections::BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
+    pplx_space_sandbox_store::insert_pooled(
+        tx,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Finish `sandbox_id`'s suspend after its pod went missing, keeping its
+/// target node: `suspended` and unplaced, with no active node and no local
+/// artifact recorded.
+pub(super) async fn suspend_off_node(
+    tx: &mut sqlx::PgConnection,
+    sandbox_id: SandboxId,
+) -> TestResult {
+    pplx_space_sandbox_store::suspend::finalize_missing_pod_from_current_snapshot(
+        &mut *tx, sandbox_id, false,
+    )
+    .await?;
+    let row = pplx_space_sandbox_store::get(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the suspended sandbox's row is gone")?;
+    if (row.lifecycle.as_str(), row.active_node_id) != ("suspended", None) {
+        return Err(format!("{sandbox_id} wasn't suspended off its node").into());
+    }
+    Ok(())
+}
+
+/// A sandbox in `lifecycle` on `node_id`, through the writes that leave it
+/// there: adopted onto the node from a warm pool, then `started` by a wake,
+/// `stopped` as the node reports it, or `suspended` off the node with the
+/// node its target.
+pub(super) async fn sandbox_on_node(
+    pool: &sqlx::PgPool,
+    node_id: NodeId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult<SandboxId> {
+    let mut tx = pool.begin().await?;
+    let id = adopt_pooled(&mut tx, node_id).await?;
+    tx.commit().await?;
+    if matches!(
+        lifecycle,
+        SandboxLifecycle::Started | SandboxLifecycle::Stopped
+    ) && !pplx_space_sandbox_store::wake::complete_wake(pool, id, false).await?
+    {
+        return Err(format!("{id} wasn't woken").into());
+    }
+    match lifecycle {
+        SandboxLifecycle::Paused | SandboxLifecycle::Started => {}
+        SandboxLifecycle::Stopped => {
+            let stopped = pplx_space_sandbox_store::ingest::converge_published_stopped(
+                pool,
+                node_id,
+                serde_json::json!([{"sandbox_id": id, "published_lifecycle": "stopped"}]),
+            )
+            .await?;
+            if stopped != [id] {
+                return Err(format!("{id} wasn't stopped").into());
+            }
+        }
+        SandboxLifecycle::Suspended => {
+            let mut tx = pool.begin().await?;
+            suspend_off_node(&mut tx, id).await?;
+            tx.commit().await?;
+        }
+        other => return Err(format!("no seed reaches {other:?}").into()),
+    }
+    let row = pplx_space_sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the seeded sandbox's row is gone")?;
+    if row.lifecycle != lifecycle.as_str() {
+        return Err(format!("{id} is {}, not {lifecycle:?}", row.lifecycle).into());
+    }
+    Ok(id)
+}
+
+/// A node-state publication that leaves the node reachable, fresh for an
+/// hour and just past an inventory census, and reports nothing else.
+pub(super) fn fresh_publication(node_id: NodeId) -> NodeStatusPublication<'static> {
+    NodeStatusPublication {
+        node_id,
+        reported_window_secs: Some(3600.0),
+        scheduling_status: None,
+        scheduling_reason: None,
+        network_slots_ready: None,
+        network_pool_min_ready: None,
+        network_slots_degraded: None,
+        network_slots_quarantined: None,
+        network_slots_total: None,
+        network_slots_leased: None,
+        network_pool_max_slots: None,
+        node_ctl: None,
+        stamps_sandbox_inventory_pruned_at: true,
+        local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+        execution_inventory_status: None,
+        execution_policy: None,
+        default_window_secs: 3600.0,
+        environment_refs: EnvironmentRefsWrite::Preserve,
+    }
 }
 
 /// `AppState::from_pool` picks its substrate from the process environment, so
@@ -1881,39 +2795,53 @@ type DrainColumns = (
     bool,
 );
 
+/// A worker node, Direct-managed or, given `k8s_node_name`, a Kubernetes one
+/// registered under that name, with a forced drain in `drain_phase` whose
+/// cordon patch failed, or no drain.
 async fn insert_drain_test_node(
     pool: &sqlx::PgPool,
-    managed_by: NodeManagedBy,
-    drain_phase: Option<&str>,
+    k8s_node_name: Option<&str>,
+    drain_phase: Option<&'static str>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, drain_phase, drain_mode,
-                            drain_started_at, drain_last_error)
-         VALUES ($1, '127.0.0.1', 'worker', $2, $3,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL ELSE 'forced' END,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL ELSE NOW() END,
-                 CASE WHEN $3::TEXT IS NULL THEN NULL
-                      ELSE 'substrate cordon patch failed' END)"
-    ))
-    .bind(node_id)
-    .bind(managed_by.as_str())
-    .bind(drain_phase)
-    .execute(pool)
-    .await?;
+    match k8s_node_name {
+        Some(name) => {
+            register_k8s(pool, node_id, NodeRole::Worker, name, "127.0.0.1", None).await?;
+        }
+        None => register_worker(pool, node_id, "127.0.0.1").await?,
+    }
+    if let Some(phase) = drain_phase {
+        let drained = update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some(phase),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        let failed = set_drain_last_error(pool, node_id, "substrate cordon patch failed").await?;
+        if !(drained && failed) {
+            return Err(format!("node {node_id}'s drain wasn't written").into());
+        }
+    }
     Ok(node_id)
 }
 
 async fn drain_columns(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<DrainColumns> {
-    Ok(sqlx::query_as(sql!(
-        "SELECT drain_phase, drain_mode, drain_started_at, drain_last_error,
-                terminate_decrement_capacity
-           FROM nodes
-          WHERE id = $1"
+    let node = admin_node::<serde_json::Value, serde_json::Value>(pool, node_id)
+        .await?
+        .ok_or("no nodes row")?;
+    Ok((
+        node.drain_phase,
+        node.drain_mode,
+        node.drain_started_at,
+        node.drain_last_error,
+        node.terminate_decrement_capacity,
     ))
-    .bind(node_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn post_node_action(
@@ -1951,8 +2879,9 @@ async fn direct_refuses_node_drain_and_cordon_before_writing() -> TestResult {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let refused = serde_json::json!({
         "error": "node drain and cordon are not supported on the Direct substrate"
     });
@@ -1977,13 +2906,14 @@ async fn direct_refuses_node_drain_and_cordon_before_writing() -> TestResult {
             "{label}"
         );
 
-        let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Space, phase).await?;
+        let node_id = insert_drain_test_node(&db.pool, None, phase).await?;
         let before = drain_columns(&db.pool, node_id).await?;
         let mut lock = db.pool.begin().await?;
-        sqlx::query(sql!("SELECT 1 FROM nodes WHERE id = $1 FOR UPDATE"))
-            .bind(node_id)
-            .execute(&mut *lock)
-            .await?;
+        if !pplx_space_node_registration_store::locks::lock_node_for_update(&mut *lock, node_id)
+            .await?
+        {
+            return Err(format!("{label}: no node row to lock").into());
+        }
 
         let locked = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2016,10 +2946,10 @@ async fn direct_undrain_clears_a_phase_an_earlier_drain_left() -> TestResult {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
-    let node_id =
-        insert_drain_test_node(&db.pool, NodeManagedBy::Space, Some(PHASE_DRAINING)).await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let node_id = insert_drain_test_node(&db.pool, None, Some(PHASE_DRAINING)).await?;
 
     let (status, body) =
         post_node_action(&state, &actor, node_id, DrainAction::Undrain, "").await?;
@@ -2083,14 +3013,15 @@ async fn kubernetes_node_drain_and_cordon_converge_the_node() -> TestResult {
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store_and_client(
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
                 db.pool.clone(),
                 client,
             ),
         ),
     );
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
 
     for (action, phase, unschedulable, phase_after) in [
         (DrainAction::Drain, None, Some(true), Some(PHASE_DRAINING)),
@@ -2117,15 +3048,8 @@ async fn kubernetes_node_drain_and_cordon_converge_the_node() -> TestResult {
         ),
     ] {
         let label = action.label();
-        let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, phase).await?;
         let node_name = format!("kind-worker-{label}");
-        sqlx::query(sql!(
-            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-        ))
-        .bind(node_id)
-        .bind(&node_name)
-        .execute(&db.pool)
-        .await?;
+        let node_id = insert_drain_test_node(&db.pool, Some(&node_name), phase).await?;
 
         let (status, body) = post_node_action(&state, &actor, node_id, action, "").await?;
 
@@ -2173,32 +3097,129 @@ fn require_undrained_refuses_every_existing_drain_phase() {
     assert!(!refuses_existing_drain(DrainAction::Drain, true, None));
 }
 
+/// The list and detail reads carry the EC2 instance `node_k8s` recorded for
+/// a node, and `null`, present rather than omitted, for a Kubernetes node
+/// with none recorded and for a Direct node, which has no `node_k8s` row.
+#[tokio::test]
+async fn node_reads_report_the_recorded_instance_id_or_null() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (recorded, unrecorded, direct) = (NodeId::new(), NodeId::new(), NodeId::new());
+    register_k8s(
+        &db.pool,
+        recorded,
+        NodeRole::Worker,
+        "synthetic-recorded",
+        "127.0.0.1",
+        Some("i-0123456789abcdef0"),
+    )
+    .await?;
+    register_k8s(
+        &db.pool,
+        unrecorded,
+        NodeRole::Worker,
+        "synthetic-unrecorded",
+        "127.0.0.1",
+        None,
+    )
+    .await?;
+    register_worker(&db.pool, direct, "127.0.0.1").await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let app = axum::Router::new()
+        .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
+        .route(
+            "/admin/api/v1/nodes/{spec}",
+            axum::routing::get(get_admin_node),
+        )
+        .layer(Extension(AuthUser(actor)))
+        .with_state(AppState::from_pool(db.pool.clone()).await?);
+    let read = |uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(&uri)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            TestResult::Ok(serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(response.into_body(), 100_000).await?,
+            )?)
+        }
+    };
+    let expected = [
+        (recorded, serde_json::json!("i-0123456789abcdef0")),
+        (unrecorded, serde_json::Value::Null),
+        (direct, serde_json::Value::Null),
+    ];
+    for suffix in ["", "?include_occupancy=false"] {
+        let listed = read(format!("/admin/api/v1/nodes{suffix}")).await?;
+        for (node_id, instance_id) in &expected {
+            let from_list = listed
+                .as_array()
+                .expect("node list")
+                .iter()
+                .find(|row| row["id"] == node_id.to_string())
+                .expect("listed node")
+                .clone();
+            let detail = read(format!("/admin/api/v1/nodes/{node_id}{suffix}")).await?;
+            for (route, row) in [("list", from_list), ("detail", detail)] {
+                assert_eq!(
+                    row.get("instance_id"),
+                    Some(instance_id),
+                    "{route}{suffix}: {node_id}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() -> TestResult<()> {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let state = AppState::from_pool(db.pool.clone()).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     let node_id = NodeId::new();
-    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, node_id).await?;
+    let publish =
+        async |execution_inventory_status: Option<&str>,
+               execution_policy: Option<&pplx_space_execution_spec::ExecutionPolicyObservation>|
+               -> TestResult {
+            upsert_from_publish(
+                &db.pool,
+                &NodeStatusPublication {
+                    reported_window_secs: Some(30.0),
+                    execution_inventory_status,
+                    execution_policy,
+                    ..fresh_publication(node_id)
+                },
+            )
+            .await?;
+            Ok(())
+        };
     for collection in [None, Some("complete"), Some("unavailable"), Some("legacy")] {
-        sqlx::query(sql!(
-            "INSERT INTO node_status_snapshots (
-                node_id, observed_at, stale_after, reachable, services, updated_at,
-                execution_inventory_status, execution_inventory_received_at
-             ) VALUES ($1, NOW(), NOW() + INTERVAL '30 seconds', TRUE, '[]', NOW(),
-                       $2, CASE WHEN $2::TEXT IS NOT NULL THEN to_timestamp(0) ELSE NULL END)
-             ON CONFLICT (node_id) DO UPDATE SET
-                observed_at = EXCLUDED.observed_at,
-                execution_inventory_status = EXCLUDED.execution_inventory_status,
-                execution_inventory_received_at = EXCLUDED.execution_inventory_received_at"
-        ))
-        .bind(node_id)
-        .bind(collection)
-        .execute(&db.pool)
-        .await?;
+        publish(collection, None).await?;
+        // The collection's stored receipt and its own observation, read
+        // before the heartbeat. The receipt is stamped in the same statement,
+        // no earlier than the observation.
+        let collected = admin_node::<serde_json::Value, serde_json::Value>(&db.pool, node_id)
+            .await?
+            .ok_or("no nodes row")?;
+        let stored_receipt = collected.execution_inventory_received_at;
+        let collected_at = collected.status_observed_at.ok_or("no status snapshot")?;
+        // A heartbeat after the collection keeps its receipt time and moves
+        // the observation past it.
+        publish(None, None).await?;
         let response = get_admin_node(
             Query(GetAdminNodeFilters {
                 include_occupancy: Some(false),
@@ -2217,12 +3238,14 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
             (None, None) => {}
             (Some(expected), Some(observation)) => {
                 assert_eq!(observation.status, expected);
-                assert_eq!(
-                    OffsetDateTime::parse(
-                        &observation.received_at,
-                        &time::format_description::well_known::Rfc3339
-                    )?,
-                    OffsetDateTime::UNIX_EPOCH,
+                let parse = |at: &str| {
+                    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                };
+                let received = parse(&observation.received_at)?;
+                assert_eq!(Some(received), stored_receipt, "the stored receipt");
+                assert!(
+                    collected_at <= received && received < parse(&status.observed_at)?,
+                    "the collection's receipt, not the later heartbeat or an earlier stamp: {observation:?}"
                 );
                 assert_ne!(observation.received_at, status.observed_at);
             }
@@ -2252,14 +3275,24 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
     ] {
         let mut document = valid.clone();
         document[field] = value;
-        sqlx::query(sql!(
-            "UPDATE node_status_snapshots SET execution_policy = $2,
-                execution_policy_received_at = clock_timestamp() WHERE node_id = $1"
-        ))
-        .bind(node_id)
-        .bind(sqlx::types::Json(document))
-        .execute(&db.pool)
-        .await?;
+        if expected {
+            let policy: pplx_space_execution_spec::ExecutionPolicyObservation =
+                serde_json::from_value(document)?;
+            publish(Some("complete"), Some(&policy)).await?;
+        } else {
+            // A policy this build's decoder refuses: schema 2 without an applied
+            // generation, a repeated environment, or a default outside the
+            // allowlist. No writer of this build stores one, since the
+            // publication binds a decoded `ExecutionPolicyObservation`.
+            sqlx::query(sql!(
+                "UPDATE node_status_snapshots SET execution_policy = $2,
+                    execution_policy_received_at = clock_timestamp() WHERE node_id = $1"
+            ))
+            .bind(node_id)
+            .bind(sqlx::types::Json(document))
+            .execute(&db.pool)
+            .await?;
+        }
         // Use the real row decoder and administrative lock, not a constructed
         // Rust row: JSON decoding must not abort either database operation.
         let row = node_store::AdminNodeStore::new(db.pool.clone())
@@ -2273,11 +3306,8 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
         assert_eq!(observation.policy.is_some(), expected);
         assert_eq!(observation.policy_received_at.is_some(), expected);
         let mut tx = db.pool.begin().await?;
-        assert!(
-            node_store::lock_node_for_update(&mut tx, node_id)
-                .await?
-                .is_some()
-        );
+        let row: Option<AdminNodeRow> = direct::lock_admin_node(&mut *tx, node_id).await?;
+        assert!(row.is_some());
         tx.rollback().await?;
     }
     Ok(())
@@ -2322,7 +3352,12 @@ fn the_terminate_conflict_body_keeps_the_key_the_rollout_tool_reads() {
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
-    use crate::controllers::substrate::{Substrate, kubernetes::tests as k8s};
+    use crate::controllers::substrate::{Substrate, kubernetes::test_fixtures as k8s};
+    use pplx_space_node_execution_inventory_store::{
+        RuntimeGuest, RuntimeInstallation, insert_runtime_guests, insert_runtime_installations,
+    };
+    use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeGroupTemplatePolicy};
+    use pplx_space_node_registration_store::node_group::mirror_worker_node_groups;
 
     if !enter_direct_test_process() {
         return Ok(());
@@ -2331,42 +3366,52 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
         return Ok(());
     };
     let group_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name) VALUES ($1, 'synthetic-group')"
-    ))
-    .bind(group_id)
-    .execute(&db.pool)
+    pplx_space_node_group_store::insert_node_group(
+        &db.pool,
+        pplx_space_node_group_store::NewNodeGroup {
+            id: NodeGroupId::from_uuid(group_id),
+            name: &NodeGroupName::parse("synthetic-group")?,
+            org_id: None,
+            template_policy: NodeGroupTemplatePolicy::Default,
+            is_default: false,
+        },
+    )
     .await?;
-    let busy = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
-    let idle = insert_drain_test_node(&db.pool, NodeManagedBy::Kubernetes, None).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name)
-         VALUES ($1, 'synthetic-busy'), ($2, 'synthetic-idle')"
-    ))
-    .bind(busy)
-    .bind(idle)
-    .execute(&db.pool)
+    let busy = insert_drain_test_node(&db.pool, Some("synthetic-busy"), None).await?;
+    let idle = insert_drain_test_node(&db.pool, Some("synthetic-idle"), None).await?;
+    let mirrored = mirror_worker_node_groups(
+        &db.pool,
+        &["synthetic-busy".to_owned()],
+        &[Some(NodeGroupId::from_uuid(group_id))],
+    )
     .await?;
-    sqlx::query(sql!("UPDATE nodes SET node_group_id = $2 WHERE id = $1"))
-        .bind(busy)
-        .bind(group_id)
-        .execute(&db.pool)
-        .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_installations (node_id, runtime, runtime_version)
-         VALUES ($1, 'fc', '1.15.1'), ($1, 'fc', '1.16.0')"
-    ))
-    .bind(busy)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_guests (node_id, runtime, runtime_version, guest_os, guest_arch)
-         VALUES ($1, 'fc', '1.15.1', 'linux', 'aarch64'), ($1, 'fc', '1.15.1', 'linux', 'x86_64')"
-    ))
-    .bind(busy)
-    .execute(&db.pool)
-    .await?;
-    crate::reconcile_trigger::enqueue_triggers(
+    (mirrored == 1)
+        .then_some(())
+        .ok_or("the busy worker's group was not mirrored")?;
+    let installations = [
+        RuntimeInstallation {
+            runtime: "fc".to_owned(),
+            runtime_version: "1.15.1".to_owned(),
+            guests: ["aarch64", "x86_64"]
+                .map(|guest_arch| RuntimeGuest {
+                    guest_os: "linux".to_owned(),
+                    guest_arch: guest_arch.to_owned(),
+                })
+                .to_vec(),
+            state_formats: Vec::new(),
+        },
+        RuntimeInstallation {
+            runtime: "fc".to_owned(),
+            runtime_version: "1.16.0".to_owned(),
+            guests: Vec::new(),
+            state_formats: Vec::new(),
+        },
+    ];
+    let mut tx = db.pool.begin().await?;
+    insert_runtime_installations(&mut *tx, busy, &installations).await?;
+    insert_runtime_guests(&mut *tx, busy, &installations).await?;
+    tx.commit().await?;
+    pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [busy],
         pplx_space_state_reconciliation::ReconcileReason::ManualNodeReconcile,
@@ -2404,8 +3449,9 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
             ],
         )),
     );
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
     for (state, busy_cordoned, idle_cordoned) in
         [(direct, None, None), (kubernetes, Some(true), Some(false))]
     {
@@ -2503,10 +3549,11 @@ async fn node_reads_survive_a_failed_read_state_read() -> TestResult {
         )
         .await?;
     let state = AppState::from_pool(pool).await?;
-    let actor =
-        inventory_test_actor(crate::routes::authz::cluster_managing_org_id(&db.pool).await?);
-    let node_id = insert_drain_test_node(&db.pool, NodeManagedBy::Space, None).await?;
-    crate::reconcile_trigger::enqueue_triggers(
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let node_id = insert_drain_test_node(&db.pool, None, None).await?;
+    pplx_space_cluster_trigger_queue::enqueue_triggers(
         &db.pool,
         [node_id],
         pplx_space_state_reconciliation::ReconcileReason::ManualNodeReconcile,
@@ -2572,4 +3619,122 @@ async fn node_reads_survive_a_failed_read_state_read() -> TestResult {
         assert_eq!(node.runtime_installations, Some(Vec::new()));
     }
     Ok(())
+}
+
+/// The holds route's wire shape for one phantom row, and its refusals. The
+/// rows and terms are the store's and its agreement test's; this pins what
+/// the console reads. The route reads the residency switch once per process,
+/// so the pinned body is rendered from the store under an explicit mode, and
+/// the route's body is checked against the same rendering under whatever mode
+/// this process holds.
+#[tokio::test]
+async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings() -> TestResult<()>
+{
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = AppState::from_pool(db.pool.clone()).await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let node_id = NodeId::new();
+    register_worker(&db.pool, node_id, "127.0.0.6").await?;
+    upsert_from_publish(&db.pool, &fresh_publication(node_id)).await?;
+    let sandbox: Uuid = sqlx::query_scalar(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
+            active_node_id, placement_changed_at, lifecycle_changed_at, network_policy_generation)
+         VALUES (space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
+            '00000000-0000-0000-0000-000000000001', 'started', 'placed', 'k8s', $1,
+            NOW() - INTERVAL '2 hours', '2026-01-01T00:00:00Z', 1)
+         RETURNING id"
+    ))
+    .bind(node_id)
+    .fetch_one(&db.pool)
+    .await?;
+
+    let pool = &db.pool;
+    let rendered = |residency: ResidencyEvidence| async move {
+        let holds = node_holds::list(pool, node_id, residency, NODE_HOLDS_LIMIT).await?;
+        TestResult::Ok(serde_json::to_value(holds_response(
+            node_id, residency, holds,
+        ))?)
+    };
+    assert_eq!(
+        rendered(ResidencyEvidence::LifecycleOnly).await?,
+        serde_json::json!({
+            "node_id": node_id.to_string(),
+            "residency_evidence": "lifecycle_only",
+            "stuck_transient_after_secs": 600,
+            "total": 1,
+            "truncated": false,
+            "reason_counts": {
+                "census_absent": 1, "evacuating": 0, "local_only_snapshot": 0,
+                "resident": 0, "stuck_transient": 0, "termination_blocking": 0,
+                "transient": 0, "upload_in_flight": 0
+            },
+            "term_counts": { "resident": 1, "drain_blocker": 0, "active_resident": 1 },
+            "holds": [{
+                "sandbox_id": sandbox.to_string(),
+                "lifecycle": "started",
+                "lifecycle_changed_at": "2026-01-01T00:00:00Z",
+                "placement": "active",
+                "reason": "census_absent",
+                "counted_by": {
+                    "terminate": true,
+                    "drain": true,
+                    "drain_with_termination_blocking_gate": true
+                },
+                "terms": { "resident": true, "drain_blocker": false, "active_resident": true },
+                "facts": {
+                    "census_absent": true, "durable_snapshot": false,
+                    "upload_in_flight": false, "upload_started_at": null,
+                    "evacuation_restore_target": null, "restore_attempt_count": null,
+                    "next_restore_attempt_at": null, "past_stuck_threshold": true
+                }
+            }]
+        })
+    );
+
+    let holds = |actor: User, node_id: NodeId| {
+        list_node_holds(
+            State(state.clone()),
+            Extension(AuthUser(actor)),
+            Path(node_id),
+        )
+    };
+    let response = holds(actor.clone(), node_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 100_000).await?)?;
+    assert_eq!(body, rendered(cluster_residency_evidence()).await?);
+    assert_eq!(
+        holds(actor.clone(), NodeId::new()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut member = actor;
+    member.role = UserRole::Member;
+    assert_eq!(holds(member, node_id).await.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[test]
+fn the_evacuation_cap_is_validated_only_while_drain_v2_is_on() {
+    for raw in ["0", "1025", "four", ""] {
+        assert!(
+            drain_v2_max_evacuating_nodes(true, Some(raw)).is_err(),
+            "{raw:?} must stop an API with drain v2 on from starting"
+        );
+        assert_eq!(
+            drain_v2_max_evacuating_nodes(false, Some(raw)),
+            Ok(drain_v2::DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES),
+            "{raw:?} must be ignored while drain v2 is off"
+        );
+    }
+    for enabled in [true, false] {
+        assert_eq!(drain_v2_max_evacuating_nodes(enabled, Some(" 2 ")), Ok(2));
+        assert_eq!(
+            drain_v2_max_evacuating_nodes(enabled, None),
+            Ok(drain_v2::DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES)
+        );
+    }
 }

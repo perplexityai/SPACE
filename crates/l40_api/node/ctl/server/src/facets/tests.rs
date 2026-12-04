@@ -16,7 +16,7 @@ async fn sandbox_state_batches_preserve_the_census_or_fail_without_partial_outpu
         let mut calls = 0;
         let response = fetch_sandbox_state_batches(&ids, |batch| {
             calls += 1;
-            assert!(batch.len() <= pplx_space_common_core::inventory::READ_BATCH_ITEMS);
+            assert!(batch.len() <= pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS);
             std::future::ready(if fail_second && calls == 2 {
                 Err(tonic::Status::unavailable("injected middle-batch failure"))
             } else {
@@ -561,7 +561,7 @@ fn terminal_bridge_error() -> SandboxPortExposureApplyError {
     // sbx-manager marks the guest-unreachable precondition terminal; the
     // marker (not the bare code) is what completes the ref.
     SandboxPortExposureApplyError::Bridge(OpenLoopbackBridgeError::Rpc(
-        pplx_space_common_grpc::mark_desired_state_apply_terminal(
+        pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
             tonic::Status::failed_precondition(
                 "sandbox is failed; the guest is not reachable for loopback bridge operations",
             ),
@@ -879,7 +879,7 @@ fn local_desired_state_apply_classifies_terminal_codes() {
     assert!(
         LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -924,7 +924,7 @@ fn terminal_local_desired_state_apply_completes_ref() {
     handle_local_desired_state_apply(
         Err(LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -1192,6 +1192,10 @@ fn published_sandbox_state_uses_batched_enrichment() {
                 seconds: 20,
                 nanos: 0,
             }),
+            next_auto_event_at: Some(prost_types::Timestamp {
+                seconds: 40,
+                nanos: 0,
+            }),
             ..Default::default()
         }),
         execution: Some(execution.clone()),
@@ -1271,6 +1275,13 @@ fn published_sandbox_state_uses_batched_enrichment() {
             nanos: 0,
         })
     );
+    assert_eq!(
+        state.next_auto_event_at,
+        Some(prost_types::Timestamp {
+            seconds: 40,
+            nanos: 0,
+        })
+    );
 }
 
 #[test]
@@ -1317,6 +1328,43 @@ fn missing_or_unknown_lifecycle_preserves_cluster_state() {
         );
         assert_eq!(publication.state_degraded, degraded);
         assert!(publication.present);
+    }
+}
+
+/// The control plane still reads a cleanup-owned row's status as
+/// `cleanup_required` or `cleanup_failed`, whichever teardown transition
+/// sandbox-manager publishes it under.
+#[test]
+fn a_cleanup_owned_row_publishes_its_cleanup_status() {
+    use pplx_space_sbx_mgr_client::proto::{
+        SandboxCleanup, SandboxCleanupState, SandboxLifecycleState,
+    };
+    for (cleanup, expected) in [
+        (SandboxCleanupState::Required, "cleanup_required"),
+        (SandboxCleanupState::Failed, "cleanup_failed"),
+    ] {
+        for lifecycle in [
+            SandboxLifecycleState::Stopping,
+            SandboxLifecycleState::Deleting,
+            SandboxLifecycleState::Suspending,
+        ] {
+            let sandbox = SandboxInfo {
+                sandbox_id: TEST_SANDBOX_ID.to_string(),
+                lifecycle: Some(lifecycle as i32),
+                cleanup: Some(SandboxCleanup {
+                    state: cleanup as i32,
+                    ..SandboxCleanup::default()
+                }),
+                ..Default::default()
+            };
+            let publication = published_sandbox_state(&sandbox, None, None, Vec::new());
+            assert_eq!(
+                publication.status.as_deref(),
+                Some(expected),
+                "{lifecycle:?}"
+            );
+            assert!(!publication.state_degraded);
+        }
     }
 }
 
@@ -1773,7 +1821,7 @@ fn template_publication_prefers_each_name_s_legacy_build() {
     use pplx_space_content_digest::Digest;
     use pplx_space_execution_spec::EnvironmentReference;
     let initial =
-        || Some(pplx_space_node_runtime_core::catalog::initial_environment_reference().to_string());
+        || Some(pplx_space_execution_catalog::catalog::initial_environment_reference().to_string());
     let other = || Some(EnvironmentReference::new(Digest::sha256([2; 32])).to_string());
     // Each build carries the partition its row is in: another environment's
     // build is in that environment's partition, the rest in the legacy one.

@@ -136,7 +136,7 @@ pub(crate) fn page_cursor(generator: &mut SchemaGenerator) -> Schema {
 pub(crate) fn template_reference(generator: &mut SchemaGenerator) -> Schema {
     // `name` is bounded at 255 bytes and a tag at 128 by the parser, so the
     // longest reference is `name:tag`. Those two bounds are literals in
-    // `pplx_space_common_core::types::template`, so
+    // `pplx_space_template_model`, so
     // `sandbox_create_schema_tracks_public_wire_parsing` is what keeps this
     // honest.
     const MAX_TEMPLATE_REFERENCE_BYTES: usize = 255 + 1 + 128;
@@ -201,11 +201,12 @@ pub(crate) fn optional_runtime_kind(generator: &mut SchemaGenerator) -> Schema {
 ///
 /// `network_policy` and `auto_lifecycle` are internal types today -
 /// `NetworkPolicyV1` from `pplx-space-net-common` and `AutoLifecyclePolicy`
-/// from `pplx-space-common-core`. Describing their trees here means restating
-/// validation this crate does not own, and review found three ways that goes
-/// wrong: destinations accepting `{"ip": "not-an-ip"}`, stage durations
-/// accepting `0s` and `1.5s`, and over-precise or overflowing durations. Each
-/// is a schema that tells an SDK to accept a request the server rejects.
+/// from `pplx-space-auto-lifecycle`. Describing their trees here means
+/// restating validation this crate does not own, and review found three ways
+/// that goes wrong: destinations accepting `{"ip": "not-an-ip"}`, stage
+/// durations accepting `0s` and `1.5s`, and over-precise or overflowing
+/// durations. Each is a schema that tells an SDK to accept a request the
+/// server rejects.
 ///
 /// Publishing an open object instead keeps the field usable without promising a
 /// structure this crate cannot validate. RFC decision 7 also holds that the
@@ -290,7 +291,7 @@ pub(crate) fn optional_guest_path(generator: &mut SchemaGenerator) -> Schema {
                 MAX_UTF8_BYTES_EXTENSION: MAX_GUEST_PATH_BYTES,
                 "pattern": "^[^\\p{Cc}]+$",
                 "not": { "pattern": "^([A-Za-z]:|//|\\\\\\\\)" },
-                "description": "Non-empty Linux guest path. Windows drive-letter and UNC paths are rejected."
+                "description": "Non-empty Linux guest path. A relative path resolves against the user's home directory. Windows drive-letter and UNC paths are rejected."
             },
             { "type": "null" }
         ]

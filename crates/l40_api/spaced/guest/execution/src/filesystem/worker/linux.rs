@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-use pplx_space_common_core::types::CLUSTER_ID_ENV;
+use pplx_space_cluster_id::CLUSTER_ID_ENV;
 use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_client::WorkerFilesystemClient as FilesystemClient;
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_server::WorkerFilesystemServer as FilesystemServer;
@@ -710,11 +710,13 @@ impl WorkerPool {
             })
             .map(Arc::new);
         let stop_token = self.shutdown.child_token();
+        let exited = CancellationToken::new();
         let supervisor = Arc::new(Mutex::new(Some(supervise_worker(
             child,
             stop_token.clone(),
             user.clone(),
             process_slot,
+            exited.clone(),
         ))));
         let channel = match tokio::time::timeout(
             IDENTITY_WORKER_CONNECT_TIMEOUT,
@@ -754,12 +756,20 @@ impl WorkerPool {
         };
 
         let mut ready_client = FilesystemClient::new(channel.clone());
-        let ready = tokio::time::timeout(
-            IDENTITY_WORKER_CONNECT_TIMEOUT,
-            ready_client.ready(pplx_space_spaced_guest_protocol::proto::worker::ReadyRequest {}),
-        )
+        // A worker that exits while Ready is being dispatched can leave the
+        // request queued on a connection that is already gone, so its reply
+        // never resolves. The reaped child is the definitive answer: stop
+        // waiting for one. A reply that is already in wins.
+        let ready = tokio::time::timeout(IDENTITY_WORKER_CONNECT_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                ready = ready_client
+                    .ready(pplx_space_spaced_guest_protocol::proto::worker::ReadyRequest {}) => Some(ready),
+                () = exited.cancelled() => None,
+            }
+        })
         .await;
-        if !matches!(ready, Ok(Ok(ref response)) if response.get_ref().protocol_version == WORKER_PROTOCOL_VERSION)
+        if !matches!(ready, Ok(Some(Ok(ref response))) if response.get_ref().protocol_version == WORKER_PROTOCOL_VERSION)
         {
             stop_token.cancel();
             return Err(Status::unavailable(
@@ -875,9 +885,12 @@ fn supervise_worker(
     stop_token: CancellationToken,
     user: GuestUserName,
     process_slot: tokio::sync::OwnedSemaphorePermit,
+    exited: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let _process_slot = process_slot;
+        // Cancelled once the child is reaped, by either arm below.
+        let _exited = exited.drop_guard();
         tokio::select! {
             result = child.wait() => {
                 if let Err(error) = result {

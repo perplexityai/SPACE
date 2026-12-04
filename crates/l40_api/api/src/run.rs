@@ -153,6 +153,10 @@ pub enum RunApiError {
     #[error("failed to initialize the API space_creds pool: {0}")]
     CredentialsPool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error(transparent)]
+    TlsInterceptionExemptions(
+        #[from] crate::tls_interception_exemptions::TlsInterceptionExemptionsConfigError,
+    ),
+    #[error(transparent)]
     AppState(#[from] crate::routes::AppStateError),
     #[error("ingress activation service: {0}")]
     Activation(#[from] tonic::Status),
@@ -229,6 +233,10 @@ pub async fn run_with(
         pplx_space_ecw_credential::EcwCredentialKeyring::load_required_from_env()
             .map_err(RunApiError::EcwCredentialConfiguration)?;
     }
+    let tls_interception_exemptions =
+        crate::tls_interception_exemptions::TlsInterceptionExemptions::from_environment(
+            std::env::var(crate::tls_interception_exemptions::ENV_VAR),
+        )?;
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -251,6 +259,7 @@ pub async fn run_with(
         shutdown_token.clone(),
         task_tracker.clone(),
         route_ed25519_authority.map(std::sync::Arc::new),
+        tls_interception_exemptions,
     )
     .await?;
     if let Some(external_console) = external_console {
@@ -259,7 +268,7 @@ pub async fn run_with(
         // written only at startup is exported in one window and then absent,
         // so a monitor on it would see no data instead of the count.
         let listed_accounts = password_session_emails.len();
-        task_tracker.spawn(crate::limiter_liveness::run_heartbeat(
+        task_tracker.spawn(pplx_space_service_lifecycle::run_heartbeat(
             crate::limiter_liveness::HEARTBEAT_INTERVAL,
             shutdown_token.child_token(),
             move || {

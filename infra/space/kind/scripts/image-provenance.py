@@ -101,6 +101,9 @@ PROVENANCE_DIR = STATE_DIR / "provenance"
 # One mark per checkout that ran a writer of the shared build inputs; see
 # lib/shared-build-inputs.sh, which names each by the same hash.
 WRITERS_DIR = PROVENANCE_DIR / "writers"
+# Held exclusively while one probe reads the marks; outside `writers/`, whose
+# every entry is a mark.
+PROBE_LOCK = PROVENANCE_DIR / "writers.probe.lock"
 REVISION_LABEL = "org.opencontainers.image.revision"
 NAMESPACE = "space"
 
@@ -154,22 +157,28 @@ def writer_marks() -> tuple[str, bool]:
 
     A writer touches its mark when it starts, after taking a shared lock on
     it that it holds until it exits, so a mark that is locked belongs to a
-    writer still running.
+    writer still running. The probe's own try-lock is exclusive, so two
+    probes at once would read each other as a writer; Tilt runs up to eight
+    build chains at once, each starting with a snapshot, so probes take turns
+    under `PROBE_LOCK`.
     """
     ours = hashlib.sha256(str(REPO_ROOT).encode()).hexdigest()[:16]
     digest, running = hashlib.sha256(), False
-    for mark in sorted(WRITERS_DIR.glob("*")):
-        if mark.name == ours:
-            continue
-        try:
-            with mark.open() as handle:
-                digest.update(f"{mark.name} {os.fstat(handle.fileno()).st_mtime_ns}\n".encode())
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    running = True
-        except OSError:
-            continue
+    PROBE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with PROBE_LOCK.open("a") as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX)
+        for mark in sorted(WRITERS_DIR.glob("*")):
+            if mark.name == ours:
+                continue
+            try:
+                with mark.open() as handle:
+                    digest.update(f"{mark.name} {os.fstat(handle.fileno()).st_mtime_ns}\n".encode())
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        running = True
+            except OSError:
+                continue
     return digest.hexdigest()[:16], running
 
 

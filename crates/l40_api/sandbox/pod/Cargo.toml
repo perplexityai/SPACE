@@ -13,6 +13,9 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 k8s-openapi = { workspace = true, features = ["v1_32"] }
+pplx-space-node-model = { workspace = true }
+pplx-space-snapshot-model = { workspace = true }
+pplx-space-template-model = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -23,8 +26,9 @@ uuid = { workspace = true, features = ["serde"] }
 # internal
 pplx-space-accounts = { workspace = true, features = ["serde"] }
 pplx-space-byte-size = { workspace = true, features = ["serde"] }
-pplx-space-common-core = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
 pplx-space-env-vars = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 pplx-space-policy-authority = { workspace = true }
 

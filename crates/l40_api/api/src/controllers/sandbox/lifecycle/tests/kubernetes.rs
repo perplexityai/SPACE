@@ -9,24 +9,14 @@ use crate::test_support::kubernetes::{
 };
 
 use super::*;
+use pplx_space_node_registration_store::drain_v2::{
+    drain_v2_columns, finish_v2_cancel, start_v2_drain,
+};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_test_fixtures::{insert_ready_worker_node, ready_worker_node_uid};
 
 async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation
-             ) VALUES (
-                 $1,
-                 '00000000-0000-0000-0000-000000000010',
-                 $2,
-                 'k8s', 'stopped', 'on_node', 1
-             )"
-    ))
-    .bind(sandbox_id)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
-    .await?;
-    Ok(())
+    insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(ActionStamp::Stop)).await
 }
 
 /// Same outcome as on direct. The Kubernetes teardown before the finalize
@@ -34,7 +24,7 @@ async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestRes
 /// retry loop, and its exhausted budget is a retryable contention 503.
 #[tokio::test(flavor = "current_thread")]
 async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
@@ -76,7 +66,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
     );
     let controller = SandboxController::with_cluster_admission(make_substrate(), admission);
     let error = controller
-        .delete_control_plane(&db.pool, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(db.pool.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("every finalize attempt must fail");
 
@@ -100,7 +90,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
 /// finalize deletes the row.
 #[tokio::test(flavor = "current_thread")]
 async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::substrate_with_store;
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
@@ -127,7 +117,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
 
     let controller = SandboxController::new(kubernetes(substrate_with_store(bounded.clone())));
     let error = controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await
         .expect_err("the pre-check cannot read snapshots while DDL holds the table");
 
@@ -144,7 +134,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
     );
 
     controller
-        .delete_control_plane(&bounded, sandbox_id, Some(&sandbox))
+        .delete_control_plane(&Db::from(bounded.clone()), sandbox_id, Some(&sandbox))
         .await
         .map_err(|error| format!("the retry must clear the pre-check and delete: {error}"))?;
     assert!(
@@ -179,8 +169,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         }
         .start()
         .await?;
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, network_policy_generation) VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'k8s', 'paused', 'on_node', $2, 'seed', 'hash-seed', 1)"))
-        .bind(id).bind(node).execute(&db.pool).await?;
+        insert_pooled_sandbox(&db.pool, id, "k8s", Some(node), None, None).await?;
         let pod = insert_live_execution(&db.pool, id, RouteIdentity::Published)
             .await?
             .pod;
@@ -198,15 +187,16 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;
         let controller = SandboxController::new(kubernetes(substrate));
         let mut client = controller
-            .substrate
+            .substrate()
             .runtime_client(
                 id,
                 crate::controllers::substrate::RecoveryCharge::exempt_for_tests(),
             )
             .await?;
         let request = controller
+            .lifecycle
             .resume_request_with_current_policy(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 id,
                 &mut client,
                 crate::controllers::substrate::ActivationOptions {
@@ -249,7 +239,9 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         .expect_err("the fixture's cluster is full");
     let controller = SandboxController::with_cluster_admission(
         kubernetes(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(pool.clone()),
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                pool.clone(),
+            ),
         ),
         crate::test_support::kubernetes::full_cluster_slot_check_admission(&pool),
     );
@@ -262,18 +254,62 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
             Some(SandboxLifecycle::Suspended),
         ] {
             controller
+                .lifecycle
                 .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
                 .await
                 .unwrap_or_else(|error| panic!("{action:?} from {lifecycle:?}: {error:?}"));
         }
     }
     for lifecycle in ["created", "stopped", "suspended"] {
-        let sandbox = crate::controllers::substrate::kubernetes::tests::test_sandbox_with_lifecycle(
-            lifecycle,
-        );
+        let sandbox =
+            crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
+                lifecycle,
+            );
         super::charge_implicit_activation(Some(&admission), &sandbox)
             .await
             .unwrap_or_else(|error| panic!("implicit wake from {lifecycle}: {error:?}"));
+    }
+
+    let backlog_admission =
+        std::sync::Arc::new(crate::test_support::kubernetes::unscheduled_backlog_admission(&pool));
+    assert_eq!(
+        backlog_admission
+            .admit_cold_create()
+            .await
+            .expect_err("the fixture's unscheduled-pod backlog is at the ceiling")
+            .kind(),
+        crate::controllers::substrate::ActivationRejectionKind::UnscheduledPodBacklog,
+    );
+    let backlog_controller = SandboxController::with_cluster_admission(
+        kubernetes(
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                pool.clone(),
+            ),
+        ),
+        crate::test_support::kubernetes::unscheduled_backlog_admission(&pool),
+    );
+    for action in [SandboxAction::Start, SandboxAction::Wake] {
+        for lifecycle in [
+            None,
+            Some(SandboxLifecycle::Created),
+            Some(SandboxLifecycle::Stopped),
+            Some(SandboxLifecycle::Suspended),
+        ] {
+            backlog_controller
+                .lifecycle
+                .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
+                .await
+                .unwrap_or_else(|error| panic!("backlog {action:?} from {lifecycle:?}: {error:?}"));
+        }
+    }
+    for lifecycle in ["created", "stopped", "suspended"] {
+        let sandbox =
+            crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
+                lifecycle,
+            );
+        super::charge_implicit_activation(Some(&backlog_admission), &sandbox)
+            .await
+            .unwrap_or_else(|error| panic!("backlog implicit wake from {lifecycle}: {error:?}"));
     }
     Ok(())
 }
@@ -283,10 +319,10 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
 /// holding the slot until its pending member lapses.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResult {
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         inert_kubernetes_client, substrate_with_store,
     };
-    let Some((_node, redis_url)) = crate::client_concurrency::tests::try_redis_url().await? else {
+    let Some((_node, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
         return Ok(());
     };
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -314,7 +350,7 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
         )
         .with_live_cap(cap.clone()),
     );
-    let alpha = pplx_space_common_core::types::ClientId::parse("alpha")?;
+    let alpha = pplx_space_accounts::ClientId::parse("alpha")?;
     let created = SandboxId::new();
     cap.reserve(&alpha, created)
         .await
@@ -325,9 +361,183 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
         .await
         .expect_err("the created sandbox counts");
 
-    controller.rollback_created_sandbox(&pool, created).await;
+    controller
+        .rollback_created_sandbox(&Db::from(pool.clone()), created)
+        .await;
     cap.precheck(&alpha, SandboxId::new())
         .await
         .expect("the rolled-back create no longer counts");
+    Ok(())
+}
+
+/// No direct twin: the v2 admin route drains only Kubernetes nodes. A stop
+/// or kill of a sandbox whose node has a v2 drain recorded is refused at the
+/// action's entry, with the drain's retryable 503 and `Retry-After`,
+/// before its `*_requested` event, so an operation retrying the refused stop
+/// leaves no orphaned event. A rollback without restart is refused the same
+/// way, before any runtime call. The gate follows the node's persisted drain:
+/// this controller reads no drain v2 switch. Once the node has no drain, the
+/// stop goes on to its runtime as before, emitting its requested event.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> TestResult {
+    use axum::response::IntoResponse as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let db = pg_test_db_with_max_connections(3).await?;
+    let node_id = pplx_space_accounts::NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let node_uid = ready_worker_node_uid(node_id);
+    // A v2 drain as the admin route starts one: `draining` with its start
+    // stamped, then the v2 columns, holding for no time.
+    if !update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the registered node takes the drain".into());
+    }
+    start_v2_drain(&mut *db.pool.acquire().await?, node_id, 0).await?;
+    let generation = drain_v2_columns(&db.pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or("the v2 drain records its status")?
+        .generation;
+    let sandbox_id = SandboxId::new();
+    let network_policy = serde_json::to_value(NetworkPolicyV1::default())?;
+    insert_pooled_sandbox(
+        &db.pool,
+        sandbox_id,
+        "k8s",
+        Some(node_id),
+        Some(&network_policy),
+        Some(ActionStamp::Resume),
+    )
+    .await?;
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .expect("sandbox row exists");
+    let controller = SandboxController::new(kubernetes(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+            db.pool.clone(),
+        ),
+    ));
+    let pool_db = Db::from(db.pool.clone());
+    let act = |action: SandboxAction| {
+        controller.action(
+            &pool_db,
+            sandbox_id,
+            Some(&sandbox),
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native(action.as_str()),
+            action,
+            None,
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+    };
+
+    for (action, requested) in [
+        (SandboxAction::Stop, "stop_requested"),
+        (SandboxAction::Kill, "kill_requested"),
+    ] {
+        let capture = SandboxEventCapture::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let refused = act(action)
+            .await
+            .expect_err("a stop under a v2 drain is refused");
+        drop(guard);
+        assert!(
+            refused.to_string().contains("under a v2 node drain"),
+            "{action}: {refused}"
+        );
+        let response = refused.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{action}"
+        );
+        assert!(
+            response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "{action}"
+        );
+        let emitted = capture.types.lock().unwrap().clone();
+        assert!(
+            !emitted.iter().any(|event_type| event_type == requested),
+            "{action}: a refused stop emits no {requested}; saw {emitted:?}"
+        );
+    }
+
+    let refused = controller
+        .rollback(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox_id,
+            "d-snap".to_owned(),
+            false,
+        )
+        .await
+        .expect_err("a rollback without restart under a v2 drain is refused");
+    assert!(
+        refused.to_string().contains("under a v2 node drain"),
+        "{refused}"
+    );
+    assert_eq!(
+        refused.into_response().status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // The node's drain gone, the stop goes on to the runtime.
+    if !update_drain_columns(
+        &db.pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: None,
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?
+    {
+        return Err("the v2 node takes the undrain".into());
+    }
+    if !finish_v2_cancel(
+        &db.pool,
+        node_id,
+        i64::try_from(generation)?,
+        Some(&node_uid),
+    )
+    .await?
+    {
+        return Err("the undrained v2 node finishes its cancel".into());
+    }
+    let capture = SandboxEventCapture::default();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let answer = act(SandboxAction::Stop).await;
+    drop(guard);
+    if let Err(err) = &answer {
+        assert!(
+            !err.to_string().contains("node drain"),
+            "an undrained node's stop isn't refused by a drain: {err}"
+        );
+    }
+    let emitted = capture.types.lock().unwrap().clone();
+    assert!(
+        emitted
+            .iter()
+            .any(|event_type| event_type == "stop_requested"),
+        "{emitted:?}"
+    );
     Ok(())
 }

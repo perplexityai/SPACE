@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use super::*;
@@ -29,7 +30,7 @@ impl RetentionSink for FakeSink {
         retention: Duration,
         max_records: u32,
         max_delete_per_tick: u32,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         self.requests
             .lock()
             .unwrap()
@@ -118,7 +119,7 @@ async fn store_caps_audit_events_by_newest_rows() -> TestResult {
 }
 
 async fn insert_audit_event(
-    pool: &PgPool,
+    pool: &sqlx::PgPool,
     method: &str,
     path: &str,
     age_days: i64,
@@ -160,17 +161,16 @@ async fn insert_audit_event(
     Ok(())
 }
 
-async fn audit_event_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(sql!("SELECT COUNT(*) FROM admin_audit_events"))
-        .fetch_one(pool)
+async fn audit_event_count(pool: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
+    pplx_space_admin_audit_store::count(pool)
         .await
+        .map_err(sqlx::Error::from)
 }
 
-async fn audit_path_exists(pool: &PgPool, path: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(sql!(
-        "SELECT EXISTS(SELECT 1 FROM admin_audit_events WHERE path = $1)"
-    ))
-    .bind(path)
-    .fetch_one(pool)
-    .await
+async fn audit_path_exists(pool: &sqlx::PgPool, path: &str) -> Result<bool, sqlx::Error> {
+    Ok(pplx_space_admin_audit_store::list_newest(pool, i64::MAX)
+        .await
+        .map_err(sqlx::Error::from)?
+        .iter()
+        .any(|event| event.path == path))
 }

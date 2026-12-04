@@ -25,7 +25,7 @@ use super::*;
 async fn an_operations_read_pins_the_scope_to_read_only()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let wrap = PublicOperationStoreError::Sql;
+    let wrap = |error: sqlx::Error| PublicOperationStoreError::Sql(error.into());
 
     let lock_wait = wrap(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await);
     assert_eq!(

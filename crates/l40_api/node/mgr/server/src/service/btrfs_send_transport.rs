@@ -22,8 +22,10 @@ const ALLOWED: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(LocalRole::Admin),
     UdsPeerPrincipal::Service(pplx_space_host_layout::identities::user_names::SPACE_VOLMGR),
 ];
-/// Capabilities disclose nothing about any source. Sandbox-manager reads them
-/// to decide whether to defer a send; lease operations stay volume-manager's.
+/// Capabilities disclose nothing about any source. Older sandbox-managers read
+/// them to decide whether to defer a send; current ones rely on volume-manager,
+/// which advertises streaming only when `supported` is true. Lease operations
+/// stay volume-manager's.
 const CAPABILITIES_ALLOWED: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),

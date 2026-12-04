@@ -162,9 +162,8 @@ const CLEANUP_SETTLES_INTENT: &str = "cleanup completion settles the persisted i
 #[rustfmt::skip]
 const ALLOWLIST: &[(Node, Node, Disagreement, &str)] = &[
     (Creating,        Created,         AllowedNotRequested, COMPLETION_ONLY),
-    (Creating,        Stopped,         WriteForbidden,      "import completion of a stopped export"),
     (Creating,        Deleting,        RequestForbidden,    "Delete admission supersedes the create episode"),
-    (Creating,        Suspended,       WriteForbidden,      "pool clone and import completion"),
+    (Creating,        Suspended,       WriteForbidden,      "pool clone completion"),
     (Creating,        CleanupRequired, WriteForbidden,      "an interrupted create is handed to cleanup"),
     (Creating,        Quarantined,     AllowedUnwritten,    NO_QUARANTINE_WRITER),
     (Created,         Stopping,        RequestForbidden,    STOP_SETTLED_SOURCE),
@@ -340,8 +339,7 @@ const EDGE_SOURCES: &[(&str, &[Node], Node)] = &[
     ("CREATE_INSERT", &[], Creating),
     ("CREATE_COMPLETE", &[Creating], Created),
     ("CREATE_BASE_SNAPSHOT_COMPLETE", &[Created], Suspended),
-    ("CLONE_OR_IMPORT_COMPLETE_SUSPENDED", &[Creating], Suspended),
-    ("IMPORT_COMPLETE_STOPPED", &[Creating], Stopped),
+    ("CLONE_COMPLETE_SUSPENDED", &[Creating], Suspended),
     ("COLD_START_BEGIN", &[Created, Stopped, Suspended], Starting),
     ("RESTORE_BEGIN", &[Suspended], Restoring),
     ("WARM_START_RESTAGE", &[Created, Stopped], Suspended),

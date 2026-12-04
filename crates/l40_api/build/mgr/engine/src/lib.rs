@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 
 pub use crate::metrics::TemplateBuildErrorKind;
 use pplx_space_accounts::BUILDER_SANDBOX_OWNER;
-use pplx_space_common_core::types::{DEFAULT_TEMPLATE_TAG, TemplateBuildId};
 use pplx_space_content_digest::ContentHash;
 use pplx_space_guest_process::DEFAULT_GUEST_USER;
 use pplx_space_host_layout::identities::group_names;
@@ -38,11 +37,13 @@ use pplx_space_node_mgr_client::proto::{
 };
 use pplx_space_page_cache as page_cache;
 use pplx_space_policy_authority::PolicyAuthority;
+pub(crate) use pplx_space_root_command::command_as_root;
 use pplx_space_sbx_mgr_client::SandboxManagerGrpcClient;
 use pplx_space_sbx_mgr_client::proto::{CreateRequest, DeleteRequest, StartRequest, StopRequest};
 use pplx_space_template_mgr_client::proto::{
     DeleteTemplateBuildRequest, ListTemplatesRequest, RegisterTemplateRequest, TemplateRef,
 };
+use pplx_space_template_model::{DEFAULT_TEMPLATE_TAG, TemplateBuildId};
 use tempfile::TempDir;
 use tracing::Instrument as _;
 
@@ -215,7 +216,7 @@ pub enum BuildError {
         source: semver::Error,
     },
     #[error(transparent)]
-    InvalidSandboxId(#[from] pplx_space_common_core::ids::InvalidSandboxId),
+    InvalidSandboxId(#[from] pplx_space_sandbox_model::ids::InvalidSandboxId),
     #[error(transparent)]
     TemplateRef(#[from] pplx_space_template_mgr_client::TemplateRefFromReferenceError),
     #[error("{0}")]
@@ -338,25 +339,6 @@ where
     .await
 }
 
-pub(crate) fn effective_uid() -> Option<u32> {
-    fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find(|line| line.starts_with("Uid:"))
-        .and_then(|line| line.split_whitespace().nth(2))
-        .and_then(|value| value.parse::<u32>().ok())
-}
-
-pub(crate) fn command_as_root(program: &str) -> Command {
-    if effective_uid() == Some(0) {
-        Command::new(program)
-    } else {
-        let mut cmd = Command::new("sudo");
-        cmd.arg(program);
-        cmd
-    }
-}
-
 /// Name of a build job's staging directory under the template's name dir.
 /// Must stay in sync with template-manager's `RegisterTemplate` staging-dir
 /// validation, which requires this prefix.
@@ -467,6 +449,7 @@ async fn delete_sandbox_best_effort(
             sandbox_id: sandbox_id.to_string(),
             template_filter: None,
             blocking: true,
+            discard_retained_filesystem_reason: None,
         })
         .await
     {
@@ -562,6 +545,7 @@ fn build_vm_create_request(
         route_identity: None,
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
+        required_environment: None,
     };
     if let Some(reference) = environment {
         pplx_space_sbx_mgr_client::environment::bind(&mut request, reference);
@@ -730,6 +714,7 @@ impl TemplateBuilder {
                     template: Some(TemplateRef::try_from(&base)?),
                     vcpu: None,
                     memory_mib: None,
+                    environment_required: false,
                 })
                 .await
                 .map_err(|e| {
@@ -755,7 +740,7 @@ impl TemplateBuilder {
                     "GetTemplate for base '{base_raw}' returned no template"
                 ))
             })?;
-            let base_name = pplx_space_common_core::types::TemplateName::parse(
+            let base_name = pplx_space_template_model::TemplateName::parse(
                 resolved_template.name,
             )
             .map_err(|error| {
@@ -970,7 +955,7 @@ impl TemplateBuilder {
         println!(
             "Booting build VM in namespace {} (sandbox {})...",
             start_resp.namespace,
-            pplx_space_common_core::ids::sandbox_label(&sandbox_id)?,
+            pplx_space_sandbox_model::ids::sandbox_label(&sandbox_id)?,
         );
 
         // Wait for SSH
@@ -1156,15 +1141,15 @@ impl TemplateBuilder {
         let sandbox_metadata_path =
             pplx_space_host_layout::paths::sandbox_metadata_path(&sandbox_id);
         let execution = match tokio::fs::read(&sandbox_metadata_path).await {
-            Ok(bytes) => serde_json::from_slice::<
-                pplx_space_common_core::types::SandboxArtifactMetadata,
-            >(&bytes)
-            .map_err(|error| {
-                BuildError::message(format!(
-                    "invalid sandbox runtime metadata {sandbox_metadata_path}: {error}"
-                ))
-            })
-            .map(|metadata| metadata.execution),
+            Ok(bytes) => {
+                serde_json::from_slice::<pplx_space_artifact_model::SandboxArtifactMetadata>(&bytes)
+                    .map_err(|error| {
+                        BuildError::message(format!(
+                            "invalid sandbox runtime metadata {sandbox_metadata_path}: {error}"
+                        ))
+                    })
+                    .map(|metadata| metadata.execution)
+            }
             Err(source) => Err(BuildError::Io {
                 operation: "read sandbox runtime metadata",
                 source,
@@ -1177,6 +1162,7 @@ impl TemplateBuilder {
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
+                discard_retained_filesystem_reason: None,
             })
             .await
             .map_err(|e| BuildError::message(format!("sandbox delete failed: {e}")))?;
@@ -2331,7 +2317,7 @@ fn extract_requested_tar_payload(
 
 fn requested_tar_entry_target(path: &Path, source_path: &Path, staged: &Path) -> Option<PathBuf> {
     path.strip_prefix(source_path).ok().map(|relative_path| {
-        if relative_path.as_os_str().is_empty() {
+        if relative_path.is_empty() {
             staged.to_path_buf()
         } else {
             staged.join(relative_path)
@@ -2464,7 +2450,7 @@ fn validate_supported_tar_entry(
 }
 
 fn validate_tar_entry_path(path: &Path) -> Result<(), SshError> {
-    if path.as_os_str().is_empty() {
+    if path.is_empty() {
         return Err(SshError::CopyPayload(
             "tar payload contains empty entry path".into(),
         ));
@@ -2493,7 +2479,7 @@ fn validate_tar_entry_path(path: &Path) -> Result<(), SshError> {
 /// virtual cursor would step above the staging root. Absolute targets and
 /// any `RootDir` / `Prefix` components are rejected outright.
 fn validate_tar_symlink_target(link_path: &Path, target: &Path) -> Result<(), SshError> {
-    if target.as_os_str().is_empty() {
+    if target.is_empty() {
         return Err(SshError::CopyPayload(format!(
             "tar payload symlink {} has empty target",
             link_path.display()

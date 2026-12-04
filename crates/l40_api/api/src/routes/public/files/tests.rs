@@ -1,5 +1,4 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_guest_process::GuestUserName;
 use pplx_space_native_files::limits::{
     FILE_WRITE_CHUNK_BYTES, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES,
@@ -9,6 +8,7 @@ use pplx_space_native_files::{
     spaced_mkdir_request, write_parent_directory,
 };
 use pplx_space_public_api::{FileEventKind, FileType, PublicSandboxId};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{SpacedFileInfo, SpacedFileType, spaced_write_request};
 
 use super::*;
@@ -178,9 +178,9 @@ async fn a_full_sandbox_disk_is_not_a_retryable_rate_limit() {
     let mut storage_full =
         tonic::Status::resource_exhausted("No space left on device (os error 28)");
     storage_full.metadata_mut().insert(
-        pplx_space_common_core::spaced::ERROR_REASON_METADATA_KEY,
+        pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,
         tonic::metadata::MetadataValue::from_static(
-            pplx_space_common_core::spaced::GUEST_STORAGE_FULL,
+            pplx_space_guest_process::status::GUEST_STORAGE_FULL,
         ),
     );
     let (status, full) = envelope(storage_full).await;
@@ -200,6 +200,46 @@ async fn a_full_sandbox_disk_is_not_a_retryable_rate_limit() {
         let (status, envelope) = envelope(tonic::Status::resource_exhausted(other)).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{other}");
         assert_eq!(envelope.code, PublicErrorCode::RateLimited, "{other}");
+    }
+}
+
+/// A file call refused because the sandbox is at rest and may not be woken
+/// answers as `createCommand` does: a non-retryable `conflict` whose details
+/// name the reason, the state and the request that wakes it. A mutation the
+/// sandbox never saw answers the same.
+#[tokio::test]
+async fn a_sandbox_at_rest_answers_with_the_command_refusal_details() {
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+    use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+    use pplx_space_sandbox_model::SandboxLifecycle;
+
+    let sandbox_id = SandboxId::new();
+    let refusal = || {
+        ControllerError::sandbox_not_running(
+            crate::controllers::SandboxNotRunning {
+                sandbox_id,
+                lifecycle: SandboxLifecycle::Suspended,
+            },
+            "sandbox is not running",
+        )
+    };
+    for response in [
+        controller_error(refusal()).into_response(),
+        unprotected_mutation_error(refusal()).into_response(),
+    ] {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(envelope.code, PublicErrorCode::Conflict);
+        assert!(!envelope.retryable);
+        assert_eq!(
+            envelope.details,
+            pplx_space_public_api::sandbox_not_running_details(
+                sandbox_id.into(),
+                &pplx_space_public_api::SandboxLifecycleState::Suspended,
+            )
+        );
     }
 }
 
@@ -391,11 +431,21 @@ mod batch_body_limits {
         body::Body,
         http::{Method, Request},
     };
-    use pplx_space_common_core::sql;
+    use pplx_space_accounts::{ApiKeyId, OrgId, UserId};
+    use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
     use pplx_space_db_test_fixtures::{
         SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db,
     };
+    use pplx_space_execution_spec::DiskIoLimits;
+    use pplx_space_sandbox_store::{
+        SandboxCreate,
+        action_stamp::{ActionStamp, stamp_action_lifecycle},
+        insert_unplaced,
+    };
     use serde_json::{Value, json};
+    use sqlx::PgPool;
+    use std::collections::BTreeMap;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -411,25 +461,8 @@ mod batch_body_limits {
     /// owner scope and reach the handler's body extraction and validation.
     pub(super) async fn fixture() -> TestDbResult<Fixture> {
         let db = pg_test_db().await?;
-        sqlx::query(sql!(
-            "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-             VALUES ($1, $2, 'native-file-write-limit', $3, ARRAY['native'])"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_ORG_ID)
-        .bind(crate::auth::hash_token(KEY))
-        .execute(&db.pool)
-        .await?;
-        let sandbox_id = PublicSandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-             VALUES ($1, $2, $3, 'stopped', 1)"
-        ))
-        .bind(sandbox_id.as_uuid())
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .execute(&db.pool)
-        .await?;
+        insert_creatorless_key(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::from(seed_stopped_sandbox(&db.pool).await?);
         let state = AppState::from_pool(db.pool.clone()).await?;
         let app = Router::new()
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
@@ -439,6 +472,103 @@ mod batch_body_limits {
             app,
             sandbox_id,
         })
+    }
+
+    /// A Native key for `KEY` with no creator, as a key whose creating user
+    /// was deleted has: `api_keys.created_by` is `ON DELETE SET NULL`.
+    async fn insert_creatorless_key(pool: &PgPool) -> TestDbResult<()> {
+        let org_id = OrgId::from_uuid(SEED_ORG_ID);
+        let creator = UserId::new();
+        users::create_user(
+            pool,
+            NewUser {
+                id: creator,
+                email: format!("native-file-write-limit-{creator}@example.com"),
+                password_hash: "x".to_string(),
+                display_name: "Native File Write Limit".to_string(),
+                org_id,
+                role: UserRole::Member,
+            },
+        )
+        .await?;
+        api_keys::create_api_key(
+            pool,
+            CreateApiKey {
+                id: ApiKeyId::from_uuid(Uuid::now_v7()),
+                org_id,
+                name: "native-file-write-limit",
+                key_hash: &crate::auth::hash_token(KEY),
+                created_by: creator,
+                allowed_surfaces: &[ApiSurface::Native],
+            },
+        )
+        .await?;
+        if !users::delete_user(pool, creator).await? {
+            return Err("the key's creator is missing".into());
+        }
+        Ok(())
+    }
+
+    /// A sandbox of the seed org created on a Direct node and then stopped,
+    /// which keeps its node.
+    pub(super) async fn seed_stopped_sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
+        let id = SandboxId::new();
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: "space",
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
+        .await?;
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        if !pplx_space_sandbox_store::create::finalize_created(
+            pool,
+            id,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err(format!("sandbox {id}: the create's finalize was refused").into());
+        }
+        if !stamp_action_lifecycle(pool, id, ActionStamp::Stop).await? {
+            return Err(format!("sandbox {id}: the stop stamp was refused").into());
+        }
+        Ok(id)
     }
 
     /// Serialize `body`, then pad it with trailing JSON whitespace to exactly
@@ -634,14 +764,14 @@ mod batch_body_limits {
 /// on to the sandbox and fails there; a refused one is answered with
 /// `idempotency_conflict` before the sandbox is asked anything.
 mod key_binding {
-    use super::batch_body_limits::{Fixture, KEY, fixture};
+    use super::batch_body_limits::{Fixture, KEY, fixture, seed_stopped_sandbox};
     use super::*;
     use axum::{
         body::Body,
         http::{Method, Request},
     };
-    use pplx_space_common_core::sql;
-    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult};
+    use pplx_space_db_test_fixtures::TestDbResult;
+    use pplx_space_sql_locator::sql;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -728,16 +858,7 @@ mod key_binding {
         )
         .await?;
 
-        let other = PublicSandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-             VALUES ($1, $2, $3, 'stopped', 1)"
-        ))
-        .bind(other.as_uuid())
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .execute(&fixture.db.pool)
-        .await?;
+        let other = PublicSandboxId::from(seed_stopped_sandbox(&fixture.db.pool).await?);
         let key = "file-write-binding";
         let (status, body) = post(
             &fixture,
@@ -803,7 +924,7 @@ mod key_binding {
                 .body(Body::from(serde_json::to_vec(&write(b"first"))?))?;
             tokio::spawn(app.oneshot(request))
         };
-        crate::test_support::wait_until_blocked_by(&mut held).await?;
+        crate::test_support::wait_until_blocked_by(&mut *held).await?;
         assert!(
             !retry.is_finished(),
             "the bound write did not wait on runtime acquisition, so the lock proves nothing"
@@ -891,7 +1012,7 @@ async fn only_a_guest_missing_path_carries_the_path_detail() {
         (code, serde_json::from_slice(&body).unwrap())
     }
     let missing_path = || {
-        pplx_space_common_grpc::mark_guest_path_not_found(tonic::Status::not_found(
+        pplx_space_rpc_status_protocol::mark_guest_path_not_found(tonic::Status::not_found(
             "No such file or directory (os error 2)",
         ))
     };
@@ -1002,7 +1123,7 @@ mod write_creating_parents {
     use super::*;
 
     fn missing_path() -> ControllerError {
-        ControllerError::from(pplx_space_common_grpc::mark_guest_path_not_found(
+        ControllerError::from(pplx_space_rpc_status_protocol::mark_guest_path_not_found(
             tonic::Status::not_found("No such file or directory (os error 2)"),
         ))
     }
@@ -1132,4 +1253,39 @@ mod write_creating_parents {
         assert_eq!(status_of(result), StatusCode::NOT_FOUND);
         assert_eq!(guest.writes.borrow().len(), 2, "retried once only");
     }
+}
+
+/// A read the guest refuses before its first chunk, as it refuses a
+/// directory, answers with that refusal instead of a 200 and an aborted body;
+/// a read that starts streams every chunk.
+#[tokio::test]
+async fn a_read_refused_before_its_first_chunk_answers_with_the_refusal() {
+    use http_body_util::BodyExt;
+    use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+    use pplx_space_sbx_mgr_client::proto::SpacedFileChunk;
+
+    let refused = stream::iter([Err(tonic::Status::failed_precondition(
+        "Is a directory (os error 21)",
+    ))]);
+    let response = read_response(refused)
+        .await
+        .expect_err("the refusal is the answer")
+        .into_response();
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(envelope.code, PublicErrorCode::FailedPrecondition);
+    assert_eq!(envelope.message, "Is a directory (os error 21)");
+
+    let chunk = |data: &'static [u8]| {
+        Ok(SpacedFileChunk {
+            data: data.to_vec().into(),
+        })
+    };
+    let response = read_response(stream::iter([chunk(b"hel"), chunk(b"lo")]))
+        .await
+        .expect("a read whose first chunk arrives starts");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"hello");
 }

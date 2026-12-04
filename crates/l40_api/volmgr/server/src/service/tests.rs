@@ -5,12 +5,10 @@ async fn copy_jobs_deduplicate_live_work_without_claiming_a_pull_writer_barrier(
     let temp = tempfile::tempdir().unwrap();
     let service = test_service(&temp).await;
     let request = crate::proto::CopyObjectRequest {
-        subject_id: format!(
-            "sandbox:{}",
-            pplx_space_common_core::types::SandboxId::new()
-        ),
+        subject_id: format!("sandbox:{}", pplx_space_sandbox_model::SandboxId::new()),
         source_s3_uri: "s3://example-artifacts/source?region=us-east-1".into(),
         destination_s3_uri: "s3://example-artifacts/destination?region=us-east-1".into(),
+        destination_storage_class: None,
     };
     let denied = service
         .submit_copy_object(service_request(request.clone(), users::SPACE_TMPLMGR))
@@ -59,6 +57,63 @@ async fn copy_jobs_deduplicate_live_work_without_claiming_a_pull_writer_barrier(
         .expect_err("S3 copies cannot promise the pull cancellation writer barrier");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert_eq!(service.worker.list_jobs(None, None, 100).unwrap().len(), 1);
+
+    use crate::proto::CopyStorageClass;
+    for invalid in [None, Some(CopyStorageClass::Unspecified as i32), Some(42)] {
+        let invalid = crate::proto::CopyObjectRequest {
+            destination_storage_class: invalid,
+            ..request.clone()
+        };
+        assert_eq!(
+            service
+                .submit_classed_copy_object(root_request(invalid))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    let mut classed_ids = Vec::new();
+    for class in [CopyStorageClass::Hot, CopyStorageClass::Cold] {
+        let classed = crate::proto::CopyObjectRequest {
+            destination_storage_class: Some(class as i32),
+            ..request.clone()
+        };
+        let error = service
+            .submit_classed_copy_object(service_request(classed.clone(), users::SPACE_TMPLMGR))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let error = service
+            .submit_copy_object(root_request(classed.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let reply = service
+                .submit_classed_copy_object(root_request(classed.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            let job = service
+                .worker
+                .get_job(&reply.job_id.parse().unwrap())
+                .unwrap()
+                .unwrap();
+            let payload: crate::proto::CopyObjectRequest = job.payload_as().unwrap();
+            assert_eq!(payload.destination_storage_class, Some(class as i32));
+            assert_eq!(
+                job_to_proto(job).unwrap().s3_uri,
+                request.destination_s3_uri
+            );
+            ids.push(reply.job_id);
+        }
+        assert_eq!(ids[0], ids[1]);
+        classed_ids.push(ids.pop().unwrap());
+    }
+    assert_ne!(classed_ids[0], classed_ids[1]);
+    assert_eq!(service.worker.list_jobs(None, None, 100).unwrap().len(), 3);
 }
 
 #[test]
@@ -112,7 +167,6 @@ fn completed_push_reuse_is_limited_to_immutable_snapshot_artifacts() {
         pplx_space_common_jobs::DuplicatePolicy::ReuseExisting
     );
 }
-use std::sync::Arc;
 
 #[derive(Clone)]
 struct BlockingExecutor;
@@ -151,11 +205,18 @@ fn service_request<T>(
     request_from_peer(message, user.uid, user.primary_group.gid)
 }
 
+const TEST_DB: &str = "volume-manager.db";
+
 async fn test_service(temp: &tempfile::TempDir) -> VolumeManagerService {
-    let db_path = temp.path().join("volume-manager.db");
-    crate::run::migrate_volume_manager_db(&db_path)
+    pplx_space_volmgr_store::database::migrate(&temp.path().join(TEST_DB))
         .await
         .unwrap();
+    service_over_migrated_db(temp)
+}
+
+/// The service over `temp`'s database, which the caller has already migrated.
+fn service_over_migrated_db(temp: &tempfile::TempDir) -> VolumeManagerService {
+    let db_path = temp.path().join(TEST_DB);
     VolumeManagerService::new(
         db_path.to_str().expect("utf8 db path"),
         temp.path().join("staging"),
@@ -175,6 +236,14 @@ async fn test_service(temp: &tempfile::TempDir) -> VolumeManagerService {
 async fn btrfs_resubmission_reuses_live_or_completed_jobs_but_restages_terminal_failures() {
     use pplx_space_common_jobs::{JobStatus, db as jobs};
 
+    // Each status starts from a copy of one migrated database, and its
+    // connection skips fsync. A migration per status and an fsync per commit
+    // were most of this test's time on a busy disk, and no assertion here
+    // depends on a commit surviving a crash.
+    let template = tempfile::tempdir().unwrap();
+    pplx_space_volmgr_store::database::migrate(&template.path().join(TEST_DB))
+        .await
+        .unwrap();
     for status in [
         JobStatus::Pending,
         JobStatus::Running,
@@ -184,7 +253,14 @@ async fn btrfs_resubmission_reuses_live_or_completed_jobs_but_restages_terminal_
         JobStatus::Cancelled,
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let service = test_service(&temp).await;
+        std::fs::copy(template.path().join(TEST_DB), temp.path().join(TEST_DB)).unwrap();
+        let service = service_over_migrated_db(&temp);
+        service
+            .lock_db()
+            .unwrap()
+            .raw()
+            .pragma_update(None, "synchronous", "OFF")
+            .unwrap();
         let request = crate::proto::PushBtrfsSendRequest {
             sandbox_id: uuid::Uuid::now_v7().to_string(),
             source_id: uuid::Uuid::now_v7().to_string(),
@@ -210,23 +286,23 @@ async fn btrfs_resubmission_reuses_live_or_completed_jobs_but_restages_terminal_
             match status {
                 JobStatus::Pending => true,
                 JobStatus::Running => {
-                    assert!(jobs::mark_job_running(&conn, &first_id).unwrap());
+                    assert!(jobs::mark_job_running(conn.raw(), &first_id).unwrap());
                     true
                 }
                 JobStatus::Cancelling | JobStatus::Cancelled => {
-                    jobs::request_job_cancellation(&conn, &first_id).unwrap();
+                    jobs::request_job_cancellation(conn.raw(), &first_id).unwrap();
                     if status == JobStatus::Cancelled {
-                        assert!(jobs::mark_job_cancelled(&conn, &first_id).unwrap());
+                        assert!(jobs::mark_job_cancelled(conn.raw(), &first_id).unwrap());
                     }
                     status == JobStatus::Cancelling
                 }
                 JobStatus::Completed => {
-                    assert!(jobs::mark_job_running(&conn, &first_id).unwrap());
-                    assert!(jobs::complete_job(&conn, &first_id, 42).unwrap());
+                    assert!(jobs::mark_job_running(conn.raw(), &first_id).unwrap());
+                    assert!(jobs::complete_job(conn.raw(), &first_id, 42).unwrap());
                     true
                 }
                 JobStatus::Failed => {
-                    jobs::fail_job_permanent(&conn, &first_id, "upload failed", None).unwrap();
+                    jobs::fail_job_permanent(conn.raw(), &first_id, "upload failed", None).unwrap();
                     false
                 }
             }
@@ -362,6 +438,89 @@ async fn closing_admission_rejects_mutations() {
     .await
     .expect_err("handoff must reject cancellation before reading its selector");
     assert_eq!(cancel.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn handing_off_persists_queued_submissions_for_the_successor() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = test_service(&temp).await;
+    let pull = || PullFileRequest {
+        subject_id: "sandbox:019d84bd-280d-7331-99c6-b63377f3a3a2".to_string(),
+        s3_uri: "s3://bucket/snapshots/a/memfile?region=us-east-2".to_string(),
+        local_path: "/space/cache/replacements/download-7b47".to_string(),
+        ..Default::default()
+    };
+    service.transfer_admission().hand_off();
+    service.worker().stop_starting_jobs();
+
+    let job_id =
+        VolumeManager::submit_pull_file(&service, service_request(pull(), users::SPACE_SBXMGR))
+            .await
+            .expect("a queued submission is persisted while handing off")
+            .into_inner()
+            .job_id;
+    let job = service
+        .worker()
+        .get_job(&job_id.parse().unwrap())
+        .unwrap()
+        .expect("persisted job");
+    assert_eq!(job.status, "pending");
+
+    let blocking = VolumeManager::pull_file(&service, service_request(pull(), users::SPACE_SBXMGR))
+        .await
+        .expect_err("a transfer the caller waits for is refused while handing off");
+    assert_eq!(blocking.code(), tonic::Code::Unavailable);
+
+    let wait = tokio::spawn({
+        let service = service.clone();
+        let job_id = job_id.clone();
+        async move {
+            VolumeManager::wait_transfer_job(
+                &service,
+                service_request(GetTransferJobRequest { job_id }, users::SPACE_SBXMGR),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!wait.is_finished(), "the job is still pending");
+    service.transfer_admission().end_waits();
+    let ended = tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .expect("ending waits answers a wait for a job left to the successor")
+        .unwrap()
+        .expect_err("the successor finishes the job");
+    assert_eq!(ended.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn staging_orphan_sweep_keeps_inputs_of_artifact_pushes_left_to_the_successor() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = test_service(&temp).await;
+    service.worker().stop_starting_jobs();
+    let staged = temp.path().join("staging").join("artifact-entry");
+    let orphan = temp.path().join("staging").join("orphan");
+    std::fs::write(&staged, b"entry").unwrap();
+    std::fs::write(&orphan, b"orphan").unwrap();
+    let mut artifact = sample_artifact();
+    artifact.entries[0].staged_path = Some(staged.to_string_lossy().into_owned());
+    service
+        .worker()
+        .submit(
+            PUSH_ARTIFACT_KIND,
+            &artifact.to_json(),
+            Some(&artifact.subject_id),
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(service.cleanup_staging_orphans().unwrap(), 1);
+
+    assert!(
+        staged.exists(),
+        "a pending artifact push keeps its staged input"
+    );
+    assert!(!orphan.exists());
 }
 
 #[tokio::test]
@@ -945,29 +1104,22 @@ fn pull_job_failure_status_preserves_typed_reason_and_retry_semantics() {
     );
 }
 
-fn test_worker() -> (
-    Arc<Mutex<rusqlite::Connection>>,
-    BackgroundWorker<BlockingExecutor>,
-) {
+fn test_worker() -> (SharedConnection, JobWorker<BlockingExecutor>) {
     test_worker_with_active_limit(1)
 }
 
 fn test_worker_with_active_limit(
     active_job_limit: usize,
-) -> (
-    Arc<Mutex<rusqlite::Connection>>,
-    BackgroundWorker<BlockingExecutor>,
-) {
+) -> (SharedConnection, JobWorker<BlockingExecutor>) {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    for migration in sqlx::migrate!("../../../../db/common")
+    for migration in pplx_space_volmgr_store::database::COMMON_MIGRATOR
         .iter()
         .filter(|migration| migration.migration_type.is_up_migration())
     {
         conn.execute_batch(migration.sql.as_ref()).unwrap();
     }
-    let db = Arc::new(Mutex::new(conn));
-    let worker = BackgroundWorker::new(
-        Arc::clone(&db),
+    let db = SharedConnection::new(pplx_space_volmgr_store::Connection::from_raw(conn));
+    let worker = db.background_worker(
         BlockingExecutor,
         WorkerConfig::new(1, Duration::from_secs(60), 3)
             .with_kind_concurrency(PULL_KIND, 2)
@@ -999,7 +1151,7 @@ fn transfer_scope_lookup_is_not_hidden_by_newer_terminal_jobs() {
     };
     let conn = db.lock().unwrap();
     pplx_space_common_jobs::db::insert_job(
-        &conn,
+        conn.raw(),
         pplx_space_common_jobs::db::InsertJob {
             job_id: &"019d84bd-280d-7331-99c6-b63377f3a3a5".parse().unwrap(),
             kind: PULL_KIND,
@@ -1012,13 +1164,19 @@ fn transfer_scope_lookup_is_not_hidden_by_newer_terminal_jobs() {
         },
     )
     .unwrap();
-    conn.execute(
+    // Submitted long before the newer jobs below.
+    conn.raw().execute(
         "UPDATE jobs SET created_at = '2000-01-01 00:00:00' WHERE job_id = '019d84bd-280d-7331-99c6-b63377f3a3a5'",
         [],
     )
     .unwrap();
-    conn.execute_batch(
-        "WITH RECURSIVE seq(value) AS (
+    // 10,000 newer terminal jobs put the scoped job beyond a scan of the
+    // newest 10,000 rows.
+    // Writing them one by one through the job queue overruns the test time
+    // budget, so one statement writes them.
+    conn.raw()
+        .execute_batch(
+            "WITH RECURSIVE seq(value) AS (
              VALUES(1)
              UNION ALL
              SELECT value + 1 FROM seq WHERE value < 10000
@@ -1027,8 +1185,8 @@ fn transfer_scope_lookup_is_not_hidden_by_newer_terminal_jobs() {
          SELECT printf('terminal-%05d', value), 'pull', 'completed', '{}',
                 printf('2026-01-01 00:00:%05d', value)
            FROM seq;",
-    )
-    .unwrap();
+        )
+        .unwrap();
 
     assert_eq!(
         transfer_scope_job_ids(&conn, scope).unwrap(),
@@ -1089,7 +1247,7 @@ async fn submit_pull_does_not_reuse_job_with_different_materialization() {
     {
         let conn = db.lock().unwrap();
         pplx_space_common_jobs::db::insert_job(
-            &conn,
+            conn.raw(),
             pplx_space_common_jobs::db::InsertJob {
                 job_id: &"019d84bd-280d-7331-99c6-b63377f3a3a6".parse().unwrap(),
                 kind: "pull",
@@ -1111,22 +1269,16 @@ async fn submit_pull_does_not_reuse_job_with_different_materialization() {
         "019d84bd-280d-7331-99c6-b63377f3a3a6",
         "an enabled pull must not reuse an in-flight disabled pull"
     );
-    let conn = db.lock().unwrap();
-    let count: i64 = conn
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(
         count, 2,
         "different materialization postconditions need distinct jobs"
     );
-    let persisted: String = conn
-        .query_row(
-            "SELECT payload FROM jobs WHERE job_id = ?1",
-            ["019d84bd-280d-7331-99c6-b63377f3a3a6"],
-            |row| row.get(0),
-        )
+    let persisted = worker
+        .get_job(&"019d84bd-280d-7331-99c6-b63377f3a3a6".parse().unwrap())
+        .unwrap()
         .unwrap();
-    let persisted = TransferPayload::from_json(&persisted).unwrap();
+    let persisted = TransferPayload::from_json(&persisted.payload).unwrap();
     assert_eq!(
         persisted.materialization_mode,
         MaterializationMode::Disabled,
@@ -1136,7 +1288,7 @@ async fn submit_pull_does_not_reuse_job_with_different_materialization() {
 
 #[tokio::test]
 async fn pull_artifact_does_not_reuse_job_with_different_materialization() {
-    let (db, worker) = test_worker_with_active_limit(2);
+    let (_db, worker) = test_worker_with_active_limit(2);
     let mut disabled = sample_artifact();
     disabled.encryption = None;
     let disabled_key =
@@ -1190,11 +1342,7 @@ async fn pull_artifact_does_not_reuse_job_with_different_materialization() {
         enabled_job, shadow_job,
         "enabled and shadow artifact pulls have different postconditions"
     );
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(
         count, 3,
         "different artifact materialization postconditions need distinct jobs"
@@ -1325,7 +1473,7 @@ async fn pull_artifact_retry_only_reuses_the_requested_materialization_mode() {
 
 #[tokio::test]
 async fn pull_artifact_retry_blocks_incompatible_legacy_live_job() {
-    let (db, worker) = test_worker();
+    let (_db, worker) = test_worker();
     let mut legacy = sample_artifact();
     legacy.encryption = None;
     legacy.entries = vec![entry("rootfs", "s3://b/snap/rootfs?region=us-east-2")];
@@ -1356,11 +1504,7 @@ async fn pull_artifact_retry_blocks_incompatible_legacy_live_job() {
     .expect_err("a scoped retry must not enqueue beside an incompatible legacy live job");
 
     assert_eq!(error.code(), tonic::Code::Unavailable);
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
-        .unwrap();
+    let count = worker.list_jobs(None, None, u32::MAX).unwrap().len();
     assert_eq!(count, 1, "the retry must not enqueue duplicate work");
 }
 
@@ -1417,8 +1561,8 @@ async fn pull_artifact_retry_allows_scoped_job_after_incompatible_legacy_complet
         .unwrap();
     {
         let conn = db.lock().unwrap();
-        assert!(pplx_space_common_jobs::db::mark_job_running(&conn, &legacy_job).unwrap());
-        assert!(pplx_space_common_jobs::db::complete_job(&conn, &legacy_job, 0).unwrap());
+        assert!(pplx_space_common_jobs::db::mark_job_running(conn.raw(), &legacy_job).unwrap());
+        assert!(pplx_space_common_jobs::db::complete_job(conn.raw(), &legacy_job, 0).unwrap());
     }
     let scoped_assignment = MaterializationAssignment {
         mode: MaterializationMode::Enabled,
@@ -1522,7 +1666,7 @@ async fn submit_pull_preserves_unspecified_artifact_for_canonical_path() {
 
 #[tokio::test]
 async fn protected_priority_pull_is_admitted_when_default_band_is_full() {
-    let (db, worker) = test_worker();
+    let (_db, worker) = test_worker();
     let request = |name: &str, priority: i32| PullFileRequest {
         subject_id: "sandbox:019d84bd-280d-7331-99c6-b63377f3a3a2".to_string(),
         s3_uri: format!("s3://bucket/snapshots/a/{name}?region=us-east-2"),
@@ -1554,14 +1698,7 @@ async fn protected_priority_pull_is_admitted_when_default_band_is_full() {
     );
     let reserved = reserved.unwrap();
     assert_eq!(
-        db.lock()
-            .unwrap()
-            .query_row(
-                "SELECT priority FROM jobs WHERE job_id = ?1",
-                [reserved],
-                |row| row.get::<_, i32>(0),
-            )
-            .unwrap(),
+        worker.get_job(&reserved).unwrap().unwrap().priority.get(),
         100
     );
 }
@@ -1723,4 +1860,88 @@ fn classify_artifact_retry_rejects_divergent_wrap_on_pull() {
         .unwrap()
         .is_some()
     );
+}
+
+/// A node-manager on a socket in `dir` that answers only
+/// `GetBtrfsSendCapabilities`, with `supported`, until the test ends.
+fn btrfs_send_node_manager(
+    dir: &tempfile::TempDir,
+    supported: bool,
+) -> pplx_space_node_mgr_client::NodeManagerGrpcClient {
+    use pplx_space_node_mgr_client::proto::{
+        GetBtrfsSendCapabilitiesRequest, GetBtrfsSendCapabilitiesResponse,
+    };
+    let socket = dir.path().join("node-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                if request.uri().path() == "/space.node.v1.NodeManager/GetBtrfsSendCapabilities" {
+                    let answer = tower::service_fn(
+                        move |_: Request<GetBtrfsSendCapabilitiesRequest>| async move {
+                            Ok::<_, Status>(Response::new(GetBtrfsSendCapabilitiesResponse {
+                                supported,
+                                ..Default::default()
+                            }))
+                        },
+                    );
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        GetBtrfsSendCapabilitiesResponse,
+                        GetBtrfsSendCapabilitiesRequest,
+                    >::default())
+                    .unary(answer, request)
+                    .await
+                } else {
+                    Status::unimplemented(request.uri().path().to_owned()).into_http()
+                },
+            )
+        },
+    );
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(listener),
+    ));
+    pplx_space_node_mgr_client::lazy_at(&socket)
+}
+
+/// Whether `get_push_capabilities` advertises btrfs-send pushes when the
+/// service is configured for them and asks `node_manager`.
+async fn advertises_btrfs_send(
+    node_manager: pplx_space_node_mgr_client::NodeManagerGrpcClient,
+) -> bool {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = test_service(&temp).await;
+    service.btrfs_push_enabled = true;
+    service.node_manager = Some(node_manager);
+    service
+        .get_push_capabilities(service_request(
+            crate::proto::GetPushCapabilitiesRequest {},
+            users::SPACE_SBXMGR,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .btrfs_send
+}
+
+/// Sandbox-manager defers a capture's send only on this answer, so an
+/// unreachable node-manager must read as no btrfs-send support. The socket
+/// does not exist, so the call fails at once rather than at the 1 s bound.
+#[tokio::test]
+async fn push_capabilities_refuse_btrfs_send_when_node_manager_is_unreachable() {
+    let sockets = tempfile::tempdir().unwrap();
+    let absent = pplx_space_node_mgr_client::lazy_at(&sockets.path().join("absent.sock"));
+    assert!(!advertises_btrfs_send(absent).await);
+}
+
+#[tokio::test]
+async fn push_capabilities_refuse_btrfs_send_when_node_manager_does_not_support_it() {
+    let sockets = tempfile::tempdir().unwrap();
+    assert!(!advertises_btrfs_send(btrfs_send_node_manager(&sockets, false)).await);
+}
+
+#[tokio::test]
+async fn push_capabilities_advertise_btrfs_send_when_node_manager_supports_it() {
+    let sockets = tempfile::tempdir().unwrap();
+    assert!(advertises_btrfs_send(btrfs_send_node_manager(&sockets, true)).await);
 }

@@ -28,7 +28,7 @@
 //! - T6f `t6f_kube_node_gone_threads_observed_uid_into_delete`
 //! - T6g `t6g_mark_lost_disabled_leaves_blocking_sandboxes_suspended`
 //! - T6h `t6h_mark_lost_enabled_marks_blocking_sandboxes_and_threads_uid`
-//! - T6i `t6i_mark_lost_not_attempted_without_snapshot_blockers`
+//! - T6i `t6i_mark_lost_dispatches_on_resident_or_snapshot_blockers_without_drift`
 //! - T6j `t6j_mark_lost_db_error_parks_without_counting`
 //! - T6k `t6k_mark_lost_empty_result_counts_nothing`
 //! - T7 `t7_unregistered_node_skips_with_lookup_error`
@@ -48,7 +48,7 @@
 //! - W2 `w2_refusal_warn_state_pruned_when_node_leaves_drained_list`
 
 use pplx_space_accounts::NodeId;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -945,34 +945,39 @@ async fn t6h_mark_lost_enabled_marks_blocking_sandboxes_and_threads_uid() {
 }
 
 #[tokio::test]
-async fn t6i_mark_lost_not_attempted_without_snapshot_blockers() {
-    // A refusal whose only refusers are identity/resident guards has no
-    // mark-lost candidates: uid drift defers to the inventory reflector and
-    // an active resident is a divergence to investigate, not auto-clear.
-    let node = NodeId::new();
-    let sink = FakeSink::new();
-    sink.set_drained_list(vec![node]);
-    sink.set_phase(node, PHASE_DRAINED);
-    sink.set_keep_error(node, AnnotationLookupError::KubeNodeGone);
-    sink.set_instance_terminated(node);
-    sink.set_delete_refused(
-        node,
-        OrphanDeleteRefusal {
-            uid_mismatch: true,
-            active_residents: 1,
-            ..OrphanDeleteRefusal::default()
-        },
-    );
-
-    let reconciler = new_reconciler_with_ec2_mark_lost(StdArc::clone(&sink));
-    let report = reconciler.tick().await;
-
-    assert!(
-        sink.mark_lost_calls().is_empty(),
-        "no snapshot blockers -> no give-up candidates -> no sink call"
-    );
-    assert_eq!(report.sandboxes_marked_lost, 0);
-    assert_eq!(report.kube_node_gone_parked, 1);
+async fn t6i_mark_lost_dispatches_on_resident_or_snapshot_blockers_without_drift() {
+    let r =
+        |uid_mismatch, phase_drifted, active_residents, snapshot_blockers| OrphanDeleteRefusal {
+            uid_mismatch,
+            phase_drifted,
+            active_residents,
+            snapshot_blockers,
+        };
+    let cases = [
+        (r(true, false, 1, 0), false),
+        (r(false, true, 1, 0), false),
+        (r(true, false, 1, 1), false),
+        (r(false, true, 1, 1), false),
+        (r(false, false, 0, 0), false),
+        (r(false, false, 2, 0), true),
+    ];
+    for (refusal, should_dispatch) in cases {
+        let (node, sink) = (NodeId::new(), FakeSink::new());
+        sink.set_drained_list(vec![node]);
+        sink.set_phase(node, PHASE_DRAINED);
+        sink.set_keep_error(node, AnnotationLookupError::KubeNodeGone);
+        sink.set_instance_terminated(node);
+        sink.set_instance_uid(node, "uid-resident-123");
+        sink.set_delete_refused(node, refusal.clone());
+        let _ = new_reconciler_with_ec2_mark_lost(StdArc::clone(&sink))
+            .tick()
+            .await;
+        let exp: Vec<_> = should_dispatch
+            .then(|| (node, Some("uid-resident-123".into())))
+            .into_iter()
+            .collect();
+        assert_eq!(sink.mark_lost_calls(), exp, "refusal {refusal:?}");
+    }
 }
 
 #[tokio::test]

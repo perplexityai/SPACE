@@ -207,7 +207,7 @@ async fn recovery_wait_does_not_hold_the_dependency_work_gate() {
 
 #[test]
 fn host_ownership_configuration_is_explicit_and_fails_closed() {
-    use pplx_space_common_core::types::NodeManagedBy;
+    use pplx_space_node_model::NodeManagedBy;
     assert_eq!(
         parse_node_managed_by(Err(std::env::VarError::NotPresent)).unwrap(),
         None
@@ -790,8 +790,9 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     service.begin_draining_for_restart();
 
     let result = client
-        .stats(crate::proto::StatsRequest {
+        .update(crate::proto::UpdateRequest {
             sandbox_id: "sandbox".to_string(),
+            ..Default::default()
         })
         .await;
     shutdown_token.cancel();
@@ -841,8 +842,9 @@ async fn grpc_in_flight_request_interrupted_at_handoff_is_not_marked_replayable(
     let mut client = crate::proto::sandbox_manager_client::SandboxManagerClient::new(channel);
     let request = tokio::spawn(async move {
         client
-            .stats(crate::proto::StatsRequest {
+            .update(crate::proto::UpdateRequest {
                 sandbox_id: "sandbox".to_string(),
+                ..Default::default()
             })
             .await
     });
@@ -1390,8 +1392,8 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
     let path = dir.path().join("sandbox-manager.db");
     crate::db::migrate_at(&path).await.unwrap();
     let conn = crate::db::Connection::open_at(&path).unwrap();
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new();
-    let generation = pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let staged = crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox(
         &conn, sandbox_id, generation,
     );
@@ -1404,9 +1406,13 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
         crate::capture_record::RecordWriter::CapturingTeardown,
     )
     .unwrap();
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![artifact_dir.to_str().unwrap(), staged.to_string()],
+    // A retried capture stages the same artifact again at its directory.
+    crate::db::stage_teardown_suspend_artifact(
+        &conn,
+        &sandbox_id.to_string(),
+        generation,
+        staged,
+        artifact_dir.to_str().unwrap(),
     )
     .unwrap();
     let upload: pplx_space_accounts::JobId =

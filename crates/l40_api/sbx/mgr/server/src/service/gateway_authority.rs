@@ -1,6 +1,10 @@
 //! Execution-bound CA issuance. Leaves are signed by the gateway, not here.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use futures_util::future::BoxFuture;
+use pplx_space_accounts::SandboxOwnerKind;
 use pplx_space_credmgr_client::proto::{
     IssueIntermediateCertificateRequest as NodeRequest,
     IssueIntermediateCertificateResponse as NodeResponse,
@@ -9,8 +13,11 @@ use pplx_space_spaced_protocol::proto::host_control::{
     IssueGatewayIntermediateCertificateRequest, IssueGatewayIntermediateCertificateResponse,
 };
 use tokio::sync::Semaphore;
+use tonic::{Request, Response, Status};
 
-use super::*;
+use super::SandboxManagerService;
+use super::activation_support::grpc_timeout_budget;
+use crate::state::{SandboxState, SandboxStatus};
 
 const MAX_ISSUANCES: usize = 4;
 const MAX_CERTIFICATE_BYTES: usize = 16 * 1024;
@@ -167,12 +174,8 @@ impl SandboxManagerService {
         request: Request<IssueGatewayIntermediateCertificateRequest>,
     ) -> Result<IssueGatewayIntermediateCertificateResponse, Status> {
         let started = tokio::time::Instant::now();
-        let caller_timeout = request
-            .metadata()
-            .get("grpc-timeout")
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_grpc_timeout)
-            .filter(|timeout| *timeout <= ISSUANCE_TIMEOUT);
+        let caller_timeout =
+            grpc_timeout_budget(&request).filter(|timeout| *timeout <= ISSUANCE_TIMEOUT);
         let deadline = started + caller_timeout.unwrap_or(ISSUANCE_TIMEOUT);
         let GatewayAuthority { issuer, capacity } = &self.gateway_authority;
         let permit = capacity

@@ -1,8 +1,8 @@
 //! One State RPC batch: each requested sandbox's row and the publication
 //! fields around it, every field with its own result.
 
-use pplx_space_common_core::inventory::InventoryBudget;
 use pplx_space_execution_spec::ExecutionMetadata;
+use pplx_space_rpc_contracts::inventory::InventoryBudget;
 
 use crate::db::inventory_read::InventoryReadError;
 use crate::db::timestamps::EpochSeconds;
@@ -49,7 +49,7 @@ pub struct DecodedStateRow {
     /// The diagnostic rendering of `state_changed_at`.
     pub state_changed_at: Option<String>,
     /// The pinned artifact's capture time, as
-    /// [`crate::db::pinned_local_artifact_created_at`] reports it.
+    /// `crate::db::pinned_local_artifact_created_at` reports it.
     pub pinned_artifact_created_at: Option<EpochSeconds>,
     /// `None` unless the row has an automatic-recovery observation.
     pub recovery_observation: Option<RawQuarantineRecoveryObservationRead>,

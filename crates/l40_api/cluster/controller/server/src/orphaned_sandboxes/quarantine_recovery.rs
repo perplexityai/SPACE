@@ -6,9 +6,10 @@ use pplx_space_api::controllers::substrate::{
     NodeApiTarget, ObservedSandboxState, connect_node_api_client_for_target,
     kubernetes::KubernetesSubstrate, sandbox_states_with_client,
 };
-use pplx_space_common_core::types::{NodeManagedBy, NodeRole, SandboxId};
 use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventType};
-use sqlx::PgPool;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -20,15 +21,15 @@ const BATCH_SIZE: i64 = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Repair {
-    pool: PgPool,
+    pool: Db,
     kube: Arc<KubernetesSubstrate>,
     after: Option<SandboxId>,
 }
 
 impl Repair {
-    pub(super) fn new(pool: PgPool, kube: Arc<KubernetesSubstrate>) -> Self {
+    pub(super) fn new(pool: impl Into<Db>, kube: Arc<KubernetesSubstrate>) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             kube,
             after: None,
         }
@@ -149,5 +150,5 @@ enum RecoveryError {
     #[error("worker absence probe failed: {0}")]
     Worker(#[from] pplx_space_api::controllers::substrate::SubstrateError),
     #[error("recovery transaction failed: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] DbError),
 }

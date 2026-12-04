@@ -73,4 +73,6 @@ spaced_rpcs! {
 }
 
 #[cfg(test)]
+mod handler_preamble_tests;
+#[cfg(test)]
 mod tests;

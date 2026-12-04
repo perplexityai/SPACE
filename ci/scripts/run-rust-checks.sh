@@ -8,8 +8,7 @@
 # inventory, including ignored tests.
 #
 # clippy lints every feature of workspace libraries and binaries while every
-# target is compiled in the same Cargo graph. isolated-crates lints each
-# library that lib/rust-isolated-crates.sh selects in a Cargo graph of its own.
+# target is compiled in the same Cargo graph.
 #
 # GitHub CI splits `tests` across two containers on one runner, built once:
 # `tests-unprivileged` builds everything and runs the nextest inventory outside
@@ -38,8 +37,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/lib/test-deps.sh"
 # shellcheck source=lib/rust-side-checks.sh
 source "${SCRIPT_DIR}/lib/rust-side-checks.sh"
-# shellcheck source=lib/rust-isolated-crates.sh
-source "${SCRIPT_DIR}/lib/rust-isolated-crates.sh"
+# shellcheck source=lib/rust-affected-crates.sh
+source "${SCRIPT_DIR}/lib/rust-affected-crates.sh"
 
 PROTOC_VERSION="${PROTOC_VERSION:-35.0}"
 CARGO_NEXTEST_VERSION="${CARGO_NEXTEST_VERSION:-0.9.133}"
@@ -333,10 +332,11 @@ run_sbxmgr_production_checks() {
             pplx-space-sbx-mgr-store
         # rusqlite enters only through the store, the helpers it depends on,
         # and two shared crates whose rusqlite use hands no connection out:
-        # common-jobs' functions take a connection in, and job-id only
-        # implements rusqlite's value conversion traits for its type.
+        # common-jobs' functions take a connection in, and sql-codec, through
+        # which job-id implements rusqlite's value conversion traits for its
+        # type, re-exports only those traits and their value types.
         sbxmgr_assert_direct_dependents rusqlite "${sbxmgr_feature_args[@]}" -- \
-            pplx-space-sbx-mgr-store pplx-space-sqlite pplx-space-common-jobs pplx-space-job-id
+            pplx-space-sbx-mgr-store pplx-space-sqlite pplx-space-common-jobs pplx-space-sql-codec
     done
 }
 
@@ -346,13 +346,17 @@ run_clippy_checks() {
     # Enable every declared feature automatically so newly added production
     # feature paths and test targets cannot become invisible to CI.
     echo "--- :rust: Running workspace clippy"
-    CARGO_TARGET_DIR="${target_dir}" cargo clippy \
-        --workspace \
-        --locked \
-        --all-targets \
-        --all-features \
-        -- \
-        -D warnings
+    local workspace_clippy=(cargo clippy --workspace --locked --all-targets --all-features)
+    CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" -- -D warnings
+
+    # The Kind path lists exclude test-only files on the convention that only
+    # tests compile them. The same pass, now fresh, names each unit it built;
+    # their dep-info shows whether a non-test one compiled an excluded file.
+    echo "--- :rust: Checking that no non-test target compiles a file the Kind path lists exclude"
+    CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" --message-format=json \
+        -- -D warnings >"${target_dir}/workspace-clippy.json"
+    python3 -I "${SCRIPT_DIR}/check-kind-exclusions.py" "${target_dir}/workspace-clippy.json" \
+        "${REPO_ROOT}"/ci/kind-*-paths.txt
 
     echo "--- :rust: Checking neutral observability without native Datadog"
     CARGO_TARGET_DIR="${target_dir}" cargo clippy \
@@ -367,7 +371,7 @@ run_clippy_checks() {
     fi
 
     # Pull CI and the merge queue run these only when the change can affect
-    # the crates they lint (lint_affects_any in lib/rust-isolated-crates.sh).
+    # the crates they lint (lint_affects_any in lib/rust-affected-crates.sh).
     if lint_affects_any "${target_dir}" "${SBXMGR_PRODUCTION_CRATES[@]}"; then
         run_sbxmgr_production_checks "${target_dir}"
     else
@@ -394,10 +398,9 @@ run_clippy_checks() {
         -D warnings
 
     # Each feature of the account and job identity crates by itself, so one
-    # that relies on another being enabled fails here; the isolated-crates
-    # mode builds them only with no features and with all of them. Both call
-    # job-id's uuid_id! macro, whose impls follow the calling crate's own
-    # features. No workspace crate enables job-id's sqlx, so only the
+    # that relies on another being enabled fails here. Both call uuid-id's
+    # uuid_id! macro, whose impls follow the calling crate's own features.
+    # No workspace crate enables job-id's sqlx, so only the
     # --all-features builds and this loop compile its Postgres impls, and only
     # this loop compiles them without serde and rusqlite.
     echo "--- :rust: Running account and job identity clippy with each feature alone"
@@ -414,11 +417,6 @@ run_clippy_checks() {
             -- \
             -D warnings
     done
-
-    # The libraries that reach common-core at most directly, and those its
-    # ALSO list names, are linted alone by run_isolated_crate_checks in
-    # lib/rust-isolated-crates.sh (the isolated-crates mode), which finds them
-    # in the workspace metadata. A new crate needs no step here.
 }
 
 nextest_test_threads() {
@@ -868,13 +866,13 @@ main() {
 cd "$REPO_ROOT"
 
 validation_mode="${1:-all}"
-usage="Usage: $0 [fmt|clippy|isolated-crates|tests|tests-unprivileged|tests-privileged|all]"
+usage="Usage: $0 [fmt|clippy|tests|tests-unprivileged|tests-privileged|all]"
 if [ "$#" -gt 1 ]; then
     echo "${usage}" >&2
     exit 2
 fi
 case "${validation_mode}" in
-    fmt | clippy | isolated-crates | tests | tests-unprivileged | tests-privileged | all) ;;
+    fmt | clippy | tests | tests-unprivileged | tests-privileged | all) ;;
     *)
         echo "${usage}" >&2
         exit 2
@@ -892,6 +890,11 @@ sccache_cleanup=false
 # cache-save steps cannot read them.
 on_exit() {
     local status=$?
+    # GitHub CI keeps /tmp on a tmpfs, whose filling up fails tests with
+    # errors that point elsewhere.
+    if [ "${status}" -ne 0 ] && [ "${needs_nextest}" = true ]; then
+        df -h /tmp >&2 || true
+    fi
     if [ "${sccache_cleanup}" = true ]; then
         cleanup
     fi
@@ -908,7 +911,7 @@ on_exit() {
 }
 trap on_exit EXIT
 case "${validation_mode}" in
-    clippy | isolated-crates)
+    clippy)
         needs_build_dependencies=true
         ;;
     tests | all)
@@ -1008,6 +1011,7 @@ if [ "${needs_nextest}" = true ]; then
         TEST_PROFILE_ARGS=(
             --config 'profile.test.package.pplx-space-api.opt-level=0'
             --config 'profile.test.package.pplx-space-sbx-mgr.opt-level=0'
+            --config 'profile.test.package.pplx-space-substrate-kubernetes.opt-level=0'
         )
     fi
 fi
@@ -1082,9 +1086,6 @@ case "${validation_mode}" in
     clippy)
         run_clippy_checks
         ;;
-    isolated-crates)
-        run_isolated_crate_checks
-        ;;
     tests | tests-unprivileged)
         run_test_checks
         ;;
@@ -1094,7 +1095,6 @@ case "${validation_mode}" in
     all)
         run_fmt_check
         run_clippy_checks
-        run_isolated_crate_checks
         run_test_checks
         ;;
 esac

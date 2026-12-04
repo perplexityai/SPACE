@@ -1,0 +1,26 @@
+[package]
+name = "pplx-space-cpu-admission"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Exposes `CodecAdmission::shared_available` and `reserve_available` to
+# dependents' test suites, which enable it as a dev-dependency. Unit tests in
+# this crate get them under `cfg(test)`.
+test-support = []
+
+[dependencies]
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync"] }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

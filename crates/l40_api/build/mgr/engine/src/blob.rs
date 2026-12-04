@@ -134,7 +134,7 @@ impl BlobStore {
         Ok(Self {
             remote,
             local_dir: blob_dir(),
-            storage_admission: Some(BlobStorageAdmission::from_env(PathBuf::from(
+            storage_admission: Some(crate::blob_storage::from_env(PathBuf::from(
                 pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR,
             ))),
             local_retention: DEFAULT_LOCAL_BLOB_RETENTION,

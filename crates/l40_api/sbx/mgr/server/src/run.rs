@@ -62,7 +62,7 @@ const SPACE_NODE_ROLE_ENV: &str = "SPACE_NODE_ROLE";
 const SPACE_NODE_MANAGED_BY_ENV: &str = "SPACE_NODE_MANAGED_BY";
 const SOCKET_GROUP: &str = group_names::SPACE_SBXCLIENTS;
 // Keep this above E2B_FILE_WRITE_CHUNK_BYTES (3 MiB) plus protobuf overhead.
-const SANDBOX_MANAGER_MAX_DECODE_BYTES: usize = pplx_space_common_core::spaced::MAX_MESSAGE_BYTES;
+const SANDBOX_MANAGER_MAX_DECODE_BYTES: usize = pplx_space_guest_process::MAX_MESSAGE_BYTES;
 const HOST_CONTROL_MAX_DECODE_BYTES: usize = 64 * 1024;
 // Hard-coded so two instances on the same host cannot be configured to use
 // different mutex files and both acquire concurrently.
@@ -563,8 +563,8 @@ pub enum RunSbxMgrError {
     Config(#[source] crate::config::ConfigLoadError),
     #[error("invalid or missing SPACE API route verification configuration: {0}")]
     RouteVerificationBundle(#[source] pplx_space_api_route::ed25519::SpaceApiRouteEd25519Error),
-    #[error("failed to bind the sandbox-manager health socket: {0}")]
-    HealthSocket(#[source] pplx_space_unix_socket_bind::BindUnixSocketError),
+    #[error("failed to start the sandbox-manager health server: {0}")]
+    HealthSocket(#[source] pplx_space_local_health::LocalHealthServerError),
     #[error("failed to acquire the sandbox-manager service mutex: {0}")]
     ServiceMutex(#[source] pplx_space_service_mutex::AcquireError),
     #[error("failed to migrate the sandbox-manager database: {0}")]
@@ -575,10 +575,10 @@ pub enum RunSbxMgrError {
     NodeRole {
         role: String,
         #[source]
-        source: pplx_space_common_core::types::NodeRoleParseError,
+        source: pplx_space_node_model::NodeRoleParseError,
     },
     #[error("invalid {SPACE_NODE_MANAGED_BY_ENV}: {0}")]
-    NodeManagedBy(#[source] pplx_space_common_core::types::NodeManagedByParseError),
+    NodeManagedBy(#[source] pplx_space_node_model::NodeManagedByParseError),
     #[error("could not read {SPACE_NODE_MANAGED_BY_ENV}: {0}")]
     NodeManagedByEnvironment(#[source] std::env::VarError),
     #[error("failed to enable dependency restart drain: {0}")]
@@ -660,7 +660,7 @@ fn report_active_failure(error: &RunSbxMgrError) {
 
 fn parse_node_managed_by(
     value: Result<String, std::env::VarError>,
-) -> Result<Option<pplx_space_common_core::types::NodeManagedBy>, RunSbxMgrError> {
+) -> Result<Option<pplx_space_node_model::NodeManagedBy>, RunSbxMgrError> {
     match value {
         Ok(value) => value
             .parse()
@@ -808,7 +808,7 @@ pub async fn run(
         Ok(value) if !value.trim().is_empty() => {
             let role = value.trim();
             Some(
-                pplx_space_common_core::types::NodeRole::from_str(role).map_err(|source| {
+                pplx_space_node_model::NodeRole::from_str(role).map_err(|source| {
                     RunSbxMgrError::NodeRole {
                         role: role.to_string(),
                         source,
@@ -991,6 +991,10 @@ pub async fn run(
     service.start_guest_update_recovery(shutdown_token.child_token(), &task_tracker);
     service.start_guest_configuration_observation(shutdown_token.child_token(), &task_tracker);
     service.start_teardown_suspend_resumer(shutdown_token.child_token(), &task_tracker);
+    task_tracker.spawn(crate::earlier_release_state::run(
+        PathBuf::from(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR),
+        shutdown_token.child_token(),
+    ));
     task_tracker.spawn(
         snapshot_upload_worker
             .clone()
@@ -1034,6 +1038,12 @@ pub async fn run(
     health_reporter
         .set_service_status(
             pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
+            tonic_health::ServingStatus::Serving,
+        )
+        .await;
+    health_reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE,
             tonic_health::ServingStatus::Serving,
         )
         .await;

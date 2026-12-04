@@ -11,21 +11,20 @@ use pplx_space_auto_lifecycle_receipt::{
     AUTO_LIFECYCLE_DELETE_COMPLETION_REQUEST_LIMIT, AutoLifecyclePolicyFingerprint,
     AutoLifecyclePolicyFingerprintParseError,
 };
-use pplx_space_common_core::{
-    sql,
-    types::{
-        AutoLifecycleDeleteReceiptId, ExecutionGeneration, ExecutionGenerationParseError,
-        SandboxActivationAttemptId, SandboxId, SandboxIdParseError, SandboxLifecycle,
-        SandboxQuarantineReasonCode, SandboxQuarantineSource,
-    },
-};
-use pplx_space_postgres_pool::contention::{self, is_lock_not_available};
+use pplx_space_postgres_pool::{DbError, DbErrorKind, Tx};
 use pplx_space_sandbox_metrics::publication::{
     AutoLifecycleDeleteCompletionDisposition, AutoLifecycleDeleteCompletionReason,
 };
+use pplx_space_sandbox_model::{
+    AutoLifecycleDeleteReceiptId, ExecutionGeneration, ExecutionGenerationParseError,
+    SandboxActivationAttemptId, SandboxId, SandboxIdParseError, SandboxLifecycle,
+    SandboxQuarantineReasonCode, SandboxQuarantineSource,
+};
+use pplx_space_sandbox_quarantine_store::locks::lock_orphan_quarantine_match;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::auto_lifecycle_delete_completion;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
-use sqlx::{Acquire as _, FromRow, Postgres, Transaction, types::Json};
+use pplx_space_sandbox_store::k8s_executions::auto_lifecycle_delete;
 use tonic::Status;
 
 use crate::proto::AutoLifecycleDeleteCompletion;
@@ -93,22 +92,6 @@ impl TryFrom<&AutoLifecycleDeleteCompletion> for ParsedCompletion {
             policy_fingerprint,
         })
     }
-}
-
-#[derive(Debug, FromRow)]
-struct CompletionAuthorityRow {
-    lifecycle: String,
-    auto_lifecycle_json: Json<serde_json::Value>,
-    active_node_id: Option<NodeId>,
-    ownership_evidence_expired: bool,
-}
-
-#[derive(Debug, FromRow)]
-struct CompletionEvidenceRow {
-    latest_execution_generation: ExecutionGeneration,
-    route_activation_id: Option<SandboxActivationAttemptId>,
-    publisher_owns_execution: bool,
-    creating_snapshot_exists: bool,
 }
 
 /// What one receipt's evaluation decided, before the caller keeps or discards
@@ -227,7 +210,7 @@ fn defer_completion(
     );
 }
 
-fn is_retryable_finalize_error(error: &sqlx::Error) -> bool {
+fn is_retryable_finalize_error(error: &DbError) -> bool {
     // The shared set, not a local list: its sibling
     // `is_retryable_finalize_sandbox_db_delete_error` asks the same question,
     // and two spellings of one question is how one of them drifts.
@@ -235,7 +218,7 @@ fn is_retryable_finalize_error(error: &sqlx::Error) -> bool {
     // `40001` is rare at READ COMMITTED but not impossible — a row moved to
     // another partition raises it, as does a `MERGE` re-check — and it is
     // retryable wherever it appears.
-    contention::is_lock_contention(error)
+    error.is_lock_contention()
 }
 
 /// Parse the request's receipts, dropping and reporting the ones this build
@@ -322,7 +305,7 @@ fn select_completions(
 }
 
 pub(super) async fn consume_auto_lifecycle_delete_completions(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     origin_node_id: NodeId,
     completions: &[AutoLifecycleDeleteCompletion],
 ) -> Result<AutoLifecycleDeleteConsumption, Status> {
@@ -360,12 +343,7 @@ pub(super) async fn consume_auto_lifecycle_delete_completions(
     // holds the batch's sandbox row locks. Bound them for the remainder of the
     // publication transaction; receipt consumption is its last work, and the
     // expiry raises 55P03, which the contention paths already classify.
-    sqlx::query(sql!("SELECT set_config('lock_timeout', $1, TRUE)"))
-        .bind(format!(
-            "{}ms",
-            AUTO_LIFECYCLE_DELETE_COMPLETION_LOCK_TIMEOUT.as_millis()
-        ))
-        .execute(&mut **tx)
+    tx.set_local_lock_timeout(AUTO_LIFECYCLE_DELETE_COMPLETION_LOCK_TIMEOUT)
         .await
         .map_err(|error| {
             Status::internal(format!(
@@ -381,7 +359,7 @@ pub(super) async fn consume_auto_lifecycle_delete_completions(
         // a savepoint that takes a row lock assigns a subtransaction id, and a
         // backend that exceeds its 64-entry subtransaction cache pushes every
         // other backend onto pg_subtrans SLRU lookups.
-        let mut receipt_tx = tx.begin().await.map_err(|error| {
+        let mut receipt_tx = tx.savepoint().await.map_err(|error| {
             Status::internal(format!(
                 "begin auto-lifecycle delete receipt scope: {error}"
             ))
@@ -431,7 +409,7 @@ pub(super) async fn consume_auto_lifecycle_delete_completions(
 ///
 /// No receipt path other than [`ReceiptOutcome::Applied`] writes, so this only
 /// releases evidence locks the publication no longer needs.
-async fn discard_receipt_scope(receipt_tx: Transaction<'_, Postgres>) -> Result<(), Status> {
+async fn discard_receipt_scope(receipt_tx: Tx<'_>) -> Result<(), Status> {
     receipt_tx.rollback().await.map_err(|error| {
         Status::internal(format!(
             "discard auto-lifecycle delete receipt scope: {error}"
@@ -446,27 +424,19 @@ async fn discard_receipt_scope(receipt_tx: Transaction<'_, Postgres>) -> Result<
 /// than [`ReceiptOutcome::Applied`] the caller discards it, and a returned
 /// `Err` is a failure of the whole publication rather than of one receipt.
 async fn apply_receipt(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Tx<'_>,
     origin_node_id: NodeId,
     completion: &ParsedCompletion,
 ) -> Result<ReceiptOutcome, Status> {
-    let row = sqlx::query_as::<_, CompletionAuthorityRow>(sql!(
-        "SELECT s.lifecycle,
-                s.auto_lifecycle_json,
-                s.active_node_id,
-                COALESCE(s.placement_changed_at, s.created_at)
-                    <= NOW() - make_interval(secs => $2) AS ownership_evidence_expired
-           FROM sandboxes s
-          WHERE s.id = $1
-          FOR UPDATE OF s NOWAIT"
-    ))
-    .bind(completion.sandbox_id)
-    .bind(AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE.as_secs_f64())
-    .fetch_optional(&mut **tx)
+    let row = auto_lifecycle_delete_completion::lock_completion_authority(
+        &mut *tx,
+        completion.sandbox_id,
+        AUTO_LIFECYCLE_DELETE_COMPLETION_OWNERSHIP_GRACE.as_secs_f64(),
+    )
     .await;
     let row = match row {
         Ok(row) => row,
-        Err(error) if is_lock_not_available(&error) => {
+        Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
             return Ok(ReceiptOutcome::Deferred(
                 AutoLifecycleDeleteCompletionReason::LockContended,
             ));
@@ -488,34 +458,15 @@ async fn apply_receipt(
     // execution and snapshot inserts through their sandboxes foreign key.
     // Keep this as a second statement: PostgreSQL need not acquire a row
     // lock before evaluating subqueries in the locking SELECT itself.
-    let evidence = sqlx::query_as::<_, CompletionEvidenceRow>(sql!(
-        "SELECT execution.generation AS latest_execution_generation,
-                execution.route_activation_id,
-                EXISTS (
-                    SELECT 1
-                      FROM node_k8s
-                     WHERE node_k8s.node_id = $2
-                       AND node_k8s.k8s_node_name = execution.k8s_node_name
-                ) AS publisher_owns_execution,
-                EXISTS (
-                    SELECT 1
-                      FROM snapshots snapshot
-                     WHERE snapshot.sandbox_id = $1
-                       AND snapshot.state = 'creating'
-                ) AS creating_snapshot_exists
-           FROM sandbox_k8s_executions execution
-          WHERE execution.sandbox_id = $1
-          ORDER BY execution.generation DESC
-          LIMIT 1
-          FOR UPDATE OF execution NOWAIT"
-    ))
-    .bind(completion.sandbox_id)
-    .bind(origin_node_id)
-    .fetch_optional(&mut **tx)
+    let evidence = auto_lifecycle_delete::lock_latest_execution_evidence(
+        &mut *tx,
+        completion.sandbox_id,
+        origin_node_id,
+    )
     .await;
     let evidence = match evidence {
         Ok(evidence) => evidence,
-        Err(error) if is_lock_not_available(&error) => {
+        Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
             return Ok(ReceiptOutcome::Deferred(
                 AutoLifecycleDeleteCompletionReason::LockContended,
             ));
@@ -587,7 +538,7 @@ async fn apply_receipt(
         StoredSandboxLifecycle::Live(lifecycle) => lifecycle,
     };
     let current_policy =
-        match serde_json::from_value::<AutoLifecyclePolicy>(row.auto_lifecycle_json.0) {
+        match serde_json::from_value::<AutoLifecyclePolicy>(row.auto_lifecycle_json) {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(
@@ -622,26 +573,20 @@ async fn apply_receipt(
     }
 
     if from_lifecycle == SandboxLifecycle::Quarantined {
-        let matching_orphan_quarantine = sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT COALESCE(last_observed_node_id = $2, FALSE)
-                    AND source = $3
-                    AND reason_code = ANY($4::TEXT[])
-               FROM sandbox_quarantine_state
-              WHERE sandbox_id = $1
-              FOR UPDATE NOWAIT"
-        ))
-        .bind(completion.sandbox_id)
-        .bind(origin_node_id)
-        .bind(SandboxQuarantineSource::ClusterController)
-        .bind(vec![
-            SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact,
-            SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
-        ])
-        .fetch_optional(&mut **tx)
+        let matching_orphan_quarantine = lock_orphan_quarantine_match(
+            &mut *tx,
+            completion.sandbox_id,
+            origin_node_id,
+            SandboxQuarantineSource::ClusterController,
+            &[
+                SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact,
+                SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
+            ],
+        )
         .await;
         let matching_orphan_quarantine = match matching_orphan_quarantine {
             Ok(matching) => matching.unwrap_or(false),
-            Err(error) if is_lock_not_available(&error) => {
+            Err(error) if error.kind() == DbErrorKind::LockNotAvailable => {
                 return Ok(ReceiptOutcome::Deferred(
                     AutoLifecycleDeleteCompletionReason::LockContended,
                 ));
@@ -683,8 +628,14 @@ async fn apply_receipt(
                         AutoLifecycleDeleteCompletionReason::AwaitingOwnershipEvidence,
                     ));
                 }
-                // Never placed or already failed out of placement: there is no
-                // ownership left to prove, and no retry would produce one.
+                // Written off with its execution retired `forgotten`, as the
+                // orphan reconciler gives a row up as lost, possibly while this
+                // node's receipt was still on its way. The lineage checks above
+                // already tie that execution to this node, as for a dormant row.
+                SandboxLifecycle::Failed if evidence.latest_execution_forgotten => {}
+                // Never placed or failed out of placement any other way: there
+                // is no ownership left to prove, and no retry would produce
+                // one.
                 SandboxLifecycle::Created | SandboxLifecycle::Failed => {
                     return Ok(ReceiptOutcome::AcknowledgedNoop(
                         AutoLifecycleDeleteCompletionReason::OwnershipAbsent,
@@ -716,7 +667,7 @@ async fn apply_receipt(
         ));
     }
 
-    match delete_with_dependents(tx, completion.sandbox_id).await {
+    match delete_with_dependents(&mut *tx, completion.sandbox_id).await {
         Ok(()) => Ok(ReceiptOutcome::Applied { from_lifecycle }),
         Err(error) if is_retryable_finalize_error(&error) => Ok(ReceiptOutcome::Deferred(
             AutoLifecycleDeleteCompletionReason::FinalizeContended,

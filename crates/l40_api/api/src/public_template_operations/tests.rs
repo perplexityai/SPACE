@@ -3,47 +3,73 @@ use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_cluster_pool::{PoolConfigOwner, PoolSlotState};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
+use pplx_space_sql_locator::sql;
 
 use super::*;
 use crate::public_operations::{
     ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
 };
+use sqlx::PgPool;
 
 use pplx_space_test_env::TestResult;
 
+/// A template delete waits for every node whose inventory lists the
+/// template: a Kubernetes node, and a Direct node while its registration is
+/// live.
 #[tokio::test]
-async fn template_delete_inventory_query_uses_direct_node_deleted_state() -> TestResult {
+async fn template_delete_inventory_query_returns_kubernetes_and_live_direct_holders() -> TestResult
+{
     let db = pg_test_db().await?;
     let template = TemplateName::parse("app-runtime")?;
     insert_template(&db.pool, &template).await?;
 
-    let active_direct_node = NodeId::new();
-    let deleted_direct_node = NodeId::new();
+    let direct_node = NodeId::new();
+    pplx_space_direct_coordinator::create_node(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &pplx_space_direct_coordinator::DirectNodeRegistration {
+            node_id: direct_node,
+            name: None,
+            address: Some("10.0.0.10"),
+            node_api_endpoint: "http://10.0.0.10:9802",
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            state: None,
+            metadata: &serde_json::json!({}),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
     let k8s_node = NodeId::new();
-    let retired_k8s_node = NodeId::new();
+    let mut tx = db.pool.begin().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *tx,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: k8s_node,
+            name: &format!("worker-{k8s_node}"),
+            uid: &format!("{k8s_node}-uid"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.12"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    tx.commit().await?;
+    for node_id in [direct_node, k8s_node] {
+        insert_inventory(&db.pool, node_id, &template).await?;
+    }
 
-    insert_node(&db.pool, active_direct_node, "worker", "space", 10).await?;
-    insert_direct_node(&db.pool, active_direct_node, false).await?;
-    insert_inventory(&db.pool, active_direct_node, &template).await?;
-
-    insert_node(&db.pool, deleted_direct_node, "worker", "space", 11).await?;
-    insert_direct_node(&db.pool, deleted_direct_node, true).await?;
-    insert_inventory(&db.pool, deleted_direct_node, &template).await?;
-
-    insert_node(&db.pool, k8s_node, "worker", "k8s", 12).await?;
-    insert_inventory(&db.pool, k8s_node, &template).await?;
-
-    // A retired registry row excludes only Direct nodes.
-    insert_node(&db.pool, retired_k8s_node, "worker", "k8s", 13).await?;
-    insert_direct_node(&db.pool, retired_k8s_node, true).await?;
-    insert_inventory(&db.pool, retired_k8s_node, &template).await?;
-
-    let mut nodes = nodes_with_template_inventory(&db.pool, &template).await?;
+    let mut nodes = nodes_with_template_inventory(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &template,
+    )
+    .await?;
     nodes.sort_unstable();
-    let mut expected = vec![active_direct_node, k8s_node, retired_k8s_node];
+    let mut expected = vec![direct_node, k8s_node];
     expected.sort_unstable();
     assert_eq!(nodes, expected);
-
     Ok(())
 }
 
@@ -60,14 +86,36 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
     let autoscaler_release = insert_release(&db.pool, &template, 0x12).await?;
     let manual =
         insert_pool_config(&db.pool, manual_release, PoolConfigOwner::Manual, false).await?;
-    let autoscaler = insert_pool_config(
-        &db.pool,
-        autoscaler_release,
-        PoolConfigOwner::Autoscaler,
-        false,
-    )
-    .await?;
-    insert_policy(&db.pool, &template, false).await?;
+    // The autoscaler materializes a config from the enabled policy; an
+    // operator then disables the config and the policy.
+    insert_policy(&db.pool, &template, true).await?;
+    let store = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        db.pool.clone(),
+    ));
+    store.autoscale_configs("space-sandboxes", None).await?;
+    let configs = store
+        .release_configs_with_counts(&[manual_release, autoscaler_release])
+        .await?;
+    // The manual config's release already has the shape, so only the other
+    // release gets an autoscaler config.
+    let [autoscaler] = configs
+        .iter()
+        .filter(|config| config.managed_by == PoolConfigOwner::Autoscaler)
+        .map(|config| (config.template_release_id, config.id))
+        .collect::<Vec<_>>()[..]
+    else {
+        return Err(format!("the autoscaler materialized {configs:?}").into());
+    };
+    if autoscaler.0 != autoscaler_release {
+        return Err("the autoscaler config is on the manual config's release".into());
+    }
+    let autoscaler = autoscaler.1;
+    let mut tx = db.pool.begin().await?;
+    pplx_space_cluster_pool::WarmPoolStore::disable_config(&mut *tx, autoscaler)
+        .await?
+        .ok_or("the autoscaler config exists")?;
+    tx.commit().await?;
+    set_policy(&db.pool, &template, false).await?;
 
     let operation = create_delete_operation(&db.pool, &template).await?;
     let result = DeleteTemplateOperationExecutor::new(db.pool.clone())
@@ -81,22 +129,22 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
         result.progress_message
     );
     assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
+        fetch_template_desired_state(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &template
+        )
+        .await?,
         Some(TemplateDesiredState::Deleted)
     );
-    let configs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_configs WHERE id = ANY($1)"
-    ))
-    .bind(vec![manual, autoscaler])
-    .fetch_one(&db.pool)
-    .await?;
+    let configs = pool_configs_present(&db.pool, &[manual, autoscaler]).await?;
     assert_eq!(configs, 0);
-    let policies: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM warm_pool_policies WHERE template_name = $1"
-    ))
-    .bind(template.as_str())
-    .fetch_one(&db.pool)
-    .await?;
+    // `warm_pool_policies_runtime_check` admits only `fc`, so the read's
+    // runtime filter drops no row.
+    let policies = pplx_space_cluster_pool::fc_warm_pool_policies(&db.pool)
+        .await?
+        .into_iter()
+        .filter(|policy| policy.template_name == template.as_str())
+        .count();
     assert_eq!(policies, 0, "a recreated template must not inherit them");
     Ok(())
 }
@@ -109,43 +157,77 @@ async fn delete_removes_disabled_empty_pool_configs_and_policies() -> TestResult
 async fn a_slot_committed_while_the_delete_runs_fails_it_terminally() -> TestResult {
     // The open slot transaction, the delete and the lock-wait probe.
     let db = pg_test_db_with_max_connections(3).await?;
-    let template = TemplateName::parse("racing-slot")?;
-    insert_template(&db.pool, &template).await?;
-    let release = insert_release(&db.pool, &template, 0x21).await?;
-    let config = insert_pool_config(&db.pool, release, PoolConfigOwner::Manual, false).await?;
-    let operation = create_delete_operation(&db.pool, &template).await?;
+    // The slot is warming, as the pool inserts it, or already ready.
+    for (name, hash_byte, ready) in [
+        ("racing-slot", 0x21, false),
+        ("racing-ready-slot", 0x23, true),
+    ] {
+        let template = TemplateName::parse(name)?;
+        insert_template(&db.pool, &template).await?;
+        let release = insert_release(&db.pool, &template, hash_byte).await?;
+        let config = insert_pool_config(&db.pool, release, PoolConfigOwner::Manual, false).await?;
+        let operation = create_delete_operation(&db.pool, &template).await?;
 
-    let mut slot = db.pool.begin().await?;
-    insert_pool_slot(&mut *slot, config, release, &template, PoolSlotState::Ready).await?;
-    let executor = DeleteTemplateOperationExecutor::new(db.pool.clone());
-    let delete = tokio::spawn(async move { executor.execute(&operation).await });
-    wait_until_a_session_waits_on_a_lock(&db.pool, &delete).await?;
-    slot.commit().await?;
-    let result = delete.await?;
+        let mut slot = db.pool.begin().await?;
+        if ready {
+            // A slot the pool inserted warming and then marked ready, both
+            // committing while the delete waits; no verb marks a slot ready
+            // inside the inserting transaction, so it is written ready.
+            insert_pool_slot(&mut *slot, config, release, &template, PoolSlotState::Ready).await?;
+        } else {
+            // The pool inserts every slot warming; any slot but a bound one is open.
+            pplx_space_cluster_pool::WarmPoolStore::insert_warming_slot_tx(
+                &mut *slot,
+                pplx_space_cluster_pool::NewPoolSlot {
+                    config_id: config,
+                    template_release_id: release,
+                    reserved_sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
+                    template_name: &template,
+                    content_hash: pplx_space_content_digest::ContentHash::new(
+                        pplx_space_content_digest::Digest::sha256([hash_byte; 32]),
+                    ),
+                    vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(2)?,
+                    memory: pplx_space_byte_size::MemorySize::mib(4096)?,
+                    pod_name: "warm-slot-racing",
+                    pod_namespace: "space-sandboxes",
+                },
+            )
+            .await?;
+        }
+        let executor = DeleteTemplateOperationExecutor::new(db.pool.clone());
+        let delete = tokio::spawn(async move { executor.execute(&operation).await });
+        wait_until_a_session_waits_on_a_lock(&db.pool, &delete).await?;
+        slot.commit().await?;
+        let result = delete.await?;
 
-    assert_eq!(
-        result.state,
-        OperationState::Failed,
-        "{}",
-        result.progress_message
-    );
-    assert_eq!(result.terminal_error_code, Some(PublicErrorCode::Conflict));
-    assert!(
-        result.progress_message.contains("1 open warm-pool slot"),
-        "{}",
-        result.progress_message
-    );
-    assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
-        Some(TemplateDesiredState::Deleting)
-    );
-    let slots: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_slots WHERE config_id = $1"
-    ))
-    .bind(config)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(slots, 1);
+        assert_eq!(
+            result.state,
+            OperationState::Failed,
+            "{}",
+            result.progress_message
+        );
+        assert_eq!(result.terminal_error_code, Some(PublicErrorCode::Conflict));
+        assert!(
+            result.progress_message.contains("1 open warm-pool slot"),
+            "{}",
+            result.progress_message
+        );
+        assert_eq!(
+            fetch_template_desired_state(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                &template
+            )
+            .await?,
+            Some(TemplateDesiredState::Deleting)
+        );
+        // The refused delete left the config's only slot.
+        let slots = pplx_space_cluster_pool::WarmPoolStore::new(
+            pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        )
+        .slot_counts(config)
+        .await?;
+        assert_eq!(slots.warming + slots.ready, 1);
+    }
     Ok(())
 }
 
@@ -189,12 +271,7 @@ async fn a_disabled_config_committed_while_the_delete_runs_is_retried_away() -> 
         "{}",
         result.progress_message
     );
-    let configs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM kubernetes_pool_configs WHERE id = $1"
-    ))
-    .bind(config_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let configs = pool_configs_present(&db.pool, &[config_id]).await?;
     assert_eq!(configs, 0);
     Ok(())
 }
@@ -223,13 +300,32 @@ async fn an_unmarked_delete_of_a_template_in_use_leaves_it_present() -> TestResu
         result.progress_message
     );
     assert_eq!(
-        fetch_template_desired_state(&db.pool, &template).await?,
+        fetch_template_desired_state(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &template
+        )
+        .await?,
         Some(TemplateDesiredState::Present)
     );
     let error = result.terminal_error_json.ok_or("no terminal error")?;
     assert_eq!(error["reason"], "template_in_use");
     assert_eq!(error["enabled_pool_policies"], "2 vCPU/4096 MiB");
     Ok(())
+}
+
+/// How many of `ids` name a pool config. A config's release key is
+/// `ON DELETE RESTRICT`, so the read's join to its release drops none.
+async fn pool_configs_present(pool: &PgPool, ids: &[Uuid]) -> TestResult<usize> {
+    let store = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        pool.clone(),
+    ));
+    let mut present = 0;
+    for id in ids {
+        if store.config_with_counts(*id).await?.is_some() {
+            present += 1;
+        }
+    }
+    Ok(present)
 }
 
 async fn wait_until_a_session_waits_on_a_lock<T>(
@@ -257,7 +353,7 @@ async fn wait_until_a_session_waits_on_a_lock<T>(
     }
 }
 
-async fn create_delete_operation(
+pub(crate) async fn create_delete_operation(
     pool: &PgPool,
     template: &TemplateName,
 ) -> TestResult<ClaimedPublicOperation> {
@@ -307,38 +403,45 @@ pub(crate) async fn insert_release(
     template: &TemplateName,
     hash_byte: u8,
 ) -> TestResult<Uuid> {
-    let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, $2, 'fc', $3)"
-    ))
-    .bind(id)
-    .bind(template.as_str())
-    .bind(format!("sha256:{}", format!("{hash_byte:02x}").repeat(32)))
-    .execute(pool)
-    .await?;
-    Ok(id)
+    crate::test_support::insert_release(
+        pool,
+        template.as_str(),
+        &format!("sha256:{}", format!("{hash_byte:02x}").repeat(32)),
+    )
+    .await
 }
 
-pub(crate) async fn insert_pool_config(
-    executor: impl sqlx::PgExecutor<'_>,
+pub(crate) async fn insert_pool_config<'c>(
+    executor: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     release_id: Uuid,
     owner: PoolConfigOwner,
     enabled: bool,
 ) -> TestResult<Uuid> {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
-        "INSERT INTO kubernetes_pool_configs (
-             template_release_id, vcpu, memory_mib, target_ready_slots,
-             refill_per_tick, max_warming_slots, namespace, enabled, managed_by
-         )
-         VALUES ($1, 2, 4096, 0, 1, 1, 'space-sandboxes', $2, $3)
-         RETURNING id"
-    ))
-    .bind(release_id)
-    .bind(enabled)
-    .bind(owner.as_str())
-    .fetch_one(executor)
-    .await?)
+    let mut connection = executor.acquire().await?;
+    match owner {
+        PoolConfigOwner::Manual => Ok(
+            pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+                &mut *connection,
+                release_id,
+                &pplx_space_cluster_pool::ManualPoolConfigSpec {
+                    vcpu: 2,
+                    memory_mib: 4096,
+                    disk_mib: None,
+                    reset_disk_to_template_default: false,
+                    target_ready_slots: 0,
+                    refill_per_tick: 1,
+                    max_warming_slots: 1,
+                    namespace: "space-sandboxes",
+                    enabled,
+                    encryptable: false,
+                },
+            )
+            .await?,
+        ),
+        PoolConfigOwner::Autoscaler => {
+            Err("an autoscaler config comes from WarmPoolStore::autoscale_configs".into())
+        }
+    }
 }
 
 /// A slot in `state` on `release_id`, which must belong to `template`.
@@ -381,85 +484,75 @@ pub(crate) async fn insert_policy(
     template: &TemplateName,
     enabled: bool,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, vcpu, memory_mib, min_ready_slots, max_ready_slots, enabled
-         )
-         VALUES ($1, 2, 4096, 1, 2, $2)"
-    ))
-    .bind(template.as_str())
-    .bind(enabled)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_template(pool: &PgPool, template: &TemplateName) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, $2, NULL, NULL)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template.as_str())
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_node(
-    pool: &PgPool,
-    node_id: NodeId,
-    role: &str,
-    managed_by: &str,
-    address_octet: u8,
-) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, $3, $4, 'ready')"
-    ))
-    .bind(node_id)
-    .bind(format!("10.0.0.{address_octet}"))
-    .bind(role)
-    .bind(managed_by)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_direct_node(pool: &PgPool, node_id: NodeId, deleted: bool) -> TestResult {
-    let endpoint = format!("10.0.0.{}:9802", node_id.as_uuid().as_bytes()[15]);
-    if deleted {
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
-             VALUES ($1, $2, NOW())"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(pool)
-        .await?;
-    } else {
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint, deleted_at)
-             VALUES ($1, $2, NULL)"
-        ))
-        .bind(node_id)
-        .bind(endpoint)
-        .execute(pool)
-        .await?;
+    let policy = set_policy(pool, template, enabled).await?;
+    // An insert stamps both columns with one `now()`; an update of an
+    // existing policy restamps only `updated_at`.
+    if policy.created_at != policy.updated_at {
+        return Err(format!("{template} already had a 2 vCPU / 4096 MiB policy").into());
     }
     Ok(())
 }
 
+/// Write `template`'s 2 vCPU / 4096 MiB policy, `enabled` or not.
+async fn set_policy(
+    pool: &PgPool,
+    template: &TemplateName,
+    enabled: bool,
+) -> TestResult<pplx_space_cluster_pool::WarmPoolPolicyRecord> {
+    // The table's defaults for the fields the policy doesn't set.
+    Ok(pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template.as_str(),
+            vcpu: 2,
+            memory_mib: 4096,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 2,
+            refill_per_tick: 5,
+            max_warming_slots: 10,
+            retain_releases: 2,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
+    .await?)
+}
+
+async fn insert_template(pool: &PgPool, template: &TemplateName) -> TestResult {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: template.as_str(),
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {template} is already registered"))?;
+    Ok(())
+}
+
 async fn insert_inventory(pool: &PgPool, node_id: NodeId, template: &TemplateName) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime
-         )
-         VALUES ($1, $2, 'sha256:test', 'fc')"
-    ))
-    .bind(node_id)
-    .bind(template.as_str())
-    .execute(pool)
+    let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
+        pool,
+        node_id,
+        &serde_json::json!([{
+            "template_name": template.as_str(),
+            "content_hash": "sha256:test",
+            "runtime": "fc",
+        }]),
+    )
     .await?;
+    if accepted.len() != 1 {
+        return Err(format!("the node's build of {template} was not accepted").into());
+    }
     Ok(())
 }

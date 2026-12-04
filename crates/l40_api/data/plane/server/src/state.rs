@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::error::Error as _;
 use std::str::FromStr;
@@ -10,8 +10,9 @@ use pplx_space_api_route::SpaceApiRoutePurpose as CommonSpaceApiRoutePurpose;
 use pplx_space_api_route::{
     ed25519::SpaceApiRouteEd25519Token, ed25519::decode_unverified_space_api_route_ed25519_claims,
 };
-use pplx_space_common_core::types::SpaceApiRouteIdentity;
+use pplx_space_keyed_lock::{KeyedLock, OwnedKeyedLockGuard};
 use pplx_space_node_api_client::proto::SpaceApiRouteToken as ProtoSpaceApiRouteToken;
+use pplx_space_sandbox_model::SpaceApiRouteIdentity;
 
 use super::*;
 
@@ -488,9 +489,7 @@ pub(super) async fn build_backend_channels(
         endpoint,
     )
     .await?;
-    Ok((0..pool_size)
-        .map(|_| endpoint.clone().connect_lazy())
-        .collect())
+    Ok(Vec::from_fn(pool_size, |_| endpoint.clone().connect_lazy()))
 }
 
 fn normalize_backend_endpoint(endpoint: &str) -> Result<String, tonic::transport::Error> {
@@ -928,7 +927,7 @@ pub(super) struct RouteCache {
     /// stale route performs one authoritative resolve between them instead of
     /// one each. Shared by the ECW and native surfaces, keyed by ECW cache key
     /// and native session prefix respectively.
-    refresh_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    refresh_locks: Arc<KeyedLock<String>>,
 }
 
 impl Default for RouteCache {
@@ -940,7 +939,7 @@ impl Default for RouteCache {
             last_native_sweep: Mutex::new(tokio::time::Instant::now()),
             last_ecw_sweep: Mutex::new(tokio::time::Instant::now()),
             next_cache_epoch: AtomicU64::new(1),
-            refresh_locks: DashMap::new(),
+            refresh_locks: Arc::default(),
         }
     }
 }
@@ -1191,23 +1190,8 @@ impl RouteCache {
             .is_some()
     }
 
-    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> RouteRefreshSlot<'_> {
-        let lock = self
-            .refresh_locks
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let mut slot = RouteRefreshSlot {
-            cache: self,
-            key: key.to_string(),
-            lock: Some(lock),
-            guard: None,
-        };
-        let guard = Arc::clone(slot.lock.as_ref().expect("refresh slot owns its lock"))
-            .lock_owned()
-            .await;
-        slot.guard = Some(guard);
-        slot
+    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> OwnedKeyedLockGuard<String> {
+        self.refresh_locks.owned_gate(key.to_string()).lock().await
     }
 
     #[cfg(test)]
@@ -1284,23 +1268,6 @@ impl RouteCache {
             },
         )
         .map(|entry| entry.value)
-    }
-}
-
-pub(super) struct RouteRefreshSlot<'a> {
-    cache: &'a RouteCache,
-    key: String,
-    lock: Option<Arc<tokio::sync::Mutex<()>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for RouteRefreshSlot<'_> {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.lock.take();
-        self.cache
-            .refresh_locks
-            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
     }
 }
 
@@ -1476,21 +1443,29 @@ pub(super) fn host_without_port(host: &str) -> &str {
 #[derive(Debug)]
 pub(super) enum AttachError {
     BadRequest(&'static str),
+    Unauthorized(&'static str),
 }
 
 impl IntoResponse for AttachError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-        };
-        data_plane_http_error(
-            status,
-            DataPlaneHttpErrorCode::InvalidRequest,
-            message,
-            false,
-            ResponseOrigin::Client,
-            ResponseKind::Validation,
-        )
+        match self {
+            Self::BadRequest(message) => data_plane_http_error(
+                StatusCode::BAD_REQUEST,
+                DataPlaneHttpErrorCode::InvalidRequest,
+                message,
+                false,
+                ResponseOrigin::Client,
+                ResponseKind::Validation,
+            ),
+            Self::Unauthorized(message) => data_plane_http_error(
+                StatusCode::UNAUTHORIZED,
+                DataPlaneHttpErrorCode::Unauthorized,
+                message,
+                false,
+                ResponseOrigin::Client,
+                ResponseKind::Auth,
+            ),
+        }
     }
 }
 
@@ -1532,7 +1507,7 @@ impl IntoResponse for ProxyError {
                     RouteResolutionError::Unauthenticated => (
                         StatusCode::UNAUTHORIZED,
                         DataPlaneHttpErrorCode::Unauthorized,
-                        "invalid or expired data-plane token",
+                        crate::native::INVALID_TOKEN_MESSAGE,
                         origin,
                         kind,
                     ),
@@ -1592,11 +1567,13 @@ impl IntoResponse for ProxyError {
         observe_data_plane_http_error(status, origin, kind);
         (
             status,
-            Json(DataPlaneHttpError {
-                code,
-                message: message.to_string(),
-                retryable,
-                details: Vec::new(),
+            Json(DataPlaneHttpErrorEnvelope {
+                error: DataPlaneHttpError {
+                    code,
+                    message: message.to_string(),
+                    retryable,
+                    details: Vec::new(),
+                },
             }),
         )
             .into_response()
@@ -1607,6 +1584,7 @@ impl From<AttachError> for ProxyError {
     fn from(error: AttachError) -> Self {
         match error {
             AttachError::BadRequest(message) => Self::BadRequest(message),
+            AttachError::Unauthorized(message) => Self::Unauthorized(message),
         }
     }
 }
@@ -2282,6 +2260,10 @@ impl Drop for NativeSessionAttachPermit {
     }
 }
 
+/// Caps the WebSocket upgrades from one source IP that have not yet
+/// authenticated. Every live guard's counter is the one in `counts` for its
+/// IP, and that counter equals the number of live guards for the IP. Once
+/// every guard for an IP has finished dropping, the IP has no entry.
 pub(super) struct UnauthenticatedUpgradeLimiter {
     pub(super) cap_per_ip: usize,
     pub(super) counts: DashMap<IpAddr, Arc<AtomicUsize>>,
@@ -2299,16 +2281,26 @@ impl UnauthenticatedUpgradeLimiter {
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<UnauthenticatedUpgradeGuard, ()> {
-        let counter = self
-            .counts
-            .entry(ip)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        let previous = counter.fetch_add(1, Ordering::AcqRel);
-        if previous >= self.cap_per_ip {
-            counter.fetch_sub(1, Ordering::AcqRel);
-            return Err(());
-        }
+        // The entry holds the shard lock until the match ends. Every increment
+        // happens under that lock, so a plain load then fetch_add is enough: a
+        // drop can only lower the count in between. A refusal leaves the
+        // count as it was.
+        let counter = match self.counts.entry(ip) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                let counter = entry.get();
+                if counter.load(Ordering::Acquire) >= self.cap_per_ip {
+                    return Err(());
+                }
+                counter.fetch_add(1, Ordering::AcqRel);
+                Arc::clone(counter)
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                if self.cap_per_ip == 0 {
+                    return Err(());
+                }
+                Arc::clone(entry.insert(Arc::new(AtomicUsize::new(1))).value())
+            }
+        };
         Ok(UnauthenticatedUpgradeGuard {
             limiter: Arc::clone(self),
             ip,
@@ -2325,8 +2317,11 @@ pub(super) struct UnauthenticatedUpgradeGuard {
 
 impl Drop for UnauthenticatedUpgradeGuard {
     fn drop(&mut self) {
+        // A registration may have reused the counter since it reached 0, or
+        // a later guard may own the entry now: remove only this guard's
+        // counter, and only while it is still 0.
         if decrement_counter(&self.counter) == 0 {
-            self.limiter.counts.remove(&self.ip);
+            remove_zero_counter(&self.limiter.counts, &self.ip, &self.counter);
         }
     }
 }

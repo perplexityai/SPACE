@@ -14,7 +14,7 @@ pub(super) struct GuestMaintenanceArgs {
     pub operation: Option<uuid::Uuid>,
     /// Expected execution; defaults to the current execution discovered from status.
     #[arg(long)]
-    pub expected_execution: Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+    pub expected_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -30,7 +30,7 @@ pub(super) enum GuestUpdateCommand {
         #[command(flatten)]
         args: GuestMaintenanceArgs,
         /// Local promotion document; the manager independently verifies its authority.
-        #[arg(long, default_value = "/etc/space/guest-update/policy.json")]
+        #[arg(long, default_value = pplx_space_spaced_update::INSTALLED_POLICY_PATH)]
         policy: std::path::PathBuf,
     },
 }
@@ -373,6 +373,16 @@ pub(super) enum Commands {
         /// Wait until matching rows are deleted
         #[arg(long)]
         blocking: bool,
+        /// Delete a sandbox an interrupted suspend quarantined with no usable
+        /// capture, discarding its retained filesystem, which may be its only
+        /// copy. Refused for every other sandbox. Takes the sandbox's full UUID
+        /// and needs --reason.
+        #[arg(long, requires = "reason", conflicts_with_all = ["all", "template"])]
+        discard_retained_filesystem: bool,
+        /// Why the retained filesystem is discarded, recorded in the
+        /// sandbox's event and in sandbox-manager's log
+        #[arg(long, requires = "discard_retained_filesystem")]
+        reason: Option<String>,
     },
     /// List all sandboxes
     List,
@@ -506,6 +516,12 @@ pub(super) enum Commands {
         /// whose staleness reading may not have refreshed yet.
         #[arg(long)]
         min_age: Option<SimpleDuration>,
+        /// Hand each old gateway's listening sockets to its replacement, so
+        /// guest traffic sent during the cycle, DNS included, waits for the
+        /// new gateway instead of being dropped. A node whose node-manager or
+        /// runtime supervisor predates the handover cycles as without it.
+        #[arg(long)]
+        hand_over_sockets: bool,
     },
     /// Pause a running sandbox (freeze vCPUs, process stays alive)
     Pause {
@@ -627,13 +643,5 @@ pub(super) enum Commands {
         /// Compatibility flag; snapshot always waits for snapshot creation
         #[arg(long)]
         blocking: bool,
-    },
-    /// Wait for a sandbox to reach a terminal state (stopped, failed, suspended)
-    Wait {
-        /// Sandbox ID, long UUID prefix, or short label
-        sandbox_id: SandboxSelector,
-        /// Timeout in seconds
-        #[arg(long)]
-        timeout: Option<u32>,
     },
 }

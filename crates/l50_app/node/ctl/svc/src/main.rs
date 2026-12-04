@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
+#[cfg(feature = "test-hooks")]
+use pplx_space_node_ctl_server::shutdown_events::{self, ShutdownEvent};
 use pplx_space_node_ctl_server::{
     DEFAULT_NODE_CTL_CONFIG_PATH, DEFAULT_NODE_CTL_SOCKET_GROUP, NodeCtlRunConfig, SERVICE_NAME,
 };
@@ -89,7 +91,11 @@ fn main() -> anyhow::Result<()> {
             let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
             let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
             let result = pplx_space_node_ctl_server::run(cli.into(), shutdown_token).await;
+            #[cfg(feature = "test-hooks")]
+            shutdown_events::record(ShutdownEvent::TelemetryShutdownStarted);
             pplx_space_service_host::shutdown_telemetry(telemetry).await;
+            #[cfg(feature = "test-hooks")]
+            shutdown_events::record(ShutdownEvent::TelemetryShutdownFinished);
             Ok(result?)
         })
 }

@@ -1,13 +1,14 @@
 use pplx_space_auto_lifecycle::{
-    AutoLifecycleActivitySource, AutoLifecycleConditionRuntimeState, AutoLifecycleConditionSet,
-    AutoLifecycleConditionSetId, AutoLifecycleConditionStatus, AutoLifecycleIdleAction,
-    AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStage, AutoLifecycleStatus,
-    AutoLifecycleTransition, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
+    AutoLifecycleActivitySource, AutoLifecycleConditionSet, AutoLifecycleConditionSetId,
+    AutoLifecycleConditionStatus, AutoLifecycleIdleAction, AutoLifecyclePolicy, AutoLifecycleStage,
+    AutoLifecycleStatus, AutoLifecycleTransition, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
 };
 use pplx_space_durations::SimpleDuration;
 use prost_types::{Duration as ProtoDuration, Timestamp as ProtoTimestamp};
 
 use crate::proto;
+
+pub mod policy;
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -489,44 +490,6 @@ impl From<AutoLifecycleStatus> for proto::AutoLifecycleStatus {
     fn from(status: AutoLifecycleStatus) -> Self {
         Self::from(&status)
     }
-}
-
-pub fn runtime_state_from_status(status: &AutoLifecycleStatus) -> AutoLifecycleRuntimeState {
-    AutoLifecycleRuntimeState {
-        // A replacement execution does not inherit the previous runtime's floor.
-        access_extended_until: None,
-        conditions: status
-            .conditions
-            .iter()
-            .map(|(name, condition)| {
-                (
-                    *name,
-                    AutoLifecycleConditionRuntimeState {
-                        armed: condition.armed,
-                        epoch_at: condition.epoch_at,
-                        last_touched_at: condition.last_touched_at,
-                        last_fired_stage_index: None,
-                    },
-                )
-            })
-            .collect(),
-        next_auto_event_at: status.next_auto_event_at,
-        open_activity_leases: status.open_activity_leases,
-        last_auto_transition: status.last_auto_transition,
-        last_auto_transition_at: status.last_auto_transition_at,
-        last_auto_error: status.last_auto_error.clone(),
-        last_access_at: status.last_access_at,
-        last_command_at: status.last_command_at,
-        // Not part of the public status; a handoff restarts the retry budget.
-        auto_error_streak: 0,
-    }
-}
-
-pub fn runtime_state_from_proto(
-    status: &proto::AutoLifecycleStatus,
-) -> Result<AutoLifecycleRuntimeState, AutoLifecycleProtoError> {
-    let status = AutoLifecycleStatus::try_from(status)?;
-    Ok(runtime_state_from_status(&status))
 }
 
 #[cfg(test)]

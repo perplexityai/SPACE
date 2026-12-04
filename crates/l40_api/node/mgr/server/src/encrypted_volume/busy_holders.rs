@@ -28,7 +28,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::host_command::PROBE_BUDGET;
-use crate::rootfs_dmcrypt::parse_device_numbers;
+pub(super) use pplx_space_procfs::mountinfo::{MountLine, parse_mountinfo_line};
+#[cfg(target_os = "linux")]
+pub(super) use pplx_space_procfs::{fdinfo::parse_fdinfo_mount_id, maps::parse_maps_line};
 
 /// Wall-clock bound for each pass of the `/proc` walk.
 #[cfg(target_os = "linux")]
@@ -275,30 +277,6 @@ fn parse_dmsetup_device_numbers(info: &str) -> Option<(u32, u32)> {
     Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
 }
 
-/// The fields of one mountinfo line this module reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MountLine<'a> {
-    pub(super) id: u64,
-    pub(super) numbers: Option<(u32, u32)>,
-    pub(super) point: &'a str,
-    source: &'a str,
-}
-
-pub(super) fn parse_mountinfo_line(line: &str) -> Option<MountLine<'_>> {
-    let (head, tail) = line.split_once(" - ")?;
-    let mut fields = head.split_whitespace();
-    let id = fields.next()?.parse().ok()?;
-    let numbers = parse_device_numbers(fields.nth(1)?);
-    let point = fields.nth(1)?;
-    let source = tail.split_whitespace().nth(1)?;
-    Some(MountLine {
-        id,
-        numbers,
-        point,
-        source,
-    })
-}
-
 /// Does a mount belong to `device`? It matches on the block device, on a
 /// source spelled `/dev/mapper/<name>` or `/dev/dm-<minor>`, or on
 /// `superblock` when the caller has established that the superblock is still
@@ -316,35 +294,6 @@ pub(super) fn is_volume_mount(
         .block
         .is_some_and(|(_, minor)| mount.source == format!("/dev/dm-{minor}"));
     numbers_match || dm_source || mount.source == format!("/dev/mapper/{}", device.mapper)
-}
-
-/// `mnt_id:` from `/proc/<pid>/fdinfo/<fd>`.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_fdinfo_mount_id(fdinfo: &str) -> Option<u64> {
-    fdinfo.lines().find_map(|line| {
-        line.strip_prefix("mnt_id:")
-            .and_then(|value| value.trim().parse().ok())
-    })
-}
-
-/// `MM:mm` device field of a `/proc/<pid>/maps` line (hex) and its path.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_maps_line(line: &str) -> Option<((u32, u32), &str)> {
-    // address perms offset dev inode [path]
-    let mut fields = line.splitn(6, ' ');
-    let _address = fields.next()?;
-    let _perms = fields.next()?;
-    let _offset = fields.next()?;
-    let (major, minor) = fields.next()?.split_once(':')?;
-    let _inode = fields.next()?;
-    let path = fields.next().unwrap_or("").trim();
-    Some((
-        (
-            u32::from_str_radix(major, 16).ok()?,
-            u32::from_str_radix(minor, 16).ok()?,
-        ),
-        path,
-    ))
 }
 
 /// Escape control characters, so a command line or file name cannot inject

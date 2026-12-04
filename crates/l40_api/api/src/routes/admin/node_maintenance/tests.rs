@@ -1,130 +1,22 @@
 use pplx_space_accounts::NodeId;
 
 use super::*;
+use pplx_space_accounts_store::UserRole;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 
 use pplx_space_test_env::TestResult;
 
 mod substrate_scope;
 
-async fn row_count(pool: &sqlx::PgPool, table: &str, node_id: NodeId) -> Result<i64, sqlx::Error> {
-    let query = match table {
-        "node_direct" => "SELECT COUNT(*) FROM node_direct WHERE node_id = $1",
-        "node_template_inventory" => {
-            "SELECT COUNT(*) FROM node_template_inventory WHERE node_id = $1"
-        }
-        "node_status_snapshots" => "SELECT COUNT(*) FROM node_status_snapshots WHERE node_id = $1",
-        "node_runtime_installations" => {
-            "SELECT COUNT(*) FROM node_runtime_installations WHERE node_id = $1"
-        }
-        "node_facet_observed_status" => {
-            "SELECT COUNT(*) FROM node_facet_observed_status WHERE node_id = $1"
-        }
-        "node_reconcile_triggers" => {
-            "SELECT COUNT(*) FROM node_reconcile_triggers WHERE node_id = $1"
-        }
-        _ => unreachable!("unknown test table {table}"),
-    };
-    sqlx::query_scalar::<_, i64>(query)
-        .bind(node_id)
-        .fetch_one(pool)
-        .await
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn hard_delete_direct_node_removes_node_and_projection_rows() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let node_id = NodeId::new();
-    let template_id = uuid::Uuid::now_v7();
-
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.12'::INET, 'worker', 'space', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'worker-1', '10.0.0.12:9802')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id)
-         VALUES ($1, 'node-delete-test', '00000000-0000-0000-0000-000000000001')"
-    ))
-    .bind(template_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        sql!("INSERT INTO node_template_inventory (node_id, template_name, content_hash, runtime, arch)
-         VALUES ($1, 'node-delete-test', 'sha256:1111111111111111111111111111111111111111111111111111111111111111', 'fc', 'aarch64')"),
-    )
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_status_snapshots (
-             node_id, observed_at, stale_after, reachable, services, updated_at
-         )
-         VALUES ($1, NOW(), NOW() + INTERVAL '1 hour', TRUE, '[]'::JSONB, NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_runtime_installations (node_id, runtime, runtime_version)
-         VALUES ($1, 'fc', '1.0.0')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_facet_observed_status (node_id, facet, element, observed_at)
-         VALUES ($1, 'template_inventory', '', NOW())"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_reconcile_triggers (node_id, reason)
-         VALUES ($1, 'node_updated')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-
-    let deleted = hard_delete_direct_node(pool, node_id).await?;
-    assert_eq!(deleted, 1);
-
-    let nodes: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM nodes WHERE id = $1"))
-        .bind(node_id)
-        .fetch_one(pool)
-        .await?;
-    assert_eq!(nodes, 0);
-    for table in [
-        "node_direct",
-        "node_template_inventory",
-        "node_status_snapshots",
-        "node_runtime_installations",
-        "node_facet_observed_status",
-        "node_reconcile_triggers",
-    ] {
-        assert_eq!(
-            row_count(pool, table, node_id).await?,
-            0,
-            "{table} should cascade with node deletion"
-        );
-    }
-
-    let deleted_again = hard_delete_direct_node(pool, node_id).await?;
-    assert_eq!(deleted_again, 0);
-    Ok(())
+/// The managing organization's administrator with the lowest id.
+async fn managing_org_admin(pool: &sqlx::PgPool) -> TestResult<crate::models::User> {
+    let org_id = pplx_space_accounts_store::clusters::cluster_managing_org_id(pool).await?;
+    pplx_space_accounts_store::users::list_organization_users(pool, org_id)
+        .await?
+        .into_iter()
+        .filter(|user| user.role == UserRole::OrganizationAdmin)
+        .min_by_key(|user| user.id.as_uuid())
+        .ok_or_else(|| "the managing organization has no administrator".into())
 }
 
 /// The node registry routes are open only where the running substrate keeps
@@ -145,17 +37,7 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let actor = sqlx::query_as::<_, crate::models::User>(sql!(
-        "SELECT u.*
-         FROM users u
-         JOIN clusters c ON c.managing_org_id = u.org_id
-         WHERE c.singleton
-           AND u.role = 'organization_admin'
-         ORDER BY u.id
-         LIMIT 1"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let actor = managing_org_admin(&db.pool).await?;
     let direct = AppState::from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
@@ -166,7 +48,7 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
         let mut kubernetes = AppState::from_pool(db.pool.clone()).await?;
         kubernetes.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
             crate::controllers::substrate::Substrate::from_kubernetes(
-                crate::controllers::substrate::kubernetes::tests::substrate_with_store(
+                crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
                     db.pool.clone(),
                 ),
             ),
@@ -192,5 +74,124 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 100_000).await?)?;
         assert_eq!(body["error"], expected_error, "{substrate} substrate");
     }
+    Ok(())
+}
+
+/// A node-api RPC failure answers 400, 404 or 409 where the code has that
+/// meaning, 501 for an RPC the node doesn't implement, 500 for a definite
+/// failure on the node or one whose outcome is unknown (`Unavailable`,
+/// `DeadlineExceeded`, `Cancelled`, `ResourceExhausted`), so no retry is
+/// advertised when the audit write fails, and 503 for a refusal before the
+/// node acted (`Aborted`), with the error in the body. Never a 502 or 504: an
+/// edge proxy in front of the console may replace those with its own page,
+/// and the console then can't show the error.
+#[test]
+fn node_rpc_error_maps_every_code_and_never_answers_502_or_504() {
+    use tonic::Code;
+
+    let cases = [
+        (Code::Ok, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Cancelled, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unknown, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::InvalidArgument, StatusCode::BAD_REQUEST),
+        (Code::DeadlineExceeded, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::NotFound, StatusCode::NOT_FOUND),
+        (Code::AlreadyExists, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::ResourceExhausted, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::FailedPrecondition, StatusCode::CONFLICT),
+        (Code::Aborted, StatusCode::SERVICE_UNAVAILABLE),
+        (Code::OutOfRange, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unimplemented, StatusCode::NOT_IMPLEMENTED),
+        (Code::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unavailable, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::DataLoss, StatusCode::INTERNAL_SERVER_ERROR),
+        (Code::Unauthenticated, StatusCode::INTERNAL_SERVER_ERROR),
+    ];
+    for (code, expected) in cases {
+        let (status, Json(body)) =
+            node_rpc_error("PullTemplate", tonic::Status::new(code, "synthetic"));
+        assert!(
+            status != StatusCode::BAD_GATEWAY && status != StatusCode::GATEWAY_TIMEOUT,
+            "{code:?} answered {status}"
+        );
+        assert_eq!(status, expected, "{code:?}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            error.starts_with("PullTemplate failed: ") && error.contains("synthetic"),
+            "{code:?}: {body}"
+        );
+    }
+}
+
+/// The API's own internal transport setup failing before it dials the node is
+/// a 500: here an `https://` endpoint with no trusted CA configured, which is
+/// this process's configuration, not anything the node answered.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_500_when_the_api_cannot_set_up_tls() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+            None,
+        ),
+        (pplx_space_common_grpc::internal_transport::CA_ENV, None),
+    ]) {
+        return Ok(());
+    }
+    let Err((status, Json(body))) =
+        verify_node_endpoint("https://127.0.0.1:1", NodeRole::Worker).await
+    else {
+        return Err("a TLS endpoint with no CA configured verified".into());
+    };
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    Ok(())
+}
+
+/// An endpoint whose scheme the internal transport refuses is the caller's
+/// error, a 400: `http://` while plaintext internal RPC is off, and a scheme
+/// that is neither `http` nor `https`. Decided by the error's variant.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_400_for_a_refused_scheme() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    for endpoint in ["http://127.0.0.1:1", "ftp://127.0.0.1:1"] {
+        let Err((status, Json(body))) = verify_node_endpoint(endpoint, NodeRole::Worker).await
+        else {
+            return Err(format!("{endpoint} verified").into());
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
+    }
+    Ok(())
+}
+
+/// A node-api endpoint that refuses the connection is a 503, not a 502.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_node_endpoint_answers_503_when_the_node_is_unreachable() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    // A loopback port this test holds bound but never listens on, so the
+    // connect is refused on any host. Held until the probe returns: dropped
+    // earlier, another process could take the port and answer.
+    let closed = tokio::net::TcpSocket::new_v4()?;
+    closed.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = format!("http://{}", closed.local_addr()?);
+    let Err((status, Json(body))) = verify_node_endpoint(&endpoint, NodeRole::Worker).await else {
+        return Err("a closed port verified".into());
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("node-api endpoint is not reachable")),
+        "{body}"
+    );
     Ok(())
 }

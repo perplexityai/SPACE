@@ -1,25 +1,69 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
-use super::*;
+#[cfg(test)]
+use super::SandboxController;
+#[cfg(test)]
+use super::responses::update_and_fetch_post_wake_sandbox;
+use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error, wake_completion};
 use crate::client_live_cap::{LiveHandoff, LiveReservation};
-use crate::controllers::db_contention_error;
+#[cfg(test)]
+use crate::controllers::ControllerRetryAfterCause;
+#[cfg(all(test, feature = "kubernetes"))]
+use crate::controllers::substrate::Substrate;
 use crate::controllers::substrate::{
-    ActivationAttribution, ActivationClient, CapPolicy, RecoveryCharge,
+    ActivationAttribution, ActivationClient, CapPolicy, ExecutionActivityKind, NodeApiTarget,
+    RecoveryCharge, RuntimeClient, SubstrateAdapter, SubstrateError,
 };
-use crate::metrics::sandbox::api::RequestedKind;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{NodeDrainPhase, NodeDrainState, NodeManagedBy, NodeRole};
+use crate::controllers::{ControllerError, db_contention_error};
+use crate::metrics::sandbox::api::{
+    ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase, SandboxApiMetricIdentity,
+};
+use crate::models::{Sandbox, SandboxActivationRequest};
+use crate::reconcile_queue::{
+    FinalizeSandboxDbDeleteError, finalize_sandbox_db_delete_user_initiated,
+};
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
-use pplx_space_postgres_pool::contention;
-use pplx_space_sandbox_portability::portable_for_restore_affinity;
+#[cfg(test)]
+use pplx_space_net_common::NetworkPolicyV1;
+#[cfg(test)]
+use pplx_space_node_model::NodeDrain;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
 use pplx_space_sandbox_store::fork_source_lifecycle::{
     active_fork_source_operation_exists, lock_fork_source_lifecycle,
 };
+use pplx_space_sbx_mgr_client::proto::{
+    CreateSnapshotRequest, KillRequest, PauseRequest, ResumeRequest, SnapshotType, StatsRequest,
+    StopRequest, WakeRequest,
+};
+#[cfg(test)]
+use pplx_space_sql_locator::sql;
+use pplx_space_state_reconciliation::ReconcileFacet;
+use reconnect::{
+    reconnect_admission_refusal_outcome, record_reconnect_attempt,
+    record_reconnect_substrate_error, resolve_activation_options,
+};
+use stamps::{
+    maybe_mark_started_after_start, maybe_update_sandbox_lifecycle, post_action_stamp,
+    start_substrate,
+};
+#[cfg(test)]
+use std::time::Duration;
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
+
+pub use pplx_space_sandbox_lifecycle::action::{SandboxAction, SandboxLifecycleStatus};
+#[cfg(test)]
+pub(crate) use pplx_space_sandbox_lifecycle::drain_gate::drain_refusal;
+#[cfg(test)]
+pub(super) use pplx_space_sandbox_lifecycle::drain_gate::fetch_active_node_drain_state;
+pub(super) use pplx_space_sandbox_lifecycle::drain_gate::{
+    ensure_access_path_not_blocked_by_drain, ensure_resolved_node_not_draining,
+    ensure_stop_admitted_by_drain, ensure_stop_admitted_by_v2_drain,
+};
 
 const FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS: usize = 4;
 const FINALIZE_SANDBOX_DB_DELETE_BASE_DELAY_MS: u64 = 50;
@@ -122,11 +166,8 @@ fn emit_api_sandbox_event(
 /// where it previously blocked until the peer transaction committed. Those
 /// aborts are exactly what the retry loop is for: the wait was bounded, not
 /// refused.
-fn is_retryable_finalize_sandbox_db_delete_error(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
-        _ => contention::is_lock_contention(err),
-    }
+fn is_retryable_finalize_sandbox_db_delete_error(err: &DbError) -> bool {
+    matches!(err.kind(), DbErrorKind::Io | DbErrorKind::PoolTimedOut) || err.is_lock_contention()
 }
 
 /// Single source of truth for the 409 response body when the
@@ -149,6 +190,12 @@ fn in_flight_suspend_upload_conflict(
     )
 }
 
+fn memory_drop_in_progress() -> ControllerError {
+    ControllerError::service_unavailable(
+        "a memory drop of the sandbox is in progress; retry the DELETE after it finishes",
+    )
+}
+
 fn fork_in_progress_conflict() -> ControllerError {
     ControllerError::conflict(
         "sandbox has a fork operation in progress; retry the DELETE after the fork completes",
@@ -156,10 +203,10 @@ fn fork_in_progress_conflict() -> ControllerError {
 }
 
 async fn begin_delete_against_active_fork(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
-) -> Result<Option<pplx_space_common_core::types::SandboxLifecycle>, ControllerError> {
-    let mut guard = pool.begin().await.map_err(|error| {
+) -> Result<Option<pplx_space_sandbox_model::SandboxLifecycle>, ControllerError> {
+    let mut guard = db.begin().await.map_err(|error| {
         // Classified like the advisory-lock acquisition on the next line,
         // which would otherwise be unreachable on a contended `begin`. A
         // `BEGIN` takes no locks, so in practice this fails on pool
@@ -183,22 +230,32 @@ async fn begin_delete_against_active_fork(
     if active_fork {
         return Err(fork_in_progress_conflict());
     }
-    let previous_lifecycle = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT lifecycle FROM sandboxes WHERE id = $1 FOR UPDATE"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(&mut *guard)
-    .await
-    .map_err(|error| db_contention_error("failed to read sandbox lifecycle before delete", &error))?
-    .map(|lifecycle| {
-        lifecycle
-            .parse::<pplx_space_common_core::types::SandboxLifecycle>()
-            .map_err(|error| {
-                tracing::error!(%sandbox_id, %error, "sandbox has invalid lifecycle before delete");
-                ControllerError::internal("sandbox has invalid lifecycle")
-            })
-    })
-    .transpose()?;
+    let previous_lifecycle = sandbox_store::row_locks::lock_lifecycle(&mut guard, sandbox_id)
+        .await
+        .map_err(|error| {
+            db_contention_error(
+                "failed to read sandbox lifecycle before delete",
+                &error,
+            )
+        })?
+        .map(|lifecycle| {
+            lifecycle
+                .parse::<pplx_space_sandbox_model::SandboxLifecycle>()
+                .map_err(|error| {
+                    tracing::error!(%sandbox_id, %error, "sandbox has invalid lifecycle before delete");
+                    ControllerError::internal("sandbox has invalid lifecycle")
+                })
+        })
+        .transpose()?;
+    // Read under the row lock just taken, so a seal can't land in between. A
+    // drop's seal lapses within a minute if its drop dies, so the caller can
+    // retry rather than fail the delete.
+    if pplx_space_sandbox_store::memory_drop::sealed(&mut guard, sandbox_id)
+        .await
+        .map_err(|error| db_contention_error("failed to read the memory drop seal", &error))?
+    {
+        return Err(memory_drop_in_progress());
+    }
     mark_deleting(&mut guard, sandbox_id)
         .await
         .map_err(|error| db_contention_error("failed to persist sandbox delete intent", &error))?;
@@ -210,11 +267,11 @@ async fn begin_delete_against_active_fork(
 }
 
 async fn restore_lifecycle_after_failed_delete(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
-    lifecycle: pplx_space_common_core::types::SandboxLifecycle,
+    lifecycle: pplx_space_sandbox_model::SandboxLifecycle,
 ) -> Result<(), ControllerError> {
-    let restored = restore_lifecycle_from_deleting(pool, sandbox_id, lifecycle)
+    let restored = restore_lifecycle_from_deleting(db, sandbox_id, lifecycle)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
         // a race with any concurrent writer of that row. Its caller uses `?`, so a
@@ -236,14 +293,14 @@ async fn restore_lifecycle_after_failed_delete(
 }
 
 async fn restore_lifecycle_after_failed_finalize_delete(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
-    previous_lifecycle: Option<pplx_space_common_core::types::SandboxLifecycle>,
+    previous_lifecycle: Option<pplx_space_sandbox_model::SandboxLifecycle>,
 ) -> Result<(), ControllerError> {
     let Some(previous_lifecycle) = previous_lifecycle else {
         return Ok(());
     };
-    let restored = restore_lifecycle_from_deleting(pool, sandbox_id, previous_lifecycle)
+    let restored = restore_lifecycle_from_deleting(db, sandbox_id, previous_lifecycle)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
         // a race with any concurrent writer of that row. Its caller uses `?`, so a
@@ -262,16 +319,17 @@ async fn restore_lifecycle_after_failed_finalize_delete(
         return Ok(());
     }
 
-    let existing_lifecycle = sandbox_store::get(pool, sandbox_id)
+    let existing_lifecycle = sandbox_store::get(db, sandbox_id)
         .await
         .map_err(|error| {
             // Reached only when the compensating UPDATE above matched no rows,
             // so it decides that path's outcome and can block on the same row
             // the UPDATE just contended for. `SandboxStoreError` wraps one
-            // transparent `sqlx::Error`, so the classification survives the
-            // store boundary — without this the statement one line above
-            // returns 503 and this one returns 500 for the same race.
-            let error = sqlx::Error::from(error);
+            // transparent `DbError`, and classifying that keeps the
+            // classification across the store boundary — without this the
+            // statement one line above returns 503 and this one returns 500
+            // for the same race.
+            let error = sandbox_store_db_error(error);
             db_contention_error(
                 "failed to inspect sandbox after deletion finalization",
                 &error,
@@ -294,18 +352,20 @@ async fn restore_lifecycle_after_failed_finalize_delete(
 /// wait for it. Surfacing it after even one transient retry would be a
 /// lie about how many times we actually consulted the DB state.
 async fn finalize_sandbox_db_delete_user_initiated_resilient(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<(), FinalizeSandboxDbDeleteError> {
     let mut delay_ms = FINALIZE_SANDBOX_DB_DELETE_BASE_DELAY_MS;
 
     for attempt in 1..=FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS {
-        match finalize_sandbox_db_delete_user_initiated(pool, sandbox_id).await {
+        match finalize_sandbox_db_delete_user_initiated(db, sandbox_id).await {
             Ok(()) => return Ok(()),
             Err(FinalizeSandboxDbDeleteError::Db(err))
-                if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS
-                    && is_retryable_finalize_sandbox_db_delete_error(&err) =>
+                if attempt < FINALIZE_SANDBOX_DB_DELETE_ATTEMPTS =>
             {
+                if !is_retryable_finalize_sandbox_db_delete_error(&err) {
+                    return Err(FinalizeSandboxDbDeleteError::from(err));
+                }
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     attempt,
@@ -338,7 +398,7 @@ fn wake_lifecycle_allows_started_update(lifecycle: &str) -> bool {
     let lifecycle = lifecycle.trim().to_ascii_lowercase();
     match lifecycle.parse::<SandboxLifecycle>() {
         Ok(lifecycle) => post_wake_lifecycle_allows_started_update(lifecycle),
-        Err(_) => !crate::models::is_tombstone(&lifecycle),
+        Err(_) => !pplx_space_sandbox_model::is_tombstone(&lifecycle),
     }
 }
 
@@ -384,12 +444,12 @@ impl PublishedSuspendFence {
 /// Other CAS losses retain the existing error behavior. The CAS itself is
 /// [`sandbox_store::wake::complete_wake`].
 async fn complete_wake_lifecycle(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
     published_suspend_fence: PublishedSuspendFence,
-) -> Result<WakeLifecycleCompletion, sqlx::Error> {
+) -> Result<WakeLifecycleCompletion, DbError> {
     let completed = sandbox_store::wake::complete_wake(
-        pool,
+        db,
         sandbox_id,
         published_suspend_fence == PublishedSuspendFence::Enforced,
     )
@@ -398,8 +458,9 @@ async fn complete_wake_lifecycle(
         return Ok(WakeLifecycleCompletion::Completed);
     }
 
-    let lifecycle = sandbox_store::get(pool, sandbox_id)
-        .await?
+    let lifecycle = sandbox_store::get(db, sandbox_id)
+        .await
+        .map_err(sandbox_store_db_error)?
         .map(|record| record.lifecycle);
     if lifecycle.as_deref().is_some_and(|lifecycle| {
         matches!(
@@ -411,287 +472,6 @@ async fn complete_wake_lifecycle(
     }
     Ok(WakeLifecycleCompletion::Lost)
 }
-
-/// Every sandbox action verb the controller cares about. Routes parse incoming
-/// HTTP action strings into this enum once via `FromStr`; the controller then
-/// dispatches on variants instead of stringly-typed `match action` arms.
-///
-/// Variants split into two groups:
-/// - **HTTP-parseable lifecycle verbs** (`start`, `wake`, …, `enable_snapshots`,
-///   `disable_snapshots`). These come from public routes via `FromStr`.
-/// - **Internal access-path labels** (`Stats`, `OpenPort`, `Rollback`,
-///   `Spaced`, `Update`). These are constructed directly at the call site
-///   (they're not user-visible action verbs); they exist so the drain-guard
-///   409 body and metrics name the operation the user actually invoked rather
-///   than a misleading literal like `"wake"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxAction {
-    Start,
-    Wake,
-    ImplicitWake(ExecutionActivityKind),
-    Resume,
-    Restore,
-    Suspend,
-    Stop,
-    Kill,
-    Pause,
-    Checkpoint,
-    EnableSnapshots,
-    DisableSnapshots,
-    Stats,
-    OpenPort,
-    Rollback,
-    Spaced,
-    Update,
-}
-
-impl SandboxAction {
-    fn wake_activity(self) -> Option<ExecutionActivityKind> {
-        match self {
-            Self::ImplicitWake(activity) => Some(activity),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Wake | Self::ImplicitWake(_) => "wake",
-            Self::Resume => "resume",
-            Self::Restore => "restore",
-            Self::Suspend => "suspend",
-            Self::Stop => "stop",
-            Self::Kill => "kill",
-            Self::Pause => "pause",
-            Self::Checkpoint => "checkpoint",
-            Self::EnableSnapshots => "enable_snapshots",
-            Self::DisableSnapshots => "disable_snapshots",
-            Self::Stats => "stats",
-            Self::OpenPort => "open_port",
-            Self::Rollback => "rollback",
-            Self::Spaced => "spaced",
-            Self::Update => "update",
-        }
-    }
-
-    /// Lifecycle verbs that would (re)place the sandbox onto its current
-    /// `active_node_id` or otherwise race the node-drain reconciler. When the
-    /// resident node is mid-drain these are rejected with a structured 409 so
-    /// callers stop fighting the migration pipeline.
-    ///
-    /// Cleanup actions (`stop`, `kill`, `delete`) and `suspend` are allowed
-    /// through because they either help the reconciler finish (suspend/kill)
-    /// or do not touch placement. Note: `pause` and `checkpoint` are *not*
-    /// allowed through — they are drain-gated separately inside `action()`
-    /// because the k8s `runtime_client` would `ensure_pod_exists` for a
-    /// recoverable-live sandbox whose pod IP is gone, racing the reconciler.
-    pub fn affects_lifecycle(self) -> bool {
-        matches!(
-            self,
-            Self::Start | Self::Wake | Self::ImplicitWake(_) | Self::Resume | Self::Restore
-        )
-    }
-
-    /// Classify lifecycle actions that add an execution onto a node for
-    /// cluster-wide activation admission. Cold create is handled separately:
-    /// it is not a `SandboxAction` because it creates the sandbox row before
-    /// the lifecycle action surface exists.
-    fn activation_class(
-        self,
-        lifecycle: Option<SandboxLifecycle>,
-    ) -> Option<crate::cluster_admission::ClusterActivationClass> {
-        match self {
-            // Start adds runtime placement only from a not-yet-running
-            // lifecycle. Against an already-running/in-flight/terminal sandbox
-            // (started/starting/creating/restoring/failed/deleting) it is a
-            // no-op, a join of in-flight work, or a reject, so it must not spend
-            // an activation token. No lifecycle context (the internal execute
-            // path) charges conservatively as cold.
-            Self::Start => match lifecycle {
-                Some(SandboxLifecycle::Created) | Some(SandboxLifecycle::Stopped) | None => {
-                    Some(crate::cluster_admission::ClusterActivationClass::Cold)
-                }
-                // `start` on a suspended sandbox loads a snapshot — the
-                // substrate routes it through the restore machinery — so it's a
-                // restore activation and must be charged as one.
-                Some(SandboxLifecycle::Suspended) => {
-                    Some(crate::cluster_admission::ClusterActivationClass::Restore)
-                }
-                Some(_) => None,
-            },
-            // Restore only adds runtime placement from a suspended snapshot.
-            // ECW `resume` maps to `Restore`; against an already-active or
-            // otherwise non-suspended sandbox it is a no-op reconnect that must
-            // not spend a shared activation token. With no lifecycle context
-            // (the internal execute path), charge conservatively.
-            Self::Restore => match lifecycle {
-                Some(SandboxLifecycle::Suspended) | None => {
-                    Some(crate::cluster_admission::ClusterActivationClass::Restore)
-                }
-                Some(_) => None,
-            },
-            Self::Wake | Self::ImplicitWake(_) => match lifecycle? {
-                SandboxLifecycle::Created | SandboxLifecycle::Stopped => {
-                    Some(crate::cluster_admission::ClusterActivationClass::Cold)
-                }
-                SandboxLifecycle::Suspended => {
-                    Some(crate::cluster_admission::ClusterActivationClass::Restore)
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Which requested-size sample this action records from the sandbox's
-    /// lifecycle at entry, if any. An action that activates a dormant
-    /// sandbox records `Activate`; resuming a `paused` sandbox, which is
-    /// still resident in memory, records `Resume`, whether the caller asked
-    /// to resume or to wake (an ECW connect wakes). Anything else, such as an
-    /// action on a running sandbox, records nothing.
-    fn requested_size_kind(self, lifecycle: Option<SandboxLifecycle>) -> Option<RequestedKind> {
-        if self.activation_class(lifecycle).is_some() {
-            Some(RequestedKind::Activate)
-        } else if lifecycle == Some(SandboxLifecycle::Paused)
-            && matches!(self, Self::Resume | Self::Wake | Self::ImplicitWake(_))
-        {
-            Some(RequestedKind::Resume)
-        } else {
-            None
-        }
-    }
-
-    pub fn pause_or_checkpoint(self) -> bool {
-        matches!(self, Self::Pause | Self::Checkpoint)
-    }
-
-    pub fn is_snapshot_policy(self) -> bool {
-        matches!(self, Self::EnableSnapshots | Self::DisableSnapshots)
-    }
-
-    pub fn is_stop_or_kill(self) -> bool {
-        matches!(self, Self::Stop | Self::Kill)
-    }
-
-    pub fn requested_event(self) -> Option<SandboxEventType> {
-        Some(match self {
-            Self::Start => SandboxEventType::StartRequested,
-            Self::Wake | Self::ImplicitWake(_) => SandboxEventType::WakeRequested,
-            Self::Resume => SandboxEventType::ResumeRequested,
-            Self::Restore => SandboxEventType::RestoreRequested,
-            Self::Suspend => SandboxEventType::SuspendRequested,
-            Self::Stop => SandboxEventType::StopRequested,
-            Self::Kill => SandboxEventType::KillRequested,
-            Self::Pause => SandboxEventType::PauseRequested,
-            Self::Checkpoint => SandboxEventType::CheckpointRequested,
-            Self::EnableSnapshots | Self::DisableSnapshots => {
-                SandboxEventType::SnapshotPolicyUpdateRequested
-            }
-            Self::Stats | Self::OpenPort | Self::Rollback | Self::Spaced | Self::Update => {
-                return None;
-            }
-        })
-    }
-
-    pub fn completed_event(self) -> Option<SandboxEventType> {
-        Some(match self {
-            Self::Start => SandboxEventType::StartCompleted,
-            Self::Wake | Self::ImplicitWake(_) => SandboxEventType::WakeCompleted,
-            Self::Resume => SandboxEventType::ResumeCompleted,
-            Self::Restore => SandboxEventType::RestoreCompleted,
-            Self::Suspend => SandboxEventType::SuspendCompleted,
-            Self::Stop => SandboxEventType::StopCompleted,
-            Self::Kill => SandboxEventType::KillCompleted,
-            Self::Pause => SandboxEventType::PauseCompleted,
-            Self::Checkpoint => SandboxEventType::CheckpointCompleted,
-            Self::EnableSnapshots | Self::DisableSnapshots => {
-                SandboxEventType::SnapshotPolicyUpdateCompleted
-            }
-            Self::Stats | Self::OpenPort | Self::Rollback | Self::Spaced | Self::Update => {
-                return None;
-            }
-        })
-    }
-
-    pub fn failed_event(self) -> Option<SandboxEventType> {
-        Some(match self {
-            Self::Start => SandboxEventType::StartFailed,
-            Self::Wake | Self::ImplicitWake(_) => SandboxEventType::WakeFailed,
-            Self::Resume => SandboxEventType::ResumeFailed,
-            Self::Restore => SandboxEventType::RestoreFailed,
-            Self::Suspend => SandboxEventType::SuspendFailed,
-            Self::Stop => SandboxEventType::StopFailed,
-            Self::Kill => SandboxEventType::KillFailed,
-            Self::Pause => SandboxEventType::PauseFailed,
-            Self::Checkpoint => SandboxEventType::CheckpointFailed,
-            Self::EnableSnapshots | Self::DisableSnapshots => {
-                SandboxEventType::SnapshotPolicyUpdateFailed
-            }
-            Self::Stats | Self::OpenPort | Self::Rollback | Self::Spaced | Self::Update => {
-                return None;
-            }
-        })
-    }
-}
-
-impl std::fmt::Display for SandboxAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for SandboxAction {
-    type Err = UnknownSandboxActionError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s {
-            "start" => Self::Start,
-            "wake" => Self::Wake,
-            "resume" => Self::Resume,
-            "restore" => Self::Restore,
-            "suspend" => Self::Suspend,
-            "stop" => Self::Stop,
-            "kill" => Self::Kill,
-            "pause" => Self::Pause,
-            "checkpoint" => Self::Checkpoint,
-            "enable_snapshots" => Self::EnableSnapshots,
-            "disable_snapshots" => Self::DisableSnapshots,
-            _ => return Err(UnknownSandboxActionError(s.to_owned())),
-        })
-    }
-}
-
-impl TryFrom<pplx_space_public_api::SandboxLifecycleAction> for SandboxAction {
-    type Error = UnknownSandboxActionError;
-
-    fn try_from(
-        action: pplx_space_public_api::SandboxLifecycleAction,
-    ) -> Result<Self, Self::Error> {
-        Ok(match action {
-            pplx_space_public_api::SandboxLifecycleAction::Start => Self::Start,
-            pplx_space_public_api::SandboxLifecycleAction::Stop => Self::Stop,
-            pplx_space_public_api::SandboxLifecycleAction::Pause => Self::Pause,
-            pplx_space_public_api::SandboxLifecycleAction::Resume => Self::Resume,
-            pplx_space_public_api::SandboxLifecycleAction::Suspend => Self::Suspend,
-            pplx_space_public_api::SandboxLifecycleAction::Restore => Self::Restore,
-            pplx_space_public_api::SandboxLifecycleAction::Wake => Self::Wake,
-            pplx_space_public_api::SandboxLifecycleAction::Kill => Self::Kill,
-            pplx_space_public_api::SandboxLifecycleAction::Checkpoint => Self::Checkpoint,
-            pplx_space_public_api::SandboxLifecycleAction::EnableSnapshots => Self::EnableSnapshots,
-            pplx_space_public_api::SandboxLifecycleAction::DisableSnapshots => {
-                Self::DisableSnapshots
-            }
-            pplx_space_public_api::SandboxLifecycleAction::Rollback => Self::Rollback,
-            pplx_space_public_api::SandboxLifecycleAction::Delete => {
-                return Err(UnknownSandboxActionError(action.as_str().to_owned()));
-            }
-        })
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("Unknown action: {0}")]
-pub struct UnknownSandboxActionError(pub String);
 
 /// Classify the cluster-activation cost of *implicitly* waking a sandbox from
 /// its currently-observed lifecycle. Covers the data-plane access path
@@ -834,7 +614,7 @@ pub(super) async fn charge_implicit_access_activation(
     sandbox: &Sandbox,
     activity: ExecutionActivityKind,
 ) -> Result<Option<LiveReservation>, ControllerError> {
-    if !activity.allows_implicit_wake(&sandbox.auto_lifecycle.0) {
+    if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
         return Ok(None);
     }
     charge_implicit_activation(admission, sandbox).await
@@ -850,10 +630,10 @@ pub(super) async fn charge_control_wake_activation(
     charge_implicit_activation(admission, sandbox).await
 }
 
-impl SandboxController {
+impl super::lifecycle_controller::LifecycleController {
     async fn resume_request_with_current_policy(
         &self,
-        pool: &PgPool,
+        db: &Db,
         id: SandboxId,
         client: &mut crate::controllers::substrate::RuntimeClient,
         activation: crate::controllers::substrate::ActivationOptions,
@@ -873,9 +653,14 @@ impl SandboxController {
             .find(|row| row.sandbox_id == id.to_string())
             .ok_or_else(|| ControllerError::service_unavailable("resident execution is not known"))?
             .execution_generation;
-        let policy = pplx_space_sandbox_store::auto_lifecycle_policy(pool, id)
+        let policy = pplx_space_sandbox_store::auto_lifecycle_policy(db, id)
             .await
-            .map_err(|error| db_contention_error("failed to reload resume policy", &error.into()))?
+            .map_err(|error| {
+                db_contention_error(
+                    "failed to reload resume policy",
+                    &sandbox_store_db_error(error),
+                )
+            })?
             .ok_or_else(|| ControllerError::not_found("sandbox"))?;
         Ok(ResumeRequest {
             sandbox_id: id.to_string(),
@@ -1023,36 +808,6 @@ impl SandboxController {
     }
 }
 
-/// Sandbox lifecycle status string returned from `action()` and written into
-/// `sandboxes.lifecycle`. `None` from the return tuple means "preserve the
-/// current lifecycle" (e.g. snapshot-policy and checkpoint updates).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxLifecycleStatus {
-    Started,
-    Paused,
-    Stopped,
-    Suspended,
-    Unknown,
-}
-
-impl SandboxLifecycleStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Started => "started",
-            Self::Paused => "paused",
-            Self::Stopped => "stopped",
-            Self::Suspended => "suspended",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl std::fmt::Display for SandboxLifecycleStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 async fn run_stop_or_kill(
     client: &mut RuntimeClient,
     action: SandboxAction,
@@ -1087,267 +842,18 @@ async fn run_stop_or_kill(
     }
 }
 
-/// The drain gate's single read of the sandbox row and its primary node.
-#[derive(sqlx::FromRow)]
-struct DrainGateRow {
-    portable: bool,
-    drain_phase: Option<NodeDrainPhase>,
-    drain_mode: Option<String>,
-    /// Whether `COALESCE(target_node_id, active_node_id)` names a node row.
-    primary_found: bool,
-    /// Whether that node has a `node_k8s` row.
-    mapped: bool,
-}
-
-/// Fetch the `drain_phase` of the node that the next placement-affecting
-/// call would land on. This must mirror `preferred_restore_node_name`'s
-/// resolution priority, otherwise a guard placed in front of the substrate
-/// could pass while the substrate then re-pins the pod to a draining node:
-///
-/// 1. Primary: `COALESCE(target_node_id, active_node_id)` — `target_node_id`
-///    takes priority because `preferred_restore_node_name` reads
-///    `target_node_id.or(active_node_id)`. Even when both columns are
-///    populated and point at different nodes (e.g. an active node already
-///    healthy after a partial migration but `target_node_id` still pinned
-///    at the original, now-draining source), restore / wake will land on
-///    `target_node_id`, so that's the node whose drain phase matters.
-///    The kubernetes substrate also clears `active_node_id` in
-///    `finish_suspended_execution` while leaving `target_node_id` pinned,
-///    so the COALESCE direction matches both the divergence and the
-///    post-suspend case.
-/// 2. Fallback: the latest `sandbox_k8s_executions.k8s_node_name` →
-///    `node_k8s` → `nodes` lookup. `preferred_restore_node_name` falls back
-///    to this in **two** distinct cases: (a) both placement columns are
-///    NULL (`forget_pod_tracking` cleared them but the execution row
-///    remains), and (b) primary is set but the `node_k8s` mapping for that
-///    node is missing (the substrate logs a warning and falls through).
-///    The guard always consults both: if **either** the primary or the
-///    fallback resolves to a draining node, the request is blocked. The
-///    fallback rarely "over-blocks" because after a migration the latest
-///    execution row matches the new placement.
-///
-/// Returns `Ok(Some(state))` when either the primary or fallback node is
-/// in some drain phase (`draining` / `drained` / `terminating`), carrying that
-/// node's `drain_mode` alongside it; the primary's phase wins when both
-/// produce a non-NULL value (so a draining `target_node_id` is reported as the
-/// source of the conflict). Returns `Ok(None)` when neither candidate resolves
-/// to a draining node — direct-substrate sandboxes always fall through here
-/// because they have no `sandbox_k8s_executions` rows and no drain phase in
-/// practice.
-///
-/// The mode is resolved through [`NodeDrainMode::from_column_str`], so a NULL
-/// or unrecognized `drain_mode` on a node that *is* draining reads as
-/// [`NodeDrainMode::Gentle`] and leaves this gate open. That direction is
-/// deliberate: a mode nobody set must not 409 every access and placement call
-/// for the sandboxes on that node.
-pub(super) async fn fetch_active_node_drain_state(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> Result<Option<NodeDrainState>, sqlx::Error> {
-    // Suspended-or-restoring sandboxes with a fresh ready S3 snapshot are
-    // portable — restore can land them on any healthy node, so a drain phase
-    // on their historical placement is no longer a reason to block
-    // placement-affecting calls. Skip the rest of the gate in that case via
-    // the shared portability predicate. The `lifecycle IN ('suspended',
-    // 'restoring')` scope is load-bearing: for `started` / `paused` the
-    // canonical state lives in the VM's live memory on the source node, not
-    // in the snapshot, so a ready prior-cycle snapshot is stale relative to
-    // the live VM and must not release the gate. `restoring` is included
-    // because the gate is also called from inner paths after
-    // `begin_restore_lifecycle` has flipped the row from `suspended →
-    // restoring`; the snapshot is still canonical mid-restore.
-    //
-    // The portability check and the primary lookup below read the same
-    // sandbox row, so they are one statement: a snapshot at least as
-    // consistent as the two reads it replaces. `portable` is only consulted
-    // first; the primary columns are ignored when it is true.
-    let portable_predicate = portable_for_restore_affinity("s");
-    let gate_query = format!(
-        "SELECT COALESCE(({portable_predicate}), FALSE) AS portable,
-                n.drain_phase,
-                n.drain_mode,
-                n.id IS NOT NULL AS primary_found,
-                EXISTS (SELECT 1 FROM node_k8s nk WHERE nk.node_id = n.id) AS mapped
-           FROM sandboxes s
-           LEFT JOIN nodes n ON n.id = COALESCE(s.target_node_id, s.active_node_id)
-          WHERE s.id = $1"
-    );
-    let gate: Option<DrainGateRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql!(gate_query.as_str())))
-        .bind(sandbox_id)
-        .fetch_optional(pool)
-        .await?;
-    if gate.as_ref().is_some_and(|row| row.portable) {
-        return Ok(None);
-    }
-
-    // Primary lookup: drain phase + mode of the node that the next placement-
-    // affecting call would land on. `target_node_id` wins over
-    // `active_node_id` so this mirrors `preferred_restore_node_name`.
-    // Yields `None` when the sandbox row is missing or both placement
-    // columns are NULL (or name no node row), and `Some((None, _))` when the
-    // node exists but is not draining — both cases fall through to the
-    // executions fallback below.
-    let primary: Option<(Option<NodeDrainPhase>, Option<String>, bool)> = gate
-        .filter(|row| row.primary_found)
-        .map(|row| (row.drain_phase, row.drain_mode, row.mapped));
-    // `mapped` is whether the primary node has a `node_k8s` row. It decides
-    // whether the executions fallback is even reachable: the substrate uses the
-    // fallback only when the primary can't be resolved to a k8s node, so for a
-    // mapped primary the fallback is not where placement lands and consulting it
-    // would 409 on a node nothing is going to touch.
-    let primary_mapped = primary.as_ref().is_some_and(|(_, _, mapped)| *mapped);
-    let primary_state =
-        primary.and_then(|(phase, mode, _)| NodeDrainState::from_columns(phase, mode.as_deref()));
-    // Return early **only** when the primary actually blocks. A non-blocking
-    // primary must still fall through to the executions fallback, because
-    // `preferred_restore_node_name` uses that fallback when the primary has no
-    // `node_k8s` mapping — so it, not the primary, is the node placement lands
-    // on. Short-circuiting on a gentle primary would mask a forced or
-    // terminating fallback and let wake/access race an evacuation there.
-    if primary_state.is_some_and(NodeDrainState::blocks_placement) {
-        return Ok(primary_state);
-    }
-    // A non-blocking *mapped* primary is the whole answer: placement resolves to
-    // it, so a historical execution row naming some older drained node is not a
-    // node this request can land on. Consulting the fallback here would turn a
-    // stale row into a spurious 409 against a sandbox on a perfectly serviceable
-    // gently-draining node. The fallback still matters when the primary is
-    // absent or unmapped — that is when the substrate itself falls back, and
-    // when a gentle primary could otherwise mask a forced fallback.
-    if primary_mapped {
-        return Ok(primary_state);
-    }
-
-    // Fallback: the latest `sandbox_k8s_executions.k8s_node_name`. The
-    // unique index on (sandbox_id, generation) makes the LIMIT 1
-    // deterministic per sandbox.
-    let latest_k8s_name: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT ske.k8s_node_name
-           FROM sandbox_k8s_executions ske
-          WHERE ske.sandbox_id = $1
-            AND ske.k8s_node_name IS NOT NULL
-          ORDER BY ske.generation DESC
-          LIMIT 1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    let Some(k8s_node_name) = latest_k8s_name else {
-        return Ok(primary_state);
-    };
-
-    // Resolve the latest execution's k8s node name to drain state via
-    // `node_k8s`. `node_k8s.k8s_node_name` has no unique constraint, so one
-    // physical k8s node can map to several SPACE `nodes` rows (worker + builder
-    // roles, etc.), and those rows can differ in both phase and mode.
-    //
-    // `drain_phase IS NOT NULL` filters out the non-draining siblings so one of
-    // them can't mask a draining one, and there is deliberately no `LIMIT`: with
-    // one sibling gentle and another forced, an arbitrary pick would decide
-    // whether the gate fires. Preferring a blocking sibling happens below, in
-    // Rust, so the mode policy stays where `from_column_str` is rather than
-    // being restated in an `ORDER BY`.
-    let siblings: Vec<(NodeDrainPhase, Option<String>)> = sqlx::query_as(sql!(
-        "SELECT n.drain_phase, n.drain_mode
-           FROM node_k8s nk
-           JOIN nodes n ON n.id = nk.node_id
-          WHERE nk.k8s_node_name = $1
-            AND n.drain_phase IS NOT NULL"
-    ))
-    .bind(k8s_node_name)
-    .fetch_all(pool)
-    .await?;
-    let siblings: Vec<NodeDrainState> = siblings
-        .into_iter()
-        .filter_map(|(phase, mode)| NodeDrainState::from_columns(Some(phase), mode.as_deref()))
-        .collect();
-    // Precedence: any blocking candidate wins, whichever side it came from; else
-    // the primary if it had a phase at all (so a caller can still see "draining,
-    // gently"); else any sibling.
-    Ok(siblings
-        .iter()
-        .copied()
-        .find(|state| state.blocks_placement())
-        .or(primary_state)
-        .or_else(|| siblings.first().copied()))
-}
-
-/// Build the 409 returned when a drained-node guard fires. Centralised so
-/// the explicit-action path and the implicit-wake path return identically
-/// shaped errors.
-pub(super) fn drain_block_conflict(
-    action: SandboxAction,
-    phase: NodeDrainPhase,
-) -> ControllerError {
-    ControllerError::conflict(format!(
-        "sandbox cannot {action} while its resident node is {phase}; \
-         the node-drain reconciler is migrating it off"
-    ))
-}
-
-/// Drain gate for paths that will unconditionally place / re-place the sandbox
-/// on its resolved node (`COALESCE(target_node_id, active_node_id)`),
-/// regardless of lifecycle: the explicit-action gate in
-/// `SandboxController::action()` and the k8s fallback in
-/// `control_runtime_client`, where `wake_execution` fires whenever the
-/// runtime is unreachable (including non-dormant lifecycles like `started`
-/// or `restoring`).
-///
-/// Returns 409 when the resolved node is `drained` or `terminating`, or is
-/// `draining` under a **forced** drain. A gentle drain does not block — see
-/// [`NodeDrainState::blocks_placement`].
-pub(super) async fn ensure_resolved_node_not_draining(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    action: SandboxAction,
-) -> Result<(), ControllerError> {
-    let drain_state = fetch_active_node_drain_state(pool, sandbox_id)
+impl super::lifecycle_controller::LifecycleController {
+    async fn delete_observed_sandbox(&self, db: &Db, id: SandboxId) -> Result<(), ControllerError> {
+        let observed = pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
+            db,
+            &[id],
+            ReconcileFacet::NetworkPolicy.as_str(),
+        )
         .await
-        .map_err(|err| {
-            crate::controllers::db_contention_error("failed to load node drain state", &err)
-        })?;
-    if let Some(state) = drain_state
-        && state.blocks_placement()
-    {
-        return Err(drain_block_conflict(action, state.phase));
-    }
-    Ok(())
-}
-
-/// Access-path drain gate. Returns 409 when the sandbox's resolved node
-/// (`COALESCE(target_node_id, active_node_id)`) blocks placement, for any
-/// lifecycle. Used by access paths (`spaced_client(activity)`, `exec`,
-/// `apply_open_sandbox_port`) that flow through the substrate's
-/// `access_runtime_client`, which calls `ensure_pod_exists` for any
-/// recoverable-live lifecycle when the pod IP is gone, re-pinning the new pod
-/// to `target_node_id`. A dormant-only gate would let a `started` sandbox whose
-/// runtime is briefly unreachable race the reconciler. Under a **forced** drain the cost is that
-/// exec/spaced/proxy traffic against a live sandbox on a draining node 409s
-/// for the short window before the reconciler suspends + migrates it; users
-/// see a clear "node is draining" error rather than a flaky stuck pod.
-///
-/// Under a **gentle** drain there is no migration window to protect, so this
-/// does not fire while the node is `draining` — serving traffic normally is
-/// the mode's entire purpose. It still fires once the node reaches `drained`
-/// or `terminating`.
-pub(super) async fn ensure_access_path_not_blocked_by_drain(
-    pool: &PgPool,
-    sandbox: &Sandbox,
-    action: SandboxAction,
-) -> Result<(), ControllerError> {
-    ensure_resolved_node_not_draining(pool, sandbox.id, action).await
-}
-
-impl SandboxController {
-    async fn delete_observed_sandbox(
-        &self,
-        pool: &PgPool,
-        id: SandboxId,
-    ) -> Result<(), ControllerError> {
-        let observed = fetch_sandbox_observed_states(pool, &[id]).await?;
+        .map_err(|err| db_contention_error("query sandbox observed state", &err))?;
         let observed = observed
-            .get(&id)
+            .iter()
+            .rfind(|row| row.sandbox_id == id)
             .ok_or_else(|| ControllerError::not_found("Sandbox not found"))?;
 
         let target = NodeApiTarget {
@@ -1387,7 +893,7 @@ impl SandboxController {
 
     pub async fn delete(
         &self,
-        pool: &PgPool,
+        db: &Db,
         id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
@@ -1395,7 +901,7 @@ impl SandboxController {
         // are forgotten.
         let teardown = self.live_teardown(id).await;
         if sandbox.is_none() {
-            let deleted = self.delete_observed_sandbox(pool, id).await;
+            let deleted = self.delete_observed_sandbox(db, id).await;
             if deleted.is_ok() {
                 self.forget_live_sandbox(teardown).await;
             }
@@ -1421,13 +927,12 @@ impl SandboxController {
                  node may retain an orphaned local sandbox row + snapshot (no cluster row)"
             );
         }
-        let _ = pool;
         Ok(())
     }
 
     pub async fn delete_control_plane(
         &self,
-        pool: &PgPool,
+        db: &Db,
         id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
@@ -1458,7 +963,7 @@ impl SandboxController {
         // self-healing (retry the DELETE once the upload finalizes).
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "snapshot_precheck", result = "started", "sandbox delete phase started");
-        let snapshot_precheck = in_flight_snapshot_upload_idle_for(pool, id).await;
+        let snapshot_precheck = pplx_space_snapshot_store::upload::in_flight_idle_for(db, id).await;
         tracing::info!(
             sandbox_id = %id,
             phase = "snapshot_precheck",
@@ -1520,12 +1025,12 @@ impl SandboxController {
         // teardown, closing the precheck/remote-delete race.
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = "started", "sandbox delete phase started");
-        let delete_intent = begin_delete_against_active_fork(pool, id).await;
+        let delete_intent = begin_delete_against_active_fork(db, id).await;
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = if delete_intent.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         let previous_lifecycle = delete_intent?;
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "substrate_teardown", result = "started", "sandbox delete phase started");
-        let delete_result = self.delete(pool, id, sandbox).await;
+        let delete_result = self.delete(db, id, sandbox).await;
         tracing::info!(sandbox_id = %id, phase = "substrate_teardown", result = if delete_result.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         if let Err(err) = delete_result {
             SandboxEvent::new(
@@ -1541,16 +1046,16 @@ impl SandboxController {
                     .trigger(SandboxEventTrigger::User),
             );
             if let Some(previous_lifecycle) = previous_lifecycle {
-                restore_lifecycle_after_failed_delete(pool, id, previous_lifecycle).await?;
+                restore_lifecycle_after_failed_delete(db, id, previous_lifecycle).await?;
             }
             return Err(err);
         }
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "database_finalization", result = "started", "sandbox delete phase started");
-        let finalization = finalize_sandbox_db_delete_user_initiated_resilient(pool, id).await;
+        let finalization = finalize_sandbox_db_delete_user_initiated_resilient(db, id).await;
         tracing::info!(sandbox_id = %id, phase = "database_finalization", result = if finalization.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         if let Err(err) = finalization {
-            restore_lifecycle_after_failed_finalize_delete(pool, id, previous_lifecycle).await?;
+            restore_lifecycle_after_failed_finalize_delete(db, id, previous_lifecycle).await?;
             return Err(match err {
                 // Mid-upload suspend caught at the locked check
                 // (a `BeginArtifactBackup` arrived between our
@@ -1617,7 +1122,7 @@ impl SandboxController {
     #[allow(clippy::too_many_arguments)]
     pub async fn action(
         &self,
-        pool: &PgPool,
+        db: &Db,
         id: SandboxId,
         sandbox: Option<&Sandbox>,
         metric_identity: SandboxApiMetricIdentity,
@@ -1637,7 +1142,6 @@ impl SandboxController {
             activating_client,
             sandbox.activating_client_id.as_ref(),
         );
-
         // Classify at entry; callers that join another activation clear this.
         let entry_lifecycle = sandbox.lifecycle.parse::<SandboxLifecycle>().ok();
         let mut requested_kind = action.requested_size_kind(entry_lifecycle);
@@ -1647,7 +1151,7 @@ impl SandboxController {
             let typed_id = id;
             let reconnect_started_at = std::time::Instant::now();
             if action.affects_lifecycle()
-                && let Err(err) = ensure_resolved_node_not_draining(pool, id, action).await
+                && let Err(err) = ensure_resolved_node_not_draining(db, id, action).await
             {
                 if matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_)) {
                     record_reconnect_attempt(
@@ -1661,6 +1165,17 @@ impl SandboxController {
                 }
                 return Err(err);
             }
+
+            // A stop or kill answers to the node's v2 drain here, before its
+            // `*_requested` event, so a refused stop leaves none on each retry
+            // of its operation. The drain state the same read returns picks the
+            // Stop arm's runtime client below, so a stop reads the gate once,
+            // as it did.
+            let stop_drain_state = if matches!(action, SandboxAction::Stop | SandboxAction::Kill) {
+                Some(ensure_stop_admitted_by_v2_drain(db, id, action).await?)
+            } else {
+                None
+            };
 
             // Validate activation options before admission and the requested event:
             // a malformed request (e.g. `ready_timeout_secs=0`) must be rejected
@@ -1727,9 +1242,10 @@ impl SandboxController {
                     // cluster-activation 429/backpressure here is the
                     // control-plane-saturation signature the retry-storm alert
                     // exists to catch, so record it on the reconnect series (the
-                    // error classifier maps the retry-after to exhausted/wait_budget)
-                    // before returning — otherwise a storm throttled by the cluster
-                    // limiter is invisible to the monitor.
+                    // classifier records a cluster-activation 429 as
+                    // exhausted/wait_budget and a live-cap refusal as
+                    // rejected/rate_limited) before returning — otherwise a storm
+                    // throttled by the cluster limiter is invisible to the monitor.
                     if Self::defers_to_restore_claim(Some(lifecycle)) {
                         None
                     } else {
@@ -1745,10 +1261,7 @@ impl SandboxController {
                             Ok(live) => live,
                             Err(err) => {
                                 let (outcome, terminal_phase, reason) =
-                                    reconnect_controller_error_outcome(
-                                        sandbox.lifecycle.as_str(),
-                                        &err,
-                                    );
+                                    reconnect_admission_refusal_outcome(&err);
                                 record_reconnect_attempt(
                                     metric_identity,
                                     sandbox.lifecycle.as_str(),
@@ -1830,7 +1343,7 @@ impl SandboxController {
                         return Ok(body);
                     }
                     maybe_mark_started_after_start(
-                        pool,
+                        db,
                         id,
                         start_substrate(self.substrate.capabilities()),
                     )
@@ -1862,7 +1375,7 @@ impl SandboxController {
                         })
                     {
                         completion_guard.arm(wake_completion::wake_completion_redrive(
-                            pool.clone(),
+                            db.clone(),
                             self.substrate.clone(),
                             id,
                             crate::metrics::sandbox::api::WakeCompletionAction::Wake,
@@ -1941,8 +1454,7 @@ impl SandboxController {
                     // newer suspend wins while substrate work is in flight.
                     let published_suspend_fence =
                         PublishedSuspendFence::for_capabilities(self.substrate.capabilities());
-                    let cas_result =
-                        complete_wake_lifecycle(pool, id, published_suspend_fence).await;
+                    let cas_result = complete_wake_lifecycle(db, id, published_suspend_fence).await;
                     // Explicit exit either way from here (Ok, cas-lost, or DB
                     // error surfaced to the caller): the handler is alive to
                     // decide, so cancellation recovery must not fire.
@@ -2007,7 +1519,7 @@ impl SandboxController {
                     // return `(None, body)` so the post-result block doesn't
                     // re-issue an `UPDATE sandboxes SET lifecycle =
                     // 'started'` on the row we just CAS'd.
-                    self.reconcile_open_sandbox_port_exposures_best_effort(pool, id)
+                    self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
                     emit_api_sandbox_event(
                         typed_id,
@@ -2036,7 +1548,7 @@ impl SandboxController {
                         })
                     {
                         completion_guard.arm(wake_completion::wake_completion_redrive(
-                            pool.clone(),
+                            db.clone(),
                             self.substrate.clone(),
                             id,
                             crate::metrics::sandbox::api::WakeCompletionAction::Restore,
@@ -2112,8 +1624,7 @@ impl SandboxController {
                     // overwritten by that write.
                     let published_suspend_fence =
                         PublishedSuspendFence::for_capabilities(self.substrate.capabilities());
-                    let cas_result =
-                        complete_wake_lifecycle(pool, id, published_suspend_fence).await;
+                    let cas_result = complete_wake_lifecycle(db, id, published_suspend_fence).await;
                     // Explicit exit either way from here — see the Wake arm.
                     completion_guard.defuse();
                     let completion = cas_result.map_err(|err| {
@@ -2151,7 +1662,7 @@ impl SandboxController {
                     // reconciliation here and return `(None, body)` so the
                     // post-result block doesn't re-issue the `lifecycle =
                     // 'started'` write.
-                    self.reconcile_open_sandbox_port_exposures_best_effort(pool, id)
+                    self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
                     emit_api_sandbox_event(
                         typed_id,
@@ -2195,7 +1706,7 @@ impl SandboxController {
                 SandboxAction::EnableSnapshots | SandboxAction::DisableSnapshots => {
                     let desired = matches!(action, SandboxAction::EnableSnapshots);
                     let body = self
-                        .set_snapshots_enabled_desired(pool, sandbox, desired)
+                        .set_snapshots_enabled_desired(db, sandbox, desired)
                         .await?;
                     Ok((None, body))
                 }
@@ -2227,12 +1738,8 @@ impl SandboxController {
                 // user their sandbox; it returns 503 for a cleanup whose pod
                 // is already gone.
                 SandboxAction::Stop | SandboxAction::Kill => {
-                    let drain_state =
-                        fetch_active_node_drain_state(pool, id)
-                            .await
-                            .map_err(|err| {
-                                db_contention_error("failed to load node drain state", &err)
-                            })?;
+                    // Read at the entry's stop gate.
+                    let drain_state = stop_drain_state.flatten();
                     if drain_state.is_some() {
                         let maybe_client =
                             self.substrate.reachable_runtime_client(typed_id).await?;
@@ -2278,7 +1785,7 @@ impl SandboxController {
                 // charges recovery admission.
                 SandboxAction::Pause | SandboxAction::Checkpoint | SandboxAction::Resume => {
                     if action.pause_or_checkpoint() {
-                        ensure_resolved_node_not_draining(pool, id, action).await?;
+                        ensure_resolved_node_not_draining(db, id, action).await?;
                     }
                     match action {
                         SandboxAction::Pause => {
@@ -2308,7 +1815,7 @@ impl SandboxController {
                                 .await?;
                             let request = self
                                 .resume_request_with_current_policy(
-                                    pool,
+                                    db,
                                     typed_id,
                                     &mut client,
                                     activation,
@@ -2376,11 +1883,11 @@ impl SandboxController {
             }
             if let Some(status) = status {
                 if let Some(stamp) = post_action_stamp(action, self.substrate.capabilities()) {
-                    maybe_update_sandbox_lifecycle(pool, id, stamp).await;
+                    maybe_update_sandbox_lifecycle(db, id, stamp).await;
                 }
                 if status == SandboxLifecycleStatus::Started {
                     record_dormant_activation_if_needed(sandbox, metric_identity, action);
-                    self.reconcile_open_sandbox_port_exposures_best_effort(pool, id)
+                    self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
                 }
                 emit_api_sandbox_event(
@@ -2644,7 +2151,7 @@ impl SandboxController {
 
     pub async fn stats(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         id: SandboxId,
     ) -> Result<pplx_space_sbx_mgr_client::proto::StatsResponse, ControllerError> {
@@ -2652,7 +2159,7 @@ impl SandboxController {
         // recoverable-live lifecycles, which would re-pin the pod to
         // `target_node_id` on a draining node. Gate before the call so a
         // stats request can't sneak past the drain guard.
-        ensure_access_path_not_blocked_by_drain(pool, sandbox, SandboxAction::Stats).await?;
+        ensure_access_path_not_blocked_by_drain(db, sandbox, SandboxAction::Stats).await?;
         // Reading stats must never recreate a pod — use the non-recovering client.
         let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
         let stats = client
@@ -2668,13 +2175,21 @@ impl SandboxController {
     }
 }
 
-pub(crate) mod user_admission;
+mod control_runtime;
+mod port_reconcile;
+pub(super) use pplx_space_sandbox_lifecycle::reconnect;
+pub(super) use pplx_space_sandbox_lifecycle::requested_size_metrics;
+use pplx_space_sandbox_lifecycle::stamps;
+pub(crate) mod user_admission {
+    #[cfg(test)]
+    pub(crate) use pplx_space_sandbox_lifecycle::user_admission::recorded;
+    pub(crate) use pplx_space_sandbox_lifecycle::user_admission::{
+        UserLifecycleRequest, admit_user_lifecycle,
+    };
+}
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod drain_guard_tests;
 
 // Postgres-backed tests for the DB helpers. These pin down the contract every
 // caller of `ensure_resolved_node_not_draining` / `fetch_active_node_drain_phase`
@@ -2697,7 +2212,7 @@ mod characterization_tests;
 #[cfg(all(test, feature = "kubernetes"))]
 mod kubernetes_suspend_tests;
 
-// Coverage-gap acknowledgment: `SandboxController::control_runtime_client`'s
+// Coverage-gap acknowledgment: `LifecycleController::control_runtime_client`'s
 // ordering invariant (drain check must run before any substrate call that can
 // implicit-recover a pod) is not unit-testable here because the `Substrate`
 // enum dispatches to concrete `direct::DirectSubstrate` / kubernetes impls and

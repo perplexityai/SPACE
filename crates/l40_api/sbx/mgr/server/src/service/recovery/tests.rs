@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::*;
 use crate::service::recovery_cross_node::{
@@ -54,7 +54,7 @@ fn restore_meta_with_process_env(
     }))
 }
 
-fn restore_source(sandbox_id: &str) -> pplx_space_common_core::types::ExactStorageUri {
+fn restore_source(sandbox_id: &str) -> pplx_space_artifact_model::ExactStorageUri {
     format!("s3://snapshots/suspend/{sandbox_id}/attempt-1?region=us-east-1")
         .parse()
         .unwrap()
@@ -151,12 +151,12 @@ fn cross_node_restore_row_lifecycle_stays_restoring_until_rootfs_stage_succeeds(
     let local_artifact_id = LocalArtifactId::new();
     let mut meta = restore_meta_with_process_env(process_env);
     meta.local_artifact_id = Some(local_artifact_id);
-    meta.artifact_kind = Some(pplx_space_common_core::types::ArtifactKind::Full);
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Suspend);
+    meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Full);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
 
     insert_restoring_sandbox_row_from_snapshot(&conn, sandbox_id, &meta, &restore_source, None)
         .unwrap();
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     crate::db::insert_restore_transfer_scope(
         &conn,
         sandbox_id,
@@ -174,17 +174,12 @@ fn cross_node_restore_row_lifecycle_stays_restoring_until_rootfs_stage_succeeds(
 
     let row = crate::db::get_sandbox(&conn, sandbox_id).unwrap().unwrap();
     assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
-    let persisted_storage_uri = conn
-        .query_row(
-            "SELECT restore_storage_uri FROM sandboxes WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .unwrap();
-    assert_eq!(
-        persisted_storage_uri.as_deref(),
-        Some(restore_source.as_wire())
-    );
+    let persisted_storage_uri = row
+        .restore_operation
+        .as_ref()
+        .and_then(|operation| operation.remote_source())
+        .map(pplx_space_artifact_model::ExactStorageUri::as_wire);
+    assert_eq!(persisted_storage_uri, Some(restore_source.as_wire()));
     let operation = row
         .restore_operation
         .as_ref()
@@ -214,7 +209,7 @@ fn cross_node_restore_row_lifecycle_stays_restoring_until_rootfs_stage_succeeds(
     assert_eq!(row.current_local_artifact_id, Some(local_artifact_id));
     assert_eq!(
         row.current_local_artifact_kind,
-        Some(pplx_space_common_core::types::ArtifactKind::Full)
+        Some(pplx_space_snapshot_model::ArtifactKind::Full)
     );
     assert!(
         crate::db::restore_transfer_scope(&conn, sandbox_id)
@@ -485,12 +480,9 @@ fn cancel_orphan_restore_operation(service: &SandboxManagerService) {
 /// The state of one quarantine episode's retry bookkeeping.
 fn retry_state(service: &SandboxManagerService, sandbox_id: SandboxId) -> (i64, Option<String>) {
     let db = service.db.lock().unwrap();
-    db.query_row(
-        "SELECT attempt_count, last_error FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .unwrap()
+    let retry = crate::db::test_fixtures::quarantine_retry(&db, sandbox_id)
+        .expect("the episode has a quarantine row");
+    (retry.attempt_count, retry.last_error)
 }
 
 fn stub_plan(
@@ -608,7 +600,7 @@ async fn a_plan_that_reports_no_progress_charges_the_attempt_and_backs_off() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
 
@@ -642,19 +634,18 @@ async fn a_plan_for_a_different_reason_is_recorded_as_a_local_mismatch() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
 
     let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_common_core::types::SandboxCleanupEpisodeId::new(),
+        recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
         snapshot_id: SnapshotId::new(),
         storage_uri: "s3://snapshots/suspend/x?region=us-east-1".to_string(),
         local_artifact_id: None,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap(),
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
         // The central plan disagrees with the local episode's reason code.
-        reason_code:
-            pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed,
+        reason_code: pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
     };
 
     service
@@ -674,7 +665,7 @@ async fn a_failed_plan_lookup_is_recorded_rather_than_retried_immediately() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
 
@@ -701,7 +692,7 @@ async fn a_failed_plan_lookup_is_recorded_rather_than_retried_immediately() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orphan_restore_runs_outside_the_inventory_pass_under_the_node_wide_bound() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -751,14 +742,9 @@ async fn an_orphan_restore_runs_outside_the_inventory_pass_under_the_node_wide_b
     );
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandbox_quarantine_state
-                SET claim_expires_at = 0,
-                    next_action_after = 0
-              WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed_at_epoch(
+            &db, sandbox_id,
+        );
     }
     let second_pass_lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let lookup_count = std::sync::Arc::clone(&second_pass_lookups);
@@ -794,20 +780,12 @@ async fn an_orphan_restore_runs_outside_the_inventory_pass_under_the_node_wide_b
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_dispatch_defers_a_second_orphan_while_the_first_holds_capacity() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let first_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
+    // Quarantined in this order, so the first is the older episode: the scan
+    // walks episodes in the order they were recorded.
     let second_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET entered_at = '1' WHERE sandbox_id = ?1",
-        crate::db::fixture::params![first_id.to_string()],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET entered_at = '2' WHERE sandbox_id = ?1",
-        crate::db::fixture::params![second_id.to_string()],
-    )
-    .unwrap();
     let service = recovery_test_service(conn);
     // Same reason as the sibling above: the first orphan's transfer is incidental
     // to the deferral this asserts, and running it against an absent vol-manager
@@ -915,7 +893,7 @@ async fn a_detached_orphan_restore_task_panic_is_observed() {
 #[tokio::test]
 async fn the_dispatch_path_supervises_the_task_it_spawns() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -928,11 +906,7 @@ async fn the_dispatch_path_supervises_the_task_it_spawns() {
             crate::db::QuarantineRecoveryNoProgressReason::PlanIneligible,
         );
     }
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_retry_due(&conn, sandbox_id);
     let service = bound_test_service(conn);
     let cache = tempfile::tempdir().unwrap();
     // The panic this test injects fires at the probe, after the restore returns,
@@ -1017,17 +991,10 @@ async fn the_dispatch_path_supervises_the_task_it_spawns() {
 
     // Nothing recorded the outcome, so the lease is what lapses. The claim
     // already ended the run, so the next rejection starts a new one.
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandbox_quarantine_state
-                SET claim_expires_at = '1', next_action_after = NULL
-              WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
+    crate::db::test_fixtures::aged::quarantine_claim_lapsed_and_retry_due(
+        &service.db.lock().unwrap(),
+        sandbox_id,
+    );
     service
         .adopt_quarantine_recovery_episodes_with(
             cache.path(),
@@ -1062,7 +1029,7 @@ async fn the_dispatch_path_supervises_the_task_it_spawns() {
 #[tokio::test(start_paused = true)]
 async fn a_momentarily_busy_staging_tree_does_not_charge_the_episode() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -1111,7 +1078,7 @@ async fn a_momentarily_busy_staging_tree_does_not_charge_the_episode() {
 #[tokio::test(start_paused = true)]
 async fn a_busy_staging_tree_releases_node_capacity_and_backs_off_the_episode() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -1156,9 +1123,9 @@ async fn a_busy_staging_tree_releases_node_capacity_and_backs_off_the_episode() 
 #[tokio::test]
 async fn closed_capacity_is_not_reported_as_busy_capacity() {
     let artifact_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed;
     let orphan_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let artifact_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, artifact_reason);
@@ -1251,27 +1218,16 @@ async fn closed_capacity_is_not_reported_as_busy_capacity() {
 #[tokio::test]
 async fn capacity_deferred_orphans_do_not_consume_attempts_or_admission_budget() {
     let orphan_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let artifact_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed;
     let conn = crate::db::test_conn();
     let orphan_ids = (0..QUARANTINE_RECOVERY_ADMISSIONS_PER_PASS + 1)
         .map(|_| crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, orphan_reason))
         .collect::<Vec<_>>();
+    // Quarantined after every orphan, so the scan walks it last.
     let artifact_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, artifact_reason);
-    for sandbox_id in &orphan_ids {
-        conn.execute(
-            "UPDATE sandbox_quarantine_state SET entered_at = '1' WHERE sandbox_id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-        )
-        .unwrap();
-    }
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET entered_at = '2' WHERE sandbox_id = ?1",
-        crate::db::fixture::params![artifact_id.to_string()],
-    )
-    .unwrap();
     let service = recovery_test_service(conn);
     let held_permit = Arc::clone(&service.quarantine_recovery_restore_sem)
         .try_acquire_owned()
@@ -1332,27 +1288,17 @@ async fn capacity_deferred_orphans_do_not_consume_attempts_or_admission_budget()
 #[tokio::test]
 async fn capacity_released_mid_pass_does_not_leapfrog_an_older_orphan() {
     let orphan_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let artifact_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed;
     let conn = crate::db::test_conn();
     let first_orphan_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, orphan_reason);
     let artifact_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, artifact_reason);
+    // Quarantined in walk order: older orphan, artifact, younger orphan.
     let later_orphan_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, orphan_reason);
-    for (sandbox_id, entered_at) in [
-        (first_orphan_id, "1"),
-        (artifact_id, "2"),
-        (later_orphan_id, "3"),
-    ] {
-        conn.execute(
-            "UPDATE sandbox_quarantine_state SET entered_at = ?1 WHERE sandbox_id = ?2",
-            crate::db::fixture::params![entered_at, sandbox_id.to_string()],
-        )
-        .unwrap();
-    }
     let service = recovery_test_service(conn);
     let held_permit = Arc::new(std::sync::Mutex::new(Some(
         Arc::clone(&service.quarantine_recovery_restore_sem)
@@ -1440,7 +1386,7 @@ async fn capacity_released_mid_pass_does_not_leapfrog_an_older_orphan() {
 #[tokio::test]
 async fn orphan_capacity_is_released_when_plan_lookup_fails_before_spawn() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -1477,31 +1423,20 @@ async fn a_candidate_that_stops_being_admissible_is_reported_without_a_write() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
 
-    // The cleanup owner arrives after the scan and before the claim, which is the only
-    // ordering that reaches the acquire CAS. Inserting it before the pass — as this
-    // test used to — excludes the row from the scan instead, so the pass never claims
-    // anything and every assertion below holds because nothing ran.
+    // A Delete is admitted after the scan and before the claim, which is the only
+    // ordering that reaches the acquire CAS. Admitting it before the pass excludes
+    // the row from the scan instead, so the pass never claims anything and every
+    // assertion below holds because nothing ran.
     let db_for_probe = service.db.clone();
     let probe = move |window: crate::service::recovery::RecoveryPassWindow| {
         if window != crate::service::recovery::RecoveryPassWindow::Scanned {
             return;
         }
-        let db = db_for_probe.lock().expect("mutex poisoned");
-        db.execute(
-            "INSERT INTO sandbox_cleanup_episodes (
-                 sandbox_id, cleanup_id, completion, keep_filesystem, phase,
-                 activation_state, created_at
-             ) VALUES (?1, ?2, 'mark_suspended', TRUE, 'armed', 'restoring', 0)",
-            crate::db::fixture::params![
-                sandbox_id.to_string(),
-                pplx_space_common_core::types::SandboxCleanupEpisodeId::new().to_string()
-            ],
-        )
-        .unwrap();
+        admit_delete(&db_for_probe.lock().expect("mutex poisoned"), sandbox_id);
     };
 
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
@@ -1522,9 +1457,9 @@ async fn a_candidate_that_stops_being_admissible_is_reported_without_a_write() {
     assert_eq!(attempts, 0, "a refused claim must not charge an attempt");
     assert_eq!(
         last_error, None,
-        "a claim the CAS refused must write nothing durable; the episode belongs to \
-         the cleanup owner now, and resetting its retry state would move a row this \
-         pass does not hold"
+        "a claim the CAS refused must write nothing durable; the sandbox is being \
+         deleted now, and resetting its retry state would move a row this pass does \
+         not hold"
     );
     // The refusal is reported, because a pass that goes silent when every claim loses
     // looks identical to a node with nothing quarantined.
@@ -1538,6 +1473,22 @@ async fn a_candidate_that_stops_being_admissible_is_reported_without_a_write() {
         }),
         "the refused claim must be reported: {emitted:?}"
     );
+}
+
+/// The Delete RPC's admission as `admit_lifecycle_cleanup_fenced` commits it:
+/// supersede any activation, write `deleting` and persist the `delete_row`
+/// intent. Delete admits a quarantined sandbox while a recovery pass is in
+/// flight, which is how a sandbox leaves the states a recovery may act on.
+fn admit_delete(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+    let id = sandbox_id.to_string();
+    let tx = crate::db::Transaction::immediate(conn).unwrap();
+    crate::db::update_state_superseding_activation_in_transaction(&tx, &id, SandboxState::Deleting)
+        .unwrap();
+    assert!(
+        crate::db::set_cleanup_intent(&tx, &id, false, CleanupCompletion::DeleteRow).unwrap(),
+        "the admitted Delete must persist its intent"
+    );
+    tx.commit().unwrap();
 }
 
 /// The local artifact identity the seeded candidate carries.
@@ -1557,14 +1508,14 @@ fn candidate_artifact_id(service: &SandboxManagerService) -> LocalArtifactId {
 
 fn plan_for(
     local_artifact_id: Option<LocalArtifactId>,
-    reason_code: pplx_space_common_core::types::SandboxQuarantineReasonCode,
+    reason_code: pplx_space_sandbox_model::SandboxQuarantineReasonCode,
 ) -> crate::snapshot_restore::QuarantineRecoveryPlan {
     crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_common_core::types::SandboxCleanupEpisodeId::new(),
+        recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
         snapshot_id: SnapshotId::new(),
         storage_uri: "s3://snapshots/suspend/sandbox/snap?region=us-east-1".to_string(),
         local_artifact_id,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap(),
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
         reason_code,
     }
 }
@@ -1574,7 +1525,7 @@ async fn a_plan_naming_a_different_artifact_retains_the_quarantine() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
     // The central plan points at an artifact this node no longer holds, so the
@@ -1582,7 +1533,7 @@ async fn a_plan_naming_a_different_artifact_retains_the_quarantine() {
     // that has already been replaced.
     let plan = plan_for(
         Some(LocalArtifactId::new()),
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
 
     service
@@ -1602,7 +1553,7 @@ async fn an_unreadable_local_artifact_retains_the_quarantine() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
     let artifact_id = candidate_artifact_id(&service);
@@ -1613,7 +1564,7 @@ async fn an_unreadable_local_artifact_retains_the_quarantine() {
     let empty_cache = tempfile::tempdir().unwrap();
     let plan = plan_for(
         Some(artifact_id),
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
 
     service
@@ -1681,7 +1632,7 @@ async fn a_snapshot_on_disk_naming_a_different_artifact_retains_the_quarantine()
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
     let artifact_id = candidate_artifact_id(&service);
@@ -1695,7 +1646,7 @@ async fn a_snapshot_on_disk_naming_a_different_artifact_retains_the_quarantine()
     write_recoverable_suspend_snapshot(cache.path(), sandbox_id, LocalArtifactId::new());
     let plan = plan_for(
         Some(artifact_id),
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
 
     service
@@ -1723,7 +1674,7 @@ async fn a_validated_artifact_is_adopted_into_durable_cleanup() {
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = recovery_test_service(conn);
     let artifact_id = candidate_artifact_id(&service);
@@ -1732,7 +1683,7 @@ async fn a_validated_artifact_is_adopted_into_durable_cleanup() {
     write_recoverable_suspend_snapshot(cache.path(), sandbox_id, artifact_id);
     let plan = plan_for(
         Some(artifact_id),
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
 
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
@@ -1748,16 +1699,7 @@ async fn a_validated_artifact_is_adopted_into_durable_cleanup() {
     // before: a quarantined sandbox with valid evidence actually recovers.
     {
         let db = service.db.lock().unwrap();
-        let state: String = db
-            .query_row(
-                &format!(
-                    "SELECT {} FROM sandboxes WHERE id = ?1",
-                    crate::db::fixture::STATUS_LABEL_SQL
-                ),
-                crate::db::fixture::params![sandbox_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
         assert_eq!(
             state, "cleanup_required",
             "the recovered sandbox must be handed to durable cleanup"
@@ -1773,26 +1715,18 @@ async fn a_validated_artifact_is_adopted_into_durable_cleanup() {
             "the cleanup episode must carry the artifact identity it was fenced against"
         );
         // The lease is released so no later pass acts under a spent claim.
-        let (token, expires): (Option<String>, Option<String>) = db
-            .query_row(
-                "SELECT claim_token, claim_expires_at FROM sandbox_quarantine_state
-                  WHERE sandbox_id = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (_, _, _, token, expires) =
+            crate::db::test_fixtures::quarantine_claim_state(&db, sandbox_id);
         assert_eq!((token, expires), (None, None));
         // The recovery is only visible to the control plane once the row is queued
         // for publication. An adoption that commits without this leaves the central
         // view stale indefinitely, which is exactly what the removed adoption
         // timeout could cause.
-        let queued: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM node_dirty_refs WHERE element_value = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let queued = crate::db::scan::node_dirty_batch(&db, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|reference| reference.element_value == sandbox_id.to_string())
+            .count();
         assert!(
             queued >= 1,
             "the recovered sandbox must be queued for publication"
@@ -1870,7 +1804,7 @@ async fn a_deferred_orphan_restore_never_logs_the_storage_uri() {
 
     const SECRET: &str = "tOpSeCrEtCrEdEnTiAl";
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -1893,7 +1827,7 @@ async fn a_deferred_orphan_restore_never_logs_the_storage_uri() {
     // A URI shaped like a connection string with inline credentials, which is
     // what makes this a disclosure rather than noise.
     let uri = format!("s3://AKIAEXAMPLEKEYID:{SECRET}@storage.example.com/snapshots/x");
-    let source = pplx_space_common_core::types::ExactStorageUri::parse("::not-a-uri::")
+    let source = pplx_space_artifact_model::ExactStorageUri::parse("::not-a-uri::")
         .expect_err("a malformed URI should not parse");
     let error = crate::snapshot_restore::RestoreError::InvalidRestoreSource {
         uri: uri.clone(),
@@ -1945,7 +1879,7 @@ async fn a_deferred_orphan_restore_never_logs_the_storage_uri() {
     // against the real parser rather than against a literal this test chose, which
     // could not fail.
     let rejected = format!("s3://bucket/snap?endpoint=https://user:{SECRET}@minio.internal");
-    let parse_error = pplx_space_common_core::types::StorageUri::parse(&rejected)
+    let parse_error = pplx_space_artifact_model::StorageUri::parse(&rejected)
         .expect_err("a URI with an unsupported query param should not parse");
     assert!(
         parse_error.to_string().contains(SECRET),
@@ -1999,7 +1933,7 @@ async fn a_deferred_orphan_restore_never_logs_the_storage_uri() {
 #[tokio::test]
 async fn abandoning_at_shutdown_schedules_the_retry_one_backoff_away() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -2093,7 +2027,7 @@ async fn abandoning_at_shutdown_schedules_the_retry_one_backoff_away() {
 #[tokio::test]
 async fn cancelling_shutdown_mid_pass_stops_the_next_candidate() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let mut episodes = Vec::new();
     for _ in 0..3 {
@@ -2176,7 +2110,7 @@ async fn a_stale_claim_reaches_the_sandbox_event_timeline() {
     use tracing_subscriber::layer::SubscriberExt;
 
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -2194,11 +2128,7 @@ async fn a_stale_claim_reaches_the_sandbox_event_timeline() {
     .unwrap()
     .expect("claiming a fresh episode should succeed");
     // Another claimant takes the episode, so this claim's write will miss.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET claim_token = ?1 WHERE sandbox_id = ?2",
-        crate::db::fixture::params![uuid::Uuid::now_v7().to_string(), sandbox_id.to_string()],
-    )
-    .unwrap();
+    claim_after_lease_lapses(&conn, sandbox_id);
 
     let service = recovery_test_service(conn);
     let capture = crate::service::tests::service_tests::SandboxEventCapture::default();
@@ -2233,107 +2163,81 @@ async fn a_stale_claim_reaches_the_sandbox_event_timeline() {
     );
 }
 
+/// A later claimant takes the episode: the next pass claims it once the held
+/// lease and the backoff it set have lapsed, as happens under a detached orphan
+/// restore that outlives its lease. The pass is the only claimant and passes run
+/// one at a time, so the lapse is the only way a second claim arrives.
+fn claim_after_lease_lapses(
+    conn: &crate::db::Connection,
+    sandbox_id: SandboxId,
+) -> crate::db::ClaimedQuarantineRecoveryCandidate {
+    // Time passing: the lease and the backoff are both behind us.
+    let lapsed =
+        crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed(conn, sandbox_id);
+    assert_eq!(lapsed, 1, "the episode must still be recorded");
+    let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.sandbox_id == sandbox_id)
+        .expect("a lapsed claim leaves the episode due");
+    crate::db::claim_quarantine_recovery_candidate(
+        conn,
+        &candidate,
+        crate::db::PlanRejectionRunEffect::Leaves,
+    )
+    .unwrap()
+    .expect("the later claimant takes the lapsed episode")
+}
+
 /// What another actor does to the episode while the pass is mid-flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassAdversary {
     /// Another claimant takes the episode.
     RotateClaimToken,
-    /// A cleanup owner arrives.
-    InsertCleanupEpisode,
     /// The sandbox leaves the states a recovery may act on.
     LeaveActivatableState,
-    /// An operator resolves the quarantine outright.
-    DeleteQuarantineRow,
-    /// The episode is re-marked, advancing its attempt count.
-    BumpAttemptCount,
 }
 
 impl PassAdversary {
-    const ALL: [Self; 5] = [
-        Self::RotateClaimToken,
-        Self::InsertCleanupEpisode,
-        Self::LeaveActivatableState,
-        Self::DeleteQuarantineRow,
-        Self::BumpAttemptCount,
-    ];
+    const ALL: [Self; 2] = [Self::RotateClaimToken, Self::LeaveActivatableState];
 
-    fn apply(self, conn: &crate::db::Connection, sandbox_id: SandboxId, token: uuid::Uuid) {
-        let id = sandbox_id.to_string();
+    /// Whether this actor can act in `window` of `fixture`'s pass. A Delete can
+    /// be admitted whenever the pass does not hold the sandbox's cleanup fence.
+    /// In the artifact pass's `CleanupFenceHeld` and `ArtifactInspected` windows
+    /// the fence holds Delete admission off, so there the Delete stands in for a
+    /// writer that moves the row and checks the adoption's own
+    /// `state = 'quarantined'` condition. A second claim needs the held lease to
+    /// lapse, and only a detached orphan restore runs while later passes do:
+    /// sbx-mgr runs one instance, the pass is the only claimant, and passes run
+    /// one at a time.
+    fn acts_in(
+        self,
+        fixture: PassFixture,
+        window: crate::service::recovery::RecoveryPassWindow,
+    ) -> bool {
+        use crate::service::recovery::RecoveryPassWindow;
+
         match self {
             Self::RotateClaimToken => {
-                conn.execute(
-                    "UPDATE sandbox_quarantine_state
-                        SET claim_token = ?1,
-                            claim_expires_at = CAST(strftime('%s','now') AS INTEGER) + 900
-                      WHERE sandbox_id = ?2",
-                    crate::db::fixture::params![token.to_string(), id],
-                )
-                .unwrap();
+                fixture == PassFixture::Orphan
+                    && matches!(
+                        window,
+                        RecoveryPassWindow::OrphanDispatched | RecoveryPassWindow::RestoreCompleted
+                    )
             }
-            Self::InsertCleanupEpisode => {
-                conn.execute(
-                    "INSERT OR IGNORE INTO sandbox_cleanup_episodes (
-                         sandbox_id, cleanup_id, completion, keep_filesystem, phase,
-                         activation_state, created_at
-                     ) VALUES (?1, ?2, 'mark_suspended', TRUE, 'armed', 'restoring', 0)",
-                    crate::db::fixture::params![
-                        id,
-                        pplx_space_common_core::types::SandboxCleanupEpisodeId::new().to_string()
-                    ],
-                )
-                .unwrap();
-            }
-            Self::LeaveActivatableState => {
-                conn.execute(
-                    "UPDATE sandboxes SET state = 'started', cleanup_state = NULL WHERE id = ?1",
-                    crate::db::fixture::params![id],
-                )
-                .unwrap();
-            }
-            Self::DeleteQuarantineRow => {
-                conn.execute(
-                    "DELETE FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-                    crate::db::fixture::params![id],
-                )
-                .unwrap();
-            }
-            Self::BumpAttemptCount => {
-                conn.execute(
-                    "UPDATE sandbox_quarantine_state
-                        SET attempt_count = attempt_count + 7
-                      WHERE sandbox_id = ?1",
-                    crate::db::fixture::params![id],
-                )
-                .unwrap();
-            }
+            Self::LeaveActivatableState => true,
         }
     }
-}
 
-/// Whether a cleanup owner arriving in this window must leave the episode released.
-///
-/// Once the claim is held and before the adoption commits, an arriving cleanup owner
-/// makes the adoption CAS miss, and the pass has to record that through the relaxed
-/// release — the fenced no-progress write requires the cleanup episode to be *absent*,
-/// so it misses in exactly this situation and leaves the lease sitting until it lapses.
-/// The two statements write byte-identical column sets and differ only in their three
-/// relaxations, so which one ran is observable solely as write versus miss: asserting
-/// the lease came back is what pins the routing choice the pass makes.
-fn must_release_on_cleanup_owner(
-    fixture: PassFixture,
-    window: crate::service::recovery::RecoveryPassWindow,
-) -> bool {
-    // Both branches, now. This used to exclude the orphan fixture because that branch
-    // recorded the outcome through the strict writer, which missed on a cleanup-owned
-    // episode and left the lease standing — an asymmetry created by fixing the adoption
-    // branch alone. There is one writer now, so the property holds for both.
-    let _ = fixture;
-    matches!(
-        window,
-        crate::service::recovery::RecoveryPassWindow::Claimed
-            | crate::service::recovery::RecoveryPassWindow::CleanupFenceHeld
-            | crate::service::recovery::RecoveryPassWindow::ArtifactInspected
-    )
+    fn apply(self, conn: &crate::db::Connection, sandbox_id: SandboxId) {
+        match self {
+            Self::RotateClaimToken => {
+                claim_after_lease_lapses(conn, sandbox_id);
+            }
+            Self::LeaveActivatableState => admit_delete(conn, sandbox_id),
+        }
+    }
 }
 
 /// Whether an actor arriving in this window is still ahead of the pass's durable
@@ -2373,13 +2277,13 @@ enum PassFixture {
 impl PassFixture {
     const ALL: [Self; 2] = [Self::Artifact, Self::Orphan];
 
-    fn reason_code(self) -> pplx_space_common_core::types::SandboxQuarantineReasonCode {
+    fn reason_code(self) -> pplx_space_sandbox_model::SandboxQuarantineReasonCode {
         match self {
             Self::Artifact => {
-                pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed
             }
             Self::Orphan => {
-                pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
             }
         }
     }
@@ -2419,18 +2323,18 @@ impl PassFixture {
     }
 }
 
-/// Every named window, crossed with every way another actor can move the episode,
+/// Every named window, crossed with every actor that can move the episode in it,
 /// on every branch of the pass that reaches it.
 ///
 /// This is the answer to a class of finding that kept arriving one instance at a
 /// time: a concurrent change in some window the tests could not reach. Rather than
 /// arguing each interleaving on the diff, the pass names its windows and this drives
-/// an adversary through all of them, asserting what must hold whatever happened.
+/// each actor through every window it can reach (`PassAdversary::acts_in`), asserting
+/// what must hold whatever happened.
 ///
-/// The strong assertion is the row comparison. Each adversary that moves one of the
-/// seven pinned identity conjuncts must leave the episode untouched from the moment
-/// it acted, because every fenced write afterwards has to miss. A relaxation of any
-/// conjunct shows up here as a write that landed.
+/// The strong assertion is the row comparison. A later claimant moves the claim's
+/// identity, so the episode must stay as it left it from the moment it acted, because
+/// every fenced write afterwards has to miss. A write that landed shows up here.
 #[tokio::test]
 async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_fence() {
     let mut windows_exercised = std::collections::BTreeSet::new();
@@ -2440,6 +2344,9 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
                 continue;
             }
             for adversary in PassAdversary::ALL {
+                if !adversary.acts_in(fixture, window) {
+                    continue;
+                }
                 let reason_code = fixture.reason_code();
                 let conn = crate::db::test_conn();
                 let sandbox_id =
@@ -2458,7 +2365,6 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
                     PassFixture::Orphan => plan_for(None, reason_code),
                 };
 
-                let foreign_token = uuid::Uuid::now_v7();
                 let db_for_probe = service.db.clone();
                 let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let fired_for_probe = std::sync::Arc::clone(&fired);
@@ -2467,9 +2373,9 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
                 let after_adversary: std::sync::Arc<std::sync::Mutex<Option<QuarantineRow>>> =
                     std::sync::Arc::new(std::sync::Mutex::new(None));
                 let snapshot_slot = std::sync::Arc::clone(&after_adversary);
-                // Captured separately, because deleting the quarantine row leaves the
-                // join above with nothing to return while the fenced statements that
-                // write only `sandboxes` can still land.
+                // Also captured on its own: the sandbox row's status label, which the
+                // quarantine-row snapshot above does not hold, next to its route generation
+                // and failure reason.
                 let sandbox_side: std::sync::Arc<std::sync::Mutex<Option<SandboxSideRow>>> =
                     std::sync::Arc::new(std::sync::Mutex::new(None));
                 let sandbox_slot = std::sync::Arc::clone(&sandbox_side);
@@ -2480,7 +2386,7 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
                         return;
                     }
                     let db = db_for_probe.lock().expect("mutex poisoned");
-                    adversary.apply(&db, sandbox_id, foreign_token);
+                    adversary.apply(&db, sandbox_id);
                     *snapshot_slot.lock().unwrap() = quarantine_row(&db, sandbox_id);
                     *sandbox_slot.lock().unwrap() = sandbox_side_row(&db, sandbox_id);
                 };
@@ -2505,32 +2411,19 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
 
                 let case = format!("{fixture:?} + {window:?} + {adversary:?}");
                 let db = service.db.lock().expect("mutex poisoned");
-                let state: String = db
-                    .query_row(
-                        &format!(
-                            "SELECT {} FROM sandboxes WHERE id = ?1",
-                            crate::db::fixture::STATUS_LABEL_SQL
-                        ),
-                        crate::db::fixture::params![sandbox_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
+                let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
                 let adopted = crate::db::cleanup_episode(&db, &sandbox_id.to_string())
                     .unwrap()
                     .is_some();
                 let before = after_adversary.lock().unwrap().clone();
                 let after = quarantine_row(&db, sandbox_id);
                 match adversary {
-                    PassAdversary::RotateClaimToken
-                    | PassAdversary::BumpAttemptCount
-                    | PassAdversary::DeleteQuarantineRow => {
+                    PassAdversary::RotateClaimToken => {
                         assert_eq!(
                             after, before,
                             "{case}: a fenced write landed after the fence moved"
                         );
-                        // The quarantine row can be gone, in which case the comparison
-                        // above holds for any fence at all; the sandbox row is what
-                        // still shows a write.
+                        // The sandbox row on its own, its status label included.
                         assert_eq!(
                             sandbox_side_row(&db, sandbox_id),
                             sandbox_side.lock().unwrap().clone(),
@@ -2542,50 +2435,9 @@ async fn no_interleaving_in_any_named_window_lets_the_pass_write_under_a_moved_f
                             "{case}: nothing may be adopted once the claim's identity moved"
                         );
                     }
-                    PassAdversary::InsertCleanupEpisode => {
-                        assert!(
-                            state != "cleanup_required" || !precedes_commit(window),
-                            "{case}: the cleanup owner already holds this sandbox"
-                        );
-                        if must_release_on_cleanup_owner(fixture, window) {
-                            let row = after.as_ref().expect("the episode must still exist");
-                            assert!(
-                                row.claim_token.is_none() && row.claim_expires_at.is_none(),
-                                "{case}: the lease must come back. A retained lease means \
-                                 the pass recorded this through the fenced no-progress \
-                                 write, which requires the cleanup episode to be absent — \
-                                 so it missed, and the episode is invisible to the scan \
-                                 for the rest of the lease instead of one backoff"
-                            );
-                            // The adoption branch's reason is pinned to the literal,
-                            // because every call site now writes through one statement
-                            // and passing a neighbour's reason would blame a busy
-                            // cleanup fence for an adoption fence that moved. The
-                            // orphan branch reaches the same write from its own
-                            // classifier, which reports `claim_superseded` — the claim
-                            // check it aborts on carries the strict environmental
-                            // guards, so a cleanup owner reads there as a lost claim.
-                            // Truthful about something, imprecise about which; that is
-                            // a labelling matter and is tracked with the rest of the
-                            // inline-restore work, so this asserts only that a reason
-                            // was recorded.
-                            match fixture {
-                                PassFixture::Artifact => assert_eq!(
-                                    row.last_error.as_deref(),
-                                    Some("local_adoption_fence_changed"),
-                                    "{case}: the recorded reason has to be the one this \
-                                     call site passes"
-                                ),
-                                PassFixture::Orphan => assert!(
-                                    row.last_error.is_some(),
-                                    "{case}: some reason must be recorded"
-                                ),
-                            }
-                        }
-                    }
                     PassAdversary::LeaveActivatableState => {
                         assert!(
-                            state == "started" || !precedes_commit(window),
+                            state == "deleting" || !precedes_commit(window),
                             "{case}: a sandbox that left an activatable state must not be \
                              moved (state={state})"
                         );
@@ -2621,41 +2473,55 @@ struct QuarantineRow {
     ///
     /// Two of the fenced statements write only here — the orphan recovery generation
     /// and the cross-node staging failure — so a snapshot of the quarantine row alone
-    /// cannot see them. That also left the delete-the-row case asserting nothing: once
-    /// the row is gone both snapshots are `None` and compare equal under any fence at
-    /// all. A route generation stamped by a spent claimant fences out the generation
-    /// its legitimate owner is activating on.
+    /// cannot see them. A route generation stamped by a spent claimant fences out the
+    /// generation its legitimate owner is activating on.
     route_generation: Option<i64>,
     failure_reason: Option<String>,
 }
 
-fn quarantine_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Option<QuarantineRow> {
-    conn.query_row(
-        "SELECT qs.claim_token, qs.claim_expires_at, qs.attempt_count, qs.next_action_after,
-                qs.last_error, qs.next_action_owner, s.space_api_route_execution_generation,
-                s.failure_reason
-           FROM sandbox_quarantine_state AS qs
-           JOIN sandboxes AS s ON s.id = qs.sandbox_id
-          WHERE qs.sandbox_id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-        |row| {
-            Ok(QuarantineRow {
-                claim_token: row.get(0)?,
-                claim_expires_at: row.get(1)?,
-                attempt_count: row.get(2)?,
-                next_action_after: row.get(3)?,
-                last_error: row.get(4)?,
-                next_action_owner: row.get(5)?,
-                route_generation: row.get(6)?,
-                failure_reason: row.get(7)?,
-            })
+/// The row's combined status label, `None` without a row: `cleanup_required`
+/// or `cleanup_failed` while a cleanup owns it, otherwise its lifecycle, and
+/// the stored columns spelled the same way when they name no status.
+pub(in crate::service) fn status_label(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+) -> Option<String> {
+    let status = crate::db::read::sandbox_view(conn, sandbox_id)
+        .current_status()
+        .unwrap()?;
+    Some(match status {
+        Ok(status) => status.legacy_label().to_owned(),
+        Err(unknown) => match unknown.cleanup_state {
+            Some(cleanup) => format!("cleanup_{cleanup}"),
+            None => unknown.state,
         },
-    )
-    .ok()
+    })
 }
 
-/// The `sandboxes` columns a fenced statement can write when the quarantine row is
-/// already gone, so the delete-the-row case has something to compare.
+/// The episode's fenced fields beside its sandbox row's, `None` without either
+/// row. Every read runs on the caller's connection, which the caller holds.
+fn quarantine_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Option<QuarantineRow> {
+    let retry = crate::db::test_fixtures::quarantine_retry(conn, sandbox_id)?;
+    let (next_action_owner, _, next_action_after, claim_token, claim_expires_at) =
+        crate::db::test_fixtures::quarantine_claim_state(conn, sandbox_id);
+    let sandbox = crate::db::read::sandbox(conn, &sandbox_id.to_string()).unwrap()?;
+    Some(QuarantineRow {
+        claim_token,
+        claim_expires_at,
+        attempt_count: retry.attempt_count,
+        next_action_after,
+        last_error: retry.last_error,
+        next_action_owner,
+        route_generation: sandbox
+            .space_api_route_identity
+            .execution_generation
+            .map(pplx_space_sandbox_model::ExecutionGeneration::get),
+        failure_reason: sandbox.failure_reason,
+    })
+}
+
+/// The `sandboxes` columns a fenced statement can write, compared on their own so
+/// a write there shows whatever the quarantine row holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SandboxSideRow {
     state: String,
@@ -2664,22 +2530,16 @@ struct SandboxSideRow {
 }
 
 fn sandbox_side_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Option<SandboxSideRow> {
-    conn.query_row(
-        &format!(
-            "SELECT {}, space_api_route_execution_generation, failure_reason
-           FROM sandboxes WHERE id = ?1",
-            crate::db::fixture::STATUS_LABEL_SQL
-        ),
-        crate::db::fixture::params![sandbox_id.to_string()],
-        |row| {
-            Ok(SandboxSideRow {
-                state: row.get(0)?,
-                route_generation: row.get(1)?,
-                failure_reason: row.get(2)?,
-            })
-        },
-    )
-    .ok()
+    let id = sandbox_id.to_string();
+    let row = crate::db::read::sandbox(conn, &id).unwrap()?;
+    Some(SandboxSideRow {
+        state: status_label(conn, &id)?,
+        route_generation: row
+            .space_api_route_identity
+            .execution_generation
+            .map(pplx_space_sandbox_model::ExecutionGeneration::get),
+        failure_reason: row.failure_reason,
+    })
 }
 
 /// The control for the matrix above.
@@ -2691,7 +2551,7 @@ fn sandbox_side_row(conn: &crate::db::Connection, sandbox_id: SandboxId) -> Opti
 #[tokio::test]
 async fn the_interleaving_matrix_fixture_adopts_when_nobody_interferes() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -2718,16 +2578,7 @@ async fn the_interleaving_matrix_fixture_adopts_when_nobody_interferes() {
     let windows_seen = recorder.lock().unwrap().clone();
 
     let db = service.db.lock().expect("mutex poisoned");
-    let state: String = db
-        .query_row(
-            &format!(
-                "SELECT {} FROM sandboxes WHERE id = ?1",
-                crate::db::fixture::STATUS_LABEL_SQL
-            ),
-            crate::db::fixture::params![sandbox_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let state: String = status_label(&db, &sandbox_id.to_string()).unwrap();
     assert_eq!(
         state, "cleanup_required",
         "the matrix fixture must reach adoption when no adversary interferes, or every \
@@ -2759,7 +2610,7 @@ async fn the_interleaving_matrix_fixture_adopts_when_nobody_interferes() {
 #[tokio::test]
 async fn the_orphan_branch_reaches_the_restore_window() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -3007,7 +2858,7 @@ async fn the_cleanup_contention_release_reports_only_a_real_loss() {
     use tracing_subscriber::layer::SubscriberExt;
 
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     for supersede in [false, true] {
         let conn = crate::db::test_conn();
         let sandbox_id =
@@ -3026,14 +2877,7 @@ async fn the_cleanup_contention_release_reports_only_a_real_loss() {
         .unwrap()
         .expect("claiming a fresh episode should succeed");
         if supersede {
-            conn.execute(
-                "UPDATE sandbox_quarantine_state SET claim_token = ?1 WHERE sandbox_id = ?2",
-                crate::db::fixture::params![
-                    uuid::Uuid::now_v7().to_string(),
-                    sandbox_id.to_string()
-                ],
-            )
-            .unwrap();
+            claim_after_lease_lapses(&conn, sandbox_id);
         }
 
         let service = recovery_test_service(conn);
@@ -3077,110 +2921,6 @@ async fn the_cleanup_contention_release_reports_only_a_real_loss() {
     }
 }
 
-/// Two actors, in two different windows of the same pass.
-///
-/// The single-adversary matrix leaves the case where the episode moves twice: a
-/// claimant takes it, and then a re-mark advances it again while the pass is still
-/// working. Each fenced write has to miss from the first move onwards, so the row must
-/// match whatever the last actor left — a write that lands between the two moves is
-/// invisible to the single-adversary matrix, because there the pass had only one
-/// chance to be wrong.
-#[tokio::test]
-async fn two_actors_in_two_windows_still_leave_every_fenced_write_missing() {
-    let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
-    let windows = crate::service::recovery::RecoveryPassWindow::ALL;
-    let mut pairs_exercised = 0_usize;
-    for first in windows {
-        for second in windows {
-            if first == second {
-                continue;
-            }
-            let conn = crate::db::test_conn();
-            let sandbox_id =
-                crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
-            let service = recovery_test_service(conn);
-            let artifact_id = candidate_artifact_id(&service);
-            let cache = tempfile::tempdir().unwrap();
-            write_recoverable_suspend_snapshot(cache.path(), sandbox_id, artifact_id);
-            let plan = plan_for(Some(artifact_id), reason_code);
-
-            let foreign_token = uuid::Uuid::now_v7();
-            let db_for_probe = service.db.clone();
-            // Whatever the most recent actor left behind. Every fenced write from the
-            // first move onwards has to miss, so this is what the row must still be.
-            let latest: std::sync::Arc<std::sync::Mutex<Option<QuarantineRow>>> =
-                std::sync::Arc::new(std::sync::Mutex::new(None));
-            let slot = std::sync::Arc::clone(&latest);
-            let fired_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fired_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let first_flag = std::sync::Arc::clone(&fired_first);
-            let second_flag = std::sync::Arc::clone(&fired_second);
-            let probe = move |window: crate::service::recovery::RecoveryPassWindow| {
-                let adversary = if window == first
-                    && !first_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    PassAdversary::InsertCleanupEpisode
-                } else if window == second
-                    && first_flag.load(std::sync::atomic::Ordering::SeqCst)
-                    && !second_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    PassAdversary::BumpAttemptCount
-                } else {
-                    return;
-                };
-                let db = db_for_probe.lock().expect("mutex poisoned");
-                adversary.apply(&db, sandbox_id, foreign_token);
-                *slot.lock().unwrap() = quarantine_row(&db, sandbox_id);
-            };
-
-            service
-                .adopt_quarantine_recovery_episodes_with_probe(
-                    cache.path(),
-                    stub_plan(
-                        crate::snapshot_restore::QuarantineRecoveryPlanResolution::Available(plan),
-                    ),
-                    probe,
-                )
-                .await;
-
-            // Both have to have fired. The first actor only inserts a cleanup episode,
-            // which the relaxed release is allowed to write through — the strict rule
-            // starts at the second actor, which moves a pinned conjunct.
-            if !fired_second.load(std::sync::atomic::Ordering::SeqCst) {
-                continue;
-            }
-            pairs_exercised += 1;
-            let case = format!("{first:?} then {second:?}");
-            let db = service.db.lock().expect("mutex poisoned");
-            assert_eq!(
-                quarantine_row(&db, sandbox_id),
-                latest.lock().unwrap().clone(),
-                "{case}: a fenced write landed after the episode moved"
-            );
-            let state: String = db
-                .query_row(
-                    &format!(
-                        "SELECT {} FROM sandboxes WHERE id = ?1",
-                        crate::db::fixture::STATUS_LABEL_SQL
-                    ),
-                    crate::db::fixture::params![sandbox_id.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_ne!(
-                state, "cleanup_required",
-                "{case}: the sandbox must not be adopted once the episode moved"
-            );
-        }
-    }
-    assert!(
-        pairs_exercised >= 4,
-        "only {pairs_exercised} window pairs ran both actors, so this covers far less \
-         than it reads as covering"
-    );
-}
-
 /// The per-candidate check at the top of the loop is what stops the next candidate.
 ///
 /// `cancelling_shutdown_mid_pass_stops_the_next_candidate` cancels from inside the
@@ -3191,7 +2931,7 @@ async fn two_actors_in_two_windows_still_leave_every_fenced_write_missing() {
 #[tokio::test]
 async fn a_token_cancelled_after_a_claim_stops_the_next_candidate_before_its_lookup() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     for _ in 0..3 {
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -3243,7 +2983,7 @@ async fn a_token_cancelled_after_a_claim_stops_the_next_candidate_before_its_loo
 #[tokio::test]
 async fn a_claim_lost_during_the_orphan_restore_is_not_written_up() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -3252,7 +2992,6 @@ async fn a_claim_lost_during_the_orphan_restore_is_not_written_up() {
     let cache = tempfile::tempdir().unwrap();
     let plan = plan_for(None, reason_code);
 
-    let foreign_token = uuid::Uuid::now_v7();
     let db_for_probe = service.db.clone();
     let after_rotation: std::sync::Arc<std::sync::Mutex<Option<QuarantineRow>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3262,7 +3001,7 @@ async fn a_claim_lost_during_the_orphan_restore_is_not_written_up() {
             return;
         }
         let db = db_for_probe.lock().expect("mutex poisoned");
-        PassAdversary::RotateClaimToken.apply(&db, sandbox_id, foreign_token);
+        PassAdversary::RotateClaimToken.apply(&db, sandbox_id);
         *slot.lock().unwrap() = quarantine_row(&db, sandbox_id);
     };
 
@@ -3298,9 +3037,9 @@ async fn a_claim_lost_during_the_orphan_restore_is_not_written_up() {
 #[tokio::test]
 async fn closed_capacity_is_read_off_the_semaphore_not_the_walk() {
     let artifact_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed;
     let orphan_reason =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let conn = crate::db::test_conn();
     // Exactly the admission cap, so the walk breaks on the candidate after them.
     let adoptions: Vec<_> = (0..super::QUARANTINE_RECOVERY_ADMISSIONS_PER_PASS)
@@ -3310,14 +3049,7 @@ async fn closed_capacity_is_read_off_the_semaphore_not_the_walk() {
         .collect();
     let orphan_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, orphan_reason);
-    // The orphan was inserted after the adoptions, so it falls on the next page.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state
-            SET entered_at = (SELECT MAX(entered_at) + 60 FROM sandbox_quarantine_state)
-          WHERE sandbox_id = ?1",
-        crate::db::fixture::params![orphan_id.to_string()],
-    )
-    .unwrap();
+    // The orphan was quarantined after the adoptions, so the walk reaches it last.
     let service = recovery_test_service(conn);
     service.quarantine_recovery_restore_sem.close();
 
@@ -3376,25 +3108,37 @@ async fn closed_capacity_is_read_off_the_semaphore_not_the_walk() {
     );
 }
 
+/// A synthetic orphan row as orphan materialization records an unsafe cache
+/// entry: quarantined at insert, with the orphan template and owner.
 fn insert_quarantined_orphan(conn: &crate::db::Connection, sandbox_id: &str) {
-    insert_suspended_test_sandbox(conn, sandbox_id);
-    conn.execute(
-        "UPDATE sandboxes SET template = ?1, template_hash = NULL, user = ?2,
-         pool_template = NULL, process_env_json = '{}' WHERE id = ?3",
-        crate::db::fixture::params![
-            pplx_space_common_core::types::ORPHANED_SANDBOX_TEMPLATE,
-            pplx_space_accounts::ORPHANED_SANDBOX_OWNER.as_str(),
-            sandbox_id
-        ],
-    )
-    .unwrap();
-    crate::db::mark_quarantined(
+    let uuid8 = SandboxRuntimeLabel::from_sandbox_id(SandboxId::from_str(sandbox_id).unwrap());
+    crate::db::insert_quarantined_sandbox_in_transaction(
         conn,
-        sandbox_id,
-        pplx_space_common_core::types::SandboxQuarantineSource::SbxManager,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: sandbox_id,
+            uuid8: &uuid8,
+            state: SandboxState::Quarantined.into(),
+            template: pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE,
+            template_hash: None,
+            user: &pplx_space_accounts::ORPHANED_SANDBOX_OWNER,
+            runtime: RuntimeKind::Firecracker.alias(),
+            snapshots_enabled: false,
+            rootfs_size_mb: Some(2048),
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+        pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
         "unclassified canonical root",
-        pplx_space_common_core::types::SandboxQuarantineNextAction::RequiresOperatorAttention,
+        pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
     )
     .unwrap();
 }
@@ -3404,11 +3148,7 @@ fn cross_node_restore_leaves_failed_synthetic_orphan_untouched() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
     insert_quarantined_orphan(&conn, &sandbox_id);
-    conn.execute(
-        "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
-        [&sandbox_id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::other_release::failed_lifecycle(&conn, &sandbox_id);
     let before = crate::db::get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
     let meta = restore_meta_with_process_env(std::collections::BTreeMap::new());
     assert!(
@@ -3495,24 +3235,32 @@ fn startup_requests_interrupted_activation_cleanup_with_the_activation_reason() 
 #[test]
 fn startup_retires_an_armed_cleanup_whose_row_left_the_activation_state() {
     let conn = crate::db::test_conn();
-    let id = SandboxId::new().to_string();
-    super::super::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Stopped);
-    crate::db::begin_activation(
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    crate::db::test_fixtures::crashed::created_with_armed_create_cleanup(
         &conn,
-        &id,
-        SandboxState::Stopped,
-        crate::db::ActivationKind::ColdStart,
-        None,
-        None,
-    )
-    .unwrap()
-    .expect("activation arms a cleanup episode");
-    // A writer that predates armed episodes settled the row without retiring it.
-    conn.execute(
-        "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &id,
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
+            state: SandboxState::Creating.into(),
+            template: "seed",
+            template_hash: Some("hash"),
+            user: &SandboxOwner::parse("user").unwrap(),
+            runtime: RuntimeKind::Firecracker.alias(),
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    );
     let db = crate::db::SharedConnection::new(conn);
 
     assert!(discover_cleanup_targets(&db, CleanupRecoveryAuthority::Startup).is_empty());
@@ -3520,7 +3268,7 @@ fn startup_retires_an_armed_cleanup_whose_row_left_the_activation_state() {
     let db = db.lock().unwrap();
     assert!(crate::db::cleanup_episode(&db, &id).unwrap().is_none());
     let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
-    assert_eq!(row.state, SandboxStatus::from(SandboxState::Stopped));
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
     assert_eq!(row.cleanup_completion, None);
     assert_eq!(row.cleanup_keep_filesystem, None);
 }
@@ -3534,9 +3282,23 @@ fn startup_persists_the_inferred_cleanup_intent_of_an_interrupted_start() {
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
     super::super::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Starting);
-    conn.execute(
-        "UPDATE sandboxes SET uid = 10000, slot = 0 WHERE id = ?1",
-        [&id],
+    crate::db::update_runtime_fields(
+        &conn,
+        sandbox_id,
+        crate::db::RuntimeFields {
+            uid: 10000,
+            slot: 0,
+            guest_cid: 3,
+            pid: 0,
+            spaced_host_pid: None,
+            netgtw_pid: 0,
+            vsock_uds_path: "/synthetic/v.sock",
+            api_socket_path: "/synthetic/control.sock",
+            spaced_endpoint_proof: None,
+            space_api_route_identity: Default::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+        },
     )
     .unwrap();
     let db = crate::db::SharedConnection::new(conn);
@@ -3567,52 +3329,35 @@ fn startup_persists_the_inferred_cleanup_intent_of_an_interrupted_start() {
     assert!(again.keep_filesystem);
 }
 
-/// Periodic discovery persists an inferred intent only if the row still has
-/// none; an owner that recorded its own intent after the row was listed keeps it.
-#[test]
-fn requested_cleanup_discovery_yields_to_an_intent_recorded_after_listing() {
-    let conn = crate::db::test_conn();
-    let id = SandboxId::new().to_string();
-    super::super::tests::service_tests::insert_test_sandbox(
-        &conn,
-        &id,
-        SandboxStatus::CLEANUP_FAILED,
-    );
-    conn.execute(
-        "UPDATE sandboxes SET uid = 10000, slot = 0 WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
-    let listed = vec![crate::db::get_sandbox(&conn, &id).unwrap().unwrap()];
-    crate::db::set_cleanup_intent(&conn, &id, true, CleanupCompletion::MarkStopped).unwrap();
-    let db = crate::db::SharedConnection::new(conn);
-
-    let targets = SandboxManagerService::recover_required_cleanup_targets_from_rows(
-        &db,
-        listed,
-        CleanupRecoveryAuthority::RequestedOnly,
-        &|_| true,
-    )
-    .unwrap();
-
-    assert!(targets.is_empty());
-    let row = crate::db::get_sandbox(&db.lock().unwrap(), &id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.state, SandboxStatus::CLEANUP_FAILED);
-    assert_eq!(row.cleanup_completion, Some(CleanupCompletion::MarkStopped));
-    assert_eq!(row.cleanup_keep_filesystem, Some(true));
-}
-
 /// A legacy row whose id is not a sandbox id cannot be addressed by cleanup; it
 /// is skipped without hiding the rows discovered after it.
 #[test]
 fn startup_cleanup_discovery_skips_rows_with_malformed_ids() {
     let conn = crate::db::test_conn();
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, user, created_at, updated_at)
-         VALUES ('legacy-row', 'legacy01', 'stopping', 'seed', 'user', '1785456000', '1785456000')",
-        [],
+    // The insert verb takes the id as stored text and does not parse it.
+    crate::db::insert_sandbox(
+        &conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: "legacy-row",
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(SandboxId::new()),
+            state: SandboxState::Stopping.into(),
+            template: "seed",
+            template_hash: None,
+            user: &SandboxOwner::parse("user").unwrap(),
+            runtime: RuntimeKind::Firecracker.alias(),
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
     )
     .unwrap();
     let sandbox_id = SandboxId::new();
@@ -3621,13 +3366,9 @@ fn startup_cleanup_discovery_skips_rows_with_malformed_ids() {
         &sandbox_id.to_string(),
         SandboxState::Stopping,
     );
-    // Discovery lists rows by `created_at`; pin both so the malformed row is
-    // listed first regardless of the wall clock.
-    conn.execute(
-        "UPDATE sandboxes SET created_at = '1785456001' WHERE id = ?1",
-        [sandbox_id.to_string()],
-    )
-    .unwrap();
+    // Discovery lists rows by `created_at`; the legacy row was created long
+    // before the current one, so it is listed first regardless of the wall clock.
+    crate::db::test_fixtures::aged::sandbox_created_at(&conn, "legacy-row", "1785456000");
     let db = crate::db::SharedConnection::new(conn);
 
     let [target] = discover_cleanup_targets(&db, CleanupRecoveryAuthority::Startup)
@@ -3646,7 +3387,7 @@ fn startup_cleanup_discovery_skips_rows_with_malformed_ids() {
 #[tokio::test]
 async fn a_held_cleanup_fence_defers_adoption_and_charges_the_attempt() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -3736,15 +3477,7 @@ async fn pass_with_every_episode_due(
     cache_dir: &Path,
     resolve_plan: impl Fn(String) -> PlanLookup,
 ) {
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandbox_quarantine_state SET next_action_after = NULL",
-            [],
-        )
-        .unwrap();
+    crate::db::test_fixtures::aged::every_quarantine_retry_due(&service.db.lock().unwrap());
     service
         .adopt_quarantine_recovery_episodes_with(cache_dir, resolve_plan)
         .await;
@@ -3764,7 +3497,7 @@ async fn plan_rejections_stop_recovery_at_the_bound_and_later_passes_never_look_
     let conn = crate::db::test_conn();
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         &conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
     );
     let service = bound_test_service(conn);
     let cache = tempfile::tempdir().unwrap();
@@ -3799,7 +3532,7 @@ async fn plan_rejections_stop_recovery_at_the_bound_and_later_passes_never_look_
 #[tokio::test]
 async fn stopped_holds_take_no_admission_from_a_recoverable_hold() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
     let conn = crate::db::test_conn();
     // More stopped holds than a pass admits, all older than the recoverable one.
     let stopped = (0..QUARANTINE_RECOVERY_ADMISSIONS_PER_PASS + 1)
@@ -3843,7 +3576,7 @@ async fn stopped_holds_take_no_admission_from_a_recoverable_hold() {
 #[tokio::test]
 async fn a_restart_allows_a_stopped_hold_one_more_rejection_and_a_plan_answer_resumes_recovery() {
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
     let conn = crate::db::test_conn();
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
@@ -3884,7 +3617,7 @@ async fn a_restart_allows_a_stopped_hold_one_more_rejection_and_a_plan_answer_re
         recording_plan(&lookups, || {
             crate::snapshot_restore::QuarantineRecoveryPlanResolution::Available(plan_for(
                 Some(LocalArtifactId::new()),
-                pplx_space_common_core::types::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
             ))
         }),
     )

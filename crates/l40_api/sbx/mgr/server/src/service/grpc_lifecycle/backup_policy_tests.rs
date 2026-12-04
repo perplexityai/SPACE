@@ -17,15 +17,16 @@ use crate::service::network_policy::EffectiveNetworkPolicy;
 use crate::service::tests::service_tests::insert_test_sandbox;
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
 use crate::state::{SandboxState, SandboxStatus};
-use pplx_space_common_core::node_drain_signals::{
-    REUPLOAD_ARTIFACT_MISSING_MARKER, REUPLOAD_SANDBOX_UNKNOWN_MARKER,
-};
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, BackupAttemptId, LocalArtifactId, SandboxId, SnapshotName,
-};
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_net_common::proto as policy_proto;
+use pplx_space_rpc_contracts::node_drain_signals::{
+    REUPLOAD_ARTIFACT_MISSING_MARKER, REUPLOAD_SANDBOX_UNKNOWN_MARKER,
+};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat;
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, BackupAttemptId, LocalArtifactId, SnapshotName,
+};
 use std::ffi::OsStr;
 use std::sync::Arc;
 
@@ -136,14 +137,25 @@ async fn artifact_backup_refuses_a_runtime_upgrade_and_its_internal_copy() {
         "{fenced}"
     );
 
-    service
-        .db_conn()
-        .unwrap()
-        .execute(
-            "DELETE FROM sandbox_runtime_upgrades WHERE operation_id = ?1",
-            crate::db::fixture::params![operation_id.to_string()],
+    // The rollback restores the preserved copy and releases the fence; once
+    // its disk is discarded the operation's row goes.
+    {
+        let conn = service.db_conn().unwrap();
+        let rolled_back = crate::db::roll_back_runtime_upgrade_for_sandbox(
+            &conn,
+            operation_id,
+            &id,
+            "boot failed",
+            true,
         )
         .unwrap();
+        if !(rolled_back
+            && crate::db::finish_runtime_upgrade_rollback_for_sandbox(&conn, operation_id, &id)
+                .unwrap())
+        {
+            panic!("the runtime upgrade {operation_id} did not finish rolling back");
+        }
+    }
     let internal = service
         .enqueue_artifact_backup(artifact_backup_request(
             &id,
@@ -367,7 +379,7 @@ async fn stopped_disk_adoption_keeps_a_node_manager_refusal_retryable() {
     }
     let refused = format!(
         "sandbox host mutation or reset {}",
-        pplx_space_common_core::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER
+        pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER
     );
     for (refusal, expected) in [
         (
@@ -753,7 +765,7 @@ async fn an_upload_names_its_capture_generation_only_on_evidence() {
     )) {
         return;
     }
-    let generation = |n| pplx_space_common_core::types::ExecutionGeneration::new(n).unwrap();
+    let generation = |n| pplx_space_sandbox_model::ExecutionGeneration::new(n).unwrap();
     use crate::capture_record::RecordWriter::{CapturingTeardown as Teardown, Recovery};
     // (case, generation sent, caller vouches, record's generation and writer,
     // expected)
@@ -1215,9 +1227,18 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
     let conn = crate::db::test_conn();
     let [overridden, inherited, orphaned] =
         std::array::from_fn::<_, 3, _>(|_| SandboxId::new().to_string());
-    for id in [&overridden, &inherited, &orphaned] {
+    for id in [&overridden, &inherited] {
         insert_test_sandbox(&conn, id, SandboxState::Stopped);
     }
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphaned,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
     crate::db::set_network_policy_fields(
         &conn,
         &overridden,
@@ -1235,14 +1256,6 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
         )
         .unwrap()
     );
-    conn.execute(
-        "UPDATE sandboxes SET template = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            pplx_space_common_core::types::ORPHANED_SANDBOX_TEMPLATE,
-            orphaned
-        ],
-    )
-    .unwrap();
     let service = service_with_template_policy(conn, Egress::Allow, 5).await;
 
     let response = service

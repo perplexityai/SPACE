@@ -1,15 +1,16 @@
 use crate::controllers::substrate::ActivationClient;
+use pplx_space_accounts::ClientId;
 use pplx_space_accounts::OrgId;
-use pplx_space_common_core::types::ClientId;
 
 use super::*;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_common_core::types::SandboxLifecycle;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicSandboxId,
     SandboxLifecycleAction as PublicSandboxLifecycleAction,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::SandboxLifecycle;
+use tracing::Instrument as _;
 
 use crate::controllers::sandbox::lifecycle::user_admission::{
     UserLifecycleRequest, admit_user_lifecycle,
@@ -349,10 +350,10 @@ pub(super) async fn create_sandbox(
     crate::e2b::E2bJson(req): crate::e2b::E2bJson<CreateSandboxRequestE2b>,
 ) -> Result<impl IntoResponse, E2bApiError> {
     let actor = actor.ok_or_else(E2bApiError::unauthorized)?;
-    // Reserve a per-client concurrency slot before doing any control-plane work.
-    // Held for the whole handler; released on return.
+    // Reserve a per-client concurrency slot before doing any control-plane
+    // work. The create task holds it until the create ends.
     let client_id = request_client_id(&headers);
-    let _client_slot = acquire_client_slot(
+    let client_slot = acquire_client_slot(
         &state,
         crate::metrics::sandbox::api::client_limit::Operation::Create,
         client_id.as_deref(),
@@ -365,33 +366,60 @@ pub(super) async fn create_sandbox(
         .select_egress_profiles(&headers, federated_owner.is_some())
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let federated_service_grant = request_federated_service_grant(&headers, federated_owner)?;
-    let translated = translate_create_request(req)?;
-    let federated_create =
-        FederatedSandboxCreateContext::new(federated_owner, federated_service_grant.as_ref())
-            .with_egress_profiles(Some(&egress_profiles));
-    let native = match state
-        .sandbox_controller
-        .create(
-            &state.pool,
-            &actor,
-            &translated.native,
-            SandboxApiMetricIdentity::ecw("create"),
-            federated_create,
-            request_activation_client(client_id.as_deref()),
-        )
-        .await
-    {
-        Ok(native) => native,
-        Err(err) => return Err(controller_error(err)),
-    };
-    record_ecw_sandbox_span_tag(native.id);
-
-    let template_name = translated
-        .native
+    let CreateSandboxTranslation {
+        native: request,
+        template_id,
+    } = translate_create_request(req)?;
+    let template_name = request
         .template
         .as_ref()
         .map(|template| template.name().as_str().to_owned())
-        .unwrap_or_else(|| translated.template_id.clone());
+        .unwrap_or_else(|| template_id.clone());
+    let activating_client = request_activation_client(client_id.as_deref());
+
+    // The create runs in its own task, so a client that disconnects drops
+    // only the wait for it. Run in the request future, a disconnect would
+    // cancel the create mid-flight and skip its failure arm, leaving the
+    // sandbox row behind for the sweepers. A connected client still gets
+    // exactly the create's answer.
+    let create = {
+        let state = state.clone();
+        async move {
+            let _client_slot = client_slot;
+            let federated_create = FederatedSandboxCreateContext::new(
+                federated_owner_ref(&federated),
+                federated_service_grant.as_ref(),
+            )
+            .with_egress_profiles(Some(&egress_profiles));
+            state
+                .sandbox_controller
+                .create(
+                    &state.pool,
+                    &actor,
+                    &request,
+                    SandboxApiMetricIdentity::ecw("create"),
+                    federated_create,
+                    activating_client,
+                )
+                .await
+        }
+    };
+    let native = state
+        .task_tracker
+        .spawn(
+            crate::metrics::sandbox::api::scope_request_client_id(
+                crate::metrics::sandbox::api::request_client_id(),
+                create,
+            )
+            .in_current_span(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "ECW create task stopped before it answered");
+            E2bApiError::internal("Internal server error")
+        })?
+        .map_err(controller_error)?;
+    record_ecw_sandbox_span_tag(native.id);
 
     Ok((
         StatusCode::CREATED,
@@ -400,9 +428,9 @@ pub(super) async fn create_sandbox(
         Json(build_sandbox_response(
             &state.ecw_credential_keyring,
             &native,
-            translated.template_id,
+            template_id,
             Some(ecw_host_pair.host),
-            pplx_space_common_core::types::EcwCredentialEpoch::new(1)
+            pplx_space_sandbox_model::EcwCredentialEpoch::new(1)
                 .expect("initial ECW credential epoch is valid"),
         )),
     ))
@@ -596,7 +624,7 @@ pub(super) async fn delete_sandbox(
 fn delete_admission_error(error: &PublicOperationStoreError) -> E2bApiError {
     match error {
         PublicOperationStoreError::Sql(error)
-            if pplx_space_postgres_pool::contention::is_lock_contention(error) =>
+            if crate::controllers::DbErrorLike::is_lock_contention(error) =>
         {
             E2bApiError::lock_contention()
         }
@@ -965,7 +993,7 @@ pub(super) async fn connect_sandbox_inner(
     let current_policy = native
         .auto_lifecycle
         .as_ref()
-        .unwrap_or(&sandbox.auto_lifecycle.0);
+        .unwrap_or(&sandbox.auto_lifecycle);
     let requested_timeout_secs = body.and_then(|crate::e2b::E2bJson(request)| request.timeout);
     let connect_should_touch =
         should_touch_on_connect(current_policy, requested_timeout_secs, &native);
@@ -1162,7 +1190,7 @@ pub(super) fn teardown_lifecycle_connect_error(sandbox: &Sandbox) -> Option<E2bA
             Some(E2bApiError::sandbox_not_ready())
         }
         Ok(_) => None,
-        Err(_) if crate::models::is_tombstone(&lifecycle) => {
+        Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
             Some(E2bApiError::not_found("Sandbox"))
         }
         Err(_) => None,
@@ -1309,11 +1337,9 @@ async fn update_resuming_sandbox_policy(
     if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
         return Err(E2bApiError::failed_to_place_sandbox());
     }
-    if let Some(policy) = e2b_policy_for_resume_update(
-        &sandbox.auto_lifecycle.0,
-        request.timeout,
-        request.auto_pause,
-    ) {
+    if let Some(policy) =
+        e2b_policy_for_resume_update(&sandbox.auto_lifecycle, request.timeout, request.auto_pause)
+    {
         state
             .sandbox_controller
             .set_auto_lifecycle_policy(&state.pool, &sandbox, policy)
@@ -1458,7 +1484,7 @@ pub(super) async fn refresh_sandbox(
     let current_policy = native
         .auto_lifecycle
         .as_ref()
-        .unwrap_or(&sandbox.auto_lifecycle.0);
+        .unwrap_or(&sandbox.auto_lifecycle);
     if e2b_policy_for_refresh(current_policy).is_none() {
         tracing::debug!(
             sandbox_id = %sandbox.id,

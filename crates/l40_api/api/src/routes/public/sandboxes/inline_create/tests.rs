@@ -16,9 +16,9 @@ fn the_inline_wait_defaults_and_is_capped() {
 mod postgres {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use pplx_space_common_core::sql;
     use pplx_space_db_test_fixtures::TestDbResult;
     use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
+    use pplx_space_public_operation_test_fixtures::{DbTime, aged};
     use tokio::sync::Notify;
 
     use pplx_space_service_lifecycle::DrainSignal;
@@ -26,7 +26,7 @@ mod postgres {
 
     use super::*;
     use crate::controllers::sandbox::SandboxController;
-    use crate::inline_operations::InlineOperationsConfig;
+    use crate::inline_operations::{InlineExecution, InlineOperationsConfig};
     use crate::public_operation_driver::{OperationExecutionConfig, OperationExecutor};
     use crate::public_operation_driver::{OperationExecutionResult, drive_claimed_operation};
     use crate::public_operations::{
@@ -144,7 +144,7 @@ mod postgres {
                             .expect("create has a target")
                             .parse()
                             .expect("target is a sandbox ID"),
-                        pplx_space_common_core::types::SandboxLifecycle::Started,
+                        pplx_space_sandbox_model::SandboxLifecycle::Started,
                         "sandbox created",
                     )
                     .into(),
@@ -197,31 +197,62 @@ mod postgres {
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<OperationRow> {
-        let (state, attempts, claim_generation): (String, i32, i64) = sqlx::query_as(sql!(
-            "SELECT state, attempts, claim_generation
-                 FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        // One snapshot, so the three fields are of one moment of the row
+        // while an execution may still be writing it.
+        let mut snapshot = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone())
+            .begin_snapshot()
+            .await?;
+        let operation =
+            pplx_space_public_operation_store::operations::fetch_admin(&mut snapshot, operation_id)
+                .await?
+                .ok_or("the operation exists")?
+                .operation;
+        let claim_generation = pplx_space_public_operation_store::test_support::claim_generation(
+            &mut snapshot,
+            operation_id,
+        )
+        .await?
+        .ok_or("the operation exists")?;
+        snapshot.rollback().await?;
         Ok(OperationRow {
-            state,
-            attempts,
+            state: operation.state,
+            attempts: operation.attempts,
             claim_generation,
         })
+    }
+
+    /// When the operation's claim was taken or last renewed; an error
+    /// while the operation is unclaimed.
+    async fn claimed_at(
+        fixture: &AdmissionPoolFixture,
+        operation_id: OperationId,
+    ) -> TestDbResult<time::OffsetDateTime> {
+        Ok(pplx_space_public_operation_store::operations::fetch_admin(
+            &fixture.db.pool,
+            operation_id,
+        )
+        .await?
+        .ok_or("the operation exists")?
+        .claimed_at
+        .ok_or("the operation is claimed")?)
     }
 
     async fn event_types(
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<Vec<String>> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT event_type FROM public_operation_events
-             WHERE operation_id = $1 ORDER BY sequence"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_all(&fixture.db.pool)
-        .await?)
+        Ok(
+            pplx_space_public_operation_store::events::list_after_sequence(
+                &fixture.db.pool,
+                operation_id,
+                None,
+                i64::MAX,
+            )
+            .await?
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect(),
+        )
     }
 
     /// One dispatcher claim pass at its default staleness.
@@ -243,14 +274,60 @@ mod postgres {
         fixture: &AdmissionPoolFixture,
         operation_id: OperationId,
     ) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET claimed_at = NOW() - INTERVAL '10 minutes'
-             WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .execute(&fixture.db.pool)
+        aged::operation_claimed(
+            &fixture.db.pool,
+            operation_id,
+            DbTime::Ago(Duration::from_secs(10 * 60)),
+        )
         .await?;
+        Ok(())
+    }
+
+    /// The sandbox a warm-pool adoption creates under `sandbox_id`: inserted
+    /// from the pool, then stamped `started` once its wake completes. A
+    /// Kubernetes sandbox has no database node to name.
+    async fn adopt_pooled_sandbox(
+        fixture: &AdmissionPoolFixture,
+        sandbox_id: pplx_space_sandbox_model::SandboxId,
+    ) -> TestDbResult<()> {
+        let env = Default::default();
+        let metadata = Default::default();
+        let auto_lifecycle = Default::default();
+        let content_hash = fixture.content_hash.to_string();
+        let mut tx = fixture.db.pool.begin().await?;
+        pplx_space_sandbox_store::insert_pooled(
+            &mut *tx,
+            &pplx_space_sandbox_store::SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: fixture.user_id,
+                org_id: fixture.org_id,
+                managed_by: "k8s",
+                template: crate::routes::public::sandboxes::admission_test_fixture::TEMPLATE,
+                content_hash: &content_hash,
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: Default::default(),
+                env: &env,
+                metadata: &metadata,
+                auto_lifecycle: &auto_lifecycle,
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+            &fixture.db.pool,
+            sandbox_id,
+            None,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the adopted sandbox's wake is stamped")?;
         Ok(())
     }
 
@@ -436,12 +513,23 @@ mod postgres {
             _ = request => panic!("the request should still be waiting"),
             () = script.0.started.notified() => {}
         }
-        let operation_id: uuid::Uuid = sqlx::query_scalar(sql!(
-            "SELECT operation_id FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(fixture.org_id)
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        let operation_id = pplx_space_public_operation_store::operations::list_admin(
+            &fixture.db.pool,
+            pplx_space_public_operation_store::operations::AdminOperationFilter {
+                org_id: Some(fixture.org_id),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: 1,
+            },
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("the create is recorded")?
+        .operation
+        .operation_id;
         let operation_id = OperationId::from_uuid(operation_id);
 
         script.open_gate();
@@ -483,12 +571,7 @@ mod postgres {
         // Not before its retry time; then the dispatcher takes it, with the
         // same payload and claim.
         assert!(dispatcher_claim(&fixture).await?.operations.is_empty());
-        sqlx::query(sql!(
-            "UPDATE public_operations SET next_attempt_at = NOW() WHERE operation_id = $1"
-        ))
-        .bind(response.operation_id.as_uuid())
-        .execute(&fixture.db.pool)
-        .await?;
+        aged::operation_due(&fixture.db.pool, response.operation_id).await?;
         let claim = dispatcher_claim(&fixture).await?;
         assert_eq!(claim.operations.len(), 1);
         assert_eq!(claim.operations[0].id, response.operation_id);
@@ -596,18 +679,7 @@ mod postgres {
         // After an adoption the task did not record: the sandbox row is
         // there under the claimed ID, and the re-drive confirms it without
         // building a second one.
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, managed_by, lifecycle, placement,
-                 active_node_id, network_policy_generation
-             )
-             VALUES ($1, $2, $3, 'k8s', 'started', 'unplaced', NULL, 1)"
-        ))
-        .bind(fixture.slots[0].reserved_sandbox_id)
-        .bind(fixture.user_id)
-        .bind(fixture.org_id)
-        .execute(&fixture.db.pool)
-        .await?;
+        adopt_pooled_sandbox(&fixture, fixture.slots[0].reserved_sandbox_id).await?;
         age_claim(&fixture, operation_id).await?;
         let result = redrive(&fixture, &controller, operation_id).await?;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
@@ -617,12 +689,16 @@ mod postgres {
         );
         let row = operation_row(&fixture, operation_id).await?;
         assert_eq!(row.state, "succeeded");
-        let rows: i64 =
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE org_id = $1"))
-                .bind(fixture.org_id)
-                .fetch_one(&fixture.db.pool)
-                .await?;
-        assert_eq!(rows, 1);
+        let rows = pplx_space_sandbox_store::direct::sandbox_listing::admin::list(
+            &fixture.db.pool,
+            pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter {
+                org_id: Some(fixture.org_id),
+                ..Default::default()
+            },
+            i64::MAX,
+        )
+        .await?;
+        assert_eq!(rows.len(), 1);
 
         // The old inline execution finishing late cannot record over it.
         script.open_gate();
@@ -856,18 +932,10 @@ mod postgres {
             .await
             .expect("create is recorded");
         script.0.started.notified().await;
-        let claimed_at = || async {
-            sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-                "SELECT claimed_at FROM public_operations WHERE operation_id = $1"
-            ))
-            .bind(response.operation_id.as_uuid())
-            .fetch_one(&fixture.db.pool)
-            .await
-        };
-        let first = claimed_at().await?;
+        let first = claimed_at(&fixture, response.operation_id).await?;
         let mut renewed = false;
         for _ in 0..200 {
-            if claimed_at().await? > first {
+            if claimed_at(&fixture, response.operation_id).await? > first {
                 renewed = true;
                 break;
             }
@@ -1086,7 +1154,7 @@ mod postgres {
         crate::routes::public::error::PublicApiError,
     > {
         crate::routes::public::sandboxes::create_native_sandbox_operation(
-            &fixture.db.pool,
+            &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
             fixture.org_id,
             fixture.user_id,
             &pplx_space_guest_process::IdempotencyKey::parse(idempotency_key)
@@ -1250,15 +1318,7 @@ mod postgres {
         let response = create_cold(&fixture, &inline, "held-create", None)
             .await
             .expect("create is recorded");
-        let claimed_at = || async {
-            sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-                "SELECT claimed_at FROM public_operations WHERE operation_id = $1"
-            ))
-            .bind(response.operation_id.as_uuid())
-            .fetch_one(&fixture.db.pool)
-            .await
-        };
-        let first = claimed_at().await?;
+        let first = claimed_at(&fixture, response.operation_id).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             script.calls(),
@@ -1268,7 +1328,7 @@ mod postgres {
         let row = operation_row(&fixture, response.operation_id).await?;
         assert_eq!((row.state.as_str(), row.attempts), ("running", 1));
         assert!(
-            claimed_at().await? > first,
+            claimed_at(&fixture, response.operation_id).await? > first,
             "the claim is renewed while the hold keeps the execution from starting"
         );
         tokio::fs::write(release_file, b"release").await?;
@@ -1306,12 +1366,7 @@ mod postgres {
             .expect_err("the in-flight create holds the quota");
         let refused = axum::response::IntoResponse::into_response(refused);
         assert_eq!(refused.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-        let recorded: i64 = sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(fixture.org_id)
-        .fetch_one(&fixture.db.pool)
-        .await?;
+        let recorded = fixture.create_operations().await?;
         assert_eq!(recorded, 1);
 
         let replay = create_cold(&fixture, &inline, "cold-admitted", quota)

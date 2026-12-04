@@ -18,11 +18,9 @@ use crate::guest_filesystem_flush::{
 };
 use crate::node_state_sync::mark_sandbox_dirty;
 use crate::runtime_reconciliation::{mark_quarantined_best_effort, observe_vm_state};
+use crate::service::write_gate::{LockedWriter, Producer};
 use crate::state::SandboxState;
-use pplx_space_common_core::types::{
-    ArtifactKind, LocalArtifactId, SandboxArtifactMetadata, SandboxId, SandboxQuarantineReasonCode,
-    SnapshotName,
-};
+use pplx_space_artifact_model::SandboxArtifactMetadata;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
@@ -31,6 +29,8 @@ use pplx_space_node_mgr_client::proto::{
     CaptureVmStateRequest, PauseSandboxRequest, ResumeSandboxRequest, SyncGuestRequest,
 };
 use pplx_space_node_runtime_core::vm_state::VmState;
+use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotName};
 
 const TICK_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -258,6 +258,9 @@ pub struct CheckpointContext {
     pub auto_lifecycle: crate::auto_lifecycle::AutoLifecycleCoordinator,
     pub health_lifecycle: crate::watchdog::HealthLifecycleEpochs,
     pub node_manager: crate::node_manager_transport::NodeManagerConnector,
+    /// The artifact locks each capture takes, admitting it as a node-local
+    /// artifact producer.
+    pub(crate) write_gate: crate::service::write_gate::NodeWriteGate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +358,7 @@ impl SnapshotScheduler {
         })
     }
 
+    #[cfg(test)]
     pub async fn is_active(&self, sandbox_id: &str) -> bool {
         let map = self.sandboxes.lock().await;
         map.contains_key(sandbox_id)
@@ -630,9 +634,14 @@ async fn do_scheduled_checkpoint(
     snapshot_name: &str,
 ) -> Result<CheckpointCompletion, String> {
     let (_wake_guard, _artifact_guard) = ctx
-        .auto_lifecycle
-        .artifact_publication_locks(sandbox_id, ArtifactKind::Full)
-        .await;
+        .write_gate
+        .lock_for_publication(
+            sandbox_id,
+            ArtifactKind::Full,
+            LockedWriter::Producer(Producer::ScheduledCheckpoint),
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())?;
     let completion = do_checkpoint(ctx, sandbox_id, snapshot_name).await?;
     // A skipped capture wrote nothing: publishing would create a Ready
     // artifact row (and event) pointing at files that do not exist.

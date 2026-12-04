@@ -6,8 +6,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_atomic_file::{self as atomic_file, Durability, WriteOptions};
 use pplx_space_host_layout::paths;
+use pplx_space_sandbox_model::SandboxId;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -167,29 +168,45 @@ pub fn record(
         incarnation: incarnation(handle)?,
     };
     let bytes = Zeroizing::new(serde_json::to_vec(&witness)?);
-    let root = root()?;
+    publish(&root()?, sandbox_id, &bytes)
+}
+
+fn publish(root: &Path, sandbox_id: SandboxId, bytes: &[u8]) -> Result<(), GatewayLaunchError> {
+    use atomic_file::AtomicWriteError as Failed;
+    let directory = File::open(root)?;
     // The launch lock excludes live predecessors. Reclaim only this sandbox's
     // unfinished write, bounding crash leftovers to one temporary per identity.
-    let temporary = root.join(format!("{sandbox_id}.pending"));
-    remove_if_present(&temporary)?;
-    let result = (|| -> Result<(), GatewayLaunchError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, root.join(sandbox_id.to_string()))?;
-        File::open(&root)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err()
-        && let Err(error) = fs::remove_file(temporary)
-    {
-        tracing::warn!(%error, "remove incomplete gateway launch evidence");
-    }
-    result
+    let temporary = format!("{sandbox_id}.pending");
+    atomic_file::write_at_with(
+        &directory,
+        sandbox_id.to_string().as_ref(),
+        WriteOptions::fixed(temporary.as_ref()),
+        Durability::Durable,
+        |mut file| file.write_all(bytes),
+    )
+    .map(drop)
+    .map_err(|failure| {
+        // Only these can leave a temporary file that this write filled, and
+        // the crate unlinks it silently: report one that stays, since it can
+        // hold the capability.
+        if matches!(
+            failure,
+            Failed::Write(_) | Failed::SyncFile(_) | Failed::Rename(_)
+        ) {
+            match fs::remove_file(root.join(&temporary)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(%error, "remove incomplete gateway launch evidence"),
+            }
+        }
+        GatewayLaunchError::Io(match failure {
+            Failed::CreateTemporary(error) | Failed::Rename(error) => error.into(),
+            Failed::Write(error) | Failed::SyncFile(error) | Failed::SyncDirectory(error) => error,
+            refused @ (Failed::InvalidTemporaryName | Failed::InvalidName) => {
+                io::Error::new(io::ErrorKind::InvalidInput, refused.to_string())
+            }
+        })
+    })
 }
 
 fn read_witness(path: &Path) -> Result<Witness, GatewayLaunchError> {

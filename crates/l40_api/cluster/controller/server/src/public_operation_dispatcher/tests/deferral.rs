@@ -4,7 +4,8 @@
 
 use super::*;
 use pplx_space_api::retry_deferral::defer_retry_wait;
-use pplx_space_common_core::types::{SandboxId, SnapshotId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A wake behind a lingering prior-generation pod: until `fence_cleared`,
@@ -81,36 +82,23 @@ fn deferral_config() -> ReconcilerConfig {
 /// Moves the operation's clock: it was requested and first claimed
 /// `age_secs` ago and is due now.
 async fn age_and_make_due(pool: &PgPool, operation_id: OperationId, age_secs: i64) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET created_at = NOW() - make_interval(secs => $2::BIGINT),
-             requested_at = NOW() - make_interval(secs => $2::BIGINT),
-             started_at = NOW() - make_interval(secs => $2::BIGINT),
-             next_attempt_at = NOW()
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(age_secs)
-    .execute(pool)
-    .await?;
+    aged::operation_aged_and_due(pool, operation_id, age_secs).await?;
     Ok(())
 }
 
+/// The operation's state, attempts, the delay its last write scheduled (its
+/// next attempt less that write's database time) and its terminal error.
 async fn operation_row(
     pool: &PgPool,
     operation_id: OperationId,
 ) -> Result<(String, i32, f64, Option<serde_json::Value>), sqlx::Error> {
-    sqlx::query_as(sql!(
-        "SELECT state,
-                attempts,
-                EXTRACT(EPOCH FROM next_attempt_at - NOW())::DOUBLE PRECISION,
-                terminal_error_json
-         FROM public_operations
-         WHERE operation_id = $1"
+    let operation = stored_operation(pool, operation_id).await?;
+    Ok((
+        operation.state,
+        operation.attempts,
+        (operation.next_attempt_at - operation.updated_at).as_seconds_f64(),
+        operation.terminal_error_json,
     ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await
 }
 
 #[tokio::test]
@@ -174,7 +162,7 @@ async fn a_deferred_operation_past_its_window_fails_with_its_existing_error() ->
         .execution
         .m1_max_age
         .expect("default config has an age deadline");
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
     // A start has no age deadline: past the deferral window it fails as an
     // exhausted retry budget, the error it would have reached before.
@@ -190,12 +178,7 @@ async fn a_deferred_operation_past_its_window_fails_with_its_existing_error() ->
     assert_eq!(tick(&config, &store, &executor).await?.retried, 1);
     // The window runs from the first claim, not from creation.
     age_and_make_due(&db.pool, start, window.as_secs() as i64 + 1).await?;
-    sqlx::query(sql!(
-        "UPDATE public_operations SET started_at = NOW() WHERE operation_id = $1"
-    ))
-    .bind(start.as_uuid())
-    .execute(&db.pool)
-    .await?;
+    aged::operation_first_claimed_now(&db.pool, start).await?;
     assert_eq!(tick(&config, &store, &executor).await?.retried, 1);
     age_and_make_due(&db.pool, start, window.as_secs() as i64 + 1).await?;
     assert_eq!(tick(&config, &store, &executor).await?.failed, 1);
@@ -252,7 +235,7 @@ async fn a_carried_error_joins_the_evidence_of_either_failure() -> TestResult {
         .execution
         .m1_max_age
         .expect("default config has an age deadline");
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
     // A start has no age deadline, so the deferral window ends it; a wake
     // keeps its deadline.
@@ -278,12 +261,9 @@ async fn a_carried_error_joins_the_evidence_of_either_failure() -> TestResult {
         .await?;
         age_and_make_due(&db.pool, operation_id, age.as_secs() as i64 + 1).await?;
         assert_eq!(tick(&config, &store, &executor).await?.failed, 1, "{kind}");
-        let code: Option<String> = sqlx::query_scalar(sql!(
-            "SELECT terminal_error_code FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&db.pool)
-        .await?;
+        let code = stored_operation(&db.pool, operation_id)
+            .await?
+            .terminal_error_code;
         assert_eq!(code.as_deref(), Some("conflict"), "{kind}");
         let (_, _, _, error) = operation_row(&db.pool, operation_id).await?;
         let error = error.expect("a failed operation carries its error envelope");
@@ -303,7 +283,7 @@ async fn an_executor_supplied_error_also_names_the_exhausted_window() -> TestRes
     let store = PublicOperationStore::new(db.pool.clone());
     let executor = FencedRestoreExecutor::default();
     executor.carry_error.store(true, Ordering::SeqCst);
-    let window = pplx_space_api::public_operation_driver::DEFERRED_RETRY_WINDOW;
+    let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
     let operation_id = create_queued_operation(
         &store,
         org_id,
@@ -411,15 +391,15 @@ async fn each_switch_turns_off_only_its_own_mechanism() -> TestResult {
         let (_, attempts, _, _) = operation_row(&db.pool, first).await?;
         let expected_attempts = i32::from(!retry_deferral_enabled);
         assert_eq!(attempts, expected_attempts, "{combination}");
-        // Mark both done so the next combination starts from an empty queue.
-        sqlx::query(sql!(
-            "UPDATE public_operations
-             SET state = 'succeeded', claim_token = '', completed_at = NOW()
-             WHERE operation_id = ANY($1)"
-        ))
-        .bind(vec![first.as_uuid(), second.as_uuid()])
-        .execute(&db.pool)
+        // Remove both so the next combination starts from an empty queue.
+        let removed = pplx_space_public_operation_store::operations::delete_by_ids(
+            &db.pool,
+            &[first.as_uuid(), second.as_uuid()],
+        )
         .await?;
+        if removed.len() != 2 {
+            return Err("both operations were not removed".into());
+        }
     }
     Ok(())
 }
@@ -504,7 +484,7 @@ async fn native_delete_behind_an_upload(
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
     let operation_id = match store
-        .create_operation(pplx_space_api::public_operations::CreatePublicOperation {
+        .create_operation(pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
             org_id,
             actor_user_id: Some(user_id),
             api_product: ApiProduct::Native,
@@ -524,7 +504,7 @@ async fn native_delete_behind_an_upload(
         })
         .await?
     {
-        pplx_space_api::public_operations::CreatePublicOperationResult::Created(id) => id,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(id) => id,
         other => return Err(format!("expected a created delete, got {other:?}").into()),
     };
     Ok((operation_id, sandbox_id, snapshot_id))
@@ -571,20 +551,23 @@ async fn a_native_delete_waits_out_an_upload_without_spending_attempts() -> Test
             );
         }
 
-        sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-            .bind(snapshot_id)
-            .execute(&db.pool)
-            .await?;
+        pplx_space_snapshot_store::upload::finalize_attempt(
+            &db.pool,
+            snapshot_id,
+            SnapshotState::Ready,
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the upload attempt is still open")?;
         age_and_make_due(&db.pool, operation_id, 330).await?;
         assert_eq!(tick(&config, &store, &executor).await?.succeeded, 1);
         let (state, attempts, _, _) = operation_row(&db.pool, operation_id).await?;
         // Only the claim that succeeded is counted.
         assert_eq!((state.as_str(), attempts), ("succeeded", 1));
-        let remaining: i64 =
-            sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let remaining = pplx_space_sandbox_store::debug_reads::record(&db.pool, sandbox_id)
+            .await?
+            .map_or(0, |_| 1);
         assert_eq!(remaining, 0);
     }
     Ok(())
@@ -608,25 +591,18 @@ async fn a_native_delete_at_its_deadline_names_the_upload() -> TestResult {
         .m1_max_age
         .expect("default config has an age deadline");
 
-    sqlx::query(sql!(
-        "UPDATE public_operations
-         SET created_at = NOW() - make_interval(secs => $2::BIGINT),
-             requested_at = NOW() - make_interval(secs => $2::BIGINT)
-         WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .bind(max_age.as_secs() as i64 + 1)
-    .execute(&db.pool)
+    aged::operation_created_and_requested_secs_ago(
+        &db.pool,
+        operation_id,
+        max_age.as_secs() as i64 + 1,
+    )
     .await?;
     assert_eq!(tick(&config, &store, &executor).await?.failed, 1);
     let (state, _, _, error) = operation_row(&db.pool, operation_id).await?;
     assert_eq!(state, "failed");
-    let code: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT terminal_error_code FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    let code = stored_operation(&db.pool, operation_id)
+        .await?
+        .terminal_error_code;
     assert_eq!(code.as_deref(), Some("conflict"));
     let error = error.expect("a failed operation carries its error envelope");
     assert_eq!(error["message"], UPLOAD_CONFLICT_MESSAGE);

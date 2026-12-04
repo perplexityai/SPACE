@@ -1,8 +1,8 @@
 use super::*;
-use pplx_space_common_core::types::TemplateName;
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_template_mgr_client::proto::RegisterTemplateResponse;
+use pplx_space_template_model::TemplateName;
 
 fn hash() -> String {
     format!("sha256:{}", "a".repeat(64))
@@ -24,7 +24,7 @@ fn response(content_hash: Option<String>, environment: Option<String>) -> Regist
 /// build-manager publishes under; an absent one is the legacy layout.
 #[test]
 fn a_registration_reports_the_environment_template_manager_echoes() {
-    let e0 = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let e0 = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let other = EnvironmentReference::new(Digest::sha256([2; 32]));
     for environment in [None, Some(e0), Some(other)] {
         let registered = registered_build(
@@ -65,7 +65,7 @@ fn an_unusable_registration_response_is_final_only_for_its_environment() {
 fn a_registered_build_publishes_from_its_partition_s_directory() {
     let template = TemplateName::parse("seed".to_string()).unwrap();
     let content_hash = hash().parse::<ContentHash>().unwrap();
-    let e0 = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let e0 = pplx_space_execution_catalog::catalog::initial_environment_reference();
     let other = EnvironmentReference::new(Digest::sha256([2; 32]));
     let legacy = std::path::PathBuf::from(format!(
         "{}/seed/{}",
