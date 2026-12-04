@@ -2331,7 +2331,7 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn template_desired_state_projects_snapshot_pool_shape() -> TestResult {
+async fn template_desired_state_omits_pool_policy() -> TestResult {
     use std::net::{Ipv4Addr, SocketAddr};
     use tonic::transport::server::TcpConnectInfo;
 
@@ -2352,20 +2352,11 @@ async fn template_desired_state_projects_snapshot_pool_shape() -> TestResult {
     )
     .await?;
     let seed = pplx_space_template_model::TemplateName::parse("seed")?;
-    pplx_space_template_store::base_snapshot_policies::upsert_if_present(
-        &fixture.db.pool,
-        &seed,
-        true,
-        1,
-        512,
-    )
-    .await?
-    .expect("seed is present");
     if !pplx_space_template_store::pool_policies::upsert_if_present(
         &fixture.db.pool,
         &seed,
         3,
-        "snapshot",
+        "cold",
     )
     .await?
     {
@@ -2392,11 +2383,7 @@ async fn template_desired_state_projects_snapshot_pool_shape() -> TestResult {
     let state = &response.templates[0];
     assert_eq!(state.template, "seed");
     assert_eq!(state.present, Some(true));
-    let pool = state.pool.as_ref().expect("snapshot pool policy");
-    assert_eq!(pool.target_count, 3);
-    assert_eq!(pool.boot_mode, "snapshot");
-    assert_eq!(pool.vcpu, Some(1));
-    assert_eq!(pool.memory_mib, Some(512));
+    assert_eq!(state.pool, None);
     Ok(())
 }
 
