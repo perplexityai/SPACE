@@ -23,7 +23,7 @@ pub(crate) fn error(source: io::Error) -> DmCryptError {
 
 pub(crate) fn unlink(path: &Path) -> io::Result<()> {
     let parent = trusted_paths::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
-        .map_err(path_error)?;
+        .map_err(trusted_paths::io_error)?;
     match nix::unistd::unlinkat(
         &parent,
         path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
@@ -39,7 +39,7 @@ pub(crate) fn remove_empty_directory(path: &Path) -> io::Result<()> {
         match trusted_paths::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?) {
             Ok(parent) => parent,
             Err(e) if e.code() == tonic::Code::NotFound => return Ok(()),
-            Err(e) => return Err(path_error(e)),
+            Err(e) => return Err(trusted_paths::io_error(e)),
         };
     match nix::unistd::unlinkat(
         &parent,
@@ -49,17 +49,6 @@ pub(crate) fn remove_empty_directory(path: &Path) -> io::Result<()> {
         Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()),
         Err(e) => Err(e.into()),
     }
-}
-
-fn path_error(error: tonic::Status) -> io::Error {
-    io::Error::new(
-        if error.code() == tonic::Code::NotFound {
-            io::ErrorKind::NotFound
-        } else {
-            io::ErrorKind::PermissionDenied
-        },
-        error,
-    )
 }
 
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -107,7 +96,7 @@ impl Backing {
         {
             let parent =
                 trusted_paths::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
-                    .map_err(path_error)?;
+                    .map_err(trusted_paths::io_error)?;
             let file = File::from(openat(
                 &parent,
                 ".",
@@ -150,7 +139,7 @@ impl Backing {
     pub(crate) fn replace(path: &Path) -> io::Result<Self> {
         let parent =
             trusted_paths::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
-                .map_err(path_error)?;
+                .map_err(trusted_paths::io_error)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         match nix::unistd::unlinkat(&parent, name, nix::unistd::UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
@@ -162,7 +151,7 @@ impl Backing {
     fn open_with(path: &Path, flags: OFlag) -> io::Result<Option<Self>> {
         let parent =
             trusted_paths::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
-                .map_err(path_error)?;
+                .map_err(trusted_paths::io_error)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         match Self::open_at(parent, name, flags) {
             Ok(file) => Ok(Some(file)),
@@ -390,7 +379,7 @@ pub(crate) fn mount(device: &Path, target: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let target = trusted_paths::create_directory(target).map_err(path_error)?;
+        let target = trusted_paths::create_directory(target).map_err(trusted_paths::io_error)?;
         let target_path = format!("/proc/self/fd/{}", target.as_raw_fd());
         nix::mount::mount(
             Some(device),
