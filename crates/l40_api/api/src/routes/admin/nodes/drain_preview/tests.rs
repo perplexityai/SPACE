@@ -2043,6 +2043,27 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
     Ok(())
 }
 
+/// Runs `insert` with its arguments in a transaction that skips the
+/// foreign-key checks (`session_replication_role = replica`, which the test
+/// database's superuser may set). The dense fixtures copy rows that are valid
+/// by construction, and checking each of thousands of them took about half of
+/// each insert; the reads under test still run with every check in place.
+/// Only foreign-key triggers fire on these inserts today; a new insert
+/// trigger on these tables would be skipped here too.
+#[cfg(feature = "kubernetes")]
+async fn insert_unchecked<'q>(
+    pool: &sqlx::PgPool,
+    insert: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *tx)
+        .await?;
+    insert.execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A sandbox row referencing `node` for each of `pins`: the first a
 /// [`releasable_pin`], the rest copies of its sandbox row with their own ID
 /// and capture, in one statement, but without their own snapshot. Returns
@@ -2076,12 +2097,14 @@ async fn node_references<'a>(
     );
     let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
     let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
-    sqlx::query(sqlx::AssertSqlSafe(sql!(insert.as_str())))
-        .bind(first)
-        .bind(&ids)
-        .bind(&artifacts)
-        .execute(pool)
-        .await?;
+    insert_unchecked(
+        pool,
+        sqlx::query(sqlx::AssertSqlSafe(sql!(insert.as_str())))
+            .bind(first)
+            .bind(&ids)
+            .bind(&artifacts),
+    )
+    .await?;
     Ok(Some(rest))
 }
 
@@ -2100,7 +2123,7 @@ async fn releasable_pins(
     };
     let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
     let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
-    sqlx::query(sql!(
+    let captures = sqlx::query(sql!(
         "WITH captures AS (
              INSERT INTO snapshots
                  (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
@@ -2115,9 +2138,8 @@ async fn releasable_pins(
            FROM captures"
     ))
     .bind(&ids)
-    .bind(&artifacts)
-    .execute(pool)
-    .await?;
+    .bind(&artifacts);
+    insert_unchecked(pool, captures).await?;
     Ok(())
 }
 
@@ -2200,14 +2222,15 @@ fn pins(count: usize) -> Vec<(pplx_space_sandbox_model::SandboxId, uuid::Uuid)> 
 /// A node that has run for a while holds mostly sandboxes it already
 /// evacuated, suspended with a durable capture, and a few still to move.
 /// Those don't count toward the evidence limit, on the node's side or in the
-/// control plane, so the preview gives a verdict: here 2,100 local rows, of
-/// which 2,000 are evacuated and each proven on its own capture, and 100
-/// still to move, which the control plane doesn't place on the node, so
-/// each holds it.
+/// control plane, so the preview gives a verdict: here 2,049 local rows,
+/// one over the evidence limit, of which 1,949 are evacuated and each proven
+/// on its own capture, and 100 still to move, which the control plane
+/// doesn't place on the node, so each holds it.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_holding_mostly_evacuated_sandboxes_gets_a_verdict() -> TestResult {
-    let Some((status, body)) = preview_evacuated(&pins(2000), 100).await? else {
+    let evacuated = pins(drain_readiness::EVIDENCE_LIMIT + 1 - 100);
+    let Some((status, body)) = preview_evacuated(&evacuated, 100).await? else {
         return Ok(());
     };
     assert_eq!(status, StatusCode::OK, "{body}");
