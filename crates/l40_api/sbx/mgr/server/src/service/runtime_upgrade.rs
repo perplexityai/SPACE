@@ -420,6 +420,8 @@ enum Fence {
     Fenced(Box<(RuntimeUpgradeRecord, LocalDisk)>),
     /// The sandbox is already on the target; nothing was fenced.
     AlreadyOnTarget,
+    /// The operation already upgraded the sandbox; nothing was fenced.
+    Upgraded,
 }
 
 /// How [`RuntimeUpgrader::settle`] left an upgrade.
@@ -601,6 +603,22 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
             .map_err(|error| Status::internal(format!("read runtime upgrade: {error}")))
     }
 
+    /// Whether `operation_id` upgraded `sandbox_id` on this node: its row is
+    /// `retired`, or, once the sandbox's row was deleted, an `upgraded`
+    /// outcome.
+    pub(super) fn upgraded(
+        &self,
+        operation_id: RuntimeUpgradeOperationId,
+        sandbox_id: &str,
+    ) -> Result<bool, Status> {
+        Ok(
+            crate::db::read::upgraded_runtime_upgrade_sandbox(&*self.db()?, operation_id)
+                .map_err(|error| Status::internal(format!("read runtime upgrade: {error}")))?
+                .as_deref()
+                == Some(sandbox_id),
+        )
+    }
+
     fn phase(
         &self,
         operation_id: RuntimeUpgradeOperationId,
@@ -751,6 +769,18 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
         // settles anything: a later attempt's live record isn't its own to
         // settle, and a replay of that attempt mustn't answer it.
         self.refuse_settled_for_attempt(&request)?;
+        // An operation that already upgraded the sandbox never moves it again,
+        // whether or not the sandbox's row is still the one it booted: a
+        // retry after the node evicted that row and staged the sandbox again
+        // finds the outcome, which outlives the row.
+        if self.upgraded(request.operation_id, &request.sandbox_id)? {
+            retention::touch_operation_best_effort(
+                &*self.db()?,
+                request.operation_id,
+                &request.sandbox_id,
+            );
+            return Ok(RuntimeUpgradeOutcome::Replayed);
+        }
         if let Some(record) = self.record(request.operation_id)? {
             // The per-sandbox lock doesn't serialize two sandboxes, so another
             // sandbox's call may have begun this operation since the check
@@ -773,6 +803,9 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
         let (record, disk) = match self.fence(&request).await {
             Ok(Fence::Fenced(fenced)) => *fenced,
             Ok(Fence::AlreadyOnTarget) => return Ok(RuntimeUpgradeOutcome::AlreadyOnTarget),
+            // Upgraded since the check above, by a call that settled under
+            // another lock's ordering; the store's answer is the authority.
+            Ok(Fence::Upgraded) => return Ok(RuntimeUpgradeOutcome::Replayed),
             Err(refusal) => return Err(refusal),
         };
         self.run(&record, &disk, request.start).await?;
@@ -1098,6 +1131,7 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
             BeginRuntimeUpgrade::OperationNamesAnother => {
                 return Err(Refusal::Final(request.names_another()));
             }
+            BeginRuntimeUpgrade::Upgraded => return Ok(Fence::Upgraded),
             BeginRuntimeUpgrade::OperationExists => {
                 return Err(Refusal::Retry(Status::aborted(format!(
                     "runtime upgrade {} began concurrently",
@@ -1500,6 +1534,9 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 )));
             }
         }
+        // The row stays `retired`, as a release before this one reads it,
+        // until the sandbox's row is deleted, which keeps it as an `upgraded`
+        // outcome.
         self.advance(
             record,
             RuntimeUpgradePhase::Verified,
@@ -1548,9 +1585,14 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
         record: &RuntimeUpgradeRecord,
         reach_target: bool,
     ) -> Result<Settled, Status> {
-        // The caller's copy may predate a boot verified since it was read.
+        // The caller's copy may predate a boot verified since it was read. A
+        // row that's gone finished its rollback, or retired.
         let Some(current) = self.record(record.operation_id)? else {
-            return Ok(Settled::RolledBack);
+            return Ok(if self.upgraded(record.operation_id, &record.sandbox_id)? {
+                Settled::Retired
+            } else {
+                Settled::RolledBack
+            });
         };
         // The caller holds `record`'s sandbox's upgrade lock. Once that row
         // is gone, another sandbox may begin the same operation id under its
@@ -1789,6 +1831,10 @@ impl WakeRuntimeUpgrade {
         self.operation_id
     }
 
+    pub(super) const fn target(&self) -> EnvironmentReference {
+        self.target
+    }
+
     pub(super) const fn checkpoint_local_artifact_id(&self) -> Option<LocalArtifactId> {
         self.checkpoint_local_artifact_id
     }
@@ -1930,6 +1976,62 @@ impl super::SandboxManagerService {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }
+    }
+
+    /// Whether `operation_id` is done with `sandbox_id` on this node, so a
+    /// retry of it stages nothing: it upgraded the sandbox, or found it on the
+    /// target and claimed its activation. A match is a
+    /// sighting, so retries that keep arriving keep its outcome from aging out.
+    pub(in crate::service) fn runtime_upgrade_settled_for(
+        &self,
+        operation_id: RuntimeUpgradeOperationId,
+        sandbox_id: &str,
+    ) -> Result<bool, Status> {
+        let db = self.db_conn()?;
+        let settled =
+            crate::db::read::runtime_upgrade_settled_for_sandbox(&db, operation_id, sandbox_id)
+                .map_err(|error| {
+                    Status::internal(format!("read runtime upgrade outcome: {error}"))
+                })?;
+        if settled {
+            retention::touch_operation_best_effort(&db, operation_id, sandbox_id);
+        }
+        Ok(settled)
+    }
+
+    /// Refuse to restore `sandbox` for a replay of `operation_id` once the
+    /// upgrade outlived the row it booted: its live row is gone, so the
+    /// sandbox's row was deleted since and a copy was staged again, at rest
+    /// and not on the upgrade's target: one from before the upgrade, such as
+    /// the checkpoint it retired. The upgrade never moves the sandbox again,
+    /// so that copy is a new decision's to restore or start, and a replay
+    /// mustn't report it upgraded. A copy staged from after the upgrade is on
+    /// the target and passes.
+    /// The refusal, if any; an error is a read that failed. A copy whose
+    /// saved consumer names no environment is refused too: nothing shows it's
+    /// on the target.
+    pub(in crate::service) fn restaged_runtime_upgrade_replay_refusal(
+        &self,
+        operation_id: RuntimeUpgradeOperationId,
+        target: EnvironmentReference,
+        sandbox: &SandboxRow,
+    ) -> Result<Option<Status>, Status> {
+        let live = crate::db::read::runtime_upgrade(&*self.db_conn()?, operation_id)
+            .map_err(|error| Status::internal(format!("read runtime upgrade: {error}")))?;
+        let at_rest = matches!(
+            sandbox.state.unowned(),
+            Some(SandboxState::Suspended | SandboxState::Stopped)
+        );
+        Ok(
+            (live.is_none() && at_rest && saved_environment(sandbox) != Some(target)).then(|| {
+                Status::failed_precondition(format!(
+                    "runtime upgrade {operation_id} already upgraded sandbox {}, whose copy on \
+                     this node was staged since its row was deleted and isn't on the upgrade's \
+                     target; a new decision names a new operation",
+                    sandbox.id
+                ))
+            }),
+        )
     }
 
     /// The refusal a call for `operation_id` naming `sandbox_id` gets because

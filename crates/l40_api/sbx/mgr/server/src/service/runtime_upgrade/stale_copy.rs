@@ -127,13 +127,18 @@ impl crate::service::SandboxManagerService {
             // refusal replaced the rollback as the operation's outcome, and
             // the fence check below still holds back an unfinished upgrade.
             // A refused attempt's own retries are answered with its refusal
-            // before they reach this.
-            if recorded.is_some_and(|report| {
-                !matches!(
-                    report.status,
-                    crate::db::RuntimeUpgradeStatus::Refused { .. }
-                )
-            }) {
+            // before they reach this. An outcome kept from before the
+            // sandbox's row was deleted speaks for no copy staged since.
+            let detached = crate::db::read::runtime_upgrade_outcome_detached(&db, operation_id)
+                .map_err(|error| Status::internal(format!("read runtime upgrade: {error}")))?;
+            if !detached
+                && recorded.is_some_and(|report| {
+                    !matches!(
+                        report.status,
+                        crate::db::RuntimeUpgradeStatus::Refused { .. }
+                    )
+                })
+            {
                 return Ok(());
             }
             // An interrupted upgrade's preserved disk, or a checkpoint whose

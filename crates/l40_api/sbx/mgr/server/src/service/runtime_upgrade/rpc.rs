@@ -386,37 +386,66 @@ impl crate::service::SandboxManagerService {
         stage_from: Option<&RuntimeUpgradeStageFrom>,
     ) -> Result<UpgradeRuntimeResponse, Refusal> {
         let upgrader = self.caller_upgrader(metadata.clone(), extensions.clone());
+        // An operation that's done with the sandbox stages nothing: a retry of
+        // one that upgraded it, or found it on the target and activated it,
+        // arriving after the node evicted the sandbox's row, would otherwise
+        // stage a second copy for an operation that never moves it again. The
+        // upgrade below answers it from the outcome. A match is a sighting,
+        // with `stage_from` or without, so retries that keep arriving keep the
+        // outcome from aging out.
+        let settled =
+            self.runtime_upgrade_settled_for(upgrade.operation_id, &upgrade.sandbox_id)?;
         if let Some(stage_from) = stage_from {
             // An operation id names one upgrade of one sandbox. A request that
             // reuses one another sandbox's upgrade recorded stages nothing.
             upgrader.refuse_another_request(&upgrade)?;
-            // A backed-up suspended copy of another checkpoint makes way for
-            // the decided one; an unproven one stays, and the upgrade's
-            // checkpoint check refuses it.
-            // Its refusal isn't recorded for the attempt: some are transient (a
-            // copy whose backup isn't ready yet).
-            let staging = staging_start(&upgrade.start, stage_from);
-            self.evict_stale_checkpoint_copy(
-                &upgrade.sandbox_id,
-                upgrade.operation_id,
-                upgrade.checkpoint_local_artifact_id,
-                upgrade.authorization.memory_loss,
-                &staging,
-            )
-            .await?;
-            // Leaves a present sandbox alone, in any state; the upgrade's
-            // checkpoint check decides whether its copy may be upgraded.
-            // Its refusal isn't final either: the restore path decides it
-            // from copies and transfers the upgrade doesn't own, some of
-            // which clear on their own (a canonical root another stage
-            // still publishes, say).
-            self.stage_missing_checkpoint(staging).await?;
+            if !settled {
+                // A backed-up suspended copy of another checkpoint makes way for
+                // the decided one; an unproven one stays, and the upgrade's
+                // checkpoint check refuses it.
+                // Its refusal isn't recorded for the attempt: some are transient (a
+                // copy whose backup isn't ready yet).
+                let staging = staging_start(&upgrade.start, stage_from);
+                self.evict_stale_checkpoint_copy(
+                    &upgrade.sandbox_id,
+                    upgrade.operation_id,
+                    upgrade.checkpoint_local_artifact_id,
+                    upgrade.authorization.memory_loss,
+                    &staging,
+                )
+                .await?;
+                // Leaves a present sandbox alone, in any state; the upgrade's
+                // checkpoint check decides whether its copy may be upgraded.
+                // Its refusal isn't final either: the restore path decides it
+                // from copies and transfers the upgrade doesn't own, some of
+                // which clear on their own (a canonical root another stage
+                // still publishes, say).
+                self.stage_missing_checkpoint(staging).await?;
+            }
+        }
+        // An operation done with the sandbox stages nothing, so once the node
+        // no longer holds the sandbox it won't come back for this attempt: the
+        // absence is final for it, and a caller waiting on it settles.
+        if settled {
+            self.finished_upgrade_sandbox(&upgrade.sandbox_id)?;
         }
         let target_state = upgrade.target_state;
+        let target = upgrade.target;
         let operation_id = upgrade.operation_id;
         let decided_checkpoint = upgrade.checkpoint_local_artifact_id;
         let start = upgrade.start.clone();
         let outcome = upgrader.upgrade_classified(upgrade).await?;
+        // A replay reports the sandbox upgraded; once the upgrade outlived
+        // the sandbox's row, a copy staged since from before it isn't. The
+        // refusal is final for the attempt, decided from the copy it read, as
+        // a started target's refusal of a sandbox it doesn't run is.
+        if matches!(outcome, RuntimeUpgradeOutcome::Replayed)
+            && let Ok(sandbox) = self.lookup_sandbox(&start.sandbox_id)
+            && let Some(refused) =
+                self.restaged_runtime_upgrade_replay_refusal(operation_id, target, &sandbox)?
+        {
+            return Err(Refusal::final_on(&sandbox, refused));
+        }
         let wire_outcome = match outcome {
             RuntimeUpgradeOutcome::Upgraded | RuntimeUpgradeOutcome::Replayed => {
                 crate::proto::RuntimeUpgradeOutcome::Upgraded
@@ -433,7 +462,7 @@ impl crate::service::SandboxManagerService {
             // refused rather than reported as stopped, since the pod would
             // then stand in for a stopped sandbox while a microVM runs.
             (_, RuntimeUpgradeTargetState::Stopped) => {
-                let sandbox = self.lookup_sandbox(&start.sandbox_id)?;
+                let sandbox = self.finished_upgrade_sandbox(&start.sandbox_id)?;
                 refuse_moving(&sandbox).map_err(Refusal::Retry)?;
                 if !matches!(
                     sandbox.state.unowned(),
@@ -455,7 +484,7 @@ impl crate::service::SandboxManagerService {
                 RuntimeUpgradeOutcome::Upgraded | RuntimeUpgradeOutcome::Replayed,
                 RuntimeUpgradeTargetState::Started,
             ) => {
-                let sandbox = self.lookup_sandbox(&start.sandbox_id)?;
+                let sandbox = self.finished_upgrade_sandbox(&start.sandbox_id)?;
                 Some(self.running_execution_for(&sandbox, &start, || {
                     format!(
                         "runtime upgrade {operation_id} finished and sandbox {} is {}, not \
@@ -590,6 +619,21 @@ impl crate::service::SandboxManagerService {
         )
         .await
         .map_err(Refusal::Final)?;
+        // The claimed start ran: no retry starts the sandbox again, even once a
+        // later stop or a staged copy brings back the execution it recorded.
+        // Best effort: a claim left `start` no longer matches the execution
+        // the start replaced, and the sandbox row's deletion flips it too.
+        if let Err(error) = self.db_conn().and_then(|db| {
+            crate::db::commit_runtime_upgrade_activation(&db, operation_id, &start.sandbox_id)
+                .map_err(|error| Status::internal(error.to_string()))
+        }) {
+            tracing::warn!(
+                sandbox_id = %start.sandbox_id,
+                %operation_id,
+                %error,
+                "could not record the runtime upgrade's claimed start as run"
+            );
+        }
         self.answer_after_activation(operation_id, &start)
     }
 
@@ -635,6 +679,19 @@ impl crate::service::SandboxManagerService {
             claim,
         )
         .map_err(|error| Status::internal(format!("claim runtime upgrade activation: {error}")))
+    }
+
+    /// The sandbox an upgrade that reached its target answers from. One the
+    /// node no longer has won't come back for this attempt: the operation
+    /// stages nothing more once it's done with the sandbox, so its absence is
+    /// final for the attempt, and a caller waiting on it settles. A read that
+    /// failed may succeed on a retry.
+    fn finished_upgrade_sandbox(&self, sandbox_id: &str) -> Result<SandboxRow, Refusal> {
+        self.lookup_sandbox(sandbox_id)
+            .map_err(|status| match status.code() {
+                tonic::Code::NotFound => Refusal::Final(status),
+                _ => Refusal::Retry(status),
+            })
     }
 
     /// The pod's answer once its activation returned, read from the sandbox

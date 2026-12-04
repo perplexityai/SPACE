@@ -546,6 +546,31 @@ before the rollback. Its down migration drops `last_seen_at` from both tables
 without deleting rows, and re-applying `up` stamps a fresh `last_seen_at` across
 surviving rows.
 
+`20261201211850_sandbox_runtime_upgrade_outcomes_outlive_sandbox` rebuilds
+`sandbox_runtime_upgrade_outcomes` without its `ON DELETE CASCADE` foreign key
+into `sandboxes`, with the same columns plus nullable `last_seen_at TEXT` and
+`detached_at TEXT`, so an operation's outcome outlives the sandbox's row as its
+attempt outcomes and abandonment do, under the same retention pruner;
+`detached_at` marks one kept from before the row's deletion, which speaks for
+no copy staged since. It also indexes `sandbox_runtime_upgrade_abandoned` by
+sandbox, which the deletion now updates. The release before it deletes a
+sandbox's outcomes itself and names neither new column, so it runs unchanged
+on the rebuilt table. Deleting the row of a sandbox whose upgrade
+booted records it there as `upgraded`, which that release can't parse (see
+"Upgrading a sandbox's runtime" in `docs/execution-environments.md`). The down refuses,
+before it changes the schema, while an `upgraded` outcome is recorded: that
+outcome is what keeps a delayed retry from booting the sandbox again, and the
+down would drop it. It's pruned once idle past the retention window while its sandbox holds no
+row or local state on the node. It
+then restores the foreign key and keeps only the outcomes recorded for the
+sandbox row that still stands, since the older release would have deleted the
+rest with the rows they were recorded for. This
+read-only query counts the rows that hold it back:
+
+```sql
+SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes WHERE outcome = 'upgraded';
+```
+
 ## Console password provisioning
 
 The password hash marker `!` locks console password login and rejects existing

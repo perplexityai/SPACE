@@ -1,5 +1,6 @@
 //! Service-layer tests for runtime-upgrade retention configuration, startup
-//! grace, retry `last_seen_at` refreshes, and busy-lock pruning guards.
+//! grace, retry `last_seen_at` refreshes, busy-lock pruning guards, and the
+//! replay of a finished upgrade after its sandbox's row is evicted.
 
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use crate::service::activation_support::internal_request;
 use crate::service::runtime_upgrade::node_effects::tests::{certified_target, fixture};
 use crate::service::runtime_upgrade::rpc::tests::{
     POD_UID, abandon, authorization, operation, pod_identity, pod_upgrade, report,
-    report_for_attempt, upgrade,
+    report_for_attempt, retire, upgrade,
 };
 use crate::state::SandboxState;
 
@@ -308,11 +309,13 @@ async fn late_upgrade_and_wake_calls_extend_abandoned_operation_retention_until_
     );
 
     backdate(&service, operation_id, ten_days_ago);
+    // The operation's own request: its already-on-target outcome outlives
+    // the row and refuses any other as naming another operation.
     let late_upgrade = upgrade(
         &service,
         pod_upgrade(
             &f.sandbox_id,
-            &target,
+            &f.source,
             operation_id,
             WakeTargetState::Stopped,
         ),
@@ -448,5 +451,412 @@ async fn late_upgrade_and_wake_calls_extend_abandoned_operation_retention_until_
         None
     );
     assert!(report(&service, &f.sandbox_id, draining_op).abandoned);
+    f.assert_no_node_calls();
+}
+
+/// A delayed retry of an upgrade that already booted the sandbox, as
+/// kubelet's `Create` for the upgrade's pod arrives after the node evicted the
+/// sandbox's row and staged the sandbox there again, never stages, fences or
+/// boots it a second time: the row's deletion keeps the retired upgrade as an
+/// `upgraded` outcome, which outlives the row. The outcome is pruned only
+/// once the sandbox's row has been gone for the retention window, counted from
+/// the eviction.
+#[tokio::test]
+async fn a_finished_upgrade_replayed_after_its_row_is_evicted_and_restaged_never_boots_again() {
+    use crate::db::RuntimeUpgradeTargetState::{Started, Stopped};
+    for target_state in [Started, Stopped] {
+        let case = format!("{target_state:?}");
+        let f = fixture(SandboxState::Suspended, false, FakeNodeManager::default());
+        let service = with_retention(&f.service, Some(DEFAULT_RETENTION));
+        let target = certified_target(&f.source);
+        let operation_id = operation();
+        let checkpoint = f.adopt_checkpoint();
+        retire(&f, &target, operation_id, target_state);
+        let wire_state = match target_state {
+            Started => WakeTargetState::Started,
+            Stopped => WakeTargetState::Stopped,
+        };
+        let delayed_create = || {
+            let mut request = pod_upgrade(&f.sandbox_id, &target, operation_id, wire_state);
+            request.checkpoint_local_artifact_id = Some(checkpoint.to_string());
+            request.stage_from = Some(RuntimeUpgradeStageFrom {
+                suspend_restore_storage_uri: format!(
+                    "s3://space-test/suspend/{}/{checkpoint}?region=us-east-1",
+                    f.sandbox_id
+                ),
+                suspend_restore_source_node: None,
+            });
+            request
+        };
+        let evict = || {
+            crate::db::delete_sandbox(&service.db.lock().unwrap(), &f.sandbox_id).unwrap();
+        };
+
+        evict();
+        assert_eq!(
+            report(&service, &f.sandbox_id, operation_id).status,
+            RuntimeUpgradeStatus::Upgraded as i32,
+            "{case}: the outcome outlives the row"
+        );
+        // While the sandbox is absent, the retry stages nothing.
+        let absent = upgrade(&service, delayed_create()).await.unwrap_err();
+        assert_eq!(absent.code(), tonic::Code::NotFound, "{case}: {absent}");
+        assert!(
+            service.lookup_sandbox(&f.sandbox_id).is_err(),
+            "{case}: nothing was staged"
+        );
+        f.assert_no_node_calls();
+
+        // Another activation stages the sandbox on the node again, suspended
+        // on the checkpoint the upgrade was decided from.
+        {
+            let db = service.db.lock().unwrap();
+            crate::db::fixture::insert_test_sandbox(&db, &f.sandbox_id, SandboxState::Suspended);
+            crate::db::upsert_sandbox_execution_metadata(&db, &f.sandbox_id, &f.source).unwrap();
+        }
+        f.adopt_checkpoint_as(checkpoint);
+        let before = f.row();
+
+        if target_state == Started {
+            // The pod's attempt settled on the sandbox's absence, final for
+            // it, so a caller waiting on it settles, and its retry gets that
+            // refusal back.
+            let own = report_for_attempt(&service, &f.sandbox_id, operation_id, POD_UID);
+            assert_eq!(
+                own.refused_attempt_id.as_deref(),
+                Some(POD_UID),
+                "{case}: {own:?}"
+            );
+            let same = upgrade(&service, delayed_create()).await.unwrap_err();
+            assert!(
+                same.message().contains("only a new attempt retries it"),
+                "{case}: {same}"
+            );
+        }
+        // Any attempt of the operation over the copy from before the upgrade
+        // neither boots it nor reports it upgraded.
+        let mut another = delayed_create();
+        another.attempt_id = Some("another-attempt".to_string());
+        let error = upgrade(&service, another).await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {error}"
+        );
+        assert!(
+            error.message().contains("staged since its row was deleted"),
+            "{case}: {error}"
+        );
+        let after = f.row();
+        assert_eq!(after.state, before.state, "{case}: nothing booted the copy");
+        assert_eq!(after.node_execution_id, before.node_execution_id, "{case}");
+        assert_eq!(
+            after.execution_metadata, before.execution_metadata,
+            "{case}"
+        );
+        {
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::runtime_upgrade(&db, operation_id).unwrap(),
+                None,
+                "{case}: nothing was fenced"
+            );
+        }
+        f.assert_no_node_calls();
+
+        // A copy staged from after the upgrade is on the target, and a
+        // stay-stopped replay reports it upgraded, as it did before the row
+        // was deleted.
+        if target_state == Stopped {
+            f.put_on(&target);
+            let response = upgrade(&service, delayed_create()).await.unwrap();
+            assert_eq!(
+                response.outcome,
+                crate::proto::RuntimeUpgradeOutcome::Upgraded as i32,
+                "{case}"
+            );
+            assert_eq!(response.start, None, "{case}");
+            f.assert_no_node_calls();
+        }
+
+        // Evicted again, the outcome stays until it has been idle for the
+        // retention window since the eviction.
+        evict();
+        let mut pruner = RuntimeUpgradeRetentionPruner::default();
+        assert_eq!(
+            service
+                .prune_retained_runtime_upgrades(&mut pruner)
+                .await
+                .unwrap()
+                .deleted_outcomes,
+            0,
+            "{case}: the eviction refreshed the outcome"
+        );
+        let now = u64::try_from(crate::db::now_epoch_i64().unwrap()).unwrap();
+        backdate(
+            &service,
+            operation_id,
+            now - DEFAULT_RETENTION.as_secs() - 60,
+        );
+        assert_eq!(
+            service
+                .prune_retained_runtime_upgrades(&mut pruner)
+                .await
+                .unwrap()
+                .deleted_outcomes,
+            1,
+            "{case}"
+        );
+        assert_eq!(
+            report(&service, &f.sandbox_id, operation_id).status,
+            RuntimeUpgradeStatus::Absent as i32,
+            "{case}"
+        );
+    }
+}
+
+/// An already-on-target operation that claimed its activation is done with
+/// the sandbox too: its retry after the eviction stages nothing, and the
+/// match, with `stage_from` or without, keeps its outcome, and the claim with
+/// it, from aging out while such retries keep arriving.
+#[tokio::test]
+async fn a_claimed_activations_retry_after_eviction_stages_nothing_and_keeps_its_outcome() {
+    let f = fixture(SandboxState::Suspended, false, FakeNodeManager::default());
+    let service = with_retention(&f.service, Some(DEFAULT_RETENTION));
+    let target = certified_target(&f.source);
+    let operation_id = operation();
+    let checkpoint = f.adopt_checkpoint();
+    {
+        let db = service.db.lock().unwrap();
+        let identity = crate::db::RuntimeUpgradeRequestIdentity {
+            operation_id,
+            sandbox_id: f.sandbox_id.clone(),
+            target_environment: target.environment().unwrap(),
+            target_state: crate::db::RuntimeUpgradeTargetState::Started,
+            authorization_id: authorization().authorization_id,
+        };
+        assert!(
+            crate::db::record_runtime_upgrade_already_on_target(&db, &identity, Some(POD_UID))
+                .unwrap()
+        );
+        assert!(
+            crate::db::claim_runtime_upgrade_activation(
+                &db,
+                operation_id,
+                &f.sandbox_id,
+                crate::db::RuntimeUpgradeActivationClaim::Attach,
+            )
+            .unwrap()
+        );
+        crate::db::delete_sandbox(&db, &f.sandbox_id).unwrap();
+    }
+    let now = u64::try_from(crate::db::now_epoch_i64().unwrap()).unwrap();
+    backdate(
+        &service,
+        operation_id,
+        now - DEFAULT_RETENTION.as_secs() - 60,
+    );
+
+    let mut retry = pod_upgrade(
+        &f.sandbox_id,
+        &target,
+        operation_id,
+        WakeTargetState::Started,
+    );
+    retry.checkpoint_local_artifact_id = Some(checkpoint.to_string());
+    retry.stage_from = Some(RuntimeUpgradeStageFrom {
+        suspend_restore_storage_uri: format!(
+            "s3://space-test/suspend/{}/{checkpoint}?region=us-east-1",
+            f.sandbox_id
+        ),
+        suspend_restore_source_node: None,
+    });
+    let refused = upgrade(&service, retry).await.unwrap_err();
+
+    assert_eq!(refused.code(), tonic::Code::NotFound, "{refused}");
+    assert!(
+        service.lookup_sandbox(&f.sandbox_id).is_err(),
+        "nothing was staged"
+    );
+    f.assert_no_node_calls();
+    // Final for the pod's attempt, so a caller waiting on it settles.
+    let own = report_for_attempt(&service, &f.sandbox_id, operation_id, POD_UID);
+    assert_eq!(own.refused_attempt_id.as_deref(), Some(POD_UID), "{own:?}");
+    let mut pruner = RuntimeUpgradeRetentionPruner::default();
+    assert_eq!(
+        service
+            .prune_retained_runtime_upgrades(&mut pruner)
+            .await
+            .unwrap()
+            .deleted_outcomes,
+        0,
+        "the retry refreshed the outcome"
+    );
+    // A retry without `stage_from` refreshes it too.
+    backdate(
+        &service,
+        operation_id,
+        now - DEFAULT_RETENTION.as_secs() - 60,
+    );
+    let mut unstaged = pod_upgrade(
+        &f.sandbox_id,
+        &target,
+        operation_id,
+        WakeTargetState::Started,
+    );
+    unstaged.attempt_id = Some("another-attempt".to_string());
+    let refused = upgrade(&service, unstaged).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound, "{refused}");
+    assert_eq!(
+        service
+            .prune_retained_runtime_upgrades(&mut pruner)
+            .await
+            .unwrap()
+            .deleted_outcomes,
+        0,
+        "the unstaged retry refreshed the outcome"
+    );
+    assert_eq!(
+        report(&service, &f.sandbox_id, operation_id).status,
+        RuntimeUpgradeStatus::AlreadyOnTarget as i32
+    );
+}
+
+/// A Direct `Wake` that replays an upgrade which already booted the sandbox,
+/// after the node evicted the sandbox's row, stages nothing: staging the
+/// decided checkpoint again would hand the Wake the copy from before the
+/// upgrade to restore. With the row gone, it's answered as any Wake of an
+/// absent sandbox it doesn't stage.
+#[tokio::test]
+async fn a_wake_replay_of_a_finished_upgrade_after_eviction_stages_nothing() {
+    let f = fixture(SandboxState::Suspended, false, FakeNodeManager::default());
+    let service = with_retention(&f.service, Some(DEFAULT_RETENTION));
+    let target = certified_target(&f.source);
+    let operation_id = operation();
+    let checkpoint = f.adopt_checkpoint();
+    retire(
+        &f,
+        &target,
+        operation_id,
+        crate::db::RuntimeUpgradeTargetState::Started,
+    );
+    crate::db::delete_sandbox(&service.db.lock().unwrap(), &f.sandbox_id).unwrap();
+
+    let mut direct = pod_identity(&f.sandbox_id, POD_UID, 4);
+    direct.pod_uid = None;
+    direct.substrate_kind = SandboxSubstrateKind::Direct as i32;
+    let replayed = service
+        .wake(internal_request(WakeRequest {
+            sandbox_id: f.sandbox_id.clone(),
+            blocking: true,
+            start_context: Some(WakeStartContext {
+                route_identity: Some(direct),
+                suspend_restore_storage_uri: Some(format!(
+                    "s3://space-test/suspend/{}/{checkpoint}?region=us-east-1",
+                    f.sandbox_id
+                )),
+                expected_local_artifact_id: Some(checkpoint.to_string()),
+                ..Default::default()
+            }),
+            runtime_upgrade: Some(WakeRuntimeUpgrade {
+                operation_id: operation_id.to_string(),
+                target_environment: target.environment().unwrap().to_string(),
+                authorization: Some(authorization()),
+                checkpoint_local_artifact_id: Some(checkpoint.to_string()),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("nothing is staged for the replay");
+
+    assert_eq!(replayed.code(), tonic::Code::NotFound, "{replayed}");
+    assert!(
+        service.lookup_sandbox(&f.sandbox_id).is_err(),
+        "nothing was staged"
+    );
+    f.assert_no_node_calls();
+    assert_eq!(
+        report(&service, &f.sandbox_id, operation_id).status,
+        RuntimeUpgradeStatus::Upgraded as i32
+    );
+}
+
+/// A Direct `Wake` that replays an upgrade which already booted the sandbox,
+/// after the node evicted the sandbox's row and another request staged the
+/// checkpoint from before the upgrade again, restores or starts nothing: that
+/// copy is the checkpoint the upgrade retired, suspended or stopped since.
+#[tokio::test]
+async fn a_wake_replay_of_a_finished_upgrade_restores_no_copy_staged_since() {
+    for staged_as in [SandboxState::Suspended, SandboxState::Stopped] {
+        wake_replay_restores_no_copy_staged_as(staged_as).await;
+    }
+}
+
+async fn wake_replay_restores_no_copy_staged_as(staged_as: SandboxState) {
+    let f = fixture(SandboxState::Suspended, false, FakeNodeManager::default());
+    let target = certified_target(&f.source);
+    let operation_id = operation();
+    let checkpoint = f.adopt_checkpoint();
+    retire(
+        &f,
+        &target,
+        operation_id,
+        crate::db::RuntimeUpgradeTargetState::Started,
+    );
+    {
+        let db = f.service.db.lock().unwrap();
+        crate::db::delete_sandbox(&db, &f.sandbox_id).unwrap();
+        crate::db::fixture::insert_test_sandbox(&db, &f.sandbox_id, SandboxState::Suspended);
+        crate::db::upsert_sandbox_execution_metadata(&db, &f.sandbox_id, &f.source).unwrap();
+    }
+    f.adopt_checkpoint_as(checkpoint);
+    if staged_as == SandboxState::Stopped {
+        let db = f.service.db.lock().unwrap();
+        let stopped = crate::db::stop_suspended_for_auto_lifecycle(&db, &f.sandbox_id).unwrap();
+        assert!(
+            matches!(stopped, crate::db::StateWriteOutcome::Applied { .. }),
+            "{stopped:?}"
+        );
+    }
+    let before = f.row();
+
+    let mut direct = pod_identity(&f.sandbox_id, POD_UID, 4);
+    direct.pod_uid = None;
+    direct.substrate_kind = SandboxSubstrateKind::Direct as i32;
+    let replayed = f
+        .service
+        .wake(internal_request(WakeRequest {
+            sandbox_id: f.sandbox_id.clone(),
+            blocking: true,
+            start_context: Some(WakeStartContext {
+                route_identity: Some(direct),
+                expected_local_artifact_id: Some(checkpoint.to_string()),
+                ..Default::default()
+            }),
+            runtime_upgrade: Some(WakeRuntimeUpgrade {
+                operation_id: operation_id.to_string(),
+                target_environment: target.environment().unwrap().to_string(),
+                authorization: Some(authorization()),
+                checkpoint_local_artifact_id: Some(checkpoint.to_string()),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("the copy staged since isn't restored");
+
+    assert_eq!(
+        replayed.code(),
+        tonic::Code::FailedPrecondition,
+        "{replayed}"
+    );
+    assert!(
+        replayed
+            .message()
+            .contains("staged since its row was deleted"),
+        "{replayed}"
+    );
+    let after = f.row();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.node_execution_id, before.node_execution_id);
     f.assert_no_node_calls();
 }

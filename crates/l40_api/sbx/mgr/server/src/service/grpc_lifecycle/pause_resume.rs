@@ -694,18 +694,27 @@ impl SandboxManagerService {
             };
             // An upgrade boots the staged disk, so the checkpoint is staged
             // and left suspended rather than launched. An abandoned one
-            // stages nothing. This runs outside the upgrade lock, so it only
-            // spares the transfer: the check under that lock, before the
-            // upgrade itself, is the one an abandon is ordered against.
-            // Each failure carries the reason its event names.
+            // stages nothing, and neither does one that's done with the
+            // sandbox: staging its decided checkpoint again would hand the
+            // Wake a copy from before the upgrade to restore. This runs
+            // outside the upgrade lock, so it only spares the transfer: the
+            // check under that lock, before the upgrade itself, is the one an
+            // abandon is ordered against. Each failure carries the reason its
+            // event names.
             const STAGING: &str = "stage_from_checkpoint";
             let staged = if let Some(upgrade) = &start.runtime_upgrade {
                 match self.abandoned_runtime_upgrade_refusal(upgrade.operation_id(), &sandbox_id) {
-                    // Boxed, like the upgrade it precedes: inlined, the
-                    // staging future would grow every Wake's state machine.
-                    Ok(None) => Box::pin(self.stage_missing_checkpoint(staging_start))
-                        .await
-                        .map_err(|error| (error, STAGING)),
+                    Ok(None) => match self
+                        .runtime_upgrade_settled_for(upgrade.operation_id(), &sandbox_id)
+                    {
+                        Ok(true) => Ok(()),
+                        // Boxed, like the upgrade it precedes: inlined, the
+                        // staging future would grow every Wake's state machine.
+                        Ok(false) => Box::pin(self.stage_missing_checkpoint(staging_start))
+                            .await
+                            .map_err(|error| (error, STAGING)),
+                        Err(error) => Err((error, STAGING)),
+                    },
                     Ok(Some(refused)) => Err((refused, "runtime_upgrade_abandoned")),
                     // A read that failed isn't an abandonment.
                     Err(error) => Err((error, STAGING)),

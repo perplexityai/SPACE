@@ -939,6 +939,176 @@ async fn runtime_upgrade_downs_refuse_while_a_row_an_older_release_misreads_is_r
     );
 }
 
+/// Rebuilds `sandbox_runtime_upgrade_outcomes` without its foreign key into
+/// `sandboxes`, with `last_seen_at`.
+const OUTCOMES_OUTLIVE_SANDBOX_MIGRATION: i64 = 20261201211850;
+
+/// The outcome-retention rebuild keeps every row, with its columns, and drops
+/// the cascade, so an outcome outlives its sandbox's row; the release before
+/// it, which deletes a sandbox's outcomes itself and never names
+/// `last_seen_at`, still inserts. Its down refuses while an `upgraded` outcome,
+/// which that release can't parse, is recorded, then restores the cascade and
+/// drops the outcomes whose sandbox's row is gone or was deleted since they
+/// were recorded, as that release would have.
+#[tokio::test]
+async fn outcome_retention_rebuild_keeps_rows_and_its_down_restores_the_cascade() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.sqlite");
+    let database = SqliteDatabase::from(pplx_space_sbx_mgr_store::db::migration::target());
+    let migrator = pplx_space_sbx_mgr_store::db::migration::target().service;
+    let newer = migrator
+        .iter()
+        .filter(|migration| {
+            migration.migration_type.is_up_migration()
+                && migration.version > OUTCOMES_OUTLIVE_SANDBOX_MIGRATION
+        })
+        .count();
+    let applied = || async {
+        let pool = sqlite_pool(&path).await.unwrap();
+        applied_versions_sqlite(&pool, migrator).await.unwrap()
+    };
+    // As the release before the rebuild writes an outcome: no `last_seen_at`.
+    let outcome = |operation: &str, sandbox: &str, outcome: &str| {
+        format!(
+            "INSERT INTO sandbox_runtime_upgrade_outcomes
+                 (operation_id, sandbox_id, outcome, target_environment, target_state,
+                  authorization_id, failure, recorded_at, activation_claim_kind, attempt_id)
+             VALUES ('{operation}', '{sandbox}', '{outcome}', 'env', 'started', 'auth',
+                     NULL, '7', 'start', 'attempt-a')"
+        )
+    };
+    let count = |predicate: &str| -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes WHERE {predicate}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    migrate_sqlite_up(database, &path).await.unwrap();
+    for _ in 0..=newer {
+        rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !applied()
+            .await
+            .contains(&OUTCOMES_OUTLIVE_SANDBOX_MIGRATION)
+    );
+    {
+        let conn = Connection::open(&path).unwrap();
+        for sandbox in ["kept", "evicted"] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sandboxes (id, uuid8, state, template, created_at, updated_at)
+                     VALUES ('{sandbox}', '{sandbox}', 'stopped', 'template', '1', '1')"
+                ),
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute(&outcome("kept-op", "kept", "already_on_target"), [])
+            .unwrap();
+        conn.execute(&outcome("evicted-op", "evicted", "rolled_back"), [])
+            .unwrap();
+    }
+
+    migrate_sqlite_up(database, &path).await.unwrap();
+    assert_eq!(count("1"), 2, "every outcome is carried over");
+    assert_eq!(
+        count(
+            "operation_id = 'kept-op' AND recorded_at = '7' AND activation_claim_kind = 'start'
+             AND attempt_id = 'attempt-a' AND last_seen_at IS NULL AND detached_at IS NULL"
+        ),
+        1,
+        "with its columns, unseen and attached to its sandbox's row"
+    );
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM sandboxes WHERE id = 'evicted'", [])
+            .unwrap();
+        // The release before the rebuild inserts without naming the new column.
+        conn.execute(&outcome("older-op", "kept", "refused"), [])
+            .unwrap();
+        // One kept from before an earlier row of the same sandbox was deleted.
+        conn.execute(&outcome("detached-op", "kept", "rolled_back"), [])
+            .unwrap();
+        conn.execute(
+            "UPDATE sandbox_runtime_upgrade_outcomes SET detached_at = '9'
+              WHERE operation_id = 'detached-op'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        count("operation_id = 'evicted-op'"),
+        1,
+        "the outcome outlives its sandbox's row"
+    );
+    assert_eq!(
+        count("operation_id = 'older-op' AND last_seen_at IS NULL"),
+        1
+    );
+    for _ in 0..newer {
+        rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+            .await
+            .unwrap();
+    }
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(&outcome("upgraded-op", "evicted", "upgraded"), [])
+        .unwrap();
+    let refused = rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("CHECK constraint failed"),
+        "{refused:?}"
+    );
+    assert!(
+        applied()
+            .await
+            .contains(&OUTCOMES_OUTLIVE_SANDBOX_MIGRATION)
+    );
+    assert_eq!(count("1"), 5, "the refused down keeps every outcome");
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "DELETE FROM sandbox_runtime_upgrade_outcomes WHERE outcome = 'upgraded'",
+            [],
+        )
+        .unwrap();
+
+    rollback_last_sqlite_database(database, &path, &COMMON_SCHEMA_MIGRATOR)
+        .await
+        .unwrap();
+    assert!(
+        !applied()
+            .await
+            .contains(&OUTCOMES_OUTLIVE_SANDBOX_MIGRATION)
+    );
+    assert_eq!(
+        count("operation_id IN ('kept-op', 'older-op')"),
+        2,
+        "the outcomes of a sandbox still on the node are kept"
+    );
+    assert_eq!(
+        count("operation_id IN ('evicted-op', 'detached-op')"),
+        0,
+        "one whose sandbox's row is gone, or was deleted since, isn't carried back"
+    );
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM sandboxes WHERE id = 'kept'", [])
+        .unwrap();
+    drop(conn);
+    assert_eq!(count("1"), 0, "the cascade is back");
+}
+
 /// Records the request with each final attempt outcome.
 const ATTEMPT_IDENTITY_MIGRATION: i64 = 20261120180000;
 

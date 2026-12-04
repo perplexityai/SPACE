@@ -1,6 +1,6 @@
 //! Service-layer idle retention and background pruning for
-//! `sandbox_runtime_upgrade_attempt_outcomes` and
-//! `sandbox_runtime_upgrade_abandoned`.
+//! `sandbox_runtime_upgrade_outcomes`, `sandbox_runtime_upgrade_attempt_outcomes`
+//! and `sandbox_runtime_upgrade_abandoned`.
 //!
 //! - [`RETENTION_ENV`] (`SPACE_SBXMGR_RUNTIME_UPGRADE_RETENTION_SECS`) defaults
 //!   to 7 days (`604800` seconds). Standard falsy values (`0`, `false`, `no`,
@@ -23,8 +23,8 @@ use crate::db::runtime_upgrade_retention::{
 use crate::db::{Connection, RuntimeUpgradeOperationId};
 use crate::service::SandboxManagerService;
 
-/// Environment variable controlling idle retention of settled runtime-upgrade
-/// attempt outcomes and abandonments, in seconds.
+/// Environment variable controlling idle retention of recorded runtime-upgrade
+/// outcomes, settled attempt outcomes and abandonments, in seconds.
 pub(crate) const RETENTION_ENV: &str = "SPACE_SBXMGR_RUNTIME_UPGRADE_RETENTION_SECS";
 
 /// Default idle retention window (7 days).
@@ -181,6 +181,7 @@ impl SandboxManagerService {
                     && batch.total_deleted() > 0
                 {
                     tracing::info!(
+                        deleted_outcomes = batch.deleted_outcomes,
                         deleted_attempt_outcomes = batch.deleted_attempt_outcomes,
                         deleted_abandoned = batch.deleted_abandoned,
                         retention_secs = retention.as_secs(),

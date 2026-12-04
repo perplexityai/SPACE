@@ -142,7 +142,7 @@ fn a_legacy_attempt_outcome_is_final_for_no_attempt() {
 }
 
 /// A final attempt outcome keeps what its operation asked for after the
-/// sandbox's row, and its report, are gone: the store won't begin, refuse or
+/// sandbox's row is gone and the operation's report is pruned: the store won't begin, refuse or
 /// find on target the operation for another sandbox, target state or
 /// authorization, under any attempt id.
 #[test]
@@ -162,10 +162,19 @@ fn a_final_attempt_outcome_holds_its_operation_to_its_request() {
     assert!(roll_back_runtime_upgrade(&conn, operation_id, "boot failed", true).unwrap());
     assert!(finish_runtime_upgrade_rollback(&conn, operation_id).unwrap());
     delete_sandbox(&conn, &id).unwrap();
-    assert_eq!(
-        crate::db::read::runtime_upgrade_report(&conn, operation_id).unwrap(),
-        None
+    // The operation's outcome outlives the row too, but the two are pruned
+    // apart, each on its own `last_seen_at`; with only the attempt's left,
+    // it still holds the operation to its request.
+    assert!(
+        crate::db::read::runtime_upgrade_report(&conn, operation_id)
+            .unwrap()
+            .is_some()
     );
+    conn.execute(
+        "DELETE FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1",
+        params![operation_id.to_string()],
+    )
+    .unwrap();
     // The same sandbox id comes back, so only the retained request refuses.
     insert_test_sandbox(&conn, &id, SandboxState::Stopped);
     let elsewhere = sandbox(&conn, SandboxState::Stopped, &envs.source);

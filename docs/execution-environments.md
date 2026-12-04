@@ -1847,8 +1847,11 @@ blocking cold `Start` to run, and whether the sandbox ends started or stopped.
    boot started, never a later one, and only while it's started or paused: the
    stop's cleanup claim checks that state and execution under the fence every
    activation claims under. The row becomes
-   `retired`, the record of the authorization. A retired upgrade never touches
-   the sandbox's lifecycle again, so replaying it can't stop a later execution.
+   `retired`, the record of the authorization; when the sandbox's row is
+   deleted, it's kept as an `upgraded` outcome in
+   `sandbox_runtime_upgrade_outcomes`, which outlives the sandbox's row. A
+   retired upgrade never touches the sandbox's lifecycle again, so replaying
+   it can't stop a later execution.
    A stopped sandbox can still hold the checkpoint of a suspend before its
    stop, which a warm start would load over the disk the boot wrote, so that
    checkpoint is retired too. Retirement goes by identity, under the artifact
@@ -2301,31 +2304,42 @@ else waits, up to the caller's own deadline.
 `crates/l40_api/sbx/mgr/server/src/service/runtime_upgrade/rpc/tests.rs`
 drives a fake consumer through these answers against the node.
 
-An attempt's records live on the node that decided them, in its
-sandbox-manager database, and nothing deletes them: they survive the
-sandbox's deletion and eviction (above), and no pruning runs yet. A pod is
-bound to one node, so kubelet's retries of an attempt reach the node that
-holds its records. Finality is per node: a Direct caller that reuses an
-attempt id on another node gets a fresh decision there.
+An operation's records live on the node that decided them, in its
+sandbox-manager database: its outcome in `sandbox_runtime_upgrade_outcomes`,
+each attempt's final outcome in `sandbox_runtime_upgrade_attempt_outcomes`,
+and any abandonment in `sandbox_runtime_upgrade_abandoned`. None of the three
+has a foreign key into `sandboxes`, so they survive the sandbox's deletion and
+eviction (above). Sandbox-manager's retention pruner
+(`SPACE_SBXMGR_RUNTIME_UPGRADE_RETENTION_SECS`, 7 days by default) deletes a
+record only once the sandbox's row and the operation's live row are gone and
+nothing has matched the record for the whole window. The row's deletion
+counts as a match, so the window starts at the eviction. A pod is bound to one
+node, so kubelet's retries of an attempt reach the node that holds its
+records. Finality is per node: a Direct caller that reuses an attempt id on
+another node gets a fresh decision there.
 
-Only failures outlive the sandbox's local row. A rollback or refusal is kept
-per attempt in `sandbox_runtime_upgrade_attempt_outcomes`, but an activation's
-claim lives on the operation's outcome in `sandbox_runtime_upgrade_outcomes`,
-which is deleted with the sandbox's local row. So once a sandbox's row is
-removed and the sandbox staged on the node again, a delayed retry of an
-attempt that succeeded gets a fresh `Start` claim: the at-most-once start
-holds only while the node keeps the operation's records. A consumer that
-settled `Done` on `A` decides a move that removes the sandbox's row and stages
-the sandbox on that node again only once no retry of `A` can arrive: the
-node's kubelet has retired `A`'s pod and no create of it is still in flight,
-or an executor-side fence rejects a stale create. Deleting the pod isn't
-enough. The api's UID-preconditioned delete reports `Deleted` once the API
-server accepts the delete, and even its blocking delete, which reports
-`Deleted` once the pod object is gone, doesn't show it: a forced delete
-removes the object without waiting for kubelet to confirm the pod stopped
-([Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/#pod-termination-forced)).
-While the node's worker can't be reached to confirm that, defer the move.
-Nothing in this release enforces it; the first cluster consumer does.
+A retired upgrade's row stays in `sandbox_runtime_upgrades` while the
+sandbox's row does, as a release before this one reads it. Deleting the
+sandbox's row records it `upgraded` in `sandbox_runtime_upgrade_outcomes`
+before the live row goes, and so does a `verified` row, whose boot already ran
+the sandbox under the target. An already-on-target operation's claimed start
+becomes `attach` once the start runs, and again when the sandbox's row is
+deleted, because a staged copy can bring back the execution the claim
+recorded; a claimed start that never began before the deletion isn't run by
+a retry then either, and a new decision starts the sandbox. So the
+at-most-once start holds
+across a restage. Once the sandbox's row is removed and the sandbox staged on
+the node again, a delayed retry of an operation that upgraded the sandbox, or
+found it on its target and claimed its activation, stages nothing and is
+answered from the outcome. An upgraded operation replays and never moves the
+sandbox; an already-on-target one never starts it again. A Direct `Wake`
+replaying an upgraded operation restores no suspended copy staged since, which
+can only hold the checkpoint the upgrade retired.
+`a_finished_upgrade_replayed_after_its_row_is_evicted_and_restaged_never_boots_again`
+in `crates/l40_api/sbx/mgr/server/src/service/runtime_upgrade/retention/tests.rs`
+replays one. Past the retention window, the
+node decides such a retry afresh, so the window must outlast any create of a
+deleted pod that can still reach the node.
 
 After a verified boot to a `stopped` target, the sandbox runs the boot's
 execution unfenced until the upgrade stops it, and a suspend there would
@@ -2405,8 +2419,9 @@ A sandbox-manager from this release applies the
 `sandbox_runtime_upgrade_outcomes`, `sandbox_runtime_upgrade_attempt_id`,
 `sandbox_runtime_upgrade_attempt_outcomes`,
 `sandbox_runtime_upgrade_attempt_identity`,
-`sandbox_runtime_upgrade_abandoned` and
-`sandbox_runtime_upgrade_retention` migrations at startup, and an older one,
+`sandbox_runtime_upgrade_abandoned`,
+`sandbox_runtime_upgrade_retention` and
+`sandbox_runtime_upgrade_outcomes_outlive_sandbox` migrations at startup, and an older one,
 from before SQLite rollbacks became image-only, refuses a database whose
 migration history holds a version it doesn't bundle. So a rollback build
 reverts the code but keeps those migrations, their files under
@@ -2453,6 +2468,73 @@ keep the switch off until the binary rollback is done:
 ```sql
 SELECT COUNT(*) FROM sandbox_runtime_upgrade_attempt_outcomes
  WHERE target_environment IS NOT NULL;
+```
+
+A release before `sandbox_runtime_upgrade_outcomes_outlive_sandbox` runs on
+its rebuilt table, since it deletes a sandbox's outcomes itself and never names
+`last_seen_at`, but it can't parse an `upgraded` outcome. This release
+writes one only when it deletes the row of a sandbox whose upgrade booted,
+where the older release would have deleted every record of the operation.
+So on that binary, a retry of such an operation over a copy already on its
+target is decided afresh, as it was before this release: it overwrites the
+`upgraded` outcome with `already_on_target`, and a later eviction on that
+binary deletes the rewritten outcome with the sandbox's row, so rolling
+forward again restores compatibility without reconstructing the lost
+`upgraded` completion. Anywhere else that binary
+reads the operation's report (`GetRuntimeUpgrade`, including for a named
+attempt's recorded result, the stale-copy check, the
+fence's check of a copy off the target, and the already-on-target
+activation) it answers `INTERNAL`, which refuses rather than acts; a caller
+waits on either. That binary has no pruner cursor on
+`sandbox_runtime_upgrade_outcomes`, so an outcome whose sandbox row was already
+deleted before rollback stays until that sandbox is staged and deleted again or
+the node rolls forward; however, whenever the older binary deletes a sandbox
+row — whether resident at rollback or restaged after it — its
+`delete_sandbox_child_rows` deletes that sandbox's outcomes without refreshing
+`last_seen_at` on `sandbox_runtime_upgrade_attempt_outcomes` or
+`sandbox_runtime_upgrade_abandoned`, so an attempt outcome or abandonment older
+than seven days can be pruned right after the row deletion, leaving delayed
+retries unprotected for the seven-day window from deletion. To keep delayed
+retries away from the rolled-back binary throughout that window — including for
+sandbox deletions the older binary performs after rollback — turn
+`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` off, stop direct `UpgradeRuntime`
+calls (and `Wake` calls carrying `runtime_upgrade`), confirm the node's kubelet
+has retired every upgrade pod with no `Create` or Direct `Wake` carrying
+`runtime_upgrade` still in flight (see "Waiting on an attempt" above) before
+rolling back, and keep upgrades off on the node
+through the seven-day retention window after the older binary's last sandbox
+deletion; rolling forward doesn't shorten that window, since it doesn't restore
+outcomes the older binary already pruned. It doesn't know `detached_at` either, so an
+outcome it rewrites for a copy staged since keeps the mark; after rolling
+forward, the stale-copy check no longer defers to that operation's outcome,
+and the other checks before an eviction (the fence, an unretired upgrade and
+the backup proof) still apply. With
+`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` off, its default, no control-plane
+path runs an upgrade, though root, a local operator or node-api can still call
+`UpgradeRuntime` directly. Once any upgrade on a node reaches `verified` or
+`retired`, claims an `already_on_target` activation
+(`activation_claimed_at IS NOT NULL`), or records an `upgraded` outcome when
+its sandbox row is deleted — whether from the activation switch or a direct
+`UpgradeRuntime` call — this release becomes the floor for an image-only
+rollback, since the down migration's guard doesn't run on an image-only
+rollback: rolled back past this release while such state exists, an older
+binary deletes a live `verified` or `retired` upgrade or a claimed
+`already_on_target` outcome with the sandbox's row and doesn't replay a
+detached `upgraded` or claimed `already_on_target` outcome before `stage_from`,
+so a delayed retry can restage, boot or start the sandbox again. Before an
+image-only rollback past this release, stop upgrades and retire upgrade pods as
+above and drain sandbox deletions on the node first so no upgrade advances or
+claims an activation after the read, then check that both counts are zero (the
+migration's down refuses while `outcome = 'upgraded'` is nonzero):
+
+```sql
+SELECT
+  (SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes
+    WHERE outcome = 'upgraded' OR activation_claimed_at IS NOT NULL)
+    AS replay_protected_outcomes,
+  (SELECT COUNT(*) FROM sandbox_runtime_upgrades
+    WHERE phase IN ('verified', 'retired'))
+    AS live_upgraded_rows;
 ```
 
 The attempt id columns are nullable, and every row written before them reads

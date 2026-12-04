@@ -754,11 +754,21 @@ impl SandboxManagerService {
                         // A replay moved nothing, and this Wake goes on to
                         // restore whatever checkpoint the row pins now, which
                         // must still be the one the upgrade names: a sandbox
-                        // suspended again since holds a newer one.
+                        // suspended again since holds a newer one. Once the
+                        // upgrade outlived the sandbox's row, an at-rest copy
+                        // off the target was staged since, from before it.
+                        let current = self.lookup_sandbox(&sandbox.id)?;
                         super::runtime_upgrade::require_decided_checkpoint(
-                            &self.lookup_sandbox(&sandbox.id)?,
+                            &current,
                             upgrade.checkpoint_local_artifact_id(),
                         )?;
+                        if let Some(refused) = self.restaged_runtime_upgrade_replay_refusal(
+                            upgrade.operation_id(),
+                            upgrade.target(),
+                            &current,
+                        )? {
+                            return Err(refused);
+                        }
                     }
                     if matches!(
                         outcome,

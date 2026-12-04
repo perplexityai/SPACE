@@ -577,21 +577,18 @@ fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
         "DELETE FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?1",
         params![id],
     )?;
+    // `sandbox_runtime_upgrade_outcomes`, `sandbox_runtime_upgrade_attempt_outcomes`
+    // and `sandbox_runtime_upgrade_abandoned` are kept, with no foreign key: a
+    // delayed retry of an operation that reached its target, of an attempt
+    // whose outcome is final, or a late call for an abandoned operation can
+    // arrive after the sandbox was staged again, and must still get the
+    // recorded answer until `runtime_upgrade_retention` prunes idle rows past
+    // the retention window, counted from here.
+    runtime_upgrades::retain_runtime_upgrades_past_sandbox_row(tx, id)?;
     tx.execute(
         "DELETE FROM sandbox_runtime_upgrades WHERE sandbox_id = ?1",
         params![id],
     )?;
-    tx.execute(
-        "DELETE FROM sandbox_runtime_upgrade_outcomes WHERE sandbox_id = ?1",
-        params![id],
-    )?;
-    // `sandbox_runtime_upgrade_attempt_outcomes` is kept, with no foreign
-    // key: a delayed retry of an attempt whose outcome is final can arrive
-    // after the sandbox was staged again, and must still be refused until
-    // `runtime_upgrade_retention` prunes idle rows past the retention window.
-    // `sandbox_runtime_upgrade_abandoned` is kept for the same reason: a late
-    // call for an abandoned operation can stage the sandbox again, and must
-    // still be refused until its retention window elapses.
     Ok(())
 }
 
