@@ -289,6 +289,9 @@ pub(super) struct PodMaterializationOwnership {
     /// to be created is checked when its cap policy says so. `None` checks
     /// nothing.
     charge: Option<RecoveryCharge>,
+    /// Marked once `ensure_pod_exists` observes an existing active claim or
+    /// pod, reaches pod `POST`, or completes pod materialization.
+    pod_materialization_entered: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PodMaterializationOwnership {
@@ -303,6 +306,7 @@ impl PodMaterializationOwnership {
             activation_attempt,
             stopped_materialization_artifact_id: None,
             charge: None,
+            pod_materialization_entered: None,
         }
     }
 
@@ -316,6 +320,15 @@ impl PodMaterializationOwnership {
     /// Check the live cap with `charge` where a pod is about to be created.
     pub(super) fn with_charge(mut self, charge: &RecoveryCharge) -> Self {
         self.charge = Some(charge.clone());
+        self
+    }
+
+    /// Record when materialization observes an existing claim/pod or reaches pod creation.
+    pub(super) fn with_pod_materialization_entered(
+        mut self,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.pod_materialization_entered = Some(entered);
         self
     }
 }

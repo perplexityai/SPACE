@@ -57,6 +57,9 @@ mod runtime_upgrade;
 mod started_recovery;
 mod suspend;
 
+pub(super) use restore_lease::{
+    is_memory_drop_in_progress, memory_drop_in_progress, memory_dropped_restore_pending,
+};
 pub(super) use restore_source::RestoreSnapshotChoice;
 
 #[derive(Clone)]
@@ -768,6 +771,10 @@ pub(super) enum UserRestoreObservation {
     /// No live lease guards the row; the caller may retry its own claim and
     /// let the claim CAS adjudicate the current lifecycle.
     Claimable,
+    /// A memory drop parked the row back on `suspended` with a durable disk
+    /// artifact (`pplx_space_sandbox_store::memory_drop`), and no restore path
+    /// boots a disk-only suspended sandbox yet.
+    MemoryDropped,
     /// The row reached `started` without a routable execution and no lease
     /// is live — the started-without-restore-context shape. Neither joining
     /// nor claiming can converge it; callers must not drive a fresh pod.

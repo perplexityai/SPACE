@@ -243,11 +243,6 @@ impl AppState {
         // Every holder of the app pool, the substrate first, gets this `Db`,
         // which wraps that same pool.
         let pool: Db = pool.into();
-        let memory_drop =
-            crate::controllers::sandbox::memory_drop::MemoryDrop::from_env().map(|drop| {
-                std::sync::Arc::new(drop)
-                    as std::sync::Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>
-            });
         // Cloned into the substrate, which consumes both, so the limiter
         // heartbeats below can still be spawned from the originals.
         let substrate = crate::controllers::substrate::Substrate::from_env_with_lifecycle(
@@ -256,7 +251,7 @@ impl AppState {
             task_tracker.clone(),
         )
         .await?
-        .with_memory_drop(memory_drop);
+        .with_memory_drop(crate::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env());
         let readiness = substrate.readiness();
         let cluster_admission = crate::cluster_admission::ClusterSandboxAdmission::new(
             substrate.clone(),
