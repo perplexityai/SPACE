@@ -5076,6 +5076,83 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// The restore pod's start activates the runtime before the owner's
+    /// Wake, and the node's report of it moves the row from `restoring` to
+    /// `started`, clearing the owner's token, as soon as the execution is
+    /// routable. Nothing took the restore over, so the owner still sends its
+    /// Wake and the restore succeeds rather than answering retryably. The
+    /// report is simulated by a trigger that converges the row once its
+    /// execution is `running` with a pod IP.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restore_activated_in_place_before_its_wake_succeeds() -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::from_millis(200))
+            .await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        sqlx::query(
+            "CREATE FUNCTION node_reports_started() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 UPDATE sandboxes SET lifecycle = 'started'
+                  WHERE id = NEW.sandbox_id
+                    AND lifecycle = 'restoring';
+                 RETURN NEW;
+             END $$",
+        )
+        .execute(&pool)
+        .await?;
+        // A row trigger needs the table, which a schema variant may have
+        // renamed out from under a compatibility view.
+        let create_trigger = format!(
+            "CREATE TRIGGER node_reports_started
+                 AFTER UPDATE OF pod_ip, state ON {}
+                 FOR EACH ROW
+                 WHEN (NEW.active AND NEW.state = 'running' AND NEW.pod_ip IS NOT NULL)
+                 EXECUTE FUNCTION node_reports_started()",
+            pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
+            .execute(&pool)
+            .await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        );
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+
+        // Act.
+        let result = substrate
+            .wake_execution_with_metric_identity(
+                &sandbox,
+                Duration::from_secs(2),
+                SandboxApiMetricIdentity::ecw("connect"),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+            )
+            .await;
+
+        // Assert.
+        let binding = result.map_err(|error| {
+            format!("a restore that activated in place must succeed, got {error:?}")
+        })?;
+        assert_eq!(binding.completion, ActivationCompletion::Owned);
+        assert_eq!(wake_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(sandbox_lifecycle(&pool, sandbox_id).await?, "started");
+        Ok(())
+    }
+
     /// A user request on a `restoring` row whose owner lapsed reclaims the
     /// restore under its own claim, drives it to `started` and only then
     /// gets a client: it never dials the restoring pod.

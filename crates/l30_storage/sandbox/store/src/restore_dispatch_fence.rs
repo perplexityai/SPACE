@@ -29,6 +29,13 @@
 //! row last changed lifecycle, so no claim has moved the row since, and no
 //! owner can send a Wake for a row that is not `restoring` under its token.
 //!
+//! The restore pod's own start activates the runtime, often before the owner
+//! sends its Wake, and the node's report of it may move the row out of
+//! `restoring` first, which clears the token. The owner still sends its Wake
+//! when its unexpired fence is on the routable execution it restored
+//! ([`activated_in_place`]): no takeover has happened, since each one clears,
+//! rebinds or first outlives that fence.
+//!
 //! The owner's sandbox row lock before it sends the Wake, which reads whether
 //! the row is still `restoring` under its token, is
 //! [`lock_dispatch_ownership`]; the takeovers lock the row with
@@ -78,9 +85,15 @@ where
 
 /// Extend the fence `restore_lease_token` holds on the sandbox's active
 /// execution to `fence_ttl_secs` from now. Writes an **operation step** (the
-/// owner's liveness). Returns `false` when the execution carries no fence
-/// under that token: the owner cleared it to send its Wake, or a takeover
-/// cleared it.
+/// owner's liveness). Returns `false` when the execution carries no unexpired
+/// fence under that token: the owner cleared it to send its Wake, a fenced
+/// takeover cleared it or bound it to its own token, or it expired.
+///
+/// An expired fence is never extended. Once it expired, a re-drive may have
+/// taken the restore over, and a re-drive that writes no fence leaves the
+/// expired fence on the execution under the old owner's token. Extending it
+/// would let that owner, resumed after a stall, pass
+/// [`activated_in_place`] on the re-drive's runtime and send a second Wake.
 pub async fn renew_unsent_user_restore_fence(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -93,6 +106,7 @@ pub async fn renew_unsent_user_restore_fence(
           WHERE sandbox_id = $1
             AND active
             AND restore_dispatch_fence_token = $2
+            AND restore_dispatch_fence_expires_at > NOW()
          RETURNING TRUE"
     ))
     .bind(sandbox_id)
@@ -160,13 +174,66 @@ where
     .await?)
 }
 
+/// Whether the user restore `restore_lease_token` owns already activated in
+/// place on the sandbox's active execution of `generation`: the row left
+/// `restoring` for `started`, and that execution is routable and still carries
+/// the owner's unexpired fence. Reads only; the caller holds the sandbox row
+/// lock from [`lock_dispatch_ownership`], which answered `false`.
+///
+/// The restore pod's runtime activates as the pod starts, before the owner's
+/// Wake, and the node's report of it (an activation-completed receipt, or a
+/// published `started`) moves the row out of `restoring` once the owner has
+/// recorded the pod's IP. Leaving `restoring` clears the row's restore lease
+/// token, so the owner's token no longer matches although nothing took its
+/// restore over. A `paused` row is not accepted: every fenced user restore
+/// targets `started`, so a `paused` row here means a user pause landed after
+/// `started` and sending the Wake would resume the paused VM while leaving the
+/// row `paused`. Every takeover leaves a mark on the execution this does not
+/// accept: the fenced takeover clears the fence, the takeover of a rolled-back
+/// restore binds it to its own token, a takeover by a re-drive that writes no
+/// fence needs the owner's fence to have lapsed first, and a later suspend
+/// retires the execution. The owner's Wake then reaches the runtime its own
+/// pod activated, under the route identity it was going to send.
+pub async fn activated_in_place<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    generation: i64,
+    restore_lease_token: Uuid,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes s
+               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+              WHERE s.id = $1
+                AND LOWER(TRIM(s.lifecycle)) = 'started'
+                AND s.evacuation_restore_target IS NULL
+                AND e.active
+                AND e.generation = $2
+                AND e.state = 'running'
+                AND e.pod_ip IS NOT NULL
+                AND e.restore_dispatch_fence_token = $3
+                AND e.restore_dispatch_fence_expires_at > clock_timestamp()
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(restore_lease_token)
+    .fetch_one(tx.into_sqlx())
+    .await?)
+}
+
 /// Clear the fence on the sandbox's active execution as its owner sends the
 /// Wake, and stamp the execution's `updated_at`, which starts the
 /// execution-age guard's window over the Wake. Writes an **operation step**
 /// (the Wake's dispatch).
 ///
 /// No guard of its own: the caller holds the sandbox row lock and has checked,
-/// under it, that the row is still `restoring` with its restore lease token.
+/// under it, that the row is still `restoring` with its restore lease token,
+/// or that its restore [`activated_in_place`].
 /// The caller must pass its open transaction.
 pub async fn clear_for_dispatch<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
 where
