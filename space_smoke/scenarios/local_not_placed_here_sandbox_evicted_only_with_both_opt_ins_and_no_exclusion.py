@@ -54,7 +54,7 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
     are proven by the services' own tests:
     `not_placed_here_never_ran_enforces_every_placement_and_transition_exclusion`
     (`crates/l30_storage/sandbox/store/src/node_desired_state/tests.rs`),
-    `get_node_sandbox_desired_state_classifies_irrelevant_and_suppresses_implausible_batches`
+    `get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_local_facts`
     (`crates/l40_api/internal/api/server/src/tests.rs`), and
     `evict_irrelevant_sandbox_not_placed_here_checks_age_and_evicts_when_enabled`
     (`crates/l40_api/sbx/mgr/server/src/service/tests.rs`). The other

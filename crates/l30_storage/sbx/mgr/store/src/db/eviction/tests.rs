@@ -82,7 +82,7 @@ fn absent_eviction_claim_waits_for_runtime_upgrade_retirement() {
 
             let claimed = claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap();
             if matches!(phase, Some(RuntimeUpgradePhase::Retired) | None) {
-                assert_eq!(claimed, ClusterAbsentEvictionClaim::Claimed, "{state}");
+                assert_eq!(claimed, LocalEvictionClaim::Claimed, "{state}");
                 assert!(
                     get_sandbox(&conn, &id)
                         .unwrap()
@@ -91,11 +91,7 @@ fn absent_eviction_claim_waits_for_runtime_upgrade_retirement() {
                         .is_unowned(SandboxState::Deleting)
                 );
             } else {
-                assert_eq!(
-                    claimed,
-                    ClusterAbsentEvictionClaim::Moved,
-                    "{state}, {phase:?}"
-                );
+                assert_eq!(claimed, LocalEvictionClaim::Moved, "{state}, {phase:?}");
                 assert_eq!(database_rows(&conn), before, "{state}, {phase:?}");
             }
         }
@@ -357,7 +353,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
         "UPDATE sandboxes SET updated_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET failure_reason = 'failed restore' WHERE id = ?1",
-        "UPDATE sandboxes SET restore_origin = 'local' WHERE id = ?1",
+        "UPDATE sandboxes SET restore_origin = 'local', restore_phase = 'activation' WHERE id = ?1",
         "UPDATE sandboxes SET current_local_artifact_id = '00000000-0000-0000-0000-000000000001', current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = ?1",
         "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
         "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
@@ -419,13 +415,15 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
     conn.execute("DELETE FROM jobs WHERE job_id = 'job-nph-upload'", [])
         .unwrap();
     let artifact = LocalArtifactId::new();
+    let snap_name =
+        pplx_space_snapshot_model::SnapshotName::parse("d-named-nph".to_string()).unwrap();
     insert_local_artifact(
         &conn,
         &id,
         artifact,
         ArtifactKind::Full,
-        ArtifactOrigin::NamedSnapshot,
-        None,
+        ArtifactOrigin::Snapshot,
+        Some(&snap_name),
         "/space/cache/test/named",
     )
     .unwrap();

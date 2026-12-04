@@ -2875,9 +2875,9 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
         let mut req = build_request();
         let missing_a = SandboxId::new().to_string();
         req.get_mut().sandbox_ids = vec![
-            active_on_this.to_string(),
+            active_here_id.to_string(),
             missing_a.clone(),
-            placed_elsewhere.to_string(),
+            placed_elsewhere_id.to_string(),
         ];
         req.get_mut().local_sandbox_facts.clear();
         let response = fixture
@@ -2917,10 +2917,10 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
         let missing_a = SandboxId::new().to_string();
         let missing_b = SandboxId::new().to_string();
         req.get_mut().sandbox_ids = vec![
-            active_on_this.to_string(),
+            active_here_id.to_string(),
             missing_a,
             missing_b,
-            placed_elsewhere.to_string(),
+            placed_elsewhere_id.to_string(),
         ];
         req.get_mut().local_sandbox_facts.clear();
         let response = fixture

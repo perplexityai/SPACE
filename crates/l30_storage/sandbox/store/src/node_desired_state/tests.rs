@@ -324,6 +324,78 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     let _e2 =
         insert_execution(pool, newer_active_unmaterialized, 2, "starting", true, None).await?;
 
+    // Excluded 3c: g=1 retired on this_node, newer g=2 active AND materialized
+    // on the SAME node (may be restoring from local state on this node).
+    let newer_active_same_node = insert_sandbox(pool, "started").await?;
+    let e = insert_execution(
+        pool,
+        newer_active_same_node,
+        1,
+        "suspended",
+        false,
+        Some("uid-same-1"),
+    )
+    .await?;
+    set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
+    let e2 = insert_execution(
+        pool,
+        newer_active_same_node,
+        2,
+        "running",
+        true,
+        Some("uid-same-2"),
+    )
+    .await?;
+    set_execution_node(pool, e2.id, Some("k8s-sup-this")).await?;
+
+    // Excluded 3d: g=1 retired on this_node, newer g=2 active AND materialized
+    // with empty/unknown node name (pod could still land on this node).
+    let newer_active_empty_node = insert_sandbox(pool, "started").await?;
+    let e = insert_execution(
+        pool,
+        newer_active_empty_node,
+        1,
+        "suspended",
+        false,
+        Some("uid-empty-1"),
+    )
+    .await?;
+    set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
+    let e2 = insert_execution(
+        pool,
+        newer_active_empty_node,
+        2,
+        "running",
+        true,
+        Some("uid-empty-2"),
+    )
+    .await?;
+    set_execution_node(pool, e2.id, Some("   ")).await?;
+
+    // Excluded 3e: g=1 retired on this_node, newer g=2 active AND materialized
+    // with NULL node name.
+    let newer_active_null_node = insert_sandbox(pool, "started").await?;
+    let e = insert_execution(
+        pool,
+        newer_active_null_node,
+        1,
+        "suspended",
+        false,
+        Some("uid-null-1"),
+    )
+    .await?;
+    set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
+    let e2 = insert_execution(
+        pool,
+        newer_active_null_node,
+        2,
+        "running",
+        true,
+        Some("uid-null-2"),
+    )
+    .await?;
+    set_execution_node(pool, e2.id, None).await?;
+
     // Excluded 4: g=1 retired and g=2 active, but g=1 was recorded on other_node.
     let recorded_elsewhere = insert_sandbox(pool, "started").await?;
     let e = insert_execution(
@@ -355,6 +427,9 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
         (retired_no_newer, gen1),
         (newer_unmaterialized, gen1),
         (newer_active_unmaterialized, gen1),
+        (newer_active_same_node, gen1),
+        (newer_active_empty_node, gen1),
+        (newer_active_null_node, gen1),
         (recorded_elsewhere, gen1),
     ];
     let matched: BTreeSet<(SandboxId, ExecutionGeneration)> =
@@ -365,7 +440,7 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     assert_eq!(
         matched,
         BTreeSet::from([(newer_active, gen1)]),
-        "superseded_executions must require g retired on this node AND a strictly newer active materialized generation"
+        "superseded_executions must require g retired on this node AND a strictly newer active materialized generation on another node"
     );
 
     // Re-registered node_id does NOT own k8s-sup-rereg-old, so it must NOT

@@ -508,7 +508,7 @@ fn a_retained_only_copy_does_not_disable_or_count_against_widened_eviction() {
 }
 
 #[test]
-fn unbacked_local_artifact_refusal_defers_for_flat_backoff_without_spending_resident_slot() {
+fn unbacked_local_artifact_refusal_defers_for_flat_backoff() {
     let status = tonic::Status::failed_precondition(
         "sandbox sbx-1 has a local artifact not backed up yet; refusing eviction",
     );
@@ -516,12 +516,12 @@ fn unbacked_local_artifact_refusal_defers_for_flat_backoff_without_spending_resi
         cluster_deleted_evict_refusal_disposition(&status, DEFAULT_SYNC_INTERVAL),
         ClusterDeletedEvictDisposition::Deferred(CLUSTER_DELETED_EVICT_BACKOFF)
     );
+    // Refusal does not disable eviction or count as a completed eviction;
+    // `admit_request` still accounts for the attempted RPC against the per-sync cap.
     let mut budget = ClusterDeletedEvictBudget::default();
     assert!(budget.admit_request(true, true));
     assert!(!budget.record_refusal(&status));
     assert_eq!(budget.evicted(), 0);
-    // Resident slot is not consumed by a refusal: a subsequent resident request still admits.
-    assert!(budget.admit_request(true, true));
 }
 
 #[test]

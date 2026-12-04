@@ -145,6 +145,7 @@ struct SupersededCandidateExecutionRow {
     active: bool,
     replaced: bool,
     materialized: bool,
+    has_node_name: bool,
     recorded_on_node: bool,
 }
 
@@ -152,13 +153,17 @@ struct SupersededCandidateExecutionRow {
 /// `paused` runtime is provably superseded on `node_id`:
 /// - execution `(sandbox_id, generation)` is recorded in
 ///   `sandbox_k8s_executions` on `node_id`'s `node_k8s.k8s_node_name`,
-/// - that execution is retired (`active = FALSE`; retirement is terminal), and
+/// - that execution is retired (`active = FALSE`; retirement is terminal),
 /// - both [`execution_generation_superseded`] and
 ///   [`execution_generation_superseded_by_newer`] hold for `generation`:
 ///   `BeginArtifactBackup`'s generation fence refuses this generation AND a
 ///   strictly newer generation is active and has materialized a pod (a failed,
 ///   creating/unmaterialized, or replaced attempt without a newer active
-///   materialized generation keeps the old VM).
+///   materialized generation keeps the old VM), and
+/// - that strictly newer active materialized generation is recorded on a
+///   different node (non-empty `k8s_node_name` not mapped to `node_id`; a
+///   same-node generation that may be restoring from local state or an
+///   empty/unknown node name does not qualify).
 pub async fn superseded_executions(
     executor: impl Executor<'_>,
     candidates: &[(SandboxId, ExecutionGeneration)],
@@ -181,6 +186,7 @@ pub async fn superseded_executions(
                 (e.state = 'replaced') AS replaced,
                 (e.pod_materialized_at IS NOT NULL
                     OR NULLIF(BTRIM(e.pod_uid), '') IS NOT NULL) AS materialized,
+                (NULLIF(BTRIM(e.k8s_node_name), '') IS NOT NULL) AS has_node_name,
                 EXISTS (
                     SELECT 1
                       FROM node_k8s nk
@@ -231,8 +237,16 @@ pub async fn superseded_executions(
                 materialized: row.materialized,
             })
             .collect();
+        let newer_active_materialized_on_other_node = candidate_rows.iter().any(|row| {
+            row.generation > generation.get()
+                && row.active
+                && row.materialized
+                && row.has_node_name
+                && !row.recorded_on_node
+        });
         if execution_generation_superseded(&supersession_rows, generation.get())
             && execution_generation_superseded_by_newer(&supersession_rows, generation.get())
+            && newer_active_materialized_on_other_node
         {
             superseded.push((sandbox_id, generation));
         }

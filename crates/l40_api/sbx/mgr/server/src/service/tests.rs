@@ -10424,14 +10424,13 @@ pub(crate) mod service_tests {
             insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
             aged::sandbox_updated_at(&conn, &id, "1000000000");
             aged::sandbox_state_changed_at(&conn, &id, "1000000000");
-            crate::db::insert_local_artifact(
-                &conn,
-                &id,
-                LocalArtifactId::new(),
-                crate::db::ArtifactKind::Full,
-                crate::db::ArtifactOrigin::NamedSnapshot,
-                None,
-                "/space/cache/test/unbacked",
+            conn.execute(
+                "INSERT INTO local_artifacts (
+                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                     snapshot_name, local_path, created_at, last_touched_at,
+                     capture_time_comparable
+                 ) VALUES (?1, ?2, 'full', 'snapshot', 'd-named-unbacked', '/space/cache/test/unbacked', '1000000000', '1000000000', 1)",
+                [LocalArtifactId::new().to_string(), id.clone()],
             )
             .unwrap();
             let mut service = service_with_runtime_probe(conn, false);
@@ -10472,7 +10471,7 @@ pub(crate) mod service_tests {
                 .cache_root()
                 .join(&id)
                 .join("snapshots")
-                .join("unrecorded-nph");
+                .join("d-unrecorded-nph");
             std::fs::create_dir_all(&snap_dir).unwrap();
             let err = service
                 .evict_irrelevant_sandbox(root_irrelevant_evict_request(
@@ -10499,7 +10498,7 @@ pub(crate) mod service_tests {
             let id = SandboxId::new().to_string();
             insert_platform_owned_sandbox(&conn, &id, SandboxState::Restoring, None);
             conn.execute(
-                "UPDATE sandboxes SET restore_origin = 'local' WHERE id = ?1",
+                "UPDATE sandboxes SET restore_origin = 'local', restore_phase = 'activation' WHERE id = ?1",
                 [&id],
             )
             .unwrap();
@@ -10517,6 +10516,11 @@ pub(crate) mod service_tests {
                 .await
                 .expect_err("local restore must refuse not-placed-here eviction");
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("restoring from a local suspended record"),
+                "{err}"
+            );
             let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
                 .unwrap()
                 .unwrap();
@@ -10543,14 +10547,13 @@ pub(crate) mod service_tests {
             .unwrap();
             aged::sandbox_updated_at(&conn, &id, "1000000000");
             aged::sandbox_state_changed_at(&conn, &id, "1000000000");
-            crate::db::insert_local_artifact(
-                &conn,
-                &id,
-                LocalArtifactId::new(),
-                crate::db::ArtifactKind::Full,
-                crate::db::ArtifactOrigin::Suspend,
-                None,
-                "/space/cache/test/unbacked-sup",
+            conn.execute(
+                "INSERT INTO local_artifacts (
+                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                     snapshot_name, local_path, created_at, last_touched_at,
+                     capture_time_comparable
+                 ) VALUES (?1, ?2, 'full', 'suspend', NULL, '/space/cache/test/unbacked-sup', '1000000000', '1000000000', 1)",
+                [LocalArtifactId::new().to_string(), id.clone()],
             )
             .unwrap();
             let mut service = service_with_runtime_probe(conn, false);
@@ -10601,7 +10604,7 @@ pub(crate) mod service_tests {
                 .cache_root()
                 .join(&id)
                 .join("snapshots")
-                .join("unrecorded-sup");
+                .join("d-unrecorded-sup");
             std::fs::create_dir_all(&snap_dir).unwrap();
             let err = service
                 .evict_irrelevant_sandbox(root_irrelevant_evict_request(

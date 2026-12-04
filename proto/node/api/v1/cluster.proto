@@ -694,8 +694,8 @@ message NodeLocalSandboxFact {
 enum IrrelevantSandboxReason {
   IRRELEVANT_SANDBOX_REASON_UNSPECIFIED = 0;
   // The local `STARTED` or `PAUSED` runtime's execution generation was
-  // recorded on this node, is retired, and a strictly newer generation has
-  // materialized a pod (persistent, irreversible supersession).
+  // recorded on this node, is retired, and a strictly newer generation is
+  // active and has materialized a pod on another node.
   IRRELEVANT_SANDBOX_REASON_EXECUTION_SUPERSEDED = 1;
   // The local `CREATED` or unmarked `RESTORING` record belongs to a sandbox
   // in a settled cluster lifecycle that is not placed on this node, has no
