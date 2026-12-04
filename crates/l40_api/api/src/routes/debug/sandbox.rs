@@ -26,7 +26,7 @@ use crate::{
 
 const SCHEMA_VERSION: &str = "1";
 
-fn api_error(status: StatusCode, error: &'static str) -> Response {
+pub(super) fn api_error(status: StatusCode, error: &'static str) -> Response {
     (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
@@ -49,7 +49,10 @@ fn contention_response(error: &DbError) -> Option<Response> {
 /// `Response` rather than `support`'s tuple. See
 /// `support::require_managing_org_admin` for why the contention arm classifies
 /// and why it is `ReadOnly`.
-async fn require_managing_org_admin(state: &AppState, actor: &User) -> Result<(), Box<Response>> {
+pub(super) async fn require_managing_org_admin(
+    state: &AppState,
+    actor: &User,
+) -> Result<(), Box<Response>> {
     match is_managing_org_admin(&state.pool, actor).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(api_error(
