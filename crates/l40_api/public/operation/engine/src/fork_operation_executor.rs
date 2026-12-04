@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::sandbox_provisioning::SandboxProvisioning;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
@@ -15,7 +16,6 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicForkOperationResult, PublicOperationResult,
 };
-use pplx_space_public_operation_engine::sandbox_provisioning::SandboxProvisioning;
 use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::{
     EcwCredentialEpoch, ExecutionGeneration, SandboxId, SandboxLifecycle,
@@ -29,8 +29,6 @@ use pplx_space_substrate::{
     SubstrateAdapter, fetch_sandbox,
 };
 
-use crate::controllers::sandbox::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext};
-use crate::controllers::substrate::Substrate;
 use crate::fork_operation_store::{
     CaptureLeaderObservation, ForkOperationStore, PrepareCopiedArtifact,
 };
@@ -39,9 +37,11 @@ use crate::fork_operations::{
     ForkSourceLifecycle, ForkSourceLifecycleParseError, ForkTargetConfig, ForkTargetOutcome,
     ForkWorkflowPhase, decode_fork_payload, fork_restore_activation_lease_seconds,
 };
-use crate::models::CreateSandboxRequest;
 use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason};
+use crate::sandbox_provisioning::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext};
+use pplx_space_sandbox_lifecycle::requests::CreateSandboxRequest;
+use pplx_space_sandbox_lifecycle::substrate::Substrate;
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const MAX_SOURCE_REFREEZES: u8 = 3;
@@ -1313,7 +1313,7 @@ impl ForkSandboxOperationExecutor {
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }
-        crate::reconcile_queue::finalize_sandbox_db_delete_user_initiated(
+        pplx_space_sandbox_lifecycle::reconcile_queue::finalize_sandbox_db_delete_user_initiated(
             self.store.db(),
             target_id,
         )
@@ -1468,11 +1468,11 @@ fn terminal_cleanup_target_ids(payload: &ForkSandboxPayloadV1) -> Vec<SandboxId>
     vec![payload.target_sandbox_id()]
 }
 
-fn deterministic_fork_uuid(operation_id: uuid::Uuid, label: &[u8]) -> uuid::Uuid {
+pub fn deterministic_fork_uuid(operation_id: uuid::Uuid, label: &[u8]) -> uuid::Uuid {
     uuid::Uuid::new_v5(&operation_id, label)
 }
 
-fn terminal_copied_artifact_ids(
+pub fn terminal_copied_artifact_ids(
     operation_id: pplx_space_public_api::OperationId,
 ) -> (SnapshotId, uuid::Uuid) {
     (
@@ -1499,7 +1499,7 @@ fn emit_fork_event(
     );
 }
 
-fn fork_destination_uri(
+pub fn fork_destination_uri(
     source: &str,
     source_sandbox_id: SandboxId,
     fork_snapshot_id: SnapshotId,
@@ -1512,7 +1512,7 @@ fn fork_destination_uri(
     }
 }
 
-fn copied_snapshot_owner(payload: &ForkSandboxPayloadV1) -> SandboxId {
+pub fn copied_snapshot_owner(payload: &ForkSandboxPayloadV1) -> SandboxId {
     payload.source_sandbox_id()
 }
 
@@ -1677,10 +1677,12 @@ fn create_request(
         memory_mib: config.memory_mib,
         disk_mib: config.disk_mib,
         file_changes: None,
-        auto_lifecycle: Some(crate::e2b::policy_for_timeout_update(
-            &config.auto_lifecycle,
-            requested_timeout.get(),
-        )),
+        auto_lifecycle: Some(
+            pplx_space_sandbox_lifecycle::timeout_policy::policy_for_timeout_update(
+                &config.auto_lifecycle,
+                requested_timeout.get(),
+            ),
+        ),
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),
@@ -1823,7 +1825,7 @@ fn emit_terminal_fork_observability(
     crate::metrics::sandbox_fork::completed(outcome);
 }
 
-fn successful_fork_result_after_retirement(
+pub fn successful_fork_result_after_retirement(
     results: Vec<ForkTargetOutcome>,
     retirement: Result<(), ForkExecutionError>,
 ) -> Result<PublicOperationExecutionResult, ForkExecutionError> {
@@ -1875,7 +1877,7 @@ fn failed(code: PublicErrorCode, message: String) -> PublicOperationExecutionRes
 }
 
 #[derive(Debug)]
-enum ForkExecutionError {
+pub enum ForkExecutionError {
     Terminal {
         code: PublicErrorCode,
         message: String,

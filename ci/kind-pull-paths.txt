@@ -116,6 +116,8 @@ crates/l40_api/api/src/routes/public/**
 crates/l40_api/api/src/routes/public_docs/**
 crates/l40_api/api/src/public_sandbox_operations*
 crates/l40_api/api/src/public_sandbox_operations/**
+crates/l40_api/public/operation/engine/src/public_sandbox_operations*
+crates/l40_api/public/operation/engine/src/public_sandbox_operations/**
 crates/l40_api/api/src/public_sandbox_projection.rs
 crates/l40_api/data/plane/**
 crates/l50_app/data/plane/svc/**
