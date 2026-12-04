@@ -1,10 +1,15 @@
 //! The desired state a node reads back for the sandboxes it holds local state
 //! for.
 
+use std::collections::BTreeMap;
+
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_postgres_pool::Executor;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_portability::execution_supersession::{
+    ExecutionSupersessionRow, execution_generation_superseded,
+};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -74,3 +79,157 @@ pub async fn partition(
     .map(SandboxDesiredStateRow::from)
     .collect())
 }
+
+/// Subset of `sandbox_ids` whose local `created` or unmarked `restoring`
+/// record is provably not placed on `node_id` and has no live placement
+/// transition that could claim it here.
+///
+/// Excludes any sandbox that:
+/// - has `active_node_id = node_id` or `target_node_id = node_id` (the
+///   suspended-execution reaper clears `active_node_id` while preserving
+///   `target_node_id` so unplaced sandboxes are not misread as having left),
+/// - has `lifecycle` in `creating` or `restoring`,
+/// - holds a restore lease (`restore_lease_token` or
+///   `restore_lease_expires_at` non-NULL),
+/// - has an active `sandbox_k8s_executions` row whose `k8s_node_name` is
+///   NULL/blank, does not resolve in `node_k8s`, or resolves to `node_id`.
+///
+/// Callers must also exclude warm-pool-reserved ids before calling or
+/// returning results.
+pub async fn not_placed_here_never_ran(
+    executor: impl Executor<'_>,
+    sandbox_ids: &[SandboxId],
+    node_id: NodeId,
+) -> Result<Vec<SandboxId>, SandboxStoreError> {
+    if sandbox_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar::<_, SandboxId>(sql!(
+        "SELECT s.id
+           FROM sandboxes s
+          WHERE s.id = ANY($1)
+            AND s.active_node_id IS DISTINCT FROM $2
+            AND s.target_node_id IS DISTINCT FROM $2
+            AND LOWER(BTRIM(s.lifecycle)) NOT IN ('creating', 'restoring')
+            AND s.restore_lease_token IS NULL
+            AND s.restore_lease_expires_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions e
+                  LEFT JOIN node_k8s nk ON nk.k8s_node_name = e.k8s_node_name
+                 WHERE e.sandbox_id = s.id
+                   AND e.active
+                   AND (
+                       NULLIF(BTRIM(e.k8s_node_name), '') IS NULL
+                       OR nk.node_id IS NULL
+                       OR nk.node_id = $2
+                   )
+            )"
+    ))
+    .bind(sandbox_ids)
+    .bind(node_id)
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+#[derive(FromRow)]
+struct SupersededCandidateExecutionRow {
+    sandbox_id: SandboxId,
+    candidate_generation: i64,
+    generation: i64,
+    active: bool,
+    replaced: bool,
+    materialized: bool,
+    recorded_on_node: bool,
+}
+
+/// Subset of `(sandbox_id, generation)` candidates whose local `started` or
+/// `paused` runtime is provably superseded on `node_id`:
+/// - execution `(sandbox_id, generation)` is recorded in
+///   `sandbox_k8s_executions` on `node_id`'s `node_k8s.k8s_node_name`,
+/// - that execution is retired (`active = FALSE`; retirement is terminal), and
+/// - [`execution_generation_superseded`] holds for `generation` over the
+///   sandbox's executions at and above `generation` (the exact predicate
+///   `BeginArtifactBackup`'s generation fence enforces, so this runtime's
+///   state can never be accepted as a durable backup).
+pub async fn superseded_executions(
+    executor: impl Executor<'_>,
+    candidates: &[(SandboxId, ExecutionGeneration)],
+    node_id: NodeId,
+) -> Result<Vec<(SandboxId, ExecutionGeneration)>, SandboxStoreError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_ids: Vec<SandboxId> = candidates.iter().map(|(id, _)| *id).collect();
+    let candidate_generations: Vec<i64> = candidates.iter().map(|(_, g)| g.get()).collect();
+
+    let rows = sqlx::query_as::<_, SupersededCandidateExecutionRow>(sql!(
+        "WITH candidates(sandbox_id, candidate_generation) AS (
+             SELECT * FROM UNNEST($1::uuid[], $2::bigint[])
+         )
+         SELECT e.sandbox_id,
+                c.candidate_generation,
+                e.generation,
+                e.active,
+                (e.state = 'replaced') AS replaced,
+                (e.pod_materialized_at IS NOT NULL
+                    OR NULLIF(BTRIM(e.pod_uid), '') IS NOT NULL) AS materialized,
+                EXISTS (
+                    SELECT 1
+                      FROM node_k8s nk
+                     WHERE nk.node_id = $3
+                       AND NULLIF(BTRIM(e.k8s_node_name), '') IS NOT NULL
+                       AND nk.k8s_node_name = e.k8s_node_name
+                ) AS recorded_on_node
+           FROM candidates c
+           JOIN sandbox_k8s_executions e
+             ON e.sandbox_id = c.sandbox_id
+            AND e.generation >= c.candidate_generation"
+    ))
+    .bind(&candidate_ids)
+    .bind(&candidate_generations)
+    .bind(node_id)
+    .fetch_all(executor.into_sqlx())
+    .await?;
+
+    let mut by_candidate: BTreeMap<(SandboxId, i64), Vec<SupersededCandidateExecutionRow>> =
+        BTreeMap::new();
+    for row in rows {
+        by_candidate
+            .entry((row.sandbox_id, row.candidate_generation))
+            .or_default()
+            .push(row);
+    }
+
+    let mut superseded = Vec::new();
+    for &(sandbox_id, generation) in candidates {
+        let Some(candidate_rows) = by_candidate.get(&(sandbox_id, generation.get())) else {
+            continue;
+        };
+        let Some(own_row) = candidate_rows
+            .iter()
+            .find(|row| row.generation == generation.get())
+        else {
+            continue;
+        };
+        if !own_row.recorded_on_node || own_row.active {
+            continue;
+        }
+        let supersession_rows: Vec<ExecutionSupersessionRow> = candidate_rows
+            .iter()
+            .map(|row| ExecutionSupersessionRow {
+                generation: row.generation,
+                active: row.active,
+                replaced: row.replaced,
+                materialized: row.materialized,
+            })
+            .collect();
+        if execution_generation_superseded(&supersession_rows, generation.get()) {
+            superseded.push((sandbox_id, generation));
+        }
+    }
+    Ok(superseded)
+}
+
+#[cfg(test)]
+mod tests;

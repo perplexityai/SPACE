@@ -2537,6 +2537,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             pool_reserved_sandbox_id.to_string(),
         ],
         role: Some(ProtoNodeRole::Worker as i32),
+        local_sandbox_facts: Vec::new(),
     });
     request.extensions_mut().insert(TcpConnectInfo {
         local_addr: None,
@@ -2577,6 +2578,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             pool_reserved_sandbox_id.to_string(),
         ],
         role: Some(ProtoNodeRole::Worker as i32),
+        local_sandbox_facts: Vec::new(),
     });
     request.extensions_mut().insert(TcpConnectInfo {
         local_addr: None,
@@ -2599,6 +2601,155 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         response.deleted_sandbox_ids,
         vec![missing_sandbox_id.to_string()],
     );
+    assert!(
+        response.irrelevant_sandboxes.is_empty(),
+        "requests omitting local_sandbox_facts (old node-ctl) must receive empty irrelevant_sandboxes"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_local_facts()
+-> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let other_node_id = NodeId::new();
+    let node_addr = IpAddr::from([10, 0, 2, 11]);
+    insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.2.11").await?;
+    insert_data_plane_worker_node(&fixture.db.pool, other_node_id, "10.0.2.12").await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2), ($3, $4)"
+    ))
+    .bind(node_id)
+    .bind("k8s-desired-this")
+    .bind(other_node_id)
+    .bind("k8s-desired-other")
+    .execute(&fixture.db.pool)
+    .await?;
+
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+
+    // 1. Not placed here: sandbox is started on other_node_id; this node reports CREATED.
+    let placed_elsewhere_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        placed_elsewhere_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, placed_elsewhere_id, other_node_id, false).await?;
+
+    // 2. Superseded execution: gen 1 retired on this node, gen 2 active on other node.
+    let superseded_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        superseded_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, superseded_id, other_node_id, false).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (id, sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name,
+             state, active, terminated_at)
+         VALUES
+            ($1, $2, 1, $3, 'space-sandboxes', 'uid-old', 'k8s-desired-this',
+             'suspended', FALSE, NOW() - INTERVAL '1 minute'),
+            ($4, $2, 2, $5, 'space-sandboxes', 'uid-new', 'k8s-desired-other',
+             'running', TRUE, NULL)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(superseded_id)
+    .bind(format!("sbx-old-{superseded_id}"))
+    .bind(Uuid::now_v7())
+    .bind(format!("sbx-new-{superseded_id}"))
+    .execute(&fixture.db.pool)
+    .await?;
+
+    // 3. Active on this node: must remain in `sandboxes`, never in `irrelevant_sandboxes`.
+    let active_here_id = SandboxId::new();
+    create_sandbox(
+        &fixture.db.pool,
+        active_here_id,
+        seeded_owner(),
+        "k8s",
+        "base",
+        Some(&network_policy),
+    )
+    .await?;
+    start_created_sandbox_on(&fixture.db.pool, active_here_id, node_id, false).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (id, sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name,
+             state, active)
+         VALUES
+            ($1, $2, 1, $3, 'space-sandboxes', 'uid-live', 'k8s-desired-this',
+             'running', TRUE)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(active_here_id)
+    .bind(format!("sbx-live-{active_here_id}"))
+    .execute(&fixture.db.pool)
+    .await?;
+
+    let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
+        node_id: node_id.to_string(),
+        sandbox_ids: vec![
+            placed_elsewhere_id.to_string(),
+            superseded_id.to_string(),
+            active_here_id.to_string(),
+        ],
+        role: Some(ProtoNodeRole::Worker as i32),
+        local_sandbox_facts: vec![
+            crate::proto::NodeLocalSandboxFact {
+                sandbox_id: placed_elsewhere_id.to_string(),
+                lifecycle: NodeLocalSandboxLifecycle::Created as i32,
+                execution_generation: None,
+            },
+            crate::proto::NodeLocalSandboxFact {
+                sandbox_id: superseded_id.to_string(),
+                lifecycle: NodeLocalSandboxLifecycle::Started as i32,
+                execution_generation: Some(1),
+            },
+            crate::proto::NodeLocalSandboxFact {
+                sandbox_id: active_here_id.to_string(),
+                lifecycle: NodeLocalSandboxLifecycle::Started as i32,
+                execution_generation: Some(1),
+            },
+        ],
+    });
+    request.extensions_mut().insert(TcpConnectInfo {
+        local_addr: None,
+        remote_addr: Some(SocketAddr::from((node_addr, 49000))),
+    });
+
+    let response = fixture
+        .service
+        .get_node_sandbox_desired_state(request)
+        .await?
+        .into_inner();
+    assert_eq!(response.sandboxes.len(), 1);
+    assert_eq!(response.sandboxes[0].sandbox_id, active_here_id.to_string());
+    assert!(response.deleted_sandbox_ids.is_empty());
+    assert_eq!(response.irrelevant_sandboxes.len(), 2);
+    assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+        entry.sandbox_id == placed_elsewhere_id.to_string()
+            && entry.reason == IrrelevantSandboxReason::NotPlacedHereNeverRan as i32
+            && entry.execution_generation.is_none()
+    }));
+    assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+        entry.sandbox_id == superseded_id.to_string()
+            && entry.reason == IrrelevantSandboxReason::ExecutionSuperseded as i32
+            && entry.execution_generation == Some(1)
+    }));
     Ok(())
 }
 

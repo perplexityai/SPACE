@@ -42,6 +42,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             node_id: node_id.to_string(),
             sandbox_ids,
             role: proto_node_role(node_role),
+            local_sandbox_facts: Vec::new(),
         })
         .await
         .map_err(|error| format!("cluster sandbox desired-state refresh failed: {error}"))?

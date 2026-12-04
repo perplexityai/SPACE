@@ -1055,6 +1055,7 @@ impl ClusterApi for ClusterApiService {
             return Ok(Response::new(GetNodeSandboxDesiredStateResponse {
                 sandboxes: Vec::new(),
                 deleted_sandbox_ids: Vec::new(),
+                irrelevant_sandboxes: Vec::new(),
             }));
         }
 
@@ -1208,12 +1209,119 @@ impl ClusterApi for ClusterApiService {
             );
         }
 
+        let mut irrelevant_sandboxes = Vec::new();
+        if deleted_partition_enabled() && !request.local_sandbox_facts.is_empty() {
+            let mut seen_fact_ids = std::collections::BTreeSet::new();
+            let mut not_placed_candidates = Vec::new();
+            let mut superseded_candidates = Vec::new();
+            for fact in &request.local_sandbox_facts {
+                let Ok(sandbox_id) = fact.sandbox_id.parse::<SandboxId>() else {
+                    continue;
+                };
+                if !by_id.contains_key(&sandbox_id)
+                    || pool_reserved.contains(&sandbox_id)
+                    || !seen_fact_ids.insert(sandbox_id)
+                {
+                    continue;
+                }
+                match NodeLocalSandboxLifecycle::try_from(fact.lifecycle).ok() {
+                    Some(
+                        NodeLocalSandboxLifecycle::Created | NodeLocalSandboxLifecycle::Restoring,
+                    ) => {
+                        not_placed_candidates.push(sandbox_id);
+                    }
+                    Some(
+                        NodeLocalSandboxLifecycle::Started | NodeLocalSandboxLifecycle::Paused,
+                    ) => {
+                        if let Some(generation) = fact
+                            .execution_generation
+                            .and_then(|value| {
+                                pplx_space_sandbox_model::ExecutionGeneration::new(value).ok()
+                            })
+                        {
+                            superseded_candidates.push((sandbox_id, generation));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let not_placed_ids = if not_placed_candidates.is_empty() {
+                Vec::new()
+            } else {
+                pplx_space_sandbox_store::node_desired_state::not_placed_here_never_ran(
+                    &self.db,
+                    &not_placed_candidates,
+                    origin.id,
+                )
+                .await
+                .map_err(|err| {
+                    Status::internal(format!("query not-placed-here irrelevant sandboxes: {err}"))
+                })?
+            };
+            let superseded_pairs = if superseded_candidates.is_empty() {
+                Vec::new()
+            } else {
+                pplx_space_sandbox_store::node_desired_state::superseded_executions(
+                    &self.db,
+                    &superseded_candidates,
+                    origin.id,
+                )
+                .await
+                .map_err(|err| {
+                    Status::internal(format!("query superseded irrelevant sandboxes: {err}"))
+                })?
+            };
+
+            let not_placed_count = not_placed_ids.len();
+            let superseded_count = superseded_pairs.len();
+            irrelevant_sandboxes.extend(not_placed_ids.into_iter().map(|sandbox_id| {
+                IrrelevantSandbox {
+                    sandbox_id: sandbox_id.to_string(),
+                    reason: IrrelevantSandboxReason::NotPlacedHereNeverRan as i32,
+                    execution_generation: None,
+                }
+            }));
+            irrelevant_sandboxes.extend(superseded_pairs.into_iter().map(
+                |(sandbox_id, generation)| IrrelevantSandbox {
+                    sandbox_id: sandbox_id.to_string(),
+                    reason: IrrelevantSandboxReason::ExecutionSuperseded as i32,
+                    execution_generation: Some(generation.get()),
+                },
+            ));
+
+            let irrelevant_count = irrelevant_sandboxes.len();
+            if deleted_partition_should_suppress(irrelevant_count, requested_count) {
+                tracing::error!(
+                    node_id = %origin.display_id,
+                    requested_sandbox_count = requested_count,
+                    irrelevant_sandbox_count = irrelevant_count,
+                    suppress_threshold,
+                    "implausibly many requested sandboxes classified as irrelevant; suppressing \
+                     irrelevant_sandboxes — investigate database staleness or node identity \
+                     mapping before re-enabling irrelevant local sandbox eviction"
+                );
+                crate::metrics::reconcile::sandbox_desired_state_irrelevant_suppressed();
+                irrelevant_sandboxes.clear();
+            } else {
+                crate::metrics::reconcile::sandbox_desired_state_irrelevant_reported(
+                    crate::metrics::reconcile::IrrelevantSandboxMetricReason::NotPlacedHereNeverRan,
+                    not_placed_count as u64,
+                );
+                crate::metrics::reconcile::sandbox_desired_state_irrelevant_reported(
+                    crate::metrics::reconcile::IrrelevantSandboxMetricReason::ExecutionSuperseded,
+                    superseded_count as u64,
+                );
+            }
+        }
+
         Ok(Response::new(GetNodeSandboxDesiredStateResponse {
             sandboxes,
             deleted_sandbox_ids: deleted_sandbox_ids
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            irrelevant_sandboxes,
         }))
     }
 

@@ -666,10 +666,63 @@ message RuntimeEnvironmentDesiredPolicy {
   optional bool legacy_unbound_allowed = 4;
 }
 
+// Node-local sandbox lifecycle reported by `node-ctl` so the control plane can
+// evaluate whether a local record is provably irrelevant on this node.
+// `SUSPENDED` is intentionally absent: a local suspended capture is governed
+// by the durable-copy pin contract, not by execution supersession.
+enum NodeLocalSandboxLifecycle {
+  NODE_LOCAL_SANDBOX_LIFECYCLE_UNSPECIFIED = 0;
+  NODE_LOCAL_SANDBOX_LIFECYCLE_CREATED = 1;
+  NODE_LOCAL_SANDBOX_LIFECYCLE_STARTED = 2;
+  NODE_LOCAL_SANDBOX_LIFECYCLE_PAUSED = 3;
+  NODE_LOCAL_SANDBOX_LIFECYCLE_RESTORING = 4;
+}
+
+// One local sandbox record summary sent by a node on
+// `GetNodeSandboxDesiredStateRequest`.
+message NodeLocalSandboxFact {
+  string sandbox_id = 1;
+  NodeLocalSandboxLifecycle lifecycle = 2;
+  // Positive control-plane execution generation recorded on the local runtime,
+  // when known (`STARTED` / `PAUSED`). Absent or non-positive values are never
+  // eligible for `EXECUTION_SUPERSEDED`.
+  optional int64 execution_generation = 3;
+}
+
+// Why a local sandbox record on the requesting node is provably irrelevant
+// even though its `sandboxes` row still exists in the cluster.
+enum IrrelevantSandboxReason {
+  IRRELEVANT_SANDBOX_REASON_UNSPECIFIED = 0;
+  // The local `STARTED` or `PAUSED` runtime's execution generation was
+  // recorded on this node, is retired, and is superseded under the same
+  // predicate `BeginArtifactBackup`'s generation fence enforces, so its VM
+  // state can never become durable.
+  IRRELEVANT_SANDBOX_REASON_EXECUTION_SUPERSEDED = 1;
+  // The local `CREATED` or unmarked `RESTORING` record belongs to a sandbox
+  // that is not placed on this node, has no creating/restoring lifecycle or
+  // restore lease, has no warm-pool reservation, and has no active execution
+  // on this node or with an unrecorded/unresolved node.
+  IRRELEVANT_SANDBOX_REASON_NOT_PLACED_HERE_NEVER_RAN = 2;
+}
+
+// One sandbox that the control plane proved irrelevant on the requesting node.
+message IrrelevantSandbox {
+  string sandbox_id = 1;
+  IrrelevantSandboxReason reason = 2;
+  // Populated for `IRRELEVANT_SANDBOX_REASON_EXECUTION_SUPERSEDED` with the
+  // exact retired execution generation that was proved superseded so the node
+  // can compare-and-swap against its current local runtime generation.
+  optional int64 execution_generation = 3;
+}
+
 message GetNodeSandboxDesiredStateRequest {
   string node_id = 1;
   repeated string sandbox_ids = 2;
   optional NodeRole role = 3;
+  // Optional node-local facts for a subset of `sandbox_ids` so the control
+  // plane can populate `irrelevant_sandboxes`. Older nodes omit this field and
+  // receive an empty `irrelevant_sandboxes` list.
+  repeated NodeLocalSandboxFact local_sandbox_facts = 4;
 }
 
 message SandboxDesiredState {
@@ -713,6 +766,12 @@ message GetNodeSandboxDesiredStateResponse {
   // list is not a liveness signal, so consumers must only act on explicit
   // membership.
   repeated string deleted_sandbox_ids = 2;
+  // Requested sandboxes whose `sandboxes` row still exists, but whose local
+  // record on the requesting node is provably irrelevant based on
+  // `local_sandbox_facts` and primary-database state. Empty when
+  // `local_sandbox_facts` is empty, when the kill switch is off, or when the
+  // plausibility guard suppresses the list.
+  repeated IrrelevantSandbox irrelevant_sandboxes = 3;
 }
 
 // ── Data-plane session routes ──────────────────────────────────────────────
