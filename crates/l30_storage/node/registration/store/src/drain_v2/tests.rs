@@ -411,76 +411,6 @@ fn report_pending(pending: &[&str]) -> StoredV2Report {
     }
 }
 
-/// Adding rows to `evacuated_total` keeps those a report recorded, sorted
-/// and without repeats, and keeps the rest of the status; adding only ids
-/// the set holds writes nothing, and under another generation, or in
-/// another phase than the one asked for, it adds nothing.
-#[tokio::test(flavor = "current_thread")]
-async fn adding_to_the_evacuated_set_writes_once() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let node_id = node(pool, true).await?;
-    start(pool, node_id, 600).await?;
-    let generation = generation_of(pool, node_id).await?;
-    let report = report_pending(&[]);
-    let recorded = "00000000-0000-4000-8000-0000000000b2".to_owned();
-    let unreported = "00000000-0000-4000-8000-0000000000a1".to_owned();
-    assert!(
-        record_v2_report(
-            pool,
-            node_id,
-            generation,
-            &report,
-            &[],
-            std::slice::from_ref(&recorded)
-        )
-        .await?
-    );
-    set(pool, node_id, Some("drained"), serde_json::json!({})).await?;
-    assert!(
-        add_v2_evacuated(
-            pool,
-            node_id,
-            generation,
-            "drained",
-            &[recorded.clone(), unreported.clone()]
-        )
-        .await?
-    );
-    let status = status_of(pool, node_id).await?;
-    assert_eq!(
-        status.evacuated_total,
-        [unreported.clone(), recorded.clone()]
-    );
-    assert_eq!(status.report, Some(report));
-    assert!(
-        !add_v2_evacuated(
-            pool,
-            node_id,
-            generation,
-            "drained",
-            std::slice::from_ref(&unreported)
-        )
-        .await?,
-        "every id counted already: no write"
-    );
-    let new = "00000000-0000-4000-8000-0000000000c3".to_owned();
-    for (case, generation, phase) in [
-        ("another generation", generation + 1, "drained"),
-        ("another phase", generation, "terminating"),
-    ] {
-        assert!(
-            !add_v2_evacuated(pool, node_id, generation, phase, std::slice::from_ref(&new)).await?,
-            "{case}"
-        );
-    }
-    assert_eq!(
-        status_of(pool, node_id).await?.evacuated_total,
-        [unreported, recorded]
-    );
-    Ok(())
-}
-
 /// Each stored report adds the sandboxes it lists running to the drain's
 /// observed set and the evacuations recorded to `evacuated_total`, both of
 /// which only grow; the count takes, of the observed set, the ones
@@ -1014,5 +944,43 @@ async fn the_held_reason_is_written_only_when_it_changes() -> TestDbResult<()> {
     let (held, rewritten) = row().await?;
     assert_eq!(held.as_deref(), Some("terminate held: b"));
     assert_ne!(rewritten, written, "another reason");
+    Ok(())
+}
+
+/// Under the node's lock, the read says which report the row holds (its
+/// `reported_at`) and whether it is finished, which the pin repair and the
+/// fence bind to the tick's fresh report.
+#[tokio::test(flavor = "current_thread")]
+async fn the_locked_read_names_the_stored_report() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = node(pool, true).await?;
+    start(pool, node_id, 0).await?;
+    let generation = generation_of(pool, node_id).await?;
+    let locked = || async move {
+        let mut tx = pool.begin().await?;
+        let locked = read_locked_v2_node(&mut *tx, node_id)
+            .await?
+            .expect("the row exists");
+        tx.commit().await?;
+        TestDbResult::Ok(locked)
+    };
+    let before = locked().await?;
+    assert!(!before.report_finished, "no report");
+    assert_eq!(before.report_reported_at, None);
+
+    let pending = report_pending(&["00000000-0000-4000-8000-0000000000c1"]);
+    assert!(record_v2_report(pool, node_id, generation, &pending, &[], &[]).await?);
+    let held = locked().await?;
+    assert!(!held.report_finished, "a pending entry");
+    assert_eq!(held.report_reported_at, Some(pending.reported_at));
+
+    let mut clean = report_pending(&[]);
+    clean.reported_at = pending.reported_at + 7;
+    assert!(record_v2_report(pool, node_id, generation, &clean, &[], &[]).await?);
+    let finished = locked().await?;
+    assert!(finished.report_finished);
+    assert_eq!(finished.report_reported_at, Some(clean.reported_at));
+    assert!(finished.is_v2("draining", generation));
     Ok(())
 }

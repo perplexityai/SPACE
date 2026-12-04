@@ -1900,6 +1900,145 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
+/// A suspended row named by the node's `target_node_id`, pinned to a ready,
+/// stored full capture: one the drain's pin repair proves.
+#[cfg(feature = "kubernetes")]
+async fn releasable_pin(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    id: pplx_space_sandbox_model::SandboxId,
+    artifact: uuid::Uuid,
+) -> TestResult {
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET target_node_id = $2, current_local_artifact_id = $3,
+                current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(node)
+    .bind(artifact)
+    .execute(pool)
+    .await?;
+    let snapshot: uuid::Uuid = sqlx::query_scalar(sql!(
+        "INSERT INTO snapshots
+            (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+             artifact_origin, org_id)
+         SELECT $3, id, 'full', 'ready', NOW() - INTERVAL '1 minute', $2, 'full', 'suspend',
+                org_id
+           FROM sandboxes WHERE id = $1
+         RETURNING id"
+    ))
+    .bind(id)
+    .bind(artifact)
+    .bind(uuid::Uuid::now_v7())
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM snapshots WHERE id = $1"
+    ))
+    .bind(snapshot)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A report's evacuations prove a placement only on the exact full capture
+/// listed for it. Each of three rows the pin repair would otherwise prove,
+/// each with a ready full capture, is listed with evidence the admin API
+/// rejects: a valid sandbox id with an artifact id that doesn't parse, one
+/// listed with a non-full kind, and one listed twice with different
+/// captures. Each is invalid evidence, so the answer is 200 `unknown`, and
+/// its placement is not counted released: it is named as a reference that
+/// holds the node. A fourth such row listed once, on its own capture, is
+/// released and named nowhere.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement() -> TestResult {
+    use pplx_space_sandbox_model::SandboxId;
+    let [unparseable, not_full, conflicting, proven] = [(); 4].map(|()| SandboxId::new());
+    let artifacts = [(); 4].map(|()| uuid::Uuid::now_v7());
+    let entry = |id: SandboxId, artifact: String, kind: ArtifactKind| DrainEvacuated {
+        sandbox_id: id.to_string(),
+        artifact_id: artifact,
+        artifact_kind: kind as i32,
+    };
+    let mut response = full_empty();
+    response.report.as_mut().unwrap().evacuated.extend([
+        entry(
+            unparseable,
+            "not-an-artifact".to_owned(),
+            ArtifactKind::Full,
+        ),
+        entry(not_full, artifacts[1].to_string(), ArtifactKind::Disk),
+        // The row's own capture listed last, so only the conflict, not a
+        // first or last entry winning, keeps the placement.
+        entry(
+            conflicting,
+            uuid::Uuid::now_v7().to_string(),
+            ArtifactKind::Full,
+        ),
+        entry(conflicting, artifacts[2].to_string(), ArtifactKind::Full),
+        entry(proven, artifacts[3].to_string(), ArtifactKind::Full),
+    ]);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "conflicting".to_owned(),
+            Ok(response),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "conflicting").await?;
+    heartbeat(pool, node).await?;
+    for (id, artifact) in [unparseable, not_full, conflicting, proven]
+        .into_iter()
+        .zip(artifacts)
+    {
+        releasable_pin(pool, node, id, artifact).await?;
+    }
+    let (status, body) =
+        answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "unknown", "{body}");
+    let named = |id: SandboxId| -> Vec<String> {
+        body["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|reason| {
+                reason["sandbox_id"]
+                    .as_str()
+                    .is_some_and(|named| named.contains(&id.as_uuid().to_string()))
+            })
+            .map(|reason| reason["code"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert!(
+        reasons(&body)
+            .iter()
+            .filter(|(code, _)| *code == "invalid_evidence")
+            .count()
+            >= 3,
+        "{body}"
+    );
+    for id in [unparseable, not_full, conflicting] {
+        assert!(
+            named(id).iter().any(|code| code == "phantom_reference"),
+            "{id}: its placement still holds the node: {body}"
+        );
+    }
+    assert_eq!(named(proven), Vec::<String>::new(), "{body}");
+    Ok(())
+}
+
 struct IdentityChangesDuringPreview(NodeId, pplx_space_postgres_pool::Db);
 
 impl V2DrainProbe for IdentityChangesDuringPreview {

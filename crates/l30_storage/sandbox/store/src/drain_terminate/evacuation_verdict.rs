@@ -16,8 +16,16 @@
 //! snapshot timestamp), the placement-fresh one on the row as it is and the
 //! restore-retry one as a user wake's claim leaves it. Both must pick the
 //! reported artifact, with no other candidate tied at the same timestamp,
-//! at a location that parses as a storage URI. The pick is compared with the
-//! report after it is made: a ready copy of another artifact never stands
+//! at a location that parses as a storage URI. That is what the catalog's
+//! selection picks: a wake skips it only when the current pod, a
+//! still-active execution's, carries the restore storage URI annotation, a
+//! remote storage URI, which it reuses; a pod with only the source-node
+//! annotation still takes the URI from the catalog. The verdict doesn't ask
+//! that no active execution is left: one on another node's name, or with no
+//! node name, keeps its pod, whose restore storage URI annotation a wake
+//! reuses when the pod has one. The pick is compared
+//! with the report after it is made: a ready copy of another artifact never
+//! stands
 //! in for the reported one, since the node may hold
 //! a newer capture than the catalog's. Any other row is released only when
 //! it is gone or terminal, or when an active execution of it is bound to
@@ -74,22 +82,22 @@ pub enum ReleaseReason {
 /// selection picks it ([`crate::restore_source::suspend_restore_candidate`],
 /// newest by snapshot timestamp).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WakePick {
+pub(super) struct WakePick {
     /// The picked snapshot's local artifact, and its kind.
-    artifact_id: Option<Uuid>,
-    artifact_kind: Option<String>,
+    pub(super) artifact_id: Option<Uuid>,
+    pub(super) artifact_kind: Option<String>,
     /// Its storage connection string, unvalidated.
-    storage_uri: String,
+    pub(super) storage_uri: String,
     /// Another candidate shares its timestamp with another artifact, kind
     /// or location: the selection's order can't say which a wake loads.
-    tied: bool,
+    pub(super) tied: bool,
 }
 
 impl WakePick {
     /// The pick is exactly the reported full artifact, unambiguous, at a
     /// location that parses as a storage URI, as the wake requires before
     /// it hands the location to a node.
-    fn restores(&self, reported: Uuid) -> bool {
+    pub(super) fn restores(&self, reported: Uuid) -> bool {
         !self.tied
             && self.artifact_id == Some(reported)
             && self.artifact_kind.as_deref() == Some("full")
@@ -296,7 +304,7 @@ struct FactsRow {
 }
 
 /// One selector's pick from its four columns: none when it picks nothing.
-fn pick(
+pub(super) fn pick(
     artifact_id: Option<Uuid>,
     artifact_kind: Option<String>,
     uri: Option<String>,
@@ -314,7 +322,7 @@ fn pick(
 /// for the `sandboxes`-shaped row aliased `sandbox`: its newest candidate by
 /// snapshot timestamp, and whether another candidate ties it with another
 /// artifact, kind or location.
-fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
+pub(super) fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
     let candidate = suspend_restore_candidate(selector, sandbox, "sn", "ssl");
     format!(
         "LEFT JOIN LATERAL (

@@ -1,6 +1,6 @@
 //! Read-only evidence for starting a v2 drain. Not a termination guard.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
@@ -654,10 +654,53 @@ pub(super) async fn read_postgres(
         readiness.push(Code::StaleHeartbeat, Source::Postgres, None, None);
     }
 
+    // The report's evacuations, parsed and checked before anything uses
+    // them: the preview proves a listed row only on the exact capture
+    // listed, so a sandbox with an entry that doesn't parse, or with two
+    // different captures, is never read as unlisted, and its placement
+    // isn't released.
+    let mut candidates = BTreeMap::<SandboxId, Uuid>::new();
+    let mut unproven = BTreeSet::<SandboxId>::new();
+    for entry in &report.evacuated {
+        let (Ok(id), Ok(artifact), Ok(ArtifactKind::Full)) = (
+            entry.sandbox_id.parse(),
+            entry.artifact_id.parse(),
+            ArtifactKind::try_from(entry.artifact_kind),
+        ) else {
+            if let Ok(id) = entry.sandbox_id.parse() {
+                unproven.insert(id);
+            }
+            readiness.push(
+                Code::InvalidEvidence,
+                Source::Node,
+                None,
+                Some("invalid reported evacuation".into()),
+            );
+            continue;
+        };
+        if candidates
+            .insert(id, artifact)
+            .is_some_and(|previous| previous != artifact)
+        {
+            unproven.insert(id);
+            readiness.push(
+                Code::InvalidEvidence,
+                Source::Node,
+                Some(id),
+                Some("conflicting reported artifacts".into()),
+            );
+        }
+    }
+    let listed: HashMap<SandboxId, Uuid> = candidates
+        .iter()
+        .filter(|(id, _)| !unproven.contains(id))
+        .map(|(&id, &artifact)| (id, artifact))
+        .collect();
     let evidence = preview_node_references(
         &mut tx,
         node_id,
         node_name,
+        &listed,
         i64::try_from(RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()).unwrap_or(i64::MAX),
         u32::try_from(EVIDENCE_LIMIT).expect("readiness limit fits in u32"),
     )
@@ -698,6 +741,7 @@ pub(super) async fn read_postgres(
                 activation_in_flight: reference.activation_in_flight,
                 restore_in_flight: reference.restore_in_flight,
                 release_covers_references: reference.releases_placement
+                    && !unproven.contains(&reference.sandbox_id)
                     && (reference.executions_on_node == 0
                         || (reference.executions_on_node == 1
                             && reference.source_execution_id.is_some())),
@@ -725,33 +769,6 @@ pub(super) async fn read_postgres(
                 Source::Postgres,
                 Some(id),
                 Some("multiple warm-pool reservations for the same sandbox".into()),
-            );
-        }
-    }
-    let mut candidates = BTreeMap::<SandboxId, Uuid>::new();
-    for entry in &report.evacuated {
-        let (Ok(id), Ok(artifact), Ok(ArtifactKind::Full)) = (
-            entry.sandbox_id.parse(),
-            entry.artifact_id.parse(),
-            ArtifactKind::try_from(entry.artifact_kind),
-        ) else {
-            readiness.push(
-                Code::InvalidEvidence,
-                Source::Node,
-                None,
-                Some("invalid reported evacuation".into()),
-            );
-            continue;
-        };
-        if candidates
-            .insert(id, artifact)
-            .is_some_and(|previous| previous != artifact)
-        {
-            readiness.push(
-                Code::InvalidEvidence,
-                Source::Node,
-                Some(id),
-                Some("conflicting reported artifacts".into()),
             );
         }
     }
@@ -792,8 +809,8 @@ pub(super) async fn read_postgres(
 }
 
 /// The store returns fence holders and the facts needed to explain them.
-/// In particular, a durable release can only clear the exact placement and
-/// source execution that the fence transaction would release.
+/// In particular, a release can only clear the exact placement and source
+/// execution that the drain's pin repair would release, by its own proof.
 pub(super) struct Reference {
     pub lifecycle: Option<StoredSandboxLifecycle>,
     pub active_node_id: Option<NodeId>,

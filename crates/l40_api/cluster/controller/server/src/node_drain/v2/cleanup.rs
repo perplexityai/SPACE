@@ -130,9 +130,11 @@ pub(super) async fn fence<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
     generation: u64,
+    reported_at: i64,
+    held: &[(SandboxId, String)],
     gauges: Gauges,
 ) -> NodeOutcome {
-    match sink.fence(node, generation).await {
+    match sink.fence(node, generation, reported_at, held).await {
         Ok(Fence::Fenced(instance_id)) => {
             tracing::info!(
                 node_id = %node.id,
