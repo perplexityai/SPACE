@@ -157,11 +157,45 @@ install_test_runtime_dependencies() {
         apt-get install -y -qq --no-install-recommends "${packages[@]}"
 }
 
+# Succeeds when the Rust toolchain on PATH is exactly the version
+# rust-toolchain.toml pins and has cargo, clippy and rustfmt. Otherwise says
+# why not and fails. A named channel such as `stable` never matches. The pin's
+# targets are not checked: no step here builds for a target other than the host.
+system_rust_matches_pin() {
+    local pinned active component
+    pinned="$(grep -m1 -E '^[[:space:]]*channel[[:space:]]*=' \
+        "${REPO_ROOT}/rust-toolchain.toml" \
+        | sed -E 's/.*"([^"]*)".*/\1/')"
+    if ! [[ "${pinned}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Not using the system Rust toolchain: rust-toolchain.toml channel '${pinned}' is not an exact version."
+        return 1
+    fi
+    if ! command -v rustc &>/dev/null || ! command -v cargo &>/dev/null; then
+        echo "Not using the system Rust toolchain: rustc or cargo is absent."
+        return 1
+    fi
+    active="$(rustc --version | awk '{print $2}')"
+    if [ "${active}" != "${pinned}" ]; then
+        echo "Not using the system Rust toolchain: rustc is ${active}, rust-toolchain.toml pins ${pinned}."
+        return 1
+    fi
+    for component in clippy fmt; do
+        if ! cargo "${component}" --version &>/dev/null; then
+            echo "Not using the system Rust toolchain ${active}: cargo ${component} is missing."
+            return 1
+        fi
+    done
+    echo "using the system Rust toolchain ${active}, which matches rust-toolchain.toml; skipping rustup"
+}
+
 install_rust() {
     if command -v rustup &>/dev/null; then
         echo "rustup already installed"
         rustup show active-toolchain
     else
+        if system_rust_matches_pin; then
+            return
+        fi
         echo "Installing Rust via rustup..."
         curl_with_retries --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
         # shellcheck source=/dev/null
