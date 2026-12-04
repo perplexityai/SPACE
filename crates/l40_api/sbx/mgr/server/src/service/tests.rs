@@ -9956,7 +9956,7 @@ pub(crate) mod service_tests {
             .expect_err("wrong generation must refuse");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 
-        // Exact generation evicts with force_kill=true.
+        // Exact generation evicts via the durable DeleteRow cleanup path.
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&dispatched);
         *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, kill| {
@@ -9976,7 +9976,7 @@ pub(crate) mod service_tests {
         service.task_tracker.wait().await;
         assert_eq!(
             *dispatched.lock().unwrap(),
-            vec![(sandbox_id.clone(), true)]
+            vec![(sandbox_id.clone(), false)]
         );
         let db = service.db.lock().unwrap();
         assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
