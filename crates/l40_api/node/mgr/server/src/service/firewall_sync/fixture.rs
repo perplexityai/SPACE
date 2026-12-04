@@ -323,7 +323,7 @@ impl FirewallSync {
     /// assignment is applied to the lease's slot and read back in the
     /// namespace the launcher opens; every refusal comes before dispatch.
     pub(in crate::service) async fn start<T>(
-        &self,
+        self: &Arc<Self>,
         pool: &Arc<NetworkPool>,
         lease: &SlotInfo,
         namespace: &Path,
@@ -393,19 +393,28 @@ impl FirewallSync {
             }),
             skip_matching: false,
         };
-        let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
-        // A dropped start detaches its nft job, which keeps the slot until it
-        // ends, so a pass meanwhile reads it busy. Its result isn't remembered,
-        // so the census judges that slot by its table.
+        let (sync, applying) = (self.clone(), pool.clone());
+        let (generation, slot_id) = (accepted.generation, lease.slot);
+        // In the same tracked work as the nft job, so a dropped start's result
+        // is still remembered. That job keeps the slot until it ends, so a pass
+        // meanwhile reads it busy.
         let report = pool
-            .apply_firewall_rules_with(&self.assignments, request, host, nft)
-            .await;
-        self.wanted.send_if_modified(|wanted| match wanted {
-            Some(wanted) if wanted.generation == accepted.generation => {
-                remember(&mut wanted.refused, lease.slot, &report)
-            }
-            _ => false,
-        });
+            .task_tracker
+            .spawn(async move {
+                let (host, nft) = (sync.fixture.host.clone(), sync.fixture.nft.clone());
+                let report = applying
+                    .apply_firewall_rules_with(&sync.assignments, request, host, nft)
+                    .await;
+                sync.wanted.send_if_modified(|wanted| match wanted {
+                    Some(wanted) if wanted.generation == generation => {
+                        remember(&mut wanted.refused, slot_id, &report)
+                    }
+                    _ => false,
+                });
+                report
+            })
+            .await
+            .and_then(|report| report);
         let attempt = match report {
             Ok(SlotFirewallReport::Attempted(attempt)) if attempt.verified() => attempt,
             report => {
