@@ -13,6 +13,8 @@ use pplx_space_firewall_rules_model::{FirewallRuleRevision, RuleId};
 use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
+pub mod cases;
+#[cfg(target_os = "linux")]
 pub mod install;
 #[cfg(target_os = "linux")]
 pub mod trial;

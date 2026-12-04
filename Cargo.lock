@@ -7801,6 +7801,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-node-mgr-nft-check"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-node-mgr",
+]
+
+[[package]]
 name = "pplx-space-node-mgr-protocol"
 version = "0.8.2"
 dependencies = [

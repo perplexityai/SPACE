@@ -75,6 +75,10 @@ BUILDX_RM_TIMEOUT_SECONDS = 60
 # Bounds mirror-images.sh's lookup of a Dockerfile's mirrored bases, which
 # inspects each one in the mirror; past it, the build uses the FROM images.
 MIRROR_LOOKUP_TIMEOUT_SECONDS = 120
+# Tries node-manager's firewall rule cases with the worker image's own nft,
+# each case within 5 seconds.
+WORKER_NFT_CHECK = "/opt/space/bin/space-nodemgr-nft-check"
+WORKER_NFT_CHECK_TIMEOUT_SECONDS = 60
 # Downstream builder subclasses still read these during their compatibility transition.
 MAIN_HISTORY_DEPTH = 100
 MAIN_HISTORY_READ_ATTEMPTS = 3
@@ -130,6 +134,7 @@ RUST_ARTIFACT_BINARIES = {
         "space-buildmgr-svc",
         "space-tmplmgr",
         "space-nodemgr-svc",
+        "space-nodemgr-nft-check",
         "space-sbxmgr",
         "space-nodectl",
         "space-sbxmgr-svc",
@@ -1974,13 +1979,70 @@ class BundleBuilder:
         self.maybe_append_cache_import(command, feature, "image")
         self.maybe_append_cache_export(command, feature, "image", targets=targets[:1])
 
-        run_buildx(
-            command,
-            push=publish,
-            context=self.source_root,
-            published=(lambda: self.push_reached_registry(feature)) if publish else None,
-        )
+        published = (lambda: self.push_reached_registry(feature)) if publish else None
+        if feature == "worker":
+            self.build_checked_worker_image(
+                command, output_refs[0], targets if publish else [], published
+            )
+        else:
+            run_buildx(command, push=publish, context=self.source_root, published=published)
         self.check_cache_written(command, feature, "image")
+
+    def build_checked_worker_image(
+        self,
+        command: list[str],
+        ref: str,
+        targets: list[Target],
+        published: Callable[[], bool] | None,
+    ) -> None:
+        """Loads the image and checks its nft; only then pushes it to `targets`,
+        a rebuild from the cache, and confirms each holds the checked image."""
+        with tempfile.TemporaryDirectory() as directory:
+            metadata = Path(directory) / "metadata.json"
+            run_buildx(
+                [*command, "--metadata-file", str(metadata)],
+                push=False,
+                context=self.source_root,
+            )
+            written = json.loads(metadata.read_text()) if metadata.exists() else {}
+            checked = written.get("containerimage.digest")
+        if targets and not checked:
+            raise SystemExit("Buildx reported no digest for the worker image; not publishing it.")
+        print(f"--- :mag: Checking {ref}'s nft", flush=True)
+        try:
+            status = run(
+                [
+                    "docker", "run", "--rm", "--pull", "never", "--network", "none",
+                    "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
+                    ref, WORKER_NFT_CHECK,
+                ],
+                check=False,
+                timeout=WORKER_NFT_CHECK_TIMEOUT_SECONDS,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            status = f"no result in {WORKER_NFT_CHECK_TIMEOUT_SECONDS}s"
+        if status != 0:
+            raise SystemExit(
+                f"The worker image's nft failed the cases above ({status}); not publishing it."
+            )
+        if not targets:
+            return
+        # The load run exported the cache.
+        push_command: list[str] = []
+        args = iter(command)
+        for arg in args:
+            if arg == "--cache-to":
+                next(args, None)
+            else:
+                push_command.append(arg)
+        run_buildx(push_command, push=True, context=self.source_root, published=published)
+        for target in targets:
+            image = self.own_image(target, "worker")
+            if image is None or image.digest != checked:
+                raise SystemExit(
+                    f"{target.name} holds worker {image.digest if image else None}, not the "
+                    f"checked {checked}: its tag is unchecked; delete it before a re-run."
+                )
 
     def publish_space_bundle_image_message(self, feature: str) -> None:
         if not self.should_publish_bundle_images():

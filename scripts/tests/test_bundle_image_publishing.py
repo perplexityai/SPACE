@@ -193,7 +193,7 @@ class PublishingBuildTests(unittest.TestCase):
                 mock.patch.object(builder, "build_git_sha", return_value="unknown"),
                 mock.patch.object(bundle_builds, "registry_ref_exists", return_value=True),
                 mock.patch.object(bundle_builds, "run", side_effect=AssertionError("unexpected source lookup")),
-                mock.patch.object(bundle_builds, "run_buildx") as build,
+                mock.patch.object(builder, "build_checked_worker_image") as build,
             ):
                 builder.build_space_bundle_image("worker")
         self.assertIn("SPACE_GIT_SHA=unknown", build.call_args.args[0])
@@ -222,6 +222,85 @@ class PublishingBuildTests(unittest.TestCase):
         self.assertEqual(run_buildx.call_count, 1)
         self.assertIn(f"space-rust-artifact-api={artifact_context}", final_command)
         self.assertFalse(any("rust-content-" in arg for arg in final_command))
+
+
+class WorkerNftCheckTests(unittest.TestCase):
+    """The worker image is loaded and its nft checked before it is pushed."""
+
+    def build_worker(
+        self,
+        check_status: int = 0,
+        pushed: tuple[str | None, ...] = ("sha256:checked",),
+        digest: str | None = "sha256:checked",
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.calls: list[tuple] = []
+        calls = self.calls
+
+        def buildx(command, *, push, context, published=None):
+            calls.append(("push" if push else "load", list(command)))
+            if digest and "--metadata-file" in command:
+                path = Path(option_values(command, "--metadata-file")[0])
+                path.write_text(json.dumps({"containerimage.digest": digest}))
+
+        def docker_run(args, **kwargs):
+            calls.append(("check", list(args)))
+            return subprocess.CompletedProcess(args, check_status)
+
+        targets = [bundle_builds.Target(f"t{i}", ACCOUNT) for i in range(len(pushed))]
+        images = {
+            target.name: digest and bundle_builds.EcrImage("{}", OCI_MANIFEST, digest)
+            for target, digest in zip(targets, pushed)
+        }
+        with mock.patch.dict(os.environ, env or github_main_env(), clear=True):
+            builder = bundle_builds.BundleBuilder(["worker"])
+            builder.buildx_builder_name = "test-builder"
+            with (
+                mock.patch.object(builder, "build_git_sha", return_value="unknown"),
+                mock.patch.object(builder, "resolve_targets", return_value=targets),
+                mock.patch.object(
+                    builder, "own_image", side_effect=lambda target, _: images[target.name]
+                ),
+                mock.patch.object(bundle_builds, "registry_ref_exists", return_value=True),
+                mock.patch.object(bundle_builds, "run", side_effect=docker_run),
+                mock.patch.object(bundle_builds, "run_buildx", side_effect=buildx),
+            ):
+                builder.build_space_bundle_image("worker")
+
+    def kinds(self) -> list[str]:
+        return [kind for kind, _ in self.calls]
+
+    # Catches a push before the check, or a check of anything but the loaded
+    # tag, or a cache exported twice.
+    def test_the_image_is_loaded_checked_and_then_pushed(self) -> None:
+        self.build_worker()
+
+        self.assertEqual(self.kinds(), ["load", "check", "push"])
+        tag = f"{REGISTRY}/space/worker:{A}"
+        self.assertEqual(self.calls[1][1][-2:], [tag, bundle_builds.WORKER_NFT_CHECK])
+        self.assertIn("never", self.calls[1][1])
+        self.assertIn("--cache-to", self.calls[0][1])
+        self.assertNotIn("--cache-to", self.calls[2][1])
+
+    # Catches a failed check that still publishes, or a check skipped on a
+    # run that doesn't publish.
+    def test_a_failed_check_fails_the_build_and_never_pushes(self) -> None:
+        for env in (github_main_env(), github_dispatch_env()):
+            with self.assertRaisesRegex(SystemExit, "not publishing"):
+                self.build_worker(check_status=1, env=env)
+            self.assertEqual(self.kinds(), ["load", "check"])
+
+    # Catches a publish of an image whose digest buildx didn't report.
+    def test_an_unknown_digest_is_never_pushed(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "no digest"):
+            self.build_worker(digest=None)
+        self.assertEqual(self.kinds(), ["load"])
+
+    # Catches a registry holding another image, or none, passing silently.
+    def test_every_target_must_hold_the_checked_image(self) -> None:
+        for pushed in (("sha256:checked", "sha256:other"), ("sha256:checked", None)):
+            with self.assertRaisesRegex(SystemExit, "unchecked"):
+                self.build_worker(pushed=pushed)
 
 
 class OidcTokenTests(unittest.TestCase):

@@ -15,6 +15,7 @@ members = [
     "crates/l50_app/node/ctl/cli",
     "crates/l50_app/node/ctl/svc",
     "crates/l50_app/node/mgr/cli",
+    "crates/l50_app/node/mgr/nft/check",
     "crates/l50_app/node/mgr/svc",
     "crates/l50_app/node/runtime/manager/cli",
     "crates/l50_app/node/runtime/manager/svc",
