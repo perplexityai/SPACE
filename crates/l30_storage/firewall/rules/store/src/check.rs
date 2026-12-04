@@ -167,10 +167,14 @@ impl fmt::Display for Unproven {
                 round,
                 slot_id,
                 error,
-            } => write!(
-                f,
-                "round {round}: slot {slot_id} refused the install: {error}"
-            ),
+            } => {
+                write!(f, "round {round}: slot {slot_id} refused the install")?;
+                if error.is_empty() {
+                    Ok(())
+                } else {
+                    write!(f, ": {error}")
+                }
+            }
             Self::NoProof { round } => write!(
                 f,
                 "no current proof by the attempt deadline; last round {round}"
