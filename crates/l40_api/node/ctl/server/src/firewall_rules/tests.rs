@@ -244,9 +244,9 @@ fn asking(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRequest
     }
 }
 
-/// An unfavorable, incomplete answer to `round` about `generation`: slot 3
-/// enforces other rules, slot 9 is unread, and three managed namespaces are
-/// no slot's.
+/// An unfavorable, incomplete answer to `round` about `generation`: slot 1 is
+/// verified, slot 3 enforces other rules, slot 9 is unread, and three managed
+/// namespaces are no slot's.
 fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesResponse {
     let slot =
         |slot_id, slot_generation, outcome: Slot, reason: SlotReason| FirewallRulesSlotEvidence {
@@ -268,6 +268,7 @@ fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRespo
             slot_id: Some(9),
         }],
         slots: vec![
+            slot(1, 4, Slot::Verified, SlotReason::Unspecified),
             slot(3, 5, Slot::Failed, SlotReason::RulesMismatch),
             slot(9, 2, Slot::Unknown, SlotReason::Unconfirmed),
         ],

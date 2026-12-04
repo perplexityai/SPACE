@@ -148,6 +148,9 @@ fn a_slot_gap_fits_only_its_unknown_reasons() {
         SlotOutcome::Verified,
         SlotOutcome::Applying,
         SlotOutcome::Failed(Failure::RulesMismatch),
+        SlotOutcome::Failed(Failure::InstallRefused {
+            error: "nft said no".into(),
+        }),
         SlotOutcome::Unknown(R::Ineligible),
         SlotOutcome::Unknown(R::NamespaceMissing),
         SlotOutcome::Unknown(R::NamespaceUnreadable),
