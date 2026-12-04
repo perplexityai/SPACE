@@ -1,0 +1,221 @@
+//! [`select_restore_source`] against Postgres across all four
+//! [`RestoreSourceMode`]s and [`RestoreSourcePlacement`]s.
+
+use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::RestoreSourceMode::{self, NewestFull, NodeLookup, PlacementFresh, Retry};
+use super::{
+    RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+    unordered_restore_source_message,
+};
+
+struct H<'a>(&'a PgPool);
+
+impl H<'_> {
+    async fn sb(&self, lc: &str, lcm: Option<i32>, plm: Option<i32>) -> TestResult<SandboxId> {
+        let id = SandboxId::new();
+        sqlx::query(sql!(
+            "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation, lifecycle_changed_at, placement_changed_at)
+             VALUES ($1, $2::UUID, $3::UUID, $4, 1, COALESCE(NOW() - make_interval(mins => $5::INT), NOW()), NOW() - make_interval(mins => $6::INT))"
+        ))
+        .bind(id)
+        .bind(SEED_USER_ID)
+        .bind(SEED_ORG_ID)
+        .bind(lc)
+        .bind(lcm)
+        .bind(plm)
+        .execute(self.0)
+        .await?;
+        Ok(id)
+    }
+
+    async fn bk(
+        &self,
+        sb: SandboxId,
+        (art, o, st, g, m): (Option<Uuid>, &str, &str, Option<i64>, i32),
+    ) -> TestResult<SnapshotId> {
+        let id = SnapshotId::new();
+        sqlx::query(sql!(
+            "WITH s AS (
+                 INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind, artifact_origin, artifact_snapshot_name, generation, org_id)
+                 VALUES ($1, $2, 'full', $3, NOW() - make_interval(mins => $4::INT), $5, CASE WHEN $5::UUID IS NOT NULL THEN 'full' END, CASE WHEN $5::UUID IS NOT NULL THEN $6 END, CASE WHEN $5::UUID IS NOT NULL AND $6 = 'snapshot' THEN 'named' END, $7, $8) RETURNING id
+             ) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id) SELECT id, $9, $8 FROM s"
+        ))
+        .bind(id)
+        .bind(sb)
+        .bind(st)
+        .bind(m)
+        .bind(art)
+        .bind(o)
+        .bind(g)
+        .bind(SEED_ORG_ID)
+        .bind(format!("s3://t/{id}"))
+        .execute(self.0)
+        .await?;
+        Ok(id)
+    }
+
+    async fn rd(&self, sb: SandboxId, art: Uuid, g: Option<i64>, m: i32) -> TestResult<SnapshotId> {
+        self.bk(sb, (Some(art), "suspend", "ready", g, m)).await
+    }
+
+    async fn pin(&self, sb: SandboxId, art: Uuid) -> TestResult {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET current_local_artifact_id = $2, current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = $1"
+        ))
+        .bind(sb)
+        .bind(art)
+        .execute(self.0)
+        .await?;
+        Ok(())
+    }
+
+    async fn sel(&self, sb: SandboxId, mode: RestoreSourceMode) -> TestResult<Option<SnapshotId>> {
+        let got = select_restore_source(self.0, sb, mode, RestoreSourcePlacement::Any).await?;
+        Ok(got.selected().map(|s| s.snapshot_id))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H(&db.pool);
+    assert_eq!(
+        RestoreSourceMode::or_retry(PlacementFresh, false),
+        PlacementFresh
+    );
+    assert_eq!(RestoreSourceMode::or_retry(PlacementFresh, true), Retry);
+
+    let sb = h.sb("restoring", Some(5), Some(60)).await?;
+    let [a5, a6] = [Uuid::now_v7(), Uuid::now_v7()];
+    h.rd(sb, a5, Some(5), 40).await?;
+    let g6 = h.rd(sb, a6, Some(6), 30).await?;
+    h.rd(sb, a5, Some(5), 20).await?;
+    h.bk(sb, (Some(Uuid::now_v7()), "snapshot", "ready", None, 10))
+        .await?;
+    for mode in [PlacementFresh, NewestFull, Retry, NodeLookup] {
+        assert_eq!(h.sel(sb, mode).await?, Some(g6), "{mode:?}");
+    }
+
+    for (exec_mins, later_g, pinned, want_unord) in [
+        (None, None, false, true),
+        (Some(35_i32), Some(6_i64), false, true),
+        (Some(25_i32), Some(6_i64), false, false),
+        (None, None, true, false),
+    ] {
+        let csb = h.sb("suspended", Some(5), None).await?;
+        let [s_art, u_art] = [Uuid::now_v7(), Uuid::now_v7()];
+        h.rd(csb, s_art, Some(5), 40).await?;
+        let mut want_id = h.rd(csb, u_art, None, 30).await?;
+        if let Some(m) = exec_mins {
+            sqlx::query(sql!(
+                "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active, created_at)
+                 VALUES ($1, 6, $3, 'ns', 'terminated', FALSE, NOW() - make_interval(mins => $2::INT))"
+            ))
+            .bind(csb)
+            .bind(m)
+            .bind(format!("p6-{csb}"))
+            .execute(h.0)
+            .await?;
+        }
+        if let Some(g) = later_g {
+            want_id = h.rd(csb, Uuid::now_v7(), Some(g), 15).await?;
+        }
+        if pinned {
+            h.pin(csb, u_art).await?;
+        }
+        let res =
+            select_restore_source(h.0, csb, PlacementFresh, RestoreSourcePlacement::Any).await?;
+        if want_unord {
+            assert_eq!(res, RestoreSourceSelection::Unordered);
+            assert!(unordered_restore_source_message(csb).contains(&csb.to_string()));
+        } else {
+            assert_eq!(res.selected().map(|s| s.snapshot_id), Some(want_id));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H(&db.pool);
+
+    let pre_sb = h.sb("suspended", Some(10), Some(20)).await?;
+    let pre_art = Uuid::now_v7();
+    h.rd(pre_sb, pre_art, Some(5), 30).await?;
+    let pre_reup = h.rd(pre_sb, pre_art, Some(5), 15).await?;
+    assert_eq!(h.sel(pre_sb, PlacementFresh).await?, None);
+    assert_eq!(h.sel(pre_sb, NewestFull).await?, Some(pre_reup));
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
+    ))
+    .bind(pre_sb)
+    .execute(h.0)
+    .await?;
+    assert_eq!(h.sel(pre_sb, NodeLookup).await?, Some(pre_reup));
+
+    for (fg, pf_ok, nf_ok) in [(6_i64, true, false), (7, false, false)] {
+        let sb = h.sb("suspended", Some(5), Some(30)).await?;
+        let r = h.rd(sb, Uuid::now_v7(), Some(6), 20).await?;
+        h.bk(
+            sb,
+            (Some(Uuid::now_v7()), "suspend", "failed", Some(fg), 10),
+        )
+        .await?;
+        assert_eq!(h.sel(sb, PlacementFresh).await?, pf_ok.then_some(r));
+        assert_eq!(h.sel(sb, NewestFull).await?, nf_ok.then_some(r));
+    }
+
+    let blk = h.sb("restoring", Some(10), Some(50)).await?;
+    h.rd(blk, Uuid::now_v7(), Some(5), 30).await?;
+    h.bk(blk, (None, "suspend", "failed", None, 20)).await?;
+    assert_eq!(h.sel(blk, Retry).await?, None);
+
+    let rsb = h.sb("restoring", Some(15), Some(50)).await?;
+    let [w_art, p_art] = [Uuid::now_v7(), Uuid::now_v7()];
+    h.bk(rsb, (Some(w_art), "suspend", "creating", Some(5), 25))
+        .await?;
+    let post_reup = h.rd(rsb, w_art, Some(5), 5).await?;
+    h.rd(rsb, p_art, Some(6), 4).await?;
+    h.pin(rsb, p_art).await?;
+    assert_eq!(h.sel(rsb, Retry).await?, None);
+    assert_eq!(h.sel(rsb, NodeLookup).await?, Some(post_reup));
+
+    let [na, nb] = [NodeId::new(), NodeId::new()];
+    insert_ready_worker_node(h.0, na).await?;
+    insert_ready_worker_node(h.0, nb).await?;
+    let psb = h.sb("suspended", Some(5), None).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(psb)
+    .bind(na)
+    .execute(h.0)
+    .await?;
+    h.rd(psb, Uuid::now_v7(), Some(5), 30).await?;
+    h.rd(psb, Uuid::now_v7(), None, 20).await?;
+    for (n, want) in [
+        (na, RestoreSourceSelection::Unordered),
+        (nb, RestoreSourceSelection::Unavailable),
+    ] {
+        let p = RestoreSourcePlacement::PlacedOn(std::slice::from_ref(&n));
+        assert_eq!(
+            select_restore_source(h.0, psb, PlacementFresh, p).await?,
+            want
+        );
+    }
+    Ok(())
+}
