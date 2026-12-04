@@ -29,7 +29,7 @@ otel = [
     "dep:tracing-opentelemetry",
 ]
 # The native trace adapter uses the shared OTel pipeline.
-datadog = ["otel", "dep:datadog-opentelemetry"]
+datadog = ["otel", "dep:datadog-opentelemetry", "dep:pplx-space-env-vars"]
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
 # Retain the existing metrics-only capability.
@@ -48,6 +48,7 @@ http = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "metrics"], optional = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "spec_unstable_metrics_views"], optional = true }
+pplx-space-env-vars = { workspace = true, optional = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
