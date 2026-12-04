@@ -870,9 +870,11 @@ impl KubernetesSubstrate {
             return Ok(None);
         };
         // A restoring pod is not reachable for a request: see
-        // `join_restore_before_dial`.
+        // `join_restore_before_dial`. A stay-stopped upgrade's pod is a
+        // placeholder that runs no microVM.
         if is_suspended_lifecycle(&row.lifecycle)
             || is_restoring_lifecycle(&row.lifecycle)
+            || row.records_stopped_runtime_upgrade
             || execution_pod_lookup_in_flight(row.state)
             || row.pod_uid.is_none()
             || row.pod_ip.is_none()
@@ -1122,7 +1124,11 @@ impl KubernetesSubstrate {
         let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
             return Ok(None);
         };
-        if is_suspended_lifecycle(&row.lifecycle) {
+        // A stay-stopped upgrade's pod is a placeholder that runs no microVM,
+        // and its execution owns both the in-flight upgrade and any disk
+        // backup the upgraded disk still owes; read-side pod resolution must
+        // neither dial it nor delete or retire it.
+        if is_suspended_lifecycle(&row.lifecycle) || row.records_stopped_runtime_upgrade {
             return Ok(None);
         }
         let observe_in_flight_readiness_only = match mode {

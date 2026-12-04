@@ -61,6 +61,7 @@ pub(super) use restore::ExecutionHydrationOutcome;
 pub(super) use restore::pod_matches_execution_generation;
 #[cfg(test)]
 use restore::restored_pod_routability;
+pub(super) use started_recovery::LocalSourceNodeRefusal;
 use started_recovery::started_recovery_replacement_event_details;
 pub(super) use wake::{ActivationWakeFailure, WakeDispatchStatus};
 
@@ -245,6 +246,7 @@ pub(super) struct ActivationAttemptAssignment {
     target_state: SandboxTransitionTargetState,
     /// The client id this activation's new pods are labeled with.
     key: KeyResolution,
+    retrying_generation: Option<i64>,
     assigned: std::sync::Arc<std::sync::Mutex<Option<AssignedExecution>>>,
 }
 
@@ -294,8 +296,18 @@ impl ActivationAttemptAssignment {
             requested_id,
             target_state,
             key,
+            retrying_generation: None,
             assigned: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub(super) fn retrying_generation(mut self, generation: Option<i64>) -> Self {
+        self.retrying_generation = generation;
+        self
+    }
+
+    pub(super) const fn expected_generation(&self) -> Option<i64> {
+        self.retrying_generation
     }
 
     fn request(&self) -> (SandboxActivationAttemptId, SandboxTransitionTargetState) {
@@ -365,7 +377,11 @@ pub(super) struct PodMaterializationOwnership {
     /// nothing.
     charge: Option<RecoveryCharge>,
     /// The runtime upgrade a user restore's pod boots the sandbox through,
-    /// when it creates one; see [`super::pod_runtime_upgrade`].
+    /// when it creates one; see [`super::pod_runtime_upgrade`]. A `stopped`
+    /// target's upgrade is recorded on every execution claimed for it, in the
+    /// claim's transaction and before any pod, so a retry repeats it
+    /// (`adapter/stopped_runtime_upgrade.rs`); that needs an activation
+    /// attempt.
     runtime_upgrade: Option<super::pod_runtime_upgrade::PodUpgrade>,
     /// `runtime_upgrade` is the one a kept pod carries, not one this
     /// activation decided: a resume taking over a restore whose own decision
