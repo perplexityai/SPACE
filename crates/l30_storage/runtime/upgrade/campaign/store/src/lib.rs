@@ -309,6 +309,12 @@ impl CampaignKind {
     }
 }
 
+/// Campaign kinds a cluster-controller driver moves, so the API starts
+/// campaigns of them: templates. The sandbox driver adds its kind here as it
+/// lands, with the controller's `runtime_upgrade::Drivers` registration. A
+/// campaign of a kind without a driver would sit in canary forever.
+pub const RUNTIME_UPGRADE_DRIVEN_KINDS: &[CampaignKind] = &[CampaignKind::Templates];
+
 /// A campaign, as the reconciler drives it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Campaign {

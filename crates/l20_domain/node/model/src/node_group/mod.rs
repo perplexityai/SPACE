@@ -298,6 +298,24 @@ impl From<NodeGroupTemplatePolicy> for String {
     }
 }
 
+/// Pre-rendered `org=… policy=… default=…` summary of a node group for audit
+/// entries.
+///
+/// The admin routes and the cluster controller's node-group seed each emit
+/// their own `space.admin.audit` entry, and both must render the *identical*
+/// summary or the trail forks: a consumer reading `to_state` positionally
+/// would see one term count for `node-group-create` and another for
+/// `node-group-seed-default`. Sharing the formatter makes that agreement
+/// structural instead of two literals that happen to match today.
+pub fn group_state_summary(
+    org_id: Option<OrgId>,
+    policy: NodeGroupTemplatePolicy,
+    default: bool,
+) -> String {
+    let org = org_id.map_or_else(|| "generic".to_string(), |id| id.to_string());
+    format!("org={org} policy={policy} default={default}")
+}
+
 /// The slice of a template row that authorization and placement consult.
 ///
 /// The owning `org_id` and the launch-scope `visibility` are independent

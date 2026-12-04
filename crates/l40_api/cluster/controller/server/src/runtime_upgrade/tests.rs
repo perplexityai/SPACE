@@ -705,7 +705,7 @@ async fn the_api_starts_campaigns_of_exactly_the_kinds_this_build_drives() {
             TemplateStorageOrigins::default()
         )
         .kinds(),
-        pplx_space_api::routes::admin::RUNTIME_UPGRADE_DRIVEN_KINDS
+        pplx_space_runtime_upgrade_campaign_store::RUNTIME_UPGRADE_DRIVEN_KINDS
     );
 }
 

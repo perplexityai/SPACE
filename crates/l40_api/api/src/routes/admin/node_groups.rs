@@ -13,7 +13,6 @@
 //! writes. `nodes.node_group_id` is likewise never set here — the
 //! cluster-controller mirror reconciler copies it from the live node label.
 
-use pplx_space_accounts::OrgId;
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 
@@ -32,6 +31,9 @@ use pplx_space_admin_protocol::{
 };
 use pplx_space_node_group_store::groups::lock_node_group;
 use pplx_space_node_model::NodeGroupTemplatePolicy;
+// Moved to the model crate so the cluster controller's node-group seed renders
+// the same summary; kept here so `routes::admin::node_groups` paths resolve.
+pub use pplx_space_node_model::group_state_summary;
 use pplx_space_template_model::TemplateVisibility;
 use uuid::Uuid;
 
@@ -134,24 +136,6 @@ fn node_group_response(row: NodeGroupRow, compat_templates: Vec<String>) -> Admi
         nodes_count: row.nodes_count,
         compat_templates,
     }
-}
-
-/// Pre-rendered `org=… policy=… default=…` summary for audit entries.
-///
-/// `pub` because the node-group seed lives out of crate (the cluster
-/// controller's node-group labeler) and emits its own `space.admin.audit`
-/// entry. It has to render the *identical* summary or the trail forks: a
-/// consumer reading `to_state` positionally would see one term count for
-/// `node-group-create` and another for `node-group-seed-default`. Sharing the
-/// formatter makes that agreement structural instead of two literals that
-/// happen to match today.
-pub fn group_state_summary(
-    org_id: Option<OrgId>,
-    policy: NodeGroupTemplatePolicy,
-    default: bool,
-) -> String {
-    let org = org_id.map_or_else(|| "generic".to_string(), |id| id.to_string());
-    format!("org={org} policy={policy} default={default}")
 }
 
 fn row_state_summary(row: &NodeGroupRow) -> String {

@@ -4879,6 +4879,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-admin-audit"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-node-model",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-admin-audit-store"
 version = "0.8.2"
 dependencies = [
@@ -4971,6 +4979,7 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-accounts-auth",
  "pplx-space-accounts-store",
+ "pplx-space-admin-audit",
  "pplx-space-admin-audit-store",
  "pplx-space-admin-protocol",
  "pplx-space-api-route",
@@ -5534,6 +5543,7 @@ dependencies = [
  "kube",
  "pplx-space-accounts",
  "pplx-space-accounts-store",
+ "pplx-space-admin-audit",
  "pplx-space-admin-audit-store",
  "pplx-space-api",
  "pplx-space-api-route",

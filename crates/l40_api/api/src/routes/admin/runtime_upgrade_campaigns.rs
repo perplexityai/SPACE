@@ -41,6 +41,10 @@ use pplx_space_runtime_upgrade_campaign_store::{
     self as store, CampaignId, CampaignKind, CampaignRecord, ChangePhaseError, CreateCampaignError,
     ItemCounts, NewCampaign, PhaseChange, ReadCampaignError,
 };
+// Defined beside `CampaignKind` in the store; a cluster-controller test holds
+// it equal to the kinds its driver registration drives. Kept here so the
+// admin paths resolve.
+pub use pplx_space_runtime_upgrade_campaign_store::RUNTIME_UPGRADE_DRIVEN_KINDS;
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, AdminRuntimeUpgradeCampaignAuditEntry};
@@ -51,12 +55,6 @@ use super::support::{
 use crate::middleware::auth::AuthUser;
 use crate::models::User;
 use crate::routes::AppState;
-
-/// Campaign kinds a cluster-controller driver moves, so the API starts
-/// campaigns of them: templates. The sandbox driver adds its kind here as it
-/// lands, with the controller's `runtime_upgrade::Drivers` registration. A
-/// campaign of a kind without a driver would sit in canary forever.
-pub const RUNTIME_UPGRADE_DRIVEN_KINDS: &[CampaignKind] = &[CampaignKind::Templates];
 
 /// Campaigns per `GET /runtime-upgrade-campaigns` page.
 const PAGE_SIZE: u32 = 100;

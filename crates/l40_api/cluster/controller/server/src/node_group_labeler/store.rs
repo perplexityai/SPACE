@@ -128,9 +128,8 @@ impl NodeGroupSink for NodeGroupDbStore {
         // INSERT/UPDATE/DELETE takes, so it serializes against *every* writer
         // rather than only those that agreed to share an advisory lock. That
         // matters because the writer this needs to exclude already exists and
-        // does not cooperate: the admin node-group create surface
-        // (`routes::admin::node_groups::create_node_group`) issues a plain
-        // `INSERT INTO node_groups` and takes no advisory lock, and nothing
+        // does not cooperate: the admin API's node-group create handler
+        // issues a plain `INSERT INTO node_groups` and takes no advisory lock, and nothing
         // here can make it take one. The repo's usual idiom is
         // `pg_advisory_xact_lock`, which only excludes writers that opted into
         // the same convention; this is the deliberate exception, and it is
