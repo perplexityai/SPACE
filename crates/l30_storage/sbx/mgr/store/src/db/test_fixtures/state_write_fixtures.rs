@@ -897,30 +897,6 @@ pub fn quarantine_state_entered(
     ]
 }
 
-/// Every column of the history row a fresh quarantine episode records.
-pub fn quarantine_history_entered(
-    id: &str,
-    reason: SandboxQuarantineReasonCode,
-    message: &str,
-) -> Vec<(&'static str, Cell)> {
-    vec![
-        ("id", Cell::Fresh),
-        ("quarantine_id", Cell::Fresh),
-        ("sandbox_id", text(id)),
-        ("occurred_at", Cell::NowText),
-        ("source", text("sbx_manager")),
-        ("action", text("entered_quarantine")),
-        ("reason_code", text(reason.as_str())),
-        ("message", text(message)),
-        ("next_action", text("requires_operator_attention")),
-        ("next_action_after", NULL),
-        ("attempt_count", NULL),
-        ("claim_token", NULL),
-        ("evidence_json", text("{}")),
-        ("error", NULL),
-    ]
-}
-
 /// A spaced endpoint proof for `sandbox_id`, matching [`seed_runtime`]'s
 /// runtime and route identity.
 pub fn endpoint_proof(sandbox_id: SandboxId) -> crate::endpoint_proof::SpacedEndpointProof {

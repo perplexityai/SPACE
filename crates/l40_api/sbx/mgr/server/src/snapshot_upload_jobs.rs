@@ -1903,7 +1903,6 @@ pub(crate) async fn run_maintenance(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut scan = BackupMarkerScan::default();
     let mut history_scan = crate::db::quarantine_history::QuarantineHistoryPruner::default();
-    let mut timestamp_scan = crate::db::timestamps::RestoreScopeTimestampScan::default();
     let mut last_prune = None;
     loop {
         tokio::select! {
@@ -1922,51 +1921,30 @@ pub(crate) async fn run_maintenance(
         });
         match tokio::task::spawn_blocking(move || {
             let _writer = writer;
-            let (result, history_result, timestamp_result) = {
+            let (result, history_result) = {
                 let conn = crate::node_state_sync::connection_or_signal_failure(&db)?;
                 let result = backfill_backup_completed_markers(&conn, &mut scan);
                 let history_result = crate::db::now_epoch_i64().and_then(|now| {
                     let now = u64::try_from(now).map_err(crate::db::Error::to_sql_conversion)?;
                     history_scan.next_batch(&conn, now)
                 });
-                let timestamp_result = timestamp_scan.next_batch(&conn);
-                (result, history_result, timestamp_result)
+                (result, history_result)
             };
             let pruned =
                 prune.then(|| worker.try_prune_terminal_jobs_once("sandbox-mgr.snapshot_upload"));
             Ok::<_, crate::node_state_sync::DatabaseMutexPoisoned>((
                 scan,
                 history_scan,
-                timestamp_scan,
                 result,
                 history_result,
-                timestamp_result,
                 pruned,
             ))
         })
         .await
         {
-            Ok(Ok((
-                next,
-                next_history,
-                next_timestamp,
-                result,
-                history_result,
-                timestamp_result,
-                pruned,
-            ))) => {
+            Ok(Ok((next, next_history, result, history_result, pruned))) => {
                 scan = next;
                 history_scan = next_history;
-                timestamp_scan = next_timestamp;
-                match timestamp_result {
-                    Ok(changed) if changed > 0 => {
-                        tracing::info!(changed, "normalized historical restore-scope timestamps")
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "restore-scope timestamp normalization failed; retrying on the next tick")
-                    }
-                }
                 match history_result {
                     Ok(report) if report.deleted > 0 => {
                         tracing::info!(
@@ -2010,7 +1988,6 @@ pub(crate) async fn run_maintenance(
             Err(error) => {
                 scan = BackupMarkerScan::default();
                 history_scan = crate::db::quarantine_history::QuarantineHistoryPruner::default();
-                timestamp_scan = crate::db::timestamps::RestoreScopeTimestampScan::default();
                 tracing::warn!(%error, "backup-marker maintenance task failed; retrying on the next tick");
             }
         }

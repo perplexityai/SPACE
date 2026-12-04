@@ -25,8 +25,6 @@ pub enum CompleteCleanupEpisodeError {
     MissingSuspendArtifact,
     #[error("cleanup episode sandbox row disappeared")]
     MissingSandboxRow,
-    #[error("quarantine recovery history insert affected {changed} rows instead of one")]
-    RecoveryHistoryInvariant { changed: usize },
     #[error("quarantine recovery state retirement affected {changed} rows instead of one")]
     RecoveryStateRetirementInvariant { changed: usize },
 }
@@ -976,32 +974,6 @@ fn retire_quarantine_recovery(
     sandbox_id: &str,
     recovery: &QuarantineRecoveryCompletion,
 ) -> std::result::Result<(), CompleteCleanupEpisodeError> {
-    let inserted = tx.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         SELECT ?1, quarantine_id, sandbox_id, ?2, ?3, ?4,
-                reason_code, 'canonical suspend artifact validated after runtime cleanup',
-                NULL, evidence_json
-           FROM sandbox_quarantine_state
-          WHERE sandbox_id = ?5
-            AND quarantine_id = ?6
-            AND reason_code = ?7",
-        params![
-            recovery.receipt_id.to_string(),
-            now()?,
-            SandboxQuarantineSource::SbxManager.as_str(),
-            SandboxQuarantineHistoryAction::RecoveredToSuspended.as_str(),
-            sandbox_id,
-            recovery.quarantine_id,
-            recovery.reason_code.as_str(),
-        ],
-    )?;
-    if inserted != 1 {
-        return Err(CompleteCleanupEpisodeError::RecoveryHistoryInvariant { changed: inserted });
-    }
-
     let removed = tx.execute(
         "DELETE FROM sandbox_quarantine_state
           WHERE sandbox_id = ?1 AND quarantine_id = ?2",

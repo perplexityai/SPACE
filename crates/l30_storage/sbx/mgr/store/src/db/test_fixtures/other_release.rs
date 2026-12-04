@@ -88,6 +88,28 @@ pub fn newer_quarantine_reason(conn: &Connection, sandbox_id: &str) {
     .unwrap();
 }
 
+/// An `entered_quarantine` row of `sandbox_quarantine_history` for
+/// `sandbox_id`, with its own row and episode ids.
+///
+/// Stands in for the quarantine-entry insert of the releases that wrote the
+/// table; this build writes no history.
+pub fn quarantine_history_entry(conn: &Connection, sandbox_id: &str) {
+    conn.execute(
+        "INSERT INTO sandbox_quarantine_history (
+             id, quarantine_id, sandbox_id, occurred_at, source, action,
+             reason_code, message, next_action, evidence_json
+         )
+         VALUES (?1, ?2, ?3, '1790000000', 'sbx_manager', 'entered_quarantine',
+                 'pause_failed', 'pause failed', 'requires_operator_attention', '{}')",
+        params![
+            uuid::Uuid::now_v7().to_string(),
+            uuid::Uuid::now_v7().to_string(),
+            sandbox_id
+        ],
+    )
+    .unwrap();
+}
+
 /// A newer release's teardown-suspend job for `subject_id`, whose payload moved
 /// the generation this build reads.
 ///

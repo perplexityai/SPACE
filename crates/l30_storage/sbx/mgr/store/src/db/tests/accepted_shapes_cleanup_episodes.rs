@@ -19,8 +19,8 @@ use rusqlite::params;
 use super::state_write_fixtures::{
     Cell, ExpectedDiff, NULL, apply_edge, assert_accepts, backdate, decorate, generation,
     insert_creating, insert_creating_with, insert_row, insert_suspended_with_artifact, int,
-    quarantine_history_entered, quarantine_state_entered, receipt_cleared, runtime_cleared,
-    seed_receipt, seed_runtime, snapshot_path, suspend_artifact_inserted, text,
+    quarantine_state_entered, receipt_cleared, runtime_cleared, seed_receipt, seed_runtime,
+    snapshot_path, suspend_artifact_inserted, text,
 };
 use crate::db::{
     ActivationKind, ActivationRouteAdmission, CleanupCompletion, CleanupEpisode,
@@ -609,10 +609,6 @@ fn cleanup_request_failure_and_quarantine_advance_the_episode_and_the_row() {
             .inserted(
                 "sandbox_quarantine_state",
                 quarantine_state_entered(&restoring, "cleanup_required", reason, quarantine_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&restoring, reason, quarantine_reason),
             ),
     );
 
@@ -653,10 +649,6 @@ fn cleanup_request_failure_and_quarantine_advance_the_episode_and_the_row() {
             .inserted(
                 "sandbox_quarantine_state",
                 quarantine_state_entered(&clone, "cleanup_failed", reason, clone_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&clone, reason, clone_reason),
             ),
     );
 
@@ -900,16 +892,10 @@ fn row_intent_completion_applies_the_owned_intent() {
                 CompleteRowIntentCleanupDisposition::Quarantined
             )
         },
-        ExpectedDiff::new()
-            .sandbox(&lost, cells)
-            .inserted(
-                "sandbox_quarantine_state",
-                quarantine_state_entered(&lost, "suspending", publication, lost_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&lost, publication, lost_reason),
-            ),
+        ExpectedDiff::new().sandbox(&lost, cells).inserted(
+            "sandbox_quarantine_state",
+            quarantine_state_entered(&lost, "suspending", publication, lost_reason),
+        ),
     );
 
     // Startup recovery's quarantine intent: `cleanup_required` with no
@@ -956,11 +942,7 @@ fn row_intent_completion_applies_the_owned_intent() {
         },
         ExpectedDiff::new()
             .sandbox(&held, cells)
-            .inserted("sandbox_quarantine_state", state)
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&held, probe, "probe failed"),
-            ),
+            .inserted("sandbox_quarantine_state", state),
     );
 
     let deleting = insert_row(&conn, SandboxState::Deleting);

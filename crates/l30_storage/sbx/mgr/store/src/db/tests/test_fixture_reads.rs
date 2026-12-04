@@ -4,8 +4,7 @@
 use super::*;
 use crate::auto_lifecycle_delete_receipts::{RouteEvidence, RouteIdentityProvenance};
 use crate::db::test_fixtures::{
-    QuarantineAudit, QuarantineAuditHistoryRow, QuarantineRetry, node_execution_retired,
-    quarantine_audit, quarantine_retry,
+    QuarantineAudit, QuarantineRetry, node_execution_retired, quarantine_audit, quarantine_retry,
 };
 use pplx_space_node_mgr_protocol::execution_fence::ExecutionFence;
 
@@ -56,7 +55,7 @@ fn quarantine_retry_reads_the_attempts_and_reason_each_pass_records() {
 }
 
 #[test]
-fn quarantine_audit_reads_the_current_episode_and_only_its_history() {
+fn quarantine_audit_reads_the_current_episode() {
     let conn = test_conn();
     let sandbox_id = insert_started(&conn);
     let id = sandbox_id.to_string();
@@ -79,15 +78,10 @@ fn quarantine_audit_reads_the_current_episode_and_only_its_history() {
             reason_code: "pause_failed".to_owned(),
             reason_message: Some("pause failed".to_owned()),
             next_action: "requires_operator_attention".to_owned(),
-            history: vec![QuarantineAuditHistoryRow {
-                action: "entered_quarantine".to_owned(),
-                reason_code: Some("pause_failed".to_owned()),
-            }],
         })
     );
 
-    // Recovery ends the episode and keeps its history; the next quarantine is
-    // a new episode, which reads none of it.
+    // Recovery ends the episode; the next quarantine is a new episode.
     assert!(
         recover_pause_failed_quarantine(&conn, &sandbox_id, PauseFailedRecoveryTarget::Started)
             .unwrap()
@@ -112,10 +106,6 @@ fn quarantine_audit_reads_the_current_episode_and_only_its_history() {
             reason_code: "runtime_probe_inconsistent".to_owned(),
             reason_message: Some("probe disagreed".to_owned()),
             next_action: "sweeper_cleanup".to_owned(),
-            history: vec![QuarantineAuditHistoryRow {
-                action: "entered_quarantine".to_owned(),
-                reason_code: Some("runtime_probe_inconsistent".to_owned()),
-            }],
         })
     );
     // A blank message is stored as NULL, which the read returns as `None`.
