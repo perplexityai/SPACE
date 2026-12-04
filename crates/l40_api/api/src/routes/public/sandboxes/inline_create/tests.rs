@@ -590,8 +590,11 @@ mod postgres {
         assert_eq!(claim.operations.len(), 1, "the dispatcher reclaims it");
         let operation = claim.operations[0].clone();
         assert_eq!(operation.id, operation_id);
-        let executor =
-            CreateSandboxOperationExecutor::new(fixture.db.pool.clone(), controller.clone());
+        let executor = CreateSandboxOperationExecutor::new(
+            fixture.db.pool.clone(),
+            controller.lifecycle().clone(),
+            Arc::new(controller.clone()),
+        );
         let result: OperationExecutionResult = executor.execute(&operation).await.into();
         drive_claimed_operation(
             PublicOperationStore::new(fixture.db.pool.clone()),

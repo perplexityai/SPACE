@@ -915,7 +915,8 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
         traceparent: None,
         age_at_first_claim_secs: None,
     };
-    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), controller);
+    let executor =
+        SandboxLifecycleOperationExecutor::new(pool.clone(), controller.lifecycle().clone());
 
     // Boxed for stack margin, as in the untracked-actions twin: at opt-level
     // 0, as CI builds it, this test needs 1.5-1.625 MiB of libtest's 2 MiB.

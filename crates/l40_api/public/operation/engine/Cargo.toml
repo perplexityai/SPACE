@@ -20,6 +20,7 @@ test-support = []
 test-hooks = ["pplx-space-test-hooks/test-hooks"]
 
 [dependencies]
+async-trait = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -49,6 +50,7 @@ pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true, features = ["serde"] }
 pplx-space-public-api-http = { workspace = true }
 pplx-space-public-operation-store = { workspace = true }
+pplx-space-sandbox-lifecycle = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }

@@ -295,18 +295,30 @@ impl NativePublicOperationExecutor {
                 .with_egress_profiles(egress_profiles);
         Self {
             cluster_admission,
-            create_sandbox: CreateSandboxOperationExecutor::new(db.clone(), controller.clone()),
-            update_sandbox: UpdateSandboxOperationExecutor::new(db.clone(), controller.clone()),
+            create_sandbox: CreateSandboxOperationExecutor::new(
+                db.clone(),
+                controller.lifecycle().clone(),
+                Arc::new(controller.clone()),
+            ),
+            update_sandbox: UpdateSandboxOperationExecutor::new(
+                db.clone(),
+                Arc::new(controller.clone()),
+            ),
             sandbox_lifecycle: SandboxLifecycleOperationExecutor::new(
                 db.clone(),
-                controller.clone(),
+                controller.lifecycle().clone(),
             ),
             delete_template: DeleteTemplateOperationExecutor::new(db.clone()),
             drop_sandbox_memory: SandboxMemoryDropOperationExecutor::new(
                 db.clone(),
                 crate::memory_drop_objects::from_env(),
             ),
-            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, controller),
+            fork_sandbox: ForkSandboxOperationExecutor::new(
+                db,
+                substrate,
+                controller.lifecycle().clone(),
+                Arc::new(controller),
+            ),
         }
     }
 

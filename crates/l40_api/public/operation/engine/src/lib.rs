@@ -2,8 +2,10 @@
 //! admission, claims, response reservations and sandbox quota; the driver
 //! that runs a claimed operation; the inline runner; fork admission, its
 //! payload codec and the fork operation store; and the operation and fork
-//! metrics. The executors that act on a sandbox or template stay in
-//! `pplx-space-api`, which re-exports these modules at their old paths.
+//! metrics; and [`sandbox_provisioning`], the seam through which the
+//! executors reach the api's sandbox controller. The executors that act on a
+//! sandbox or template stay in `pplx-space-api`, which re-exports these
+//! modules at their old paths.
 //!
 //! Nothing in this crate uses `fork_operation_store` yet. Its only production
 //! caller is api's `fork_operation_executor`, and it alone puts this crate on
@@ -25,6 +27,7 @@ pub mod metrics {
 pub mod public_api_error;
 pub mod public_operation_driver;
 pub mod public_operations;
+pub mod sandbox_provisioning;
 
 #[cfg(test)]
 mod test_support;

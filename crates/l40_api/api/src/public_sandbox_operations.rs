@@ -1,5 +1,6 @@
 use pplx_space_accounts::{OrgId, UserId};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -17,6 +18,8 @@ use pplx_space_public_api::{
     SandboxLifecycleState, SandboxNetworkPolicyPatch as PublicSandboxNetworkPolicyPatch,
     UpdateSandboxRequest as PublicUpdateSandboxRequest,
 };
+use pplx_space_public_operation_engine::sandbox_provisioning::SandboxProvisioning;
+use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
 use pplx_space_sandbox_store::{
     SandboxMetadata, SandboxMetadataValue as ControllerSandboxMetadataValue,
@@ -28,13 +31,12 @@ use pplx_space_substrate::controller_error::{
 use pplx_space_substrate::metrics::sandbox::api::{
     SandboxApiMetricIdentity, scope_request_client_id,
 };
-use pplx_space_substrate::{ExecutionActivityKind, fetch_sandbox};
+use pplx_space_substrate::{ExecutionActivityKind, SubstrateAdapter, fetch_sandbox};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::client_concurrency::persisted_client_id_tag;
 use crate::controllers::sandbox::FederatedSandboxCreateContext;
-use crate::controllers::sandbox::SandboxController;
 use crate::controllers::sandbox::lifecycle::SandboxAction;
 use crate::controllers::sandbox::lifecycle::user_admission::{
     UserLifecycleRequest, admit_user_lifecycle,
@@ -297,14 +299,14 @@ impl UpdateSandboxOperationPayload {
 #[derive(Clone)]
 pub struct UpdateSandboxOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 impl UpdateSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, provisioning: Arc<dyn SandboxProvisioning>) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            provisioning,
         }
     }
 
@@ -353,7 +355,7 @@ impl UpdateSandboxOperationExecutor {
             return Err(UpdateSandboxExecutionError::TargetOrgMismatch);
         }
 
-        self.controller
+        self.provisioning
             .update(
                 &self.pool,
                 &sandbox,
@@ -393,14 +395,20 @@ fn operation_sandbox_id(operation: &ClaimedPublicOperation) -> Option<String> {
 #[derive(Clone)]
 pub struct CreateSandboxOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    lifecycle: LifecycleController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 impl CreateSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(
+        pool: impl Into<Db>,
+        lifecycle: LifecycleController,
+        provisioning: Arc<dyn SandboxProvisioning>,
+    ) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            lifecycle,
+            provisioning,
         }
     }
 
@@ -454,10 +462,9 @@ impl CreateSandboxOperationExecutor {
                 || (payload.federated_create.is_some()
                     && Some(existing.user_id) != operation.actor_user_id)
                 || payload.federated_create.as_ref().is_some_and(|context| {
-                    !crate::controllers::sandbox::sandbox_matches_federated_owner(
-                        &existing,
-                        &context.owner(),
-                    )
+                    !self
+                        .provisioning
+                        .sandbox_matches_federated_owner(&existing, &context.owner())
                 })
             {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
@@ -468,7 +475,7 @@ impl CreateSandboxOperationExecutor {
                 let (owner, grant) = context
                     .restore()
                     .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
-                self.controller
+                self.provisioning
                     .upsert_federated_service_grant(&self.pool, existing.id, &owner, &grant)
                     .await?;
             }
@@ -476,7 +483,8 @@ impl CreateSandboxOperationExecutor {
             // cleanup to tear down; that row is not a created sandbox.
             if payload.pool_claim.is_some()
                 && self
-                    .controller
+                    .lifecycle
+                    .substrate
                     .admitted_pool_cleanup_pending(existing.id)
                     .await?
             {
@@ -528,9 +536,9 @@ impl CreateSandboxOperationExecutor {
                 .and_then(|context| context.egress_profiles.as_ref())
                 .unwrap_or(&empty_profiles),
         ));
-        let response = match payload.pool_claim {
+        let response_lifecycle = match payload.pool_claim {
             None => {
-                self.controller
+                self.provisioning
                     .create_with_sandbox_id(
                         &self.pool,
                         &actor,
@@ -544,7 +552,7 @@ impl CreateSandboxOperationExecutor {
             Some(pool_claim) => {
                 // Adoption always waits for readiness; `wait_until_ready` on
                 // the request still governs only the cold path.
-                self.controller
+                self.provisioning
                     .create_with_admitted_pool_claim(
                         &self.pool,
                         &actor,
@@ -557,8 +565,7 @@ impl CreateSandboxOperationExecutor {
                     .await?
             }
         };
-        let lifecycle = response
-            .lifecycle
+        let lifecycle = response_lifecycle
             .as_deref()
             .map(str::parse)
             .transpose()?
@@ -575,14 +582,14 @@ impl CreateSandboxOperationExecutor {
 #[derive(Clone)]
 pub struct SandboxLifecycleOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    lifecycle: LifecycleController,
 }
 
 impl SandboxLifecycleOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, lifecycle: LifecycleController) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            lifecycle,
         }
     }
 
@@ -744,7 +751,7 @@ impl SandboxLifecycleOperationExecutor {
                 ));
             }
             if let Err(error) = self
-                .controller
+                .lifecycle
                 .delete_control_plane(&self.pool, sandbox_uuid.into(), sandbox.as_ref())
                 .await
             {
@@ -805,7 +812,7 @@ impl SandboxLifecycleOperationExecutor {
                 return Err(SandboxLifecycleExecutionError::MissingRollbackSnapshotName);
             }
             let body = self
-                .controller
+                .lifecycle
                 .rollback(
                     &self.pool,
                     sandbox,
@@ -847,7 +854,7 @@ impl SandboxLifecycleOperationExecutor {
             )
         };
         let body = self
-            .controller
+            .lifecycle
             .action(
                 &self.pool,
                 sandbox_uuid.into(),

@@ -18,6 +18,7 @@ use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_template_model::TemplateReference;
 
 use super::*;
+use crate::controllers::sandbox::SandboxController;
 
 use pplx_space_test_env::TestResult;
 
@@ -80,6 +81,15 @@ fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
     SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
         crate::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
     ))
+}
+
+/// A create executor over `controller`, as production builds one.
+fn create_executor(pool: &PgPool, controller: SandboxController) -> CreateSandboxOperationExecutor {
+    CreateSandboxOperationExecutor::new(
+        pool.clone(),
+        controller.lifecycle().clone(),
+        Arc::new(controller),
+    )
 }
 
 #[cfg(feature = "kubernetes")]
@@ -181,7 +191,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
     let controller = SandboxController::new(substrate)
         .with_egress_profiles(profiles.clone())
         .with_tls_interception_exemptions(configured.then(|| exemptions.clone()));
-    let executor = CreateSandboxOperationExecutor::new(db.pool.clone(), controller);
+    let executor = create_executor(&db.pool, controller.clone());
     for inherit_template in [false, true] {
         let sandbox_id = SandboxId::new();
         let (org_id, user_id) = if federated {
@@ -219,12 +229,9 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         .into_json();
 
         if selected {
-            let unconfigured = CreateSandboxOperationExecutor::new(
-                db.pool.clone(),
-                executor
-                    .controller
-                    .clone()
-                    .with_egress_profiles(Default::default()),
+            let unconfigured = create_executor(
+                &db.pool,
+                controller.clone().with_egress_profiles(Default::default()),
             );
             let result = Box::pin(unconfigured.execute(&operation)).await;
             assert_eq!(result.state, OperationState::Queued, "{result:?}");
@@ -261,7 +268,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
             assert!(effective.allows_domain("sensor.example.test"));
             assert!(!effective.allows_domain("retired.example.test"));
             assert!(!effective.allows_domain("blocked.example.test"));
-            let updated_controller = executor.controller.clone().with_egress_profiles(
+            let updated_controller = controller.clone().with_egress_profiles(
                 crate::egress_profiles::EgressProfiles::from_config(
                     r#"{"sensor":{"allow":[{"domain":"updated.example.test"}]}}"#,
                 )?,
@@ -298,8 +305,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                     ),
                 ));
                 let sandbox = fetch_sandbox(&db.pool, sandbox_id).await?.unwrap();
-                let error = executor
-                    .controller
+                let error = controller
                     .clone()
                     .with_egress_profiles(Default::default())
                     .set_network_policy(
@@ -459,8 +465,7 @@ async fn unconfirmed_creating_row_retries_through_executor() -> TestResult {
     // (in-flight, pre-placement, or a failed-rollback zombie). The executor
     // must retry, never report an idempotent success — otherwise the client
     // is told a sandbox exists that may never run.
-    let executor =
-        CreateSandboxOperationExecutor::new(db.pool.clone(), direct_sandbox_controller(&db.pool));
+    let executor = create_executor(&db.pool, direct_sandbox_controller(&db.pool));
     let operation = claimed_create_operation_for(sandbox_id, org_id, user_id);
     let result = executor.execute(&operation).await;
 
@@ -549,7 +554,7 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
         }
         .into_json();
 
-        let result = CreateSandboxOperationExecutor::new(db.pool.clone(), controller.clone())
+        let result = create_executor(&db.pool, controller.clone())
             .execute(&operation)
             .await;
 
@@ -598,8 +603,7 @@ async fn deleting_row_retries_through_executor() -> TestResult {
     // so the leaked pod/VM stays reapable rather than deleting the row and
     // stranding the leak. A create retry that reached this row must not report
     // it as an idempotent success — the sandbox is on its way out. Retry.
-    let executor =
-        CreateSandboxOperationExecutor::new(db.pool.clone(), direct_sandbox_controller(&db.pool));
+    let executor = create_executor(&db.pool, direct_sandbox_controller(&db.pool));
     let operation = claimed_create_operation_for(sandbox_id, org_id, user_id);
     let result = executor.execute(&operation).await;
 
@@ -614,8 +618,7 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
     let db = pg_test_db().await?;
     let org_id = seed_org(&db.pool).await?;
     let user_id = seed_user(&db.pool, org_id).await?;
-    let executor =
-        CreateSandboxOperationExecutor::new(db.pool.clone(), direct_sandbox_controller(&db.pool));
+    let executor = create_executor(&db.pool, direct_sandbox_controller(&db.pool));
 
     let cases = [
         (
@@ -1081,7 +1084,7 @@ async fn create_executor_retries_unpinned_transient_substrate_failure() {
     let controller = SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
         crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
     ));
-    let executor = CreateSandboxOperationExecutor::new(db.pool.clone(), controller);
+    let executor = create_executor(&db.pool, controller);
 
     let result = executor.execute(&operation).await;
 
@@ -1715,8 +1718,7 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
         },
     )
     .await?;
-    let executor =
-        CreateSandboxOperationExecutor::new(db.pool.clone(), direct_sandbox_controller(&db.pool));
+    let executor = create_executor(&db.pool, direct_sandbox_controller(&db.pool));
     let mut operation = claimed_create_operation_for(sandbox_id, org_id, user_id);
     let mut payload: CreateSandboxOperationPayload =
         serde_json::from_value(operation.payload.clone())?;
@@ -1783,7 +1785,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
     let user_id = seed_user(&db.pool, org_id).await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         db.pool.clone(),
-        direct_sandbox_controller(&db.pool),
+        direct_sandbox_controller(&db.pool).lifecycle().clone(),
     );
     for (lifecycle, state, wake) in [
         (SandboxLifecycle::Suspended, "suspended", Some(":wake")),
@@ -1932,7 +1934,7 @@ async fn native_delete_waits_behind_an_in_flight_snapshot_upload_then_succeeds()
     let snapshot_id = insert_uploading_snapshot(&db.pool, sandbox_id, 0, None).await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         db.pool.clone(),
-        direct_sandbox_controller(&db.pool),
+        direct_sandbox_controller(&db.pool).lifecycle().clone(),
     );
     let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
 
@@ -1974,7 +1976,7 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
     let user_id = seed_user(&db.pool, org_id).await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         db.pool.clone(),
-        direct_sandbox_controller(&db.pool),
+        direct_sandbox_controller(&db.pool).lifecycle().clone(),
     );
     /// A blocking upload: how long ago its row was created, and how long ago
     /// its worker last started an attempt, if it has.
@@ -2209,7 +2211,7 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
     .await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         db.pool.clone(),
-        direct_sandbox_controller(&db.pool),
+        direct_sandbox_controller(&db.pool).lifecycle().clone(),
     );
     let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
 

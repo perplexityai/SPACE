@@ -5,7 +5,6 @@
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;
-#[cfg(doc)]
 use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
 use crate::controllers::ControllerError;
@@ -18,6 +17,12 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
 
 impl SandboxController {
+    /// The lifecycle controller these delegates forward to, which the public
+    /// operation executors call directly.
+    pub fn lifecycle(&self) -> &LifecycleController {
+        &self.lifecycle
+    }
+
     /// Forwards to `LifecycleController::admit_cluster_cold_create`.
     ///
     /// [`LifecycleController::admit_cluster_activation`] for a cold create,

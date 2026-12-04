@@ -13,8 +13,9 @@ use super::responses::{
     sandbox_to_cached_response, sandbox_to_response, update_and_fetch_post_wake_sandbox,
 };
 use super::{
-    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, ReleaseMissReport, ResolvedCreateTemplate,
-    SandboxController, SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
+    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, FederatedSandboxCreateContext,
+    ReleaseMissReport, ResolvedCreateTemplate, RestoreForkDiskAsNewContext, SandboxController,
+    SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
     load_create_template_defaults, resolve_create_release, sandbox_store_db_error,
 };
 use crate::controllers::substrate::{
@@ -344,48 +345,6 @@ impl From<crate::federated_identity::FederatedOwnerRecord> for SandboxCreateOwne
             email: owner.email,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FederatedSandboxCreateContext<'a> {
-    owner: Option<&'a crate::federated_identity::FederatedOwner>,
-    service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
-    egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
-}
-
-impl<'a> FederatedSandboxCreateContext<'a> {
-    pub fn new(
-        owner: Option<&'a crate::federated_identity::FederatedOwner>,
-        service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
-    ) -> Self {
-        Self {
-            owner,
-            service_grant,
-            egress_profiles: None,
-        }
-    }
-
-    pub(crate) fn with_egress_profiles(
-        mut self,
-        profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
-    ) -> Self {
-        self.egress_profiles = profiles;
-        self
-    }
-}
-
-pub struct RestoreForkDiskAsNewContext<'a> {
-    pub sandbox_id: SandboxId,
-    pub federated: FederatedSandboxCreateContext<'a>,
-    pub snapshot: crate::controllers::substrate::SnapshotRef<'a>,
-    pub operation_id: OperationId,
-    pub restore_lease_seconds: u32,
-    pub volume_encryption: bool,
-    /// Profiles the fork added beyond the source's selection; composed onto the
-    /// source's saved effective policy.
-    pub(crate) added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
-    /// Whose fork this is, from the persisted operation.
-    pub activating_client: ActivationClient,
 }
 
 /// Whether the owner org has BYOK (per-sandbox volume encryption) enabled.
@@ -1174,18 +1133,21 @@ impl SandboxController {
             req,
             metric_identity,
             SandboxCreateExecutionMode {
-                sandbox_id: restore.sandbox_id,
+                sandbox_id: restore.sandbox_id(),
                 sandbox_id_pinned: true,
                 admitted_pool_claim: None,
-                federated: restore.federated,
+                federated: restore.federated(),
                 restore_from: Some(ForkDiskRestore {
-                    snapshot: restore.snapshot,
-                    volume_encryption: restore.volume_encryption,
-                    added_egress_profiles: restore.added_egress_profiles,
+                    snapshot: restore.snapshot(),
+                    volume_encryption: restore.volume_encryption(),
+                    added_egress_profiles: restore.added_egress_profiles(),
                 }),
-                restore_operation_id: Some(restore.operation_id),
-                restore_lease_seconds: restore.restore_lease_seconds,
-                attribution: ActivationAttribution::resolve(restore.activating_client, None),
+                restore_operation_id: Some(restore.operation_id()),
+                restore_lease_seconds: restore.restore_lease_seconds(),
+                attribution: ActivationAttribution::resolve(
+                    restore.activating_client().clone(),
+                    None,
+                ),
             },
         )
         .await
@@ -1238,7 +1200,7 @@ impl SandboxController {
             .as_ref()
             .map(|restore| restore.added_egress_profiles);
         let restore_from = restore_from.map(|restore| restore.snapshot);
-        let egress_profiles = if let Some(selected) = federated.egress_profiles {
+        let egress_profiles = if let Some(selected) = federated.egress_profiles() {
             selected.clone()
         } else if restore_from.is_some() {
             return Err(ControllerError::internal(
@@ -1246,7 +1208,7 @@ impl SandboxController {
             ));
         } else {
             self.egress_profiles
-                .select(None, federated.owner.is_some())
+                .select(None, federated.owner().is_some())
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?
         };
         if restore_from.is_some() && req.node_pool.is_some() {
@@ -1254,8 +1216,8 @@ impl SandboxController {
                 "node-pool placement is not supported for fork disk restores",
             ));
         }
-        let federated_owner = federated.owner;
-        let federated_service_grant = federated.service_grant;
+        let federated_owner = federated.owner();
+        let federated_service_grant = federated.service_grant();
         if federated_owner.is_some() != federated_service_grant.is_some() {
             return Err(ControllerError::bad_request(
                 "federated sandbox creates require a federated service grant",

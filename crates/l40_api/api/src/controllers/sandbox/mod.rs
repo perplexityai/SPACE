@@ -829,6 +829,7 @@ pub(crate) mod list_page;
 pub mod memory_drop;
 mod org;
 mod ports;
+mod provisioning;
 mod queries;
 mod responses;
 pub(crate) mod spaced;
@@ -848,11 +849,12 @@ use responses::*;
 
 pub(crate) use org::sandbox_matches_federated_owner;
 pub use org::{SandboxAccessScope, SandboxPageCursor};
+pub use pplx_space_public_operation_engine::sandbox_provisioning::{
+    FederatedSandboxCreateContext, RestoreForkDiskAsNewContext,
+};
 use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
-pub(crate) use queries::org_byok_enabled;
 #[cfg(all(test, feature = "kubernetes"))]
 pub(crate) use queries::pooled_prepare_error_is_reclaimable;
-pub use queries::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext};
 pub use responses::{sandbox_to_response, update_and_fetch_post_wake_sandbox};
 pub(crate) use updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};

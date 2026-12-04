@@ -3,6 +3,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 
 use super::*;
+use crate::controllers::sandbox::SandboxController;
 
 #[cfg(feature = "kubernetes")]
 #[rstest::rstest]
@@ -89,10 +90,12 @@ async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_
             db.pool.clone(),
         ),
     );
+    let controller = SandboxController::new(substrate.clone());
     let executor = ForkSandboxOperationExecutor::new(
         db.pool.clone(),
-        substrate.clone(),
-        SandboxController::new(substrate),
+        substrate,
+        controller.lifecycle().clone(),
+        Arc::new(controller),
     );
 
     let result = Box::pin(executor.execute(&claim_token, &operation)).await;
@@ -241,10 +244,12 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
                 db.pool.clone(),
             ),
         );
+        let controller = SandboxController::new(substrate.clone());
         let executor = ForkSandboxOperationExecutor::new(
             db.pool.clone(),
-            substrate.clone(),
-            SandboxController::new(substrate),
+            substrate,
+            controller.lifecycle().clone(),
+            Arc::new(controller),
         );
 
         let result = executor.execute(&claim_token, &operation).await;
@@ -684,10 +689,12 @@ async fn classed_copy_is_not_dispatched_after_its_source_is_restored()
     let substrate = Substrate::from_direct(
         crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
     );
+    let controller = SandboxController::new(substrate.clone());
     let executor = ForkSandboxOperationExecutor::new(
         db.pool.clone(),
-        substrate.clone(),
-        SandboxController::new(substrate),
+        substrate,
+        controller.lifecycle().clone(),
+        Arc::new(controller),
     );
 
     let result = Box::pin(executor.execute(&claim_token, &operation)).await;

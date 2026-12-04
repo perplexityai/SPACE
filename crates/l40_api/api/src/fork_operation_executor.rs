@@ -4,6 +4,7 @@ use pplx_space_snapshot_model::SnapshotId;
 use std::{
     future::Future,
     ops::ControlFlow,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,21 +15,21 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicForkOperationResult, PublicOperationResult,
 };
+use pplx_space_public_operation_engine::sandbox_provisioning::SandboxProvisioning;
+use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::{
     EcwCredentialEpoch, ExecutionGeneration, SandboxId, SandboxLifecycle,
 };
 use pplx_space_snapshot_model::{ArtifactKind, BackupAttemptId, BackupSource, SnapshotState};
 
-use pplx_space_substrate::controller_error::ControllerError;
+use pplx_space_substrate::controller_error::{ControllerError, db_contention_error};
 use pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_substrate::{
     CopyDurableArtifact, DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef,
     SubstrateAdapter, fetch_sandbox,
 };
 
-use crate::controllers::sandbox::{
-    FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController,
-};
+use crate::controllers::sandbox::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext};
 use crate::controllers::substrate::Substrate;
 use crate::fork_operation_store::{
     CaptureLeaderObservation, ForkOperationStore, PrepareCopiedArtifact,
@@ -150,7 +151,8 @@ fn classify_fork_attempt(
 pub struct ForkSandboxOperationExecutor {
     store: ForkOperationStore,
     substrate: Substrate,
-    controller: SandboxController,
+    lifecycle: LifecycleController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 async fn failed_backup_attempt(
@@ -181,11 +183,17 @@ async fn failed_backup_attempt(
 }
 
 impl ForkSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, substrate: Substrate, controller: SandboxController) -> Self {
+    pub fn new(
+        pool: impl Into<Db>,
+        substrate: Substrate,
+        lifecycle: LifecycleController,
+        provisioning: Arc<dyn SandboxProvisioning>,
+    ) -> Self {
         Self {
             store: ForkOperationStore::new(pool),
             substrate,
-            controller,
+            lifecycle,
+            provisioning,
         }
     }
 
@@ -342,7 +350,7 @@ impl ForkSandboxOperationExecutor {
                 );
                 continue;
             }
-            self.controller
+            self.lifecycle
                 .delete_control_plane(self.store.db(), target_id, Some(&target))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
@@ -458,10 +466,14 @@ impl ForkSandboxOperationExecutor {
                 "source sandbox does not belong to the authenticated organization",
             ));
         }
-        let org_byok_enabled =
-            crate::controllers::sandbox::org_byok_enabled(self.store.db(), operation.org_id)
-                .await
-                .map_err(ForkExecutionError::retry_error)?;
+        let org_byok_enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(
+            self.store.db(),
+            operation.org_id,
+        )
+        .await
+        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))
+        .map_err(ForkExecutionError::retry_error)?
+        .unwrap_or(false);
         validate_source_encryption(org_byok_enabled, source.volume_encryption)?;
         let lifecycle = source
             .lifecycle
@@ -477,7 +489,9 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
-        let source_egress_profiles = crate::egress_profiles::load(self.store.db(), source.id)
+        let source_egress_profiles = self
+            .provisioning
+            .load_egress_profiles(self.store.db(), source.id)
             .await
             .map_err(ForkExecutionError::retry_error)?;
         let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
@@ -1116,27 +1130,25 @@ impl ForkSandboxOperationExecutor {
                 self.with_claim_heartbeat(
                     claim_token,
                     operation,
-                    self.controller.restore_fork_disk_as_new(
+                    self.provisioning.restore_fork_disk_as_new(
                         self.store.db(),
                         &actor,
                         &request,
                         SandboxApiMetricIdentity::ecw("fork"),
-                        RestoreForkDiskAsNewContext {
-                            activating_client: payload.activating_client(),
-                            volume_encryption: config.volume_encryption,
-                            added_egress_profiles: &config.added_egress_profiles,
-                            sandbox_id: target_id,
+                        RestoreForkDiskAsNewContext::new(
+                            target_id,
                             federated,
-                            operation_id: operation.id,
-                            restore_lease_seconds: fork_restore_activation_lease_seconds(
-                                payload.hard_deadline(),
-                            ),
-                            snapshot: SnapshotRef {
+                            SnapshotRef {
                                 snapshot_id: &snapshot_id.to_string(),
                                 storage_uri: Some(&storage_uri),
                                 source_sandbox_id: payload.source_sandbox_id(),
                             },
-                        },
+                            operation.id,
+                            fork_restore_activation_lease_seconds(payload.hard_deadline()),
+                            config.volume_encryption,
+                            &config.added_egress_profiles,
+                            payload.activating_client(),
+                        ),
                     ),
                 ),
             )
@@ -1296,7 +1308,7 @@ impl ForkSandboxOperationExecutor {
             if sandbox.org_id != operation_org_id {
                 return Ok(());
             }
-            self.controller
+            self.lifecycle
                 .delete(self.store.db(), target_id, Some(sandbox))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
