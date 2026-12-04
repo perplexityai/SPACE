@@ -235,7 +235,7 @@ variable "node_group_update_timeout" {
 # would reach every consumer of the pool map, including the node IAM roles,
 # which would then wait for the cluster to exist.
 variable "node_pool_user_data" {
-  description = "Node pool name to its bootstrap script, plain text; required for every pool with an ami_id and ignored otherwise"
+  description = "Node pool name to its user data, plain text. Required for every pool with an ami_id: its bootstrap script. Optional for a pool without one: a MIME multi-part archive EKS merges with its own"
   type        = map(string)
   default     = {}
 
@@ -244,6 +244,17 @@ variable "node_pool_user_data" {
       for name, pool in var.node_pools : pool.ami_id == null || contains(keys(var.node_pool_user_data), name)
     ])
     error_message = "Every node pool with an ami_id needs an entry in node_pool_user_data."
+  }
+
+  # EKS merges an EKS-managed AMI's user data with its own and refuses anything
+  # but MIME, but only when a group is created or moved onto the template.
+  validation {
+    condition = alltrue([
+      for name, user_data in var.node_pool_user_data : !contains(keys(var.node_pools), name) ? true : (
+        var.node_pools[name].ami_id != null || startswith(user_data, "MIME-Version:")
+      )
+    ])
+    error_message = "A node pool without an ami_id takes node_pool_user_data only as a MIME multi-part archive that begins with a MIME-Version header."
   }
 }
 
