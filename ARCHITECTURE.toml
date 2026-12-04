@@ -51,6 +51,8 @@ patterns = ['\bas_kubernetes\s*\(']
 allow = [
   "crates/l40_api/api/src/controllers/substrate.rs",
   "crates/l40_api/api/src/controllers/substrate/**",
+  "crates/l40_api/sandbox/lifecycle/src/substrate.rs",
+  "crates/l40_api/sandbox/lifecycle/src/substrate/**",
 ]
 
 [rules.pattern_ratchet.kubernetes_access.no_crossing]

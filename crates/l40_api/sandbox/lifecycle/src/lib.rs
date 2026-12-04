@@ -1,5 +1,4 @@
-//! The sandbox lifecycle units that need neither the `Substrate` wrapper nor
-//! cluster admission:
+//! The sandbox lifecycle units the api's controllers build on:
 //!
 //! - [`action`]: the action vocabulary, [`action::SandboxAction`],
 //!   [`action::SandboxLifecycleStatus`] and
@@ -18,6 +17,8 @@
 //! - [`timeout_policy`]: the auto-lifecycle policy a sandbox timeout sets,
 //!   built for both the ECW and the native `/v1` timeout routes;
 //! - [`reconcile_queue`]: the node reconcile queue;
+//! - [`substrate`]: the `Substrate` wrapper over the Direct and Kubernetes
+//!   adapters, which every sandbox call goes through;
 //! - [`DEFAULT_BLOCKING_WAIT_TIMEOUT`]: the budget for blocking waits, which
 //!   [`reconnect`] clamps a caller's ready timeout to.
 //!
@@ -35,6 +36,7 @@ pub mod reconcile_queue;
 pub mod reconnect;
 pub mod requested_size_metrics;
 pub mod stamps;
+pub mod substrate;
 pub mod timeout_policy;
 pub mod user_admission;
 

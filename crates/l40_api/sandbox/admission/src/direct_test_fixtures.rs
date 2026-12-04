@@ -1,7 +1,7 @@
 //! The Direct substrate as this crate's tests' [`AdmissionSignals`], answering
-//! as space-api's `Substrate` does on Direct: its own attribution, live count
-//! and eligible-node count, no slot headroom or unscheduled-pod backlog, and
-//! no reflector to reconfirm.
+//! as the `Substrate` wrapper's impl in `pplx-space-sandbox-lifecycle` does on
+//! Direct: its own attribution, live count and eligible-node count, no slot
+//! headroom or unscheduled-pod backlog, and no reflector to reconfirm.
 //!
 //! api's tests pin `Substrate`'s real Direct arm:
 //! `cold_cache_direct_substrate_and_non_cold_activations_admit`,

@@ -208,8 +208,8 @@ the test-support modules its `allow` list names are exempt.
   against the named const the statement binds (for example the admin node
   registry's `REGISTRY_SUBSTRATE`), and mapping a `SubstrateKind` variant to
   a value (wire labels, route identity, construction) may match it. A fact
-  about the running substrate reads the api crate's `capabilities()`
-  (`SubstrateCapabilities`). Never compare the label string.
+  about the running substrate reads the `Substrate` wrapper's
+  `capabilities()` (`SubstrateCapabilities`). Never compare the label string.
 
 ## Log targets: pin the ones searches select on
 

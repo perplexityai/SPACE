@@ -1,15 +1,20 @@
-//! Tests of the Kubernetes adapter that reach code only this crate has, kept
-//! beside the `Substrate` wrapper so the adapter can move into its own crate
-//! without them. Each group names what keeps its tests here:
+//! Tests built with this crate's `kubernetes` feature, kept beside the
+//! re-export of the `Substrate` wrapper so the adapter and the wrapper can
+//! live in their own crates without them. Three groups reach code only this
+//! crate has:
 //!
 //! - `cluster_admission`: the Redis-backed `ClusterSandboxAdmission` or
 //!   `ClientLiveCap`.
 //! - `sandbox_controller`: `SandboxController` or its helpers.
-//! - `direct_substrate`: `DirectSubstrate`.
-//! - `dispatch`: the `Substrate` wrapper's dispatch to the adapter.
 //! - `controller_fixtures`: the fixtures `controllers::test_fixtures` seeds.
 //!
-//! They build the adapter with `kubernetes::test_fixtures`.
+//! Two reach only the wrapper and its adapters, so nothing keeps them here; a
+//! later split can move them to `pplx-space-sandbox-lifecycle`:
+//!
+//! - `dispatch`: the `Substrate` wrapper's dispatch to the adapter.
+//! - `direct_substrate`: `DirectSubstrate`, from `pplx-space-substrate-direct`.
+//!
+//! The Kubernetes groups build the adapter with `kubernetes::test_fixtures`.
 
 // Each file is named `*_tests.rs` so archcheck and the error-policy script
 // read it as test code; `#[path]` keeps the module names.

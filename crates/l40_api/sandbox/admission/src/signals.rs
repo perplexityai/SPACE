@@ -10,8 +10,8 @@ use pplx_space_substrate::{
 
 /// What the cluster limiter and the live cap read from the running
 /// substrate, and the one reflector setting the cluster limiter applies when
-/// it is built. space-api's `Substrate` implements it by calling its own
-/// methods of the same names.
+/// it is built. The `Substrate` wrapper in `pplx-space-sandbox-lifecycle`
+/// implements it by calling its own methods of the same names.
 pub trait AdmissionSignals: Send + Sync + 'static {
     /// Whether this substrate records activating clients.
     fn activation_client_attribution(&self) -> ActivationClientAttribution;

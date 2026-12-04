@@ -94,7 +94,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::{NodeApiTarget, Substrate, SubstrateError};
+use pplx_space_api::controllers::substrate::{
+    NodeApiTarget, Substrate, SubstrateError, SubstrateTwinWorkerReader,
+};
 use pplx_space_api::egress_profiles::EgressProfiles;
 use pplx_space_cluster_reconciler::{
     TriggerEndpointResolver, TriggerFanoutConfig, TriggerNodeApiTarget, metrics, trigger_fanout,

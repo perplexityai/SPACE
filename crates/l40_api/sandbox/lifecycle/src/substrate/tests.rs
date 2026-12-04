@@ -129,7 +129,7 @@ async fn start_local_worker_server()
 #[tokio::test(flavor = "current_thread")]
 async fn node_api_endpoint_connects_to_local_worker_node_api()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -154,7 +154,7 @@ async fn node_api_endpoint_connects_to_local_worker_node_api()
 #[tokio::test]
 async fn suspended_backup_accepts_current_or_exact_artifact_through_generic_rpc()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
 
@@ -639,7 +639,9 @@ fn demoting_a_substrate_error_after_a_side_effect_clears_the_contention_variant(
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn a_contended_node_group_catalog_read_is_retryable() -> pplx_space_test_env::TestResult {
-    use crate::node_group_placement::{NodeGroupCatalogError, NodeGroupPlacementResolveError};
+    use pplx_space_substrate_placement::node_group_placement::{
+        NodeGroupCatalogError, NodeGroupPlacementResolveError,
+    };
 
     let Some(db) = pplx_space_db_test_fixtures::try_raw_pg_test_db().await? else {
         return Ok(());
@@ -1088,7 +1090,7 @@ fn a_not_yet_stopped_backup_refusal_is_the_conflict_it_was() {
 #[tokio::test]
 async fn a_not_yet_stopped_backup_refusal_is_a_conflict_on_each_api_path()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::test_support::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
     let server = SimWorkerHarness::builder("not-yet-stopped-backup-node")

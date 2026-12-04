@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::controllers::substrate::direct::DirectSubstrate;
+use crate::substrate::direct::DirectSubstrate;
 
 async fn fixture() -> (RuntimeClient, Substrate) {
     let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();

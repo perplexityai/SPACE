@@ -23,17 +23,30 @@ itself, under `crates/l40_api/substrate/direct/src/`, use the fixtures in
 `test_fixtures.rs` and the node-api double in
 `pplx_space_node_api_sim::scripted_worker`, as
 `adapter_characterization_tests/` does; they run with
-`cargo test -p pplx-space-substrate-kubernetes`. Kubernetes tests that reach
-code only `pplx-space-api` has (cluster admission, `SandboxController`,
-Direct, the `Substrate` wrapper) sit in api's
-`controllers/substrate/kubernetes_tests/` beside the wrapper, and compile only
-with api's `kubernetes` feature: CI's `--workspace --all-features` run
-includes them, but `cargo test -p pplx-space-api` silently skips them.
+`cargo test -p pplx-space-substrate-kubernetes`.
 
-api's dev-dependency on the adapter means every api test build compiles the
-adapter and turns on the substrate core's and placement's `kubernetes`
-features, even without api's own. Only a lib build without `kubernetes`, such
-as `cargo check -p pplx-space-api --lib --no-default-features`, shows api's
+The `Substrate` wrapper's own tests, under
+`crates/l40_api/sandbox/lifecycle/src/substrate/`, run with
+`cargo test -p pplx-space-sandbox-lifecycle`. Without `--features kubernetes`
+that skips two of them (`create_wait_preserves_node_work_only_on_timeout`
+and `a_contended_node_group_catalog_read_is_retryable`) and runs only the
+Direct case of two more (`node_drain_capability_matches_set_node_schedulability`
+and `node_addressing_names_the_field_endpoint_resolution_reads`).
+
+api's `controllers/substrate/kubernetes_tests/`, beside the re-export of the
+wrapper, holds the Kubernetes tests that reach code only `pplx-space-api` has
+(cluster admission, `SandboxController`, `controllers::test_fixtures`), and
+two groups that reach only the wrapper and its adapters (`dispatch`, and
+`direct_substrate` on Direct). They compile only with api's `kubernetes`
+feature: CI's `--workspace --all-features` run includes them, but
+`cargo test -p pplx-space-api` silently skips them.
+
+api's and the lifecycle crate's dev-dependencies on the adapter mean every
+test build of either crate compiles the adapter and turns on the substrate
+core's and placement's `kubernetes` features, even without the crate's own.
+Only a lib build without `kubernetes`, such as
+`cargo check -p pplx-space-api --lib --no-default-features` or
+`cargo check -p pplx-space-sandbox-lifecycle --lib`, shows that crate's
 Direct-only build.
 
 ## Testing Kubernetes pod rendering
