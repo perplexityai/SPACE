@@ -408,7 +408,6 @@ pub(super) fn published_sandbox_state(
         network_rx_bytes: sandbox.network_rx_bytes,
         disk_usage_bytes,
         snapshots_enabled: sandbox.snapshots_enabled,
-        pool_template: sandbox.pool_template.clone(),
         failure_reason: sandbox.failure_reason.clone(),
         quarantine_reason_code: sandbox.quarantine_reason_code.clone(),
         transition_receipt: sandbox.transition_receipt.clone(),
@@ -546,20 +545,13 @@ pub(super) async fn collect_template_states(
         .await
         .map_err(|error| format!("connect template-manager: {error}"))?;
     let templates = client
-        .list_templates(Request::new(ListTemplatesRequest::default()))
+        .list_templates(Request::new(ListTemplatesRequest {
+            omit_sandbox_counts: true,
+        }))
         .await
         .map_err(|error| format!("list templates: {error}"))?
         .into_inner()
         .templates;
-    let pools = client
-        .pool_status(Request::new(PoolStatusRequest::default()))
-        .await
-        .map(|response| response.into_inner().pools)
-        .unwrap_or_default();
-    let pools_by_name = pools
-        .into_iter()
-        .map(|pool| (pool.template.clone(), pool))
-        .collect::<BTreeMap<_, _>>();
     let by_name = published_template_builds(templates);
 
     let names: BTreeSet<String> = match scope {
@@ -576,7 +568,6 @@ pub(super) async fn collect_template_states(
             });
             continue;
         };
-        let pool = pools_by_name.get(&template.name);
         out.push(PublishedTemplateState {
             template: template.name.clone(),
             present: true,
@@ -592,12 +583,6 @@ pub(super) async fn collect_template_states(
             artifact_size_bytes: template.artifact_size_bytes,
             cache_size_bytes: template.cache_size_bytes,
             base_snapshot_size_bytes: template.base_snapshot_size_bytes,
-            pool_target: pool.map(|pool| pool.target_count).or(template.pool_target),
-            pool_current: pool.map_or(template.pool_current, |pool| pool.current_count),
-            pool_pending: pool.map_or(0, |pool| pool.pending_count),
-            pool_sandbox_ids: pool
-                .map(|pool| pool.sandbox_ids.clone())
-                .unwrap_or_default(),
             snapshots: template.snapshots.clone(),
             default_auto_lifecycle: template.default_auto_lifecycle.clone(),
             network_policy_generation: template.network_policy_generation,
