@@ -34,6 +34,12 @@ impl SubstrateTwinWorkerReader for Substrate {
                 Arc::new(substrate.clone()),
             );
         }
+        // Kubernetes lands here only if api's `kubernetes` feature is off but the wrapper's is on.
+        assert_ne!(
+            self.managed_by(),
+            pplx_space_node_model::NodeManagedBy::Kubernetes.as_str(),
+            "a Kubernetes substrate reached the unfiltered twin reader: build pplx-space-api with its `kubernetes` feature",
+        );
         TwinWorkerReader::unfiltered(self.managed_by())
     }
 }
