@@ -905,12 +905,30 @@ impl SandboxManagerService {
         let claimed = {
             let db = self.db_conn()?;
             match &claim {
-                EvictionClaim::ClusterAbsent(witness) => {
-                    use crate::db::ClusterAbsentEvictionClaim as Outcome;
+                EvictionClaim::ClusterAbsent(_)
+                | EvictionClaim::NotPlacedHereNeverRan(_)
+                | EvictionClaim::SupersededExecution(_) => {
+                    use crate::db::LocalEvictionClaim as Outcome;
 
-                    match crate::db::claim_cluster_absent_sandbox_for_eviction(
-                        &db, sandbox_id, witness,
-                    ) {
+                    let outcome = match &claim {
+                        EvictionClaim::ClusterAbsent(witness) => {
+                            crate::db::claim_cluster_absent_sandbox_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        EvictionClaim::NotPlacedHereNeverRan(witness) => {
+                            crate::db::claim_not_placed_here_never_ran_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        EvictionClaim::SupersededExecution(witness) => {
+                            crate::db::claim_superseded_execution_for_eviction(
+                                &db, sandbox_id, witness,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    match outcome {
                         Ok(Outcome::Claimed) => Ok(true),
                         Ok(Outcome::Moved) => Ok(false),
                         Ok(Outcome::RetainedFilesystemOnlyCopy) => {
@@ -930,14 +948,6 @@ impl SandboxManagerService {
                         }
                         Err(error) => Err(error),
                     }
-                }
-                EvictionClaim::NotPlacedHereNeverRan(witness) => {
-                    crate::db::claim_not_placed_here_never_ran_for_eviction(
-                        &db, sandbox_id, witness,
-                    )
-                }
-                EvictionClaim::SupersededExecution(witness) => {
-                    crate::db::claim_superseded_execution_for_eviction(&db, sandbox_id, witness)
                 }
                 EvictionClaim::SuspendedPinned(proven_pin) => {
                     let pin = proven_pin.map(|id| id.to_string());

@@ -419,14 +419,47 @@ pub struct ClusterAbsentEvictionWitness {
     pub owner: SandboxOwner,
 }
 
-/// What the transaction found when claiming an absent sandbox.
+/// What the transaction found when claiming a local sandbox for eviction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClusterAbsentEvictionClaim {
+pub enum LocalEvictionClaim {
     Claimed,
     Moved,
     RetainedFilesystemOnlyCopy,
     SuspendPublicationPending,
     SnapshotUploadInFlight,
+}
+
+/// Alias kept for callers written specifically for cluster-absent eviction.
+pub type ClusterAbsentEvictionClaim = LocalEvictionClaim;
+
+/// Shared transactional pre-check for local eviction claims: verifies the row
+/// still exists in `expected_state`, passes [`SandboxRow::erase_safety`], and
+/// has no persisted `snapshot_upload` job in flight. Callers hold the artifact
+/// lock to exclude new backup admission while this transaction runs.
+fn check_local_eviction_preconditions(
+    tx: &Connection,
+    id: &str,
+    expected_state: SandboxState,
+) -> Result<Option<LocalEvictionClaim>> {
+    use LocalEvictionClaim as Outcome;
+    Ok(match get_sandbox(tx, id)? {
+        None => Some(Outcome::Moved),
+        Some(row) => match row.erase_safety() {
+            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                Some(Outcome::RetainedFilesystemOnlyCopy)
+            }
+            SandboxEraseSafety::SuspendPublicationPending => {
+                Some(Outcome::SuspendPublicationPending)
+            }
+            SandboxEraseSafety::Safe if !row.state.is_unowned(expected_state) => {
+                Some(Outcome::Moved)
+            }
+            SandboxEraseSafety::Safe if snapshot_upload_in_flight(tx, id)? => {
+                Some(Outcome::SnapshotUploadInFlight)
+            }
+            SandboxEraseSafety::Safe => None,
+        },
+    })
 }
 
 /// Claim precisely the observed local episode. No clock that a live resident
@@ -437,8 +470,8 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     conn: &Connection,
     id: &str,
     witness: &ClusterAbsentEvictionWitness,
-) -> Result<ClusterAbsentEvictionClaim> {
-    use ClusterAbsentEvictionClaim as Outcome;
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
 
     if !witness.owner.is_platform_user() {
         return Ok(Outcome::Moved);
@@ -451,25 +484,7 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     // (ensure_suspend_backup_before_cleanup for MarkSuspended recovery).
     // Eviction holds both before opening this transaction, so no upload
     // can be persisted between the check below and the change to deleting.
-    let refusal = match get_sandbox(&tx, id)? {
-        None => Some(Outcome::Moved),
-        Some(row) => match row.erase_safety() {
-            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                Some(Outcome::RetainedFilesystemOnlyCopy)
-            }
-            SandboxEraseSafety::SuspendPublicationPending => {
-                Some(Outcome::SuspendPublicationPending)
-            }
-            SandboxEraseSafety::Safe if !row.state.is_unowned(witness.state) => {
-                Some(Outcome::Moved)
-            }
-            SandboxEraseSafety::Safe if snapshot_upload_in_flight(&tx, id)? => {
-                Some(Outcome::SnapshotUploadInFlight)
-            }
-            SandboxEraseSafety::Safe => None,
-        },
-    };
-    if let Some(refusal) = refusal {
+    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
         tx.commit()?;
         return Ok(refusal);
     }
@@ -537,16 +552,22 @@ pub fn claim_not_placed_here_never_ran_for_eviction(
     conn: &Connection,
     id: &str,
     witness: &NotPlacedHereNeverRanWitness,
-) -> Result<bool> {
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
+
     if !witness.owner.is_platform_user()
         || !matches!(
             witness.state,
             SandboxState::Created | SandboxState::Restoring
         )
     {
-        return Ok(false);
+        return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
+    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
+        tx.commit()?;
+        return Ok(refusal);
+    }
     let changed = tx.execute(
         sql!(
             "UPDATE sandboxes
@@ -585,7 +606,11 @@ pub fn claim_not_placed_here_never_ran_for_eviction(
         teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
     }
     tx.commit()?;
-    Ok(changed == 1)
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
 }
 
 /// Local runtime identity for an opt-in `EXECUTION_SUPERSEDED` eviction of a
@@ -613,13 +638,19 @@ pub fn claim_superseded_execution_for_eviction(
     conn: &Connection,
     id: &str,
     witness: &SupersededExecutionWitness,
-) -> Result<bool> {
+) -> Result<LocalEvictionClaim> {
+    use LocalEvictionClaim as Outcome;
+
     if !witness.owner.is_platform_user()
         || !matches!(witness.state, SandboxState::Started | SandboxState::Paused)
     {
-        return Ok(false);
+        return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
+    if let Some(refusal) = check_local_eviction_preconditions(&tx, id, witness.state)? {
+        tx.commit()?;
+        return Ok(refusal);
+    }
     let changed = tx.execute(
         &format!(
             "UPDATE sandboxes
@@ -640,16 +671,6 @@ pub fn claim_superseded_execution_for_eviction(
                  SELECT 1 FROM sandbox_runtime_upgrades
                  WHERE sandbox_id = ?2
                    AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM jobs
-                 WHERE kind = 'snapshot_upload' AND subject_id = ?2
-                   AND status IN ('pending', 'running')
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM jobs
-                 WHERE kind = 'snapshot_upload' AND status = 'cancelling'
-                   AND subject_id = ?2
                )
                AND NOT EXISTS (
                  SELECT 1 FROM local_artifacts a
@@ -673,7 +694,11 @@ pub fn claim_superseded_execution_for_eviction(
         teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
     }
     tx.commit()?;
-    Ok(changed == 1)
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
 }
 
 /// Claim a `suspending` row whose teardown suspend is terminally stuck, for

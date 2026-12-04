@@ -341,8 +341,9 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
             updated_at: "100".to_string(),
             owner: platform_owner.clone(),
         };
-        assert!(
+        assert_eq!(
             claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+            LocalEvictionClaim::Claimed,
             "clean {state} row should claim"
         );
         let after = get_sandbox(&conn, &id).unwrap().unwrap();
@@ -376,11 +377,41 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
             updated_at: "100".to_string(),
             owner: platform_owner.clone(),
         };
-        assert!(
-            !claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+        assert_eq!(
+            claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+            LocalEvictionClaim::Moved,
             "mutation should block claim: {mutation}"
         );
     }
+
+    // In-flight snapshot upload refuses via the shared transactional pre-check.
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Created);
+    conn.execute(
+        "UPDATE sandboxes SET user = ?1, state_changed_at = '100', updated_at = '100' WHERE id = ?2",
+        params![platform_owner.as_str(), id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
+         VALUES ('job-nph-upload', 'snapshot_upload', 'running', '{}', ?1, '100')",
+        params![id],
+    )
+    .unwrap();
+    let before = database_rows(&conn);
+    let witness = NotPlacedHereNeverRanWitness {
+        state: SandboxState::Created,
+        state_changed_at: "100".to_string(),
+        requested_id_reuse_at: None,
+        updated_at: "100".to_string(),
+        owner: platform_owner,
+    };
+    assert_eq!(
+        claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
+        LocalEvictionClaim::SnapshotUploadInFlight
+    );
+    assert_eq!(database_rows(&conn), before);
 }
 
 #[test]
@@ -416,7 +447,10 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
             pid: Some(4242),
             owner: platform_owner.clone(),
         };
-        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_gen).unwrap());
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &wrong_gen).unwrap(),
+            LocalEvictionClaim::Moved
+        );
 
         // Stale runtime identity at the correct generation refuses.
         let wrong_exec_id = SupersededExecutionWitness {
@@ -424,22 +458,45 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
             node_execution_id: SandboxActivationAttemptId::new(),
             ..wrong_gen.clone()
         };
-        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_exec_id).unwrap());
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &wrong_exec_id).unwrap(),
+            LocalEvictionClaim::Moved
+        );
 
         let wrong_pid = SupersededExecutionWitness {
             execution_generation: gen1,
             pid: Some(9999),
             ..wrong_gen.clone()
         };
-        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_pid).unwrap());
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &wrong_pid).unwrap(),
+            LocalEvictionClaim::Moved
+        );
 
-        // Exact witness claims.
+        // In-flight snapshot upload refuses via the shared transactional pre-check.
+        conn.execute(
+            "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
+             VALUES ('job-sup-upload', 'snapshot_upload', 'running', '{}', ?1, '100')",
+            params![id],
+        )
+        .unwrap();
         let exact = SupersededExecutionWitness {
             execution_generation: gen1,
             ..wrong_gen
         };
-        assert!(
+        let before = database_rows(&conn);
+        assert_eq!(
             claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
+            LocalEvictionClaim::SnapshotUploadInFlight
+        );
+        assert_eq!(database_rows(&conn), before);
+        conn.execute("DELETE FROM jobs WHERE job_id = 'job-sup-upload'", [])
+            .unwrap();
+
+        // Exact witness claims once no upload is in flight.
+        assert_eq!(
+            claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
+            LocalEvictionClaim::Claimed,
             "exact {state} witness should claim"
         );
         let after = get_sandbox(&conn, &id).unwrap().unwrap();
@@ -472,5 +529,8 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         pid: None,
         owner: platform_owner,
     };
-    assert!(!claim_superseded_execution_for_eviction(&conn, &id, &witness).unwrap());
+    assert_eq!(
+        claim_superseded_execution_for_eviction(&conn, &id, &witness).unwrap(),
+        LocalEvictionClaim::Moved
+    );
 }
