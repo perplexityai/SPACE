@@ -444,6 +444,13 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
         return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
+    // Upload admission holds the sandbox's artifact lock
+    // (enqueue_artifact_backup_authorized for regular, named, and by-ID
+    // backups, enqueue_suspend_snapshot_reupload, drive_teardown_suspend_inner,
+    // and complete_suspend_snapshot_publication) or its cleanup fence
+    // (ensure_suspend_backup_before_cleanup for MarkSuspended recovery).
+    // Eviction holds both before opening this transaction, so no upload
+    // can be persisted between the check below and the change to deleting.
     let refusal = match get_sandbox(&tx, id)? {
         None => Some(Outcome::Moved),
         Some(row) => match row.erase_safety() {

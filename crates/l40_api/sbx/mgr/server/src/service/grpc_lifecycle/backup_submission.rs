@@ -261,6 +261,10 @@ impl SandboxManagerService {
         let age = age_at(now());
         // Even an expired retry must accept an already persisted handoff: a
         // restart or scheduling delay cannot invalidate completed ownership.
+        // The cleanup caller holds the sandbox's cleanup fence from the row
+        // read above through this enqueue. Unlike foreground admission this
+        // path does not require the artifact lock; absent eviction takes
+        // both guards before its transaction so it cannot race this insert.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs((15 * 60 - age).clamp(1, 30).cast_unsigned()),
             self.enqueue_node_local_suspend_backup(&row, artifact, &path, None),
