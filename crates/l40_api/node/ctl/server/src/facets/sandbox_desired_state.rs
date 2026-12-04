@@ -230,6 +230,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             let call = sbx.evict_cluster_deleted_sandbox(local_manager_request(
                 EvictClusterDeletedSandboxRequest {
                     sandbox_id: sandbox_id.to_string(),
+                    observed_lifecycle: local.lifecycle,
                 },
                 true,
             ));
@@ -253,15 +254,19 @@ pub(super) async fn refresh_sandbox_desired_state(
                 }
                 Err(status) => status,
             };
-            if widened_shape
+            let disposition = if widened_shape
                 && (status.code() == Code::Unimplemented
                     || status.metadata().contains_key(
                         pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
-                    ))
-            {
+                    )) {
                 widened_available = false;
-            }
-            match cluster_deleted_evict_refusal_disposition(status, sync_interval) {
+                // Feature availability is a node-level refusal, not per-id
+                // backoff. A new manager can accept this id on the next sync.
+                ClusterDeletedEvictDisposition::RetryNextSync
+            } else {
+                cluster_deleted_evict_refusal_disposition(status, sync_interval)
+            };
+            match disposition {
                 ClusterDeletedEvictDisposition::RetryNextSync => {
                     deferred = deferred.saturating_add(1);
                     crate::metrics::reconcile::cluster_deleted_evict(
@@ -270,9 +275,7 @@ pub(super) async fn refresh_sandbox_desired_state(
                     tracing::debug!(
                         sandbox_id,
                         status = %status,
-                        "cluster-deleted eviction deferred to the next sync: the sandbox is held by \
-                         a restore staging pull, a runtime upgrade, an artifact upload, or another \
-                         operation on its artifacts"
+                        "cluster-deleted eviction deferred to the next sync"
                     );
                 }
                 ClusterDeletedEvictDisposition::Deferred(backoff) => {

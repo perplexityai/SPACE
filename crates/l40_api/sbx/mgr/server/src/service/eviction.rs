@@ -987,12 +987,11 @@ impl SandboxManagerService {
     ///   reclaims once the cluster row is gone — or `suspending` with the
     ///   permanently-refused-teardown-backup marker, the row a teardown
     ///   suspend leaves behind when the cluster can no longer accept its
-    ///   backup. A `restoring` row without its marker is a first-attempt
-    ///   restore and is refused, as is a `suspending` row without its own:
-    ///   both are still-live shapes. Neither marker proves nothing is in
-    ///   flight on its own — see [`EvictionClaim::FailedRestoring`] and
-    ///   [`EvictionClaim::TeardownSuspendPermanentlyFailed`] for what
-    ///   actually makes each teardown safe;
+    ///   backup. These are the only eligible shapes when the switch is off
+    ///   or the request lacks an observed lifecycle. A request with a stale
+    ///   lifecycle always defers. When the switch is on, a matching witness
+    ///   also admits the states listed in [`EvictionClaim::ClusterAbsent`]'s
+    ///   selection below, subject to the stricter age, identity and lock checks;
     /// - the owner must be a platform user (`user:<uuid>`): "no cluster
     ///   row" is only evidence of deletion for rows the cluster minted.
     ///   Local-provenance sandboxes (operator `space-sbxmgr create`,
@@ -1005,7 +1004,9 @@ impl SandboxManagerService {
     ///   and `quarantined`, and on `state_changed_at` (time since entering
     ///   `suspending`, not since the backup was refused) for the terminal
     ///   teardown suspend, whose row is touched by live loops without
-    ///   changing (see [`EvictionClaim::TeardownSuspendPermanentlyFailed`]);
+    ///   changing (see [`EvictionClaim::TeardownSuspendPermanentlyFailed`]).
+    ///   Opt-in claims also age from the most recent requested-id reuse and
+    ///   defer creates, restores and suspends for their operation windows;
     /// - a `suspended` row a runtime upgrade still owns, or whose artifacts an
     ///   upload may still read, is refused as `Aborted`, so the caller retries
     ///   on its next sync: the hold ends on its own, by the upgrade's
@@ -1031,8 +1032,8 @@ impl SandboxManagerService {
             "EvictClusterDeletedSandbox",
             ALLOW_SANDBOX_CLUSTER_DELETED_EVICT,
         )?;
+        let request = request.into_inner();
         let sandbox_id = request
-            .into_inner()
             .sandbox_id
             .parse::<SandboxId>()
             .map_err(|error| {
@@ -1065,6 +1066,17 @@ impl SandboxManagerService {
             };
             (row, state_changed_at, held, requested_id_reuse_at)
         };
+        if let Some(observed) = request.observed_lifecycle
+            && Some(observed)
+                != row
+                    .state
+                    .unowned()
+                    .map(|state| crate::proto::SandboxLifecycleState::from(state) as i32)
+        {
+            return Err(Status::aborted(
+                "sandbox lifecycle changed; refresh and retry eviction",
+            ));
+        }
         let claim = match row.state.unowned() {
             Some(crate::state::SandboxState::Stopped) => EvictionClaim::Stopped,
             Some(crate::state::SandboxState::Quarantined) => EvictionClaim::Quarantined,
@@ -1112,6 +1124,9 @@ impl SandboxManagerService {
                         tonic::metadata::MetadataValue::from_static("true"),
                     );
                     return Err(status);
+                }
+                if request.observed_lifecycle.is_none() {
+                    return Err(Status::aborted("cluster-deleted eviction requires the observed sandbox lifecycle"));
                 }
                 if matches!(state, SandboxState::Started | SandboxState::Paused)
                     && row.node_execution_id.is_none()

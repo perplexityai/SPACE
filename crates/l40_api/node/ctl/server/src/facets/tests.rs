@@ -311,6 +311,84 @@ fn cluster_deleted_evict_rotates_past_backed_off_candidates() {
     assert_eq!(candidates, vec![drainable]);
 }
 
+#[test]
+fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
+    for (resident_count, absent_count, threshold, suppress) in [
+        (4, 4, 10, false),
+        (18, 9, 10, false),
+        (18, 10, 10, true),
+        (24, 11, 12, false),
+        (24, 12, 12, true),
+    ] {
+        let ids = (0..resident_count)
+            .map(|i| format!("runtime-{i:02}"))
+            .collect::<Vec<_>>();
+        let mut local_states = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| local_state(id, if i % 2 == 0 { "started" } else { "paused" }))
+            .collect::<BTreeMap<_, _>>();
+        local_states.extend([local_state("old-stopped", "stopped")]);
+        let mut deleted = ids[..absent_count].to_vec();
+        deleted.extend([ids[0].clone(), "old-stopped".into()]);
+        let (candidates, suppression) =
+            select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, true, |_| false);
+        assert_eq!(candidates.first(), Some(&"old-stopped"));
+        assert_eq!(
+            candidates.len(),
+            if suppress { 1 } else { 1 + absent_count }
+        );
+        assert_eq!(
+            suppression,
+            suppress.then_some(ResidentEvictionSuppression {
+                resident_candidates: absent_count,
+                resident_total: resident_count,
+                threshold,
+            }),
+        );
+    }
+}
+
+#[test]
+fn cluster_deleted_widening_does_not_displace_existing_candidates() {
+    let local_states = BTreeMap::from([
+        local_state("a-created", "created"),
+        local_state("b-stopping", "stopping"),
+        local_state("c-restoring", "restoring"),
+        local_state("d-suspending", "suspending"),
+        local_state("e-failed", "failed"),
+        local_state("f-healthy", "started"),
+        local_state("z-stopped", "stopped"),
+    ]);
+    let deleted = local_states
+        .keys()
+        .filter(|id| *id != "f-healthy")
+        .cloned()
+        .collect::<Vec<_>>();
+    let (off, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, false, |_| false);
+    assert_eq!(off, vec!["z-stopped"]);
+    let (on, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 4, true, |_| false);
+    assert_eq!(
+        on,
+        vec!["z-stopped", "a-created", "b-stopping", "c-restoring"]
+    );
+    let (all, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, true, |_| false);
+    assert_eq!(
+        all,
+        vec![
+            "z-stopped",
+            "a-created",
+            "b-stopping",
+            "c-restoring",
+            "d-suspending",
+            "e-failed"
+        ]
+    );
+}
+
 /// node-ctl's default poll, the sync interval the eviction tests run at
 /// unless they are about another one.
 const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(crate::DEFAULT_POLL_INTERVAL_SECS);
