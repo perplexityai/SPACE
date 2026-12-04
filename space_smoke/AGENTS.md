@@ -87,6 +87,12 @@ Node database files:
 - sandbox-manager's database files removed from a stopped worker as it starts
   again as a same-name replacement (`start_kind_worker`): a replacement
   machine starts with an empty disk.
+- sandbox-manager rows for a fresh platform-user owner and an id no control
+  plane minted, made through sandbox-manager's own `Create` as root on the
+  worker (`create_cluster_absent_sandbox`) and deleted with `space-sbxmgr
+  delete` (`node_sandbox_delete`): a local sandbox the cluster has no record
+  of. `space-sbxmgr create` refuses platform owners, and no API leaves such a
+  row.
 
 Kubernetes objects:
 
