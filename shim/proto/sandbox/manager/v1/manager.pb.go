@@ -1340,7 +1340,7 @@ const (
 	IrrelevantSandboxEvictionReason_IRRELEVANT_SANDBOX_EVICTION_REASON_UNSPECIFIED IrrelevantSandboxEvictionReason = 0
 	// The local `started` or `paused` runtime's execution generation was
 	// recorded on this node, is retired, and a strictly newer generation is
-	// active and has materialized a pod.
+	// active and has materialized a pod on another node.
 	IrrelevantSandboxEvictionReason_IRRELEVANT_SANDBOX_EVICTION_REASON_EXECUTION_SUPERSEDED IrrelevantSandboxEvictionReason = 1
 	// The local `created` or unmarked `restoring` record belongs to a sandbox
 	// in a settled cluster lifecycle that is not placed on this node and has

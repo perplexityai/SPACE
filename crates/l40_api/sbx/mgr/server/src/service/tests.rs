@@ -9865,7 +9865,8 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Created, None);
         crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &sandbox_id);
-        let service = service_with_runtime_probe(conn, false);
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = false;
         assert!(!service.irrelevant_local_sandbox_eviction_enabled);
 
         let err = service
@@ -10483,6 +10484,11 @@ pub(crate) mod service_tests {
                 .await
                 .expect_err("unrecorded snapshot dir must refuse not-placed-here eviction");
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("holds snapshots no local artifact records"),
+                "{err}"
+            );
             let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
                 .unwrap()
                 .unwrap();
@@ -10616,6 +10622,11 @@ pub(crate) mod service_tests {
                 .await
                 .expect_err("unrecorded snapshot dir must refuse superseded eviction");
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message()
+                    .contains("holds snapshots no local artifact records"),
+                "{err}"
+            );
             let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
                 .unwrap()
                 .unwrap();

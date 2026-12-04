@@ -2808,29 +2808,32 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
         request
     };
 
-    let response = fixture
-        .service
-        .get_node_sandbox_desired_state(build_request())
-        .await?
-        .into_inner();
-    assert_eq!(response.sandboxes.len(), 1);
-    assert_eq!(response.sandboxes[0].sandbox_id, active_here_id.to_string());
-    assert!(response.deleted_sandbox_ids.is_empty());
-    assert_eq!(
-        response.irrelevant_sandboxes.len(),
-        2,
-        "pool-reserved and active-here sandboxes must be excluded from irrelevant_sandboxes"
-    );
-    assert!(response.irrelevant_sandboxes.iter().any(|entry| {
-        entry.sandbox_id == placed_elsewhere_id.to_string()
-            && entry.reason == IrrelevantSandboxReason::NotPlacedHereNeverRan as i32
-            && entry.execution_generation.is_none()
-    }));
-    assert!(response.irrelevant_sandboxes.iter().any(|entry| {
-        entry.sandbox_id == superseded_id.to_string()
-            && entry.reason == IrrelevantSandboxReason::ExecutionSuperseded as i32
-            && entry.execution_generation == Some(1)
-    }));
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(500));
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(build_request())
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert_eq!(response.sandboxes[0].sandbox_id, active_here_id.to_string());
+        assert!(response.deleted_sandbox_ids.is_empty());
+        assert_eq!(
+            response.irrelevant_sandboxes.len(),
+            2,
+            "pool-reserved and active-here sandboxes must be excluded from irrelevant_sandboxes"
+        );
+        assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+            entry.sandbox_id == placed_elsewhere_id.to_string()
+                && entry.reason == IrrelevantSandboxReason::NotPlacedHereNeverRan as i32
+                && entry.execution_generation.is_none()
+        }));
+        assert!(response.irrelevant_sandboxes.iter().any(|entry| {
+            entry.sandbox_id == superseded_id.to_string()
+                && entry.reason == IrrelevantSandboxReason::ExecutionSuperseded as i32
+                && entry.execution_generation == Some(1)
+        }));
+    }
 
     // Kill switch off (`SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED=false`)
     // suppresses `irrelevant_sandboxes` too.
@@ -2861,6 +2864,36 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
         assert!(
             response.irrelevant_sandboxes.is_empty(),
             "plausibility suppression must suppress irrelevant_sandboxes at or above the ceiling"
+        );
+    }
+
+    // Combined plausibility suppression: 1 missing + 1 irrelevant at threshold 2
+    // (neither list alone reaches 2, combined = 2 >= 2) suppresses BOTH lists.
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let mut req = build_request();
+        let missing_id = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_here_id.to_string(),
+            placed_elsewhere_id.to_string(),
+            missing_id,
+        ];
+        req.get_mut()
+            .local_sandbox_facts
+            .retain(|f| f.sandbox_id != superseded_id.to_string());
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        assert_eq!(response.sandboxes.len(), 1);
+        assert!(
+            response.deleted_sandbox_ids.is_empty(),
+            "combined plausibility suppression must suppress deleted_sandbox_ids"
+        );
+        assert!(
+            response.irrelevant_sandboxes.is_empty(),
+            "combined plausibility suppression must suppress irrelevant_sandboxes"
         );
     }
 
