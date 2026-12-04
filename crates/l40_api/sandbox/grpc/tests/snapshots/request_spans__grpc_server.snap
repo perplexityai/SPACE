@@ -1,0 +1,68 @@
+---
+source: crates/l40_api/sandbox/grpc/tests/request_spans.rs
+expression: span
+---
+name: grpc.server
+target: pplx_space_grpc_server::grpc_trace
+level: INFO
+keys (32):
+  sandbox_id
+  sandbox_port
+  route_generation
+  execution_generation
+  current_node_id
+  traceparent
+  failure_origin
+  failure_reason
+  otel.kind
+  otel.name
+  otel.status_code
+  otel.status_description
+  operation.name
+  rpc.system
+  rpc.service
+  rpc.method
+  rpc.path
+  rpc.server.service
+  rpc.client.service
+  rpc.client.peer_uid
+  rpc.client.peer_gid
+  rpc.client.peer_pid
+  rpc.client.peer_principal
+  grpc.request.params
+  grpc.request.params_bytes
+  grpc.request.params_truncated
+  grpc.message
+  grpc.response.outcome
+  grpc.response.reason
+  grpc.error_source
+  rpc.grpc.status_code
+  request_id
+values (27):
+  new    str   otel.kind = "server"
+  new    debug otel.name = space.sandbox.manager.v1.SandboxManager/Create
+  new    str   operation.name = "grpc.server"
+  new    str   rpc.system = "grpc"
+  new    debug rpc.service = space.sandbox.manager.v1.SandboxManager
+  new    debug rpc.method = Create
+  new    debug rpc.path = /space.sandbox.manager.v1.SandboxManager/Create
+  new    debug rpc.server.service = span-test-service
+  new    debug rpc.client.service = span-test-caller
+  new    u64   rpc.client.peer_uid = 0
+  new    u64   rpc.client.peer_gid = 0
+  new    i64   rpc.client.peer_pid = 0
+  new    debug request_id = span-test-request
+  record str   traceparent = "00-<trace-id>-<span-id>-01"
+  record debug sandbox_id = 0193a8f0-0000-7000-8000-000000000001
+  record u64   sandbox_port = 8123
+  record u64   route_generation = 7
+  record i64   execution_generation = 3
+  record debug current_node_id = 0193a8f0-0000-7000-8000-000000000002
+  record i64   rpc.grpc.status_code = 13
+  record i64   rpc.grpc.status_code = 13
+  record str   grpc.message = "synthetic failure"
+  record i64   rpc.grpc.status_code = 13
+  record str   grpc.message = "synthetic failure"
+  record str   otel.status_code = "ERROR"
+  record i64   rpc.grpc.status_code = 13
+  record str   otel.status_description = "Internal error"

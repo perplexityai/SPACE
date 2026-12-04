@@ -1,0 +1,58 @@
+---
+source: crates/l40_api/sandbox/grpc/tests/request_spans.rs
+expression: span
+---
+name: http.server
+target: pplx_space_http_server::http_trace
+level: INFO
+keys (31):
+  otel.kind
+  otel.name
+  otel.status_code
+  otel.status_description
+  operation.name
+  http.request.method
+  http.method
+  http.route
+  url.path
+  http.target
+  request_id
+  sandbox_id
+  client_class
+  session_id
+  sandbox_port
+  route_generation
+  execution_generation
+  current_node_id
+  wake_required
+  wake_outcome
+  restore_kind
+  restore_kind_basis
+  target_node
+  restore_waiter_wait_ms
+  traceparent
+  failure_origin
+  failure_reason
+  space.response_origin
+  space.response_kind
+  http.response.status_code
+  http.status_code
+values (18):
+  new    str   otel.kind = "server"
+  new    debug otel.name = POST /span-test/route
+  new    str   operation.name = "http.server"
+  new    debug http.request.method = POST
+  new    debug http.method = POST
+  new    debug http.route = /span-test/route
+  new    debug url.path = /span-test/path
+  new    debug http.target = /span-test/path
+  record str   request_id = "span-test-request"
+  record str   session_id = "proc_0193a8f0000070008000000000000003"
+  record str   traceparent = "00-<caller-trace-id>-<span-id>-01"
+  record debug sandbox_id = 0193a8f0-0000-7000-8000-000000000001
+  record u64   sandbox_port = 8123
+  record u64   route_generation = 7
+  record i64   execution_generation = 3
+  record debug current_node_id = 0193a8f0-0000-7000-8000-000000000002
+  record u64   http.response.status_code = 200
+  record u64   http.status_code = 200

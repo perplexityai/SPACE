@@ -19,3 +19,20 @@ pplx-space-network-roles = { workspace = true }
 pplx-space-observability = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+insta = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+pplx-space-grpc-server = { workspace = true }
+pplx-space-http-server = { workspace = true }
+pplx-space-observability = { workspace = true, features = ["otel"] }
+pplx-space-uds-peer-auth = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
