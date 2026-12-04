@@ -242,11 +242,10 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
             ? <Text type="secondary">{pool.disabled} disabled</Text>
             : <Text type="secondary">No pool</Text>;
         }
-        const label = pool.kind === 'direct' && pool.target === 0 ? `${pool.ready}` : `${pool.ready}/${pool.target}`;
         return (
           <Space size={4} wrap={false}>
-            <Tooltip title={pool.kind === 'direct' ? `current ${pool.ready} / target ${pool.target}` : `ready ${pool.ready} / target ${pool.target} across enabled release pools`}>
-              <Tag color="purple" style={{ marginInlineEnd: 0 }}>{label}</Tag>
+            <Tooltip title={`ready ${pool.ready} / target ${pool.target} across enabled release pools`}>
+              <Tag color="purple" style={{ marginInlineEnd: 0 }}>{`${pool.ready}/${pool.target}`}</Tag>
             </Tooltip>
             {pool.policies > 0 ? (
               <Tooltip title={`${pool.policies} enabled rolling polic${pool.policies === 1 ? 'y' : 'ies'}`}>

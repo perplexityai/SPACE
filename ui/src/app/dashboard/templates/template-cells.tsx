@@ -4,7 +4,7 @@ import type { CSSProperties } from 'react';
 import { Alert, Button, Space, Tag, Tooltip, Typography, theme } from 'antd';
 import type { LatestBuild } from '@/lib/template-list';
 import { formatAge, formatBytes } from '@/lib/sandbox-debug';
-import type { NodeRole, SpaceNode, Template, TemplateBuildListEntry, TemplateReleaseWarmPool } from '@/lib/types';
+import type { NodeRole, SpaceNode, TemplateBuildListEntry, TemplateReleaseWarmPool } from '@/lib/types';
 import type { TemplateNodeAvailability, TemplatesData } from './use-templates-data';
 
 const { Text } = Typography;
@@ -170,13 +170,6 @@ export function warmPoolTooltip(pool: TemplateReleaseWarmPool, diskCapacityEnabl
       <span>Max warming: {pool.max_warming_slots}</span>
       <span>Namespace: {pool.namespace}</span>
     </Space>
-  );
-}
-
-export function hasObservedPoolSandboxes(template: Template) {
-  return Boolean(
-    (template.pool_current && template.pool_current > 0)
-      || (template.pool_target && template.pool_target > 0),
   );
 }
 

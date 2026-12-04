@@ -23,7 +23,7 @@ const HASH_A = `sha256:${'a1'.repeat(32)}`;
 const HASH_B = `sha256:${'b2'.repeat(32)}`;
 const HASH_C = `sha256:${'c3'.repeat(32)}`;
 
-const template = (name, extra = {}) => ({ name, org_id: null, pool_current: null, pool_target: null, ...extra });
+const template = (name, extra = {}) => ({ name, org_id: null, ...extra });
 const release = (id, template_name, content_hash, tags, created_at, warm_pools = []) => ({
   id, template_name, runtime: 'fc', content_hash, tags, warm_pools, created_at,
 });
@@ -89,15 +89,16 @@ test('before the releases or the inventory load, nothing is claimed about them',
   assert.equal(r.seed.nodeCount, null);
 });
 
-test('pool status counts enabled cluster pools and policies, or the direct template pool', () => {
+test('pool status counts enabled cluster pools and policies; a direct substrate has none', () => {
   const r = byName(rows({ policies: [{ template_name: 'seed', enabled: true }, { template_name: 'empty', enabled: false }] }));
   assert.deepEqual([r['north-web'].pool.active, r['north-web'].pool.ready, r['north-web'].pool.target], [true, 2, 3]);
   assert.deepEqual([r['north-worker'].pool.active, r['north-worker'].pool.disabled], [false, 1]);
   assert.equal(r.seed.pool.active, true, 'an enabled rolling policy is a pool');
   assert.equal(r.empty.pool.active, false, 'a disabled policy is not');
-  const direct = byName(rows({ clusterPools: false, templates: [template('seed', { pool_current: 1, pool_target: 4 }), template('empty')] }));
-  assert.deepEqual([direct.seed.pool.kind, direct.seed.pool.active, direct.seed.pool.ready, direct.seed.pool.target], ['direct', true, 1, 4]);
-  assert.equal(direct.empty.pool.active, false);
+  // The admin API can still answer a stored template pool target and count;
+  // with no template pools, neither makes a row a pool.
+  const direct = byName(rows({ clusterPools: false, templates: [template('seed', { pool_current: 1, pool_target: 4 })] }));
+  assert.deepEqual([direct.seed.pool.active, direct.seed.pool.ready, direct.seed.pool.target], [false, 0, 0]);
 });
 
 test('a search names releases by tag, content hash prefix or release ID prefix', () => {

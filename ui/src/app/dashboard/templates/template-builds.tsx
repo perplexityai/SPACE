@@ -1,17 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Alert, App, Button, Popconfirm, Space, Table, Tooltip, Typography, theme } from 'antd';
-import { DeleteOutlined } from '@ant-design/icons';
+import { Alert, Button, Space, Table, Tooltip, Typography, theme } from 'antd';
 import { adminApi } from '@/lib/api';
-import { idempotencyKey } from '@/lib/public-api';
-import { publicSandboxIdFromAny, sandboxLabelOrId } from '@/lib/sandbox-id';
 import { buildsRead, errorMessage, shortHash, type BuildsView } from '@/lib/template-format';
 import { isMissingRoute, pageRows } from '@/lib/admin-fallback';
 import { latestRead } from '@/lib/template-reads';
-import type { PoolInfo, TemplateBuildListEntry } from '@/lib/types';
+import type { TemplateBuildListEntry } from '@/lib/types';
 import { BuildStateTag } from './template-cells';
-import { encodedPathSegment, type TemplatePoolStatusResponse } from './use-templates-data';
+import { encodedPathSegment } from './use-templates-data';
 
 const { Text } = Typography;
 
@@ -128,95 +125,5 @@ export function TemplateBuildsPanel({ templateName, open, reloadKey }: { templat
         ]}
       />
     </div>
-  );
-}
-
-export function PoolSandboxesPanel({ templateName }: { templateName: string }) {
-  const { message } = App.useApp();
-  const [loading, setLoading] = useState(true);
-  const [poolInfo, setPoolInfo] = useState<PoolInfo | null>(null);
-  const [deletingSandbox, setDeletingSandbox] = useState<string | null>(null);
-
-  const refreshPool = async () => {
-    setLoading(true);
-    try {
-      const status = await adminApi.get<TemplatePoolStatusResponse>(
-        `/v1/templates/${encodedPathSegment(templateName)}/pool`,
-      );
-      const target = status.policy?.target_count ?? status.observed?.pool_target ?? 0;
-      setPoolInfo(status.policy || status.observed ? {
-        template: status.template,
-        target_count: target,
-        current_count: status.observed?.pool_current ?? 0,
-        pending_count: status.observed?.pool_pending ?? 0,
-        sandbox_ids: status.observed?.sandbox_ids ?? [],
-      } : null);
-    } catch (err: unknown) {
-      message.error(errorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void refreshPool();
-  }, [templateName]);
-
-  const deleteSandbox = async (sandboxId: string) => {
-    setDeletingSandbox(sandboxId);
-    try {
-      await adminApi.post(
-        `/v1/sandboxes/${publicSandboxIdFromAny(sandboxId)}:force-delete`,
-        undefined,
-        { 'Idempotency-Key': idempotencyKey() },
-      );
-      await refreshPool();
-      message.success('Pool sandbox delete queued');
-    } catch (err: unknown) {
-      message.error(errorMessage(err));
-    } finally {
-      setDeletingSandbox(null);
-    }
-  };
-
-  const sandboxIds = poolInfo?.sandbox_ids ?? [];
-
-  return (
-    <Table
-      size="small"
-      loading={loading}
-      dataSource={sandboxIds.map((id) => ({ id }))}
-      rowKey="id"
-      pagination={false}
-      locale={{ emptyText: 'No observed pool sandboxes' }}
-      columns={[
-        {
-          title: 'Sandbox',
-          dataIndex: 'id',
-          render: (id: string) => <code>{sandboxLabelOrId(id)}</code>,
-        },
-        {
-          title: 'Actions',
-          width: 80,
-          render: (_, record: { id: string }) => (
-            <Popconfirm
-              title={`Delete pool sandbox ${sandboxLabelOrId(record.id)}?`}
-              okText="Delete"
-              okType="danger"
-              onConfirm={() => deleteSandbox(record.id)}
-            >
-              <Button
-                type="text"
-                size="small"
-                danger
-                icon={<DeleteOutlined />}
-                loading={deletingSandbox === record.id}
-                aria-label="Delete pool sandbox"
-              />
-            </Popconfirm>
-          ),
-        },
-      ]}
-    />
   );
 }

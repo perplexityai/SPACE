@@ -35,20 +35,6 @@ export interface BaseSnapshotPolicy {
   ensure_base_snapshot: boolean;
 }
 
-export interface TemplatePoolStatusResponse {
-  template: string;
-  policy: {
-    target_count: number;
-    boot_mode: string;
-  } | null;
-  observed: {
-    pool_target: number | null;
-    pool_current: number;
-    pool_pending: number;
-    sandbox_ids: string[];
-  } | null;
-}
-
 export interface TemplateNodeAvailability {
   node: SpaceNode;
   snapshots: NonNullable<NodeTemplateInventory['builds'][number]['snapshots']>;
@@ -180,7 +166,6 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
   const [refreshCooldown, setRefreshCooldown] = useState(false);
   const refreshCooldownRef = useRef(false);
   const refreshCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isDirectSubstrate = substrate === 'space';
   const supportsClusterPools = substrate === 'k8s';
   const canAdminTemplates = isManagingOrgAdmin(user, cluster);
 
@@ -272,34 +257,6 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
     return Object.fromEntries(entries.filter(Boolean) as [string, BaseSnapshotPolicy][]);
   };
 
-  const hydrateDirectTemplatePools = async (items: Template[], signal: AbortSignal) => {
-    if (!isDirectSubstrate || items.length === 0) {
-      return items;
-    }
-
-    const statuses = await Promise.all(
-      items.map(async (template) => {
-        const status = await adminApi.get<TemplatePoolStatusResponse>(
-          `/v1/templates/${encodedPathSegment(template.name)}/pool`,
-          { signal },
-        );
-        return [template.name, status] as const;
-      }),
-    );
-    const statusByTemplate = new Map(statuses);
-    return items.map((template) => {
-      const status = statusByTemplate.get(template.name);
-      if (!status) return template;
-      const observed = status.observed;
-      const target = status.policy?.target_count ?? observed?.pool_target ?? null;
-      return {
-        ...template,
-        pool_target: target,
-        pool_current: observed?.pool_current ?? null,
-      };
-    });
-  };
-
   const readTemplates = async (signal: AbortSignal): Promise<{ items: Template[]; missing: boolean }> => {
     if (!templateName) return { items: await adminApi.get<Template[]>('/v1/templates', { signal }), missing: false };
     try {
@@ -326,9 +283,8 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
         mode,
         async (signal): Promise<TemplatesAnswer> => {
           const { items, missing } = await readTemplates(signal);
-          const hydrated = await hydrateDirectTemplatePools(items, signal);
-          const policies = includeBaseSnapshotPolicies ? await readBaseSnapshotPolicies(hydrated, signal) : undefined;
-          return { items: hydrated, missing, policies };
+          const policies = includeBaseSnapshotPolicies ? await readBaseSnapshotPolicies(items, signal) : undefined;
+          return { items, missing, policies };
         },
         {
           value: ({ items, missing, policies }) => {
@@ -631,7 +587,6 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
     manualRefreshing,
     refreshCooldown,
     handleManualRefresh,
-    isDirectSubstrate,
     supportsClusterPools,
     canAdminTemplates,
     refresh,

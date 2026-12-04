@@ -69,12 +69,10 @@ export interface TaggedRelease {
   tags: string[];
 }
 
+// The release-pinned warm pools of a Kubernetes cluster and its rolling
+// policies. Other substrates have none.
 export interface PoolSummary {
-  // `cluster`: the release-pinned warm pools of a Kubernetes cluster and its
-  // rolling policies. `direct`: the template pool of a direct substrate.
-  kind: 'cluster' | 'direct';
-  // Pools that are enabled (cluster), or a pool with a target or observed
-  // slots (direct).
+  // Pools that are enabled, or an enabled rolling policy.
   active: boolean;
   ready: number;
   target: number;
@@ -168,14 +166,16 @@ export function templateListRows(inputs: RowInputs): TemplateListRow[] {
       newest: releases[0] ?? null,
       pool: inputs.clusterPools
         ? clusterPoolSummary(releases, policiesByTemplate.get(template.name) ?? 0)
-        : directPoolSummary(template),
+        : NO_POOL,
       nodeCount,
     };
   });
 }
 
+const NO_POOL: PoolSummary = { active: false, ready: 0, target: 0, disabled: 0, policies: 0 };
+
 function clusterPoolSummary(releases: TemplateRelease[], policies: number): PoolSummary {
-  const summary: PoolSummary = { kind: 'cluster', active: policies > 0, ready: 0, target: 0, disabled: 0, policies };
+  const summary: PoolSummary = { active: policies > 0, ready: 0, target: 0, disabled: 0, policies };
   for (const release of releases) {
     for (const pool of release.warm_pools) {
       if (!pool.enabled) {
@@ -188,12 +188,6 @@ function clusterPoolSummary(releases: TemplateRelease[], policies: number): Pool
     }
   }
   return summary;
-}
-
-function directPoolSummary(template: Template): PoolSummary {
-  const current = template.pool_current ?? 0;
-  const target = template.pool_target ?? 0;
-  return { kind: 'direct', active: current > 0 || target > 0, ready: current, target, disabled: 0, policies: 0 };
 }
 
 // ---------------------------------------------------------------- search
