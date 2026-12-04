@@ -1177,6 +1177,9 @@ impl SandboxManagerService {
             Some(state @ (SandboxState::Created | SandboxState::Started | SandboxState::Paused
                 | SandboxState::Stopping | SandboxState::Restoring | SandboxState::Failed)) =>
             {
+                // Authoritative cluster deletion supersedes the filesystem retention of a
+                // pending stop: the deleted sandbox can no longer be started or restored.
+                // A stopping row still has to pass the same guards as any widened claim.
                 if !self.irrelevant_local_sandbox_eviction_enabled {
                     let mut status = Status::failed_precondition("irrelevant local sandbox eviction is disabled");
                     status.metadata_mut().insert(

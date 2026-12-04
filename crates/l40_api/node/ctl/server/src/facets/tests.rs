@@ -330,7 +330,7 @@ fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
         let mut local_states = ids
             .iter()
             .enumerate()
-            .map(|(i, id)| local_state(id, if i % 2 == 0 { "started" } else { "paused" }))
+            .map(|(i, id)| local_state(id, ["started", "paused", "stopping"][i % 3]))
             .collect::<BTreeMap<_, _>>();
         local_states.extend([local_state("old-stopped", "stopped")]);
         let mut deleted = ids[..absent_count].to_vec();
@@ -365,15 +365,20 @@ fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
 
 #[test]
 fn cluster_deleted_resident_attempts_do_not_spend_the_success_budget() {
+    use super::cluster_deleted_eviction::is_resident;
+
     let mut budget = ClusterDeletedEvictBudget::default();
-    for _ in 0..5 {
-        assert!(budget.admit_request(true, true));
+    for status in ["started", "paused", "stopping", "started", "paused"] {
+        let (_, local) = local_state("resident", status);
+        assert!(budget.admit_request(true, is_resident(&local)));
         assert!(!budget.record_refusal(&tonic::Status::deadline_exceeded("still running")));
     }
-    assert!(!budget.admit_request(true, true));
+    let (_, stopping) = local_state("stopping", "stopping");
+    assert!(!budget.admit_request(true, is_resident(&stopping)));
+    let (_, created) = local_state("created", "created");
     for _ in 0..25 {
         assert!(!budget.success_cap_reached());
-        assert!(budget.admit_request(true, false));
+        assert!(budget.admit_request(true, is_resident(&created)));
         budget.record_success();
     }
     assert!(budget.success_cap_reached());
