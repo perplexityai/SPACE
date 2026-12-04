@@ -2179,38 +2179,13 @@ fn pins(count: usize) -> Vec<(pplx_space_sandbox_model::SandboxId, uuid::Uuid)> 
 /// control plane, so the preview gives a verdict: here 2,100 local rows, of
 /// which 2,000 are evacuated and each proven on its own capture, and 100
 /// still to move, which the control plane doesn't place on the node, so
-/// each holds it. With more evacuated sandboxes than the evidence limit, and
-/// as many control-plane references, and nothing left to move, the verdict
-/// is clean.
+/// each holds it.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_holding_mostly_evacuated_sandboxes_gets_a_verdict() -> TestResult {
-    let dense = pins(2000);
-    let over = pins(drain_readiness::EVIDENCE_LIMIT + 1);
-    let Some(harness) = admin_router_harness_with(|state| {
-        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([
-            ("dense".to_owned(), Ok(evacuated_receipt(&dense, 100))),
-            ("evacuated".to_owned(), Ok(evacuated_receipt(&over, 0))),
-        ])));
-    })
-    .await?
-    else {
+    let Some((status, body)) = preview_evacuated(&pins(2000), 100).await? else {
         return Ok(());
     };
-    let pool = &harness.db.pool;
-    let mut nodes = Vec::new();
-    for (name, pins) in [("dense", &dense), ("evacuated", &over)] {
-        let node = insert_node(pool, "worker", "k8s", name).await?;
-        heartbeat(pool, node).await?;
-        releasable_pins(pool, node, pins).await?;
-        nodes.push(node);
-    }
-    let state = &without_jit(&harness).await?;
-    let preview = |node: NodeId| async move {
-        answer_of(preview_within(state, node, std::time::Duration::from_secs(30)).await).await
-    };
-
-    let (status, body) = preview(nodes[0]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "not_clean", "{body}");
     let codes = reasons(&body);
@@ -2221,12 +2196,51 @@ async fn a_node_holding_mostly_evacuated_sandboxes_gets_a_verdict() -> TestResul
             .all(|&reason| reason == ("placement_mismatch", "postgres")),
         "{codes:?}"
     );
+    Ok(())
+}
 
-    let (status, body) = preview(nodes[1]).await;
+/// More evacuated sandboxes than the evidence limit, with as many
+/// control-plane references, and nothing left to move: the verdict is clean.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn more_evacuated_sandboxes_than_the_evidence_limit_can_be_clean() -> TestResult {
+    let Some((status, body)) =
+        preview_evacuated(&pins(drain_readiness::EVIDENCE_LIMIT + 1), 0).await?
+    else {
+        return Ok(());
+    };
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "clean", "{body}");
     assert_eq!(body["reasons"], serde_json::json!([]));
     Ok(())
+}
+
+/// The preview of a node whose receipt is [`evacuated_receipt`] of `pins`
+/// and `pending`, with each of `pins` releasable in the control plane, or
+/// `None` without a test database.
+#[cfg(feature = "kubernetes")]
+async fn preview_evacuated(
+    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+    pending: usize,
+) -> TestResult<Option<(StatusCode, serde_json::Value)>> {
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "evacuated".to_owned(),
+            Ok(evacuated_receipt(pins, pending)),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "evacuated").await?;
+    heartbeat(pool, node).await?;
+    releasable_pins(pool, node, pins).await?;
+    let state = without_jit(&harness).await?;
+    Ok(Some(
+        answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await,
+    ))
 }
 
 /// The control plane's references to the node that no listed evacuation
