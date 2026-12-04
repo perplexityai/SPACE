@@ -351,3 +351,7 @@ drainV2:
 # `scripts/tests/test_node_drain_activation_parity.py` is what holds them
 # equal.
 nodeCensusResidency: "true"
+
+# Optional static object-store credentials + signing region for `MemoryDrop::from_env`.
+snapshotRegion: ""
+snapshotCredentialsSecretName: ""

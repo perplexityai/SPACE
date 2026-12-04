@@ -126,13 +126,15 @@ impl K8sStore {
             .collect()
     }
 
-    /// The cluster's runtime environment policy.
-    pub(crate) async fn runtime_environment_policy(
+    /// The cluster's runtime environment policy, with its row revision.
+    pub(crate) async fn runtime_environment_policy_record(
         &self,
-    ) -> Result<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicy, SubstrateError>
-    {
+    ) -> Result<
+        pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord,
+        SubstrateError,
+    > {
         use pplx_space_runtime_environment_policy_store::GetPolicyError;
-        pplx_space_runtime_environment_policy_store::get(&self.pool)
+        pplx_space_runtime_environment_policy_store::get_record(&self.pool)
             .await
             .map_err(|error| match error {
                 GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
@@ -143,5 +145,14 @@ impl K8sStore {
                     message: format!("failed to read the runtime environment policy: {error}"),
                 },
             })
+    }
+
+    /// The cluster's runtime environment policy.
+    #[cfg(test)]
+    pub(crate) async fn runtime_environment_policy(
+        &self,
+    ) -> Result<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicy, SubstrateError>
+    {
+        Ok(self.runtime_environment_policy_record().await?.policy)
     }
 }
