@@ -9484,11 +9484,14 @@ class KindHarness:
             content_hash=content_hash,
             owner=f"user:{uuid.uuid4()}",
             sandbox_id=requested,
-            start=start,
-            timeout=240 if start else 120,
         )
         if _sql_uuid(created) != requested:
             raise RuntimeError(f"sandbox-manager created {created}, not the requested {requested}")
+        if start:
+            # Kind leaves the prewarmed network pool empty. Start allocates a
+            # slot on demand; Create with autostart requires a ready slot.
+            result = self._node_shell_exec(node_name, f"space-sbxmgr start {requested} --blocking", timeout=240)
+            _require_ok(result, f"start absent sandbox {requested} on {node_name}")
         return node_name
 
     def evict_cluster_deleted_while_disabled(

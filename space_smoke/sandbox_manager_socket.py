@@ -31,13 +31,11 @@ def _call(argv: Sequence[str], method: str, request: bytes, timeout: float) -> b
         return call(request, timeout=timeout)
 
 
-def create(
-    argv: Sequence[str], *, template: str, content_hash: str, owner: str, sandbox_id: str, start: bool, timeout: float
-) -> str:
+def create(argv: Sequence[str], *, template: str, content_hash: str, owner: str, sandbox_id: str) -> str:
     """A cold `Create` of `sandbox_id`, auto lifecycle off with local authority; returns the created id.
 
     The empty `auto_lifecycle` is the disabled policy, as `space-sbxmgr create
-    --auto-lifecycle-off` sends it. `start` boots it and blocks until the guest is ready.
+    --auto-lifecycle-off` sends it.
     """
 
     fields = [
@@ -50,9 +48,7 @@ def create(
         _varint(12 << 3 | 2) + _varint(0),
         _varint(17 << 3) + _varint(2),  # POLICY_AUTHORITY_LOCAL
     ]
-    if start:
-        fields += [_varint(5 << 3) + _varint(1), _varint(8 << 3) + _varint(1)]
-    response = _call(argv, "Create", b"".join(fields), timeout)
+    response = _call(argv, "Create", b"".join(fields), timeout=120)
     created = next((v for n, v in _fields(response) if n == 1 and isinstance(v, bytes)), b"")
     if not created:
         raise ValueError("CreateResponse carries no sandbox id")
