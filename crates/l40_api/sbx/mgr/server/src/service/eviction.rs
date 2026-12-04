@@ -943,7 +943,8 @@ impl SandboxManagerService {
             return Err(Status::failed_precondition(match &claim {
                 EvictionClaim::ClusterAbsent(_) => {
                     format!(
-                        "sandbox {sandbox_id} changed after its cluster-absent eviction was decided"
+                        "sandbox {sandbox_id} changed after its cluster-absent eviction was decided \
+                         or an unretired runtime upgrade still holds it"
                     )
                 }
                 EvictionClaim::Stopped => {

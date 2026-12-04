@@ -8204,6 +8204,40 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn cluster_absent_eviction_defers_for_an_unretired_runtime_upgrade() {
+        use crate::db::test_fixtures::database_rows;
+
+        let (mut service, id, _) = sandbox_a_stay_stopped_upgrade_runs();
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(|_, _| {
+            panic!("eviction must not dispatch cleanup while an upgrade holds the sandbox")
+        }));
+        let (handoff, before) = {
+            let db = service.db.lock().unwrap();
+            crate::db::update_user(&db, &id, &SandboxOwner::platform_user(UserId::new())).unwrap();
+            let handoff = crate::db::read::requested_id_reuse_at(&db, &id)
+                .unwrap()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            (handoff, database_rows(&db))
+        };
+
+        // Age past the handoff stamped by the fixture's ownership change.
+        let error = service
+            .evict_cluster_deleted_sandbox_with_clock(
+                root_peer_observed_request(&id, SandboxState::Started),
+                || handoff + service.cluster_deleted_eviction_quiescence.as_secs(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("unretired runtime upgrade"), "{error}");
+        assert_eq!(pplx_space_common_grpc::retry_after(&error), None);
+        assert_eq!(database_rows(&service.db.lock().unwrap()), before);
+    }
+
+    #[tokio::test]
     async fn cluster_absent_eviction_refuses_residents_without_a_node_execution_identity() {
         use crate::db::test_fixtures::{aged, other_release, state_write_fixtures::seed_runtime};
 
@@ -9353,13 +9387,17 @@ pub(crate) mod service_tests {
         crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "1000000000");
         let service = service_with_runtime_probe(conn, false);
 
-        assert_evict_refused_and_row_untouched(
-            &service,
-            &sandbox_id_string,
-            SandboxState::Suspending,
-            "malformed state_changed_at",
-        )
-        .await;
+        let error = service
+            .evict_cluster_deleted_sandbox(root_peer_request(&sandbox_id_string))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("malformed state_changed_at"));
+        let db = service.db.lock().unwrap();
+        let row = crate::db::get_sandbox(&db, &sandbox_id_string)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspending));
     }
 
     #[tokio::test]

@@ -39,6 +39,70 @@ fn absent_eviction_claim_refuses_an_only_copy_retained_by_a_historical_failure()
 }
 
 #[test]
+fn absent_eviction_claim_waits_for_runtime_upgrade_retirement() {
+    let conn = test_conn();
+    let owner = SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+    for state in [
+        SandboxState::Started,
+        SandboxState::Paused,
+        SandboxState::Stopping,
+    ] {
+        for phase in [
+            Some(RuntimeUpgradePhase::Fenced),
+            Some(RuntimeUpgradePhase::Preserved),
+            Some(RuntimeUpgradePhase::Booting),
+            Some(RuntimeUpgradePhase::Verified),
+            Some(RuntimeUpgradePhase::Retired),
+            None,
+        ] {
+            let id = SandboxId::new().to_string();
+            insert_test_sandbox(&conn, &id, state);
+            update_user(&conn, &id, &owner).unwrap();
+            if let Some(phase) = phase {
+                // Seed the persisted phase independently of sandbox lifecycle:
+                // the claim must reject the overlap even after the row moves.
+                conn.execute(
+                    "INSERT INTO sandbox_runtime_upgrades (
+                        operation_id, sandbox_id, target_environment, target_state,
+                        authorization_id, authorization_reason, memory_loss_authorized,
+                        source_state, previous_execution_metadata_json, phase, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, 'started', 'test', 'test', 0,
+                               'stopped', '{}', ?4, '1000000000', '1000000000')",
+                    params![
+                        uuid::Uuid::now_v7().to_string(),
+                        id,
+                        format!("sha256:{}", "a".repeat(64)),
+                        phase.as_str(),
+                    ],
+                )
+                .unwrap();
+            }
+            let witness = absent_eviction_witness(&conn, &id);
+            let before = database_rows(&conn);
+
+            let claimed = claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap();
+            if matches!(phase, Some(RuntimeUpgradePhase::Retired) | None) {
+                assert_eq!(claimed, ClusterAbsentEvictionClaim::Claimed, "{state}");
+                assert!(
+                    get_sandbox(&conn, &id)
+                        .unwrap()
+                        .unwrap()
+                        .state
+                        .is_unowned(SandboxState::Deleting)
+                );
+            } else {
+                assert_eq!(
+                    claimed,
+                    ClusterAbsentEvictionClaim::Moved,
+                    "{state}, {phase:?}"
+                );
+                assert_eq!(database_rows(&conn), before, "{state}, {phase:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn absent_eviction_claim_cannot_end_an_unmarked_teardown_suspend() {
     let conn = test_conn();
     let id = SandboxId::new().to_string();

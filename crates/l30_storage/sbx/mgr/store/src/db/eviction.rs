@@ -431,8 +431,8 @@ pub enum ClusterAbsentEvictionClaim {
 
 /// Claim precisely the observed local episode. No clock that a live resident
 /// loop refreshes is required for a resident or stuck Stopping row.
-/// Recheck erase safety and persisted uploads in the same transaction as
-/// the claim. The caller holds the artifact lock to exclude new admission.
+/// Recheck erase safety, persisted uploads, and unretired upgrades in the
+/// same transaction as the claim.
 pub fn claim_cluster_absent_sandbox_for_eviction(
     conn: &Connection,
     id: &str,
@@ -474,7 +474,7 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
         return Ok(refusal);
     }
     let changed = tx.execute(
-        sql!(
+        &sql!(format!(
             "UPDATE sandboxes
               SET state = 'deleting', state_changed_at = ?1, updated_at = ?1,
                   restore_origin = NULL, restore_phase = NULL, restore_storage_uri = NULL
@@ -485,9 +485,13 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
                 AND node_execution_id IS ?7 AND space_api_route_execution_generation IS ?8
                 AND pid IS ?9 AND failure_reason IS ?10 AND user = ?11
                 AND pool_template IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM sandbox_runtime_upgrades
+                  WHERE sandbox_id = ?2 AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
+                )
                 AND current_local_artifact_id IS ?12
                 AND (unowned_state != 'restoring' OR current_local_artifact_id IS NULL)"
-        ),
+        )),
         params![
             now()?,
             id,
