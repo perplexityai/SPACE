@@ -4,8 +4,8 @@ use super::tail_support::connect_node;
 use super::template_snapshot_support::compute_partial_sha256;
 use super::validation::{
     TemplateRuntimeDefaults, reject_incompatible_template_arch,
-    reject_incompatible_template_spaced_compatibility, template_execution_metadata,
-    template_metadata_arch, template_metadata_spaced_compatibility, template_runtime_defaults,
+    reject_incompatible_template_spaced_compatibility, template_lookup_metadata,
+    template_runtime_defaults,
 };
 use super::*;
 use pplx_space_events::{
@@ -768,6 +768,7 @@ pub(super) async fn resolve_template_paths_requiring(
     environment_required: bool,
 ) -> Result<ResolvedTemplatePaths, tonic::Status> {
     use crate::template_resolver::TemplateLookupError;
+    let template = template_ref.name.clone();
     let mut request =
         tonic::Request::new(pplx_space_template_mgr_client::proto::GetTemplateRequest {
             caller_org_id: None,
@@ -792,10 +793,16 @@ pub(super) async fn resolve_template_paths_requiring(
     scope.observe_response(&response)?;
     let inner = response.into_inner();
     let tmpl = inner.template.unwrap_or_default();
-    let arch = template_metadata_arch(&inner.template_dir).unwrap_or(inner.arch);
-    let spaced_compatibility = template_metadata_spaced_compatibility(&inner.template_dir);
-    let runtime_defaults = template_runtime_defaults(&inner.template_dir);
-    let execution = template_execution_metadata(&inner.template_dir, &arch)?;
+    let metadata =
+        template_lookup_metadata(&inner.template_dir, &inner.arch).inspect_err(|error| {
+            tracing::error!(
+                template = %template,
+                content_hash = %tmpl.content_hash.as_deref().unwrap_or("<unhashed>"),
+                code = ?error.code(),
+                grpc_message = %error.message(),
+                "rejecting template whose metadata.json the lookup refuses"
+            );
+        })?;
     let guest_image = if inner.manifest_json.is_empty() {
         Default::default()
     } else {
@@ -836,11 +843,11 @@ pub(super) async fn resolve_template_paths_requiring(
             inner.auto_lifecycle_authority,
         )
         .map_err(|error| Status::invalid_argument(error.to_string()))?,
-        arch,
-        spaced_version: spaced_compatibility.version,
-        spaced_compatibility_family: spaced_compatibility.compatibility_family,
-        runtime_defaults,
-        execution,
+        arch: metadata.arch,
+        spaced_version: metadata.spaced.version,
+        spaced_compatibility_family: metadata.spaced.compatibility_family,
+        runtime_defaults: metadata.runtime_defaults,
+        execution: metadata.execution,
     })
 }
 

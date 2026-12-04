@@ -50,6 +50,9 @@ pub(super) fn bound_template(execution: &ExecutionMetadata) -> TemplateBuild {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     metadata["schema_version"] = 3.into();
     metadata["execution"] = serde_json::to_value(execution).unwrap();
+    // Recipe builds record their execution and no `arch`; the lookup then
+    // takes template-manager's.
+    metadata.as_object_mut().unwrap().remove("arch");
     std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     build
 }
