@@ -324,7 +324,8 @@ fn a_suspended_eviction_claim_waits_for_the_sandboxes_other_artifacts() {
 
 #[test]
 fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
-    let platform_owner = SandboxOwner::parse("platform:tenant-1").unwrap();
+    let platform_owner =
+        SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
     for state in [SandboxState::Created, SandboxState::Restoring] {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
@@ -385,7 +386,8 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
 
 #[test]
 fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
-    let platform_owner = SandboxOwner::parse("platform:tenant-1").unwrap();
+    let platform_owner =
+        SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
     let gen1 = ExecutionGeneration::new(1).unwrap();
     let gen2 = ExecutionGeneration::new(2).unwrap();
 
@@ -393,7 +395,7 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &id, state);
-        let node_execution_id = NodeExecutionId::new();
+        let node_execution_id = pplx_space_sandbox_model::NodeExecutionId::new();
         conn.execute(
             "UPDATE sandboxes
                 SET user = ?1,

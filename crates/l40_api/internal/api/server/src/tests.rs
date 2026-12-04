@@ -2611,6 +2611,9 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
 #[tokio::test(flavor = "current_thread")]
 async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_local_facts()
 -> TestResult {
+    use std::net::SocketAddr;
+    use tonic::transport::server::TcpConnectInfo;
+
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };

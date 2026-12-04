@@ -2092,16 +2092,16 @@ fn build_local_sandbox_facts_emits_only_supported_platform_shapes() {
         )
     };
     let states = BTreeMap::from([
-        info("sbx-created", SandboxLifecycleState::Created, "platform:t1", None, None, None, None),
-        info("sbx-restoring-ok", SandboxLifecycleState::Restoring, "platform:t1", None, None, None, None),
-        info("sbx-restoring-failed", SandboxLifecycleState::Restoring, "platform:t1", None, None, Some("boom"), None),
-        info("sbx-restoring-pinned", SandboxLifecycleState::Restoring, "platform:t1", None, None, None, Some("art-1")),
-        info("sbx-started-gen3", SandboxLifecycleState::Started, "platform:t1", None, Some(3), None, None),
-        info("sbx-paused-gen2", SandboxLifecycleState::Paused, "platform:t1", None, Some(2), None, None),
-        info("sbx-started-nogen", SandboxLifecycleState::Started, "platform:t1", None, None, None, None),
-        info("sbx-suspended", SandboxLifecycleState::Suspended, "platform:t1", None, Some(4), None, None),
+        info("sbx-created", SandboxLifecycleState::Created, "user:00000000-0000-0000-0000-000000000001", None, None, None, None),
+        info("sbx-restoring-ok", SandboxLifecycleState::Restoring, "user:00000000-0000-0000-0000-000000000001", None, None, None, None),
+        info("sbx-restoring-failed", SandboxLifecycleState::Restoring, "user:00000000-0000-0000-0000-000000000001", None, None, Some("boom"), None),
+        info("sbx-restoring-pinned", SandboxLifecycleState::Restoring, "user:00000000-0000-0000-0000-000000000001", None, None, None, Some("art-1")),
+        info("sbx-started-gen3", SandboxLifecycleState::Started, "user:00000000-0000-0000-0000-000000000001", None, Some(3), None, None),
+        info("sbx-paused-gen2", SandboxLifecycleState::Paused, "user:00000000-0000-0000-0000-000000000001", None, Some(2), None, None),
+        info("sbx-started-nogen", SandboxLifecycleState::Started, "user:00000000-0000-0000-0000-000000000001", None, None, None, None),
+        info("sbx-suspended", SandboxLifecycleState::Suspended, "user:00000000-0000-0000-0000-000000000001", None, Some(4), None, None),
         info("sbx-local", SandboxLifecycleState::Created, "local", None, None, None, None),
-        info("sbx-pool", SandboxLifecycleState::Created, "platform:t1", Some("base"), None, None, None),
+        info("sbx-pool", SandboxLifecycleState::Created, "user:00000000-0000-0000-0000-000000000001", Some("base"), None, None, None),
     ]);
 
     let facts = build_local_sandbox_facts(&states);
@@ -2149,7 +2149,7 @@ fn resident_eviction_suppression_combines_absent_and_superseded_lists() {
             SandboxInfo {
                 sandbox_id: id.clone(),
                 lifecycle: Some(SandboxLifecycleState::Started as i32),
-                owner: Some("platform:t1".to_string()),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
                 execution_generation: Some(1),
                 ..Default::default()
             },
@@ -2163,7 +2163,7 @@ fn resident_eviction_suppression_combines_absent_and_superseded_lists() {
             SandboxInfo {
                 sandbox_id: id.clone(),
                 lifecycle: Some(SandboxLifecycleState::Paused as i32),
-                owner: Some("platform:t1".to_string()),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
                 execution_generation: Some(1),
                 ..Default::default()
             },
@@ -2186,7 +2186,7 @@ fn resident_eviction_suppression_combines_absent_and_superseded_lists() {
         SandboxInfo {
             sandbox_id: "never-ran-1".to_string(),
             lifecycle: Some(SandboxLifecycleState::Created as i32),
-            owner: Some("platform:t1".to_string()),
+            owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
             ..Default::default()
         },
     );

@@ -359,7 +359,9 @@ pub(super) async fn refresh_sandbox_desired_state(
         let mut budget_exhausted = false;
         for entry in candidates {
             let sandbox_id = entry.sandbox_id.as_str();
-            let local = &local_sandbox_state_by_id[sandbox_id];
+            let Some(local) = local_sandbox_state_by_id.get(sandbox_id) else {
+                continue;
+            };
             if evicted >= evict_cap as u64 {
                 break;
             }

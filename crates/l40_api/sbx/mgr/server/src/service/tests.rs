@@ -9850,10 +9850,9 @@ pub(crate) mod service_tests {
             reason: reason as i32,
             execution_generation,
         });
-        request.extensions_mut().insert(tonic::transport::server::UdsConnectInfo {
-            peer_addr: None,
-            peer_cred: Some(tokio::net::unix::UCred::from_parts(0, 0, None)),
-        });
+        request
+            .extensions_mut()
+            .insert(PeerIdentity::new(0, 0, None));
         request
     }
 
@@ -9935,7 +9934,7 @@ pub(crate) mod service_tests {
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Started, None);
         conn.execute(
             "UPDATE sandboxes SET space_api_execution_generation = 2, state_changed_at = '100' WHERE id = ?1",
-            rusqlite::params![sandbox_id],
+            [&sandbox_id],
         )
         .unwrap();
         let mut service = service_with_runtime_probe(conn, false);
