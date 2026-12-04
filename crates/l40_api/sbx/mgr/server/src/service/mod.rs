@@ -277,6 +277,7 @@ pub struct SandboxManagerService {
     network_policy_reconciler_started: Arc<AtomicBool>,
     cleanup_locks: CleanupLockMap,
     cluster_deleted_eviction_quiescence: Duration,
+    active_since_secs: u64,
     irrelevant_local_sandbox_eviction_enabled: bool,
     /// Shared attempt capacity for foreground cleanup and durable retries.
     /// Excess work remains in SQLite until a slot is available.
@@ -1659,6 +1660,12 @@ impl SandboxManagerService {
         options: SandboxManagerServiceOptions,
         config: crate::config::SandboxConfig,
     ) -> Self {
+        // The production service is constructed only after taking the service
+        // mutex. Process birth can predate the predecessor's last store write.
+        #[cfg(not(test))]
+        let active_since_secs = crate::sandbox_eviction::now_secs();
+        #[cfg(test)]
+        let active_since_secs = 0;
         let expected_route_verification_key_generation = options
             .route_ed25519_verification_bundle
             .as_ref()
@@ -1779,6 +1786,7 @@ impl SandboxManagerService {
                     .ok()
                     .as_deref(),
             ),
+            active_since_secs,
             irrelevant_local_sandbox_eviction_enabled: pplx_space_env_vars::env_flag_var(
                 "SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED",
                 false,

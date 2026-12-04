@@ -8,7 +8,8 @@ copy is on, and sandbox-manager refuses it while its copy is off, with a
 trailer naming the switch, which node-ctl retries on its next sync rather
 than backing the id off. A `created` row must also be idle for 601 s by the
 later of its `updated_at` and `state_changed_at`; a resident one only for
-Kind's 10 s quiescence.
+Kind's 10 s quiescence. Neither clock can run from before sandbox-manager
+took ownership of its store.
 
 Each DaemonSet's literal is captured under its own mutation Lease,
 overridden, and put back in a scenario phase, or as the body unwinds on a
@@ -23,10 +24,11 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from space_smoke.capabilities import IrrelevantLocalEvictionControl
@@ -79,8 +81,8 @@ class IrrelevantLocalEvictionAssertions:
         self._control = control
         self._scope = scope
         self._standing: dict[str, str | None] = {}
-        self._restores: dict[str, Compensation] = {}
-        self._leases: list[Compensation] = []
+        self._overridden_workers: dict[str, str] = {}
+        self._leases: dict[str, Compensation] = {}
         self._since_time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # --- the scoped switches ----------------------------------------------------
@@ -113,7 +115,11 @@ class IrrelevantLocalEvictionAssertions:
             (SANDBOX_MANAGER, self._control.acquire_sandbox_manager_mutation),
         ):
             release = acquire()
-            self._leases.append(self._scope.defer(f"release the {component} mutation lease", release, critical=True))
+            self._leases[component] = self._scope.defer(
+                f"restore the standing {component} eviction opt-in and release its mutation lease",
+                partial(self._restore_and_release, component, release),
+                critical=True,
+            )
         for component in (NODE_CTL, SANDBOX_MANAGER):
             standing = self._control.irrelevant_local_eviction_env(component)
             running = self._control.running_irrelevant_local_eviction_env(worker, component)
@@ -131,14 +137,9 @@ class IrrelevantLocalEvictionAssertions:
     def set_switch(self, component: str, *, on: bool, worker: str) -> None:
         """Set one service's copy; returns once its pod on `worker` restarted with it."""
 
-        standing = self._standing[component]
-        if component not in self._restores:
-            # Armed before the override: a set that half-applies is still put back.
-            self._restores[component] = self._scope.defer(
-                f"restore the standing {component} eviction opt-in",
-                lambda: self._control.set_irrelevant_local_eviction_env(component, standing),
-                critical=True,
-            )
+        # Mark before the write, so a partial override still needs restoration.
+        self._overridden_workers[component] = worker
+        self._scope.redefer(self._leases[NODE_CTL], self._leases[SANDBOX_MANAGER])
         value = "true" if on else "false"
         self._control.set_irrelevant_local_eviction_env(component, value)
         running = self._control.running_irrelevant_local_eviction_env(worker, component)
@@ -150,26 +151,30 @@ class IrrelevantLocalEvictionAssertions:
         )
 
     def restore_standing(self) -> None:
-        """Put each captured literal back, sandbox-manager's first, then release the Leases."""
+        """Restore and release each component independently, sandbox-manager first."""
 
         for component in (SANDBOX_MANAGER, NODE_CTL):
-            restore = self._restores.get(component)
-            if restore is None:
-                continue
+            lease = self._leases.get(component)
+            if lease is not None:
+                lease.release()
+
+    def _restore_and_release(self, component: str, release: Callable[[], None]) -> None:
+        worker = self._overridden_workers.get(component)
+        if worker is not None:
             standing = self._standing[component]
             self._control.set_irrelevant_local_eviction_env(component, standing)
             after = self._control.irrelevant_local_eviction_env(component)
+            running = self._control.running_irrelevant_local_eviction_env(worker, component)
             self._fixture.verify(
-                after == standing,
-                f"the worker {component} DaemonSet did not come back to its standing opt-in",
+                after == standing and running == standing,
+                f"the worker {component} did not come back to its standing opt-in",
                 standing=standing,
                 after=after,
+                running=running,
             )
-            # Disarmed only once verified; the Leases stay held until then.
-            restore.disarm()
-            del self._restores[component]
-        while self._leases:
-            self._leases.pop().release()
+            del self._overridden_workers[component]
+        # Leave the Lease to expire if restoration could not be verified.
+        release()
 
     # --- the sandboxes ------------------------------------------------------------
 
@@ -296,6 +301,10 @@ class IrrelevantLocalEvictionAssertions:
         if remaining > 0:
             self._fixture.wait(remaining)
         self._fixture.record("created_age_seconds", round(time.monotonic() - created.created_at, 1))
+
+    def wait_manager_eligible(self) -> None:
+        """After the manager rolls, wait out the new startup floor for the created row."""
+        self._fixture.wait(CREATED_ELIGIBLE_SECONDS)
 
     def expect_refused_while_disabled(self, sandbox: AbsentSandbox) -> None:
         """sandbox-manager refuses the eviction node-ctl sends, observed lifecycle and all, naming the switch."""

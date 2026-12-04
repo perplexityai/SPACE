@@ -1287,6 +1287,14 @@ impl SandboxManagerService {
                     ));
                 }
                 last_change = last_change.max(entered);
+                // Older releases can hand off these IDs without a row write;
+                // entering Restoring always stamps the row.
+                if matches!(
+                    witness.state,
+                    SandboxState::Created | SandboxState::Started | SandboxState::Paused
+                ) {
+                    last_change = last_change.max(self.active_since_secs);
+                }
                 if let Some(reused_at) = witness.requested_id_reuse_at.as_deref() {
                     let handoff_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
                     if handoff_secs == 0 {
