@@ -8159,37 +8159,34 @@ pub(crate) mod service_tests {
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-        let finish_dispatch = Arc::new(tokio::sync::Notify::new());
         let error = if claimed {
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let dispatched = entered.clone();
-            let finish_dispatch = finish_dispatch.clone();
-            *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
-                dispatched.notify_one();
-                let finish_dispatch = finish_dispatch.clone();
-                Box::pin(async move {
-                    finish_dispatch.notified().await;
-                    Err(Status::unavailable("test cleanup interrupted"))
-                })
+            let db = service.db.clone();
+            let cancel_first_attempt = std::sync::Once::new();
+            *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |id, _| {
+                cancel_first_attempt.call_once(|| {
+                    // This hook runs after the claim, with the durable job
+                    // selected and its cleanup fence held.
+                    let db = db.lock().unwrap();
+                    let job = pplx_space_common_jobs::db::find_active_job(
+                        db.raw(),
+                        cleanup_jobs::KIND,
+                        &id,
+                    )
+                    .unwrap()
+                    .expect("eviction persisted a cleanup job");
+                    assert!(cleanup_jobs::finish(&db, &job, &CleanupOutcome::Superseded).unwrap());
+                });
+                // Let the executor finish the attempt and notify its waiter
+                // without writing a lifecycle failure or dispatching cleanup.
+                Box::pin(async { Err(Status::resource_exhausted("test dispatch refused")) })
             }));
-            let cancel = async {
-                entered.notified().await;
-                let db = service.db.lock().unwrap();
-                let job =
-                    pplx_space_common_jobs::db::find_active_job(db.raw(), cleanup_jobs::KIND, &id)
-                        .unwrap()
-                        .expect("eviction persisted a cleanup job");
-                assert!(cleanup_jobs::finish(&db, &job, &CleanupOutcome::Superseded).unwrap());
-            };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(
-                    service.evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state)),
-                    cancel
-                )
-            })
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                service.evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state)),
+            )
             .await
-            .expect("the cancelled cleanup must answer");
-            result.expect_err("eviction cannot succeed after cancellation")
+            .expect("the cancelled cleanup must answer")
+            .expect_err("eviction cannot succeed after cancellation")
         } else {
             let _guard = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
             service
@@ -8197,6 +8194,12 @@ pub(crate) mod service_tests {
                 .await
                 .expect_err("the busy wake lock must refuse eviction")
         };
+
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
+            .await
+            .expect("eviction and cleanup tasks drain");
 
         assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
         let counters = metrics.finish();
@@ -8230,12 +8233,6 @@ pub(crate) mod service_tests {
             );
             assert_eq!(row.state, SandboxStatus::from(state));
         }
-        service.shutdown_token.cancel();
-        finish_dispatch.notify_one();
-        service.task_tracker.close();
-        tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
-            .await
-            .expect("eviction and cleanup tasks drain");
     }
 
     #[tokio::test]
