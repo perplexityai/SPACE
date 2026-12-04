@@ -11,7 +11,7 @@ MARKER = "space-smoke-cluster-absent-held"
 # `space_smoke.irrelevant_local_eviction`.
 @smoke.scenario(
     "local.cluster_absent_sandboxes_evicted_only_with_both_opt_ins",
-    # Six DaemonSet rollouts and the created row's 601 s.
+    # Six DaemonSet rollouts, the created row's 601 s, and the teardown observation window.
     sandbox=smoke.SandboxConfig(timeout=2700),
     timeout_minutes=45,
     # Cleanup may roll both DaemonSets back and delete the absent sandboxes.
@@ -33,7 +33,8 @@ def cluster_absent_sandboxes_evicted_only_with_both_opt_ins(test: smoke.KindEcw)
     trailer naming the switch, and both are kept, row, cache directory and
     the started one's Firecracker by pid and start time, over two full
     node-ctl runs. With node-ctl's copy off, both and the scenario's sandbox
-    survive the sandbox-manager restart that turns its copy on. With both on,
+    survive the sandbox-manager restart that turns its copy on and a full
+    node-ctl run followed by a window for detached teardown. With both on,
     both rows, their directories and the started one's exact Firecracker are
     gone within two node-ctl syncs. The scenario's sandbox stays resident and
     answers a command throughout.
@@ -76,10 +77,11 @@ def cluster_absent_sandboxes_evicted_only_with_both_opt_ins(test: smoke.KindEcw)
                 eviction.expect_kept(absent, f"node-ctl's full run {run} with only its copy on changed")
             expect_control(worker)
 
-        with test.phase("node-ctl's copy off, sandbox-manager's on: everything survives its restart"):
+        with test.phase("node-ctl's copy off, sandbox-manager's on: both survive a full sync"):
             eviction.set_switch(NODE_CTL, on=False, worker=worker)
             eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
             eviction.expect_kept(absent, "sandbox-manager's restart changed")
+            eviction.expect_kept_after_full_sync(absent, "a full run with only sandbox-manager's copy on changed")
             expect_control(worker)
 
         with test.phase("on in both: both rows, directories and the old Firecracker go"):

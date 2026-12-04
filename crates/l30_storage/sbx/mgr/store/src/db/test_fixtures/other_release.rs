@@ -28,6 +28,15 @@ pub fn sqlite_utc_updated_at(conn: &Connection, sandbox_id: &str) {
     .unwrap();
 }
 
+/// A row from before sandbox-manager assigned node execution identities.
+pub fn unbound_node_execution(conn: &Connection, sandbox_id: &str) {
+    conn.execute(
+        "UPDATE sandboxes SET node_execution_id = NULL WHERE id = ?1",
+        [sandbox_id],
+    )
+    .unwrap();
+}
+
 /// The sandbox row holds `state`, a lifecycle this build doesn't know: the
 /// pre-validation history an older release kept, or a newer release's
 /// value.

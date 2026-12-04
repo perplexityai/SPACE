@@ -874,26 +874,44 @@ pub(crate) fn emit_eviction_event(
     );
 }
 
-/// Report how a local eviction attempt ended. Success counts it and emits
-/// `LocalEvictionCompleted`; a lost claim race (`FailedPrecondition`,
-/// `NotFound`, `Aborted`) reports nothing; any other failure is
-/// counted, logged with the caller's `failure_message` and emitted as
-/// `LocalEvictionFailed`. A failure after the claim leaves the row in
-/// `deleting` for cleanup retry. `details` carries the caller's shared event
-/// fields.
+pub(crate) enum EvictionReport<'a> {
+    Completed,
+    Unchanged,
+    Failed(&'a tonic::Status),
+}
+
+impl<'a> From<&'a Result<(), tonic::Status>> for EvictionReport<'a> {
+    fn from(result: &'a Result<(), tonic::Status>) -> Self {
+        match result {
+            Ok(()) => Self::Completed,
+            Err(status) => Self::from_unclaimed(status),
+        }
+    }
+}
+
+impl<'a> EvictionReport<'a> {
+    pub(crate) fn from_unclaimed(status: &'a tonic::Status) -> Self {
+        match status.code() {
+            tonic::Code::FailedPrecondition | tonic::Code::NotFound => Self::Unchanged,
+            _ => Self::Failed(status),
+        }
+    }
+}
+
+/// Report the outcome chosen by the caller that knows whether a claim happened.
 pub(crate) fn report_eviction_outcome(
     sandbox_id: &str,
     reason: EvictReason,
     from: crate::state::SandboxState,
     details: pplx_space_events::SandboxEventDetails,
-    result: &Result<(), tonic::Status>,
+    report: EvictionReport<'_>,
     failure_message: &'static str,
 ) {
     let details = details
         .with_from_state(from.as_str())
         .reason(reason.as_str());
-    match result {
-        Ok(()) => {
+    match report {
+        EvictionReport::Completed => {
             crate::metrics::sandbox_eviction::evicted(reason.as_str(), from);
             emit_eviction_event(
                 sandbox_id,
@@ -901,12 +919,8 @@ pub(crate) fn report_eviction_outcome(
                 details,
             );
         }
-        Err(status)
-            if matches!(
-                status.code(),
-                tonic::Code::FailedPrecondition | tonic::Code::NotFound | tonic::Code::Aborted
-            ) => {}
-        Err(status) => {
+        EvictionReport::Unchanged => {}
+        EvictionReport::Failed(status) => {
             crate::metrics::sandbox_eviction::failed();
             warn!(
                 sandbox_id,

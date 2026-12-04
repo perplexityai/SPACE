@@ -16,7 +16,30 @@ use super::write_gate::DrainCompatible;
 use super::cleanup::{CleanupAdmission, SynchronousCleanupRequest};
 use super::*;
 use crate::node_state_sync::mark_sandbox_dirty;
+use crate::sandbox_eviction::EvictionReport;
 use crate::state::SandboxState;
+
+enum EvictionFailure {
+    BeforeClaim(Status),
+    BusyBeforeClaim(Status),
+    Claimed(Status),
+}
+
+impl From<Status> for EvictionFailure {
+    fn from(status: Status) -> Self {
+        Self::BeforeClaim(status)
+    }
+}
+
+impl EvictionFailure {
+    fn into_status(self) -> Status {
+        match self {
+            Self::BeforeClaim(status) | Self::BusyBeforeClaim(status) | Self::Claimed(status) => {
+                status
+            }
+        }
+    }
+}
 
 /// Strictly exceeds the longest create/first-wake RPC: Direct pull-on-create
 /// permits 600 s, while an ordinary create (including Kubernetes readiness)
@@ -378,6 +401,17 @@ impl SandboxManagerService {
         claim: EvictionClaim,
         expected_updated_at: Option<&str>,
     ) -> Result<(), Status> {
+        self.evict_local_sandbox_classified(sandbox_id, claim, expected_updated_at)
+            .await
+            .map_err(EvictionFailure::into_status)
+    }
+
+    async fn evict_local_sandbox_classified(
+        &self,
+        sandbox_id: &str,
+        claim: EvictionClaim,
+        expected_updated_at: Option<&str>,
+    ) -> Result<(), EvictionFailure> {
         let writer = self.state_writer_lease("EvictLocalSandbox")?;
         // Shutdown can cancel the waiter after cleanup persistence is submitted.
         // Scope admission so blocking storage retains ownership until it finishes.
@@ -608,7 +642,7 @@ impl SandboxManagerService {
                 .with_from_status(crate::state::SandboxState::Suspending)
                 .local_artifact_id(staged_artifact.to_string())
                 .execution_generation(execution_generation.to_string()),
-            &result,
+            (&result).into(),
             "retired-execution teardown release failed",
         );
         result
@@ -659,11 +693,11 @@ impl SandboxManagerService {
         sandbox_id: &str,
         claim: EvictionClaim,
         expected_updated_at: Option<&str>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), EvictionFailure> {
         let CleanupLockTryResult::Acquired(fence) = self.try_cleanup_fence(sandbox_id) else {
-            return Err(Status::unavailable(
+            return Err(EvictionFailure::BusyBeforeClaim(Status::unavailable(
                 "sandbox cleanup is active; retry eviction",
-            ));
+            )));
         };
         let wake_guard = match &claim {
             EvictionClaim::ClusterAbsent(_)
@@ -673,9 +707,9 @@ impl SandboxManagerService {
                     .wake_lock(sandbox_id)
                     .try_lock_owned()
                     .map_err(|_| {
-                        Status::aborted(
+                        EvictionFailure::BusyBeforeClaim(Status::aborted(
                             "sandbox wake or requested-id create in progress; retry eviction",
-                        )
+                        ))
                     })?,
             ),
             _ => None,
@@ -716,10 +750,10 @@ impl SandboxManagerService {
                 self.auto_lifecycle
                     .try_staging_guard(sandbox_id)
                     .ok_or_else(|| {
-                        Status::aborted(format!(
+                        EvictionFailure::BusyBeforeClaim(Status::aborted(format!(
                             "sandbox {sandbox_id} has a restore staging pull in flight; retry \
                              the cluster-deleted eviction on the next sync"
-                        ))
+                        )))
                     })?,
             )
         } else {
@@ -749,9 +783,9 @@ impl SandboxManagerService {
                     self.write_gate
                         .try_lock(sandbox_id, DrainCompatible::Eviction)
                         .ok_or_else(|| {
-                            Status::aborted(
+                            EvictionFailure::BusyBeforeClaim(Status::aborted(
                                 "sandbox artifact operation in progress; retry eviction",
-                            )
+                            ))
                         })?,
                 )
             }
@@ -865,7 +899,8 @@ impl SandboxManagerService {
                                         "sandbox {sandbox_id}'s retained filesystem may be its \
                                          only copy; only a discard delete erases it"
                                     ),
-                                ),
+                                )
+                                .into(),
                             );
                         }
                         Err(error) => Err(error),
@@ -935,7 +970,7 @@ impl SandboxManagerService {
                     "sandbox {sandbox_id} is no longer suspending generation \
                      {execution_generation} with the artifact the cluster refused"
                 ),
-            }));
+            }).into());
         }
         // The row is `deleting` now; release the staging and artifact locks
         // before the cleanup re-acquires them.
@@ -946,7 +981,8 @@ impl SandboxManagerService {
         self.watchdog.remove_sandbox(sandbox_id).await;
         self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
 
-        let (typed_id, uuid8) = Self::cleanup_identity(sandbox_id, Some(&row.uuid8))?;
+        let (typed_id, uuid8) = Self::cleanup_identity(sandbox_id, Some(&row.uuid8))
+            .map_err(EvictionFailure::Claimed)?;
         let admission = CleanupAdmission::persisted(
             typed_id,
             row.space_api_route_identity.execution_generation,
@@ -966,7 +1002,8 @@ impl SandboxManagerService {
             },
             admission,
         )
-        .await?;
+        .await
+        .map_err(EvictionFailure::Claimed)?;
         self.auto_lifecycle.remove_sandbox(sandbox_id);
         mark_sandbox_dirty(&self.db, sandbox_id);
         Ok(())
@@ -1344,7 +1381,7 @@ impl SandboxManagerService {
                         "sandbox manager is shutting down; retry on successor",
                     ));
                 }
-                result = service.evict_local_sandbox(
+                result = service.evict_local_sandbox_classified(
                     &sandbox_id,
                     claim,
                     // The owner/pool/quiescence proof above was checked
@@ -1362,10 +1399,15 @@ impl SandboxManagerService {
             // operation holding the sandbox's artifacts, which ends on its
             // own too.
             let result = match result {
-                Err(status) if status.metadata().contains_key(ARTIFACT_LOCK_HELD_METADATA) => Err(
-                    held_status(&sandbox_id, "another operation on its artifacts"),
-                ),
-                Err(status)
+                Err(EvictionFailure::BeforeClaim(status))
+                    if status.metadata().contains_key(ARTIFACT_LOCK_HELD_METADATA) =>
+                {
+                    Err(EvictionFailure::BusyBeforeClaim(held_status(
+                        &sandbox_id,
+                        "another operation on its artifacts",
+                    )))
+                }
+                Err(EvictionFailure::BeforeClaim(status))
                     if suspended_claim && status.code() == tonic::Code::FailedPrecondition =>
                 {
                     // A read that fails names no hold, and the claim's own
@@ -1375,7 +1417,12 @@ impl SandboxManagerService {
                         .and_then(|db| suspended_eviction_hold(&db, &sandbox_id))
                         .ok()
                         .flatten();
-                    Err(held.map_or(status, |hold| held_status(&sandbox_id, &hold)))
+                    Err(match held {
+                        Some(hold) => {
+                            EvictionFailure::BusyBeforeClaim(held_status(&sandbox_id, &hold))
+                        }
+                        None => EvictionFailure::BeforeClaim(status),
+                    })
                 }
                 result => result,
             };
@@ -1397,11 +1444,18 @@ impl SandboxManagerService {
                 pplx_space_events::SandboxEventDetails::default()
                     .with_from_status(state_before)
                     .local_path(cache_dir),
-                &result,
+                match &result {
+                    Ok(()) => EvictionReport::Completed,
+                    Err(EvictionFailure::BusyBeforeClaim(_)) => EvictionReport::Unchanged,
+                    Err(EvictionFailure::BeforeClaim(status)) => {
+                        EvictionReport::from_unclaimed(status)
+                    }
+                    Err(EvictionFailure::Claimed(status)) => EvictionReport::Failed(status),
+                },
                 "cluster-deleted eviction: local delete failed; row left in deleting for \
                  cleanup retry",
             );
-            result
+            result.map_err(EvictionFailure::into_status)
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));
         teardown.await.map_err(|join_error| {

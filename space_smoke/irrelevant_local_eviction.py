@@ -267,6 +267,17 @@ class IrrelevantLocalEvictionAssertions:
                     self._fixture.record("eviction_nudge_failure", f"{type(error).__name__}: {error}"[:500])
             self._fixture.wait(POLL_SECONDS)
 
+    def expect_kept_after_full_sync(self, sandboxes: tuple[AbsentSandbox, ...], message: str) -> None:
+        """Prove the run happened, then allow any mistakenly submitted detached teardown to finish."""
+        self.full_sync(sandboxes[0].node_name)
+        deadline = time.monotonic() + TEARDOWN_SECONDS
+        while True:
+            self.expect_kept(sandboxes, message)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._fixture.wait(min(POLL_SECONDS, remaining))
+
     def expect_control_resident(self, worker: str, control_id: str) -> None:
         state = self._control.node_sandbox_state(worker, control_id)
         self._fixture.verify(
@@ -302,8 +313,7 @@ class IrrelevantLocalEvictionAssertions:
         )
 
     def full_sync(self, worker: str) -> None:
-        """A successful full-scope desired-state run that started after this call, which offers
-        every absent id; a failed one may have stopped before the offers."""
+        """Wait for a successful desired-state run after requesting full-scope reconciliation."""
 
         sync = sync_node_ctl_facet(
             self._control, worker, DESIRED_STATE_FACET, timeout=SYNC_SECONDS, wait=self._fixture.wait

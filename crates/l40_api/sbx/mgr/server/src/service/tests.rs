@@ -8099,6 +8099,146 @@ pub(crate) mod service_tests {
     ];
 
     #[tokio::test]
+    async fn cluster_absent_eviction_refuses_residents_without_a_node_execution_identity() {
+        use crate::db::test_fixtures::{aged, other_release, state_write_fixtures::seed_runtime};
+
+        for state in [SandboxState::Started, SandboxState::Paused] {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_platform_owned_sandbox(&conn, &id, state, None);
+            seed_runtime(&conn, &id);
+            other_release::unbound_node_execution(&conn, &id);
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            let before = crate::db::read::sandbox(&conn, &id).unwrap().unwrap();
+            assert!(before.pid.is_some());
+            assert!(
+                before
+                    .space_api_route_identity
+                    .execution_generation
+                    .is_some()
+            );
+            assert!(before.node_execution_id.is_none());
+
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            assert_evict_refused_and_row_untouched(
+                &service,
+                &id,
+                state,
+                "no node execution identity",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_absent_eviction_does_not_report_a_busy_wake_lock() {
+        assert_aborted_cluster_absent_eviction(false).await;
+    }
+
+    #[tokio::test]
+    async fn cluster_absent_eviction_reports_cleanup_cancelled_after_claim() {
+        assert_aborted_cluster_absent_eviction(true).await;
+    }
+
+    async fn assert_aborted_cluster_absent_eviction(claimed: bool) {
+        use crate::db::cleanup_jobs::{self, CleanupOutcome};
+        use crate::db::test_fixtures::aged;
+        use tracing_subscriber::prelude::*;
+
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        let state = SandboxState::Created;
+        insert_platform_owned_sandbox(&conn, &id, state, None);
+        aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        aged::sandbox_updated_at(&conn, &id, "1000000000");
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        let capture = SandboxEventCapture::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let finish_dispatch = Arc::new(tokio::sync::Notify::new());
+        let error = if claimed {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let dispatched = entered.clone();
+            let finish_dispatch = finish_dispatch.clone();
+            *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
+                dispatched.notify_one();
+                let finish_dispatch = finish_dispatch.clone();
+                Box::pin(async move {
+                    finish_dispatch.notified().await;
+                    Err(Status::unavailable("test cleanup interrupted"))
+                })
+            }));
+            let cancel = async {
+                entered.notified().await;
+                let db = service.db.lock().unwrap();
+                let job =
+                    pplx_space_common_jobs::db::find_active_job(db.raw(), cleanup_jobs::KIND, &id)
+                        .unwrap()
+                        .expect("eviction persisted a cleanup job");
+                assert!(cleanup_jobs::finish(&db, &job, &CleanupOutcome::Superseded).unwrap());
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    service.evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state)),
+                    cancel
+                )
+            })
+            .await
+            .expect("the cancelled cleanup must answer");
+            result.expect_err("eviction cannot succeed after cancellation")
+        } else {
+            let _guard = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+            service
+                .evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state))
+                .await
+                .expect_err("the busy wake lock must refuse eviction")
+        };
+
+        assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+        let counters = metrics.finish();
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|counter| counter.name == "sandbox.evict.failed")
+                .count(),
+            usize::from(claimed)
+        );
+        assert_eq!(
+            capture
+                .types
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.as_str() == "local_eviction_failed")
+                .count(),
+            usize::from(claimed)
+        );
+        let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        if claimed {
+            assert!(error.message().contains("cleanup superseded"), "{error}");
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Deleting));
+        } else {
+            assert!(
+                error.message().contains("wake or requested-id create"),
+                "{error}"
+            );
+            assert_eq!(row.state, SandboxStatus::from(state));
+        }
+        service.shutdown_token.cancel();
+        finish_dispatch.notify_one();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
+            .await
+            .expect("eviction and cleanup tasks drain");
+    }
+
+    #[tokio::test]
     async fn cluster_absent_eviction_claims_only_old_platform_owned_rows_without_holds() {
         for state in WIDENED_ABSENT_STATES {
             use crate::db::test_fixtures::{aged, state_write_fixtures::seed_runtime};
@@ -9510,13 +9650,16 @@ pub(crate) mod service_tests {
         crate::db::test_fixtures::corrupt::updated_at_not_a_timestamp(&conn, &sandbox_id);
         let service = service_with_runtime_probe(conn, false);
 
-        assert_evict_refused_and_row_untouched(
-            &service,
-            &sandbox_id,
-            SandboxState::Suspended,
-            "malformed updated_at",
-        )
-        .await;
+        // Older node-ctl omits observed_lifecycle but still needs this refusal.
+        let error = service
+            .evict_cluster_deleted_sandbox(root_peer_request(&sandbox_id))
+            .await
+            .expect_err("legacy eviction must refuse the malformed timestamp");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("malformed updated_at"), "{error}");
+        let db = service.db.lock().unwrap();
+        let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
     }
 
     #[tokio::test]
