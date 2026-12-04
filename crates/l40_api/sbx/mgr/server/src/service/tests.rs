@@ -9901,6 +9901,11 @@ pub(crate) mod service_tests {
         {
             let db = service.db.lock().unwrap();
             crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&db, &sandbox_id);
+            db.execute(
+                "UPDATE sandboxes SET state_changed_at = '100' WHERE id = ?1",
+                [&sandbox_id],
+            )
+            .unwrap();
         }
         let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&dispatched);
@@ -9933,7 +9938,7 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Started, None);
         conn.execute(
-            "UPDATE sandboxes SET space_api_execution_generation = 2, state_changed_at = '100' WHERE id = ?1",
+            "UPDATE sandboxes SET space_api_route_execution_generation = 2, state_changed_at = '100' WHERE id = ?1",
             [&sandbox_id],
         )
         .unwrap();

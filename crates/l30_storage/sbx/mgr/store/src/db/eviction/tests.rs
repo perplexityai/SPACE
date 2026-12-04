@@ -395,12 +395,12 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &id, state);
-        let node_execution_id = pplx_space_sandbox_model::NodeExecutionId::new();
+        let node_execution_id = SandboxActivationAttemptId::new();
         conn.execute(
             "UPDATE sandboxes
                 SET user = ?1,
                     state_changed_at = '100',
-                    space_api_execution_generation = 1,
+                    space_api_route_execution_generation = 1,
                     node_execution_id = ?2,
                     pid = 4242
               WHERE id = ?3",
@@ -441,7 +441,7 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         "UPDATE sandboxes
             SET user = ?1,
                 state_changed_at = '100',
-                space_api_execution_generation = 1
+                space_api_route_execution_generation = 1
           WHERE id = ?2",
         params![platform_owner.as_str(), id],
     )

@@ -2623,10 +2623,15 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
     insert_data_plane_worker_node(&fixture.db.pool, node_id, "10.0.2.11").await?;
     insert_data_plane_worker_node(&fixture.db.pool, other_node_id, "10.0.2.12").await?;
     sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2), ($3, $4)"
+        "UPDATE node_k8s SET k8s_node_name = $2 WHERE node_id = $1"
     ))
     .bind(node_id)
     .bind("k8s-desired-this")
+    .execute(&fixture.db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_name = $2 WHERE node_id = $1"
+    ))
     .bind(other_node_id)
     .bind("k8s-desired-other")
     .execute(&fixture.db.pool)
