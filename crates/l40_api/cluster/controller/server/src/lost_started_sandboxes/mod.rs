@@ -64,6 +64,7 @@
 //! defer each candidate, and only the deleted-node-row arm can act.
 
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 
 use std::collections::{HashMap, HashSet};
@@ -175,7 +176,7 @@ pub trait LostStartedSink: Send + Sync + 'static {
         &self,
         limit: u32,
         after: Option<SandboxId>,
-    ) -> impl std::future::Future<Output = Result<Vec<LostCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<LostCandidate>, DbError>> + Send;
 
     /// Flip the candidate to `failed`, once the tick established its source
     /// node is gone, if every scan condition still holds and the node is still
@@ -185,7 +186,7 @@ pub trait LostStartedSink: Send + Sync + 'static {
     fn mark_lost(
         &self,
         candidate: &LostCandidate,
-    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
