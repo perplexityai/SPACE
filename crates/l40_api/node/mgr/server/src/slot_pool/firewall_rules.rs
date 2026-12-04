@@ -245,7 +245,8 @@ impl NetworkPool {
         // With none accepted, a later acceptance's pass covers the slot.
         let desired = rules.assignments.current().ok().flatten()?;
         let installed = Some(desired.generation);
-        // Without its record the slot goes Ready untouched, as if refused.
+        // Reported as tried so the caller's loop ends; its Ready write meets
+        // the same store.
         let Ok(Some(record)) = self.record(slot_id) else {
             return installed;
         };

@@ -253,7 +253,7 @@ impl ResetKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum ValidationRetryDomain {
+enum ValidationRetryDomain {
     StartupIdle,
     ReadyAdoption,
     LiveLease,
@@ -1817,7 +1817,7 @@ fn retire_stale_pod_namespace_lease(
 
 impl NetworkPool {
     /// Whether a test took this pool's host networking as built, so a create,
-    /// pooled reset or revalidation reaches what follows without root.
+    /// reset or revalidation reaches what follows without root.
     fn host_networking_built(&self) -> bool {
         #[cfg(test)]
         return self.test_host_networking_built.load(Ordering::SeqCst);

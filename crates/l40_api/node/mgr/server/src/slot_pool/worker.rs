@@ -1176,7 +1176,7 @@ async fn install_validated(
     mut update: ReadyValidationUpdate,
 ) -> ReadyValidationUpdate {
     // With nothing wanted, as with sync off, the write's check catches a
-    // ruleset accepted meanwhile; at shutdown it skips the write.
+    // ruleset accepted meanwhile; at shutdown, it skips the write if one is.
     if pool.ready_rules_wanted().is_none() || pool.shutdown_token.is_cancelled() {
         return update;
     }

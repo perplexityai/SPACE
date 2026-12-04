@@ -28,8 +28,8 @@
 //! store that stays unhealthy leaves every slot unproved.
 //!
 //! A node-wide binding also installs the accepted assignment in each pool slot
-//! a create, reset or revalidation makes ready, before it goes Ready, so a
-//! slot made after its pass listed isn't blank. A create or reset whose
+//! a create, pooled reset or revalidation makes ready, before it goes Ready, so
+//! a slot made after its pass listed isn't blank. A create or reset whose
 //! generation is superseded meanwhile installs again, and a revalidation is
 //! retried; a failed install is remembered, as a pass's is.
 //!

@@ -241,11 +241,16 @@ fn unwind_lease(conn: &Connection, row: &slots::SlotRow, now: u64) {
     wrote("finish reset", reset.unwrap());
 }
 
+/// Takes `pool`'s host networking as built, so its slot work needs no root.
+fn host_networking_built(pool: &NetworkPool) {
+    let built = &pool.test_host_networking_built;
+    built.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Fills the lowest missing slot as the fill worker does, with its host
 /// networking taken as built; its ID.
 pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
-    pool.test_host_networking_built
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    host_networking_built(pool);
     let (slot_id, generation) =
         super::super::worker::claim_missing_for_create(pool, false).unwrap();
     let created = super::super::worker::create_slot(pool.clone(), slot_id, generation, false);
@@ -256,8 +261,7 @@ pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
 /// Resets a released slot as the reset worker does, with its host networking
 /// taken as built.
 pub(crate) async fn reset(pool: &Arc<NetworkPool>, slot_id: u32) {
-    pool.test_host_networking_built
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    host_networking_built(pool);
     let (teardown, _) = super::super::reset::refusing_teardown!();
     bounded(super::super::reset::reset_slot_with(
         pool.clone(),
@@ -271,8 +275,7 @@ pub(crate) async fn reset(pool: &Arc<NetworkPool>, slot_id: u32) {
 /// adoption does after a restart, with host networking taken as built;
 /// whether any needs another pass.
 pub(crate) async fn adopt(pool: &Arc<NetworkPool>) -> bool {
-    pool.test_host_networking_built
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    host_networking_built(pool);
     let adopted = super::super::worker::adopt_ready_slots(pool.clone());
     bounded(adopted).await.unwrap()
 }
@@ -286,8 +289,7 @@ pub(crate) fn recoverable(pool: &NetworkPool) -> Vec<SlotRecord> {
 /// Revalidates `records`, read earlier, as startup recovery does, with host
 /// networking taken as built; whether any needs another try.
 pub(crate) async fn revalidate(pool: &Arc<NetworkPool>, records: Vec<SlotRecord>) -> bool {
-    pool.test_host_networking_built
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    host_networking_built(pool);
     let domain = super::super::ValidationRetryDomain::StartupIdle;
     let job = super::super::worker::validate_and_apply_recoverable_idle_records(
         pool.clone(),
