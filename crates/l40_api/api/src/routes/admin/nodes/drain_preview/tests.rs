@@ -2046,7 +2046,9 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
 /// A sandbox row referencing `node` for each of `pins`: the first a
 /// [`releasable_pin`], the rest copies of its sandbox row with their own ID
 /// and capture, in one statement, but without their own snapshot. Returns
-/// the rest, or `None` for no `pins`.
+/// the rest, or `None` for no `pins`. The copy names its columns, read from
+/// the catalog, rather than going through `jsonb`, which took most of the
+/// time at these sizes.
 #[cfg(feature = "kubernetes")]
 async fn node_references<'a>(
     pool: &sqlx::PgPool,
@@ -2057,28 +2059,36 @@ async fn node_references<'a>(
         return Ok(None);
     };
     releasable_pin(pool, node, first, artifact).await?;
+    let (columns, copied): (String, String) = sqlx::query_as(sql!(
+        "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum),
+                string_agg('s.' || quote_ident(attname), ', ' ORDER BY attnum)
+           FROM pg_attribute
+          WHERE attrelid = 'sandboxes'::regclass AND attnum > 0 AND NOT attisdropped
+            AND attgenerated = '' AND attname NOT IN ('id', 'current_local_artifact_id')"
+    ))
+    .fetch_one(pool)
+    .await?;
+    let insert = format!(
+        "INSERT INTO sandboxes (id, current_local_artifact_id, {columns})
+         SELECT copy.id, copy.artifact, {copied}
+           FROM sandboxes s, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact)
+          WHERE s.id = $1"
+    );
     let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
     let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-         SELECT copied.*
-           FROM sandboxes s, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact),
-                LATERAL jsonb_populate_record(NULL::sandboxes, to_jsonb(s) || jsonb_build_object(
-                    'id', copy.id, 'current_local_artifact_id', copy.artifact)) AS copied
-          WHERE s.id = $1"
-    ))
-    .bind(first)
-    .bind(&ids)
-    .bind(&artifacts)
-    .execute(pool)
-    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(sql!(insert.as_str())))
+        .bind(first)
+        .bind(&ids)
+        .bind(&artifacts)
+        .execute(pool)
+        .await?;
     Ok(Some(rest))
 }
 
 /// [`releasable_pin`] for each of `pins`: the first through it, the rest
-/// copied from it, its sandbox row and its snapshot with a fresh ID and their
-/// own sandbox and capture, in one statement each, so thousands take a
-/// moment.
+/// copied from its sandbox row by [`node_references`], each with its own
+/// ready, stored full capture inserted as [`releasable_pin`] inserts one,
+/// in one statement, so thousands take a moment.
 #[cfg(feature = "kubernetes")]
 async fn releasable_pins(
     pool: &sqlx::PgPool,
@@ -2088,29 +2098,24 @@ async fn releasable_pins(
     let Some(rest) = node_references(pool, node, pins).await? else {
         return Ok(());
     };
-    let (first, _) = pins[0];
     let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
     let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
     sqlx::query(sql!(
-        "INSERT INTO snapshots
-         SELECT copied.*
-           FROM snapshots sn, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact),
-                LATERAL jsonb_populate_record(NULL::snapshots, to_jsonb(sn) || jsonb_build_object(
-                    'id', space_uuid_v7(), 'sandbox_id', copy.id,
-                    'local_artifact_id', copy.artifact)) AS copied
-          WHERE sn.sandbox_id = $1"
+        "WITH captures AS (
+             INSERT INTO snapshots
+                 (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+                  artifact_origin, org_id)
+             SELECT space_uuid_v7(), s.id, 'full', 'ready', NOW() - INTERVAL '1 minute',
+                    copy.artifact, 'full', 'suspend', s.org_id
+               FROM UNNEST($1::uuid[], $2::uuid[]) AS copy(id, artifact)
+               JOIN sandboxes s ON s.id = copy.id
+             RETURNING id, sandbox_id, org_id)
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM captures"
     ))
-    .bind(first)
     .bind(&ids)
     .bind(&artifacts)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
-           FROM snapshots WHERE sandbox_id = ANY($1)"
-    ))
-    .bind(&ids)
     .execute(pool)
     .await?;
     Ok(())
