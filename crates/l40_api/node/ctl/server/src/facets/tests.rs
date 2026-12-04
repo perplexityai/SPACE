@@ -223,10 +223,13 @@ fn cluster_deleted_evict_selects_terminal_teardown_suspend_but_not_a_publishable
         (other_failure_id.to_string(), other_failure),
     ]);
 
-    let (candidates, _) =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
-
-    assert_eq!(candidates, vec![terminal_id]);
+    for enabled in [false, true] {
+        let (candidates, _) =
+            select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, enabled, |_| {
+                false
+            });
+        assert_eq!(candidates, vec![terminal_id]);
+    }
 }
 
 #[test]
@@ -428,7 +431,6 @@ fn cluster_deleted_widening_does_not_displace_existing_candidates() {
             "a-created",
             "b-stopping",
             "c-restoring",
-            "d-suspending",
             "e-failed"
         ]
     );

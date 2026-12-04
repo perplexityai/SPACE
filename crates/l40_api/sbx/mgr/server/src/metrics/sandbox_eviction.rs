@@ -44,6 +44,8 @@ pub fn tick(result: &str, started_at: Instant, candidates: u64) {
 ///   pinned artifact, and evicted it to stage the decided checkpoint.
 ///
 /// `local_shape` is the observed sandbox lifecycle immediately before removal.
+/// For cluster-deleted eviction, `suspending` comes only from the existing
+/// path for a permanently refused teardown backup.
 pub fn evicted(reason: &str, local_shape: crate::state::SandboxState) {
     counter(
         "sandbox.evict.evicted",

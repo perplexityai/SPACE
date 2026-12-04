@@ -235,9 +235,8 @@ pub(super) fn is_resident(state: &SandboxInfo) -> bool {
 /// or a `suspending` row whose teardown suspend had its durable backup
 /// permanently refused, or a quarantined row retained for a deleted sandbox.
 ///
-/// The opt-in also offers additional states, including suspends without the
-/// terminal refusal marker. The manager requires the relevant operation
-/// window to have expired before claiming those rows.
+/// The opt-in also offers additional states. The manager requires the
+/// relevant operation window to have expired before claiming those rows.
 pub(super) fn local_row_is_cluster_deleted_reclaimable(
     state: &SandboxInfo,
     irrelevant_local_sandbox_eviction_enabled: bool,
@@ -267,11 +266,12 @@ pub(super) fn local_row_is_cluster_deleted_reclaimable(
                     .as_deref()
                     .is_some_and(|reason| !reason.trim().is_empty())
         }
-        Some(SandboxLifecycleState::Suspending) => irrelevant_local_sandbox_eviction_enabled
-            || state.failure_reason.as_deref()
+        Some(SandboxLifecycleState::Suspending) => {
+            state.failure_reason.as_deref()
                 == Some(
                     pplx_space_sbx_mgr_client::TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON,
-                ),
+                )
+        }
         _ => false,
     }
 }

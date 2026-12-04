@@ -8088,13 +8088,12 @@ pub(crate) mod service_tests {
         .await;
     }
 
-    const WIDENED_ABSENT_STATES: [SandboxState; 7] = [
+    const WIDENED_ABSENT_STATES: [SandboxState; 6] = [
         SandboxState::Created,
         SandboxState::Stopping,
         SandboxState::Restoring,
         SandboxState::Started,
         SandboxState::Paused,
-        SandboxState::Suspending,
         SandboxState::Failed,
     ];
 
@@ -8333,10 +8332,7 @@ pub(crate) mod service_tests {
             }
             if matches!(
                 state,
-                SandboxState::Started
-                    | SandboxState::Paused
-                    | SandboxState::Suspending
-                    | SandboxState::Failed
+                SandboxState::Started | SandboxState::Paused | SandboxState::Failed
             ) {
                 let capture = service
                     .write_gate
@@ -8372,16 +8368,11 @@ pub(crate) mod service_tests {
     #[tokio::test]
     async fn cluster_absent_eviction_waits_for_each_operation_age_floor() {
         use crate::db::test_fixtures::aged;
-        use crate::service::suspend_snapshot_publication::SUSPEND_ATTEMPT_RECOVERY_WINDOW;
 
         let entered = 1_000_000_000;
         for (state, floor) in [
             (SandboxState::Created, 601),
             (SandboxState::Restoring, 8 * 60 * 60),
-            (
-                SandboxState::Suspending,
-                SUSPEND_ATTEMPT_RECOVERY_WINDOW.as_secs(),
-            ),
         ] {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
@@ -9270,35 +9261,42 @@ pub(crate) mod service_tests {
 
     #[tokio::test]
     async fn evict_cluster_deleted_sandbox_refuses_suspending_rows_that_can_still_publish() {
+        use crate::db::test_fixtures::aged;
+
         // Only a permanently refused backup ends a suspend's own publication
         // path. A suspend still uploading must survive the deleted report —
         // its artifact may be the only copy of the sandbox's work.
-        for label in ["no failure recorded"] {
-            let conn = crate::db::test_conn();
-            let sandbox_id = SandboxId::new();
-            let sandbox_id_string = sandbox_id.to_string();
-            insert_stranded_teardown_suspend_sandbox(
-                &conn,
-                sandbox_id,
-                ExecutionGeneration::new(7).unwrap(),
-            );
-            crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &sandbox_id_string, "0");
-            let service = service_with_runtime_probe(conn, false);
-
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let staged = insert_stranded_teardown_suspend_sandbox(
+            &conn,
+            sandbox_id,
+            ExecutionGeneration::new(7).unwrap(),
+        );
+        aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        aged::sandbox_updated_at(&conn, &id, "1000000000");
+        let before = crate::db::teardown_suspend_status(&conn, &id)
+            .unwrap()
+            .unwrap();
+        assert!(before.operation.as_ref().unwrap().status.is_active());
+        let mut service = service_with_runtime_probe(conn, false);
+        for enabled in [false, true] {
+            service.irrelevant_local_sandbox_eviction_enabled = enabled;
             assert_evict_refused_and_row_untouched(
                 &service,
-                &sandbox_id_string,
+                &id,
                 SandboxState::Suspending,
-                "irrelevant local sandbox eviction is disabled",
+                "terminally failed teardown suspend",
             )
             .await;
-            assert!(
-                crate::db::read::sandbox(&service.db.lock().unwrap(), &sandbox_id_string)
-                    .unwrap()
-                    .unwrap()
-                    .current_local_artifact_id
-                    .is_some(),
-                "{label}: the staged artifact must survive the refusal"
+            let db = service.db.lock().unwrap();
+            let row = crate::db::read::sandbox(&db, &id).unwrap().unwrap();
+            assert_eq!(row.current_local_artifact_id, Some(staged));
+            assert!(row.failure_reason.is_none());
+            assert_eq!(
+                crate::db::teardown_suspend_status(&db, &id).unwrap(),
+                Some(before.clone())
             );
         }
     }

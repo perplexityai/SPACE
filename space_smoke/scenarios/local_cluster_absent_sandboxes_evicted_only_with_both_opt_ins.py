@@ -1,4 +1,4 @@
-"""Local sandboxes the cluster reports absent are evicted only once both services opt in."""
+"""Node-ctl sync evicts the additional absent sandbox shapes only when both services opt in."""
 
 import space_smoke as smoke
 from space_smoke.irrelevant_local_eviction import NODE_CTL, SANDBOX_MANAGER
@@ -6,8 +6,8 @@ from space_smoke.irrelevant_local_eviction import NODE_CTL, SANDBOX_MANAGER
 MARKER = "space-smoke-cluster-absent-held"
 
 
-# node-ctl's copy goes off before sandbox-manager's goes on, so nothing can
-# evict while the restart is checked; the waits and the order are in
+# node-ctl's copy goes off before sandbox-manager's goes on, so node-ctl
+# cannot offer the test fixtures during the restart; the waits and order are in
 # `space_smoke.irrelevant_local_eviction`.
 @smoke.scenario(
     "local.cluster_absent_sandboxes_evicted_only_with_both_opt_ins",

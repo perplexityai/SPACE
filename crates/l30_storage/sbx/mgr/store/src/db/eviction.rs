@@ -431,18 +431,20 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
     }
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        sql!("UPDATE sandboxes
+        sql!(
+            "UPDATE sandboxes
               SET state = 'deleting', state_changed_at = ?1, updated_at = ?1,
                   restore_origin = NULL, restore_phase = NULL, restore_storage_uri = NULL
               WHERE id = ?2 AND unowned_state = ?3
-                AND unowned_state IN ('created','stopping','restoring','started','paused','suspending','failed')
+                AND unowned_state IN ('created','stopping','restoring','started','paused','failed')
                 AND state_changed_at = ?4 AND requested_id_reuse_at IS ?5
                 AND (?6 IS NULL OR updated_at = ?6)
                 AND node_execution_id IS ?7 AND space_api_route_execution_generation IS ?8
                 AND pid IS ?9 AND failure_reason IS ?10 AND user = ?11
                 AND pool_template IS NULL
                 AND current_local_artifact_id IS ?12
-                AND (unowned_state != 'restoring' OR current_local_artifact_id IS NULL)"),
+                AND (unowned_state != 'restoring' OR current_local_artifact_id IS NULL)"
+        ),
         params![
             now()?,
             id,

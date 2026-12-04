@@ -773,10 +773,7 @@ impl SandboxManagerService {
             EvictionClaim::ClusterAbsent(ref witness)
                 if matches!(
                     witness.state,
-                    SandboxState::Started
-                        | SandboxState::Paused
-                        | SandboxState::Suspending
-                        | SandboxState::Failed
+                    SandboxState::Started | SandboxState::Paused | SandboxState::Failed
                 ) =>
             {
                 Some(
@@ -1017,7 +1014,8 @@ impl SandboxManagerService {
     /// Guards, in order:
     /// - the UDS peer must be in [`ALLOW_SANDBOX_CLUSTER_DELETED_EVICT`]
     ///   (node-ctl, root, or the local operator role — the callers that
-    ///   can carry the authoritative cluster signal);
+    ///   can carry the authoritative cluster signal). The handler checks
+    ///   local eligibility, not cluster absence or node-ctl's sync limits;
     /// - the local row must still be `stopped`, `quarantined`, `suspended`, or `restoring`
     ///   with a persisted cross-node staging failure — the row a failed cross-node
     ///   restore keeps on the target "for retry", which no other path
@@ -1043,7 +1041,7 @@ impl SandboxManagerService {
     ///   teardown suspend, whose row is touched by live loops without
     ///   changing (see [`EvictionClaim::TeardownSuspendPermanentlyFailed`]).
     ///   Opt-in claims also age from the most recent requested-id reuse and
-    ///   defer creates, restores and suspends for their operation windows;
+    ///   defer creates and restores for their operation windows;
     /// - a `suspended` row a runtime upgrade still owns, or whose artifacts an
     ///   upload may still read, is refused as `Aborted`, so the caller retries
     ///   on its next sync: the hold ends on its own, by the upgrade's
@@ -1161,7 +1159,7 @@ impl SandboxManagerService {
                 }
             }
             Some(state @ (SandboxState::Created | SandboxState::Started | SandboxState::Paused
-                | SandboxState::Stopping | SandboxState::Restoring | SandboxState::Suspending | SandboxState::Failed)) =>
+                | SandboxState::Stopping | SandboxState::Restoring | SandboxState::Failed)) =>
             {
                 if !self.irrelevant_local_sandbox_eviction_enabled {
                     let mut status = Status::failed_precondition("irrelevant local sandbox eviction is disabled");
@@ -1283,9 +1281,6 @@ impl SandboxManagerService {
                     SandboxState::Created => CREATED_EVICTION_MIN_AGE,
                     SandboxState::Restoring => {
                         super::recovery_cross_node::QUARANTINE_RECOVERY_OPERATION_TIMEOUT
-                    }
-                    SandboxState::Suspending => {
-                        super::suspend_snapshot_publication::SUSPEND_ATTEMPT_RECOVERY_WINDOW
                     }
                     _ => Duration::ZERO,
                 }
